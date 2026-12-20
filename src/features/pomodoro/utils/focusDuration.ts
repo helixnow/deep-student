@@ -1,4 +1,18 @@
 import type { TFunction } from 'i18next';
+import type { PomodoroMode, PomodoroStatus } from '../types';
+
+/** 计时面板、窗口标题和读屏使用同一种阶段描述，区分暂停的专注与休息。 */
+export function formatPomodoroPhase(mode: PomodoroMode, status: PomodoroStatus, t: TFunction<any>): string {
+  if (mode === 'idle') return t('pomodoro.modes.idle');
+  if (mode === 'work') {
+    return t(status === 'paused' ? 'pomodoro.modes.focusPaused' : 'pomodoro.modes.focusing');
+  }
+  const phase = t(mode === 'short_break' ? 'pomodoro.modes.shortBreak' : 'pomodoro.modes.longBreak');
+  return status === 'paused' ? t('pomodoro.modes.breakPaused', { phase }) : phase;
+}
+
+/** 手动提前结束的预览仍保留实际专注时间，但不推进番茄计数和休息周期。 */
+export const MIN_FOCUS_SECONDS_FOR_CREDIT = 60;
 
 export interface FocusDurationParts {
   totalSeconds: number;
@@ -63,4 +77,10 @@ export function formatFocusTooltip(
     seconds: remSeconds,
     defaultValue: `累计专注 ${minutes} 分 ${remSeconds} 秒`,
   });
+}
+
+export function formatClock(totalSeconds: number): string {
+  const m = Math.floor(totalSeconds / 60);
+  const s = totalSeconds % 60;
+  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
 }

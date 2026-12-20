@@ -13,6 +13,11 @@
   cursor: zoom-in;
 }
 
+/* 关闭预览后图片仍可能被选中。选中底色只负责绘制，不能挡住再次点按。 */
+.crepe-editor-wrapper .milkdown-image-block.selected > .image-wrapper::before {
+  pointer-events: none;
+}
+
 /* ---- 破图占位 ---- */
 .crepe-editor-wrapper img.crepe-image--broken,
 .crepe-image--broken {

@@ -8,7 +8,8 @@ const { mockSnapshot, openTodayReviewTargetMock, openDailySprintMock } = vi.hois
   openDailySprintMock: vi.fn(),
 }));
 
-vi.mock('@/features/learning-today', () => ({
+vi.mock('@/features/learning-today', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/learning-today')>(),
   subscribeTodayLearning: () => () => {},
   getTodayLearningSnapshot: () => mockSnapshot,
   refreshTodayLearning: vi.fn(async () => mockSnapshot),

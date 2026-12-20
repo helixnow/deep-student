@@ -16,7 +16,7 @@ vi.mock('@/features/chat/components/renderers', () => ({
 }));
 
 vi.mock('@/components/essay-grading/ScoreCard', () => ({
-  ScoreCard: ({ score }: { score: { total: number } }) => <div data-testid="score-card">{score.total}</div>,
+  ScoreCard: ({ score }: { score: { total: number } }) => <div data-essay-score-card data-testid="score-card">{score.total}</div>,
 }));
 
 vi.mock('@/components/custom-scroll-area', () => ({
@@ -80,6 +80,19 @@ describe('GradingStreamRenderer score timing', () => {
 
     scrollTo.mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'essay_grading:score.total 6.5/9' }));
+    expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 0 }));
+  });
+
+  it('keeps the overview reader in place and offers a score shortcut with the parent toolbar', () => {
+    const { rerender } = render(<GradingStreamRenderer content={essayBody} isStreaming hideToolbar />);
+    const viewport = screen.getByTestId('grading-viewport');
+    Object.defineProperties(viewport, { scrollHeight: { value: 1200 }, clientHeight: { value: 400 } });
+    viewport.scrollTop = 250;
+    fireEvent.scroll(viewport);
+    rerender(<GradingStreamRenderer content={graded} isStreaming={false} hideToolbar />);
+    expect(scrollTo).not.toHaveBeenCalled();
+    expect(viewport.scrollTop).toBe(250);
+    fireEvent.click(screen.getByRole('button', { name: 'essay_grading:score.viewTotal' }));
     expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 0 }));
   });
 

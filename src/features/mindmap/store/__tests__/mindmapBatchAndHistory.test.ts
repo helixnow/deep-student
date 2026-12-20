@@ -132,6 +132,67 @@ describe('MindMap Batch Updates, History & Contracts Suite', () => {
     sessionStorage.clear();
   });
 
+  it.each([
+    ['New Mind Map', 'Central Topic'],
+    ['新思维导图 2', '中心主题'],
+  ])('names %s once on the first effective root edit, never on open or child edits', async (title, placeholder) => {
+    const store = createMindMapStore();
+    const meta = { ...makeVfsMeta('mm_initial_name'), title };
+    const doc = buildDeepTreeDocument(1, 0, 0, 0);
+    doc.root.text = placeholder;
+    getMindMapMock.mockResolvedValueOnce(meta);
+    getMindMapContentMock.mockResolvedValueOnce(JSON.stringify(doc));
+    await store.getState().loadMindMap(meta.id);
+    await store.getState().save();
+    expect(updateMindMapMock).not.toHaveBeenCalled();
+    store.getState().updateNode(doc.root.children[0].id, { text: '光反应' });
+    updateMindMapMock.mockResolvedValueOnce(meta);
+    await store.getState().save();
+    expect(updateMindMapMock.mock.calls[0][1]).not.toHaveProperty('title');
+
+    const named = { ...meta, title: '光合作用' };
+    store.getState().updateNode('root', { text: '光合作用\n第二行' });
+    updateMindMapMock.mockResolvedValueOnce(named);
+    await store.getState().save();
+    expect(updateMindMapMock.mock.calls[1][1]).toMatchObject({ title: named.title, expectedTitle: title });
+    expect(JSON.parse(updateMindMapMock.mock.calls[1][1].content).root.text).toBe('光合作用\n第二行');
+    expect(store.getState().metadata?.title).toBe(named.title);
+    store.getState().updateNode('root', { text: '修订后的中心主题' });
+    updateMindMapMock.mockResolvedValueOnce(named);
+    await store.getState().save();
+    expect(updateMindMapMock.mock.calls[2][1]).not.toHaveProperty('title');
+  });
+
+  it('keeps a replacement filename through a failed save, automatic retry and subsequent child edits', async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createMindMapStore();
+      const meta = { ...makeVfsMeta('mm_replaced'), title: '新思维导图 2' };
+      const original = buildDeepTreeDocument(1, 0, 0, 0);
+      original.root.text = '中心主题';
+      const imported = buildDeepTreeDocument(1, 0, 0, 0);
+      imported.root.text = '导入的生物学教材';
+      getMindMapMock.mockResolvedValueOnce(meta);
+      getMindMapContentMock.mockResolvedValueOnce(JSON.stringify(original));
+      await store.getState().loadMindMap(meta.id);
+      updateMindMapMock.mockRejectedValueOnce(new Error('timeout'))
+        .mockResolvedValueOnce(meta).mockResolvedValueOnce(meta);
+      store.getState().setDocument(imported);
+      expect(await store.getState().save()).toBe(false);
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(store.getState().isDirty).toBe(false);
+      store.getState().updateNode('n_0', { text: '修改子节点' });
+      expect(await store.getState().save()).toBe(true);
+      expect(updateMindMapMock).toHaveBeenCalledTimes(3);
+      for (const [id, payload] of updateMindMapMock.mock.calls) {
+        expect(id).toBe(meta.id);
+        expect(payload).not.toHaveProperty('title');
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('exports extended LayoutType, LayoutCategory, SubtreeStructureClass, SpacingTier, and AssociationArrowMode types', () => {
     const structureClasses: SubtreeStructureClass[] = [
       'tree',

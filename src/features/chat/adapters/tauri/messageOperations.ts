@@ -220,6 +220,7 @@ export async function executeRetry(
 ): Promise<RetryMessageResult> {
   console.log(LOG_PREFIX, 'Executing retry for message:', messageId, 'model override:', modelOverride);
 
+  const expectedFollowingIds = host.getCurrentState().messageOperationLock?.expectedFollowingIds;
   try {
     host.beginStreamExpectation(messageId);
     // 🔧 修复：重置事件桥接状态（确保序列号从 0 开始，与 executeSendMessage 保持一致）
@@ -257,9 +258,11 @@ export async function executeRetry(
       message_id?: string;
       new_variant_id?: string;
       deleted_variant_ids?: string[];
+      deleted_message_ids?: string[];
     }>('chat_v2_retry_message', {
       sessionId: host.sessionId,
       messageId,
+      expectedFollowingIds,
       options: retryOptions,
     });
 
@@ -281,6 +284,7 @@ export async function executeRetry(
       success: true,
       messageId: returnedMessageId,
       newVariantId,
+      deletedMessageIds: result.deleted_message_ids,
       deletedVariantIds: deletedVariantIds.length > 0 ? deletedVariantIds : undefined,
     };
   } catch (error) {
@@ -393,6 +397,7 @@ export async function executeEditAndResend(
 ): Promise<EditMessageResult> {
   console.log(LOG_PREFIX, 'Executing editAndResend for message:', messageId, 'newContextRefs:', newContextRefs?.length ?? 0);
 
+  const expectedFollowingIds = host.getCurrentState().messageOperationLock?.expectedFollowingIds;
   try {
     const currentParams = host.getCurrentState().chatParams;
     const activeModelId = currentParams.model2OverrideId || currentParams.modelId;
@@ -475,6 +480,7 @@ export async function executeEditAndResend(
       messageId,
       newContent,
       // 🆕 P1-2: 传递新的上下文引用给后端
+      expectedFollowingIds,
       newContextRefs: newContextRefsForBackend,
       newPathMap,
       options,
@@ -486,7 +492,11 @@ export async function executeEditAndResend(
     const newMessageId = result.new_message_id ?? null;
     const deletedMessageIds = result.deleted_message_ids ?? [];
     const newVariantId = result.new_variant_id;
-    if (newMessageId) {
+    // Starting a fresh expectation cancels any pending stream completion.
+    // Leave a stream already adopted by the event bridge alone.
+    const afterEdit = host.getCurrentState();
+    if (newMessageId && afterEdit.sessionStatus === 'streaming' &&
+        !afterEdit.currentStreamingMessageId && !afterEdit.messageMap.has(newMessageId)) {
       host.beginStreamExpectation(newMessageId);
     }
 

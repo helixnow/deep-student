@@ -12,8 +12,16 @@ import {
   useAgentMeshStore,
 } from '@/features/agent-mesh';
 import { SessionMeshStreamSection } from '../components/SessionMeshStreamSection';
+import { ApprovalTargetDetails } from '../components/ApprovalTargetDetails';
 import { InlineExternalTurnCard } from '../components/InlineExternalTurnCard';
 import { PeerExchangeStrip } from '../components/PeerExchangeStrip';
+
+// The default Vitest translator only resolves a subset of Chinese namespaces
+// and ignores agentMesh resources. Use the application's bilingual bundles.
+vi.mock('react-i18next', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('react-i18next')>()),
+  useTranslation: (ns?: string | string[]) => ({ t: i18n.getFixedT(null, ns), i18n }),
+}));
 
 describe('InlineExternalTurnCard, PeerExchangeStrip & SessionMeshStreamSection', () => {
   beforeEach(async () => {
@@ -27,6 +35,27 @@ describe('InlineExternalTurnCard, PeerExchangeStrip & SessionMeshStreamSection',
   it('renders 0 DOM nodes when a session has no external CLI turns or peer exchanges', () => {
     const { container } = render(<SessionMeshStreamSection sessionId="clean-session" />);
     expect(container.firstChild).toBeNull();
+  });
+
+  it('describes file actions in both languages without guessing the purpose of custom tools', async () => {
+    const approval = {
+      requestId: 'req-1',
+      threadId: 'thr-1',
+      toolName: 'Edit',
+      targetPath: '复习笔记/线代  第1章.md',
+      requestedAt: 1,
+    };
+    const { container, rerender } = render(<ApprovalTargetDetails approval={approval} />);
+    expect(container.textContent).toContain('将编辑文件「复习笔记/线代  第1章.md」');
+    await i18n.changeLanguage('en-US');
+    rerender(<ApprovalTargetDetails approval={approval} />);
+    expect(container.textContent).toContain('Edit the file “复习笔记/线代  第1章.md”');
+
+    const command = 'echo "a  b"\n' + 'npm test -- ' + 'x'.repeat(300);
+    rerender(<ApprovalTargetDetails approval={{ ...approval, toolName: 'custom', command }} />);
+    expect(container.textContent).toContain('Target: 复习笔记/线代  第1章.md');
+    expect(container.textContent).toContain(`Run the command ${command}`);
+    expect(container.firstElementChild).toHaveClass('whitespace-pre-wrap', '[overflow-wrap:anywhere]');
   });
 
   it('enforces waiting_children quiescence in InlineExternalTurnCard and handles inline approvals, revert, and human takeover', async () => {
@@ -111,12 +140,15 @@ describe('InlineExternalTurnCard, PeerExchangeStrip & SessionMeshStreamSection',
         requestId: 'req-edit-1',
         toolName: 'Bash',
         command: 'npm test -- raft',
+        reason: '验证修改后的选举逻辑',
       });
     });
 
     rerender(<InlineExternalTurnCard thread={useAgentMeshStore.getState().threads['thr-1']} />);
     expect(screen.getByTestId('external-turn-approval-bar')).toBeTruthy();
     expect(screen.getByText('请求执行 Bash')).toBeTruthy();
+    expect(screen.getByText('将执行命令 npm test -- raft')).toBeTruthy();
+    expect(screen.getByText('原因：验证修改后的选举逻辑')).toBeTruthy();
 
     fireEvent.click(screen.getByTestId('external-approval-allow-session'));
     await waitFor(() => {

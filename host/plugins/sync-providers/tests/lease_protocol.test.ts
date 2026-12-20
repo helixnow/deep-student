@@ -15,6 +15,30 @@ class TruncatedStorage extends MemoryStorage {
 }
 
 describe('lease contender protocol', () => {
+  it.each([false, true])('does not preempt a committed peer when an earlier contender arrives late (commit %s)', async commit => {
+    const peerOperation = '00000000-0000-4000-8000-000000000099';
+    const peerKey = `${BACKUP_REPO_LEASE_PREFIX}${peerOperation}.json`;
+    const storage = new class extends MemoryStorage {
+      override async put(key: string, bytes: Uint8Array) {
+        const record = JSON.parse(Buffer.from(bytes).toString());
+        if (record.activation_committed === commit) {
+          const now = Date.now();
+          this.putAt(peerKey, Buffer.from(JSON.stringify({
+            ...record,
+            operation_id: peerOperation,
+            created_at: chronoAutoSiUtc(now + 1_000),
+            expires_at: chronoAutoSiUtc(now + TTL),
+            activation_committed: true,
+          })), now);
+        }
+        await super.put(key, bytes);
+      }
+    }();
+    await expect(acquireBackupRepoLeaseWithTtl(storage, 'cloned-device', TTL))
+      .rejects.toThrow('E_BACKUP_LEASE_HELD');
+    expect(storage.keys()).toEqual([peerKey]);
+  });
+
   it('acquires, blocks a second device and releases its own object', async () => {
     const storage = new MemoryStorage();
     const guard = await acquireSyncTargetLeaseWithTtl(storage, 'device-a', TTL);

@@ -599,7 +599,10 @@ export function resolveShortcutEventTarget(e: Event): EventTarget | null {
  */
 export function isShortcutGuardedEvent(e: KeyboardEvent): boolean {
   if (e.isComposing || e.keyCode === 229) return true;
-  return isEditableTarget(resolveShortcutEventTarget(e));
+  const target = resolveShortcutEventTarget(e);
+  const element = target instanceof Element ? target : document.activeElement;
+  if (element?.closest('[aria-modal="true"], dialog[open]')) return true;
+  return isEditableTarget(target);
 }
 
 // ============================================================================

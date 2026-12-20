@@ -3,6 +3,7 @@
  * 只做纯路径/IO 处理；错误以 Rust `AppError` 的 serde 值抛出由 index.ts 负责。
  * 所有本地文件访问都经 `local-runtime.ts` 端口（桌面 `node:fs`，移动端不可用）。
  */
+import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
 import { hostPath as path } from '../../../platform/util/path.ts';
 import { commandError } from './command-errors.ts';
@@ -79,7 +80,7 @@ export function isInsideRoot(root: string, target: string): boolean {
 }
 
 /** Imported card rows can carry the absolute slot path of the device on which the APKG was opened, or a bare media filename. */
-export function resolveSyncedAnkiMedia(mediaRoot: string, reference: string): string {
+function syncedAnkiMediaReference(reference: string): { name: string; fromSlot: boolean } | undefined {
   const trimmed = reference.trim();
   // Safe single-segment bare filename (or anki-media://<filename>): resolve strictly inside mediaRoot.
   const bareCandidate = trimmed.replace(/^anki-media:\/\/\/?/i, '');
@@ -91,12 +92,34 @@ export function resolveSyncedAnkiMedia(mediaRoot: string, reference: string): st
     && !bareCandidate.includes('\\')
     && !bareCandidate.includes(':')
   ) {
-    return path.join(mediaRoot, bareCandidate);
+    return { name: bareCandidate, fromSlot: false };
   }
   const match = /(?:^|[\\/])slots[\\/]slot[AB][\\/]anki_media[\\/]([^\\/:]+)$/.exec(trimmed);
-  if (!match || match[1] === '.' || match[1] === '..') return trimmed;
+  if (!match || match[1] === '.' || match[1] === '..') return;
+  return { name: match[1]!, fromSlot: true };
+}
+
+/** Only references understood by the card reader can identify a required
+ * local file. Old image lists can also contain inline data and web URLs. */
+export function syncedAnkiMediaPath(reference: string): string | undefined {
+  if (/^(?:data|blob|https?):/i.test(reference.trim())) return;
+  const media = syncedAnkiMediaReference(reference);
+  if (media && ankiMediaMime(media.name)) return 'anki_media/' + media.name;
+}
+
+/** Bind the original name as well as the bytes. After a crash an unrelated
+ * second file with identical bytes must never be mistaken for the source. */
+export function distinctAnkiMediaName(original: string, sha256: string): string {
+  return `ds-${sha256HexSync(original + '\0' + sha256)}${path.extname(original).toLowerCase()}`;
+}
+
+export function resolveSyncedAnkiMedia(mediaRoot: string, reference: string): string {
+  const media = syncedAnkiMediaReference(reference);
+  if (!media) return reference.trim();
+  const target = path.join(mediaRoot, media.name);
+  if (!media.fromSlot) return target;
   const root = canonicalize(mediaRoot);
-  const local = canonicalize(path.join(mediaRoot, match[1]!));
+  const local = canonicalize(target);
   if (!root || !local || !isInsideRoot(root, local)) {
     throw commandError('Validation', '只能读取已导入的卡片媒体', APKG_ERROR_INVALID_INPUT);
   }

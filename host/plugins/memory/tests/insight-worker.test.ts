@@ -93,14 +93,112 @@ describe('insight consolidation worker', () => {
 
     // Deleting the source propagates a tombstone to the projected card.
     service.delete(card.id);
-    host.host.ctx.memory.insightJobs.enqueue('srs_projection', `srs:${card.id}`,
-      JSON.stringify({ insight_id: card.id }));
-    worker.runOnce(10);
+    expect(worker.runOnce(10)).toBe(1);
     const deletedAt = mistakes.get<{ deletedAt: string | null }>(
       'SELECT deleted_at AS deletedAt FROM anki_cards WHERE id = ?1',
       [`ac_insight_${card.id}`]);
     expect(deletedAt).toBeDefined();
     expect(deletedAt!.deletedAt).not.toBeNull();
+    expect(mistakes.pluck('SELECT deleted_at FROM document_tasks WHERE id = ?1',
+      [`task_insight_${card.id}`])).toBe(deletedAt!.deletedAt);
+  });
+
+  it('hides a deleted insight immediately and preserves its review and an independent card on the same task', async () => {
+    const host = await setup();
+    const service = new InsightService(host.db, host.repos.resources);
+    const id = makeCard(service, '导数', '换元');
+    const db = host.storage.database('mistakes');
+    const worker = workerFor(host);
+    expect(worker.runOnce(10)).toBe(2);
+    db.run(`INSERT INTO fsrs_card_states (id,anki_card_id,state,due_ms,created_at,updated_at)
+      VALUES ('state',?1,2,123,'2026-01-01','2026-01-01')`, ['ac_insight_' + id]);
+    db.run(`INSERT INTO anki_cards (id,task_id,front,back,source_type,source_id)
+      VALUES ('custom',?1,'user','answer','document','manual')`, ['task_insight_' + id]);
+    await host.host.ctx.insight.delete(id);
+    const deleted = () => db.pluck('SELECT deleted_at FROM anki_cards WHERE id=?1', ['ac_insight_' + id]);
+    const stamp = deleted();
+    expect(stamp).toEqual(expect.any(String));
+    await host.host.ctx.insight.delete(id);
+    expect(worker.runOnce(10)).toBe(1);
+    expect(deleted()).toBe(stamp);
+    expect(db.pluck('SELECT deleted_at FROM document_tasks WHERE id=?1', ['task_insight_' + id])).toBeNull();
+    expect(db.pluck("SELECT deleted_at FROM anki_cards WHERE id='custom'")).toBeNull();
+    expect(db.all('SELECT state,due_ms FROM fsrs_card_states')).toEqual([{ state: 2, due_ms: 123 }]);
+    expect(db.all('PRAGMA foreign_key_check')).toEqual([]);
+  });
+
+  it('defers an out-of-order job until the source arrives, leaving the existing card untouched', async () => {
+    const host = await setup();
+    const db = host.storage.database('mistakes');
+    host.host.ctx.anki.upsertInsightProjectionTaskWithConn(db, {
+      taskId: 'task_insight_late', documentId: 'insight:late', originalDocumentName: 'late', contentSegment: 'rule', now: '2026-01-01',
+    });
+    host.host.ctx.anki.writeInsightProjectionCardWithConn(db, {
+      cardId: 'ac_insight_late', taskId: 'task_insight_late', front: 'Q', back: 'A', sourceId: 'late', now: '2026-01-01',
+    });
+    host.host.ctx.memory.insightJobs.enqueue('srs_projection', 'srs:late', JSON.stringify({ insight_id: 'late' }));
+    expect(workerFor(host).runOnce(10)).toBe(0);
+    expect(db.get("SELECT front,deleted_at FROM anki_cards WHERE id='ac_insight_late'")).toEqual({ front: 'Q', deleted_at: null });
+    expect(host.db.get("SELECT status,attempt FROM insight_jobs WHERE dedupe_key='srs:late'")).toEqual({ status: 'queued', attempt: 1 });
+  });
+
+  it('settles only the new correction before sync, without draining an initial confirmation or recreating a removed card', async () => {
+    const host = await setup();
+    const service = new InsightService(host.db, host.repos.resources);
+    const id = makeCard(service, 'existing', 'old');
+    const worker = workerFor(host);
+    expect(worker.runOnce(10)).toBe(2);
+    const fresh = makeCard(service, 'new', 'initial');
+    const db = host.storage.database('mistakes');
+    const pending = () => host.db.all("SELECT dedupe_key FROM insight_jobs WHERE status='queued' ORDER BY dedupe_key");
+    const firstJobs = [{ dedupe_key: 'merge:' + fresh }, { dedupe_key: 'srs:' + fresh }];
+    await host.host.ctx.insight.correct(id, { rule: 'edited' });
+    expect(db.pluck('SELECT back FROM anki_cards WHERE source_id=?1', [id])).toContain('edited');
+    expect(pending()).toEqual(firstJobs);
+    await host.host.ctx.insight.correct(fresh, { rule: 'changed before confirmation drained' });
+    expect(pending()).toEqual(firstJobs);
+    expect(worker.runOnce(10)).toBe(2);
+    expect(db.pluck('SELECT back FROM anki_cards WHERE source_id=?1', [fresh])).toContain('changed before confirmation drained');
+    // Tombstoned separately, with the insight remaining active.
+    host.host.ctx.anki.tombstoneInsightProjectionCardWithConn(db, 'ac_insight_' + id, '2026-01-02');
+    await host.host.ctx.insight.correct(id, { rule: 'edited again' });
+    expect(pending()).toEqual([]);
+    expect(db.pluck('SELECT deleted_at FROM anki_cards WHERE source_id=?1', [id])).toBe('2026-01-02');
+  });
+
+  it('keeps a committed correction retryable when the projection transaction fails, including the task update', async () => {
+    const host = await setup();
+    const service = new InsightService(host.db, host.repos.resources);
+    const id = makeCard(service, 'existing', 'original');
+    const worker = workerFor(host);
+    expect(worker.runOnce(10)).toBe(2);
+    const db = host.storage.database('mistakes');
+    db.exec(`CREATE TEMP TABLE simulate_unavailable(enabled INTEGER);
+      INSERT INTO simulate_unavailable VALUES (1);
+      CREATE TEMP TRIGGER interrupt_projection BEFORE UPDATE OF back ON anki_cards
+      WHEN (SELECT enabled FROM simulate_unavailable) BEGIN SELECT RAISE(ABORT, 'projection unavailable'); END`);
+    await host.host.ctx.insight.correct(id, { rule: 'new rule' });
+    expect((await host.host.ctx.insight.getInsight(id))?.current_revision?.rule).toBe('new rule');
+    expect(db.pluck('SELECT content_segment FROM document_tasks')).toBe('original');
+    expect(host.db.all("SELECT attempt FROM insight_jobs WHERE status='queued'")).toEqual([{ attempt: 0 }]);
+    db.run('UPDATE simulate_unavailable SET enabled=0');
+    expect(worker.runOnce(10)).toBe(1);
+    expect(db.pluck('SELECT content_segment FROM document_tasks')).toBe('new rule');
+    expect(db.pluck('SELECT back FROM anki_cards')).toContain('new rule');
+    expect(host.db.all("SELECT id FROM insight_jobs WHERE status='queued'")).toEqual([]);
+  });
+
+  it('does not recreate a removed card on a fresh peer when a legacy correction lacks refresh_only', async () => {
+    const host = await setup();
+    const service = new InsightService(host.db, host.repos.resources);
+    const id = service.createDraft(sampleInput()).id;
+    const queue = host.host.ctx.memory.insightJobs;
+    const payload = JSON.stringify({ insight_id: id });
+    const initial = queue.enqueue('srs_projection', 'srs:' + id, payload);
+    queue.complete(initial!);
+    queue.enqueue('srs_projection', 'srs:' + id, payload);
+    expect(workerFor(host).runOnce(10)).toBe(1);
+    expect(host.storage.database('mistakes').all('SELECT id FROM anki_cards')).toEqual([]);
   });
 
   it('test_merge_proposal_creates_deduped_todo', async () => {

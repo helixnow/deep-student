@@ -11,7 +11,8 @@ import {
   finalizeVfsIndexRestore, prepareVfsIndexRestore,
 } from '../src/backup-manager.ts';
 import { restoreCryptoKeys } from '../src/crypto-restore.ts';
-import { checkManifestCompatibility, domainRestorePlan, newManifest, type BackupManifest } from '../src/manifest.ts';
+import { checkManifestCompatibility, domainRestorePlan, markFull, newManifest, saveManifest, updateCoverage, type BackupManifest } from '../src/manifest.ts';
+import { exportBackupToZip } from '../src/zip.ts';
 import type {} from '../api.ts';
 import {
   createBackupHost, createDatabaseFile, createRealStorage, hostBackupRoot, sha256, installVfsRestoreOwner,
@@ -78,6 +79,173 @@ function dbQuery(path: string, sql: string): unknown {
 }
 
 describe('backup/mod.rs', () => {
+  it('requires managed chat and exercise files at capture, verification and sealed export, not remote previews', async () => {
+    const env = await setupEnv();
+    const full = () => createBackup({ ...env, ctx: env.host.ctx, baseDir: env.appRoot }, { includeAssets: true });
+    const chat = new Connection(join(env.activeDir, 'chat_v2.db'), { label: 'chat-files', profile: PROFILES.plain });
+    try {
+      chat.exec('CREATE TABLE chat_v2_messages(attachments_json TEXT); CREATE TABLE chat_v2_attachments(storage_path TEXT)');
+      chat.run('INSERT INTO chat_v2_messages VALUES (?)', [JSON.stringify([
+        { previewUrl: 'https://example.org/slots/slotA/images/not-ours.png' },
+        { previewUrl: 'file:///Users/student/images/external.png' },
+        { previewUrl: 'data:image/png;base64,eA==' },
+        { previewUrl: 'file:///Users/old/slots/slotA/images/初一/课件%20图.png' },
+      ])]);
+      chat.run('INSERT INTO chat_v2_attachments VALUES (?)', ['active/audio/录音.ogg']);
+    } finally { chat.close(); }
+    const exercises = new Connection(join(env.activeDir, 'mistakes.db'), { label: 'old-files', profile: PROFILES.plain });
+    try {
+      exercises.exec('CREATE TABLE chat_messages(image_paths TEXT)');
+      exercises.run('INSERT INTO chat_messages VALUES (?)', [JSON.stringify(['images/初二/课件 图.png'])]);
+    } finally { exercises.close(); }
+    const add = (relative: string) => {
+      const path = join(env.activeDir, relative);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, relative);
+    };
+    await expect(full()).rejects.toThrow('缺少聊天或学习附件: audio/录音.ogg');
+    add('audio/录音.ogg');
+    add('images/初二/课件 图.png');
+    await expect(full()).rejects.toThrow('缺少聊天或学习附件: images/初一/课件 图.png');
+    add('images/初一/课件 图.png');
+    const snapshot = await full();
+    expect((await verifyWithAssets(env.host.ctx, env.backupRoot, snapshot)).isValid).toBe(true);
+    // An older producer omitted a whole root. The remaining file checksums and coverage still agree.
+    snapshot.assets = undefined;
+    for (const domain of ['audio', 'images']) updateCoverage(snapshot, `asset-root:${domain}`, 'empty', []);
+    markFull(snapshot);
+    const directory = backupSubdir(env, snapshot);
+    saveManifest(join(directory, 'manifest.json'), snapshot);
+    const invalid = await verifyWithAssets(env.host.ctx, env.backupRoot, snapshot);
+    expect(invalid.isValid).toBe(false);
+    expect(invalid.databaseErrors.join(' ')).toContain('images/初二/课件 图.png');
+    const outputPath = join(env.appRoot, 'damaged.zip');
+    await expect(exportBackupToZip(env.host.ctx, directory, {
+      compressionLevel: 6, includeChecksums: true, sealFullArchive: true, encryptionPassword: 'fixture-password', outputPath,
+    }, () => undefined, () => false)).rejects.toThrow('缺少聊天或学习附件');
+    expect(existsSync(outputPath)).toBe(false);
+  });
+
+  it('matches full backups against original, compressed, preview and trash blob references', async () => {
+    const env = await setupEnv();
+    const conn = new Connection(join(env.activeDir, 'databases', 'vfs.db'), {
+      label: 'vfs-attachments', profile: PROFILES.plain, mustExist: true,
+    });
+    const files = ['PDF', 'compressed', 'preview', 'trash', 'outside-files'];
+    const hashes = files.map(text => sha256(text));
+    const root = join(env.activeDir, 'vfs_blobs', 'v1');
+    mkdirSync(root, { recursive: true });
+    try {
+      conn.exec(`CREATE TABLE files(blob_hash TEXT, compressed_blob_hash TEXT, preview_json TEXT, deleted_at TEXT);
+        CREATE TABLE blobs(hash TEXT PRIMARY KEY, relative_path TEXT, size INTEGER, ref_count INTEGER);`);
+      conn.run('INSERT INTO files VALUES (?, ?, ?, NULL)', [hashes[0]!, hashes[1]!, JSON.stringify({ pages: [{ blobHash: hashes[2] }] })]);
+      conn.run("INSERT INTO files VALUES (?, NULL, NULL, '2026-01-01')", [hashes[3]!]);
+      for (const [i, text] of files.entries()) {
+        conn.run('INSERT INTO blobs VALUES (?, ?, ?, ?)', [hashes[i]!, `v1/${i}.bin`, Buffer.byteLength(text), i === 4 ? 1 : 0]);
+        if (i !== 2) writeFileSync(join(root, `${i}.bin`), text);
+      }
+    } finally { conn.close(); }
+    const full = () => createBackup({ ...env, ctx: env.host.ctx, baseDir: env.appRoot }, { includeAssets: true });
+    await expect(full()).rejects.toThrow('备份缺少 VFS 附件: vfs_blobs/v1/2.bin');
+    writeFileSync(join(root, '2.bin'), files[2]!);
+    writeFileSync(join(root, '3.bin'), 'TRASH');
+    await expect(full()).rejects.toThrow('备份 VFS 附件内容损坏: vfs_blobs/v1/3.bin');
+    writeFileSync(join(root, '3.bin'), files[3]!);
+    const snapshot = await full();
+    expect(snapshot.snapshot_kind).toBe('full');
+    expect(snapshot.assets?.total_files).toBe(files.length);
+    expect((await verifyWithAssets(env.host.ctx, env.backupRoot, snapshot)).isValid).toBe(true);
+  });
+
+  it('accepts only verified inline bytes and still requires an explicit disk attachment of the same hash', async () => {
+    const env = await setupEnv();
+    const path = join(env.activeDir, 'databases', 'vfs.db');
+    const bytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+    const hash = sha256(bytes);
+    const encoded = bytes.toString('base64');
+    const image = JSON.stringify({ type: 'image_answer', images: [{ id: 'att_legacy', hash }] });
+    const edit = (run: (db: Connection) => void) => {
+      const db = new Connection(path, { label: 'inline-answer', profile: PROFILES.plain, mustExist: true });
+      try { run(db); } finally { db.close(); }
+    };
+    edit(db => {
+      db.exec(`
+        CREATE TABLE blobs(hash TEXT PRIMARY KEY, relative_path TEXT, size INTEGER, ref_count INTEGER);
+        CREATE TABLE files(resource_id TEXT, content_hash TEXT, size INTEGER, blob_hash TEXT);
+        CREATE TABLE resources(id TEXT, data TEXT, storage_mode TEXT);
+        CREATE TABLE questions(user_answer TEXT);
+        CREATE TABLE answer_submissions(user_answer TEXT);
+        CREATE TABLE review_history(user_answer TEXT);
+      `);
+      db.run("INSERT INTO files VALUES ('r', ?, ?, NULL)", [hash, bytes.length]);
+      db.run("INSERT INTO resources VALUES ('r', ?, 'inline')", [encoded]);
+      db.run('INSERT INTO questions VALUES (?), (?)', ['{formula}', JSON.stringify({ hash: sha256('example') })]);
+      db.run('INSERT INTO answer_submissions VALUES (?)', [image]);
+      db.run('INSERT INTO review_history VALUES (?)', [image]);
+    });
+    const full = () => createBackup({ ...env, ctx: env.host.ctx, baseDir: env.appRoot }, { includeAssets: true });
+    const good = await full();
+    expect((await verifyWithAssets(env.host.ctx, env.backupRoot, good)).isValid).toBe(true);
+    const different = Buffer.from(bytes);
+    different[14] = 33;
+    edit(db => db.run('UPDATE resources SET data=?', [different.toString('base64')]));
+    await expect(full()).rejects.toThrow(`缺少附件元数据: ${hash}`);
+    edit(db => {
+      db.run('UPDATE resources SET data=?', [encoded]);
+      db.run("INSERT INTO files VALUES ('external', ?, ?, ?)", [hash, bytes.length, hash]);
+    });
+    await expect(full()).rejects.toThrow(`缺少附件元数据: ${hash}`);
+  });
+
+  it('refuses to call a snapshot complete when only nested study records refer to missing images', async () => {
+    const env = await setupEnv();
+    const conn = new Connection(join(env.activeDir, 'databases', 'vfs.db'), {
+      label: 'vfs-json-assets', profile: PROFILES.plain, mustExist: true,
+    });
+    const signatures = ['page', 'preview', 'sheet', 'question', 'material', 'source', 'answer', 'import'];
+    const hashes = signatures.map(value => sha256(value));
+    const root = join(env.activeDir, 'vfs_blobs', 'qbank');
+    mkdirSync(root, { recursive: true });
+    try {
+      conn.exec(`
+        CREATE TABLE blobs(hash TEXT PRIMARY KEY, relative_path TEXT, size INTEGER, ref_count INTEGER);
+        CREATE TABLE files(preview_json TEXT);
+        CREATE TABLE exam_sheets(preview_json TEXT);
+        CREATE TABLE questions(images_json TEXT);
+        CREATE TABLE qbank_materials(images_json TEXT);
+        CREATE TABLE qbank_sources(descriptor_json TEXT);
+        CREATE TABLE qbank_practice_attempts(document_json TEXT);
+        CREATE TABLE qbank_import_jobs(status TEXT, document_json TEXT, metadata_json TEXT);
+      `);
+      conn.run('INSERT INTO files VALUES (?)', [JSON.stringify({ pages: [{ blob_hash: hashes[0], compressed_blob_hash: hashes[1] }] })]);
+      conn.run('INSERT INTO exam_sheets VALUES (?)', [JSON.stringify({ pages: [{ blob_hash: hashes[2] }] })]);
+      conn.run('INSERT INTO questions VALUES (?)', [JSON.stringify([{ hash: hashes[3] }])]);
+      conn.run('INSERT INTO qbank_materials VALUES (?)', [JSON.stringify([{ hash: hashes[4] }])]);
+      conn.run('INSERT INTO qbank_sources VALUES (?)', [JSON.stringify({ pages: [{ blob_hash: hashes[5] }] })]);
+      conn.run('INSERT INTO qbank_practice_attempts VALUES (?)',
+        [JSON.stringify({ answers: { q1: JSON.stringify({ images: [{ hash: hashes[6] }] }) } })]);
+      conn.run("INSERT INTO qbank_import_jobs VALUES ('ready', '{}', ?)", [JSON.stringify({
+        blob_hash: hashes[7], content_hash: sha256('text-only source with no attachment'),
+      })]);
+      conn.run("INSERT INTO qbank_import_jobs VALUES ('completed', '{}', ?)", [JSON.stringify({ blob_hash: sha256('old job') })]);
+      conn.run('INSERT INTO exam_sheets VALUES (?)', [JSON.stringify({ pages: [{ original_image_path: 'https://example.test/image' }] })]);
+      for (const [i, text] of signatures.entries()) {
+        conn.run('INSERT INTO blobs VALUES (?, ?, ?, 0)', [hashes[i]!, `qbank/${i}.bin`, Buffer.byteLength(text)]);
+      }
+    } finally { conn.close(); }
+    const full = () => createBackup({ ...env, ctx: env.host.ctx, baseDir: env.appRoot }, { includeAssets: true });
+    const safety = await createBackup({ ...env, ctx: env.host.ctx, baseDir: env.appRoot },
+      { includeAssets: true, backupIdSuffix: 'pre_restore' });
+    expect(safety.snapshot_kind).toBe('partial_overlay');
+    for (const [i, text] of signatures.entries()) {
+      await expect(full()).rejects.toThrow(`备份缺少 VFS 附件: vfs_blobs/qbank/${i}.bin`);
+      writeFileSync(join(root, `${i}.bin`), text);
+    }
+    const complete = await full();
+    expect(complete.snapshot_kind).toBe('full');
+    expect(complete.assets?.total_files).toBe(signatures.length);
+  });
+
   it('backup_crypto_keys_excludes_codex_oauth_session', async () => {
     const env = await setupEnv();
     const secure = join(env.appRoot, '.secure');
@@ -529,6 +697,34 @@ describe('backup/mod.rs crypto restore', () => {
 });
 
 describe('backup/mod.rs list and cleanup', () => {
+  it('does not retire a safety copy or the last healthy recovery point behind a corrupt newer database', async () => {
+    const env = await setupEnv();
+    const create = (suffix: string) => createBackup(
+      { ctx: env.host.ctx, backupRoot: env.backupRoot, activeDir: env.activeDir, baseDir: env.appRoot },
+      { includeAssets: true, backupIdSuffix: suffix },
+    );
+    const safety = await create('pre_restore');
+    const healthy = await create('healthy');
+    const damaged = await create('corrupt');
+    const path = join(env.backupRoot, damaged.backup_id, 'vfs.db');
+    const bytes = readFileSync(path);
+    bytes[0] = bytes[0]! ^ 1;
+    writeFileSync(path, bytes);
+    const report = await env.host.invoke<{ databases_verified: { id: string; is_valid: boolean }[] }>(
+      'data_governance_verify_backup', { backupId: damaged.backup_id },
+    );
+    expect(report.databases_verified.filter(db => !db.is_valid).map(db => db.id)).toEqual(['vfs']);
+    expect(await env.host.ctx.backup.cleanupOldBackups(1)).toEqual([]);
+    expect(existsSync(join(env.backupRoot, safety.backup_id))).toBe(true);
+    expect((await verifyWithAssets(env.host.ctx, env.backupRoot, healthy)).isValid).toBe(true);
+
+    const replacement = await create('replacement');
+    const retired = await env.host.ctx.backup.cleanupOldBackups(1);
+    expect(retired.sort()).toEqual([healthy.backup_id, damaged.backup_id].sort());
+    expect((await verifyWithAssets(env.host.ctx, env.backupRoot, replacement)).isValid).toBe(true);
+    expect((await verifyWithAssets(env.host.ctx, env.backupRoot, safety)).isValid).toBe(true);
+  });
+
   it('test_list_and_cleanup_backups', async () => {
     const env = await setupEnv();
     for (let index = 0; index < 3; index += 1) {

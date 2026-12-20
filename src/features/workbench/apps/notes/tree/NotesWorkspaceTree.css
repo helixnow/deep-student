@@ -372,6 +372,12 @@
   }
 }
 
+.nwt-context-menu.app-menu-sub-content {
+  z-index: calc(var(--z-popover, 3100) + 1);
+  min-width: 180px;
+  max-width: calc(100vw - 16px);
+}
+
 .nwt-context-menu-item {
   width: 100%;
   height: 28px;
@@ -389,6 +395,7 @@
   transition: background-color var(--notes-hover-transition);
 }
 
+.nwt-context-menu-item[aria-expanded='true'],
 .nwt-context-menu-item:hover,
 .nwt-context-menu-item:focus-visible {
   background: var(--interactive-hover, hsl(var(--accent)));

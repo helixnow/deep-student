@@ -88,6 +88,27 @@ function success(request: PracticeGradingRequest): PracticeGradingResponse {
 }
 
 describe('qbank_practice.rs::run_grading_queue', () => {
+  it('keeps delayed grading on the frozen paper when a sync replaced the question', async () => {
+    const f = await fixture();
+    try {
+      const originalPrompt = '原来的论述题';
+      const { attempt, question } = await pendingAttempt(f, 'practice_edited', originalPrompt);
+      await runGradingQueue(f.host, {
+        grade: async request => {
+          f.db.run('UPDATE questions SET content = ?1 WHERE id = ?2', ['其他设备上的新题干', question.id]);
+          return success(request);
+        },
+      });
+      const saved = repo.loadAttempt(f.db, attempt.id)!;
+      expect(saved.results[0]).toMatchObject({ status: 'correct', score: 100, source_available: false });
+      expect(saved.questions[0]?.content).toBe(originalPrompt);
+      expect(f.db.pluck('SELECT is_correct FROM answer_submissions WHERE id = ?1',
+        [saved.results[0]!.submission_id!])).toBeNull();
+      expect(f.db.pluck('SELECT correct_count FROM questions WHERE id = ?1', [question.id])).toBe(0);
+      expect(f.masteryStates).toHaveLength(0);
+    } finally { await f.dispose(); }
+  });
+
   it('run_grading_queue_applies_verdict_and_marks_job_done_after_commit', async () => {
     const f = await fixture();
     try {

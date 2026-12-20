@@ -1778,10 +1778,11 @@ export async function importFromFile(file: File): Promise<MindMapDocument> {
         try {
           return await importFromMmapZip(bytes);
         } catch (mmapError) {
-          throw new Error(
+          throw new AggregateError(
+            [xmindError, mmapError],
             i18n.t('mindmap:import.unrecognizedZip', {
               defaultValue: '无法识别该压缩包为思维导图（非有效的 .xmind 或 .mmap 文件）',
-            }) + ` [${xmindError instanceof Error ? xmindError.message : String(xmindError)}; ${mmapError instanceof Error ? mmapError.message : String(mmapError)}]`,
+            }),
           );
         }
       }

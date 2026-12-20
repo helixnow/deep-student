@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { answerDeviceProbe } from './device-probe-fixture.ts';
 import type { BridgeTransport } from '../../electron/preload/bridge.ts';
 import type { InvokeMessage, MainToRenderer } from '../../electron/shell/bridge-messages.ts';
 
@@ -8,6 +9,7 @@ vi.mock('../../electron/preload/bridge.ts', () => ({
   installTauriBridge: (transport: BridgeTransport) => { bridge.transport = transport; },
 }));
 import { bootstrapWebClient } from '../client/bootstrap.ts';
+import { acceptBrowserDrop } from '../../src/shared/browserFileDrop.ts';
 
 class FakeSocket extends EventTarget {
   static readonly OPEN = 1;
@@ -16,7 +18,7 @@ class FakeSocket extends EventTarget {
   readyState = 0;
   sent: unknown[] = [];
   constructor(_url: string) { super(); FakeSocket.instances.push(this); }
-  send(data: unknown) { this.sent.push(data); }
+  send(data: unknown) { if (!answerDeviceProbe(this, data)) this.sent.push(data); }
   open() { this.readyState = 1; this.dispatchEvent(new Event('open')); }
   reply(message: MainToRenderer) {
     this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
@@ -31,7 +33,9 @@ const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve()
 let removeBootstrapListeners: () => void;
 let results: MainToRenderer[];
 let socket: FakeSocket;
+let receiverActive = false;
 let fetchMock: ReturnType<typeof vi.fn>;
+let launch: (params: { files: { name: string; getFile: () => Promise<File> }[] }) => void;
 
 beforeAll(async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -49,16 +53,23 @@ beforeAll(async () => {
   vi.stubGlobal('WebSocket', FakeSocket);
   fetchMock = vi.fn().mockResolvedValue({ status: 200 });
   vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('launchQueue', { setConsumer: (consumer: typeof launch) => { launch = consumer; } });
   const client = bootstrapWebClient();
   await flush();
   socket = FakeSocket.instances[0]!;
   socket.open();
   await client.connected;
   results = [];
-  bridge.transport!.subscribe((message) => results.push(message));
+  bridge.transport!.subscribe((message) => {
+    results.push(message);
+    if (receiverActive && message.type === 'emit-js' && message.event === 'tauri://drag-drop') {
+      acceptBrowserDrop();
+    }
+  });
 });
 
 beforeEach(() => {
+  receiverActive = false;
   results.length = 0;
   socket.sent.length = 0;
   fetchMock.mockReset().mockResolvedValue({ status: 200 });
@@ -137,6 +148,7 @@ it('does not deliver a slow drop to a different target mounted during upload', a
 });
 
 it('delivers a drop once to its surviving listener, excluding listeners mounted during upload', async () => {
+  receiverActive = true;
   socket.reply({ type: 'listen-js', event: 'tauri://drag-drop', eventId: 103,
     target: { kind: 'Any' }, handlerId: 203 });
   let finishUpload!: (value: unknown) => void;
@@ -175,6 +187,40 @@ it('starts one direct HTTP export only after a successful server-side copy', asy
   expect(anchor.getAttribute('href')).toBe('/api/files/export?exportId=export-1');
   expect(anchor.download).toBe('report.pdf');
   expect(fetchMock).toHaveBeenCalledTimes(1); // No fetch/blob/base64 round-trip for downloading.
+});
+
+it.each([
+  ['completed', true, 1],
+  ['completed', false, 0],
+  ['completed', undefined, 0],
+  ['failed', false, 0],
+  ['cancelled', false, 0],
+] as const)('settles a ZIP export once when a status read precedes a late event (%s, %s)', async (status, success, expected) => {
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  click.mockClear();
+  const jobId = `export-${status}-${success}`;
+  const path = `/exports/${jobId}.zip`;
+  fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({
+    path, exportId: jobId, fileName: 'backup.zip',
+  }) });
+  bridge.transport!.send(invoke('plugin:dialog|save', 70, { options: { defaultPath: 'backup.zip' } }));
+  await flush();
+  bridge.transport!.send(invoke('data_governance_backup_and_export_zip', 72, { outputPath: path }));
+  socket.reply({ type: 'result', callbackId: 72, otherId: 73,
+    body: { kind: 'json', data: JSON.stringify({ job_id: jobId }) } });
+  expect(click).not.toHaveBeenCalled();
+  const payload = JSON.stringify({ job_id: jobId, status, result: { success } });
+  bridge.transport!.send(invoke('data_governance_get_backup_job', 74, { jobId }));
+  socket.reply({ type: 'result', callbackId: 74, otherId: 75, body: { kind: 'json', data: payload } });
+  expect(click).toHaveBeenCalledTimes(expected);
+  socket.reply({ type: 'emit-js', event: 'backup-job-progress', ids: [], payload });
+  expect(click).toHaveBeenCalledTimes(expected);
+  if (expected) {
+    const anchor = click.mock.instances[0] as unknown as HTMLAnchorElement;
+    expect(anchor.getAttribute('href')).toBe(`/api/files/export?exportId=${jobId}`);
+    expect(anchor.download).toBe('backup.zip');
+  }
+  click.mockRestore();
 });
 
 it('triggers browser export download when export_diagnostics_bundle succeeds with nested options.destination', async () => {
@@ -219,4 +265,65 @@ it('triggers browser export download when export_diagnostics_bundle succeeds wit
   const anchor = click.mock.instances[0] as unknown as HTMLAnchorElement;
   expect(anchor.getAttribute('href')).toBe('/api/files/export?exportId=export-diag-1');
   expect(anchor.download).toBe('Deep-Student-Diagnostics.zip');
+});
+
+it('does not report delivery if a surviving listener only observes metadata', async () => {
+  socket.reply({ type: 'listen-js', event: 'tauri://drag-drop', eventId: 107,
+    target: { kind: 'Any' }, handlerId: 207 });
+  fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ path: '/stage/unsent.txt' }) });
+  const drop = new Event('drop', { cancelable: true });
+  Object.defineProperties(drop, { dataTransfer: { value: { files: [new File(['a'], 'unsent.txt')] } },
+    clientX: { value: 21 }, clientY: { value: 30 } });
+  window.dispatchEvent(drop);
+  await flush();
+  const panel = document.querySelector('.ds-webui-transfer')!;
+  expect(panel.querySelector('li')?.textContent).toMatch(/未交接|Not sent/);
+  expect(panel.querySelector<HTMLButtonElement>('button:last-child')!.hidden).toBe(true);
+  bridge.transport!.send(invoke('plugin:event|unlisten', 70, { event: 'tauri://drag-drop', eventId: 107 }));
+});
+
+it('hands off successful files once and retries only failed uploads', async () => {
+  receiverActive = true;
+  socket.reply({ type: 'listen-js', event: 'tauri://drag-drop', eventId: 104,
+    target: { kind: 'Any' }, handlerId: 204 });
+  fetchMock
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ path: '/stage/one.pdf' }) })
+    .mockResolvedValueOnce({ ok: false, status: 503, text: async () => 'busy' })
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ path: '/stage/two.pdf' }) });
+  const drop = new Event('drop', { cancelable: true });
+  const files = [new File(['1'], 'one.pdf'), new File(['2'], 'two.pdf')];
+  Object.defineProperties(drop, { dataTransfer: { value: { files } }, clientX: { value: 21 }, clientY: { value: 30 } });
+  window.dispatchEvent(drop);
+  await flush();
+  const panel = document.querySelector('.ds-webui-transfer')!;
+  const handoffs = () => results.flatMap((message) =>
+    message.type === 'emit-js' && message.event === 'tauri://drag-drop' ? [JSON.parse(message.payload).paths] : []);
+  expect(handoffs()).toEqual([['/stage/one.pdf']]);
+  expect(panel.querySelector('[data-failed]')?.parentElement?.textContent).toContain('two.pdf');
+  const retry = panel.querySelector<HTMLButtonElement>('button:last-child')!;
+  retry.click();
+  retry.click();
+  await flush();
+  expect(handoffs()).toEqual([['/stage/one.pdf'], ['/stage/two.pdf']]);
+  expect(fetchMock.mock.calls.map(([, init]) => init.body.name)).toEqual(['one.pdf', 'two.pdf', 'two.pdf']);
+  expect(retry.hidden).toBe(true);
+});
+
+it('retains a failed PWA handle for retry without reading the successful file twice', async () => {
+  receiverActive = true;
+  socket.reply({ type: 'listen-js', event: 'tauri://drag-drop', eventId: 105,
+    target: { kind: 'Any' }, handlerId: 205 });
+  const getFile = vi.fn().mockResolvedValue(new File(['a'], 'a.pdf'));
+  const failed = vi.fn().mockRejectedValueOnce(new Error('cannot read')).mockResolvedValue(new File(['b'], 'b.pdf'));
+  fetchMock.mockImplementation(async (_url, init) => ({ ok: true, json: async () => ({ path: '/stage/' + init.body.name }) }));
+  launch({ files: [{ name: 'a.pdf', getFile }, { name: 'b.pdf', getFile: failed }] });
+  await flush();
+  const panel = document.querySelector('.ds-webui-transfer')!;
+  expect(panel.querySelector('[data-failed]')?.parentElement?.textContent).toContain('b.pdf');
+  panel.querySelector<HTMLButtonElement>('button:last-child')!.click();
+  await flush();
+  expect(getFile).toHaveBeenCalledTimes(1);
+  expect(failed).toHaveBeenCalledTimes(2);
+  expect(results.flatMap((message) => message.type === 'emit-js' && message.event === 'tauri://drag-drop'
+    ? JSON.parse(message.payload).paths : [])).toEqual(['/stage/a.pdf', '/stage/b.pdf']);
 });

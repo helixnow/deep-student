@@ -30,7 +30,7 @@ import { getCanvasNoteIdFromModeState } from '@/features/chat/adapters/tauri/req
 import {
   getLastRegisteredNoteId,
   subscribeLastRegisteredNoteId,
-} from '@/features/notes';
+} from '@/shared/notes/aiEditControlRegistry';
 import {
   getWorkspaceActiveResource,
   resolveActiveOrLastCanvasNoteId,
@@ -57,7 +57,7 @@ registerArtifactRenderer('generative-ui', function GenerativeUIPinnedArtifactRen
   } catch {
     resolvedIntent = content;
   }
-  return <GenerativeUIRenderer intent={resolvedIntent} isStreaming={false} showChrome={false} />;
+  return <GenerativeUIRenderer intent={resolvedIntent} isStreaming={false} showChrome={false} groupAdjacentStats />;
 });
 
 function readIntentQuestion(intent: unknown): string | undefined {

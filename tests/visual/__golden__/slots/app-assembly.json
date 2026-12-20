@@ -14468,33 +14468,9 @@
       "cardinality": "keyed",
       "entries": [
         {
-          "id": "todo_list",
-          "key": "todo_list",
-          "order": 0,
-          "owner": "dstu.ui.chat",
-          "origin": "builtin",
-          "value": {
-            "component": "<anonymous>",
-            "onAbort": "keep-content",
-            "type": "todo_list"
-          }
-        },
-        {
-          "id": "anki_cards",
-          "key": "anki_cards",
-          "order": 1,
-          "owner": "dstu.ui.chat",
-          "origin": "builtin",
-          "value": {
-            "component": "<anonymous>",
-            "onAbort": "keep-content",
-            "type": "anki_cards"
-          }
-        },
-        {
           "id": "thinking",
           "key": "thinking",
-          "order": 2,
+          "order": 0,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
@@ -14506,7 +14482,7 @@
         {
           "id": "content",
           "key": "content",
-          "order": 3,
+          "order": 1,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
@@ -14518,7 +14494,7 @@
         {
           "id": "generic",
           "key": "generic",
-          "order": 4,
+          "order": 2,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
@@ -14528,9 +14504,21 @@
           }
         },
         {
+          "id": "todo_list",
+          "key": "todo_list",
+          "order": 3,
+          "owner": "dstu.ui.chat",
+          "origin": "builtin",
+          "value": {
+            "component": "<anonymous>",
+            "onAbort": "keep-content",
+            "type": "todo_list"
+          }
+        },
+        {
           "id": "paper_save",
           "key": "paper_save",
-          "order": 5,
+          "order": 4,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
@@ -14542,7 +14530,7 @@
         {
           "id": "mcp_tool",
           "key": "mcp_tool",
-          "order": 6,
+          "order": 5,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
@@ -14554,7 +14542,7 @@
         {
           "id": "image_gen",
           "key": "image_gen",
-          "order": 7,
+          "order": 6,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
@@ -14566,7 +14554,7 @@
         {
           "id": "tool_limit",
           "key": "tool_limit",
-          "order": 8,
+          "order": 7,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
@@ -14578,7 +14566,7 @@
         {
           "id": "workspace_injection",
           "key": "workspace_injection",
-          "order": 9,
+          "order": 8,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
@@ -14590,7 +14578,7 @@
         {
           "id": "workspace_status",
           "key": "workspace_status",
-          "order": 10,
+          "order": 9,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
@@ -14602,7 +14590,7 @@
         {
           "id": "qbank_questions",
           "key": "qbank_questions",
-          "order": 11,
+          "order": 10,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
@@ -14614,13 +14602,25 @@
         {
           "id": "workspace_send",
           "key": "workspace_send",
-          "order": 12,
+          "order": 11,
           "owner": "dstu.ui.chat",
           "origin": "builtin",
           "value": {
             "component": "<anonymous>",
             "onAbort": "mark-error",
             "type": "workspace_send"
+          }
+        },
+        {
+          "id": "anki_cards",
+          "key": "anki_cards",
+          "order": 12,
+          "owner": "dstu.ui.chat",
+          "origin": "builtin",
+          "value": {
+            "component": "<anonymous>",
+            "onAbort": "keep-content",
+            "type": "anki_cards"
           }
         },
         {

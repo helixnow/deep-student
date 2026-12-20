@@ -32,11 +32,33 @@ import {
 
 import {
   CLOUD_ENCRYPTION_PASSWORD_MIN_CHARS,
+  formatFriendlySyncError,
+  localizeBackendErrorText,
   localizeCloudStorageError,
 } from '@/features/settings/components/data-governance/localizeCloudError';
 
 const t = (key: string, options?: Record<string, unknown>) =>
   options?.min != null ? `${key}:${options.min}` : key;
+
+describe('schema mismatch from current and released hosts', () => {
+  const older = 'mistakes (local=20261201, cloud=20261219)：本端数据库版本过旧，请升级当前客户端后再同步；已阻止上传以避免降级云端数据';
+  const newer = 'vfs (local=20261202, cloud=20261107)：云端数据库版本过旧';
+  it.each([
+    ['同步 schema 预检失败: Schema mismatch: ' + older, 'schema_local_older'],
+    ['下载同步失败: [E_SYNC_SCHEMA_REMOTE_OLDER] Schema mismatch: ' + newer, 'schema_remote_older'],
+    ['导入文件的数据库版本不兼容: [E_SYNC_SCHEMA_MIXED] Schema mismatch: ' + older + '；' + newer, 'schema_mixed'],
+  ])('identifies the older database without claiming an upload was attempted (%s)', (raw, key) => {
+    for (const message of [formatFriendlySyncError(raw, t, 'en-US'), localizeCloudStorageError(raw, t, 'en-US')]) {
+      expect(message).toContain('data:governance.' + key);
+      expect(message).toContain('this device 2026');
+      expect(message).toContain('source 2026');
+      expect(message).not.toMatch(/上传|下载|兼容|升级|Schema mismatch/);
+    }
+    expect(localizeBackendErrorText(raw, 'en-US')).not.toMatch(/上传|下载|兼容|升级|Schema mismatch/);
+    expect(localizeBackendErrorText(raw, 'en-US')).not.toMatch(/\p{Script=Han}/u);
+    expect(formatFriendlySyncError(raw, t, 'zh-CN')).toContain('本机 2026');
+  });
+});
 
 describe('短密码 / stored-password 稳定 code 跨层契约', () => {
   it('Host 与前端使用同一对 code', () => {
@@ -50,6 +72,45 @@ describe('短密码 / stored-password 稳定 code 跨层契约', () => {
 });
 
 describe('localizeCloudStorageError', () => {
+  it.each([
+    ['E_SYNC_PENDING_OTHER_ROOT', 'data:governance.pending_other_root'],
+    ['E_SYNC_UPLOAD_DELETE_CONFLICT', 'data:governance.upload_delete_conflict'],
+    ['E_SYNC_CONFLICT_CHANGED', 'data:governance.conflict_changed'],
+    ['E_SYNC_SCHEMA_LOCAL_OLDER', 'data:governance.schema_local_older'],
+    ['E_SYNC_SCHEMA_REMOTE_OLDER', 'data:governance.schema_remote_older'],
+    ['E_SYNC_SCHEMA_MIXED', 'data:governance.schema_mixed'],
+    ['E_SYNC_OFFLINE_ATTACHMENTS_REQUIRED', 'data:governance.offline_attachments_required'],
+    ['E_SYNC_PROFILE_REFRESH', 'data:governance.profile_refresh'],
+    ['E_SYNC_PENDING_RECORD_DECISION', 'data:governance.pending_record_decision'],
+    ['E_SYNC_CHAT_RESTORE_PENDING', 'data:governance.chat_restore_pending'],
+    ['E_SYNC_CHAT_RESTORE_HISTORY_UNAVAILABLE', 'data:governance.chat_restore_history_unavailable'],
+    ['E_SYNC_CASCADE_DELETE_CONFLICT', 'data:governance.cascade_delete_conflict'],
+    ['E_SYNC_IMPORT_DELETE_CONFLICT', 'data:governance.import_delete_conflict'],
+    ['E_SYNC_IMPORT_MISSING_PARENT', 'data:governance.import_missing_parent'],
+    ['E_VERIFIED_PUBLISH_UNCONFIRMED', 'cloudStorage:errors.publishUnconfirmed'],
+    ['E_VERIFIED_PUBLISH_CONFLICT', 'cloudStorage:errors.publishConflict'],
+    ['E_CLOUD_MANIFEST_CONFLICT', 'cloudStorage:errors.conflictingManifest'],
+    ['E_CLOUD_VERSION_STILL_REFERENCED', 'cloudStorage:errors.versionStillReferenced'],
+    ['E_CLOUD_LEGACY_VERSION_READ_ONLY', 'cloudStorage:errors.legacyVersionReadOnly'],
+    ['E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE', 'cloudStorage:errors.publicationIncomplete'],
+    ['E_CLOUD_CONFIG_RESTORE_BUSY', 'cloudStorage:errors.configRestoreBusy'],
+    ['E_CLOUD_CONFIG_STORAGE', 'cloudStorage:errors.configStorage'],
+    ['E_SYNC_FILE_HISTORY_REQUIRED', 'data:governance.file_history_required'],
+    ['E_SYNC_FILE_PURGE_DECISION_REQUIRED', 'data:governance.file_purge_decision_required'],
+    ['E_CLOUD_ENCRYPTION_ACCOUNT_REQUIRED', 'cloudStorage:errors.encryptionAccountRequired'],
+    ['E_CLOUD_CONFIG_TARGET_CHANGED', 'cloudStorage:errors.targetChanged'],
+  ])('gives the same guidance for sync messages and structured IPC errors with %s', (code, key) => {
+    expect(formatFriendlySyncError(`[scripts] [${code}] additional details`, t, 'en-US')).toBe(key);
+    expect(localizeCloudStorageError({ error_type: 'Conflict', details: { code } }, t)).toBe(key);
+  });
+
+  it.each(['S3', 'WebDAV'])('retains the byte offset and retry advice for interrupted %s downloads', provider => {
+    const message = `${provider} 下载在 654881/18874779 字节处中断（已写入的断点保留，可重试续传）`;
+    expect(localizeBackendErrorText(message, 'en-US')).toBe(
+      `${provider} download interrupted after 654881 of 18874779 bytes. Retry to resume from the saved data.`
+    );
+    expect(localizeBackendErrorText(message, 'zh-CN')).toBe(message);
+  });
   it('maps short-password Chinese diagnostics from cloud and ZIP parsers', () => {
     expect(
       localizeCloudStorageError(new Error('云端端到端加密密码至少需要 8 个字符'), t),

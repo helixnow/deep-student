@@ -97,16 +97,15 @@
 }
 
 .outline-drag-count-badge {
-  position: absolute;
-  top: -8px;
-  right: -8px;
+  flex-shrink: 0;
+  white-space: nowrap;
   min-width: 20px;
   height: 20px;
   padding: 0 6px;
   border-radius: 999px;
   background: hsl(var(--primary));
   color: hsl(var(--primary-foreground));
-  font-size: 11px;
+  font-size: var(--font-size-xs, 11px);
   font-weight: 600;
   display: inline-flex;
   align-items: center;
@@ -179,7 +178,7 @@
   margin-left: 2px;
   padding: 1px 6px;
   border-radius: var(--mm-radius-pill, 999px);
-  font-size: 11px;
+  font-size: var(--font-size-xs, 11px);
   font-weight: 500;
   line-height: 1.2;
   color: var(--mm-text-muted);
@@ -329,7 +328,7 @@
   border: none;
   outline: none;
   padding: 0 0 4px 6px;
-  font-size: 13px;
+  font-size: var(--font-size-ui, 13px);
   line-height: 1.5;
   color: var(--mm-text-secondary);
   resize: none;
@@ -432,6 +431,21 @@
   opacity: 0.95;
 }
 
+.drag-overlay-item.outline-drag-preview {
+  width: fit-content;
+  max-width: min(300px, 75vw);
+  padding: 6px 10px;
+  font-size: var(--font-size-ui, 13px);
+  line-height: 20px;
+  pointer-events: none;
+  transform: translate(12px, 18px);
+}
+
+.outline-node-row.drop-inside {
+  background: color-mix(in srgb, var(--mm-primary) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mm-primary) 42%, transparent);
+}
+
 .outline-node-row.search-match {
   background-color: hsl(var(--warning) / 20%);
 }
@@ -461,7 +475,7 @@
   border-radius: var(--mm-radius-popup, 8px);
   color: var(--mm-text-muted);
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--font-size-ui, 13px);
   line-height: 1.4;
   text-align: center;
   transition:

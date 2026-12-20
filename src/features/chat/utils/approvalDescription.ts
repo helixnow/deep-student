@@ -47,6 +47,30 @@ function shortToolName(toolName: string): string {
   return toolName.replace(/^builtin[-:]/, '');
 }
 
+/** The label describes the one-shot action. Authorization still belongs to the host. */
+export function destructiveApprovalLabel(toolName: string): string | undefined {
+  switch (shortToolName(toolName)) {
+    case 'workspace_file_delete':
+    case 'file_delete':
+      return 'approval.deleteFile';
+    case 'dstu_purge':
+      return 'approval.permanentlyDelete';
+    case 'dstu_delete':
+    case 'note_delete':
+    case 'user_todo_delete_item':
+    case 'user_todo_delete_list':
+      return 'approval.moveToTrash';
+    case 'skill_remove':
+    case 'mcp_server_remove':
+    case 'custom_agent_remove':
+    case 'qbank_delete_questions':
+    case 'automation_delete':
+    case 'review_delete':
+    case 'mindmap_delete':
+      return 'approval.confirmDelete';
+  }
+}
+
 function translated(
   t: TFunction,
   key: string,
@@ -70,22 +94,37 @@ export function getLocalizedApprovalDescription(
   fallback: string,
   t: TFunction,
   desktopLabels?: { window: string; control: string },
+  displayToolName?: string,
 ): string {
   const tool = shortToolName(toolName);
   const value = (key: string, params: Record<string, unknown> = {}) =>
     translated(t, key, params, fallback);
-
-  if (
-    ['execute_command', 'bash', 'shell', 'shell_execute', 'local_shell_execute', 'local_shell_preflight']
-      .includes(tool)
-  ) {
-    return value('shell', { command: stringArg(args, 'command') ?? '…' });
+  const generic = () => translated(
+    t,
+    Object.keys(args).length ? 'generic' : 'genericNoArgs',
+    { tool: displayToolName || tool },
+    displayToolName || tool,
+  );
+  const path = stringArg(args, 'path', 'file_path', 'filepath');
+  const noteId = stringArg(args, 'note_id', 'noteId');
+  const command = stringArg(args, 'command');
+  // The host also scopes external MCP aliases with a command argument as shell tools.
+  if ((toolName.startsWith('mcp_') || toolName.startsWith('mcp.tools.')) && command) {
+    return value('externalCommand', { tool: displayToolName || toolName, command });
   }
 
   switch (tool) {
+    case 'execute_command':
+    case 'bash':
+    case 'shell':
+    case 'shell_execute':
+    case 'local_shell_execute':
+      return command ? value('shell', { command }) : generic();
+    case 'local_shell_preflight':
+      return command ? value('shellPreflight', { command }) : generic();
     case 'desktop_act': {
       const kind = stringArg(args, 'kind');
-      if (!kind || !['activate', 'press', 'setValue', 'click', 'doubleClick', 'rightClick', 'drag', 'scroll', 'type', 'key'].includes(kind)) return fallback;
+      if (!kind || !['activate', 'press', 'setValue', 'click', 'doubleClick', 'rightClick', 'drag', 'scroll', 'type', 'key'].includes(kind)) return generic();
       return value('desktop.' + kind, {
         target: desktopLabels?.window || stringArg(args, 'target'),
         control: desktopLabels?.control || numberArg(args, 'control'), text: args.text,
@@ -101,14 +140,55 @@ export function getLocalizedApprovalDescription(
       };
       return value(baseUrl ? 'modelProfileAddWithBaseUrl' : 'modelProfileAdd', params);
     }
+    case 'note_create':
+      return stringArg(args, 'title') ? value('noteCreate', { title: args.title }) : generic();
+    case 'note_read':
+      return noteId ? value('noteRead', { noteId }) : value('noteReadCurrent');
+    case 'note_append':
+      return noteId ? value('noteAppend', { noteId }) : value('noteAppendCurrent');
     case 'note_set':
-      return value('noteSet', { noteId: stringArg(args, 'noteId', 'note_id') ?? '?' });
+      return noteId ? value('noteSet', { noteId }) : generic();
     case 'note_replace':
-      return value('noteReplace', { search: stringArg(args, 'search') ?? '…' });
+      return noteId ? value(args.replace_all ? 'noteReplaceAll' : 'noteReplace', { noteId }) : generic();
+    case 'note_delete':
+      return noteId ? value('noteDelete', { noteId }) : generic();
+    case 'workspace_file_read':
+    case 'file_read':
+      return path ? value('fileRead', { path }) : generic();
+    case 'workspace_file_create':
+    case 'file_create':
+      return path ? value('fileCreate', { path }) : generic();
+    case 'workspace_file_write':
+      return path ? value(stringArg(args, 'expected_current_hash') ? 'fileOverwrite' : 'fileCreate', { path }) : generic();
     case 'file_write':
-      return value('fileWrite', { path: stringArg(args, 'path') ?? '?' });
+      return path ? value('fileWrite', { path }) : generic();
+    case 'workspace_file_patch':
+    case 'workspace_file_edit':
+    case 'file_patch':
+    case 'file_edit':
+      return path ? value('fileEdit', { path }) : generic();
+    case 'workspace_file_append':
+    case 'file_append':
+      return path ? value('fileAppend', { path }) : generic();
+    case 'workspace_file_move':
+    case 'file_move': {
+      const source = stringArg(args, 'source_path', 'sourcePath');
+      const destination = stringArg(args, 'destination_path', 'destinationPath');
+      return source && destination ? value('fileMove', { source, destination }) : generic();
+    }
+    case 'workspace_file_delete':
+    case 'file_delete':
+      return path ? value('fileDelete', { path }) : generic();
+    case 'workspace_change_revert': {
+      const receipt = args.receipt as ApprovalArguments | undefined;
+      const changeSet = args.change_set as ApprovalArguments | undefined;
+      const relativePath = receipt && stringArg(receipt, 'relative_path');
+      if (relativePath) return value('fileRevert', { path: relativePath });
+      const changes = changeSet?.changes;
+      return Array.isArray(changes) ? value('filesRevert', { count: changes.length }) : generic();
+    }
     case 'workspace_artifact_write':
-      return value('artifactWrite', { path: stringArg(args, 'path') ?? '?' });
+      return path ? value('artifactWrite', { path }) : generic();
     case 'file_manager_commit':
       return value('fileManagerCommit', {
         root: stringArg(args, 'root_id', 'rootId') ?? 'workspace',
@@ -123,8 +203,53 @@ export function getLocalizedApprovalDescription(
         path: stringArg(receiptArgs, 'originalPath', 'original_path') ?? '?',
       });
     }
-    case 'file_delete':
-      return value('fileDelete', { path: stringArg(args, 'path') ?? '?' });
+    case 'dstu_move': {
+      const source = stringArg(args, 'src');
+      const destination = stringArg(args, 'dst');
+      return source && destination ? value('resourceMove', { source, destination }) : generic();
+    }
+    case 'dstu_rename':
+      return path && stringArg(args, 'new_name') ? value('resourceRename', { path, name: args.new_name }) : generic();
+    case 'dstu_delete':
+      return path ? value('resourceTrash', { path }) : generic();
+    case 'dstu_restore':
+      return path ? value('resourceRestore', { path }) : generic();
+    case 'dstu_purge':
+      return path ? value('resourcePurge', { path }) : generic();
+    case 'mindmap_edit_nodes':
+      return stringArg(args, 'mindmap_id') ? value('mindmapEdit', { id: args.mindmap_id }) : generic();
+    case 'mindmap_delete':
+      return stringArg(args, 'mindmap_id') ? value('mindmapDelete', { id: args.mindmap_id }) : generic();
+    case 'user_todo_delete_list':
+      return stringArg(args, 'list_id') ? value('deleteTodoList', { id: args.list_id }) : generic();
+    case 'user_todo_delete_item':
+      return stringArg(args, 'item_id') ? value('deleteTodoItem', { id: args.item_id }) : generic();
+    case 'review_delete':
+      return stringArg(args, 'plan_id') ? value('deleteReview', { id: args.plan_id }) : generic();
+    case 'qbank_delete_questions':
+      return Array.isArray(args.question_ids) ? value('deleteQuestions', { count: args.question_ids.length }) : generic();
+    case 'automation_delete':
+      return stringArg(args, 'id') ? value('deleteAutomation', { id: args.id }) : generic();
+    case 'chatanki_update_library_card':
+      return stringArg(args, 'cardId') ? value('updateCard', { id: args.cardId }) : generic();
+    case 'backup_create':
+      return value('backupCreate');
+    case 'sync_run':
+      if (args.direction === 'upload') return value('syncUpload');
+      if (args.direction === 'download') return value('syncDownload');
+      return args.direction === 'bidirectional' ? value('syncBoth') : generic();
+    case 'workbench_close_window':
+      return stringArg(args, 'windowId') ? value('closeWindow', { id: args.windowId }) : generic();
+    case 'workbench_undo':
+      return value('workbenchUndo');
+    case 'browser_batch': {
+      const steps = Array.isArray(args.actions) ? args.actions : args.steps;
+      return Array.isArray(steps) ? value('browserBatch', { count: steps.length }) : generic();
+    }
+    case 'browser_save_page':
+      return value('browserSavePage');
+    case 'browser_import_download':
+      return value('browserImportDownload');
     case 'browser_open':
       return value('browserOpen', { url: stringArg(args, 'url') ?? '?' });
     case 'browser_navigate':
@@ -257,6 +382,10 @@ export function getLocalizedApprovalDescription(
         file: stringArg(handle, 'displayName', 'display_name', 'relativePath', 'relative_path') ?? '?',
       });
     }
+    case 'skill_install':
+      return stringArg(args, 'skill_id') ? value('skillInstall', { skillId: args.skill_id }) : generic();
+    case 'skill_workshop_apply':
+      return stringArg(args, 'skill_id') ? value('skillWorkshopApply', { skillId: args.skill_id }) : generic();
     case 'skill_set_enabled': {
       const enabled = args.enabled === true;
       return value(enabled ? 'skillEnable' : 'skillDisable', {
@@ -327,9 +456,7 @@ export function getLocalizedApprovalDescription(
         title,
       });
     }
-    default: {
-      const cleanTool = toolName.replace(/^(builtin|mcp|tools)[-:.\s]+/i, '');
-      return value('generic', { tool: cleanTool || toolName });
-    }
+    default:
+      return generic();
   }
 }

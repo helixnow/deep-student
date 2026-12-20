@@ -110,6 +110,19 @@ describe('deriveArtifactFromBlock', () => {
     expect(entry!.title).toContain('2');
   });
 
+  it('区分同一会话的两组同数量闪卡，保留生成器写入的牌组名', () => {
+    const groups = ['图书质检 · 漏检率', '图书质检 · 未标记组', 'Default'].map((deck_name) => {
+      const block = makeBlock({
+        type: 'anki_cards',
+        toolOutput: { options: { deck_name }, cards: [{ id: 'c1' }, { id: 'c2' }] },
+      });
+      return deriveArtifactFromBlock(block, makeState([block], []));
+    });
+    expect(groups[0]).toMatchObject({ title: '图书质检 · 漏检率', cardCount: 2 });
+    expect(groups[1]).toMatchObject({ title: '图书质检 · 未标记组', cardCount: 2 });
+    expect(groups[2]?.title).toContain('2');
+  });
+
   it('note_create 工具块 → note 产物（targetId=noteId）', () => {
     const block = makeBlock({
       toolName: 'builtin-note_create',

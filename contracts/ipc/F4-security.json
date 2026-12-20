@@ -219,6 +219,14 @@
             "x-option": "null"
           },
           "optional": true
+        },
+        {
+          "key": "expected",
+          "rustName": "expected",
+          "schema": {
+            "$ref": "#/$defs/CloudConfigExpectation"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -247,7 +255,16 @@
         "fn": "cloud_config_ssot_clear"
       },
       "async": true,
-      "args": [],
+      "args": [
+        {
+          "key": "expected",
+          "rustName": "expected",
+          "schema": {
+            "$ref": "#/$defs/CloudConfigExpectation"
+          },
+          "optional": true
+        }
+      ],
       "injected": [
         {
           "kind": "app-handle"
@@ -306,6 +323,14 @@
             "$ref": "_shared.json#/$defs/SafeCloudStorageConfig__De"
           },
           "optional": false
+        },
+        {
+          "key": "expected",
+          "rustName": "expected",
+          "schema": {
+            "$ref": "#/$defs/CloudConfigExpectation"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -939,7 +964,16 @@
         "fn": "secure_clear_cloud_encryption_password"
       },
       "async": false,
-      "args": [],
+      "args": [
+        {
+          "key": "expected",
+          "rustName": "expected",
+          "schema": {
+            "$ref": "#/$defs/CloudConfigExpectation"
+          },
+          "optional": true
+        }
+      ],
       "injected": [
         {
           "kind": "app-handle"
@@ -985,7 +1019,16 @@
         "fn": "secure_get_cloud_credentials"
       },
       "async": false,
-      "args": [],
+      "args": [
+        {
+          "key": "includeGeneration",
+          "rustName": "include_generation",
+          "schema": {
+            "type": "boolean"
+          },
+          "optional": true
+        }
+      ],
       "injected": [
         {
           "kind": "app-handle"
@@ -1656,6 +1699,25 @@
       "x-also-accepts": "externally tagged map form {\"<Variant>\": null}",
       "x-rust": "dstu_sync::data_governance::backup::BackupTier"
     },
+    "CloudConfigExpectation": {
+      "type": "object",
+      "properties": {
+        "interrupted": {
+          "type": "boolean",
+          "x-option": "omit"
+        },
+        "config": {
+          "$ref": "_shared.json#/$defs/SafeCloudStorageConfig__De"
+        },
+        "generation": {
+          "type": "integer",
+          "x-int": "u64",
+          "minimum": 0,
+          "x-option": "omit"
+        }
+      },
+      "additionalProperties": false
+    },
     "CloudConfigPublishResponse": {
       "type": "object",
       "properties": {
@@ -1743,6 +1805,12 @@
     "CloudStorageCredentialStatus": {
       "type": "object",
       "properties": {
+        "generation": {
+          "type": "integer",
+          "x-int": "u64",
+          "minimum": 0,
+          "x-option": "omit"
+        },
         "webdavPasswordConfigured": {
           "type": "boolean"
         },

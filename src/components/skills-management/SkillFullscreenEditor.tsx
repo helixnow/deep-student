@@ -21,12 +21,13 @@ import TagInput from '../ui/shad/TagInput';
 import { CustomScrollArea } from '../custom-scroll-area';
 import { Trash, X } from '@phosphor-icons/react';
 import { HorizontalResizable } from '../shared/Resizable';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { cn } from '@/lib/utils';
-import { unifiedConfirm } from '@/utils/unifiedDialogs';
 import { showGlobalNotification } from '../UnifiedNotification';
-import type { SkillDefinition, SkillLocation, SkillType, ToolSchema } from '@/features/chat/skills/types';
-import { SKILL_DEFAULT_PRIORITY } from '@/features/chat/skills/types';
+import type { SkillDefinition, SkillLocation } from '@/features/chat/skills/types';
+import {
+  normalizeSkillIdList, SkillDiscardDialog, useSkillEditorDraft, useSkillEditorPosition, type SkillEditorDraftProps, type SkillFormData,
+} from './skillEditorDraft';
+export type { SkillFormData } from './skillEditorDraft';
 import { EmbeddedToolsEditor } from './EmbeddedToolsEditor';
 import { CodeMirrorScrollOverlay } from './CodeMirrorScrollOverlay';
 import { SkillPackageSummary } from './SkillPackageSummary';
@@ -36,23 +37,7 @@ import './SkillFullscreenEditor.css';
 // 类型定义
 // ============================================================================
 
-export interface SkillFormData {
-  id: string;
-  name: string;
-  description: string;
-  version?: string;
-  author?: string;
-  priority: number;
-  disableAutoInvoke: boolean;
-  skillType: SkillType;
-  relatedSkills?: string[];
-  dependencies?: string[];
-  allowedTools?: string[];
-  content: string;
-  embeddedTools?: ToolSchema[];
-}
-
-export interface SkillFullscreenEditorProps {
+export interface SkillFullscreenEditorProps extends SkillEditorDraftProps {
   /** 是否打开 */
   open: boolean;
   /** 关闭回调 */
@@ -83,26 +68,6 @@ interface ValidationErrors {
 // ============================================================================
 // 验证函数
 // ============================================================================
-
-function normalizeSkillIdList(ids?: string[]): string[] {
-  const next: string[] = [];
-  for (const id of ids ?? []) {
-    const normalized = id.trim();
-    if (!normalized) continue;
-    if (!next.includes(normalized)) {
-      next.push(normalized);
-    }
-  }
-  return next;
-}
-
-function serializeFormData(data: SkillFormData): string {
-  return JSON.stringify({
-    ...data,
-    relatedSkills: normalizeSkillIdList(data.relatedSkills),
-    dependencies: normalizeSkillIdList(data.dependencies),
-  });
-}
 
 function validateForm(
   data: SkillFormData,
@@ -164,6 +129,9 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
   originRect,
   theme = 'dark',
   requestCloseRef,
+  draftRef,
+  positionRef,
+  onDirtyChange,
 }) => {
   const { t } = useTranslation(['skills', 'common']);
   const isEdit = Boolean(skill);
@@ -173,29 +141,15 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
   const contentTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   // 表单状态
-  const [formData, setFormData] = useState<SkillFormData>(() => ({
-    id: skill?.id ?? '',
-    name: skill?.name ?? '',
-    description: skill?.description ?? '',
-    version: skill?.version ?? '',
-    author: skill?.author ?? '',
-    priority: skill?.priority ?? SKILL_DEFAULT_PRIORITY,
-    disableAutoInvoke: skill?.disableAutoInvoke ?? false,
-    skillType: skill?.skillType ?? 'standalone',
-    relatedSkills: normalizeSkillIdList(skill?.relatedSkills),
-    dependencies: normalizeSkillIdList(skill?.dependencies),
-    allowedTools: normalizeSkillIdList(skill?.allowedTools),
-    content: skill?.content ?? '',
-    embeddedTools: skill?.embeddedTools ?? [],
-  }));
-
+  const { formData, setFormData, isDirty, confirmDiscard, setConfirmDiscard } =
+    useSkillEditorDraft(open, skill, { draftRef, onDirtyChange });
+  const { fieldId, fieldEvents } = useSkillEditorPosition(open, positionRef, isEdit ? 'name' : 'id');
   const [errors, setErrors] = useState<ValidationErrors>({});
   const [isSaving, setIsSaving] = useState(false);
   const savingRef = useRef(false);
   const [activeTab, setActiveTab] = useState<string>('basic');
   // 桌面全屏编辑器默认直接提供可编辑 <Textarea> 承载 SKILL.md 正文，保留语法高亮按需切换
   const [useHighlightEditor, setUseHighlightEditor] = useState(false);
-  const initialSnapshotRef = useRef<string>(serializeFormData(formData));
   // 动画完成状态 - 用于延迟渲染重量级组件
   const [isAnimationComplete, setIsAnimationComplete] = useState(false);
 
@@ -216,48 +170,12 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
     }
   }, [formData.description, open]);
 
-  // 当 skill prop 变化或开关切换时，同步重置表单与编辑器状态（关闭时同时清掉旧草稿与高亮模式，避免下次打开闪现旧内容）
   useEffect(() => {
-    const nextData: SkillFormData = open
-      ? {
-          id: skill?.id ?? '',
-          name: skill?.name ?? '',
-          description: skill?.description ?? '',
-          version: skill?.version ?? '',
-          author: skill?.author ?? '',
-          priority: skill?.priority ?? SKILL_DEFAULT_PRIORITY,
-          disableAutoInvoke: skill?.disableAutoInvoke ?? false,
-          skillType: skill?.skillType ?? 'standalone',
-          relatedSkills: normalizeSkillIdList(skill?.relatedSkills),
-          dependencies: normalizeSkillIdList(skill?.dependencies),
-          allowedTools: normalizeSkillIdList(skill?.allowedTools),
-          content: skill?.content ?? '',
-          embeddedTools: skill?.embeddedTools ?? [],
-        }
-      : {
-          id: '',
-          name: '',
-          description: '',
-          version: '',
-          author: '',
-          priority: SKILL_DEFAULT_PRIORITY,
-          disableAutoInvoke: false,
-          skillType: 'standalone',
-          relatedSkills: [],
-          dependencies: [],
-          allowedTools: [],
-          content: '',
-          embeddedTools: [],
-        };
-    setFormData(nextData);
-    initialSnapshotRef.current = serializeFormData(nextData);
     setErrors({});
     setActiveTab('basic');
     setUseHighlightEditor(false);
     setIsAnimationComplete(false);
   }, [skill, open]);
-
-  const isDirty = useMemo(() => serializeFormData(formData) !== initialSnapshotRef.current, [formData]);
 
   // 更新字段
   const updateField = useCallback(<K extends keyof SkillFormData>(
@@ -308,7 +226,6 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
     setIsSaving(true);
     try {
       await onSave(trimmedPayload);
-      initialSnapshotRef.current = serializeFormData(trimmedPayload);
       onClose();
     } catch (error) {
       console.error('[SkillFullscreenEditor] 保存失败:', error);
@@ -326,11 +243,12 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
 
   const handleCloseRequest = useCallback(() => {
     if (savingRef.current || isSaving) return;
-    if (isDirty && !unifiedConfirm(t('skills:editor.unsaved_changes_confirm'))) {
+    if (isDirty) {
+      setConfirmDiscard(true);
       return;
     }
     onClose();
-  }, [isDirty, isSaving, onClose, t]);
+  }, [isDirty, isSaving, onClose, setConfirmDiscard]);
 
   useEffect(() => {
     if (!requestCloseRef) return;
@@ -339,18 +257,6 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
       requestCloseRef.current = null;
     };
   }, [open, handleCloseRequest, requestCloseRef]);
-
-  useEventRegistry(open ? [
-    {
-      target: 'window',
-      type: 'keydown',
-      listener: ((e: KeyboardEvent) => {
-        if (e.key === 'Escape') {
-          handleCloseRequest();
-        }
-      }) as EventListener,
-    },
-  ] : [], [open, handleCloseRequest]);
 
   // 根据名称生成建议 ID
   const suggestId = useCallback(() => {
@@ -369,7 +275,9 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
   const layoutId = skill?.id ? `skill-card-${skill.id}` : undefined
 
   // CodeMirror 扩展
-  const extensions = useMemo(() => [markdown(), EditorView.lineWrapping], []);
+  const extensions = useMemo(() => [
+    markdown(), EditorView.lineWrapping, EditorView.contentAttributes.of({ 'aria-label': t('skills:editor.content') }),
+  ], [t]);
   const editorTheme = theme === 'dark' ? vscodeDark : vscodeLight;
 
   return (
@@ -378,6 +286,17 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
         <motion.div
           key={skill?.id ? `edit-${skill.id}` : 'create-new'}
           ref={containerRef}
+          {...fieldEvents}
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.nativeEvent.isComposing) return;
+            // Ignore keys from other windows and nested portal dialogs.
+            if (confirmDiscard || !event.currentTarget.contains(event.target as Node)) return;
+            const owner = event.currentTarget.closest('[data-wb-window]');
+            if (owner && !owner.hasAttribute('data-focused')) return;
+            event.preventDefault();
+            event.stopPropagation();
+            handleCloseRequest();
+          }}
           layoutId={layoutId}
           className="absolute inset-0 z-30 bg-background overflow-hidden"
           style={{ willChange: 'transform' }}
@@ -390,6 +309,13 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
           }}
           onLayoutAnimationComplete={() => setIsAnimationComplete(true)}
         >
+          {confirmDiscard && (
+            <SkillDiscardDialog
+              name={formData.name}
+              onClose={() => setConfirmDiscard(false)}
+              onDiscard={onClose}
+            />
+          )}
           <form onSubmit={handleSubmit} className="h-full flex flex-col">
             {/* 顶部工具栏 */}
             <div className="flex-none flex items-center justify-between px-5 py-2 border-b border-border/20 bg-background sm:px-6 lg:px-7">
@@ -410,6 +336,7 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
             </div>
             <div className="flex-1 min-h-0">
             <HorizontalResizable
+              keyboardResize
               initial={0.4}
               minLeft={0.3}
               minRight={0.4}
@@ -426,10 +353,11 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
                     {/* ID 字段（仅创建模式） */}
                     {!isEdit && (
                       <div className="space-y-2">
-                        <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
+                        <Label htmlFor={`${fieldId}-id`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                           {t('skills:editor.id')} *
                         </Label>
                         <Input
+                          id={`${fieldId}-id`} aria-describedby={`${fieldId}-id-hint`}
                           value={formData.id}
                           onChange={(e) => updateField('id', (e.target as HTMLInputElement).value)}
                           placeholder={t('skills:editor.id_placeholder')}
@@ -441,7 +369,7 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
                         {errors.id && (
                           <p className="text-xs text-destructive">{errors.id}</p>
                         )}
-                        <p className="text-2xs text-muted-foreground/60">
+                        <p id={`${fieldId}-id-hint`} className="text-2xs text-muted-foreground/60">
                           {t('skills:editor.id_hint')}
                         </p>
                       </div>
@@ -449,13 +377,14 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
 
                     {/* 名称 */}
                     <div className="space-y-2">
-                      <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
+                      <Label htmlFor={`${fieldId}-name`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                         {t('skills:editor.name')} *
                       </Label>
                       {skill && (
                         <SkillPackageSummary skill={skill} variant="editor" />
                       )}
                       <Input
+                        id={`${fieldId}-name`}
                         value={formData.name}
                         onChange={(e) => updateField('name', (e.target as HTMLInputElement).value)}
                         onBlur={suggestId}
@@ -472,10 +401,11 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
 
                     {/* 描述 */}
                     <div className="space-y-2">
-                      <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
+                      <Label htmlFor={`${fieldId}-description`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                         {t('skills:editor.description')} *
                       </Label>
                       <Textarea
+                        id={`${fieldId}-description`}
                         ref={descriptionRef}
                         value={formData.description}
                         onChange={(e) => updateField('description', (e.target as HTMLTextAreaElement).value)}
@@ -496,10 +426,11 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
                     {/* 版本和作者 */}
                     <div className="grid gap-4 grid-cols-2">
                       <div className="space-y-2">
-                        <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
+                        <Label htmlFor={`${fieldId}-version`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                           {t('skills:editor.version')}
                         </Label>
                         <Input
+                          id={`${fieldId}-version`}
                           value={formData.version}
                           onChange={(e) => updateField('version', (e.target as HTMLInputElement).value)}
                           placeholder="1.0.0"
@@ -507,10 +438,11 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
 />
                       </div>
                       <div className="space-y-2">
-                        <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
+                        <Label htmlFor={`${fieldId}-author`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                           {t('skills:editor.author')}
                         </Label>
                         <Input
+                          id={`${fieldId}-author`}
                           value={formData.author}
                           onChange={(e) => updateField('author', (e.target as HTMLInputElement).value)}
                           placeholder={t('skills:editor.author_placeholder')}
@@ -522,10 +454,11 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
                     {/* 优先级 + 技能类型 */}
                     <div className="grid gap-4 grid-cols-2">
                       <div className="space-y-2">
-                        <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
+                        <Label htmlFor={`${fieldId}-priority`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                           {t('skills:editor.priority')}
                         </Label>
                         <Input
+                          id={`${fieldId}-priority`} aria-describedby={`${fieldId}-priority-hint`}
                           type="number"
                           min={1}
                           max={10}
@@ -538,18 +471,18 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
                           }}
                           className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-background transition-colors h-10 w-24"
 />
-                        <p className="text-2xs text-muted-foreground/60">
+                        <p id={`${fieldId}-priority-hint`} className="text-2xs text-muted-foreground/60">
                           {t('skills:editor.priority_hint')}
                         </p>
                       </div>
                       <div className="space-y-2">
-                        <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
+                        <span id={`${fieldId}-skill_type`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                           {t('skills:editor.skill_type')}
-                        </Label>
-                        <div className="grid grid-cols-2 gap-2">
+                        </span>
+                        <div role="group" aria-labelledby={`${fieldId}-skill_type`} className="grid grid-cols-2 gap-2">
                           <DsButton
                             type="button"
-                            variant={formData.skillType === 'standalone' ? 'default' : 'ghost'}
+                            aria-pressed={formData.skillType === 'standalone'} variant={formData.skillType === 'standalone' ? 'default' : 'ghost'}
                             onClick={() => updateField('skillType', 'standalone')}
                             className="w-full [@media(pointer:coarse)]:!min-h-11"
                           >
@@ -557,7 +490,7 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
                           </DsButton>
                           <DsButton
                             type="button"
-                            variant={formData.skillType === 'composite' ? 'default' : 'ghost'}
+                            aria-pressed={formData.skillType === 'composite'} variant={formData.skillType === 'composite' ? 'default' : 'ghost'}
                             onClick={() => updateField('skillType', 'composite')}
                             className="w-full [@media(pointer:coarse)]:!min-h-11"
                           >
@@ -572,29 +505,31 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
 
                     {/* 依赖技能 */}
                     <div className="space-y-2">
-                      <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
+                      <Label htmlFor={`${fieldId}-dependencies`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                         {t('skills:editor.dependencies')}
                       </Label>
                       <TagInput
+                        id={`${fieldId}-dependencies`} aria-describedby={`${fieldId}-dependencies-hint`}
                         value={formData.dependencies ?? []}
                         onChange={(next) => updateField('dependencies', next)}
                         placeholder={t('skills:editor.skill_list_placeholder')}
 />
-                      <p className="text-2xs text-muted-foreground/60">
+                      <p id={`${fieldId}-dependencies-hint`} className="text-2xs text-muted-foreground/60">
                         {t('skills:editor.dependencies_hint')}
                       </p>
                     </div>
 
                     <div className="space-y-2">
-                      <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
+                      <Label htmlFor={`${fieldId}-related_skills`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                         {t('skills:editor.related_skills')}
                       </Label>
                       <TagInput
+                        id={`${fieldId}-related_skills`} aria-describedby={`${fieldId}-related_skills-hint`}
                         value={formData.relatedSkills ?? []}
                         onChange={(next) => updateField('relatedSkills', next)}
                         placeholder={t('skills:editor.skill_list_placeholder')}
 />
-                      <p className="text-2xs text-muted-foreground/60">
+                      <p id={`${fieldId}-related_skills-hint`} className="text-2xs text-muted-foreground/60">
                         {t('skills:editor.related_skills_hint')}
                       </p>
                     </div>
@@ -656,7 +591,7 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
               >
                 <div className="flex flex-none items-center justify-between gap-2 border-b border-border/20 bg-muted/15 px-4 py-2">
                   <Label
-                    htmlFor="skill-fullscreen-content-textarea"
+                    htmlFor={`${fieldId}-content`}
                     className="text-xs font-medium text-muted-foreground uppercase tracking-wider"
                   >
                     {t('skills:editor.content')} *
@@ -721,7 +656,7 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
                   ) : (
                     <Textarea
                       ref={contentTextareaRef}
-                      id="skill-fullscreen-content-textarea"
+                      id={`${fieldId}-content`}
                       data-testid="skill-content-textarea"
                       value={formData.content}
                       onChange={(e) => updateField('content', (e.target as HTMLTextAreaElement).value)}

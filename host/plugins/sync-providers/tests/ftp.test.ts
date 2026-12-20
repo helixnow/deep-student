@@ -1,10 +1,12 @@
 import './local-fs-fixture.ts';
+import { writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CloudStorageError } from '../src/errors.ts';
+import { verifiedPublish } from '../src/verified_publish.ts';
 import {
   FTP_DATA_TIMEOUT_MS,
   FTP_LIST_MAX_DIRS,
@@ -195,6 +197,16 @@ describe('ftp.rs', () => {
       .toMatchObject({ modified: Date.UTC(2016, 11, 31, 23, 59, 59) });
   });
 
+  it('uses the same RFC 3659 fractional timestamps for MLSD and MDTM', async () => {
+    const { server, host, port } = await spawnFakeFtp({ files: { '/deep-student-sync/物理.txt': 'practice' } });
+    ftpServers.push(server);
+    server.modified.set('/deep-student-sync/物理.txt', '20261220010504.12345');
+    const remote = fakeStorage({ host, port });
+    expect((await remote.stat('物理.txt'))?.lastModified).toBe('2026-12-20T01:05:04.123Z');
+    expect((await remote.list(''))[0]?.lastModified).toBe('2026-12-20T01:05:04.123Z');
+    expect(parseMlsxLine('type=file;modify=20261220010504.; invalid')).toBeNull();
+  });
+
   it.each(['20230230010203', '20161231235960'])('ftp_timestamp_rejects_invalid_mdtm_via_real_stat: %s', async timestamp => {
     const { server, host, port } = await spawnFakeFtp({
       files: { '/deep-student-sync/bad-time.txt': 'abc' },
@@ -209,11 +221,16 @@ describe('ftp.rs', () => {
   });
 
   it('parse_list_entry_prefers_mlsd_then_list', () => {
-    // ftp.rs:367 tries MLSD first. suppaftp's MLSD parser accepts any line, so a LIST
-    // line is parsed as an MLSD entry whose name is the whole line (inherited bug).
+    // A LIST-only server must give the same usable object key as MLSD.
     expect(parseListEntry('type=file;size=3; a.txt')?.name).toBe('a.txt');
-    expect(parseListEntry('-rw-r--r-- 1 u g 10 Jan 1 2020 a.txt')?.name).toBe('-rw-r--r-- 1 u g 10 Jan 1 2020 a.txt');
+    expect(parseListEntry('-rw-r--r-- 1 u g 10 Jan 1 2020 a.txt'))
+      .toEqual({ name: 'a.txt', size: 10, isDir: false, modified: Date.UTC(2020, 0, 1) });
     expect(parsePosixLine('-rw-r--r-- 1 u g 10 Jan 1 2020 a.txt')?.name).toBe('a.txt');
+    expect(parseListEntry('10-19-20  03:19PM <DIR> study')).toMatchObject({ name: 'study', isDir: true });
+    expect(parseListEntry('type=file;size=5;  语文; 复习.json')?.name).toBe(' 语文; 复习.json');
+    expect(parseListEntry('type=cdir; /sync')?.name).toBe('.');
+    expect(parseListEntry('type=pdir; /')?.name).toBe('..');
+    expect(parseListEntry('incomplete directory listing')).toBeNull();
   });
 
   it('ftps_sends_auth_tls_before_credentials', async () => {
@@ -241,8 +258,9 @@ describe('ftp.rs', () => {
     const stor = server.commands[storIndex]!;
     const tempName = stor.slice('STOR '.length);
     expect(tempName).toMatch(/^a\.txt\.tmp-[0-9a-f]{32}$/);
-    expect(server.commands[storIndex + 1]).toBe(`RNFR ${tempName}`);
-    expect(server.commands[storIndex + 2]).toBe('RNTO a.txt');
+    expect(server.commands[storIndex + 1]).toBe(`SIZE ${tempName}`);
+    expect(server.commands[storIndex + 2]).toBe(`RNFR ${tempName}`);
+    expect(server.commands[storIndex + 3]).toBe('RNTO a.txt');
     expect(server.files.get('/deep-student-sync/dir/a.txt')?.toString()).toBe('hello');
     expect([...server.files.keys()].some(path => path.includes('.tmp-'))).toBe(false);
   });
@@ -254,12 +272,13 @@ describe('ftp.rs', () => {
     ftpServers.push(server);
     const storage = fakeStorage({ host, port });
 
-    // Atomic publication: STOR a nonce-suffixed temp object, then RNFR/RNTO.
+    // Verify the staged object before replacing the published name.
     await storage.put('dir/a.txt', Buffer.from('hello'));
     const storIndex = server.commands.findIndex(command => command.startsWith('STOR '));
     expect(storIndex).toBeGreaterThanOrEqual(0);
-    expect(server.commands[storIndex + 1]).toMatch(/^RNFR a\.txt\.tmp-[0-9a-f]{32}$/);
-    expect(server.commands[storIndex + 2]).toBe('RNTO a.txt');
+    expect(server.commands[storIndex + 1]).toMatch(/^SIZE a\.txt\.tmp-[0-9a-f]{32}$/);
+    expect(server.commands[storIndex + 2]).toMatch(/^RNFR a\.txt\.tmp-[0-9a-f]{32}$/);
+    expect(server.commands[storIndex + 3]).toBe('RNTO a.txt');
 
     // MLSD is preferred and directories are traversed.
     const files = await storage.list('');
@@ -327,6 +346,29 @@ describe('ftp.rs', () => {
     expect(listings).toEqual(['MLSD /deep-student-sync', 'MLSD /deep-student-sync/b']);
   });
 
+  it('connection check fails when CWD succeeds but both directory listings are denied', async () => {
+    const { server, host, port } = await spawnFakeFtp({
+      dirs: ['/deep-student-sync'],
+      intercept: command => /^(MLSD|LIST) /.test(command) ? { code: 550, text: 'Permission denied.' } : null,
+    });
+    ftpServers.push(server);
+    const error = await failure(fakeStorage({ host, port }).checkConnection());
+    expect(error.message).toContain('Permission denied');
+    expect(server.commands).toContain('CWD /deep-student-sync');
+    expect(server.commands).toContain('LIST /deep-student-sync');
+  });
+
+  it('connection check reads only the root even when the server requires LIST', async () => {
+    const state = await spawnFakeFtp({
+      dirs: ['/deep-student-sync/subfolder'],
+      mlsdStatus: 500,
+    });
+    ftpServers.push(state.server);
+    await fakeStorage(state).checkConnection();
+    expect(state.server.commands.filter(command => /^(MLSD|LIST) /.test(command)))
+      .toEqual(['MLSD /deep-student-sync', 'LIST /deep-student-sync']);
+  });
+
   it('listing_falls_back_to_list_when_mlsd_is_rejected', async () => {
     const { server, host, port } = await spawnFakeFtp({
       files: { '/deep-student-sync/a.txt': 'abc' },
@@ -337,12 +379,24 @@ describe('ftp.rs', () => {
 
     const files = await storage.list('');
     expect(server.commands.some(command => command.startsWith('LIST '))).toBe(true);
-    // Inherited suppaftp behaviour: the MLSD parser accepts any line, so a LIST
-    // line becomes one entry whose name is the whole line (reported, not fixed).
+    // A malformed key here made actual listVersions() calls request the
+    // entire Unix permission/date line as the manifest file name.
     expect(files).toHaveLength(1);
-    expect(files[0]!.key).toBe('-rw-r--r-- 1 user group 3 Jan 1 2026 a.txt');
-    expect(files[0]!.size).toBe(0);
-    expect(files[0]!.lastModified).toBe('1970-01-01T00:00:00Z');
+    expect(files[0]!.key).toBe('a.txt');
+    expect(files[0]!.size).toBe(3);
+    expect(files[0]!.lastModified).toBe('2026-01-01T00:00:00Z');
+  });
+
+  it.each([undefined, 500])('round-trips hidden user files in nested listings (MLSD status %s)', async mlsdStatus => {
+    const key = '学习/.skills/.笔记; 章节.txt';
+    const server = await spawnFakeFtp({
+      files: { [`/deep-student-sync/${key}`]: 'notes' },
+      mlsdStatus,
+    });
+    ftpServers.push(server.server);
+    const remote = fakeStorage(server);
+    expect(await remote.list('学习/')).toMatchObject([{ key, size: 5 }]);
+    expect(Buffer.from((await remote.get(key))!).toString()).toBe('notes');
   });
 
   it('listing_reports_truncation_after_the_directory_budget', async () => {
@@ -519,22 +573,37 @@ describe('ftp.rs', () => {
     expect(server.commands.some(command => command === 'EPSV')).toBe(false);
   });
 
-  it('put_file_verifies_the_remote_size_and_deletes_a_short_write', async () => {
+  it('put_file verifies the staged size and removes only the short temporary copy', async () => {
     const dir = await tempDir();
     const local = join(dir, 'a.txt');
     await writeFile(local, 'hello');
 
-    const short = await spawnFakeFtp({ dirs: ['/deep-student-sync'], storeLimit: 3 });
+    const short = await spawnFakeFtp({ files: { '/deep-student-sync/a.txt': 'existing' }, storeLimit: 3 });
     ftpServers.push(short.server);
     const error = await failure(fakeStorage(short).putFile('a.txt', local));
     expect(error.message).toContain('云端对象上传后大小不一致');
-    expect(short.server.commands.some(command => command.startsWith('DELE a.txt'))).toBe(true);
+    expect(short.server.commands.some(command => command.startsWith('DELE a.txt.tmp-'))).toBe(true);
+    expect(short.server.commands).not.toContain('RNTO a.txt');
+    expect(short.server.files.get('/deep-student-sync/a.txt')?.toString()).toBe('existing');
+    expect(short.server.commands.filter(command => command.startsWith('STOR '))).toHaveLength(1);
 
     const exact = await spawnFakeFtp({ dirs: ['/deep-student-sync'] });
     ftpServers.push(exact.server);
     const checksum = await fakeStorage(exact).putFile('a.txt', local);
     expect(checksum).toBe(createHash('sha256').update('hello').digest('hex'));
     expect(exact.server.files.get('/deep-student-sync/a.txt')?.toString()).toBe('hello');
+  });
+
+  it('hashes the bytes that actually entered STOR when a source is replaced before transfer', async () => {
+    const local = join(await tempDir(), 'notes.zip');
+    await writeFile(local, 'first');
+    const server = await spawnFakeFtp({ dirs: ['/deep-student-sync'] });
+    ftpServers.push(server.server);
+    const checksum = await fakeStorage(server).putFile('notes.zip', local, done => {
+      if (!done) writeFileSync(local, 'newer');
+    });
+    expect(server.server.files.get('/deep-student-sync/notes.zip')?.toString()).toBe('newer');
+    expect(checksum).toBe(createHash('sha256').update('newer').digest('hex'));
   });
 
   it('read_paths_never_create_directories', async () => {
@@ -551,6 +620,33 @@ describe('ftp.rs', () => {
     expect(server.commands.filter(command => command.startsWith('MKD '))).toEqual([]);
   });
 
+  it('rechecks the live index after staging before an FTP rename and preserves a concurrent update', async () => {
+    const path = '/deep-student-sync/state.json';
+    const { server, host, port } = await spawnFakeFtp({
+      files: { [path]: 'prior' },
+      intercept: (command, ftp) => {
+        // The verified publication has a temporary key of its own. Intervene
+        // only on the SIZE of the final PUT's temporary upload.
+        if (/^SIZE state\.json\.tmp-[a-f0-9]{32}$/.test(command)) ftp.files.set(path, Buffer.from('peer'));
+        return null;
+      },
+    });
+    ftpServers.push(server);
+    const storage = fakeStorage({ host, port });
+    await expect(verifiedPublish(storage, {
+      key: 'state.json', maxBytes: 1024, recovery: 'KeepTmp',
+      beforeFinalPut: async current => {
+        if (current && Buffer.from(current).toString() !== 'prior') throw new CloudStorageError('Conflict', 'changed index');
+      },
+    }, Buffer.from('mine'))).rejects.toThrow('changed index');
+    const size = server.commands.findIndex(command => /^SIZE state\.json\.tmp-[a-f0-9]{32}$/.test(command));
+    expect(size).toBeGreaterThan(0);
+    expect(server.commands.indexOf('RETR state.json')).toBeGreaterThan(size);
+    expect(server.commands).not.toContain('RNTO state.json');
+    expect(server.files.get(path)?.toString()).toBe('peer');
+    expect([...server.files.keys()]).toEqual([path]);
+  });
+
   it('get_file_downloads_through_the_data_channel_and_checks_the_size', async () => {
     const dir = await tempDir();
     const dest = join(dir, 'a.txt');
@@ -561,6 +657,7 @@ describe('ftp.rs', () => {
     const storage = fakeStorage({ host, port });
 
     const checksum = await storage.getFile('a.txt', dest);
+    expect(server.commands.filter(command => command.startsWith('USER '))).toHaveLength(1);
     expect(checksum).toBe(createHash('sha256').update('hello').digest('hex'));
     expect(await readFile(dest, 'utf8')).toBe('hello');
     expect(server.commands.some(command => command === 'RETR a.txt')).toBe(true);

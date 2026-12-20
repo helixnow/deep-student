@@ -59,7 +59,9 @@ it('schema_upload_allows_upgrade_and_rejects_missing_local_database', async () =
   const storage = new Storage();
   storage.seed(deviceManifestKey('peer'), manifest('peer', 20261006, 1000));
   await service.validateUploadSchemaCompatibility(storage.cloud(), manifest('writer', 20261023), options);
-  await expect(service.validateUploadSchemaCompatibility(storage.cloud(), createManifest('writer', {}), options)).rejects.toThrow('local=0, cloud=20261006');
+  const missing = service.validateUploadSchemaCompatibility(storage.cloud(), createManifest('writer', {}), options);
+  await expect(missing).rejects.toThrow('local=0, cloud=20261006');
+  await expect(missing).rejects.toThrow('[E_SYNC_SCHEMA_LOCAL_OLDER]');
   expect(storage.puts).toEqual([]);
 });
 
@@ -77,8 +79,9 @@ it.each(['current', 'peer'])('schema_upload_rejects_peer_and_same_device_downgra
   const key = deviceManifestKey(device);
   storage.seed(key, manifest(device, 20261023));
   const original = storage.files.get(key)!.slice();
-  await expect(service.uploadManifest(storage.cloud(), manifest('current', 20261006, 1000), options))
-    .rejects.toThrow('vfs (local=20261006, cloud=20261023)');
+  const upload = service.uploadManifest(storage.cloud(), manifest('current', 20261006, 1000), options);
+  await expect(upload).rejects.toThrow('vfs (local=20261006, cloud=20261023)');
+  await expect(upload).rejects.toThrow('[E_SYNC_SCHEMA_LOCAL_OLDER]');
   expect(storage.files.size).toBe(1);
   expect(storage.files.get(key)).toEqual(original);
   expect(storage.puts).toEqual([]);

@@ -2,13 +2,16 @@ import { defineQuery, type DatabaseHandle, type SqlExecutor } from '../../../pla
 import { differsSemantically, getRecordData } from './record-data.ts';
 import { isRecordHeldByV5HeadCommit } from './v5-head-commit.ts';
 import { parseSyncChange, type EngineChange } from '../src/change-payload.ts';
+import { isProtectedSyncTable } from '../src/classification.ts';
 import { SyncError } from '../src/errors.ts';
 import type { DbJson } from '../../../platform/util/lossless-json.ts';
 import { applyDownloadedChangesWithConflictGuard } from './apply.ts';
 import { ensureConflictTable, saveConflictRecord, type ConflictPolicy } from './conflict-resolver.ts';
 import { keyOf } from './apply-shared.ts';
 import { logicalRecordId } from './sqlite-values.ts';
-import { ensureQuarantineTable, quarantineBaseline, syncPayloadHash } from './apply-quarantine.ts';
+import { checkPendingFilePurges } from './file-purge-conflict.ts';
+import { touchesPendingRecordDecision } from './conflicts.ts';
+import { ensureQuarantineTable, pendingOwnerDecisions, quarantineBaseline, syncPayloadHash } from './apply-quarantine.ts';
 
 export { ensureQuarantineTable, quarantineChange, stableSyncValueHash, syncPayloadHash } from './apply-quarantine.ts';
 
@@ -28,42 +31,48 @@ interface QuarantineCandidate {
   deferred_with_local_edit: number | bigint;
 }
 
-function preserveQuarantineBaselineConflict(
+interface QuarantineReplayHooks {
+  onApplied?(change: EngineChange): void;
+  onConflicts?(saved: number): void;
+}
+
+function resolveChangedBaseline(
   db: DatabaseHandle,
   quarantineId: number | bigint,
   change: EngineChange,
   idColumnMap: ReadonlyMap<string, string> | null,
+  hooks?: QuarantineReplayHooks,
 ): boolean {
-  return db.transaction(tx => {
-    if (isRecordHeldByV5HeadCommit(tx, change, db)) return false;
-    ensureConflictTable(tx);
+  const saved = db.transaction(tx => {
+    if (isRecordHeldByV5HeadCommit(tx, change, db)) return null;
     const idColumn = idColumnMap?.get(change.table_name) ?? 'id';
     const local = (getRecordData(tx, change.table_name, change.record_id, idColumn) ?? null) as DbJson;
-    const cloud = (change.data ?? null) as DbJson;
-    const cloudDevice = change.source_device_id ?? null;
-    saveConflictRecord(tx, {
-      table_name: change.table_name,
-      record_id: change.record_id,
-      side: 'Local',
-      data: local,
-      winning_device_id: null,
-      losing_device_id: cloudDevice,
-    });
-    saveConflictRecord(tx, {
-      table_name: change.table_name,
-      record_id: change.record_id,
-      side: 'Cloud',
-      data: cloud,
-      winning_device_id: null,
-      losing_device_id: cloudDevice,
-    });
+    const cloud: DbJson = change.operation === 'Delete' ? null : change.data ?? null;
+    // An earlier replay can already have materialized this same row. Compare
+    // both directions so a partial legacy payload cannot hide new local fields.
+    const alreadyApplied = change.operation === 'Delete' ? local === null
+      : local !== null && cloud !== null && !differsSemantically(local, cloud, change.table_name)
+        && !differsSemantically(cloud, local, change.table_name);
+    let count = 0;
+    if (!alreadyApplied) {
+      ensureConflictTable(tx);
+      const record = {
+        table_name: change.table_name, record_id: change.record_id,
+        winning_device_id: null, losing_device_id: change.source_device_id ?? null,
+      };
+      if (saveConflictRecord(tx, { ...record, side: 'Local', data: local })) count++;
+      if (saveConflictRecord(tx, { ...record, side: 'Cloud', data: cloud })) count++;
+    }
     try {
       tx.run('DELETE FROM __sync_quarantine WHERE id=?1', [quarantineId]);
     } catch (error) {
-      databaseError(`清除已转冲突的隔离项失败: ${message(error)}`);
+      databaseError(`清除已处理的隔离项失败: ${message(error)}`);
     }
-    return true;
+    return count;
   }, { behavior: 'immediate' });
+  if (saved === null) return false;
+  if (saved > 0) hooks?.onConflicts?.(saved);
+  return true;
 }
 
 function markQuarantineAttempt(db: SqlExecutor, quarantineId: number | bigint, error: string): void {
@@ -85,6 +94,7 @@ function replayQuarantineCandidate(
   deviceId: string,
   candidate: QuarantineCandidate,
   allowSyncTestFixtureTables = false,
+  hooks?: QuarantineReplayHooks,
 ): boolean {
   const { id: quarantineId, payload_json: payloadJson, payload_hash: payloadHash, baseline_hash: baselineHash } = candidate;
   if (payloadHash === '' || syncPayloadHash(payloadJson) !== payloadHash) {
@@ -98,16 +108,20 @@ function replayQuarantineCandidate(
     markQuarantineAttempt(db, quarantineId, `payload 解析失败: ${message(error)}`);
     return false;
   }
-  if (isRecordHeldByV5HeadCommit(db, change)) return false;
+  if (isProtectedSyncTable(change.database_name, change.table_name) || isRecordHeldByV5HeadCommit(db, change)) return false;
+  // Baseline mismatches are promoted to conflicts before the regular apply
+  // guard. Keep the original choice and avoid consuming a retry while waiting.
+  checkPendingFilePurges(db, [change]);
+  if (touchesPendingRecordDecision(db, [change])) return false;
   const [, currentBaselineHash] = quarantineBaseline(db, change);
   if (baselineHash === '' || currentBaselineHash !== baselineHash) {
-    return preserveQuarantineBaselineConflict(db, quarantineId, change, idColumnMap);
+    return resolveChangedBaseline(db, quarantineId, change, idColumnMap, hooks);
   }
   const legacyHeadDeferral = candidate.replay_policy === null && candidate.error?.includes('V5 head');
   if (legacyHeadDeferral) {
     const local = getRecordData(db, change.table_name, change.record_id, idColumnMap?.get(change.table_name) ?? 'id');
-    if (differsSemantically(local ?? null, change.data ?? null)) {
-      return preserveQuarantineBaselineConflict(db, quarantineId, change, idColumnMap);
+    if (differsSemantically(local ?? null, change.operation === 'Delete' ? null : change.data ?? null, change.table_name)) {
+      return resolveChangedBaseline(db, quarantineId, change, idColumnMap, hooks);
     }
   }
 
@@ -123,7 +137,11 @@ function replayQuarantineCandidate(
           : undefined,
       },
     );
-    return result.apply.failure_count === 0 && !result.conflict.deferred_by_head;
+    const handled = result.apply.failure_count === 0 && !result.conflict.deferred_by_head;
+    // A retry can be handled by saving a conflict without applying its payload.
+    if (result.conflict.conflicts_saved > 0) hooks?.onConflicts?.(result.conflict.conflicts_saved);
+    if (handled && result.apply.success_count > 0) hooks?.onApplied?.(change);
+    return handled;
   } catch (error) {
     markQuarantineAttempt(db, quarantineId, message(error));
     throw error;
@@ -137,15 +155,17 @@ export function retryQuarantinedChange(
   idColumnMap: ReadonlyMap<string, string> | null,
   deviceId: string,
   allowSyncTestFixtureTables = false,
+  hooks?: QuarantineReplayHooks,
 ): boolean {
   ensureQuarantineTable(db);
   let candidate;
   try {
-    candidate = db.get(defineQuery<[number | bigint], QuarantineCandidate>(
+    const { sql, params } = pendingOwnerDecisions(db);
+    candidate = db.get(defineQuery<(string | number | bigint)[], QuarantineCandidate>(
       `SELECT id, payload_json, payload_hash, baseline_hash, error, replay_policy, deferred_with_local_edit
-       FROM __sync_quarantine WHERE id=?1`,
+       FROM __sync_quarantine WHERE id NOT IN (${sql}) AND id=?${params.length + 1}`,
       { options: { safeIntegers: true } }),
-      [quarantineId],
+      [...params, quarantineId],
     );
   } catch (error) {
     databaseError(`读取隔离记录失败: ${message(error)}`);
@@ -157,6 +177,7 @@ export function retryQuarantinedChange(
     deviceId,
     candidate,
     allowSyncTestFixtureTables,
+    hooks,
   );
 }
 
@@ -167,6 +188,7 @@ export function replayQuarantinedChanges(
   maxAttempts: number,
   deviceId: string,
   allowSyncTestFixtureTables = false,
+  hooks?: QuarantineReplayHooks,
 ): number {
   let tableExists = false;
   try {
@@ -181,11 +203,12 @@ export function replayQuarantinedChanges(
   ensureQuarantineTable(db);
   let candidates;
   try {
-    candidates = db.all(defineQuery<[number], QuarantineCandidate>(
+    const { sql, params } = pendingOwnerDecisions(db);
+    candidates = db.all(defineQuery<(string | number)[], QuarantineCandidate>(
       `SELECT id, payload_json, payload_hash, baseline_hash, error, replay_policy, deferred_with_local_edit FROM __sync_quarantine
-       WHERE payload_json IS NOT NULL AND attempts <= ?1
+       WHERE payload_json IS NOT NULL AND id NOT IN (${sql}) AND attempts <= ?${params.length + 1}
         ORDER BY id`, { options: { safeIntegers: true } }),
-      [Math.trunc(maxAttempts)],
+      [...params, Math.trunc(maxAttempts)],
     );
   } catch (error) {
     databaseError(`准备隔离区重放查询失败: ${message(error)}`);
@@ -200,6 +223,7 @@ export function replayQuarantinedChanges(
         deviceId,
         candidate,
         allowSyncTestFixtureTables,
+        hooks,
       )) {
         replayed += 1;
       }

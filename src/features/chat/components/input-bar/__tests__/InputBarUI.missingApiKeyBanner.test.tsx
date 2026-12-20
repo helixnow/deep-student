@@ -169,6 +169,19 @@ describe('U01 Chat missing API-key inline guidance banner', () => {
     }
   });
 
+  it('keeps the configuration action in the queue row when a full banner would hide queued messages', () => {
+    const onOpenApiSettings = vi.fn();
+    renderInputBarUI({
+      isStreaming: true, canAbort: true, queueEnabled: true, queueLength: 5,
+      missingApiKey: true, inputValue: '下一条草稿', onOpenApiSettings,
+    });
+    const action = screen.getByRole('button', { name: '配置 AI 模型' });
+    expect(screen.getByTestId('floating-preempt-bar')).toContainElement(action);
+    expect(screen.queryByTestId('chat-missing-api-key-banner')).not.toBeInTheDocument();
+    fireEvent.click(action);
+    expect(onOpenApiSettings).toHaveBeenCalledOnce();
+  });
+
   it('renders Configure AI Model CTA in en-US and intercepts Enter without losing draft or firing cryptic errors', () => {
     const { i18n } = useTranslation();
     (i18n as { language: string }).language = 'en-US';

@@ -233,12 +233,18 @@ describe('pinnedArtifactContextBridge & sandbox security boundaries', () => {
       'msg_asst_1',
     );
 
-    // User bubble receives clean original text
+    // The local turn keeps the clean question, empty refs and original composer state.
+    expect(sendMessageWithIds).toHaveBeenCalledTimes(1);
     expect(sendMessageWithIds).toHaveBeenCalledWith(
       visibleUserQuestion,
       undefined,
       'msg_user_1',
       'msg_asst_1',
+      [],
+      {
+        chatParams: { modelId: 'gpt-test', model2OverrideId: null },
+        messageMap: new Map(),
+      },
     );
     expect(capturedSendRequest).not.toBeNull();
     expect(capturedSendRequest?.content).toBe(visibleUserQuestion);

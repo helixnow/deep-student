@@ -848,7 +848,8 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       const newId = state.addNode(effectiveRootId);
       if (newId) {
         state.setFocusedNodeId(newId);
-        requestAnimationFrame(() => storeApi.getState().setEditingNodeId(newId));
+        state.setSelection([newId]);
+        state.setEditingNodeId(newId);
       }
     }, [effectiveRootId, storeApi]);
 
@@ -888,10 +889,11 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
         data-large-graph={isLargeGraph ? 'true' : undefined}
         style={canvasThemeStyle}
         className={cn(
-          'w-full h-full overflow-hidden bg-[var(--mm-bg)] relative',
+          'mm-canvas-edit-host w-full h-full overflow-hidden bg-[var(--mm-bg)] relative',
           isExporting && 'mm-exporting',
           presentationMode && 'mm-presentation-mode',
           !isCoarsePointer && (presentationMode ? 'mm-canvas-mode-pan' : `mm-canvas-mode-${dragMode}`),
+          isCoarsePointer && (editingNodeId || editingNoteNodeId) && 'mm-touch-editing',
           touch.showMobileToolbar && 'mm-has-mobile-toolbar',
           touch.showMobileToolbar && touch.mobileToolbarPanel && 'mm-has-mobile-toolbar-panel',
         )}

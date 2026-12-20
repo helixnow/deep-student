@@ -11,6 +11,7 @@ import { decodeBase64Standard } from '../../../platform/util/base64-core.ts';
 import { NoteDatabaseError } from './errors.ts';
 import { decodeJson, NoteSerializationError } from './json.ts';
 import { noteFormatRepository } from './format.ts';
+import { noteRepository } from './notes.ts';
 import { noteRelationRepository } from './relations.ts';
 import { noteTransaction } from './transaction.ts';
 
@@ -175,18 +176,16 @@ function prepareRelation(conn: SqlExecutor, id: string, data: Record<string, unk
 function retargetNoteRelations(conn: SqlExecutor, noteId: string, previous: string): void {
   if (!tableHasColumn(conn, 'note_learning_relations', 'revision')) return;
   noteTransaction(conn, () => {
-    const note = conn.get<{ resource_id: string; updated_at: string }>(
-      'SELECT resource_id,updated_at FROM notes WHERE id=?1', [noteId]);
+    const note = conn.get<{ resource_id: string; updated_at: string; deleted_at: string | null }>(
+      'SELECT resource_id,updated_at,deleted_at FROM notes WHERE id=?1', [noteId]);
     if (note === undefined) databaseError('Query returned no rows');
     if (note.resource_id !== previous) {
       conn.run(`UPDATE note_learning_relations SET resource_id=?1,revision=revision+1,updated_at=MAX(updated_at,?2)
         WHERE resource_id=?3 AND note_id=?4 AND json_extract(locator_json,'$.type')!='card'`,
       [note.resource_id, note.updated_at, previous, noteId]);
     }
-    const active = conn.get<{ active: number | boolean }>(
-      'SELECT deleted_at IS NULL AS active FROM notes WHERE id=?1', [noteId]);
-    if (active === undefined) databaseError('Query returned no rows');
-    if (Number(active.active) !== 0) noteRelationRepository.invalidateMissingBlocks(conn, noteId);
+    if (note.deleted_at === null) noteRelationRepository.invalidateMissingBlocks(conn, noteId);
+    else noteRelationRepository.preserveSharedNoteReferences(conn, note.resource_id, note.deleted_at);
   });
 }
 
@@ -266,6 +265,11 @@ function updateInferredFormat(conn: SqlExecutor, noteId: string): NoteFormat {
     // rusqlite `r.get::<_, String>(0)` on NULL.
     if (row.data === null) databaseError('Invalid column type Null at index: 0, name: data');
     const content = row.data;
+    // The remote snapshot bypasses createNote/updateNote. Refresh the local
+    // link graph from the same body, on the same transaction as the format.
+    if (tableHasColumn(conn, 'note_links', 'source_id')) {
+      noteRepository.replaceNoteLinksFromContent(noteId, content, conn);
+    }
     const detected = noteFormatRepository.detect(noteId, content);
     const old = noteFormatRepository.get(conn, noteId);
     // Removing the last container must not silently disable ds-columns-v1.

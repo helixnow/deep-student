@@ -41,9 +41,9 @@ import type { VfsReposLocalRuntime, LocalStat as VfsReposLocalStat,
   LocalZipArchive, LocalWorkerHandle, LocalWorkerOptions } from '../../plugins/vfs-repos/src/local-runtime.ts';
 import type { ChatLocalFs, LocalStat as ChatLocalStat,
   LocalReadHandle as ChatLocalReadHandle, LocalWriteHandle as ChatLocalWriteHandle } from '../../plugins/chat/src/local-fs.ts';
-import { Disposer } from '../../kernel/api.ts';
+import { mobileNoteAssetDeletions } from '../storage-mobile/note-asset-deletions.ts';
+import { mobileSyncFileTimes } from '../storage-mobile/sync-file-times.ts';
 import type { SqlExecutor } from '../storage/api.ts';
-import type { NoteAssetRetention, PreparedDeletionIntent } from '../storage/node.ts';
 import { decodeBase64Standard } from '../util/portable.ts';
 import { createHasherSync } from '../crypto/sync.ts';
 import pako from 'pako';
@@ -128,6 +128,7 @@ export interface MobileLocalRuntimeBundle {
   readonly anki: AnkiLocalRuntime;
   readonly sync: SyncLocalRuntime;
   readonly providerFiles: ProviderFiles;
+  readyForSync(): Promise<void>;
   flushPending(): Promise<void>;
   loadPersistedFile(path: string): Promise<void>;
   readonly vfsRepos: VfsReposLocalRuntime;
@@ -150,6 +151,11 @@ interface FileNode {
   data: Content;
   readers: number;
   mtimeMs: number;
+  /** OPFS has no utimes API. Retain the source timestamp on this version of the file. */
+  remoteModifiedNs?: bigint;
+  /** Atomic replacements can have the same byte length and physical millisecond. */
+  sourceTimes?: Map<string, bigint>;
+  untimedDownload?: string;
 }
 
 interface DirNode {
@@ -244,6 +250,9 @@ export class MobileLocalRuntime {
   private flushChain: Promise<void> = Promise.resolve();
   private hydration: Promise<void> | null = null;
   private hydrated = false;
+  private scanError: Error | undefined;
+  private syncTimes?: ReturnType<typeof mobileSyncFileTimes>;
+  private syncPreparation?: Promise<void>;
 
   constructor(dataDir: string, files: () => FilesService | undefined, options: MobileLocalRuntimeOptions = {}) {
     this.dataDir = dataDir.replace(/\/+$/, '') || '/';
@@ -396,6 +405,7 @@ export class MobileLocalRuntime {
   private async hydrate(): Promise<void> {
     const files = this.service;
     if (files === undefined) return;
+    this.scanError = undefined;
     // Only roots a synchronous port actually reads. `recovery/` and `tmp/` hold backup ZIPs and
     // picked archives; hydrating them would duplicate tens of megabytes into the Worker for nothing.
     const roots = [
@@ -405,10 +415,13 @@ export class MobileLocalRuntime {
       `${this.dataDir}/chat_v2_artifacts`,
       `${this.dataDir}/textbooks`,
       `${this.dataDir}/attachments`,
+      `${this.dataDir}/.skills`,
+      `${this.dataDir}/plugins`,
+      `${this.dataDir}/pdf_ocr_sessions`,
     ];
     for (const root of roots) {
       try {
-        if (!(await files.exists(root).catch(() => false))) continue;
+        if (!(await files.exists(root))) continue;
         if (this.changedDuringHydration(this.resolvePath(root))) continue;
         this.ensureDirs(this.resolvePath(root));
         for await (const entry of walkEntries(files, root)) {
@@ -421,17 +434,21 @@ export class MobileLocalRuntime {
           if (entry.kind !== 'file') continue;
           try {
             const content = await (entry.openSnapshot?.() ?? files.openLocalSnapshot?.(entry.path) ?? files.readBytes(entry.path));
-            if (!this.changedDuringHydration(path)) this.setFile(path, content, false);
+            const modifiedMs = content instanceof Uint8Array ? (await files.stat(entry.path)).modifiedMs : content.modifiedMs;
+            if (!this.changedDuringHydration(path)) this.setFile(path, content, false).mtimeMs = modifiedMs;
           } catch (error) {
-            this.log?.warn(`mobile local runtime could not hydrate ${entry.path}: ${
-              error instanceof Error ? error.message : String(error)}`);
+            const detail = `mobile local runtime could not hydrate ${entry.path}: ${error instanceof Error ? error.message : String(error)}`;
+            this.scanError ??= new Error(detail);
+            this.log?.warn(detail);
           }
         }
       } catch (error) {
-        this.log?.warn(`mobile local runtime could not scan ${root}: ${
-          error instanceof Error ? error.message : String(error)}`);
+        const detail = `mobile local runtime could not scan ${root}: ${error instanceof Error ? error.message : String(error)}`;
+        this.scanError ??= new Error(detail);
+        this.log?.warn(detail);
       }
     }
+    if (this.scanError) return;
     this.hydrated = true;
     this.locallyWritten.clear();
   }
@@ -502,12 +519,13 @@ export class MobileLocalRuntime {
     if (write) this.pendingWrites.set(node, write);
   }
 
-  private writeDurableFile(path: string, bytes: Uint8Array, sha256?: string): Promise<void> {
+  private writeDurableFile(path: string, bytes: Uint8Array, sha256?: string, exclusive = false): Promise<void> {
     const target = this.resolvePath(path);
     const operation = this.flushChain.then(async () => {
       const service = this.service;
       if (!service) throw new Error('Mobile asset storage is unavailable');
       const existing = await service.exists(target) ? await service.stat(target) : null;
+      if (exclusive && existing) throw EEXIST(target);
       if (existing && existing.kind !== 'file') throw EISDIR(target);
       let matches = false;
       if (sha256 && existing?.size === bytes.byteLength) {
@@ -537,7 +555,9 @@ export class MobileLocalRuntime {
       }
       const persisted = await service.stat(target);
       if (persisted.kind !== 'file' || persisted.size !== bytes.byteLength) throw new Error(`Mobile asset was not completely persisted: ${target}`);
-      await this.releasePersistedBytes(target, this.setFile(target, bytes));
+      const node = this.setFile(target, bytes);
+      node.mtimeMs = persisted.modifiedMs;
+      await this.releasePersistedBytes(target, node);
     });
     // Other staged writes can proceed after a failed upload; the caller still sees the rejection.
     this.flushChain = operation.catch(() => undefined);
@@ -600,13 +620,13 @@ export class MobileLocalRuntime {
   }
 
   /** A failed hard delete must leave the session's existing files usable for a retry. */
-  private removeChatDirectory(path: string): Promise<void> {
+  private removeDurablePath(path: string, options: { recursive?: boolean; force?: boolean } = {}): Promise<void> {
     const target = this.resolvePath(path);
     this.markChanged(target);
     const result = this.enqueue(async files => {
       const entries = this.directoryEntries(target);
       for (const [, node] of entries) this.preserveReaders(node);
-      await files.rm(target, { recursive: true, force: true });
+      await files.rm(target, options);
       for (const [key, node] of entries) {
         if (this.nodes.get(key) === node) this.nodes.delete(key);
       }
@@ -676,10 +696,29 @@ export class MobileLocalRuntime {
     for (const [, value] of moved) if (value.kind === 'file' && !(value.data instanceof Uint8Array)) {
       value.data = readContent(value.data);
     }
-    this.enqueue(async () => {
-      await this.service?.rename(source, target, { overwrite: true, createParents: true });
+    // APKG export writes a temporary file and renames it synchronously. The shell
+    // can open the target only after both operations have succeeded in OPFS.
+    const sourceWrite = this.pendingWrites.get(node);
+    const renamed = this.enqueue(async files => {
+      await sourceWrite;
+      let webViewCopy;
+      if (node.kind === 'file' && node.sourceTimes && this.syncTimes) {
+        const physical = await files.stat(source);
+        for (const [sha256, sourceNs] of node.sourceTimes) {
+          this.syncTimes.remember(target, physical.modifiedMs, physical.size, sha256, sourceNs);
+          if (sha256) webViewCopy = this.syncTimes.webViewCopy(target, physical.modifiedMs, physical.size, sha256);
+        }
+      } else if (node.kind === 'file' && node.untimedDownload && this.syncTimes) {
+        const physical = await files.stat(source);
+        webViewCopy = this.syncTimes.webViewCopy(target, physical.modifiedMs, physical.size, node.untimedDownload, true);
+      }
+      await files.rename(source, target, { overwrite: true, createParents: true, webViewCopy });
+      if (node.kind === 'file') delete node.untimedDownload;
       for (const [key, value] of moved) if (value.kind === 'file') await this.releasePersistedBytes(key, value);
     });
+    if (renamed) {
+      for (const [, value] of moved) this.pendingWrites.set(value, renamed);
+    }
   }
 
   copyFile(from: string, to: string): void {
@@ -697,6 +736,72 @@ export class MobileLocalRuntime {
     const path = `${prefix}${Math.random().toString(36).slice(2, 10)}`;
     this.mkdirp(path);
     return this.resolvePath(path);
+  }
+
+  /** A terminated Worker cannot release its upload copies. This directory is
+   * private to file uploads. Never reclaim older files in the shared tmp root,
+   * a currently active directory, or a directory with unexpected contents. */
+  private async clearInterruptedUploads(root: string): Promise<void> {
+    const files = this.service;
+    if (!files) throw new Error('Mobile storage is unavailable');
+    if (!await files.exists(root)) return;
+    for (const dir of await files.readDir(root)) {
+      if (dir.kind !== 'directory' || this.nodes.has(dir.path)) continue;
+      const name = /^ds-sync-up-[a-z0-9]{8}$/u.test(dir.name) ? 'source.tmp'
+        : /^dsbk-up-[a-z0-9]{8}$/u.test(dir.name) ? 'payload.tmp' : null;
+      if (!name) continue;
+      const entries = await files.readDir(dir.path);
+      // OPFS atomic writes use .<target>.<12 hexadecimal digits>.tmp.
+      const safe = entries.every(entry => {
+        const atomic = /^\.(source\.tmp|payload\.tmp)\.[0-9a-f]{12}\.tmp$/u.exec(entry.name);
+        return entry.kind === 'file' && (atomic?.[1] ?? entry.name) === name;
+      });
+      if (!safe) continue;
+      for (const entry of entries) await files.rm(entry.path, { force: true });
+      await files.rm(dir.path, { force: true });
+    }
+  }
+
+  private async prepareSyncState(db: SqlExecutor, uploadRoot: string): Promise<void> {
+    // Successful access to sync_state requires the exclusive SQLite OPFS pool.
+    // A second Worker in locked recovery mode must not touch the first one's files.
+    const times = mobileSyncFileTimes(db);
+    await times.restore((path, physicalMs, size, sha256, sourceNs) => {
+      const node = this.nodes.get(path);
+      if (node?.kind !== 'file' || Math.trunc(node.mtimeMs) !== physicalMs || contentSize(node.data) !== size) return false;
+      (node.sourceTimes ??= new Map()).set(sha256, sourceNs);
+      // Asset scans supply the digest already calculated for the transfer.
+      // Versions without a digest use physical metadata alone.
+      if (!sha256) node.remoteModifiedNs = sourceNs;
+      return true;
+    }, async row => {
+      const node = this.nodes.get(row.path);
+      if (node?.kind !== 'file') return null;
+      const size = contentSize(node.data), modified = Math.trunc(node.mtimeMs);
+      if (row.size_bytes === size) {
+        const hash = createHasherSync('SHA-256');
+        for (let offset = 0; offset < size; offset += 65536) {
+          hash.update(readContent(node.data, offset, Math.min(offset + 65536, size)));
+        }
+        if (hash.digestHex() === row.source_sha256) return modified;
+      }
+      // createWritable leaves an existing file untouched until close(). A later
+      // local edit must not be mistaken for a placeholder from an aborted copy.
+      if (row.copy_origin !== 'new' || size !== 0 || row.size_bytes === 0) return null;
+      if (row.placeholder_ms === modified) {
+        await this.removeDurablePath(row.path, { force: true });
+      } else if (row.placeholder_ms === null) {
+        // Crash between creating a new handle and recording its physical time.
+        const stamp = new Date().toISOString().replace(/[-:TZ.]/gu, '');
+        const saved = row.path + '.conflict-' + globalThis.crypto.randomUUID() + '-' + stamp;
+        await this.writeDurableFile(saved, this.readBytes(row.path), undefined, true);
+        await this.removeDurablePath(row.path, { force: true });
+        throw new Error('已保留中断下载期间无法确认的本机文件，请检查后重试同步：' + saved);
+      }
+      return null;
+    });
+    await this.clearInterruptedUploads(uploadRoot);
+    this.syncTimes = times;
   }
 
   // ------------------------------------------------------------------ fd-based reads / writes
@@ -814,7 +919,8 @@ export class MobileLocalRuntime {
     const node = openedNode ?? this.nodes.get(target);
     const kind: FileKind = kindOverride ?? node?.kind ?? (() => { throw ENOENT(target); })();
     const size = node?.kind === 'file' ? contentSize(node.data) : 0;
-    const mtimeMs = node?.mtimeMs ?? 0;
+    const mtimeMs = node?.kind === 'file' && node.remoteModifiedNs !== undefined
+      ? Number(node.remoteModifiedNs / 1_000_000n) : node?.mtimeMs ?? 0;
     return {
       kind,
       size,
@@ -832,17 +938,18 @@ export class MobileLocalRuntime {
 
   statBigShape(path: string | Uint8Array) {
     const shape = this.statShape(path);
+    const node = this.node(this.resolvePath(path));
     return {
       ...shape,
       size: BigInt(shape.size),
-      mtimeNs: BigInt(Math.trunc(shape.mtimeMs)) * 1_000_000n,
+      mtimeNs: (node.kind === 'file' ? node.remoteModifiedNs : undefined) ?? BigInt(Math.trunc(shape.mtimeMs)) * 1_000_000n,
     };
   }
 
   // ------------------------------------------------------------------ plugin views
 
   /** Shared port object; `createMobileLocalRuntime` returns the per-plugin surface of this. */
-  views(): MobileLocalRuntimeBundle {
+  views(noteDeletionVfs?: () => SqlExecutor, syncState?: () => SqlExecutor): MobileLocalRuntimeBundle {
     const tree = this;
     const stat = (path: string | Uint8Array) => tree.statShape(path);
     const bigStat = (path: string | Uint8Array) => tree.statBigShape(path);
@@ -901,7 +1008,30 @@ export class MobileLocalRuntime {
       const service = tree.service;
       if (!service) throw new Error('Mobile storage is unavailable');
       const target = tree.resolvePath(path);
-      tree.setFile(target, service.openLocalSnapshot ? await service.openLocalSnapshot(target) : await service.readBytes(target));
+      if (service.openLocalSnapshot) tree.setFile(target, await service.openLocalSnapshot(target));
+      else {
+        const physical = await service.stat(target);
+        tree.setFile(target, await service.readBytes(target)).mtimeMs = physical.modifiedMs;
+      }
+    };
+
+    // A failed OPFS rename must reject the sync command and leave the old target readable.
+    const renameDurableFile = async (from: string, to: string) => {
+      const source = tree.resolvePath(from), target = tree.resolvePath(to);
+      const node = tree.node(source), previous = tree.nodes.get(target);
+      const originalWrite = tree.pendingWrites.get(node);
+      tree.rename(source, target);
+      try { await waitForWrite(target); }
+      catch (error) {
+        if (tree.nodes.get(target) === node) {
+          if (previous) tree.nodes.set(target, previous);
+          else tree.nodes.delete(target);
+          if (!tree.nodes.has(source)) tree.nodes.set(source, node);
+          if (originalWrite) tree.pendingWrites.set(node, originalWrite);
+          else tree.pendingWrites.delete(node);
+        }
+        throw error;
+      }
     };
 
     const notes: NotesLocalRuntime = {
@@ -927,18 +1057,27 @@ export class MobileLocalRuntime {
       unlink: path => tree.unlink(path),
       classifyPath: rawPath => classifyPath(rawPath),
       assetLocalPathFromKey: key => assetLocalPathFromKey(key),
-      deleteAssetWithJournal: (_activeDir, _key, localPath) => {
-        if (!tree.exists(localPath)) return false;
-        tree.removeForce(localPath);
-        return true;
-      },
-      prepareAssetDeletion: (_conn: SqlExecutor, _activeDir, key, localPath): PreparedDeletionIntent => ({
-        operation_id: globalThis.crypto.randomUUID(), entity_key: key, local_path: localPath,
-        expected_hash: null, size: null,
+      ...mobileNoteAssetDeletions({
+        vfs: () => noteDeletionVfs?.() ?? unavailable('note deletion journal'),
+        read: path => tree.exists(path) ? tree.readBytes(path) : undefined,
+        enqueue(path, apply) {
+          if (!tree.service) throw new Error('Mobile storage is unavailable');
+          const target = tree.resolvePath(path);
+          tree.preserveReaders(tree.nodes.get(target));
+          tree.markChanged(target);
+          tree.nodes.delete(target);
+          return tree.enqueue(async files => {
+            let deleted = false;
+            try { deleted = await apply(files); }
+            finally {
+              if (!deleted && !tree.nodes.has(target) && await files.exists(target)) {
+                const bytes = await (files.openLocalSnapshot?.(target) ?? files.readBytes(target));
+                if (!tree.nodes.has(target)) tree.setFile(target, bytes);
+              }
+            }
+          })!;
+        },
       }),
-      finishAssetDeletion: (_conn, _activeDir, intent) => { tree.removeForce(intent.local_path); },
-      recoverAssetDeletions: () => 0,
-      registerNoteAssetRetention: (_retention: NoteAssetRetention): Disposer => new Disposer(() => undefined),
       createWorkerPool: () => null,
       copyFileVerified: async (source, target) => {
         if (isVirtualUri(source)) unavailable(`copy ${source}`);
@@ -1030,24 +1169,41 @@ export class MobileLocalRuntime {
     const sync: SyncLocalRuntime = {
       existsSync: path => tree.exists(path),
       statSync: path => stat(path) as SyncLocalStats,
-      statBigSync: path => bigStat(path) as SyncLocalBigStats,
+      statBigSync: (path, sha256) => {
+        if (sha256 !== undefined) {
+          const file = tree.fileNode(textPath(path));
+          if (file.sourceTimes) {
+            const source = file.sourceTimes.get(sha256) ?? file.sourceTimes.get('');
+            if (source !== undefined) file.remoteModifiedNs = source;
+            else delete file.remoteModifiedNs;
+          }
+        }
+        return bigStat(path) as SyncLocalBigStats;
+      },
       lstatSync: path => stat(path) as SyncLocalStats,
       readdirSync: path => tree.readDirNames(textPath(path)),
       readdirSyncRaw: path => tree.readDirNames(textPath(path)).map(name => encodeUtf8(name)),
       mkdirSync: (path) => { tree.mkdirp(path); return undefined; },
       rmSync: (path, options) => { tree.removePath(path, options); },
       copyFileSync: (from, to) => tree.copyFile(from, to),
+      copyFileDurably: (from, to) => tree.writeDurableFile(to, tree.readBytes(from), undefined, true),
       readFileSync: path => tree.readBytes(path),
       openSync: (path, flags) => tree.openFd(path, flags),
       writeSync: (fd, buffer, offset, length) => tree.writeFd(fd, buffer, offset, length),
       closeSync: fd => tree.closeFd(fd),
-      tmpDir: () => `${tree.dataDir}/tmp`,
+      tmpDir: purpose => purpose === 'upload' ? `${tree.dataDir}/tmp/.sync-upload-staging` : `${tree.dataDir}/tmp`,
       mkdtemp: prefix => tree.makeTempDir(prefix),
-      mkdir: async path => { tree.mkdirp(path); return undefined; },
+      mkdir: async path => { tree.mkdirp(path); await waitForWrite(path); return undefined; },
       stat: async path => stat(path) as SyncLocalStats,
       statBig: async path => bigStat(path) as SyncLocalBigStats,
-      rename: async (from, to) => { tree.rename(from, to); },
-      rm: async (path, options) => { tree.removePath(path, options); },
+      rename: renameDurableFile,
+      rm: (path, options) => tree.removeDurablePath(path, options),
+      setModifiedTime: async (path, epochNanos, sha256 = '') => {
+        const file = tree.fileNode(path);
+        file.remoteModifiedNs = epochNanos;
+        file.sourceTimes = new Map([[sha256, epochNanos]]);
+      },
+      markUntimedDownload: (path, sha256) => { tree.fileNode(path).untimedDownload = sha256; },
       writeFile: (path, data) => tree.writeDurableFile(path, data),
       open: async (path, flags): Promise<SyncLocalAsyncHandle> => {
         const fd = tree.openFd(path, flags);
@@ -1203,12 +1359,16 @@ export class MobileLocalRuntime {
         if (node.kind === 'file' && tree.pendingWrites.has(node)) tree.nodes.delete(target);
         else tree.removeForce(target);
       },
-      removeDirForce: path => tree.removeChatDirectory(path),
+      removeDirForce: path => tree.removeDurablePath(path, { recursive: true, force: true }),
     };
 
     const providerFiles: ProviderFiles = {
       constants: { O_APPEND: 1024, O_CREAT: 64, O_WRONLY: 1 },
       tmpDir: sync.tmpDir, mkdtemp: sync.mkdtemp,
+      async prepareDownloadPartial(path) {
+        const target = tree.resolvePath(path);
+        if (!tree.exists(target) && await tree.service?.exists(target)) await loadPersistedFile(target);
+      },
       async mkdir(path) { tree.mkdirp(path); return undefined; },
       async stat(path) { return stat(path); },
       async lstat(path) { return stat(path); },
@@ -1226,9 +1386,9 @@ export class MobileLocalRuntime {
         const path = tree.resolvePath(to);
         await tree.releasePersistedBytes(path, tree.setFile(path, bytes));
       },
-      async rename(from, to) { tree.rename(from, to); await tree.flushChain; },
+      rename: renameDurableFile,
       async unlink(path) { tree.unlink(path); await tree.flushChain; },
-      async rm(path, options) { tree.removePath(path, options); await tree.flushChain; },
+      rm: (path, options) => tree.removeDurablePath(path, options),
       async rmdir(path) { tree.removePath(path); await tree.flushChain; },
       async readdir(path) { return tree.readDirNames(path); },
       async *readChunks(path, chunkSize) {
@@ -1279,6 +1439,19 @@ export class MobileLocalRuntime {
     };
     return {
       vfs, notes, qbank, anki, sync, providerFiles, vfsRepos, chat,
+      readyForSync: async () => {
+        await tree.startHydration();
+        await tree.flushChain;
+        if (tree.scanError) throw tree.scanError;
+        if (!tree.hydrated) throw new Error('Mobile storage is unavailable');
+        if (syncState && !tree.syncTimes) {
+          tree.syncPreparation ??= tree.prepareSyncState(syncState(), sync.tmpDir('upload')).catch(error => {
+            tree.syncPreparation = undefined;
+            throw error;
+          });
+          await tree.syncPreparation;
+        }
+      },
       flushPending: () => tree.flushChain,
       loadPersistedFile,
     };
@@ -1348,7 +1521,7 @@ export function mobileLocalRuntime(ctx: Context, options: MobileLocalRuntimeOpti
   const runtime = new MobileLocalRuntime(dataDir, () => {
     return ctx.reflect.get('files', false) as FilesService | undefined;
   }, { ...options, log });
-  const bundle = runtime.views();
+  const bundle = runtime.views(() => ctx.storage.database('vfs'), () => ctx.storage.database('sync_state'));
   runtimes.set(dataDir, { bundle, runtime });
   hydrate(runtime);
   return bundle;

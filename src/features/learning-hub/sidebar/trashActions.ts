@@ -4,7 +4,7 @@ import { VfsErrorCode, reportError } from '@/shared/result';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { pLimit } from '@/utils/concurrency';
-import { finderUndoStack } from '../utils/finderUndoStack';
+import { finderUndoStack, runFinderUndo, type FinderSoftDeleteUndoOp } from '../utils/finderUndoStack';
 import { useDesktopStore } from '../stores/desktopStore';
 import type { ResourceListItem } from '../types';
 import type { DeleteConfirmTarget, SidebarT, SoftDeleteTarget } from './sidebarConstants';
@@ -27,16 +27,12 @@ export function showSoftDeleteUndo(
 ): void {
   if (targets.length === 0) return;
   const generation = ++softDeleteUndoGenRef.current;
-  finderUndoStack.push({
+  const op: FinderSoftDeleteUndoOp = {
     kind: 'soft-delete',
-    targets: targets.map((target) => ({ id: target.id, type: target.type, name: target.name })),
-  });
-
-  // ★ 悬挂引用清理：资源/文件夹入回收站即移除对应桌面快捷方式；
-  // 快照被移除的快捷方式，Undo 恢复资源时原样放回（不丢用户桌面布局）。
-  const prunedShortcuts = useDesktopStore
-    .getState()
-    .pruneShortcutsForTargets(targets.map((target) => target.id));
+    targets: targets.map(({ id, type, name }) => ({ id, type, name })),
+    shortcuts: useDesktopStore.getState().pruneShortcutsForTargets(targets.map((target) => target.id)),
+  };
+  finderUndoStack.push(op);
 
   const message = opts?.refCount && opts.refCount > 0
     ? t('finder.movedToTrashWithRefs', { count: opts.refCount })
@@ -44,61 +40,45 @@ export function showSoftDeleteUndo(
       ? t('finder.movedToTrash')
       : t('finder.batchMovedToTrash', { count: targets.length });
 
-  let undoConsumed = false;
   showGlobalNotification('success', message, undefined, {
     action: {
       label: t('finder.undo'),
-      onClick: () => {
-        if (undoConsumed) return;
-        undoConsumed = true;
-        void (async () => {
-          if (softDeleteUndoInFlightRef.current) {
-            return;
-          }
-          softDeleteUndoInFlightRef.current = true;
-          const limit = pLimit(3);
-          try {
-            const results = await Promise.all(
-              targets.map((target) =>
-                limit(async () => trashApi.restoreItem(target.id, target.type))
-              )
-            );
-            // 恢复成功的目标：放回其桌面快捷方式
-            if (prunedShortcuts.length > 0) {
-              const restoredIds = new Set(
-                targets.filter((_, index) => results[index]?.ok).map((target) => target.id)
-              );
-              useDesktopStore.getState().restoreShortcuts(
-                prunedShortcuts.filter((shortcut) => {
-                  const targetId = shortcut.target.resourceId ?? shortcut.target.folderId;
-                  return targetId != null && restoredIds.has(targetId);
-                })
-              );
-            }
-            const failed = results.filter((r) => !r.ok).length;
-            if (failed === 0) {
-              showGlobalNotification('success', t('finder.restored'));
-            } else if (failed < results.length) {
-              showGlobalNotification('warning', t('finder.trash.restoreSuccess'));
-            } else {
-              const firstErr = results.find((r) => !r.ok);
-              showGlobalNotification(
-                'error',
-                firstErr && !firstErr.ok
-                  ? firstErr.error.toUserMessage()
-                  : t('finder.trash.restoreSuccess')
-              );
-            }
-            if (isMountedRef.current || generation === softDeleteUndoGenRef.current) {
-              await handleRefresh();
-            }
-          } finally {
-            softDeleteUndoInFlightRef.current = false;
-          }
-        })();
-      },
+      onClick: () => finderUndoStack.undo(async () => {
+        if (softDeleteUndoInFlightRef.current) return;
+        softDeleteUndoInFlightRef.current = true;
+        try {
+          await restoreFinderDeletion(op, t);
+          if (isMountedRef.current || generation === softDeleteUndoGenRef.current) await handleRefresh();
+        } finally {
+          softDeleteUndoInFlightRef.current = false;
+        }
+      }, op),
     },
   });
+}
+
+// 仅移除成功目标，失败项留在原位置，保留通知与快捷键共用的记录。
+export async function restoreFinderDeletion(op: FinderSoftDeleteUndoOp, t: SidebarT) {
+  const limit = pLimit(3);
+  const { targets } = op;
+  const results = await Promise.allSettled(targets.map((target) =>
+    limit(() => trashApi.restoreItem(target.id, target.type))
+  ));
+  const restored = targets.filter((_, i) => {
+    const result = results[i];
+    return result.status === 'fulfilled' && result.value.ok;
+  }).map(({ id }) => id);
+  const shortcuts = finderUndoStack.consumeDeletions('restored', restored);
+  if (shortcuts.length) useDesktopStore.getState().restoreShortcuts(shortcuts);
+  if (restored.length === targets.length) {
+    showGlobalNotification('success', t('finder.restored'));
+  } else if (restored.length > 0) {
+    showGlobalNotification('warning', t('finder.undoRestorePartial', { count: targets.length - restored.length }));
+  } else {
+    const first = results[0];
+    showGlobalNotification('error', first?.status === 'fulfilled' && !first.value.ok
+      ? first.value.error.toUserMessage() : t('finder.undoFailed'));
+  }
 }
 
 export interface DeleteToTrashContext {
@@ -344,18 +324,34 @@ export async function restoreTrashItem(
   id: string,
   itemType: string,
 ): Promise<void> {
-  const result = await trashApi.restoreItem(id, itemType);
+  const tracked = finderUndoStack.pendingDeletions().has(id);
+  const result = await runFinderUndo(async () => {
+    if (tracked && !finderUndoStack.pendingDeletions().has(id)) return;
+    const restored = await trashApi.restoreItem(id, itemType);
+    if (restored.ok) {
+      const shortcuts = finderUndoStack.consumeDeletions('restored', [id]);
+      if (shortcuts.length) useDesktopStore.getState().restoreShortcuts(shortcuts);
+    }
+    return restored;
+  });
 
   // ★ MEDIUM-005: 检查组件是否已卸载
   if (!isMountedRef.current) return;
 
-  if (result.ok) {
-    showGlobalNotification('success', t('finder.trash.restoreSuccessWithReindex'));
+  if (!result || result.ok) {
+    if (result) showGlobalNotification('success', t('finder.trash.restoreSuccessWithReindex'));
     handleRefresh();
   } else {
     reportError(result.error, 'restore item');
     showGlobalNotification('error', result.error.toUserMessage());
   }
+}
+
+// 只有宿主确认删除后才移除记录，且必须先于下一个排队的撤销。
+async function removeTrashTarget(id: string, itemType: string) {
+  const result = await trashApi.permanentlyDelete(id, itemType);
+  if (result.ok) finderUndoStack.consumeDeletions('removed', [id]);
+  return result;
 }
 
 // ★ 执行永久删除操作（AlertDialog 确认后调用）
@@ -364,10 +360,9 @@ export async function permanentlyDeleteTrashItem(
   id: string,
   itemType: string,
 ): Promise<void> {
-  const result = await trashApi.permanentlyDelete(id, itemType);
+  const result = await runFinderUndo(() => removeTrashTarget(id, itemType));
 
   if (result.ok) {
-    // ★ 悬挂引用清理：永久删除后移除对应桌面快捷方式（不可恢复，无需快照）
     useDesktopStore.getState().pruneShortcutsForTargets([id]);
     showGlobalNotification('success', t('finder.trash.deleteSuccess', { defaultValue: '已永久删除' }));
   } else {
@@ -398,15 +393,21 @@ export async function emptyTrashBin({
   t,
   handleRefresh,
 }: EmptyTrashContext): Promise<void> {
-  const result = await trashApi.emptyTrash();
+  const tracked = finderUndoStack.pendingDeletions();
+  const untracked = isTrashView ? items.map(item => item.id).filter(id => !tracked.has(id)) : [];
+  const result = await runFinderUndo(async () => {
+    // 列表可能分页或已过期。排队期间恢复的项目不再属于本次清空。
+    const ids = [...untracked, ...finderUndoStack.pendingDeletions()];
+    const emptied = await trashApi.emptyTrash();
+    if (emptied.ok && emptied.value > 0 && ids.length) {
+      finderUndoStack.consumeDeletions('removed', ids);
+      useDesktopStore.getState().pruneShortcutsForTargets(ids);
+    }
+    return emptied;
+  });
 
   if (result.ok) {
     softDeleteUndoGenRef.current += 1;
-    // ★ 悬挂引用清理：清空回收站后按当前回收站列表移除桌面快捷方式
-    //（列表可能被分页截断，属尽力清理；残余悬挂项打开时仍有 resourceNotFound 提示）
-    if (isTrashView && items.length > 0) {
-      useDesktopStore.getState().pruneShortcutsForTargets(items.map((item) => item.id));
-    }
     showGlobalNotification(
       'success',
       t('finder.trash.emptySuccess', { defaultValue: '回收站已清空' }) + ` (${result.value})`,
@@ -442,12 +443,15 @@ export async function permanentlyDeleteTrashBatch(
   let succeeded = 0;
   let failed = 0;
   const succeededIds: string[] = [];
-  for (const id of idsArray) {
-    const item = items.find(i => i.id === id);
-    if (!item) { failed++; continue; }
-    const result = await trashApi.permanentlyDelete(id, item.type);
-    if (result.ok) { succeeded++; succeededIds.push(id); } else { failed++; }
-  }
+  // 整批占用一次写入队列，避免撤销在两次永久删除之间恢复后续目标。
+  await runFinderUndo(async () => {
+    for (const id of idsArray) {
+      const item = items.find(i => i.id === id);
+      if (!item) { failed++; continue; }
+      const result = await removeTrashTarget(id, item.type);
+      if (result.ok) { succeeded++; succeededIds.push(id); } else { failed++; }
+    }
+  });
   // ★ 悬挂引用清理：批量永久删除后移除对应桌面快捷方式
   if (succeededIds.length > 0) {
     useDesktopStore.getState().pruneShortcutsForTargets(succeededIds);

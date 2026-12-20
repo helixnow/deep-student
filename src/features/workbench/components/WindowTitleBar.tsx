@@ -272,13 +272,13 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
       clearTimeout(closeTimer.current);
       closeTimer.current = null;
     }
-    if (menuOpen || openTimer.current) return;
+    if (!focused || menuOpen || openTimer.current) return;
     setMenuAutoFocus(false);
     openTimer.current = setTimeout(() => {
       openTimer.current = null;
       setMenuOpen(true);
     }, TILE_MENU_HOVER_DELAY);
-  }, [menuOpen]);
+  }, [menuOpen, focused]);
 
   const scheduleClose = useCallback(() => {
     if (openTimer.current) {
@@ -304,10 +304,10 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
 
   const handleTileSelect = useCallback(
     (action: TileMenuAction) => {
-      closeMenu();
+      closeMenu(menuAutoFocus);
       onTileAction(action);
     },
-    [closeMenu, onTileAction],
+    [closeMenu, menuAutoFocus, onTileAction],
   );
 
   /** 长按绿灯直接开菜单：按满 TILE_MENU_LONGPRESS_DELAY 未松手即打开，
@@ -323,6 +323,12 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   }, []);
 
   useEffect(() => clearLongPress, [clearLongPress]);
+
+  useLayoutEffect(() => {
+    if (focused) return;
+    clearLongPress();
+    closeMenu();
+  }, [focused, clearLongPress, closeMenu]);
 
   const handleZoomPointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -523,7 +529,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   // todo/skills 工具栏整体 portal 进窗口标题栏（应用名已由菜单栏承接，居中标题冗余）；
   // 题目集/翻译/作文只放资源列表开关，保留居中标题
   const hostsAppTitlebarSlot = hostsAppTabs
-    || appTypeId === 'chat'
+    || seamlessChat
     || appTypeId === 'browser'
     || appTypeId === 'todo'
     || appTypeId === 'skills'
@@ -546,6 +552,22 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
     appTypeId === 'skills';
   /** 长标题被渐隐截断时，悬停标题栏空白区可见完整标题（三键自带 title 优先） */
   const barTooltip = titleOverflow ? title : undefined;
+  // Chat titles share the row with both pane controls, so a long title cannot cross the divider.
+  const centeredTitle = !suppressCenteredTitle && (
+    <div
+      className="wb-title-center pointer-events-none absolute top-0 flex h-full items-center justify-center"
+      aria-hidden={title === ''}
+    >
+      <span
+        ref={titleRef}
+        className="wb-title-text text-ui leading-none"
+        data-wb-window-title
+        data-wb-title-overflow={titleOverflow ? '' : undefined}
+      >
+        {title}
+      </span>
+    </div>
+  );
 
   return (
     <div
@@ -656,6 +678,8 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
             onKeyDown={(e) => {
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
+                e.stopPropagation();
+                clearLongPress();
                 clearTimers();
                 setMenuAutoFocus(true);
                 setMenuOpen(true);
@@ -671,7 +695,9 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
             onSelect={handleTileSelect}
             onRequestClose={(options) => closeMenu(options?.returnFocus ?? true)}
             onHoverChange={(hovering) => {
-              if (hovering) scheduleOpen();
+              // Only the zoom button can start a hover-open timer. A menu
+              // moving under the pointer during tiling may only cancel close.
+              if (hovering) clearTimers();
               else scheduleClose();
             }}
           />
@@ -682,24 +708,11 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
           className="wb-title-app-slot"
           data-wb-titlebar-slot
           data-window-id={windowId}
-        />
-      ) : null}
-      {/* 标题绝对居中（不受左侧三键宽度影响）；安全内距 80px/112px，溢出时 mask 渐隐 */}
-      {!suppressCenteredTitle ? (
-        <div
-          className="wb-title-center pointer-events-none absolute top-0 flex h-full items-center justify-center"
-          aria-hidden={title === ''}
         >
-          <span
-            ref={titleRef}
-            className="wb-title-text text-ui leading-none"
-            data-wb-window-title
-            data-wb-title-overflow={titleOverflow ? '' : undefined}
-          >
-            {title}
-          </span>
+          {seamlessChat && centeredTitle}
         </div>
       ) : null}
+      {!seamlessChat && centeredTitle}
       {isNarrowViewport ? (
         <div
           className="wb-title-accessory wb-title-narrow-menu"

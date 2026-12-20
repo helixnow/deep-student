@@ -130,7 +130,11 @@ test.describe.serial('⑭ startup recovery of interrupted processing and indexin
 
     // ① preview backfill.
     await expect.poll(() => file(PDF_PREVIEW)?.preview_json ?? null, { timeout: 60_000, message: 'the missing preview was not backfilled' }).not.toBeNull();
-    expect(file(PDF_PREVIEW)?.processing_status).toBe(finalStatus[PDF_PREVIEW]);
+    const restored = file(PDF_PREVIEW)!;
+    expect(restored.processing_status).toBe(finalStatus[PDF_PREVIEW]);
+    expect(JSON.parse(restored.preview_json!).pages).toEqual([
+      expect.objectContaining({ pageIndex: 0, blobHash: expect.stringMatching(/.+/), mimeType: expect.stringMatching(/^image\//) }),
+    ]);
 
     // ③ stuck indexing: reset to pending, picked up by the worker, indexed again with the resource text.
     await expect.poll(() => indexState()?.index_state, { timeout: 60_000, message: 'the resource stayed in indexing' }).toBe('indexed');
@@ -143,7 +147,7 @@ test.describe.serial('⑭ startup recovery of interrupted processing and indexin
     expect(log).toContain('[AppSetup] Recovered 1 stuck media processing tasks, scheduling auto-resume');
     expect(log).toContain(`[MediaProcessingService] Auto-resumed pipeline for recovered file: ${pdfIds[PDF_STUCK]}`);
     expect(log).toContain(`[AppSetup] Recovered ${unitCount + 1} stuck indexing records`);
-    expect(log).toContain('[PdfProcessingService] Backfill: found 1 historical PDFs missing preview_json');
+    expect(log).toContain('[PdfProcessingService] Backfill: found 1 historical PDFs needing preview render/expansion');
     expect(describeFailures(collectHealth(app, ['recovery-restart']))).toBe('');
   });
 });

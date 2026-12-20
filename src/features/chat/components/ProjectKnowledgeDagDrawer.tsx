@@ -1,3 +1,4 @@
+import i18n from 'i18next';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowsClockwise,
@@ -601,7 +602,7 @@ export const ProjectKnowledgeDagDrawer: React.FC<ProjectKnowledgeDagDrawerProps>
                       className="!h-auto inline-flex items-center gap-1 !px-2 !py-1 text-xs font-medium rounded border border-success/30 bg-success/10 text-success hover:bg-success/20 hover:text-success shrink-0"
                     >
                       <Play size={12} />
-                      <span>派发</span>
+                      <span>{i18n.t('chatV2:agentPanel.insertReadyTask', { defaultValue: '填入输入框' })}</span>
                     </DsButton>
                   )}
                 </div>

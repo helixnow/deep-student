@@ -18,8 +18,10 @@
  */
 
 import { useState, useEffect, useMemo } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import i18next from 'i18next';
 import type { ContextSnapshot, ContextRef, VfsContextRefData, VfsResourceRef } from '../context/types';
+import type { AttachmentMeta } from '../core/types/common';
 import { resourceStoreApi } from '../resources';
 import { resolveResourceRefsV2 } from '../context/vfsRefApi';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -97,13 +99,19 @@ interface CacheEntry {
 /** 无人引用的已完成条目最多保留数（超出按插入序淘汰） */
 const MAX_IDLE_PREVIEW_ENTRIES = 48;
 
-const previewCache = new Map<string, CacheEntry>();
+// Legacy message attachments predate VFS references. Keep the projection local
+// to this hook and never let an imported context ref choose a filesystem path.
+const legacySource = Symbol('legacyImageSource');
+type PreviewRef = ContextRef & { [legacySource]?: string };
+type PreviewKey = string | PreviewRef;
+const previewCache = new Map<PreviewKey, CacheEntry>();
 
-function refCacheKey(ref: ContextRef): string {
+function refCacheKey(ref: PreviewRef): PreviewKey {
+  if (ref[legacySource]) return ref;
   return `${ref.resourceId}\u0000${ref.hash}`;
 }
 
-function disposeEntry(key: string, entry: CacheEntry): void {
+function disposeEntry(key: PreviewKey, entry: CacheEntry): void {
   if (previewCache.get(key) === entry) previewCache.delete(key);
   entry.result?.previews.forEach(({ asset }) => revokeImagePreviewAsset(asset));
 }
@@ -130,7 +138,7 @@ function emptyResults(refs: ContextRef[], error: string | null): Map<ContextRef,
  * 批量加载一组引用：resources 表取 VfsContextRefData → 一次 IPC 解析全部
  * VFS 图片引用 → 每张图转成 blob URL + 缩略图。
  */
-async function loadRefPreviews(refs: ContextRef[]): Promise<Map<ContextRef, RefLoadResult>> {
+async function loadRefPreviews(refs: PreviewRef[]): Promise<Map<ContextRef, RefLoadResult>> {
   const results = new Map<ContextRef, RefLoadResult>();
   for (const ref of refs) results.set(ref, { previews: [], error: null, failed: false });
 
@@ -141,6 +149,16 @@ async function loadRefPreviews(refs: ContextRef[]): Promise<Map<ContextRef, RefL
   for (const ref of refs) {
     const result = results.get(ref)!;
     try {
+      const source = ref[legacySource];
+      if (source) {
+        const content = source.startsWith('data:') ? source : await invoke<string>('get_image_as_base64', {
+          relativePath: source.split('/').map(encodeURIComponent).join('/'),
+        });
+        const asset = await createImagePreviewAsset(content);
+        if (asset) result.previews.push({ name: ref.displayName || ref.resourceId, asset });
+        else result.failed = true;
+        continue;
+      }
       // 1.1 从 resources 表获取资源（res_xxx）
       const resource = await resourceStoreApi.get(ref.resourceId);
 
@@ -244,7 +262,7 @@ async function loadRefPreviews(refs: ContextRef[]): Promise<Map<ContextRef, RefL
  */
 function acquirePreviewEntries(refs: ContextRef[]): CacheEntry[] {
   const missing: ContextRef[] = [];
-  const missingKeys = new Set<string>();
+  const missingKeys = new Set<PreviewKey>();
   for (const ref of refs) {
     const key = refCacheKey(ref);
     if (!previewCache.has(key) && !missingKeys.has(key)) {
@@ -267,7 +285,7 @@ function acquirePreviewEntries(refs: ContextRef[]): CacheEntry[] {
           entry.result = result;
           // 加载期间所有使用者都已离开：失败条目直接丢弃，成功条目参与淘汰
           if (entry.refCount === 0) {
-            if (result.failed) disposeEntry(key, entry);
+            if (result.failed || typeof key !== 'string') disposeEntry(key, entry);
             else evictIdleEntries();
           }
           return result;
@@ -284,7 +302,7 @@ function acquirePreviewEntries(refs: ContextRef[]): CacheEntry[] {
   });
 }
 
-function releasePreviewEntries(entries: Array<[string, CacheEntry]>): void {
+function releasePreviewEntries(entries: Array<[PreviewKey, CacheEntry]>): void {
   for (const [, entry] of entries) {
     entry.refCount = Math.max(0, entry.refCount - 1);
   }
@@ -292,7 +310,7 @@ function releasePreviewEntries(entries: Array<[string, CacheEntry]>): void {
   // 引用；等这一轮结束再判断，避免把刚失败的引用丢掉又重复请求一遍
   setTimeout(() => {
     for (const [key, entry] of entries) {
-      if (entry.refCount === 0 && entry.result?.failed) disposeEntry(key, entry);
+      if (entry.refCount === 0 && entry.result && (entry.result.failed || typeof key !== 'string')) disposeEntry(key, entry);
     }
     evictIdleEntries();
   }, 0);
@@ -327,6 +345,7 @@ function isImageRef(ref: ContextRef): boolean {
 export function useImagePreviewsFromRefs(
   contextSnapshot?: ContextSnapshot,
   maxCount = Infinity,
+  attachments?: readonly AttachmentMeta[],
 ): UseImagePreviewsFromRefsResult {
   const [imagePreviews, setImagePreviews] = useState<ImagePreview[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -336,9 +355,20 @@ export function useImagePreviewsFromRefs(
 
   // 提取图片类型的引用
   const imageRefs = useMemo(() => {
-    if (!contextSnapshot?.userRefs) return [];
-    return contextSnapshot.userRefs.filter(isImageRef);
-  }, [contextSnapshot?.userRefs]);
+    const refs: PreviewRef[] = contextSnapshot?.userRefs?.filter(isImageRef) ?? [];
+    if (!Array.isArray(attachments)) return refs;
+    for (const attachment of attachments) {
+      const source = attachment?.previewUrl;
+      if (attachment?.type !== 'image' || typeof source !== 'string' || !source) continue;
+      if (refs.some(ref => ref.resourceId === attachment.resourceId)) continue;
+      const inline = /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif|heif|heic);base64,/.test(source);
+      if (!inline && (!/^(?:images|notes_assets)\/.+\.(?:png|jpe?g|gif|webp|bmp|avif|heif|heic)$/i.test(source)
+        || /[\\\0]/.test(source) || source.split('/').some(part => !part || part === '.' || part === '..'))) continue;
+      refs.push({ resourceId: `legacy:${attachment.id}`, hash: '', typeId: 'image',
+        displayName: attachment.name, [legacySource]: source });
+    }
+    return refs;
+  }, [contextSnapshot?.userRefs, attachments]);
   const requestedRefs = useMemo(() => imageRefs.slice(0, maxCount), [imageRefs, maxCount]);
   // 展开同一快照时复用已构建的预览对象（保持引用稳定）；新的引用列表换新 Map，
   // 编辑/删除过的附件不会沿用旧对象。底层图片数据由共享缓存提供。
@@ -370,7 +400,7 @@ export function useImagePreviewsFromRefs(
     }));
 
     const entries = acquirePreviewEntries(requestedRefs);
-    const held = requestedRefs.map((ref, index) => [refCacheKey(ref), entries[index]] as [string, CacheEntry]);
+    const held = requestedRefs.map((ref, index) => [refCacheKey(ref), entries[index]] as [PreviewKey, CacheEntry]);
 
     void Promise.all(entries.map((entry) => entry.promise)).then((results) => {
       if (!isMounted) return;

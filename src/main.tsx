@@ -15,6 +15,7 @@ import { setDstuLogger, createLoggerFromDebugPlugin } from './dstu';
 import { dstuDebugLog } from '@/shared/debug/channels/dstu';
 import { debugMasterSwitch, debugLog } from './debug-panel/debugMasterSwitch';
 // ★ 平台检测初始化（为 Android WebView 兼容性添加 CSS 类）
+import { getErrorMessage } from './utils/errorUtils';
 import { initPlatformClasses } from './utils/platform';
 // ★ 材质档位提前初始化：把 data-wb-material 写到 <html>，让应用壳（侧边栏毛玻璃、
 // composer/菜单 blur、全屏遮罩）在不进入工作台时也能按档位降级。
@@ -426,6 +427,8 @@ const STARTUP_PREFLIGHT_TIMEOUT_MS = BACKEND_STARTUP_GATE_MS + 15_000;
 const PREFLIGHT_ATTEMPT_TIMEOUT_MS = 10_000;
 const MAINTENANCE_STATUS_TIMEOUT_MS = 30_000;
 
+class StartupRequestTimeout extends Error {}
+
 const withTimeout = async <T,>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> => {
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -433,7 +436,7 @@ const withTimeout = async <T,>(promise: Promise<T>, timeoutMs: number, label: st
       promise,
       new Promise<never>((_, reject) => {
         timeoutId = setTimeout(
-          () => reject(new Error(`${label} timed out after ${timeoutMs / 1000} seconds`)),
+          () => reject(new StartupRequestTimeout(`${label} timed out after ${timeoutMs / 1000} seconds`)),
           timeoutMs,
         );
       }),
@@ -455,9 +458,9 @@ const getStartupRecoveryStatusWithTimeout = async () => {
         `Startup recovery preflight attempt ${attempt}`,
       );
     } catch (error) {
-      // 纯浏览器直连 Vite（无 Electron/Tauri/WebUI 宿主桥）时直接退出重试，
-      // 避免在 <BootShell /> 死循环等待 125s 才进入 Web 预览降级分支。
-      if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
+      // 只重发未回应的冷启动请求。宿主已明确拒绝时，立即显示诊断和重试入口。
+      if (!(error instanceof StartupRequestTimeout) ||
+          !(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
         throw error;
       }
       console.warn(`[main] Startup preflight attempt ${attempt} failed, retrying`, error);
@@ -543,7 +546,7 @@ if (IS_POMODORO_MINI_WINDOW) {
       components: [{
         component: 'maintenance_status',
         status: 'blocked' as const,
-        reason: `Maintenance status unavailable: ${String(error)}`,
+        reason: getErrorMessage(error),
         dependency: null,
       }],
     },
@@ -576,6 +579,18 @@ if (IS_POMODORO_MINI_WINDOW) {
         return;
       }
 
+      // A second browser tab can open after a successful restore, long after
+      // the transient job expired. Do not start editors against the locked slot.
+      if (maintenanceStatus.is_in_maintenance_mode) {
+        const { getDataSpaceInfo } = await import('./utils/systemApi');
+        const space = await getDataSpaceInfo();
+        if (space.pending_slot && space.pending_slot !== space.active_slot) {
+          const { PendingRestoreScreen } = await import('./features/data-recovery/PendingRestoreScreen');
+          root.render(<PendingRestoreScreen />);
+          return;
+        }
+      }
+
       const kernel = await getUiKernel();
       if ((import.meta as any).env?.MODE === 'production' || enableDevStrictMode) {
         root.render(<React.StrictMode>{appTree(kernel)}</React.StrictMode>);
@@ -583,15 +598,14 @@ if (IS_POMODORO_MINI_WINDOW) {
         root.render(appTree(kernel));
       }
       startNormalFrontendRuntime();
-    })
-    .catch(async (error) => {
+    }, async (error) => {
       // 纯 Web 预览没有 Tauri IPC，可继续渲染；桌面端不能把预检故障误判为安全启动，
       // 因为恢复专用后端不会创建普通 AppState。
       if ((window as any).__TAURI_INTERNALS__) {
         const unavailable = [{
           component: 'startup_preflight',
           status: 'blocked' as const,
-          reason: `Startup recovery preflight unavailable: ${String(error)}`,
+          reason: getErrorMessage(error),
           dependency: null,
         }];
         useSystemStatusStore.getState().setComponentHealth(unavailable);
@@ -610,6 +624,10 @@ if (IS_POMODORO_MINI_WINDOW) {
         root.render(appTree(kernel));
       }
       startNormalFrontendRuntime();
+    })
+    .catch((error) => {
+      // 界面资源或内核初始化失败时保留前端错误与重载入口，不改写后端健康状态。
+      root.render(<TopLevelFallback error={error} />);
     });
   }
 }
@@ -701,6 +719,9 @@ const initializeMcpDebugRuntime = () => {
 // 🆕 P1防闪退：Chat V2 会话保存（应用生命周期）
 // 动态导入避免循环依赖，使用同步方式触发保存
 const triggerChatV2EmergencySave = () => {
+  // A completed restore has sealed this slot until restart. The old renderer
+  // must not write its in-memory session back over the restored data.
+  if (useSystemStatusStore.getState().maintenanceRequiresRestart) return;
   try {
     // 动态获取 sessionManager 和 autoSave（避免启动时循环依赖）
     const chatV2Module = (window as any).__CHAT_V2_EMERGENCY_SAVE__;

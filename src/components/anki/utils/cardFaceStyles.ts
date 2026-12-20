@@ -734,6 +734,10 @@ export function buildCardFaceCss(
   }
   if (options.stage) {
     parts.push(CARD_FACE_STAGE_CSS);
+  } else {
+    // 内联预览随内容增高。卡面自身没有可滚动空间时，手势应能继续滚动
+    // 外层卡组和会话。保留沙箱横向滚动策略及脚注等卡内交互。
+    parts.push('html, body { overscroll-behavior-y: auto; }');
   }
   return parts.join('\n');
 }

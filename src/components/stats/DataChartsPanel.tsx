@@ -9,6 +9,7 @@
  */
 
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
+import { useSettingsShellStore, type StatsRange as RangeDays } from '@/stores/settingsShellStore';
 import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -27,7 +28,6 @@ import {
   sanitizeNonNegativeTokens,
   sanitizePositiveTokens,
 } from '@/utils/promptCacheMetrics';
-import { getErrorMessage } from '@/utils/errorUtils';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
 import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl, type SegmentedControlOption } from '@/components/ui/SegmentedControl';
@@ -175,7 +175,7 @@ const Metric: React.FC<{
       {value}
     </div>
     {sub != null && (
-      <div className="mt-1.5 truncate text-2xs text-muted-foreground/70">{sub}</div>
+      <div className="mt-1.5 truncate text-2xs text-muted-foreground">{sub}</div>
     )}
   </div>
 );
@@ -188,7 +188,7 @@ const LegendChip: React.FC<{ color: string; label: string }> = ({ color, label }
 );
 
 const EmptyState: React.FC<{ label: string; className?: string }> = ({ label, className }) => (
-  <div className={cn('flex items-center justify-center text-xs text-muted-foreground/50', className)}>
+  <div className={cn('flex items-center justify-center text-xs text-muted-foreground', className)}>
     {label}
   </div>
 );
@@ -199,7 +199,8 @@ const EmptyState: React.FC<{ label: string; className?: string }> = ({ label, cl
 // ============================================================================
 
 interface TrendChartProps {
-  tokenData: UsageTrendPoint[];
+  days: number;
+  tokenData: UsageTrendPoint[] | null;
   sessionData: DailyActivity[];
   emptyLabel: string;
   tokensName: string;
@@ -207,6 +208,7 @@ interface TrendChartProps {
 }
 
 const TrendChart: React.FC<TrendChartProps> = ({
+  days,
   tokenData,
   sessionData,
   emptyLabel,
@@ -220,20 +222,27 @@ const TrendChart: React.FC<TrendChartProps> = ({
       if (normalized) sessionMap.set(normalized, session.sessions);
     }
 
-    return tokenData.map((item) => {
-      const normalized = normalizeDateLabel(item.timeLabel);
-      // 会话数据只覆盖近 7 天：范围外置 null 断线，而不是画出误导性的 0
-      const sessions = normalized && sessionMap.has(normalized) ? sessionMap.get(normalized)! : null;
-      const displayLabel = item.timeLabel.includes('-') ? item.timeLabel.slice(5) : item.timeLabel;
+    const tokensByDate = new Map<string, number>();
+    for (const item of tokenData ?? []) {
+      const date = normalizeDateLabel(item.timeLabel);
+      if (date) tokensByDate.set(date, item.totalTokens);
+    }
+
+    // The API returns a rolling window. Use the same inclusive local dates as
+    // the summary, including days with sessions but no model usage.
+    const now = new Date();
+    return Array.from({ length: days }, (_, i) => {
+      const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1 + i);
+      const key = formatLocalDateYmd(date);
       return {
-        timeLabel: displayLabel,
-        totalTokens: item.totalTokens,
-        sessions,
+        timeLabel: key.slice(5),
+        totalTokens: tokenData === null ? null : tokensByDate.get(key) ?? 0,
+        sessions: sessionMap.get(key) ?? null,
       };
     });
-  }, [tokenData, sessionData]);
+  }, [days, tokenData, sessionData]);
 
-  if (tokenData.length === 0) {
+  if (!combinedData.some(point => point.totalTokens || point.sessions)) {
     return <EmptyState label={emptyLabel} className="h-[220px]" />;
   }
 
@@ -375,19 +384,27 @@ const BarList: React.FC<{
 // 主组件
 // ============================================================================
 
-type RangeDays = '7' | '30' | '90';
-
-export const DataChartsPanel: React.FC<{ className?: string }> = ({ className }) => {
+export const DataChartsPanel: React.FC<{ className?: string; inSettings?: boolean }> = ({ className, inSettings }) => {
   // RUST-FIX(RF-W09-english-hardcoded-labels-localized): Rust 把活跃趋势图例的 “Tokens” 写死为英文，旁边的 “会话” 已本地化
   const { t } = useTranslation(['data', 'llm_usage', 'common', 'stats']);
 
-  const [rangeDays, setRangeDays] = useState<RangeDays>('30');
-  // 趋势图独立的时间范围（与顶部面板级控件解耦）
-  const [trendRange, setTrendRange] = useState<RangeDays>('30');
+  // 设置面板跨手机/桌面布局会重挂载。两个口径独立保留在设置会话中，
+  // 数据总览单独打开时仍有自己的选择。
+  const [localRange, setLocalRange] = useState<RangeDays>('30');
+  const [localTrend, setLocalTrend] = useState<RangeDays>('30');
+  const rangeDays = useSettingsShellStore(s => inSettings ? s.statsRange : localRange);
+  const trendRange = useSettingsShellStore(s => inSettings ? s.statsTrendRange : localTrend);
+  const setRangeDays = (value: RangeDays) => inSettings
+    ? useSettingsShellStore.setState({ statsRange: value }) : setLocalRange(value);
+  const setTrendRange = (value: RangeDays) => inSettings
+    ? useSettingsShellStore.setState({ statsTrendRange: value }) : setLocalTrend(value);
   const [loading, setLoading] = useState(true);
   const [trendLoading, setTrendLoading] = useState(true);
   const [chartsReady, setChartsReady] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loadedDays, setLoadedDays] = useState<number>();
+  const [loadedTrendDays, setLoadedTrendDays] = useState<number>();
+  const [usageFailed, setUsageFailed] = useState(false);
+  const [trendFailed, setTrendFailed] = useState(false);
   const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [trends, setTrends] = useState<UsageTrendPoint[]>([]);
   const [byModel, setByModel] = useState<ModelSummary[]>([]);
@@ -407,11 +424,12 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
     const reqSeq = ++llmReqSeqRef.current;
     try {
       setLoading(true);
-      setError(null);
+      setUsageFailed(false);
 
       const now = new Date();
       const today = formatLocalDateYmd(now);
-      const startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
+      // Usage queries include both local calendar dates, including today.
+      const startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1));
       const start = formatLocalDateYmd(startDate);
 
       const [summaryData, modelData, callerData] = await Promise.all([
@@ -421,15 +439,14 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
       ]);
 
       if (reqSeq !== llmReqSeqRef.current) return;
-      startTransition(() => {
-        setSummary(summaryData);
-        setByModel(modelData);
-        setByCaller(callerData);
-      });
+      setSummary(summaryData);
+      setByModel(modelData);
+      setByCaller(callerData);
+      setLoadedDays(days);
     } catch (err) {
       if (reqSeq !== llmReqSeqRef.current) return;
       console.error('[DataChartsPanel] Load error:', err);
-      setError(getErrorMessage(err));
+      setUsageFailed(true);
     } finally {
       if (reqSeq === llmReqSeqRef.current) {
         setLoading(false);
@@ -441,14 +458,15 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
     const reqSeq = ++trendReqSeqRef.current;
     try {
       setTrendLoading(true);
+      setTrendFailed(false);
       const trendsData = await LlmUsageApi.getTrends(trendDays, 'day');
       if (reqSeq !== trendReqSeqRef.current) return;
-      startTransition(() => {
-        setTrends(trendsData);
-      });
+      setTrends(trendsData);
+      setLoadedTrendDays(trendDays);
     } catch (err) {
       if (reqSeq !== trendReqSeqRef.current) return;
       console.error('[DataChartsPanel] Trend load error:', err);
+      setTrendFailed(true);
     } finally {
       if (reqSeq === trendReqSeqRef.current) {
         setTrendLoading(false);
@@ -607,6 +625,17 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
   );
 
   const initialLoading = loading && !summary;
+  const showUsage = loadedDays === days && !usageFailed;
+  const sessionActivity = chatStats.error ? [] : chatStats.dailyActivity;
+  const failure = (message: string, retry: () => void) => (
+    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm text-foreground">
+      <span>{message}</span>
+      <DsButton variant="outline" size="sm" onClick={retry} className="max-md:min-h-11">
+        <ArrowsClockwise size={14} className="mr-1.5" />
+        {t('llm_usage:actions.retry')}
+      </DsButton>
+    </div>
+  );
 
   return (
     <div className={cn('w-full [container-type:inline-size]', className)}>
@@ -628,21 +657,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
         </div>
       </div>
 
-      {error && !summary ? (
-        <div className={cn(GROUP_BOX_CLASS, 'flex flex-col items-center gap-2 py-12')}>
-          <p className="text-sm text-muted-foreground">{t('llm_usage:no_data_or_load_failed')}</p>
-          <p className="max-w-full truncate px-6 font-mono text-xs text-muted-foreground/50">{error}</p>
-          <DsButton
-            variant="ghost"
-            size="sm"
-            onClick={loadLlmData}
-            className="mt-1 rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-muted/50"
-          >
-            <ArrowsClockwise size={13} className="mr-1.5" />
-            {t('llm_usage:actions.retry')}
-          </DsButton>
-        </div>
-      ) : initialLoading || chatStats.loading ? (
+      {initialLoading || chatStats.loading ? (
         <div
           className="flex flex-col gap-4 [@container_(min-width:560px)]:gap-6"
           data-testid="stats-initial-skeleton"
@@ -697,102 +712,116 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
       ) : (
         <>
           {/* 概览指标条 */}
-          <Group>
+          {(!chatStats.error || showUsage) && <Group>
             <div className={KPI_GRID_CLASS}>
-              <Metric
-                label={t('common:chat_stats.total_sessions')}
-                value={chatStats.totalSessions.toLocaleString()}
-                sub={t('data:charts_panel.sessions_sub', {
-                  active: chatStats.activeSessions.toLocaleString(),
-                  archived: chatStats.archivedSessions.toLocaleString(),
-                })}
-              />
-              <Metric
-                label={t('common:chat_stats.total_messages')}
-                value={formatCompactNumber(chatStats.totalMessages)}
-                sub={t('data:charts_panel.messages_sub', {
-                  user: formatCompactNumber(chatStats.userMessages),
-                  ai: formatCompactNumber(chatStats.assistantMessages),
-                })}
-              />
-              <Metric
-                label={t('llm_usage:summary.totalCalls')}
-                value={formatCompactNumber(Number(summary?.totalRequests || 0))}
-                sub={t('data:charts_panel.in_range', { days })}
-              />
-              <Metric
-                label={t('llm_usage:summary.totalTokens')}
-                value={formatCompactNumber(Number(summary?.totalTokens || 0))}
-                sub={t('llm_usage:summary.tokenBreakdown', {
-                  prompt: formatCompactNumber(Number(summary?.totalPromptTokens || 0)),
-                  completion: formatCompactNumber(Number(summary?.totalCompletionTokens || 0)),
-                })}
-              />
+              {!chatStats.error && (
+                <>
+                  <Metric
+                    label={t('common:chat_stats.total_sessions')}
+                    value={chatStats.totalSessions.toLocaleString()}
+                    sub={t('data:charts_panel.sessions_sub', {
+                      active: chatStats.activeSessions.toLocaleString(),
+                      archived: chatStats.archivedSessions.toLocaleString(),
+                    })}
+                  />
+                  <Metric
+                    label={t('common:chat_stats.total_messages')}
+                    value={formatCompactNumber(chatStats.totalMessages)}
+                    sub={t('data:charts_panel.messages_sub', {
+                      user: formatCompactNumber(chatStats.userMessages),
+                      ai: formatCompactNumber(chatStats.assistantMessages),
+                    })}
+                  />
+                </>
+              )}
+              {showUsage && (
+                <>
+                  <Metric
+                    label={t('llm_usage:summary.totalCalls')}
+                    value={formatCompactNumber(Number(summary?.totalRequests || 0))}
+                    sub={t('data:charts_panel.in_range', { days })}
+                  />
+                  <Metric
+                    label={t('llm_usage:summary.totalTokens')}
+                    value={formatCompactNumber(Number(summary?.totalTokens || 0))}
+                    sub={t('llm_usage:summary.tokenBreakdown', {
+                      prompt: formatCompactNumber(Number(summary?.totalPromptTokens || 0)),
+                      completion: formatCompactNumber(Number(summary?.totalCompletionTokens || 0)),
+                    })}
+                  />
+                </>
+              )}
             </div>
-          </Group>
+          </Group>}
 
           {/* 会话 / 模型调用 明细分组 */}
           <div className="grid grid-cols-1 gap-6 [@container_(min-width:640px)]:grid-cols-2">
             <Group title={t('data:charts_panel.sessions_group')}>
-              <div className="divide-y divide-border/40">
-                <Row
-                  label={t('common:chat_stats.active_sessions')}
-                  value={chatStats.activeSessions.toLocaleString()}
-                />
-                <Row
-                  label={t('common:chat_stats.archived_sessions')}
-                  value={chatStats.archivedSessions.toLocaleString()}
-                />
-                <Row
-                  label={t('common:chat_stats.recent_sessions')}
-                  value={chatStats.recentSessions.toLocaleString()}
-                />
-                <Row
-                  label={t('common:chat_stats.avg_messages')}
-                  value={chatStats.avgMessagesPerSession}
-                  sub={t('common:chat_stats.avg_messages_desc')}
-                />
-              </div>
+              {chatStats.error ? failure(t('data:charts_panel.sessions_failed'), chatStats.refresh) : (
+                <div className="divide-y divide-border/40">
+                  <Row
+                    label={t('common:chat_stats.active_sessions')}
+                    value={chatStats.activeSessions.toLocaleString()}
+                  />
+                  <Row
+                    label={t('common:chat_stats.archived_sessions')}
+                    value={chatStats.archivedSessions.toLocaleString()}
+                  />
+                  <Row
+                    label={t('common:chat_stats.recent_sessions')}
+                    value={chatStats.recentSessions.toLocaleString()}
+                  />
+                  <Row
+                    label={t('common:chat_stats.avg_messages')}
+                    value={chatStats.avgMessagesPerSession}
+                    sub={t('common:chat_stats.avg_messages_desc')}
+                  />
+                </div>
+              )}
             </Group>
             <Group title={t('data:charts_panel.llm_group')}>
-              <div className="divide-y divide-border/40">
-                <Row
-                  label={t('llm_usage:summary.successRate')}
-                  value={successRate ? `${successRate}%` : '-'}
-                  sub={`${summary?.successRequests || 0} / ${summary?.totalRequests || 0}`}
-                />
-                <Row
-                  label={t('llm_usage:summary.avgDuration')}
-                  value={formatDuration(summary?.avgDurationMs)}
-                  sub={t('llm_usage:summary.perRequestAvg')}
-                />
-                <Row
-                  label={t('llm_usage:summary.promptTokens')}
-                  value={formatCompactNumber(Number(summary?.totalPromptTokens || 0))}
-                />
-                <Row
-                  label={t('llm_usage:summary.completionTokens')}
-                  value={formatCompactNumber(Number(summary?.totalCompletionTokens || 0))}
-                />
-                <Row
-                  label={t('llm_usage:summary.cacheHitRate')}
-                  value={summaryCacheMetrics ? `${Math.round(summaryCacheMetrics.hitPercent)}%` : '—'}
-                  sub={
-                    summaryCacheMetrics
-                      ? summaryCacheMetrics.cacheWriteTokens > 0
-                        ? t('llm_usage:summary.cacheReuseSubWithWrite', {
-                            cached: formatCompactNumber(summaryCacheMetrics.cachedTokens),
-                            prompt: formatCompactNumber(summaryCacheMetrics.effectivePromptTokens),
-                            write: formatCompactNumber(summaryCacheMetrics.cacheWriteTokens),
-                          })
-                        : t('llm_usage:summary.cacheReuseSub', {
-                            cached: formatCompactNumber(summaryCacheMetrics.cachedTokens),
-                            prompt: formatCompactNumber(summaryCacheMetrics.effectivePromptTokens),
-                          })
-                      : undefined
-                  }
-                />
-              </div>
+              {usageFailed ? failure(t('data:charts_panel.usage_failed', { days }), loadLlmData) : !showUsage ? (
+                <Skeleton className="m-4 h-36 rounded-md bg-foreground/[0.08]" />
+              ) : (
+                <div className="divide-y divide-border/40">
+                  <Row
+                    label={t('llm_usage:summary.successRate')}
+                    value={successRate ? `${successRate}%` : '-'}
+                    sub={`${summary?.successRequests || 0} / ${summary?.totalRequests || 0}`}
+                  />
+                  <Row
+                    label={t('llm_usage:summary.avgDuration')}
+                    value={formatDuration(summary?.avgDurationMs)}
+                    sub={t('llm_usage:summary.perRequestAvg')}
+                  />
+                  <Row
+                    label={t('llm_usage:summary.promptTokens')}
+                    value={formatCompactNumber(Number(summary?.totalPromptTokens || 0))}
+                  />
+                  <Row
+                    label={t('llm_usage:summary.completionTokens')}
+                    value={formatCompactNumber(Number(summary?.totalCompletionTokens || 0))}
+                  />
+                  <Row
+                    label={t('llm_usage:summary.cacheHitRate')}
+                    value={summaryCacheMetrics ? `${Math.round(summaryCacheMetrics.hitPercent)}%` : '—'}
+                    sub={
+                      summaryCacheMetrics
+                        ? summaryCacheMetrics.cacheWriteTokens > 0
+                          ? t('llm_usage:summary.cacheReuseSubWithWrite', {
+                              cached: formatCompactNumber(summaryCacheMetrics.cachedTokens),
+                              prompt: formatCompactNumber(summaryCacheMetrics.effectivePromptTokens),
+                              write: formatCompactNumber(summaryCacheMetrics.cacheWriteTokens),
+                            })
+                          : t('llm_usage:summary.cacheReuseSub', {
+                              cached: formatCompactNumber(summaryCacheMetrics.cachedTokens),
+                              prompt: formatCompactNumber(summaryCacheMetrics.effectivePromptTokens),
+                            })
+                        : undefined
+                    }
+                  />
+                </div>
+              )}
             </Group>
           </div>
 
@@ -803,7 +832,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
               <div className="flex w-full flex-col gap-2 [@container_(min-width:560px)]:w-auto [@container_(min-width:560px)]:flex-row [@container_(min-width:560px)]:items-center [@container_(min-width:560px)]:gap-3">
                 <div className="flex items-center gap-3">
                   <LegendChip color="hsl(var(--primary))" label={t('llm_usage:tokens')} />
-                  <LegendChip color="hsl(var(--success))" label={t('llm_usage:sessions')} />
+                  {!chatStats.error && <LegendChip color="hsl(var(--success))" label={t('llm_usage:sessions')} />}
                 </div>
                 <SegmentedControl<RangeDays>
                   ariaLabel={t('data:charts_panel.trend_range_label')}
@@ -817,15 +846,18 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
               </div>
             }
           >
-            {!chartsReady || (trendLoading && trends.length === 0) ? (
+            {trendFailed && failure(t('data:charts_panel.trend_failed', { days: trendDays }), loadTrends)}
+            {trendFailed && !sessionActivity.some(day => day.sessions) ? null
+              : !chartsReady || (!trendFailed && loadedTrendDays !== trendDays) ? (
               <div className="h-[240px] p-4" data-testid="trend-chart-skeleton">
                 <Skeleton className="h-full w-full rounded-md bg-foreground/[0.08]" />
               </div>
             ) : (
               <div className={cn('transition-opacity', trendLoading && 'opacity-50')}>
                 <TrendChart
-                  tokenData={trends}
-                  sessionData={chatStats.dailyActivity}
+                  days={trendDays}
+                  tokenData={trendFailed ? null : trends}
+                  sessionData={sessionActivity}
                   emptyLabel={t('llm_usage:no_data')}
                   tokensName={t('llm_usage:tokens')}
                   sessionsName={t('llm_usage:sessions')}
@@ -835,23 +867,24 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
           </Group>
 
           {/* 模型 / 模块分布 */}
-          <div className="grid grid-cols-1 gap-6 [@container_(min-width:760px)]:grid-cols-2">
-            <Group title={t('llm_usage:model_distribution')}>
-              <BarList
-                items={modelItems}
-                emptyLabel={t('llm_usage:no_data')}
-                formatCacheRate={formatCacheRate}
-              />
-            </Group>
-            <Group title={t('llm_usage:module_stats')}>
-              <BarList
-                items={callerItems}
-                emptyLabel={t('llm_usage:no_data')}
-                formatCacheRate={formatCacheRate}
-              />
-            </Group>
-          </div>
-
+          {showUsage ? (
+            <div className="grid grid-cols-1 gap-6 [@container_(min-width:760px)]:grid-cols-2">
+              <Group title={t('llm_usage:model_distribution')}>
+                <BarList
+                  items={modelItems}
+                  emptyLabel={t('llm_usage:no_data')}
+                  formatCacheRate={formatCacheRate}
+                />
+              </Group>
+              <Group title={t('llm_usage:module_stats')}>
+                <BarList
+                  items={callerItems}
+                  emptyLabel={t('llm_usage:no_data')}
+                  formatCacheRate={formatCacheRate}
+                />
+              </Group>
+            </div>
+          ) : null}
           {/* 学习热力图 */}
           <Group title={t('stats:heatmap.title')}>
             <div className="px-4 pb-3 pt-4">

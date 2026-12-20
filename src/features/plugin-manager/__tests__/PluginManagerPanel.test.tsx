@@ -287,7 +287,13 @@ describe('PluginManagerPanel', () => {
     await openDetails('dstu.ui.chat');
 
     const form = await screen.findByTestId('plugin-config-form');
-    expect(within(form).getByRole('switch', { name: 'enabled' })).toBeChecked();
+    const enabled = within(form).getByRole('checkbox', { name: 'enabled' });
+    expect(enabled).toBeChecked();
+    await user.click(enabled);
+    expect(enabled).not.toBeChecked();
+    await user.click(enabled);
+    expect(enabled).toBeChecked();
+    expect(adapter.calls.saveConfig).toHaveLength(0);
     expect(within(form).getByTestId('plugin-config-revision')).toHaveTextContent('修订号 9');
     await user.click(within(form).getByRole('radio', { name: 'fast' }));
     await user.click(within(form).getByRole('button', { name: '保存' }));

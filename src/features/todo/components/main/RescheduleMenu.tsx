@@ -8,7 +8,7 @@
  * 后者每次 change 都保存，键盘逐位输入年份会中途提交）。
  */
 
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowRight,
@@ -21,11 +21,11 @@ import {
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
+import { useRowActionMenu } from './useRowActionMenu';
 import { useTodoStore } from '../../stores/useTodoStore';
 import type { TodoItem } from '../../types';
 import { addDays, formatLocalDate, mondayWeekStart } from '../../types';
 import { formatDueDateLabel } from './dueDateLabel';
-// 只读复用详情面板的内联月历（detail/ 目录归 detail 代理所有，只 import 不改动）
 import { MiniCalendar } from './detail/MiniCalendar';
 
 interface RescheduleOption {
@@ -38,7 +38,7 @@ interface RescheduleOption {
 export const RescheduleMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
   const { t, i18n } = useTranslation(['todo']);
   const updateItem = useTodoStore((s) => s.updateItem);
-  const [open, setOpen] = useState(false);
+  const { open, setOpen, triggerRef, setMenu, close, onKeyDown, onBlur } = useRowActionMenu();
 
   // 打开时刻计算「今天/明天/周末」，避免组件常驻跨午夜后日期过期
   const options = useMemo<RescheduleOption[]>(() => {
@@ -91,10 +91,10 @@ export const RescheduleMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
 
   const handlePick = useCallback(
     (date: string) => {
-      setOpen(false);
+      close();
       void updateItem({ id: item.id, dueDate: date });
     },
-    [item.id, updateItem],
+    [close, item.id, updateItem],
   );
 
   return (
@@ -105,43 +105,48 @@ export const RescheduleMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
       onDoubleClick={(e) => e.stopPropagation()}
     >
       <Popover open={open} onOpenChange={setOpen}>
-        <PopoverTrigger asChild>
+        <PopoverTrigger asChild ref={triggerRef} aria-haspopup="dialog">
           <DsButton
             variant="utility"
             size="icon"
             iconOnly
             title={t('todo:reschedule.title')}
             aria-label={t('todo:reschedule.title')}
-            className="flex-shrink-0 opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 [@media(pointer:coarse)]:opacity-60 !p-1.5 [@media(pointer:coarse)]:!p-3.5 [@media(pointer:coarse)]:!-m-2 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+            className="flex-shrink-0 opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 [@media(pointer:coarse)]:opacity-60 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
           >
             <CalendarPlus size={16} />
           </DsButton>
         </PopoverTrigger>
         <PopoverContent
+          onKeyDown={onKeyDown}
+          onBlur={onBlur}
           align="end"
-          className="w-64 rounded-[var(--radius-shell-control)] p-1.5"
-          role="menu"
+          collisionPadding={16}
+          className="max-h-[calc(100dvh-32px)] w-64 max-w-[calc(100vw-32px)] overflow-y-auto overscroll-contain rounded-[var(--radius-shell-control)] p-1.5"
+          role="dialog"
           aria-label={t('todo:reschedule.title')}
         >
-          {options.map((opt) => (
-            <button
-              key={opt.key}
-              type="button"
-              role="menuitem"
-              onClick={() => handlePick(opt.date)}
-              className={cn(
-                'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-foreground transition-colors duration-150',
-                '[@media(pointer:coarse)]:min-h-[2.75rem]',
-                'hover:bg-[color:var(--interactive-hover)] focus-visible:bg-[color:var(--interactive-hover)] focus:outline-none',
-              )}
-            >
-              <span className="text-muted-foreground">{opt.icon}</span>
-              <span className="flex-1">{opt.label}</span>
-              <span className="text-2xs tabular-nums text-muted-foreground">
-                {formatDueDateLabel(opt.date, t, i18n.language)}
-              </span>
-            </button>
-          ))}
+          <div ref={setMenu} role="menu" aria-label={t('todo:reschedule.title')}>
+            {options.map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                role="menuitem"
+                onClick={() => handlePick(opt.date)}
+                className={cn(
+                  'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-foreground transition-colors duration-150',
+                  '[@media(pointer:coarse)]:min-h-[2.75rem]',
+                  'hover:bg-[color:var(--interactive-hover)] focus-visible:bg-[color:var(--interactive-hover)] focus:outline-none',
+                )}
+              >
+                <span className="text-muted-foreground">{opt.icon}</span>
+                <span className="flex-1">{opt.label}</span>
+                <span className="text-2xs tabular-nums text-muted-foreground">
+                  {formatDueDateLabel(opt.date, t, i18n.language)}
+                </span>
+              </button>
+            ))}
+          </div>
 
           <div className="mx-1 my-1 h-px bg-border/40" role="separator" />
 
@@ -152,7 +157,6 @@ export const RescheduleMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
           {item.dueDate && (
             <button
               type="button"
-              role="menuitem"
               onClick={() => handlePick('')}
               className={cn(
                 'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors duration-150',

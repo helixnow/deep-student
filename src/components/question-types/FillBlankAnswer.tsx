@@ -94,7 +94,7 @@ export const FillBlankAnswer: React.FC<FillBlankAnswerProps> = ({
                   autoComplete="off"
                   className={cn(
                     // 16px：<16px 输入框在 iOS 聚焦时会触发页面自动缩放
-                    'h-11 transition-colors [@media(pointer:coarse)]:text-[16px]',
+                    'h-11 transition-colors disabled:!cursor-default disabled:!opacity-100 [@media(pointer:coarse)]:text-[16px]',
                     revealCorrect === true && 'border-success/60 bg-success/[0.05] text-success pr-9',
                     revealCorrect === false && 'border-destructive/60 bg-destructive/[0.05] text-destructive qbank-anim-shake pr-9'
                   )}
@@ -112,7 +112,7 @@ export const FillBlankAnswer: React.FC<FillBlankAnswerProps> = ({
             </div>
             {/* 答错的空展示可接受答案 */}
             {revealCorrect === false && spec && spec.answers.length > 0 && (
-              <p className={cn('ui-rise-in text-xs text-muted-foreground', answers.length > 1 && 'pl-[42px]')}>
+              <p className={cn('ui-rise-in text-xs text-muted-foreground [overflow-wrap:anywhere]', answers.length > 1 && 'pl-[42px]')}>
                 {t('editor.fillBlank.acceptedAnswers', { answers: spec.answers.join(' / ') })}
               </p>
             )}

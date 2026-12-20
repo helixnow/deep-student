@@ -21,7 +21,7 @@ import { runWithoutChangeLogEcho } from './change-log-echo.ts';
 import { databaseResult } from './errors.ts';
 import { getBreadcrumbs } from './folder-breadcrumbs.ts';
 import { PathCacheRepo } from './path-cache.ts';
-import { utcTimestamp } from './timestamps.ts';
+import { utcNow } from './timestamps.ts';
 
 const MAX_FOLDER_DEPTH = 10;
 const MAX_FOLDERS_COUNT = 500;
@@ -478,7 +478,9 @@ export class FolderRepo implements FolderRepository {
 
   deleteFolder(conn: SqlExecutor, folderId: string): void {
     databaseResult(() => withSavepoint(conn, 'vfs_folder_delete_tx', () => {
-      const nowStr = utcTimestamp();
+      // Sibling deletions can occur in the same millisecond. Share one ordered
+      // timestamp across exactly the folders and memberships deleted together.
+      const nowStr = utcNow();
       const nowMs = Date.now();
       const affected = conn.run(`UPDATE folders SET deleted_at = ?1, updated_at = ?2
         WHERE id = ?3 AND deleted_at IS NULL`, [nowStr, nowMs, folderId]).changes;
@@ -495,15 +497,15 @@ export class FolderRepo implements FolderRepository {
           WHERE f.deleted_at IS NULL
         ) UPDATE folders SET deleted_at = ?2, updated_at = ?3 WHERE id IN (SELECT id FROM descendants)`,
       [folderId, nowStr, nowMs]);
-      conn.run(`WITH RECURSIVE all_folders AS (
+      const deleted = conn.all<{ item_type: string; item_id: string }>(`WITH RECURSIVE all_folders AS (
           SELECT ?1 as id
           UNION ALL
           SELECT f.id FROM folders f INNER JOIN all_folders af ON f.parent_id = af.id
+          WHERE f.deleted_at = ?2
         ) UPDATE folder_items SET deleted_at = ?2, updated_at = ?3
-        WHERE folder_id IN (SELECT id FROM all_folders) AND deleted_at IS NULL`,
-      [folderId, nowStr, nowMs]);
-      const folderIds = this.getFolderIdsForPurge(conn, folderId);
-      this.cascadeSoftDeleteFolderResources(conn, folderIds);
+        WHERE folder_id IN (SELECT id FROM all_folders) AND deleted_at IS NULL
+        RETURNING item_type, item_id`, [folderId, nowStr, nowMs]);
+      if (deleted.length) this.cascadeSoftDeleteFolderResources(conn, deleted);
     }));
   }
 
@@ -540,26 +542,28 @@ export class FolderRepo implements FolderRepository {
         const parentActive = conn.get('SELECT 1 FROM folders WHERE id = ?1 AND deleted_at IS NULL', [folder.parentId]) !== undefined;
         if (parentActive) targetParentId = folder.parentId;
       }
+      const deletedAt = conn.pluck<string | null>('SELECT deleted_at FROM folders WHERE id = ?1', [folderId]);
+      if (deletedAt == null) throw folderNotFound(folderId);
       const newTitle = this.generateUniqueFolderTitle(conn, folder.title, targetParentId, folderId);
       const affected = conn.run(`UPDATE folders SET deleted_at = NULL, title = ?1, parent_id = ?2, updated_at = ?3
         WHERE id = ?4 AND deleted_at IS NOT NULL`, [newTitle, targetParentId, nowTs, folderId]).changes;
       if (affected === 0) throw folderNotFound(folderId);
       conn.run(`WITH RECURSIVE descendants AS (
-          SELECT id FROM folders WHERE parent_id = ?1 AND deleted_at IS NOT NULL
+          SELECT id FROM folders WHERE parent_id = ?1 AND deleted_at = ?3
           UNION ALL
           SELECT f.id FROM folders f INNER JOIN descendants d ON f.parent_id = d.id
-          WHERE f.deleted_at IS NOT NULL
+          WHERE f.deleted_at = ?3
         ) UPDATE folders SET deleted_at = NULL, updated_at = ?2 WHERE id IN (SELECT id FROM descendants)`,
-      [folderId, nowTs]);
-      conn.run(`WITH RECURSIVE all_folders AS (
+      [folderId, nowTs, deletedAt]);
+      const restored = conn.all<{ item_type: string; item_id: string }>(`WITH RECURSIVE all_folders AS (
           SELECT ?1 as id
           UNION ALL
           SELECT f.id FROM folders f INNER JOIN all_folders af ON f.parent_id = af.id
+          WHERE f.deleted_at IS NULL
         ) UPDATE folder_items SET deleted_at = NULL, updated_at = ?2
-        WHERE folder_id IN (SELECT id FROM all_folders) AND deleted_at IS NOT NULL`,
-      [folderId, nowTs]);
-      const folderIds = this.getFolderIdsForPurge(conn, folderId);
-      this.cascadeRestoreFolderResources(conn, folderIds);
+        WHERE folder_id IN (SELECT id FROM all_folders) AND deleted_at = ?3
+        RETURNING item_type, item_id`, [folderId, nowTs, deletedAt]);
+      this.cascadeRestoreFolderResources(conn, restored);
     }));
   }
 
@@ -673,31 +677,22 @@ export class FolderRepo implements FolderRepository {
     }
   }
 
-  private cascadeSoftDeleteFolderResources(conn: SqlExecutor, folderIds: readonly string[]): void {
-    if (folderIds.length === 0) return;
-    const folderIdSet = new Set(folderIds);
-    const items = this.getItemsByFoldersIncludingDeleted(conn, folderIds);
+  private cascadeSoftDeleteFolderResources(conn: SqlExecutor, items: { item_type: string; item_id: string }[]): void {
+    // The affected links are already marked deleted. Any remaining active link is external.
     const seen = new Set<string>();
-    for (const item of items) {
-      const itemType = canonicalType(item.itemType);
-      const key = `${itemType}\u0000${item.itemId}`;
+    for (const { item_type, item_id } of items) {
+      const itemType = canonicalType(item_type);
+      const key = `${itemType}\u0000${item_id}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      if (this.itemHasExternalLiveMembership(conn, item.itemId, folderIdSet)) continue;
-      this.softDeleteFolderItemEntity(conn, itemType, item.itemId);
+      if (conn.get('SELECT 1 FROM folder_items WHERE item_id = ?1 AND deleted_at IS NULL LIMIT 1', [item_id])) continue;
+      this.softDeleteFolderItemEntity(conn, itemType, item_id);
     }
   }
 
-  private cascadeRestoreFolderResources(conn: SqlExecutor, folderIds: readonly string[]): void {
-    if (folderIds.length === 0) return;
-    const items = this.getItemsByFoldersIncludingDeleted(conn, folderIds);
-    const seen = new Set<string>();
-    for (const item of items) {
-      const itemType = canonicalType(item.itemType);
-      const key = `${itemType}\u0000${item.itemId}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      this.restoreFolderItemEntityIfTrashed(conn, itemType, item.itemId);
+  private cascadeRestoreFolderResources(conn: SqlExecutor, items: { item_type: string; item_id: string }[]): void {
+    for (const { item_type, item_id } of items) {
+      this.restoreFolderItemEntityIfTrashed(conn, canonicalType(item_type), item_id);
     }
   }
 

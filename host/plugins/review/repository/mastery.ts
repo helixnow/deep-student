@@ -1,6 +1,8 @@
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { appError, errorText } from '../src/errors.ts';
 import type { MasteryEvent, MasteryLifecycleMeta, MasteryOutcome, MasterySource, MasteryState } from '../api.ts';
+import { parseJsonArray } from './fsrs-json.ts';
+import { cardTags } from './fsrs.ts';
 
 export const WEAK_SCORE_THRESHOLD = 0.5;
 export const MIN_TOTAL_FOR_WEAK = 3;
@@ -149,6 +151,81 @@ export function weakConcepts(db: SqlExecutor, limit: number): MasteryState[] {
 export function allStates(db: SqlExecutor): MasteryState[] { return db.all<MasteryState>(`SELECT ${COLUMNS} FROM mastery_states ORDER BY concept_key`); }
 export function allConcepts(db: SqlExecutor): string[] {
   return db.all<{ concept_key: string }>('SELECT concept_key FROM mastery_states UNION SELECT concept_key FROM mastery_events ORDER BY concept_key').map(r => r.concept_key);
+}
+export function hasRetractedEvents(db: SqlExecutor, concept: string): boolean {
+  return Boolean(db.pluck('SELECT 1 FROM mastery_events WHERE concept_key = ?1 AND deleted_at IS NOT NULL LIMIT 1', [concept]));
+}
+
+/** The synced ledger predates the subject field. Prefer the original attempt's
+ * tags (also for verdict revisions), then the question for older ledgers. */
+export function qbankSubjects(db: SqlExecutor, subjectFromTags: (tags: string[]) => string | null,
+  missingOnly = false): Map<string, string> {
+  const subjects = new Map<string, string>();
+  const questions = db.all<{ name: string }>('PRAGMA table_info(questions)').map(row => row.name);
+  const answers = db.all<{ name: string }>('PRAGMA table_info(answer_submissions)').map(row => row.name);
+  const hasTags = questions.includes('tags');
+  const hasSnapshots = answers.includes('question_snapshot_json');
+  if (!hasTags && !hasSnapshots) return subjects;
+  // A withdrawn attempt cannot supply subject metadata. Keep its independent
+  // learning event and fall back to an available question, as for a purge.
+  const liveQuestion = questions.includes('deleted_at') ? ' AND q.deleted_at IS NULL' : '';
+  const liveAnswer = answers.includes('deleted_at') ? ' AND a.deleted_at IS NULL' : '';
+  const snapshotTags = "CASE WHEN json_valid(a.question_snapshot_json) THEN json_extract(a.question_snapshot_json, '$.tags') END";
+  const rows = db.all<{ id: string; item_id: string; concept_key: string; tags: string | null; snapshot_tags: string | null }>(`
+    SELECT e.id, e.item_id, e.concept_key, ${hasTags ? 'q.tags' : 'NULL'} AS tags,
+      ${hasSnapshots ? snapshotTags : 'NULL'} AS snapshot_tags
+    FROM mastery_events e
+    ${hasTags ? 'LEFT JOIN questions q ON q.id = e.item_id' + liveQuestion : ''}
+    ${hasSnapshots ? `LEFT JOIN answer_submissions a ON a.id = substr(e.id, length('me_qbank_') + 1)
+        AND a.question_id = e.item_id AND e.id = 'me_qbank_' || a.id${liveAnswer}` : ''}
+    WHERE e.source = 'qbank' AND e.deleted_at IS NULL
+    ${missingOnly ? "AND e.concept_key IN (SELECT concept_key FROM mastery_states WHERE NULLIF(trim(subject), '') IS NULL)" : ''}
+    ORDER BY e.created_at DESC, e.id DESC`);
+  for (const row of rows) {
+    if (subjects.has(row.concept_key)) continue;
+    let tags = row.snapshot_tags;
+    if (!tags && hasSnapshots) {
+      const original = /^me_qbank_(.+)_r\d+$/u.exec(row.id)?.[1];
+      if (original) tags = db.pluck<string>(
+        `SELECT ${snapshotTags} FROM answer_submissions a WHERE a.id = ?1 AND a.question_id = ?2${liveAnswer}`,
+        [original, row.item_id]) ?? null;
+    }
+    const subject = subjectFromTags(parseJsonArray(typeof tags === 'string' ? tags : row.tags));
+    if (subject) subjects.set(row.concept_key, subject);
+  }
+  return subjects;
+}
+
+/** FSRS cards are in the mistakes database, which may arrive after VFS.
+ * Fill gaps only once both databases have committed. A later card edit must
+ * not overwrite a subject already recorded with the original review. */
+export function restoreMissingSubjects(db: SqlExecutor, openCards: () => SqlExecutor,
+  subjectFromTags: (tags: string[]) => string | null, includeQbank: boolean): Set<string> {
+  const filled = new Set<string>();
+  if (!db.all<{ name: string }>('PRAGMA table_info(mastery_states)').some(row => row.name === 'subject')) return filled;
+  if (!db.pluck("SELECT 1 FROM mastery_states WHERE total > 0 AND NULLIF(trim(subject), '') IS NULL LIMIT 1")) return filled;
+  const fill = (concept: string, subject: string) => {
+    if (db.run("UPDATE mastery_states SET subject = ?2 WHERE concept_key = ?1 AND NULLIF(trim(subject), '') IS NULL",
+      [concept, subject]).changes) filled.add(concept);
+  };
+  if (includeQbank) {
+    for (const [concept, subject] of qbankSubjects(db, subjectFromTags, true)) fill(concept, subject);
+  }
+  const missing = db.all<{ concept_key: string; item_id: string }>(`
+    SELECT e.concept_key, e.item_id FROM mastery_events e
+    JOIN mastery_states s ON s.concept_key = e.concept_key
+    WHERE e.source = 'fsrs' AND e.deleted_at IS NULL AND NULLIF(trim(s.subject), '') IS NULL
+    GROUP BY e.concept_key, e.item_id ORDER BY MAX(e.created_at) DESC, e.item_id DESC`);
+  if (!missing.length) return filled;
+  const cards = openCards();
+  const columns = cards.all<{ name: string }>('PRAGMA table_info(anki_cards)').map(row => row.name);
+  if (!columns.includes('tags_json') || !columns.includes('deleted_at')) return filled;
+  for (const row of missing) {
+    if (filled.has(row.concept_key)) continue;
+    const subject = subjectFromTags(cardTags(cards, row.item_id));
+    if (subject) fill(row.concept_key, subject);
+  }
+  return filled;
 }
 export function overview(db: SqlExecutor): { conceptCount: number; weakCount: number; avgScore: number } {
   return db.one(`SELECT COUNT(*) AS conceptCount,

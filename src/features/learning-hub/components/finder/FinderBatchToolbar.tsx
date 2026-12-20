@@ -23,6 +23,7 @@ import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import {
   AppMenu,
@@ -148,7 +149,7 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
 
   // 触屏与小屏移动壳：底部工具栏是移动端主要操作入口（多选/排序/批量操作），
   // 放大触控目标（契约第 6 条）；桌面保持原紧凑尺寸。
-  const isTouchPrimary = useMediaQuery('(pointer: coarse)');
+  const isTouchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const { isSmallScreen } = useBreakpoint();
   const isTouchOrSmall = isTouchPrimary || isSmallScreen;
   const smallIconBtnClass = isTouchOrSmall

@@ -86,10 +86,10 @@ const broken = defineUiPlugin({
   },
 });
 
-let TodayCommandCenter: typeof import('@/components/dashboard/TodayCommandCenter').TodayCommandCenter;
+let TodayCommandCenter: typeof import('@/app/components/dashboard/TodayCommandCenter').TodayCommandCenter;
 
 beforeAll(async () => {
-  ({ TodayCommandCenter } = await import('@/components/dashboard/TodayCommandCenter'));
+  ({ TodayCommandCenter } = await import('@/app/components/dashboard/TodayCommandCenter'));
 }, 30_000);
 
 afterEach(() => cleanup());

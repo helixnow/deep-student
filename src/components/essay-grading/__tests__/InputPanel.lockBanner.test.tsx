@@ -98,6 +98,16 @@ function makeProps(overrides: Partial<React.ComponentProps<typeof InputPanel>> =
 }
 
 describe('InputPanel idle lock banner & cancel guard', () => {
+  it('fills the sample and returns focus to the essay body', () => {
+    const ref = React.createRef<HTMLTextAreaElement>();
+    const props = makeProps({ setTopicText: vi.fn() });
+    render(<InputPanel ref={ref} {...props} />);
+    fireEvent.click(screen.getByText('essay_grading:workbench.sample.fill_button'));
+    expect(props.setInputText).toHaveBeenCalledWith('essay_grading:workbench.sample.content');
+    expect(props.setTopicText).toHaveBeenCalledWith('essay_grading:workbench.sample.topic');
+    expect(screen.getByRole('textbox', { name: 'essay_grading:input_section.title' })).toHaveFocus();
+  });
+
   it('never renders the grading-lock banner when idle and keeps empty submit disabled', () => {
     render(<InputPanel {...makeProps({ isGrading: false, inputText: '' })} />);
 

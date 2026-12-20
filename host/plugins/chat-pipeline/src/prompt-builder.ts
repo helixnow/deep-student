@@ -5,7 +5,7 @@ import { rustSplitWhitespace } from './text-compat.ts';
  *
  * P1-10 prompt-cache layout: the stable system prefix contains only blocks whose
  * bytes never change inside a session (LaTeX rules, instructions, AGENTS.md,
- * user preferences, the fixed citation guide). Everything that can change turn
+ * user preferences, citation guide, frozen memory and answer scope). Everything that can change turn
  * to turn (format hints, profiles, todos, retrieved context, canvas notes) is
  * returned separately as the turn-volatile block and injected into the current
  * user message.
@@ -30,6 +30,17 @@ Use plain, natural study language. Refer to files and other study materials by r
 Use decorative emoji only when explicitly requested.
 For note export or printing, use the built-in option names in the learner's language: 导出 PDF / 打印预览 (Export PDF / Print Preview), Word (.docx), and Markdown (.md).
 </learner_communication_rules>`;
+
+export const ANSWER_SCOPE_RULES = `<answer_scope>
+先按用户最新要求确定要交付的内容。默认简短，逐项给成品，数量、语言和格式服从用户要求。完整回答后停笔，省略重复总结、自我评价和未要求的追问或备选写法。
+遇到学习者求证、比较、排计划或代写时，逐句应用下面的判断，核对过程不输出。
+1. 一个具体事实只能来自所给材料、同一事项的可靠来源或由此直接推出的计算。保留原文的对象、动作和范围。标题只作索引。区分发布方明确的规定、个人转述和建议。只有发布方明文提出的交付物和条件才列为硬性要求。自拟步骤与用时统一标为建议，计划表的行内也不能标成规定。保留原文相对时间，除非已有明确依据，不补具体日期或时刻。记忆只用于确有依据指向同一事项的情形。引用紧贴直接有据的内容，不给本轮新信息挂历史引用。
+2. 每个算式先确认分子、分母、对象和时间范围。不同记录不能默认为同一批对象。跨记录推算人数必须先找到共同基数，未知就分别给原数，既不默认相同也不默认不同，把共同基数和人员对应关系列作待补信息。若要说明一种可能，先写清“只有在……条件下，才……”并始终保留条件。保留成立的描述性差异，分组比较同时交代汇总、分母和各组结果，给一种相同权重的试算并注明假设。先计算，后比较，结论与方向逐一对照结果。除非用户要求且数据支持，不做显著性推断。
+3. 对想证明的结论，先问其他原因能否得到同样的观察结果。能，就不能归因或评价效果。未提供的条件一律保留未知。需要确认的信息用开放式问题询问，不预填猜测值。
+例如，上午有四十人签到，下午有五人缺席。应写“下午实到人数未提供。只有下午应到人数也是四十人时，才可算出实到三十五人。请核对下午名单。”后文仍需按未知处理，不能直接写成三十五人到场。
+4. 用户请你代拟对外消息时，先摘录本轮授权分享的事实，数字连同限定它的原词一起保留。只根据摘录调整语序、语气，并加必要的问候或提问。检查成稿的每一句，包括结尾。删去没有依据的经历、状态、动机、安排和承诺，勿带入私人背景。没有获授权提供活动或服务，就不邀请收件人参与。未要求代写时直接回答问题。
+例如，去年审核通过六十份，今年收到九十份。可写“去年审核通过六十份，今年收到九十份。谢谢大家！” 两个环节不同，不能写收到的数量增长，也不能预告接下来会公布结果。
+</answer_scope>`;
 
 /** Compact completeness-first pacing guidance injected when `<memory_kernel>` is non-empty (Chinese-dominant kernel). */
 export const MEMORY_KERNEL_PACING_RULE =
@@ -179,7 +190,7 @@ export function parseRendererCapabilities(raw?: string | null): RendererCapabili
 }
 
 export const CHART_RENDERING_RULES = String.raw`<chart_rendering_rules priority="high">
-<rules>需要数据图表时，使用 ${TICK3}vega-lite 代码块输出自包含 Vega-Lite JSON。数据直接写在 data.values；不要使用 data.url、远程图片或外部脚本。只在图表能更清楚表达比较、趋势或分布时使用。</rules>
+<rules>简单比较优先用短句或小表格。用户明确要图，或文字和表格难以表达趋势、分布或关系时，使用 ${TICK3}vega-lite 代码块输出自包含 Vega-Lite JSON。数据直接写在 data.values。不要使用 data.url、远程图片或外部脚本。</rules>
 </chart_rendering_rules>`;
 
 export const GRAPHVIZ_RENDERING_RULES = String.raw`<graphviz_rendering_rules priority="high">
@@ -292,13 +303,19 @@ export function formatSourcesAsXml(sources: readonly SourceInfo[], sourceType: S
   const items: string[] = [];
   let totalChars = 0;
 
-  for (const source of sources) {
-    const content = source.snippet ?? source.title;
-    if (content === undefined || content === null) continue;
+  for (const [index, source] of sources.entries()) {
     if (items.length >= maxItems) break;
+    const title = rustSplitWhitespace(source.title ?? '').join(' ');
+    const snippet = source.snippet && rustTrim(source.snippet) ? source.snippet : '';
+    if (!title && !snippet) continue;
 
+    // The title shares the excerpt's budget. Keep citation numbers aligned with
+    // the original source list even when an item has no displayable content.
+    const content = title && snippet && title !== snippet
+      ? `标题: ${truncateContent(title, MAX_NOTE_HEADING_CHARS)}\n摘要: ${snippet}`
+      : snippet || title;
     const truncated = truncateContent(content, MAX_SINGLE_SOURCE_CHARS);
-    const item = formatSourceItem(sourceType, items.length, truncated);
+    const item = formatSourceItem(sourceType, index, truncated);
     const itemChars = charCount(item);
     if (items.length > 0 && totalChars + itemChars > maxTotalChars) break;
     totalChars += itemChars;
@@ -598,7 +615,7 @@ export class PromptBuilder {
   /**
    * Stable system prefix: LaTeX rules, enabled renderer contracts,
    * system_instructions, learner communication rules, AGENTS.md, user preferences,
-   * Super router, fixed citation guide. Ordered and byte-stable.
+   * Super router, citation guide, frozen memory and answer scope. Ordered and byte-stable.
    */
   build(): string {
     const parts: string[] = [LATEX_RULES];
@@ -619,13 +636,16 @@ export class PromptBuilder {
       if (chineseKernel) {
         parts.push('<memory_kernel>\n以下是本会话冻结的学习者常驻内核（包含 L1 互动硬性规则与 L2 核心长期画像/背景）。优先级：完整回答用户所有问题与子问题最优先；在记忆层内，较新的 L1 硬规则严格覆盖与之矛盾的 L2 画像或历史偏好。新增/更新规则（memory_rule_upsert）或画像（learner_profile_update）时必须沿用用户当前对话语言：\n'
           + `${MEMORY_KERNEL_PACING_RULE}\n`
-          + `${escapeXmlContent(this.memoryKernel)}\n</memory_kernel>`);
+          + `${escapeXmlContent(this.memoryKernel)}\n`
+          + '使用顺序：先按本轮问题确定对象和事项，再应用相关互动偏好。历史事实只有在有明确依据指向同一事项时才可使用。仅主题或日期相似不能关联，不能据此补条件、推测数值或代拟追问。\n</memory_kernel>');
       } else {
         parts.push('<memory_kernel>\nSession-frozen learner memory kernel (L1 hard interaction rules and L2 long-term profile/background). Priority: answering every part and sub-question of the user\'s prompt completely is strictly primary; within memory, newer L1 hard rules strictly override any contradicting L2 profile or legacy preferences. When writing or updating rules (memory_rule_upsert) or profile entries (learner_profile_update), preserve the user\'s conversation language for all text and scope suffixes:\n'
           + `${MEMORY_KERNEL_PACING_RULE_EN}\n`
-          + `${escapeXmlContent(this.memoryKernel)}\n</memory_kernel>`);
+          + `${escapeXmlContent(this.memoryKernel)}\n`
+          + 'Identify the current subject and task first, then apply relevant interaction preferences. Use a historical fact only when evidence links it to that same task. A similar topic or date cannot supply missing conditions, quantities or suggested questions.\n</memory_kernel>');
       }
     }
+    parts.push(ANSWER_SCOPE_RULES);
     return parts.join('\n\n');
   }
 
@@ -646,7 +666,7 @@ ${hintsContent}
     }
 
     if (this.userProfile !== null) {
-      parts.push('<user_profile>\n以下是关于当前用户的已知信息，请在回答中自然地运用这些背景：\n'
+      parts.push('<user_profile>\n以下背景仅用于调整相关讲解方式，不能作为本轮题设或对外消息的默认内容。\n'
         + `${escapeXmlContent(this.userProfile)}\n</user_profile>`);
     }
 

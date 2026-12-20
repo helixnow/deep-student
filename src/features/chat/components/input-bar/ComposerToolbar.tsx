@@ -209,10 +209,10 @@ function ResizingThinkingLabel({ text, title }: { text: string; title?: string }
     const el = measureRef.current;
     if (!el) return;
     const measure = () => {
-      // Measure unscaled layout width (scrollWidth / offsetWidth) instead of
-      // getBoundingClientRect().width so ancestor CSS transform: scale(...)
-      // window-open animations never lock a truncated label width.
-      const width = Math.ceil(Math.max(el.scrollWidth, el.offsetWidth));
+      // CSS width keeps the fractional advance of short labels such as “Max”.
+      // The bounding rect would also include the window's opening transform.
+      const cssWidth = Number.parseFloat(getComputedStyle(el).width);
+      const width = Math.ceil(Math.max(cssWidth || 0, el.scrollWidth, el.offsetWidth));
       if (width > 0) setLabelWidth(width);
     };
     measure();
@@ -232,7 +232,7 @@ function ResizingThinkingLabel({ text, title }: { text: string; title?: string }
     <span
       data-testid="thinking-runtime-state-label"
       title={title}
-      className="relative inline-block min-w-0 max-w-[6.5rem] min-[420px]:max-w-[9.5rem] min-[480px]:max-w-[12rem] sm:max-w-[13.5rem] overflow-hidden text-ellipsis whitespace-nowrap text-left font-medium text-[color:var(--text-primary)]"
+      className="relative inline-block min-w-0 max-w-[6.5rem] min-[420px]:max-w-[9.5rem] min-[480px]:max-w-[12rem] sm:max-w-[13.5rem] overflow-hidden text-ellipsis whitespace-nowrap text-left font-medium text-[color:var(--text-primary)] @max-[100px]/runtime:hidden"
     >
       <span
         className="t-resize inline-block max-w-full overflow-hidden text-ellipsis whitespace-nowrap align-bottom"
@@ -715,9 +715,9 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
   }, [isModelMenuOpen, runtimeModelTriggerRef, syncPopoverLayout]);
 
   return (
-    <div className="flex min-w-0 items-center justify-between gap-1 sm:gap-2 lg:min-h-8">
+    <div className="flex min-w-0 items-center justify-between gap-[4px] max-sm:-mx-2 max-sm:items-end sm:gap-2 lg:min-h-8">
       {/* 左侧按钮 - 窄屏保留 Add 完整热区不被右侧挤扁 */}
-      <div className="flex min-w-0 shrink-0 sm:flex-1 items-center gap-1 sm:gap-1.5 overflow-x-auto pr-0.5 sm:pr-2 scrollbar-none">
+      <div className="flex min-w-0 shrink-0 sm:flex-1 items-center gap-1 sm:gap-1.5 overflow-x-auto pr-[2px] sm:pr-2 scrollbar-none">
         {/* 加号菜单：附件 / 模式 / 技能 / 连接器（AppMenu 次级飞出） */}
         <ComposerPlusMenu
           open={isPlusMenuOpen}
@@ -776,7 +776,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
       </div>
 
       {/* 右侧按钮 - 窄屏压缩模型胶囊宽度，确保 Context Window 不与 Add 重叠且 Send 严格留在视口内 */}
-      <div className="flex min-w-0 flex-1 sm:flex-initial items-center justify-end gap-1 sm:gap-2">
+      <div className="flex min-w-0 flex-1 max-sm:flex-wrap sm:flex-initial items-center justify-end gap-[4px] sm:gap-2">
         {extraButtonsRight}
 
         {contextWindowUsage && (
@@ -803,7 +803,8 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
             ref={runtimeModelTriggerRef}
             className={cn(
               'relative inline-flex h-8 min-w-0 max-w-[8.5rem] min-[420px]:max-w-[12rem] min-[480px]:max-w-[15rem] sm:max-w-[17rem] shrink items-center overflow-hidden rounded-[var(--radius-shell-control)] text-xs font-medium leading-none',
-              // coarse 下外壳随内部触发器抬到 44 高，避免子元素纵向溢出行盒
+              // 录音展开后保留整个模型按钮的命中区，按自身可用宽度逐步收起文字。
+              'max-sm:@container/runtime max-sm:flex-1 max-sm:h-[44px] max-sm:min-w-[44px]',
               coarseSolidTouchHeightClass,
               'text-[color:var(--text-primary)]'
             )}
@@ -818,7 +819,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
               <AppMenu
                 open={isModelMenuOpen}
                 onOpenChange={handleThinkingRuntimeMenuOpenChange}
-                className="min-w-0 max-w-full"
+                className="min-w-0 max-w-full max-sm:w-full"
               >
                 <AppMenuTrigger asChild>
                   <button
@@ -826,6 +827,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
                     data-testid="thinking-runtime-menu-trigger"
                     className={cn(
                       'inline-flex h-7 lg:h-8 max-w-full min-w-0 items-center gap-1 sm:gap-1.5 overflow-hidden rounded-[var(--radius-shell-control)] bg-muted/65 px-2 sm:px-2.5 text-xs font-medium text-[color:var(--text-primary)] transition-colors hover:bg-muted outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--ring)]',
+                      'max-sm:w-full max-sm:h-[44px] max-sm:justify-center @max-[100px]/runtime:gap-0 @max-[100px]/runtime:px-0',
                       coarseSolidTouchHeightClass
                     )}
                     title={thinkingRuntimeTitle}
@@ -868,7 +870,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
                     {runtimeModelUnavailable && (
                       <span
                         data-testid="thinking-runtime-unavailable-badge"
-                        className="shrink-0 rounded border border-border/80 bg-background/80 px-1 py-px text-2xs font-normal leading-tight text-muted-foreground"
+                        className="shrink-0 rounded border border-border/80 bg-background/80 px-1 py-px text-2xs font-normal leading-tight text-muted-foreground @max-[125px]/runtime:hidden"
                       >
                         {t('chatV2:modelPicker.t3.unavailable', { defaultValue: '不可用' })}
                       </span>
@@ -959,71 +961,74 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
           </div>
         )}
 
-        {inputToolSlot}
+        {/* 空间不足时允许上方控件换行，录音与发送/停止始终在同一行。 */}
+        <div className="inline-flex shrink-0 items-center gap-[4px] sm:contents">
+          {inputToolSlot}
 
-        {/* 发送/停止按钮 - 极简圆形风格 */}
-        {showStop ? (
-          <DsButton
-            data-testid="btn-stop"
-            variant="default"
-            size="icon"
-            iconOnly
-            onClick={onStop}
-            disabled={!canAbort}
-            // 移动端与发送按钮同为 44px 触控目标；桌面保持 32px 视觉
-            className={cn(studyUiBlackActionButtonClass, 'native-touch-target !w-8 !h-8 max-md:!w-11 max-md:!h-11 [@media(pointer:coarse)]:!w-[var(--touch-target-size)] [@media(pointer:coarse)]:!h-[var(--touch-target-size)] !rounded-full shadow-sm')}
-            aria-label={canAbort
-              ? t('analysis:input_bar.actions.stop')
-              : t('chatV2:inputBar.stopping')}
-            title={canAbort
-              ? t('analysis:input_bar.actions.stop')
-              : t('chatV2:inputBar.stopping')}
-          >
-            {/* ★ aborting 中断确认期用 spinner 反馈，避免「点了没反应」错觉 */}
-            {canAbort ? (
-              <Square size={12} weight="fill" />
-            ) : (
-              <CircleNotch size={14} weight="bold" className="animate-spin motion-reduce:animate-none" />
-            )}
-          </DsButton>
-        ) : (
-          <CommonTooltip
-            content={disabledSend ? sendBlockedReason : undefined}
-            disabled={!disabledSend || isMobile || !sendBlockedReason}
-          >
-            <span className="relative inline-flex shrink-0">
-              <button
-                data-testid="btn-send"
-                type="button"
-                onClick={onSend}
-                disabled={disabledSend}
-                className={cn(
-                  studyUiButtonBaseClassName,
-                  studyUiButtonSizeIconClassName,
-                  studyUiSendButtonSizeClass,
-                  isComposerEmpty ? studyUiSendButtonEmptyStateClass : studyUiBlackActionButtonClass
-                )}
-                aria-label={studyUiSendButtonAriaLabel}
-              >
-                <ArrowUp size={16} weight="bold" />
-              </button>
-              {/* C-2: 移动端无 tooltip，点击禁用按钮时用 toast 解释禁用原因 */}
-              {disabledSend && isMobile && sendBlockedReason && (
-                <button
-                  type="button"
-                  data-testid="btn-send-disabled-hint"
-                  className="absolute inset-0 cursor-not-allowed rounded-full bg-transparent"
-                  aria-label={sendBlockedReason}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    showGlobalNotification('info', sendBlockedReason);
-                  }}
-                />
+          {/* 发送/停止按钮 - 极简圆形风格 */}
+          {showStop ? (
+            <DsButton
+              data-testid="btn-stop"
+              variant="default"
+              size="icon"
+              iconOnly
+              onClick={onStop}
+              disabled={!canAbort}
+              // 移动端与发送按钮同为 44px 触控目标；桌面保持 32px 视觉
+              className={cn(studyUiBlackActionButtonClass, 'native-touch-target !w-8 !h-8 max-md:!w-11 max-md:!h-11 [@media(pointer:coarse)]:!w-[var(--touch-target-size)] [@media(pointer:coarse)]:!h-[var(--touch-target-size)] !rounded-full shadow-sm')}
+              aria-label={canAbort
+                ? t('analysis:input_bar.actions.stop')
+                : t('chatV2:inputBar.stopping')}
+              title={canAbort
+                ? t('analysis:input_bar.actions.stop')
+                : t('chatV2:inputBar.stopping')}
+            >
+              {/* ★ aborting 中断确认期用 spinner 反馈，避免「点了没反应」错觉 */}
+              {canAbort ? (
+                <Square size={12} weight="fill" />
+              ) : (
+                <CircleNotch size={14} weight="bold" className="animate-spin motion-reduce:animate-none" />
               )}
-            </span>
-          </CommonTooltip>
-        )}
+            </DsButton>
+          ) : (
+            <CommonTooltip
+              content={disabledSend ? sendBlockedReason : undefined}
+              disabled={!disabledSend || isMobile || !sendBlockedReason}
+            >
+              <span className="relative inline-flex shrink-0">
+                <button
+                  data-testid="btn-send"
+                  type="button"
+                  onClick={onSend}
+                  disabled={disabledSend}
+                  className={cn(
+                    studyUiButtonBaseClassName,
+                    studyUiButtonSizeIconClassName,
+                    studyUiSendButtonSizeClass,
+                    isComposerEmpty ? studyUiSendButtonEmptyStateClass : studyUiBlackActionButtonClass
+                  )}
+                  aria-label={studyUiSendButtonAriaLabel}
+                >
+                  <ArrowUp size={16} weight="bold" />
+                </button>
+                {/* C-2: 移动端无 tooltip，点击禁用按钮时用 toast 解释禁用原因 */}
+                {disabledSend && isMobile && sendBlockedReason && (
+                  <button
+                    type="button"
+                    data-testid="btn-send-disabled-hint"
+                    className="absolute inset-0 cursor-not-allowed rounded-full bg-transparent"
+                    aria-label={sendBlockedReason}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      showGlobalNotification('info', sendBlockedReason);
+                    }}
+                  />
+                )}
+              </span>
+            </CommonTooltip>
+          )}
+        </div>
       </div>
 
       {/* 高风险全自动确认弹窗：挂在 AppMenu 之外，避免关闭模型菜单时弹窗被同步卸载 */}

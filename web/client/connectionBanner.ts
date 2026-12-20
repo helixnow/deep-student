@@ -8,7 +8,7 @@
  *    苦等 135 秒后误报「桌面数据库恢复」。
  * 3. 右下角克制小胶囊堆叠：Service Worker 新版本（刷新启用 / 稍后忽略）、PWA 安装入口（可永久关闭）。
  *
- * 全部文案中文、无 emoji；颜色走 CSS 变量（`--background` / `--foreground` / `--card` / `--border`），
+ * 跟随页面语言；颜色走 CSS 变量（`--background` / `--foreground` / `--card` / `--border`），
  * 边框 1px，圆点 6px，数字用 `tabular-nums`。
  */
 
@@ -29,6 +29,11 @@ const FADE_MS = 180;
 
 function hasDom(): boolean {
   return typeof document !== 'undefined' && typeof window !== 'undefined' && document.body !== null;
+}
+
+// During cold start the app may not have set a language yet. Keep the existing Chinese fallback.
+function english(): boolean {
+  return /^en(?:-|$)/i.test(document.documentElement.lang);
 }
 
 function ensureStyles(): void {
@@ -63,10 +68,12 @@ function ensureStyles(): void {
     .ds-webui-pill--top {
       position: fixed;
       top: auto;
-      bottom: max(12px, calc(var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 12px));
+      bottom: calc(var(--ds-composer-space, 0px) + var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 12px);
       left: 50%;
       transform: translateX(-50%);
       z-index: 60;
+      width: max-content;
+      border-radius: 16px;
       max-width: min(calc(100vw - 24px), 520px);
       padding: 3px 10px;
     }
@@ -77,21 +84,19 @@ function ensureStyles(): void {
       position: fixed;
       top: auto;
       right: max(16px, env(safe-area-inset-right));
-      bottom: max(16px, calc(var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 16px));
+      bottom: calc(var(--ds-composer-space, 0px) + var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 16px);
       z-index: 40;
       display: flex;
       flex-direction: column;
       align-items: flex-end;
       gap: 6px;
       pointer-events: none;
-      transition: bottom 150ms ease;
     }
     @media (max-width: 767.98px) {
       .ds-webui-pill-stack {
         top: auto;
         left: auto;
         right: max(12px, env(safe-area-inset-right));
-        bottom: max(16px, calc(var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 16px));
         align-items: flex-end;
         max-width: calc(100vw - 24px);
       }
@@ -100,6 +105,25 @@ function ensureStyles(): void {
         padding: 4px 8px;
         font-size: 12px;
       }
+    }
+    /* A floating workbench window can put the composer well above the viewport edge. */
+    @supports (anchor-name: --ds-web-composer) {
+      /* The queue and composer notices are part of the same interaction area. */
+      .chat-composer-motion-frame--docked,
+      .unified-input-docked:not(.chat-composer-motion-frame--docked .unified-input-docked) {
+        anchor-name: --ds-web-composer;
+      }
+      .ds-webui-pill-stack, .ds-webui-pill--top {
+        bottom: max(
+          calc(anchor(--ds-web-composer top, 0px) + 8px),
+          calc(var(--ds-composer-space, 0px) + var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 16px)
+        );
+      }
+    }
+    /* Without anchor positioning the measured input height excludes the queue.
+       Postpone only the optional install prompt, never a connection warning. */
+    @supports not (anchor-name: --ds-web-composer) {
+      body:has(.chat-queue-slot .chat-queued-messages) #ds-webui-pwa-install { display: none; }
     }
     .ds-webui-dot {
       width: 6px;
@@ -124,8 +148,38 @@ function ensureStyles(): void {
       cursor: pointer;
       white-space: nowrap;
     }
-    .ds-webui-action:hover {
-      background: hsl(var(--foreground, 220 9% 18%) / 0.06);
+    @media (hover: hover) {
+      .ds-webui-action:hover {
+        background: hsl(var(--foreground, 220 9% 18%) / 0.06);
+      }
+    }
+    .ds-webui-pill-stack[hidden] { display: none; }
+
+    .ds-webui-pill-stack {
+      max-height: calc(100dvh - 40px - var(--ds-composer-space, 0px) - env(safe-area-inset-top, 0px) - var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)));
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+    .ds-webui-pill-stack:has(.ds-webui-transfer) { pointer-events: auto; }
+    .ds-webui-pill.ds-webui-transfer {
+      flex-direction: column;
+      align-items: stretch;
+      flex-shrink: 0;
+      width: min(360px, calc(100vw - 24px));
+      border-radius: 14px;
+      padding: 12px;
+    }
+    .ds-webui-transfer ul { margin: 0; padding: 0; max-height: 33dvh; overflow-y: auto; }
+    .ds-webui-transfer li, .ds-webui-transfer footer {
+      display: flex; gap: 8px; justify-content: space-between; padding-block: 3px;
+    }
+    .ds-webui-transfer footer { justify-content: flex-end; }
+    .ds-webui-transfer footer[hidden] { display: none; }
+    .ds-webui-transfer li span:first-child { overflow-wrap: anywhere; min-width: 0; }
+    .ds-webui-transfer li span:last-child { flex-shrink: 0; }
+    .ds-webui-transfer [data-failed] { color: hsl(var(--destructive, 0 70% 45%)); }
+    @media (pointer: coarse) {
+      .ds-webui-action { min-height: 44px; }
     }
     .ds-webui-action:focus-visible {
       outline: 2px solid hsl(var(--ring, 214 62% 50%));
@@ -267,6 +321,7 @@ function ensureTopPill(): HTMLDivElement {
   pill.setAttribute('aria-live', 'polite');
   document.body.appendChild(pill);
   topPill = pill;
+  syncStackVisibility();
   return pill;
 }
 
@@ -305,6 +360,7 @@ function removeTopPill(): void {
   if (topPill) {
     topPill.remove();
     topPill = null;
+    syncStackVisibility();
   }
 }
 
@@ -315,14 +371,15 @@ export function showReconnecting(attempt: number, nextRetryMs: number, onRetryNo
   clearTopPillTimer();
   clearReconnectGraceTimer();
   const seconds = (Math.max(0, nextRetryMs) / 1000).toFixed(1);
-  const message =
-    attempt >= 2
+  const message = english()
+    ? `Reconnecting in ${seconds}s (attempt ${attempt}).` + (attempt >= 2 ? ' Check the desktop service and Wi-Fi.' : '')
+    : attempt >= 2
       ? `与服务器连接已断开，正在重连（第 ${attempt} 次，${seconds}s）· 请检查电脑端桌面服务与同一 Wi-Fi`
       : `与服务器连接已断开，正在重连（第 ${attempt} 次，${seconds}s）`;
   const render = () => {
     const pill = ensureTopPill();
     fillTopPill(pill, 'warning', message, {
-      label: '立即重试',
+      label: english() ? 'Retry now' : '立即重试',
       onClick: onRetryNow,
     });
   };
@@ -343,9 +400,25 @@ export function showOfflineWaiting(onRetryNow: () => void): void {
   clearTopPillTimer();
   clearReconnectGraceTimer();
   const pill = ensureTopPill();
-  fillTopPill(pill, 'warning', '网络已断开，恢复在线后将自动重连 · 请确认手机与电脑在同一 Wi-Fi 且电脑端服务已开启', {
-    label: '立即重试',
+  fillTopPill(pill, 'warning', english() ? 'Offline. We’ll reconnect automatically. Check the desktop service and Wi-Fi.' : '网络已断开，恢复在线后将自动重连 · 请确认手机与电脑在同一 Wi-Fi 且电脑端服务已开启', {
+    label: english() ? 'Retry now' : '立即重试',
     onClick: onRetryNow,
+  });
+}
+
+/** Keep unsaved text available to copy, without sending it to a replacement library. */
+export function showLibraryChanged(onReload: () => void): void {
+  if (!hasDom()) return;
+  ensureStyles();
+  clearTopPillTimer();
+  clearReconnectGraceTimer();
+  const pill = ensureTopPill();
+  pill.setAttribute('role', 'alert');
+  fillTopPill(pill, 'warning', english()
+    ? 'The server library changed or could not be verified. Saving is paused. Copy unsaved work before reloading.'
+    : '服务器上的学习库已更换或无法确认，已暂停保存。请先复制未保存的内容，再重新加载。', {
+    label: english() ? 'Reload' : '重新加载',
+    onClick: onReload,
   });
 }
 
@@ -360,7 +433,7 @@ export function showReconnected(): void {
   clearReconnectGraceTimer();
   ensureStyles();
   const pill = ensureTopPill();
-  fillTopPill(pill, 'success', '已恢复服务器连接');
+  fillTopPill(pill, 'success', english() ? 'Reconnected' : '已恢复服务器连接');
   topPillTimer = setTimeout(() => {
     topPillTimer = null;
     if (!topPill) return;
@@ -380,6 +453,7 @@ export function hideConnectionBanner(): void {
 // ---------------------------------------------------------------- 首屏离线闸门
 
 let offlineOverlay: HTMLDivElement | null = null;
+let offlineReturnFocus: HTMLElement | null = null;
 let offlineRetryHandler: (() => void) | null = null;
 let offlineOnlineListenerAttached = false;
 
@@ -398,6 +472,8 @@ export function showOfflineBootOverlay(onRetry: () => void): void {
   }
   if (offlineOverlay && offlineOverlay.isConnected) return;
 
+  const en = english();
+  offlineReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const overlay = document.createElement('div');
   overlay.className = 'ds-webui-offline-overlay';
   overlay.id = 'ds-webui-offline-overlay';
@@ -410,7 +486,7 @@ export function showOfflineBootOverlay(onRetry: () => void): void {
   const statusRow = document.createElement('div');
   statusRow.className = 'ds-webui-offline-status';
   const statusLabel = document.createElement('span');
-  statusLabel.textContent = 'Deep Student 网页工作台';
+  statusLabel.textContent = en ? 'Deep Student Web' : 'Deep Student 网页工作台';
   statusRow.append(createDot('warning'), statusLabel);
 
   const divider = document.createElement('hr');
@@ -418,16 +494,27 @@ export function showOfflineBootOverlay(onRetry: () => void): void {
 
   const title = document.createElement('h2');
   title.className = 'ds-webui-offline-title';
-  title.textContent = '当前处于离线状态或无法连接宿主服务';
+  title.id = 'ds-webui-offline-title';
+  title.textContent = en ? 'Unable to connect to Deep Student' : '当前处于离线状态或无法连接宿主服务';
+  title.tabIndex = -1;
+  card.setAttribute('aria-labelledby', title.id);
 
   const desc = document.createElement('p');
   desc.className = 'ds-webui-offline-desc';
-  desc.textContent = '请按以下步骤快速检查连接状态，网络恢复在线后将自动重连进入学习桌面：';
+  desc.id = 'ds-webui-offline-desc';
+  desc.textContent = en
+    ? 'We’ll reconnect automatically when the desktop app is available. In the meantime, check the following.'
+    : '请按以下步骤快速检查连接状态，网络恢复在线后将自动重连进入学习桌面：';
+  card.setAttribute('aria-describedby', desc.id);
 
   const tips = document.createElement('ul');
   tips.className = 'ds-webui-offline-tips';
   tips.dataset.testid = 'ds-webui-offline-tips';
-  for (const itemText of [
+  for (const itemText of en ? [
+    'Keep the computer awake and Deep Student running.',
+    'Connect this device and the computer to the same Wi-Fi or local network.',
+    'If you changed networks, check the address shown on the computer.',
+  ] : [
     '确认电脑端 Deep Student 桌面服务已开启并保持运行（电脑未休眠）',
     '确认手机或平板与电脑连接在同一 Wi-Fi / 局域网下',
     '若刚切换热点或路由器，请重新核对电脑端显示的访问地址',
@@ -441,7 +528,7 @@ export function showOfflineBootOverlay(onRetry: () => void): void {
   retry.type = 'button';
   retry.className = 'ds-webui-offline-retry';
   retry.dataset.testid = 'ds-webui-offline-retry';
-  retry.textContent = '立即重试';
+  retry.textContent = en ? 'Retry now' : '立即重试';
   retry.addEventListener('click', (event) => {
     event.preventDefault();
     offlineRetryHandler?.();
@@ -451,6 +538,14 @@ export function showOfflineBootOverlay(onRetry: () => void): void {
   overlay.appendChild(card);
   document.body.appendChild(overlay);
   offlineOverlay = overlay;
+  syncStackVisibility();
+  // 先读标题，窄屏打开时不自动滚到末尾。重试是这里唯一的可操作控件。
+  title.focus({ preventScroll: true });
+  card.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    event.preventDefault();
+    retry.focus();
+  });
 }
 
 export function hideOfflineBootOverlay(): void {
@@ -460,8 +555,12 @@ export function hideOfflineBootOverlay(): void {
   }
   offlineRetryHandler = null;
   if (offlineOverlay) {
+    const restore = offlineOverlay.contains(document.activeElement);
     offlineOverlay.remove();
     offlineOverlay = null;
+    syncStackVisibility();
+    if (restore && offlineReturnFocus?.isConnected) offlineReturnFocus.focus({ preventScroll: true });
+    offlineReturnFocus = null;
   }
 }
 
@@ -471,22 +570,97 @@ let pillStack: HTMLDivElement | null = null;
 let swPill: HTMLDivElement | null = null;
 let installPill: HTMLDivElement | null = null;
 
+// Web bootstrap loads before React. Keep the effective height for notices opened later.
+let composerSpace = '0px';
+if (typeof window !== 'undefined') {
+  window.addEventListener('ds:composer-dock-height', (event) => {
+    composerSpace = (event as CustomEvent<string | null>).detail ?? '0px';
+    positionNotices();
+  });
+}
+
+function positionNotices(): void {
+  topPill?.style.setProperty('--ds-composer-space', composerSpace);
+  pillStack?.style.setProperty('--ds-composer-space', composerSpace);
+}
+
+// Keep pending install/update actions intact, but out of both view and tab order while offline.
+function syncStackVisibility(): void {
+  if (pillStack) pillStack.hidden = Boolean(topPill?.isConnected || offlineOverlay?.isConnected);
+  positionNotices();
+}
+
 function ensurePillStack(): HTMLDivElement {
   if (pillStack && pillStack.isConnected) return pillStack;
   const stack = document.createElement('div');
   stack.className = 'ds-webui-pill-stack';
   document.body.appendChild(stack);
   pillStack = stack;
+  syncStackVisibility();
   return stack;
 }
 
-function dropPill(pill: HTMLDivElement | null): void {
+function dropPill(pill: HTMLElement | null): void {
   if (!pill) return;
   pill.remove();
   if (pillStack && pillStack.childElementCount === 0) {
     pillStack.remove();
     pillStack = null;
   }
+}
+
+export type TransferState = 'pending' | 'ready' | 'failed' | 'sent' | 'expired';
+
+/** Keep actionable failures on screen. Acknowledgement is limited to handoff, not downstream import. */
+export function showFileTransfer(names: string[], retry: () => void) {
+  ensureStyles();
+  const en = english();
+  const labels = en
+    ? { pending: 'Uploading', ready: 'Waiting', failed: 'Failed', sent: 'Sent', expired: 'Not sent' }
+    : { pending: '正在上传', ready: '等待交接', failed: '上传失败', sent: '已交接', expired: '未交接' };
+  const card = document.createElement('section');
+  card.className = 'ds-webui-pill ds-webui-transfer';
+  const status = document.createElement('strong');
+  status.setAttribute('role', 'status');
+  const list = document.createElement('ul');
+  const rows = names.map((name, index) => {
+    const item = document.createElement('li');
+    const file = document.createElement('span');
+    file.textContent = name || (en ? 'File ' : '文件 ') + (index + 1);
+    const state = document.createElement('span');
+    item.append(file, state);
+    list.append(item);
+    return state;
+  });
+  const actions = document.createElement('footer');
+  const close = createAction(en ? 'Dismiss' : '关闭', () => dropPill(card));
+  const retryButton = createAction(en ? 'Retry failed' : '重试失败项', retry);
+  actions.append(close, retryButton);
+  card.append(status, list, actions);
+  ensurePillStack().prepend(card);
+  function updateRow(index: number, state: TransferState): void {
+    const row = rows[index]!;
+    if (row.textContent !== labels[state]) row.textContent = labels[state];
+    row.toggleAttribute('data-failed', state === 'failed');
+  }
+
+  function updateBatch(states: TransferState[]): void {
+    states.forEach((state, index) => updateRow(index, state));
+    const sent = states.filter((state) => state === 'sent').length;
+    const busy = states.includes('pending') || states.includes('ready');
+    const expired = states.includes('expired');
+    const failed = states.includes('failed');
+    const title = expired
+      ? (en ? 'Destination unavailable. Drop unsent files again.' : '原接收位置已不可用，请重新拖入未交接的文件')
+      : (en ? `Sent ${sent} of ${states.length}` : `已交接 ${sent} / ${states.length} 份文件`);
+    if (status.textContent !== title) status.textContent = title;
+    close.hidden = busy || sent === states.length;
+    retryButton.hidden = !failed || expired;
+    retryButton.disabled = busy;
+    actions.hidden = close.hidden && retryButton.hidden;
+    if (sent === states.length) window.setTimeout(() => dropPill(card), 3000);
+  }
+  return { updateRow, updateBatch };
 }
 
 function isSwUpdateDismissed(): boolean {
@@ -520,13 +694,13 @@ export function showSwUpdateAvailable(onReload: () => void): void {
 
   const text = document.createElement('span');
   text.className = 'ds-webui-text';
-  text.textContent = '应用已更新至新版本';
+  text.textContent = english() ? 'Update available' : '应用已更新至新版本';
 
   pill.append(
     createDot('info'),
     text,
-    createAction('刷新启用', onReload),
-    createAction('稍后', () => {
+    createAction(english() ? 'Reload' : '刷新启用', onReload),
+    createAction(english() ? 'Later' : '稍后', () => {
       markSwUpdateDismissed();
       dropPill(pill);
       swPill = null;
@@ -543,7 +717,7 @@ export function hideSwUpdateAvailable(): void {
 }
 
 /** PWA 安装入口：`[安装为独立应用]` 调 `beforeinstallprompt`，`[暂不]` 永久关闭。 */
-export function showPwaInstallOption(onInstall: () => void, onDismiss: () => void): void {
+export function showPwaInstallOption(onInstall: (() => void) | null, onDismiss: () => void): void {
   if (!hasDom()) return;
   ensureStyles();
   if (installPill && installPill.isConnected) return;
@@ -554,10 +728,21 @@ export function showPwaInstallOption(onInstall: () => void, onDismiss: () => voi
   pill.setAttribute('role', 'status');
   pill.setAttribute('aria-live', 'polite');
 
+  const en = english();
+  const dismiss = onInstall ? (en ? 'Not now' : '暂不') : (en ? 'Dismiss' : '关闭');
+  if (onInstall) {
+    pill.append(createDot('info'), createAction(en ? 'Install app' : '安装为独立应用', onInstall));
+  } else {
+    const help = document.createElement('span');
+    help.className = 'ds-webui-text';
+    help.textContent = en
+      ? 'Installation failed. Try Install app or Add to Home Screen in your browser menu.'
+      : '安装失败。请尝试从浏览器菜单选择「安装应用」或「添加到主屏幕」。';
+    pill.style.borderRadius = '16px';
+    pill.append(createDot('warning'), help);
+  }
   pill.append(
-    createDot('info'),
-    createAction('安装为独立应用', onInstall),
-    createAction('暂不', () => {
+    createAction(dismiss, () => {
       dropPill(pill);
       installPill = null;
       onDismiss();

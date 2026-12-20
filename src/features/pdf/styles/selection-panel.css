@@ -9,6 +9,39 @@
       底部避让底栏 + 进度细线 + Home Indicator。
    ============================================================================ */
 
+.ds-pdf__selection-grid[data-selection-toolbar] {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  width: 100%;
+  max-height: 50%;
+  overflow-y: auto;
+  align-items: stretch;
+  padding: 4px;
+  z-index: 150;
+  background: hsl(var(--popover));
+}
+
+.ds-pdf__selection-grid[data-placement="above"] {
+  margin-top: var(--ds-pdf-toolbar-h, 0px);
+}
+
+.ds-pdf__selection-grid > div {
+  display: none; /* 单行工具条的分隔线 */
+}
+
+.ds-pdf__selection-grid > button {
+  min-width: 0;
+  min-height: 48px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 2px;
+  line-height: 1.25;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-radius: 6px;
+}
+
 .ds-pdf__selection-panel {
   position: absolute;
   left: 12px;
@@ -35,6 +68,36 @@
 .ds-pdf__selection-panel-body {
   flex: 1;
   min-height: 0;
+}
+
+/* 键盘挤压阅读区时仍可提交。极矮横屏让操作区跟随表单滚动。 */
+.ds-pdf-mobile-card {
+  max-height: max(55%, calc(100% - 2 * var(--ds-pdf-toolbar-h, 40px) - 24px));
+}
+
+/* 可见高度不足时借用阅读工具栏的空间，保留输入区与关闭按钮。 */
+@media (height < 400px) {
+  .ds-pdf-viewer .ds-pdf-mobile-card {
+    inset: 0 0 var(--ds-pdf-safe-bottom, 0);
+    z-index: var(--z-popover);
+    max-width: none;
+    max-height: none;
+    border-radius: 0;
+    background: hsl(var(--popover));
+  }
+
+  .ds-pdf-mobile-card .ds-pdf-card-form {
+    gap: 5px;
+    padding-block: 6px;
+  }
+}
+
+@media (min-height: 320px) {
+  .ds-pdf-mobile-card .ds-pdf__quick-card-actions {
+    position: sticky;
+    bottom: 0;
+    background: hsl(var(--popover));
+  }
 }
 
 /* 桌面端限宽靠右，避免遮住整页正文 */

@@ -16,6 +16,7 @@ vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.
 vi.mock('@/features/generative-ui/components/GenerativeUIPanel', () => ({ GenerativeUIPanel: () => null }));
 vi.mock('@/components/custom-scroll-area', () => ({ CustomScrollArea: ({ children }: { children: React.ReactNode }) => <div>{children}</div> }));
 import { projectAIReviewCandidate, useAIReview } from './aiReview';
+import { getNoteAIEditControl } from '@/shared/notes/aiEditControlRegistry';
 import { AIDiffPanel } from './AIDiffPanel';
 
 const original = 'Old.\n\nAnchor.\n\nCold.\n';
@@ -92,6 +93,19 @@ describe('official per-group host commit', () => {
     expect(f.replace).not.toHaveBeenCalled();
     expect(f.result.current.checkpoint?.resultContent).toBe(f.state.markdown);
   });
+  it('rejects undo on a different action card before and after acceptance', async () => {
+    const f = await setup();
+    const control = getNoteAIEditControl('n1')!;
+    expect(await control.undoSuggestion!('different')).toBe(false);
+    expect(f.result.current.session?.request.requestId).toBe('r1');
+    await act(async () => f.result.current.handleAccept());
+    expect(f.state.markdown).toBe(candidate);
+    expect(await control.undoSuggestion!('different')).toBe(false);
+    expect(f.state.markdown).toBe(candidate);
+    await act(async () => { expect(await control.undoSuggestion!('r1')).toBe(true); });
+    expect(f.state.markdown).toBe(original);
+  });
+
   it('accept immediately saves real full content with a checkpoint, retaining pending candidate and decisions', async () => {
     const f = await setup(); await f.click('accept');
     expect(f.state.markdown).toBe(original.replace('Old.', 'New.'));

@@ -324,6 +324,19 @@ describe('ImageGen, PaperSave, TodoList, TemplatePreview & Rich Blocks alignment
     expect(ankiConnectBadge.className).toContain('rounded-md');
   });
 
+  it('shows the live card count only until cards arrive in the action bar', () => {
+    const progress = { stage: 'generating', cardsGenerated: 10, completedRatio: 10 / 12 };
+    const { rerender } = render(
+      <ChatAnkiProgressCompact progress={progress} cardsCount={0} blockStatus="running" />,
+    );
+    expect(screen.getByTestId('chatanki-progress-metrics')).toHaveTextContent('10');
+    rerender(<ChatAnkiProgressCompact progress={progress} cardsCount={10} blockStatus="running" />);
+    expect(screen.queryByTestId('chatanki-progress-metrics')).toBeNull();
+    expect(screen.queryByTestId('chatanki-progress-ticker')).toBeNull();
+    expect(screen.getByTestId('chatanki-progress-percent')).toHaveTextContent('83%');
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+
   it('hides connection diagnostics from a historical flashcard block', () => {
     const { container } = render(
       <ChatAnkiProgressCompact

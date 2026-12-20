@@ -196,6 +196,16 @@ describe('the close decision (lib.rs:1739-1780)', () => {
     expect(decideMainWindowClose(OFF, 'linux', false)).toEqual({ kind: 'proceed' });
   });
 
+  it('uses the app language and only the reasons that keep this window resident', () => {
+    const enabled = state({ automation: true, quickAssistant: true });
+    expect(decideMainWindowClose(enabled, 'darwin', false, 'en-US')).toEqual({
+      kind: 'hide',
+      notice: { title: 'Deep Student is running in the background', body: 'Scheduled tasks will run as planned. Quick Assistant is still available.' },
+    });
+    expect(decideMainWindowClose({ ...enabled, notificationsDisabled: true }, 'darwin', false, 'en-US'))
+      .toEqual({ kind: 'hide', notice: null });
+  });
+
   it('never intercepts once the app is exiting', () => {
     for (const platform of PLATFORMS) {
       expect(decideMainWindowClose(state({ automation: true, superAgent: true, quickAssistant: true }), platform, true)).toEqual({ kind: 'proceed' });

@@ -181,6 +181,8 @@ export const Slider = React.forwardRef<HTMLDivElement, SliderProps>(
         {/* Thumb */}
         <div
           role="slider"
+          aria-label={props['aria-label']}
+          aria-labelledby={props['aria-labelledby']}
           tabIndex={disabled ? -1 : 0}
           aria-valuemin={min}
           aria-valuemax={max}

@@ -347,6 +347,7 @@ describe('W3B-1 BUG-1/BUG-2: registered sync/pairing IPC commands & credential h
     });
     const sourceSecrets = memorySecretsService({
       webdavPassword: 'dav-secret-password',
+      ftpPassword: 'dormant-ftp-password',
       encryptionPassword: 'e2ee-secret-password',
     });
 
@@ -384,10 +385,11 @@ describe('W3B-1 BUG-1/BUG-2: registered sync/pairing IPC commands & credential h
     const targetCfg = memorySettings({
       cloud_storage_credentials: JSON.stringify({ webdavPassword: 'stale-slot-password' }),
     });
-    const targetSecrets = memorySecretsService(null);
-    const cloudConfigSaveSpy = vi.fn(async (config: unknown) => {
+    const targetSecrets = memorySecretsService({ webdavPassword: 'prior' });
+    const publish = vi.fn(async ({ config, credentials }: { config: unknown; credentials: CloudStorageCredentials }) => {
+      targetSecrets.set(credentials);
       targetCfg.store.save('cloud_storage.config.safe_v1', JSON.stringify(config));
-      return { configured: true, provider: 'webdav', config };
+      await targetCfg.store.deleteSecret?.('cloud_storage_credentials');
     });
 
     const targetHost = await createTestHost({
@@ -395,13 +397,20 @@ describe('W3B-1 BUG-1/BUG-2: registered sync/pairing IPC commands & credential h
       provide: {
         settings: targetCfg.store,
         secrets: targetSecrets.service,
-        cloudConfig: { save: cloudConfigSaveSpy },
+        cloudConfig: { publish },
         storage: {},
         paths: { deviceId: async () => 'target-device' },
       },
     });
     cleanups.push(() => targetHost.dispose());
 
+    publish.mockRejectedValueOnce(new Error('target unavailable'));
+    await expect(targetHost.invoke('data_governance_apply_pairing_code', {
+      pairingCode: created.pairingCode, pin: '246810',
+    })).rejects.toThrow('target unavailable');
+    expect(targetSecrets.read()).toEqual({ webdavPassword: 'prior' });
+    expect(targetCfg.store.get('cloud_storage.config.safe_v1')).toBeNull();
+    expect(await targetCfg.store.getSecret('builtin-openai.api_key')).toBeNull();
     const applied = (await targetHost.invoke('data_governance_apply_pairing_code', {
       pairingCode: created.pairingCode,
       pin: '246810',
@@ -411,7 +420,11 @@ describe('W3B-1 BUG-1/BUG-2: registered sync/pairing IPC commands & credential h
     };
 
     expect(applied.summary).toEqual(created.summary);
-    expect(cloudConfigSaveSpy).toHaveBeenCalledWith(sourceSafeConfig);
+    expect(publish).toHaveBeenCalledWith({
+      config: sourceSafeConfig,
+      credentials: { webdavPassword: 'dav-secret-password', encryptionPassword: 'e2ee-secret-password' },
+      encryptionPasswordIsPreexisting: true,
+    }, 'pairing');
     expect(targetSecrets.read()).toEqual({
       webdavPassword: 'dav-secret-password',
       encryptionPassword: 'e2ee-secret-password',

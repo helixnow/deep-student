@@ -1,5 +1,6 @@
-import { useId, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { createStore, useStore, type StoreApi } from 'zustand';
 import { Info, ShieldChevron, Sparkle } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { Textarea } from '@/components/ui/shad/Textarea';
@@ -12,16 +13,39 @@ export interface WorkshopComposerProps {
   disabled?: boolean;
   safeMode?: boolean;
   disabledReason?: string;
+  onDirtyChange?: (dirty: boolean) => void;
+}
+
+// The same workshop is hosted by the workbench and by the mobile plugin page.
+// Keep its in-flight request with that binding, without storing prompts on disk.
+interface WorkshopDraft {
+  prompt: string;
+  sending: boolean;
+  error?: string;
+}
+const drafts = new WeakMap<PluginManagerWorkshop, StoreApi<WorkshopDraft>>();
+
+function getDraft(workshop?: PluginManagerWorkshop) {
+  const existing = workshop && drafts.get(workshop);
+  if (existing) return existing;
+  const draft = createStore<WorkshopDraft>(() => ({ prompt: '', sending: false }));
+  if (workshop) drafts.set(workshop, draft);
+  return draft;
 }
 
 /** The user's own send action delegates the request; example prompts remain editable drafts. */
-export function WorkshopComposer({ workshop, disabled = false, safeMode = false, disabledReason }: WorkshopComposerProps) {
+export function WorkshopComposer({ workshop, disabled = false, safeMode = false, disabledReason, onDirtyChange }: WorkshopComposerProps) {
   const { t } = useTranslation('plugin_manager');
   const id = useId();
   const statusId = useId();
-  const [prompt, setPrompt] = useState('');
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string>();
+  const draft = useMemo(() => getDraft(workshop), [workshop]);
+  const { prompt, sending, error } = useStore(draft);
+  const dirty = prompt.length > 0;
+  useLayoutEffect(() => {
+    if (!dirty || !onDirtyChange) return;
+    onDirtyChange(true);
+    return () => onDirtyChange(false);
+  }, [dirty, onDirtyChange]);
 
   const hasSubmit = Boolean(workshop?.onSubmit);
   const canSubmit = !disabled && hasSubmit;
@@ -49,16 +73,15 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
 
   const submit = async () => {
     const text = prompt.trim();
-    if (!text || !workshop?.onSubmit || sending || disabled) return;
-    setSending(true);
-    setError(undefined);
+    if (!text || !workshop?.onSubmit || draft.getState().sending || disabled) return;
+    draft.setState({ sending: true, error: undefined });
     try {
       await workshop.onSubmit(text);
-      setPrompt(current => current.trim() === text ? '' : current);
+      if (draft.getState().prompt.trim() === text) draft.setState({ prompt: '' });
     } catch (cause) {
       const raw = getErrorMessage(cause);
-      setError(workshop.describeError?.(raw) ?? raw);
-    } finally { setSending(false); }
+      draft.setState({ error: workshop.describeError?.(raw) ?? raw });
+    } finally { draft.setState({ sending: false }); }
   };
 
   const [focused, setFocused] = useState(false);
@@ -102,7 +125,7 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
           value={prompt}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
-          onChange={event => setPrompt(event.target.value)}
+          onChange={event => draft.setState({ prompt: event.target.value })}
           placeholder={t('workshop.composer.placeholder')}
           rows={expanded ? 3 : 1}
           disabled={inputDisabled}

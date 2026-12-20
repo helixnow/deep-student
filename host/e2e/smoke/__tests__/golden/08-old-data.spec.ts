@@ -38,11 +38,17 @@ for (const layout of ['slots', 'pre-slot'] as const) {
     let app: LaunchedApp;
     let old: OldData;
     let hostReadyMs = 0;
+    let legacyEntries: string[] = [];
 
     test.beforeAll(async () => {
       const root = newRoot(`old-data-${layout}`);
       old = JSON.parse(execFileSync(process.execPath, [join(repoRoot, 'host/e2e/smoke/__tests__/support/build-old-data.ts'), root, layout],
         { encoding: 'utf8' })) as OldData;
+      if (layout === 'pre-slot') {
+        // Capture the legacy owners before any current plugin creates its own database.
+        legacyEntries = readdirSync(join(root, 'data')).filter(n =>
+          n.endsWith('.db') || n === 'databases' || n === 'workspaces');
+      }
       app = await launchApp({ root });
       const started = performance.now();
       await waitForBridge(app.page);
@@ -58,7 +64,9 @@ for (const layout of ['slots', 'pre-slot'] as const) {
       const slot = activeSlotDir(app.dataDir);
       expect(slot.endsWith(join('slots', 'slotA'))).toBe(true);
       if (layout === 'pre-slot') {
-        expect(readdirSync(app.dataDir).filter((n) => n.endsWith('.db') || n === 'databases' || n === 'workspaces'),
+        expect(legacyEntries).toEqual(expect.arrayContaining(['chat_v2.db', 'mistakes.db', 'databases', 'workspaces']));
+        expect(readdirSync(slot)).toEqual(expect.arrayContaining(legacyEntries));
+        expect(readdirSync(app.dataDir).filter(n => legacyEntries.includes(n)),
           'legacy root entries are moved into slotA').toEqual([]);
       }
       const versions: Record<string, string> = {};
@@ -88,7 +96,7 @@ for (const layout of ['slots', 'pre-slot'] as const) {
       expect(sessions.map((s) => s.title)).toContain('旧会话📚');
 
       // The old user accepted the agreement before; the Tauri WebView localStorage is carried into the renderer.
-      const agreement = app.page.getByRole('button', { name: /我已阅读并同意|I have read and agree/ });
+      const agreement = app.page.getByTestId('user-agreement-agree-continue');
       await expect(app.page.getByTestId('wb-dock')).toBeVisible({ timeout: 60_000 });
       await expect(agreement).toBeHidden();
       for (const [key, value] of Object.entries(old.localStorage)) {

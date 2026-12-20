@@ -23,6 +23,7 @@ vi.mock('@/debug-panel/plugins/ExamSheetProcessingDebugPlugin', () => ({
   emitExamSheetDebug: vi.fn(),
 }));
 
+import { notifyLearningSync } from '@/events/learningSync';
 import { useQuestionBankSession } from '@/hooks/useQuestionBankSession';
 import {
   getPracticeSessionKey,
@@ -261,6 +262,72 @@ describe('useQuestionBankSession', () => {
 
   // 2026-08 修复回归：自评（我答对了/我答错了）必须对最近一次提交改判，
   // 而不是新插作答记录把 attempt_count 双计。
+  it('refreshes an open bank without jumping back to a question left during the download', async () => {
+    const snapshot = (label: string) => ({
+      questions: [makeStoreQuestion('q1', label), makeStoreQuestion('q2', label)],
+      total: 2, page: 1, page_size: 50, has_more: false,
+    });
+    let finish!: (value: ReturnType<typeof snapshot>) => void;
+    let lists = 0;
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command === 'qbank_get_stats') return makeStats();
+      if (command === 'qbank_list_questions') {
+        if (++lists === 1) return snapshot('before');
+        return new Promise(resolve => { finish = resolve; });
+      }
+      throw new Error(command);
+    });
+    const { result, unmount } = renderHook(() => useQuestionBankSession({ examId: 'exam_1' }));
+    await waitFor(() => expect(result.current.questions).toHaveLength(2));
+    window.dispatchEvent(new CustomEvent('learning-today:refresh'));
+    expect(lists).toBe(1);
+    act(() => notifyLearningSync('vfs'));
+    expect(result.current.isLoading).toBe(false);
+    act(() => result.current.navigate(1));
+    await act(async () => finish(snapshot('after')));
+    expect(result.current.currentIndex).toBe(1);
+    expect(result.current.questions[1]!.content).toBe('after');
+    unmount();
+    notifyLearningSync('vfs');
+    expect(lists).toBe(2);
+  });
+
+  it.each(['before', 'during'])('does not replay a stale sync read started %s a submission', async when => {
+    const question = makeStoreQuestion('q1', 'first');
+    const submitted = { ...question, user_answer: 'A', attempt_count: 1, correct_count: 1, is_correct: true };
+    const snapshot = (row: typeof question | typeof submitted) => ({
+      questions: [row], total: 1, page: 1, page_size: 50, has_more: false,
+    });
+    let finishOldRead: (() => void) | undefined;
+    let finishSubmission!: () => void;
+    let lists = 0;
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command === 'qbank_get_stats') return makeStats();
+      if (command === 'qbank_list_questions') {
+        if (++lists === 1) return snapshot(question);
+        if (when === 'before' && lists === 2) return new Promise(resolve => { finishOldRead = () => resolve(snapshot(question)); });
+        return snapshot({ ...submitted, content: 'synced question' });
+      }
+      if (command === 'qbank_submit_answer') return new Promise(resolve => {
+        finishSubmission = () => resolve({
+          is_correct: true, submission_id: 'sub-1', updated_question: submitted, updated_stats: makeStats(1),
+        });
+      });
+      throw new Error(command);
+    });
+    const { result } = renderHook(() => useQuestionBankSession({ examId: 'exam_1' }));
+    await waitFor(() => expect(result.current.questions).toHaveLength(1));
+    if (when === 'before') act(() => notifyLearningSync('vfs'));
+    let submit!: Promise<unknown>;
+    act(() => { submit = result.current.submitAnswer('q1', 'A'); });
+    if (when === 'during') act(() => notifyLearningSync('vfs'));
+    expect(lists).toBe(when === 'before' ? 2 : 1);
+    await act(async () => { finishSubmission(); await submit; });
+    await waitFor(() => expect(result.current.questions[0]!.content).toBe('synced question'));
+    await act(async () => { finishOldRead?.(); });
+    expect(result.current.questionMap.get('q1')).toMatchObject({ content: 'synced question', attempt_count: 1 });
+  });
+
   it('markCorrect regrades the latest submission instead of resubmitting', async () => {
     const submitPayloads: any[] = [];
 

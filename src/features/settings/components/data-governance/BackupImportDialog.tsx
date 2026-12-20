@@ -226,6 +226,14 @@ export function formatBackupImportError(
   }
 }
 
+export type BackupVerificationStatus = 'verified' | 'unverified' | 'failed' | 'verifying';
+
+export function isRestorableBackup(backup: BackupInfoResponse, verification?: BackupVerificationStatus): boolean {
+  return backup.anki_media_missing !== true && backup.recovery_kind !== 'partial_archive' && backup.recovery_kind !== 'damaged'
+    && backup.backup_type !== 'incremental' && verification !== 'failed' && verification !== 'verifying'
+    && (backup.restorable ?? backup.backup_type === 'full');
+}
+
 export function isPreRestoreSafetySnapshot(
   backup: Pick<BackupInfoResponse, 'path'>
 ): boolean {
@@ -235,23 +243,36 @@ export function isPreRestoreSafetySnapshot(
 }
 
 export function buildSnapshotAriaLabelMap(
-  backups: readonly Pick<BackupInfoResponse, 'path' | 'created_at'>[]
+  backups: readonly Pick<BackupInfoResponse, 'path' | 'created_at'>[],
+  importedLabel?: string
 ): Map<string, string> {
-  const formattedList = backups.map((backup) => ({
-    path: backup.path,
-    time: formatTimestamp(backup.created_at),
-  }));
+  // Re-imports preserve the source timestamp. Use the local copy ID, not
+  // the constant "_imported" or "_tiered" suffix, to distinguish them.
+  const formattedList = backups.map(({ path, created_at }) => {
+    const name = path.split(/[/\\]/).pop() ?? '';
+    const imported = /_imported$|^import_\d{8}_\d{6}_/i.test(name);
+    const time = formatTimestamp(created_at);
+    const id = name.match(/(?:^|_)([0-9a-f]{8})(?:_\d{3})?(?:_(?:imported|tiered|auto|pre_restore))?$/i)?.[1];
+    return {
+      path,
+      time: imported && importedLabel ? `${time} · ${importedLabel}` : time,
+      suffix: (id ?? name).slice(-6),
+    };
+  });
   const counts = new Map<string, number>();
   for (const item of formattedList) {
     counts.set(item.time, (counts.get(item.time) ?? 0) + 1);
   }
   const labels = new Map<string, string>();
+  const occurrences = new Map<string, number>();
   for (const item of formattedList) {
     const label =
       (counts.get(item.time) ?? 0) > 1
-        ? `${item.time} (${item.path.slice(-6)})`
+        ? `${item.time} (${item.suffix})`
         : item.time;
-    labels.set(item.path, label);
+    const occurrence = (occurrences.get(label) ?? 0) + 1;
+    occurrences.set(label, occurrence);
+    labels.set(item.path, occurrence === 1 ? label : `${label} #${occurrence}`);
   }
   return labels;
 }

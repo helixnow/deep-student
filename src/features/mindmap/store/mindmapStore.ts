@@ -103,6 +103,7 @@ export function createMindMapStore(): MindMapStoreApi {
       reciteMode: false,
       revealedBlanks: {},
       reciteSessionLog: {},
+      reciteTarget: null,
       reciteReviewQueue: null,
       reciteReviewIndex: 0,
       hideCompleted: false,

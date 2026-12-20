@@ -9,18 +9,17 @@
  * - 流式期间 stick-to-bottom 自动跟随（用户上滚暂停，回底部恢复）
  */
 
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { StreamingMarkdownRenderer } from '../features/chat/components/renderers';
-import { StreamingAnnotatedText, isSuggestionErr } from '../components/essay-grading/StreamingAnnotatedText';
+import { EssayScoreSummary, StreamingAnnotatedText, isSuggestionErr } from '../components/essay-grading/StreamingAnnotatedText';
 import { hasInlineMarkers, hasScoreMarker, parseStreamingContent, removeScoreTag, removeSectionTags } from './streamingMarkerParser';
 import { reconcileMarkersWithOriginal } from './reconcileAnnotatedMarkers';
 import type { SuggestionChange } from './suggestionAnchors';
-import { ScoreCard } from '../components/essay-grading/ScoreCard';
 import { SentenceDetailView } from '../components/essay-grading/SentenceDetailView';
 import { PolishSectionView } from '../components/essay-grading/PolishSectionView';
 import { ModelEssayView } from '../components/essay-grading/ModelEssayView';
-import { ArrowClockwise, CircleNotch, CaretDown, CaretUp, FileText, ListChecks, NotePencil, BookOpen } from '@phosphor-icons/react';
+import { CircleNotch, CaretDown, CaretUp, FileText, ListChecks, NotePencil, BookOpen } from '@phosphor-icons/react';
 import { CustomScrollArea } from '../components/custom-scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/lib/utils';
@@ -156,21 +155,10 @@ export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
   const effectiveHasInlineMarkers = contentHasInlineMarkers || hasReconciledMarkers;
   const effectiveShowAnnotated = effectiveHasInlineMarkers && viewMode === 'annotated';
 
-  const scoreOnly = useMemo(() => {
-    if (!parseResult.score || effectiveHasInlineMarkers) return null;
-    return parseResult.score;
-  }, [effectiveHasInlineMarkers, parseResult.score]);
-
   const markdownContent = useMemo(() => {
     if (!contentHasScore || effectiveHasInlineMarkers) return strippedContent;
     return removeScoreTag(strippedContent);
   }, [strippedContent, contentHasScore, effectiveHasInlineMarkers]);
-
-  // 评分缺失/畸形提示：流已结束、有内容却未解析出分数时，明确提示并给出重试入口
-  const scoreUnavailable = useMemo(
-    () => !isStreaming && !effectiveHasInlineMarkers && !parseResult.score && content.trim().length > 0,
-    [isStreaming, effectiveHasInlineMarkers, parseResult.score, content]
-  );
 
   const hasPolish = parseResult.polishItems.length > 0;
   const hasModelEssay = !!parseResult.modelEssay;
@@ -246,9 +234,13 @@ export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
     setViewportEl(el);
   }, []);
   const stickToBottomRef = useRef(true);
+  const [showScoreShortcut, setShowScoreShortcut] = useState(false);
 
   useEffect(() => {
-    if (isStreaming) stickToBottomRef.current = true;
+    if (isStreaming) {
+      stickToBottomRef.current = true;
+      setShowScoreShortcut(false);
+    }
   }, [isStreaming]);
 
   useEffect(() => {
@@ -256,6 +248,7 @@ export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
     const handleScroll = () => {
       const distance = viewportEl.scrollHeight - viewportEl.scrollTop - viewportEl.clientHeight;
       stickToBottomRef.current = distance < STICK_TO_BOTTOM_THRESHOLD;
+      if (viewportEl.scrollTop <= 0) setShowScoreShortcut(false);
     };
     viewportEl.addEventListener('scroll', handleScroll, { passive: true });
     return () => viewportEl.removeEventListener('scroll', handleScroll);
@@ -276,18 +269,20 @@ export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
     viewportEl.scrollTop = 0;
   }, [activeTab, isStreaming, viewportEl]);
 
-  // 分数卡在 <score> 闭合（流结束）时才插到正文最上方，此时视口还贴着底部：
-  // 滚回顶部，让总分和圆环 / 雷达的入场动画在视口内出现
+  // 只有正在跟随输出时才自动回顶。回读正文时保留阅读位置，提供手动查看入口。
   const completedScore = isStreaming ? null : parseResult.score;
   const wasStreamingRef = useRef(isStreaming);
-  useEffect(() => {
+  const hasScore = Boolean(parseResult.score);
+  useLayoutEffect(() => {
     const finished = wasStreamingRef.current && !isStreaming;
     wasStreamingRef.current = isStreaming;
-    if (!finished || !completedScore || activeTab !== 'overview' || !viewportEl) return;
-    scrollViewportToTop(viewportEl);
-  }, [isStreaming, completedScore, activeTab, viewportEl]);
+    if (!finished || activeTab !== 'overview' || !viewportEl || !hasScore) return;
+    if (stickToBottomRef.current) scrollViewportToTop(viewportEl);
+    else if (viewportEl.scrollTop > 0) setShowScoreShortcut(true);
+  }, [isStreaming, hasScore, activeTab, viewportEl]);
 
   const showScoreCard = useCallback(() => {
+    setShowScoreShortcut(false);
     if (activeTab !== 'overview') {
       setActiveTab('overview');
       return;
@@ -310,7 +305,7 @@ export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
   ) : null;
 
   return (
-    <div className={`grading-stream-renderer essay-stream-root flex min-h-0 flex-col h-full ${className || ''}`}>
+    <div className={`grading-stream-renderer essay-stream-root relative flex min-h-0 flex-col h-full ${className || ''}`}>
       {/* 顶部流式状态提示 - 简洁风格简洁 */}
       {!hideToolbar && !hideStreamingIndicator && isStreaming && (
         <div className="flex items-center gap-2 px-5 py-2 border-b border-border/20">
@@ -442,6 +437,17 @@ export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
 
       {banner}
 
+      {hideToolbar && showScoreShortcut && completedScore && activeTab === 'overview' && (
+        <DsButton
+          variant="outline"
+          size="sm"
+          onClick={showScoreCard}
+          className="absolute bottom-3 right-4 z-10 bg-background shadow-sm"
+        >
+          {t('essay_grading:score.viewTotal')}
+        </DsButton>
+      )}
+
       {/* 批改内容 - 简洁风格留白；宽窗口限制行长（正文栏最宽 52rem） */}
       {content ? (
         <CustomScrollArea
@@ -469,33 +475,14 @@ export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
               />
             ) : (
               <>
-                {scoreOnly && (
-                  <ScoreCard score={scoreOnly} className="mb-6" gradingModeId={gradingModeId} />
-                )}
-                {scoreUnavailable && (
-                  <div
-                    data-testid="essay-score-missing-notice"
-                    className="mb-6 flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-lg border border-warning/35 bg-warning/5 text-sm text-foreground/85"
-                    role="status"
-                  >
-                    <span className="min-w-0 flex-1 text-xs leading-relaxed text-muted-foreground">
-                      {contentHasScore
-                        ? t('essay_grading:score.parse_failed')
-                        : t('essay_grading:score.missing_notice')}
-                    </span>
-                    {onRetry && (
-                      <DsButton
-                        variant="outline"
-                        size="sm"
-                        onClick={onRetry}
-                        className="h-7 shrink-0 text-xs"
-                      >
-                        <ArrowClockwise size={12} />
-                        {t('essay_grading:score.retry_grading')}
-                      </DsButton>
-                    )}
-                  </div>
-                )}
+                <EssayScoreSummary
+                  text={parseTarget}
+                  isStreaming={isStreaming}
+                  score={parseResult.score}
+                  scorePending={parseResult.scorePending}
+                  gradingModeId={gradingModeId}
+                  onRetry={onRetry}
+                />
                 <StreamingMarkdownRenderer
                   content={markdownContent}
                   isStreaming={isStreaming}

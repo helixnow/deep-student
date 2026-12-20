@@ -43,7 +43,10 @@ export interface PdfAnnotationsPanelProps {
   /** 点击批注项：viewer 侧跳页 + 精确定位闪烁；移动端由 viewer 包一层关面板 */
   onSelectHighlight: (highlight: AnnotationHighlight) => void;
   onRemoveHighlight: (id: string) => void;
-  /** 新增或修改批注笔记文本 */
+  /** 当前 PDF 会话中的未提交草稿，跨侧栏切换保留。 */
+  commentDrafts?: Map<string, string>;
+  failedComments?: ReadonlyMap<string, string>;
+  onDismissFailedComment?: (id: string) => void;
   onUpdateHighlightComment?: (id: string, comment: string) => void;
 }
 
@@ -54,12 +57,16 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
   onSelectHighlight,
   onRemoveHighlight,
   onUpdateHighlightComment,
+  commentDrafts,
+  failedComments,
+  onDismissFailedComment,
 }) => {
   const { t } = useTranslation(['pdf', 'common']);
   const [query, setQuery] = useState('');
   const [activeColors, setActiveColors] = useState<string[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [draftComment, setDraftComment] = useState('');
+  const drafts = useMemo(() => commentDrafts ?? new Map<string, string>(), [commentDrafts, resourcePath]);
+  const [, refreshDraft] = React.useReducer((revision: number) => revision + 1, 0);
 
   const prevResourcePathRef = useRef(resourcePath);
   useEffect(() => {
@@ -68,11 +75,16 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
     setQuery('');
     setActiveColors([]);
     setEditingId(null);
-    setDraftComment('');
   }, [resourcePath]);
 
   const sorted = useMemo(() => sortHighlightsForList(highlights), [highlights]);
   const colors = useMemo(() => collectHighlightColors(sorted), [sorted]);
+  useEffect(() => {
+    setActiveColors((prev) => {
+      const remaining = prev.filter((color) => colors.some((c) => c.toLowerCase() === color.toLowerCase()));
+      return remaining.length === prev.length ? prev : remaining;
+    });
+  }, [colors]);
   const visible = useMemo(
     () => filterHighlights(sorted, { colors: activeColors, query }),
     [sorted, activeColors, query],
@@ -91,22 +103,16 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
 
   const beginEditComment = useCallback((hl: AnnotationHighlight) => {
     setEditingId(hl.id);
-    setDraftComment(hl.comment ?? '');
   }, []);
 
-  const cancelEditComment = useCallback(() => {
+  const clearDraft = (id: string) => {
+    drafts.delete(id);
+    onDismissFailedComment?.(id);
     setEditingId(null);
-    setDraftComment('');
-  }, []);
-
-  const commitEditComment = useCallback(
-    (id: string) => {
-      onUpdateHighlightComment?.(id, draftComment.trim());
-      setEditingId(null);
-      setDraftComment('');
-    },
-    [draftComment, onUpdateHighlightComment],
-  );
+  };
+  const cancelEditComment = () => {
+    if (editingId) clearDraft(editingId);
+  };
 
   const toggleColor = useCallback((color: string) => {
     setActiveColors((prev) => {
@@ -223,13 +229,22 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
         ) : visible.length === 0 ? (
           <div className="ds-bookmarks-empty">
             <Highlighter size={24} className="ds-bookmarks-empty-icon" />
-            <p>{t('pdf:annotations.no_filter_match')}</p>
+            <p role="status">{t('pdf:annotations.no_filter_match')}</p>
+            <DsButton size="sm" variant="ghost" onClick={() => { setQuery(''); setActiveColors([]); }}>
+              {t('pdf:annotations.clear_filters')}
+            </DsButton>
           </div>
         ) : (
           visible.map((hl) => {
             const semanticKey = resolveHighlightSemanticKey(hl.color);
             const isEditing = editingId === hl.id;
             const hasComment = Boolean(hl.comment?.trim());
+            const failed = failedComments?.has(hl.id);
+            const draftComment = drafts.get(hl.id) ?? failedComments?.get(hl.id) ?? hl.comment ?? '';
+            const commitEditComment = (id: string) => {
+              onUpdateHighlightComment?.(id, draftComment.trim());
+              clearDraft(id);
+            };
             return (
               <div
                 key={hl.id}
@@ -242,6 +257,20 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
               >
                 <div className="ds-highlight-content">
                   <div className="ds-highlight-text">{hl.text}</div>
+                  {failed && (
+                    <div className="text-xs text-destructive" role="alert">
+                      {t('pdf:annotations.draft_kept')}
+                      {!isEditing && (
+                        <DsButton size="sm" variant="ghost" onClick={(event) => {
+                          event.stopPropagation();
+                          beginEditComment(hl);
+                        }}>{t('pdf:annotations.reopen_draft')}</DsButton>
+                      )}
+                      {isEditing && hasComment && hl.comment !== draftComment && (
+                        <p className="whitespace-pre-wrap break-words text-foreground">{hl.comment}</p>
+                      )}
+                    </div>
+                  )}
                   {isEditing ? (
                     <div
                       className="ds-highlight-note-editor mt-1.5"
@@ -250,7 +279,10 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
                       <textarea
                         rows={2}
                         value={draftComment}
-                        onChange={(e) => setDraftComment(e.target.value)}
+                        onChange={(e) => {
+                          drafts.set(hl.id, e.target.value);
+                          refreshDraft();
+                        }}
                         onKeyDown={(e) => {
                           if (isComposingKeyEvent(e)) return;
                           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -339,6 +371,8 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
                     className="ds-highlight-delete"
                     onClick={(e) => {
                       e.stopPropagation();
+                      drafts.delete(hl.id);
+                      onDismissFailedComment?.(hl.id);
                       onRemoveHighlight(hl.id);
                     }}
                     title={t('pdf:toolbar.delete_highlight')}

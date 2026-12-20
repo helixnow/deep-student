@@ -124,6 +124,18 @@ describe('drill shortcut regressions', () => {
     expect(submit).toHaveBeenCalledWith('q1', 'A', 'multiple_choice');
   });
 
+  it('keeps disabled answer options legible and identifiable by letter after grading', async () => {
+    render(drill());
+    key('1'); key('Enter');
+    await screen.findByRole('button', { name: /^重做$/ });
+    for (const [text, letter] of [['Alpha', 'A'], ['Beta', 'B']]) {
+      const option = screen.getByText(text).closest('button');
+      expect(option).toBeDisabled();
+      expect(option).toHaveTextContent(letter);
+      expect(option).toHaveClass('disabled:!opacity-100');
+    }
+  });
+
   it('supports Caps Lock R after an incorrect result', async () => {
     const submit = submitMock();
     render(drill(submit));

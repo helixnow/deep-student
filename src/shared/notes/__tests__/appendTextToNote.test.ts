@@ -57,7 +57,7 @@ vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: (...args: unknown[]) => showGlobalNotification(...args),
 }));
 
-vi.mock('@/features/workbench/apps/content/contentDirtyRegistry', () => ({
+vi.mock('@/shared/content/contentDirtyRegistry', () => ({
   isContentDirty: (...args: unknown[]) => isContentDirty(...args),
   saveContentNow: (...args: unknown[]) => saveContentNow(...args),
 }));
@@ -152,7 +152,7 @@ describe('appendTextToNote', () => {
       '/note-1',
       '# 函数专题\n\n已有内容\n\n---\n\n> [第 3 页](pdfref://tb_1?page=3)\n\n新摘录',
       'note',
-      { expectedUpdatedAtMs: 1000 },
+      { expectedUpdatedAtMs: 1000, appendToNote: true },
     );
   });
 
@@ -188,8 +188,18 @@ describe('appendTextToNote', () => {
       '/note-1',
       `旧版本\n\n别处刚写的${NOTE_APPEND_SEPARATOR}追加段`,
       'note',
-      { expectedUpdatedAtMs: 1500 },
+      { expectedUpdatedAtMs: 1500, appendToNote: true },
     ]);
+  });
+
+  it('stops when the target has moved into memory and explains how to recover', async () => {
+    dstuUpdate.mockResolvedValue({
+      ok: false,
+      error: { message: 'notes.append_target_unavailable', code: VfsErrorCode.UNKNOWN },
+    });
+    const result = await appendTextToNote({ noteId: 'note-1', content: '课堂摘录' });
+    expect(result).toEqual({ ok: false, error: expect.stringContaining('请选择其他笔记') });
+    expect(dstuUpdate).toHaveBeenCalledTimes(1);
   });
 
   it('gives up after repeated conflicts and reports the error', async () => {

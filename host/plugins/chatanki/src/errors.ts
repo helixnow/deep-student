@@ -20,7 +20,7 @@ const CHATANKI_ERROR_MESSAGES: Record<string, string> = {
   pipelineTimeout: 'generation took too long and automatic updates stopped; query later with chatanki_status or regenerate',
   retemplateSelectorRequired: 'retemplate requires exactly one of documentId or cardIds',
   reviewSelectorRequired: 'enqueueing a review requires exactly one of documentId or cardIds',
-  startFailed: 'failed to start card generation; retry or adjust the template/settings',
+  startFailed: 'failed to start card generation. Check the document name, template and settings. Review saved cards before adding any missing ones.',
   statusNotFound: 'no live card task found for the given id under this session; the id may be wrong, or the content was created in a different card-making session (session-scoped tools cannot touch other sessions\' documents). Do not retry the same id: for cross-session changes call chatanki_list_library_cards to locate the card (cardId + content version), then use the chatanki_*_library_card tools (update/delete/enqueue/set_suspended/undo), pass libraryCardIds to chatanki_sync/chatanki_export, or ask the user to edit it in the flashcards app library',
   templateDatabaseUnavailable: 'the template database is currently unavailable; retry later',
   templateLoadFailed: 'failed to load the template; retry or re-import the template',

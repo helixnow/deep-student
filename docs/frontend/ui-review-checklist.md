@@ -37,6 +37,12 @@
 - [ ] 用 framer-motion 有理由（弹簧、拖拽、布局动画），参数取自 `motion-springs.ts`，并用 `motionSafe()` / `useReducedMotion()`。[§](./design-tokens.md#motion)
 - [ ] 自写的 CSS 动画在 `prefers-reduced-motion` 下降级。[§](./patterns.md#reduced-motion)
 
+## Windows 标题栏与聊天右侧栏
+
+- [ ] Windows 三键直接排在顶栏上，不加整组底色、边框或阴影。经典桌面最右侧依次保留最小化、最大化或还原、关闭。聊天右侧栏的唯一开关紧挨三键左侧，开合时位置不动。学习桌面的三键由外层菜单栏承载，子窗口不重复添加。
+- [ ] 分栏时分界线从顶栏贯穿到正文。画布、资料库、附件和内嵌应用共用同一个开关，返回上层、退出多选和退出全幅各自独立。
+- [ ] 在 Windows 窄窗、最大化和显示缩放下检查。拖动窗口跨过 768 像素断点，确认窗控始终可点，搜索、更多操作和右栏开关彼此无遮挡，标题栏空白区仍能拖动。
+
 ## 移动与触控
 
 - [ ] coarse 下可交互元素 ≥ 44×44；没有散点 `[@media(pointer:coarse)]:!min-h-11` 或裸 `after:-inset-*`。[§](./patterns.md#touch) · `ds-components/coarse-touch-target`（全局 warn，`input-bar` error）

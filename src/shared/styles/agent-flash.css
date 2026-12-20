@@ -1,0 +1,63 @@
+@import './agent-highlight-tokens.css';
+
+:root {
+  /* 实体 flash：DESIGN §4.2 区间 600–900ms，取中位 */
+  --acr-flash-ms: 750ms;
+
+  /* reduced-motion 下静态高亮保留时长（JS 兜底清理对齐） */
+  --acr-flash-static-ms: 400ms;
+}
+
+/* ==========================================================================
+ * 实体 flash（R3-02：::before + opacity，避免 background 整行重绘）
+ * ACR 4.1：双色渐变 tint + 「闪-驻-隐」双段曲线（更有落点感，仍只动 opacity）
+ * ========================================================================== */
+
+[data-agent-flash] {
+  position: relative;
+  isolation: isolate;
+}
+
+[data-agent-flash]::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+  background: linear-gradient(105deg, hsl(var(--acr-a) / 34%), hsl(var(--acr-b) / 28%));
+  animation: acr-flash-fade var(--acr-flash-ms) var(--acr-ease-out) forwards;
+}
+
+@keyframes acr-flash-fade {
+  0% {
+    opacity: 1;
+  }
+
+  /* 快速收到半亮后缓慢释放：闪-驻-隐 */
+  30% {
+    opacity: 0.55;
+  }
+
+  100% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-agent-flash]::before {
+    animation: none;
+    opacity: 0.72;
+  }
+}
+
+@media (forced-colors: active) {
+  [data-agent-flash]::before {
+    animation: none;
+    opacity: 0;
+  }
+
+  [data-agent-flash] {
+    outline: 2px solid Highlight;
+  }
+}

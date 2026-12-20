@@ -1,7 +1,8 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
+import { BlockingInteractionBar } from '../BlockingInteractionBar';
 import { BlockingApprovalBar } from '../BlockingApprovalBar';
 import type { ToolApprovalBlockingInteraction } from '../../../core/types/store';
 
@@ -59,6 +60,24 @@ function createInteraction(): ToolApprovalBlockingInteraction {
 describe('BlockingApprovalBar approval_expired', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('keeps the next request actionable when the previous reply arrives late', async () => {
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const first = createInteraction();
+    const next = { ...first, toolCallId: 'next' };
+    const { rerender } = render(<BlockingInteractionBar sessionId="sess-1" interaction={first} />);
+    const approve = () => screen.getByRole('button', { name: 'approval.approve' });
+    fireEvent.click(approve());
+    rerender(<BlockingInteractionBar sessionId="sess-1" interaction={next} />);
+    await act(async () => finish());
+    expect(approve()).toBeEnabled();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.click(approve()); });
+    expect(invokeMock).toHaveBeenLastCalledWith('chat_v2_tool_approval_respond', expect.objectContaining({
+      toolCallId: 'next',
+    }));
   });
 
   it('resolves the stale approval locally when the backend reports approval_expired', async () => {

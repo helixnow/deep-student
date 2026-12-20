@@ -154,6 +154,34 @@ public class DeepStudentNativePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void openNotificationSettings(PluginCall call) {
+        Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            android.net.Uri.parse("package:" + getContext().getPackageName()));
+        if (Build.VERSION.SDK_INT >= 26) {
+            Intent notifications = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getContext().getPackageName());
+            if (notifications.resolveActivity(getContext().getPackageManager()) != null) intent = notifications;
+        }
+        try {
+            getActivity().startActivity(intent);
+            call.resolve();
+        } catch (android.content.ActivityNotFoundException error) {
+            call.reject("Notification settings unavailable", error);
+        }
+    }
+
+    @PluginMethod
+    public void dismissTodoNotification(PluginCall call) {
+        String target = call.getString("target");
+        if (!isNotificationTarget(target) || !target.startsWith("todo:")) {
+            call.reject("A todo target is required");
+            return;
+        }
+        getContext().getSystemService(NotificationManager.class).cancel(target, 0);
+        call.resolve();
+    }
+
+    @PluginMethod
     public void postNotification(PluginCall call) {
         String title = call.getString("title");
         if (title == null || title.isEmpty()) {
@@ -215,7 +243,9 @@ public class DeepStudentNativePlugin extends Plugin {
             String channelName = "zh".equals(java.util.Locale.getDefault().getLanguage()) ? "学习提醒" : "Study reminders";
             manager.createNotificationChannel(new NotificationChannel(CHANNEL, channelName, NotificationManager.IMPORTANCE_DEFAULT));
         }
-        manager.notify(id, new NotificationCompat.Builder(context, CHANNEL)
+        // One visible notification per task, even after a change of deadline.
+        boolean task = isNotificationTarget(target) && target.startsWith("todo:");
+        manager.notify(task ? target : null, task ? 0 : id, new NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(title)
                 .setContentText(body)

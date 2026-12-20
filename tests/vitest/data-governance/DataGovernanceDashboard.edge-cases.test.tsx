@@ -27,6 +27,7 @@ const mockDataGovernanceApi = vi.hoisted(() => ({
   getSyncStatus: vi.fn(),
   getAuditLogs: vi.fn(),
   backupAndExportZip: vi.fn(),
+  exportZip: vi.fn(),
   runBackup: vi.fn(),
   restoreBackup: vi.fn(),
   verifyBackup: vi.fn(),
@@ -319,11 +320,19 @@ describe('Edge case: concurrent operation conflict', () => {
       expect(mockDataGovernanceApi.getBackupList).toHaveBeenCalled();
     });
 
-    // 操作按钮在备份开始前应可用
-    const restoreBtn = screen.getByTitle(/恢复|data:governance\.restore/i);
-    const deleteBtn = screen.getByTitle(/删除|common:actions\.delete/i);
-    expect(restoreBtn).toBeEnabled();
-    expect(deleteBtn).toBeEnabled();
+    // 两种布局由容器查询切换，jsdom 同时渲染表格和卡片。逐项核对两套实际按钮。
+    const snapshotActions = () => [
+      /^恢复 .+ 快照$|^data:governance\.restore$/,
+      /^删除 .+ 快照$|^common:actions\.delete$/,
+      /^导出 .+ 备份 ZIP$|^data:governance\.export_zip$/,
+      /^验证 .+ 快照$|^data:governance\.verify$/,
+    ].flatMap((name) => {
+      const buttons = screen.getAllByRole('button', { name });
+      expect(buttons).toHaveLength(2);
+      expect(buttons.filter(button => button.closest('table'))).toHaveLength(1);
+      return buttons;
+    });
+    for (const button of snapshotActions()) expect(button).toBeEnabled();
 
     // 启动备份
     const createBtn = screen.getByRole('button', { name: exportBackupButtonName });
@@ -335,9 +344,17 @@ describe('Edge case: concurrent operation conflict', () => {
       expect(mockDataGovernanceApi.backupAndExportZip).toHaveBeenCalled();
     });
 
-    // 备份运行中，其他操作按钮应被禁用
-    expect(restoreBtn).toBeDisabled();
-    expect(deleteBtn).toBeDisabled();
+    // 重新查找当前界面，排除仍引用已卸载按钮的情况。
+    for (const button of snapshotActions()) {
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(mockDataGovernanceApi.restoreBackup).not.toHaveBeenCalled();
+    expect(mockDataGovernanceApi.deleteBackup).not.toHaveBeenCalled();
+    expect(mockDataGovernanceApi.exportZip).not.toHaveBeenCalled();
+    expect(mockDataGovernanceApi.verifyBackup).not.toHaveBeenCalled();
+    expect(mockDataGovernanceApi.backupAndExportZip).toHaveBeenCalledTimes(1);
 
     // 创建备份按钮自身也应被禁用
     expect(createBtn).toBeDisabled();

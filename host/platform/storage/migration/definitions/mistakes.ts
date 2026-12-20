@@ -341,6 +341,14 @@ export const V20261201_STRUCTURED_SYNC_RECORD_IDS: MigrationDefSpec = {
   idempotent: true,
 };
 
+export const V20261219_FSRS7_MEMORY_SYNC: MigrationDefSpec = {
+  refineryVersion: 20261219,
+  name: 'fsrs7_memory_sync',
+  file: 'mistakes/V20261219__fsrs7_memory_sync.sql',
+  expectedTables: ['fsrs7_log_memory', 'fsrs_review_logs', '__change_log'],
+  idempotent: true,
+};
+
 /** Rust `MISTAKES_MIGRATIONS` 的迁移列表（Rust 中内联在 MigrationSet 里）。 */
 export const MISTAKES_MIGRATIONS_LIST: readonly MigrationDefSpec[] = [
   V20260130_INIT,
@@ -369,4 +377,5 @@ export const MISTAKES_MIGRATIONS_LIST: readonly MigrationDefSpec[] = [
   V20261129_FSRS7_LOG_MEMORY,
   V20261130_SYNC_CONFLICTS,
   V20261201_STRUCTURED_SYNC_RECORD_IDS,
+  V20261219_FSRS7_MEMORY_SYNC,
 ];

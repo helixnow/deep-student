@@ -28,7 +28,7 @@ import { resolveSingleVariantDisplayMeta } from './message/variantMetaResolver';
 import { TokenUsageDisplay } from './TokenUsageDisplay';
 // 🔧 移除 ModelRetryDialog，改用底部面板模型选择重试
 import { SourcePanelV2, hasSourcesInBlocks } from './panels';
-import { aggregateVariantUsage, extractNoteTitle as extractNoteTitleFromContent, isStandaloneToolBlock } from './message/messageItemUtils';
+import { aggregateVariantUsage, sameMessageIds, extractNoteTitle as extractNoteTitleFromContent, isStandaloneToolBlock } from './message/messageItemUtils';
 import { ActivityTimelineWithStore, isTimelineBlockType } from './ActivityTimeline';
 
 import type { ChatStore, Block } from '../core/types';
@@ -63,6 +63,7 @@ import { TranslationPopover } from './TranslationPopover';
 import { ExplainPopover } from './ExplainPopover';
 import { generateCardsFromSelection } from '../services/selectionCardGeneration';
 import { selectionToChat } from '../context/selectionRef';
+import { getMessageSelections } from '../context/messageSelections';
 import { MessageSearchProvider } from './messageSearchContext';
 import { useMessageSearchVisibility } from '../hooks/useMessageSearchVisibility';
 import { SuperInboxEventMessage } from '../superSession/SuperInboxEventCard';
@@ -424,15 +425,17 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
 
   // 选中文本后的操作回调：划词制卡
   const handleSelectionMakeCards = useCallback((text: string) => {
-    const sessionId = store.getState().sessionId;
+    if (!message) return;
+    const state = store.getState();
     void generateCardsFromSelection({
       selectedText: text,
-      sessionId,
+      sessionId: state.sessionId,
+      selections: getMessageSelections(state, message.id),
       contextBefore: textSelection.contextBefore,
       contextAfter: textSelection.contextAfter,
       t,
     });
-  }, [store, textSelection.contextBefore, textSelection.contextAfter, t]);
+  }, [message, store, textSelection.contextBefore, textSelection.contextAfter, t]);
   
   // 🧮 Token 汇总：多变体判断不依赖并行视图开关（但重新生成版本序列按当前激活版本统计）
   const hasMultipleVariants = variants.length > 1 && !isVersioned;
@@ -744,14 +747,40 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   }, [canDelete, isDeletingMultiMessage, store, messageId, t]);
 
   // 🔧 P1-4: 重试破坏性确认改为内联确认条（替代 window.confirm，禁模态）
-  // 记录待确认的"将被删除的后续消息数"；null 表示未展开确认条
-  const [retryConfirmCount, setRetryConfirmCount] = useState<number | null>(null);
-  const [editConfirmCount, setEditConfirmCount] = useState<number | null>(null);
+  // 确认的是这组消息本身。同样的条数不代表影响范围未变。
+  const [retryConfirmIds, setRetryConfirmIds] = useState<string[] | null>(null);
+  const [editConfirmIds, setEditConfirmIds] = useState<string[] | null>(null);
+  const retryConfirmCount = retryConfirmIds?.length ?? null;
+  const editConfirmCount = editConfirmIds?.length ?? null;
+
+  const [retryWithModel, setRetryWithModel] = useState(false);
+  const openRetryPicker = useCallback((confirmed = false) => {
+    const state = store.getState();
+    const index = state.messageOrder.indexOf(messageId);
+    if (index < 0 || isReadOnlySession || isLocked) return;
+    const followingIds = state.messageOrder.slice(index + 1);
+    if (followingIds.length && (!confirmed || !sameMessageIds(followingIds, retryConfirmIds))) {
+      setRetryWithModel(true);
+      setRetryConfirmIds(followingIds);
+      return;
+    }
+    setRetryConfirmIds(null);
+    state.setModelRetryTarget(messageId, followingIds);
+    state.setPanelState('model', true);
+  }, [store, messageId, isReadOnlySession, isLocked, retryConfirmIds]);
 
   // 真正执行重试（确认后 / 无后续消息时直接调用）
   const performRetry = useCallback(async () => {
-    if (isReadOnlySession) return;
-    setRetryConfirmCount(null);
+    if (isReadOnlySession || isLocked) return;
+    const { messageOrder } = store.getState();
+    const index = messageOrder.indexOf(messageId);
+    if (index < 0) return;
+    const followingIds = messageOrder.slice(index + 1);
+    if (followingIds.length && !sameMessageIds(followingIds, retryConfirmIds)) {
+      setRetryConfirmIds(followingIds);
+      return;
+    }
+    setRetryConfirmIds(null);
     try {
       await store.getState().retryMessage(messageId);
       logChatV2('message', 'ui', 'handleRetry_completed', {
@@ -765,7 +794,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       console.error('[MessageItem] Retry failed:', error);
       showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.retryFailed'));
     }
-  }, [isReadOnlySession, messageId, store, t]);
+  }, [isReadOnlySession, isLocked, messageId, retryConfirmIds, store, t]);
 
   // 重试入口：有后续消息将被删除时先展开内联确认条，否则直接重试
   const handleRetry = useCallback(async () => {
@@ -784,7 +813,8 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     const subsequentCount = msgIndex >= 0 ? currentState.messageOrder.length - msgIndex - 1 : 0;
 
     if (subsequentCount > 0) {
-      setRetryConfirmCount(subsequentCount);
+      setRetryWithModel(false);
+      setRetryConfirmIds(currentState.messageOrder.slice(msgIndex + 1));
       return;
     }
 
@@ -796,12 +826,12 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       messageId,
       subsequentCount: retryConfirmCount,
     }, 'info', { messageId });
-    setRetryConfirmCount(null);
+    setRetryConfirmIds(null);
   }, [messageId, retryConfirmCount]);
 
   // 会话进入锁定态（如另一条消息开始流式）时自动收起确认条，避免过期确认
   useEffect(() => {
-    if (isLocked) setRetryConfirmCount(null);
+    if (isLocked) setRetryConfirmIds(null);
   }, [isLocked]);
 
   const handleRetryFromFailureBar = useCallback(async () => {
@@ -813,26 +843,6 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       setIsRetryingFailure(false);
     }
   }, [handleRetry, isReadOnlySession, isLocked, isRetryingFailure]);
-
-  // 重新发送用户消息
-  const handleResend = useCallback(async () => {
-    if (!message || isLocked || isReadOnlySession) return;
-    const blocks = getDisplayBlocks();
-    const contentBlock = blocks.find((b) => b.type === 'content');
-    const currentContent = contentBlock?.content || '';
-
-    if (!currentContent.trim()) {
-      showGlobalNotification('error', t('messageItem.actions.emptyContent'), t('messageItem.actions.resendFailed'));
-      return;
-    }
-
-    try {
-      await store.getState().editAndResend(messageId, currentContent);
-    } catch (error: unknown) {
-      console.error('[MessageItem] Resend failed:', error);
-      showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.resendFailed'));
-    }
-  }, [message, messageId, isLocked, isReadOnlySession, getDisplayBlocks, store, t]);
 
   // 编辑状态
   const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
@@ -860,6 +870,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const { imagePreviews, isLoading: isLoadingImages, unloadedImageCount } = useImagePreviewsFromRefs(
     isUser ? message?._meta?.contextSnapshot : undefined,
     imagePreviewLimit,
+    isUser ? message?.attachments : undefined,
   );
   
   // 🆕 从上下文引用获取文件预览（新架构：消息只存引用，文件从 VFS 动态获取）
@@ -895,7 +906,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     const contentBlock = blocks.find((b) => b.type === 'content');
     const originalText = contentBlock?.content || '';
     setEditText(originalText);
-    setEditConfirmCount(null);
+    setEditConfirmIds(null);
     setIsInlineEditing(true);
 
     // 🔧 调试日志：记录编辑模式开启
@@ -907,15 +918,23 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
 
   const handleEditTextChange = useCallback((nextText: string) => {
     setEditText(nextText);
-    setEditConfirmCount((prev) => (prev !== null ? null : prev));
+    setEditConfirmIds((prev) => (prev !== null ? null : prev));
   }, []);
 
   const performConfirmEdit = useCallback(async () => {
+    const { messageOrder } = store.getState();
+    const index = messageOrder.indexOf(messageId);
+    if (index < 0 || isLocked || isReadOnlySession) return;
+    const followingIds = messageOrder.slice(index + 1);
+    if (followingIds.length && !sameMessageIds(followingIds, editConfirmIds)) {
+      setEditConfirmIds(followingIds);
+      return;
+    }
     const blocks = getDisplayBlocks();
     const contentBlock = blocks.find((b) => b.type === 'content');
     const originalText = contentBlock?.content || '';
 
-    setEditConfirmCount(null);
+    setEditConfirmIds(null);
     setIsInlineEditing(false);
     setIsSubmittingEdit(true);
 
@@ -945,7 +964,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     } finally {
       setIsSubmittingEdit(false);
     }
-  }, [getDisplayBlocks, editText, messageId, store, t]);
+  }, [getDisplayBlocks, editText, messageId, store, t, editConfirmIds, isLocked, isReadOnlySession]);
 
   // 确认编辑并重发
   const handleConfirmEdit = useCallback(async () => {
@@ -968,17 +987,42 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     const msgIndex = currentOrder.indexOf(messageId);
     const subsequentCount = msgIndex >= 0 ? currentOrder.length - msgIndex - 1 : 0;
     if (subsequentCount > 0) {
-      setEditConfirmCount(subsequentCount);
+      setEditConfirmIds(currentOrder.slice(msgIndex + 1));
       return;
     }
 
     await performConfirmEdit();
   }, [editText, messageId, performConfirmEdit, store, t]);
 
+  // Resending can remove an entire conversation suffix. Put the original
+  // question through the same inline confirmation and branch path as an edit.
+  const handleResend = useCallback(async () => {
+    if (!message || isLocked || isReadOnlySession) return;
+    const content = getDisplayBlocks().find((block) => block.type === 'content')?.content ?? '';
+    if (!content.trim()) {
+      showGlobalNotification('error', t('messageItem.actions.emptyContent'), t('messageItem.actions.resendFailed'));
+      return;
+    }
+    const { messageOrder, editAndResend } = store.getState();
+    const index = messageOrder.indexOf(messageId);
+    if (index < 0) return;
+    if (index < messageOrder.length - 1) {
+      setEditText(content);
+      setIsInlineEditing(true);
+      setEditConfirmIds(messageOrder.slice(index + 1));
+      return;
+    }
+    try {
+      await editAndResend(messageId, content);
+    } catch (error) {
+      showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.resendFailed'));
+    }
+  }, [message, messageId, isLocked, isReadOnlySession, getDisplayBlocks, store, t]);
+
   // 取消内联编辑
   const handleCancelEdit = useCallback(() => {
     setIsInlineEditing(false);
-    setEditConfirmCount(null);
+    setEditConfirmIds(null);
     setEditText('');
   }, []);
 
@@ -1106,10 +1150,11 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       showGlobalNotification('error', t('messageItem.actions.noContentToExport'));
       return;
     }
-    const sessionId = store.getState().sessionId;
+    const state = store.getState();
     await generateCardsFromSelection({
       selectedText: text,
-      sessionId,
+      sessionId: state.sessionId,
+      selections: getMessageSelections(state, message.id),
       t,
     });
   }, [message, extractMessageContent, store, t]);
@@ -1214,7 +1259,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const performBranchRetry = useCallback(async () => {
     if (isReadOnlySession || isLocked || !message || isBranchingRef.current) return;
     isBranchingRef.current = true;
-    setRetryConfirmCount(null);
+    setRetryConfirmIds(null);
     try {
       const branchedSession = await branchSessionFromMessage(store, messageId);
       setPendingBranchContinuation(branchedSession.id, { type: 'regenerate_last' });
@@ -1231,7 +1276,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     if (isReadOnlySession || isLocked || !message || isBranchingRef.current) return;
     const nextContent = editText;
     isBranchingRef.current = true;
-    setEditConfirmCount(null);
+    setEditConfirmIds(null);
     setIsInlineEditing(false);
     setIsSubmittingEdit(true);
     try {
@@ -1348,7 +1393,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                               void performBranchEdit();
                             }
                           : undefined,
-                        onCancel: () => setEditConfirmCount(null),
+                        onCancel: () => setEditConfirmIds(null),
                       }
                     : null
                 }
@@ -1574,7 +1619,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                       }
                     });
                   })()}
-                  {!isUser && !isMultiVariant && assistantBlocks.length > 0 && isManuallyStoppedTurn && (
+                  {!isUser && !isMultiVariant && assistantBlocks.length > 0 && isManuallyStoppedTurn && !isStoppedResumable && (
                     <div
                       className="inline-flex items-center gap-1.5 rounded-full border border-border/50 bg-muted/40 px-2.5 py-0.5 text-xs text-muted-foreground"
                       role="status"
@@ -1676,10 +1721,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
               role="alert"
               data-slot="message-retry-inline-confirm"
             >
-              <span className="text-ui leading-relaxed text-foreground/85">
+              <span className="min-w-0 text-ui leading-relaxed text-foreground/85 [overflow-wrap:anywhere]">
                 {t('messageItem.actions.retryDeleteConfirm', { count: retryConfirmCount })}
               </span>
-              <div className="ml-auto flex items-center gap-1">
+              <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1 [&>button]:!h-auto [&>button]:min-h-8 [&>button]:max-w-full [&>button]:!whitespace-normal [&>button]:[overflow-wrap:anywhere] [@media(pointer:coarse)]:[&>button]:min-h-11">
                 <DsButton
                   variant="ghost"
                   size="sm"
@@ -1702,12 +1747,12 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                 <DsButton
                   variant="ghost"
                   size="sm"
-                  onClick={performRetry}
+                  onClick={retryWithModel ? () => openRetryPicker(true) : performRetry}
                   disabled={isReadOnlySession || isLocked}
                   className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                 >
                   <ArrowCounterClockwise className="w-3.5 h-3.5" />
-                  {t('messageItem.actions.retryConfirmAction')}
+                  {t(retryWithModel ? 'messageItem.modelRetry.clickToRetry' : 'messageItem.actions.retryConfirmAction')}
                 </DsButton>
               </div>
             </div>
@@ -1725,6 +1770,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
               )}
             >
               <span
+                data-testid={isStoppedResumable ? 'chat-message-stopped' : undefined}
                 className="min-w-0 text-muted-foreground break-words"
                 title={isInterruptedResumable && assistantFailureDetails ? assistantFailureDetails : undefined}
               >
@@ -1732,7 +1778,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                   ? t('messageItem.truncation.interruptedBanner')
                   : isStoppedResumable && !isTruncatedResponse
                     ? t('messageItem.truncation.stoppedBanner', {
-                        defaultValue: '已暂停生成，可继续补充后续内容',
+                        defaultValue: '已手动停止',
                       })
                     : t('messageItem.truncation.banner')}
               </span>
@@ -1906,10 +1952,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                         <DsButton
                           variant="ghost"
                           size="sm"
-                          onClick={() => {
-                            store.getState().setModelRetryTarget(messageId);
-                            store.getState().setPanelState('model', true);
-                          }}
+                          onClick={() => openRetryPicker()}
                           disabled={isReadOnlySession || isLocked}
                           className={cn(
                             'h-7 px-2 font-normal text-xs text-muted-foreground/70 hover:text-foreground',

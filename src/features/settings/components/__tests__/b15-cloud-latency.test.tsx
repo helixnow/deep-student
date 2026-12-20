@@ -15,7 +15,8 @@ vi.mock('@/utils/platform', () => ({ isMobilePlatform: () => false }));
 vi.mock('../DevicePairingSection', () => ({ DevicePairingSection: () => null }));
 vi.mock('@/utils/cloudStorageApi', () => ({
   CLOUD_STORAGE_CONFIG_V2_STORAGE_KEY: 'cloud_storage_config_v2',
-  CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY: 'cloud_storage_ssot_migrated',
+  CLOUD_STORAGE_LEGACY_STORAGE_KEY: 'cloud_storage_config',
+  CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY: 'cloud_storage_ssot_migrated_v1',
   isS3Enabled: vi.fn(async () => true),
   resolveCloudStorageConfig: vi.fn(async () => null),
   getCredentialStatus: vi.fn(async () => ({ webdavPasswordConfigured: true })),
@@ -23,6 +24,7 @@ vi.mock('@/utils/cloudStorageApi', () => ({
   publishCloudConfig: vi.fn(),
   getSyncStatus: vi.fn(async () => null),
   listVersions: vi.fn(async () => []),
+  listFiles: vi.fn(async () => []),
   requiresInsecureTransportOptIn: () => false,
   isPublicHttpEndpoint: () => false,
   getCloudPlatformErrorI18nKey: () => undefined,
@@ -110,7 +112,7 @@ test('failed publication releases the save button for retry without losing edits
   await waitFor(() => expect(save).toBeEnabled());
 });
 
-test('editing during a slow post-publish status read does not load obsolete versions', async () => {
+async function publishWithPendingStatus() {
   const status = deferred<cloudApi.SyncStatus>();
   vi.mocked(cloudApi.getSyncStatus).mockReturnValueOnce(status.promise);
   vi.mocked(cloudApi.publishCloudConfig).mockResolvedValueOnce({
@@ -121,8 +123,31 @@ test('editing during a slow post-publish status read does not load obsolete vers
   await fillForm();
   fireEvent.click(screen.getByRole('button', { name: 'cloudStorage:actions.save' }));
   await waitFor(() => expect(cloudApi.getSyncStatus).toHaveBeenCalledTimes(1));
+  return status;
+}
+
+test('editing during a slow post-publish status read does not load obsolete versions', async () => {
+  const status = await publishWithPendingStatus();
   editEndpoint('https://different.example.test');
-  await act(async () => status.resolve({} as cloudApi.SyncStatus));
+  await act(async () => status.resolve({ connected: true, cloudVersionCount: 0 }));
   expect(cloudApi.listVersions).not.toHaveBeenCalled();
+  expect(cloudApi.listFiles).not.toHaveBeenCalled();
+  expect(screen.getByPlaceholderText('cloudStorage:webdav.endpointPlaceholder')).toHaveValue('https://different.example.test');
+  expect(screen.getByTestId('cloud-config-disabled-reasons')).toHaveTextContent('cloudStorage:errors.credentialTargetChanged');
+  const save = screen.getByRole('button', { name: 'cloudStorage:actions.save' });
+  expect(save).toBeDisabled();
+  fireEvent.change(screen.getByPlaceholderText('cloudStorage:webdav.passwordPlaceholder'), {
+    target: { value: 'synthetic-new' },
+  });
+  expect(save).toBeEnabled();
   expect(screen.getByTestId('cloud-config-phase')).toHaveTextContent('cloudStorage:phase.draftUntested');
+});
+
+test('an unchanged published target refreshes both versions and the remote dataset', async () => {
+  const status = await publishWithPendingStatus();
+  await act(async () => status.resolve({ connected: true, cloudVersionCount: 0 }));
+  const [config] = vi.mocked(cloudApi.getSyncStatus).mock.calls[0];
+  expect(cloudApi.listVersions).toHaveBeenCalledExactlyOnceWith(config);
+  expect(cloudApi.listFiles).toHaveBeenCalledExactlyOnceWith(config, 'data_governance/');
+  expect(screen.getByTestId('cloud-config-phase')).toHaveTextContent('cloudStorage:phase.published');
 });

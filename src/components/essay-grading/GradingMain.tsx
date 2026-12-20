@@ -854,6 +854,10 @@ export const GradingMain: React.FC<GradingMainProps> = ({
       data-essay-layout={isSplit ? 'split' : 'stack'}
       className="essay-grading-root flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background"
     >
+      {/* 两个面板共用阶段播报，完成、取消和失败沿用工作台通知。 */}
+      <span className="sr-only" role="status" aria-live="polite">
+        {gradingPhase && t(`essay_grading:progress.phase_${gradingPhase}`)}
+      </span>
       {!useSettingsPage && mobileSettingsSection}
       {useSettingsPage && desktopSettingsPage}
 

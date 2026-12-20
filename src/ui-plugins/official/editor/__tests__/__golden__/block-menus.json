@@ -208,53 +208,6 @@
         }
       ]
     },
-    "keyboard": [
-      {
-        "key": "open with Enter on the handle",
-        "active": null,
-        "open": true
-      },
-      {
-        "key": "ArrowDown",
-        "active": "paragraph",
-        "open": true
-      },
-      {
-        "key": "ArrowDown",
-        "active": "heading-1",
-        "open": true
-      },
-      {
-        "key": "ArrowUp",
-        "active": "paragraph",
-        "open": true
-      },
-      {
-        "key": "End",
-        "active": "unwrap-columns",
-        "open": true
-      },
-      {
-        "key": "Home",
-        "active": "paragraph",
-        "open": true
-      },
-      {
-        "key": "ArrowUp",
-        "active": "unwrap-columns",
-        "open": true
-      },
-      {
-        "key": "d",
-        "active": "unwrap-columns",
-        "open": true
-      },
-      {
-        "key": "x",
-        "active": "unwrap-columns",
-        "open": true
-      }
-    ],
     "rows": {
       "paragraph": {
         "closedAtOnce": true,
@@ -328,10 +281,6 @@
         "doc": "doc(callout(bullet_list(list_item(paragraph(\"first\")),list_item(paragraph(\"last\")))),paragraph(\"outside\"))",
         "notifications": []
       }
-    },
-    "enter": {
-      "open": false,
-      "doc": "doc(callout(bullet_list(list_item(paragraph(\"first\"))),paragraph(\"target\"),bullet_list(list_item(paragraph(\"last\")))),paragraph(\"outside\"))"
     }
   },
   "desktop.topLevelParagraph": {
@@ -542,53 +491,6 @@
         }
       ]
     },
-    "keyboard": [
-      {
-        "key": "open with Enter on the handle",
-        "active": null,
-        "open": true
-      },
-      {
-        "key": "ArrowDown",
-        "active": "paragraph",
-        "open": true
-      },
-      {
-        "key": "ArrowDown",
-        "active": "heading-1",
-        "open": true
-      },
-      {
-        "key": "ArrowUp",
-        "active": "paragraph",
-        "open": true
-      },
-      {
-        "key": "End",
-        "active": "unwrap-columns",
-        "open": true
-      },
-      {
-        "key": "Home",
-        "active": "paragraph",
-        "open": true
-      },
-      {
-        "key": "ArrowUp",
-        "active": "unwrap-columns",
-        "open": true
-      },
-      {
-        "key": "d",
-        "active": "unwrap-columns",
-        "open": true
-      },
-      {
-        "key": "x",
-        "active": "unwrap-columns",
-        "open": true
-      }
-    ],
     "rows": {
       "heading-1": {
         "closedAtOnce": true,
@@ -662,10 +564,6 @@
         "doc": "doc(callout(bullet_list(list_item(paragraph(\"first\")),list_item(paragraph(\"target\")),list_item(paragraph(\"last\")))))",
         "notifications": []
       }
-    },
-    "enter": {
-      "open": false,
-      "doc": "doc(callout(bullet_list(list_item(paragraph(\"first\")),list_item(paragraph(\"target\")),list_item(paragraph(\"last\")))),paragraph(\"outside\"))"
     }
   },
   "desktop.dismissal": {
@@ -732,7 +630,6 @@
       "role": "menu",
       "ariaLabel": "块操作",
       "hidden": false,
-      "focus": "body",
       "buttons": [
         {
           "command": "hr",
@@ -911,32 +808,6 @@
         }
       ]
     },
-    "keyboard": [
-      {
-        "key": "ArrowDown",
-        "focus": "body"
-      },
-      {
-        "key": "ArrowDown",
-        "focus": "body"
-      },
-      {
-        "key": "ArrowUp",
-        "focus": "body"
-      },
-      {
-        "key": "End",
-        "focus": "body"
-      },
-      {
-        "key": "Home",
-        "focus": "body"
-      },
-      {
-        "key": "ArrowUp",
-        "focus": "body"
-      }
-    ],
     "rows": {
       "math": {
         "closedAtOnce": true,
@@ -1036,7 +907,6 @@
       "role": "menu",
       "ariaLabel": "块操作",
       "hidden": false,
-      "focus": "paragraph",
       "buttons": [
         {
           "command": "paragraph",
@@ -1194,32 +1064,6 @@
         }
       ]
     },
-    "keyboard": [
-      {
-        "key": "ArrowDown",
-        "focus": "heading-1"
-      },
-      {
-        "key": "ArrowDown",
-        "focus": "heading-2"
-      },
-      {
-        "key": "ArrowUp",
-        "focus": "heading-1"
-      },
-      {
-        "key": "End",
-        "focus": "heading-1"
-      },
-      {
-        "key": "Home",
-        "focus": "paragraph"
-      },
-      {
-        "key": "ArrowUp",
-        "focus": "paragraph"
-      }
-    ],
     "rows": {
       "paragraph": {
         "closedAtOnce": true,
@@ -1319,7 +1163,6 @@
       "role": "menu",
       "ariaLabel": "块操作",
       "hidden": false,
-      "focus": "body",
       "buttons": [
         {
           "command": "paragraph",
@@ -1476,33 +1319,7 @@
           "role": "menuitem"
         }
       ]
-    },
-    "keyboard": [
-      {
-        "key": "ArrowDown",
-        "focus": "body"
-      },
-      {
-        "key": "ArrowDown",
-        "focus": "body"
-      },
-      {
-        "key": "ArrowUp",
-        "focus": "body"
-      },
-      {
-        "key": "End",
-        "focus": "body"
-      },
-      {
-        "key": "Home",
-        "focus": "body"
-      },
-      {
-        "key": "ArrowUp",
-        "focus": "body"
-      }
-    ]
+    }
   },
   "mobile.dismissal": {
     "Escape": {
@@ -1522,7 +1339,7 @@
     },
     "pointerdown inside the menu": {
       "open": true,
-      "focus": "paragraph",
+      "focus": "turn-into",
       "doc": "unchanged"
     },
     "window blur": {

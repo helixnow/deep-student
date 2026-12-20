@@ -12,7 +12,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 const ROOT = path.resolve(__dirname, '../../..');
 const STUBS: Record<string, string> = {
   '@tauri-apps/api/core': 'export const invoke = (...a) => globalThis.__qa.invoke(...a);',
-  '@tauri-apps/api/event': 'export const emitTo = async () => {}; export const listen = async () => () => {};',
+  '@tauri-apps/api/event': 'export const emitTo = async () => {}; export const listen = async (name, fn) => { globalThis.__qa[name] = fn; return () => {}; };',
   '@tauri-apps/api/window': 'export const getCurrentWindow = () => ({});',
   '@tauri-apps/plugin-global-shortcut': [
     'export const register = (...a) => globalThis.__qa.register(...a);',
@@ -33,25 +33,36 @@ function stubs(): Plugin {
 
 // Runs the bundle in a plain Node process so it executes exactly as built.
 const RUNNER = `
-const calls = { invoke: [], register: [] };
+const calls = { invoke: [], register: [], navigation: [] };
 globalThis.__qa = {
   invoke: async (cmd, args) => { calls.invoke.push([cmd, args]); return cmd === 'get_setting' ? 'true' : null; },
   register: async (shortcut) => { calls.register.push(shortcut); },
 };
-globalThis.window = { __TAURI_INTERNALS__: {}, addEventListener() {}, removeEventListener() {} };
+globalThis.window = Object.assign(new EventTarget(), { __TAURI_INTERNALS__: {} });
+for (const type of ['NAVIGATE_TO_VIEW', 'navigate-to-session']) {
+  window.addEventListener(type, event => calls.navigation.push([type, event.detail]));
+}
 const mod = await import('./window.mjs');
 const dispose = await mod.initializeQuickAssistantGlobalShortcut();
 dispose();
+const unlisten = await mod.initializeQuickAssistantMainBridge();
+globalThis.__qa['quick-assistant://open-target']({
+  payload: { kind: 'session', id: 'sess_1', target: { messageId: 'msg_2', query: '光合作用' } },
+});
+unlisten();
 process.stdout.write(JSON.stringify(calls));
 `;
 const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-window-build-'));
 afterAll(() => fs.rmSync(outDir, { recursive: true, force: true }));
 
 describe('RF-W09-quick-assistant-build-import: quick assistant shortcut init survives the production build', () => {
-  it('reads the config and registers the global shortcut from the built bundle', async () => {
+  it('registers the shortcut and routes a session target without loading chat plugins', async () => {
     await build({
       root: ROOT,
       configFile: false,
+      envDir: false,
+      // Resolve the real shared navigation bridge, keeping the chat feature out of this entry.
+      resolve: { alias: { '@/shared': path.join(ROOT, 'src/shared') } },
       logLevel: 'silent',
       plugins: [stubs()],
       build: {
@@ -71,7 +82,12 @@ describe('RF-W09-quick-assistant-build-import: quick assistant shortcut init sur
     const calls = JSON.parse(execFileSync(process.execPath, [path.join(outDir, 'run.mjs')], { encoding: 'utf8' })) as {
       invoke: [string, unknown][];
       register: string[];
+      navigation: [string, unknown][];
     };
+    expect(calls.navigation).toEqual([
+      ['NAVIGATE_TO_VIEW', { view: 'chat-v2' }],
+      ['navigate-to-session', { sessionId: 'sess_1', target: { messageId: 'msg_2', query: '光合作用' } }],
+    ]);
     expect(calls.invoke.map(([cmd]) => cmd)).toContain('get_setting');
     expect(calls.register).toEqual(['CommandOrControl+Shift+Space']);
     expect(calls.invoke).toContainEqual(['quick_assistant_apply_enabled', { enabled: true }]);

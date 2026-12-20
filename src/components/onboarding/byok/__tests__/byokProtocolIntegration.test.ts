@@ -127,6 +127,35 @@ describe('BYOK protocol detection, /models normalization & slot inheritance', ()
     }
   });
 
+  it.each(['save_model_profiles', 'save_model_assignments'])('continues after a failed %s without creating a second masked provider', async (failedCommand) => {
+    const detection = detectByokProvider({
+      rawApiKey: 'sk-relay-secret-1234567890',
+      customBaseUrl: 'https://relay.example.com/v1',
+    });
+    const probe = {
+      resolvedPreset: detection.preset!,
+      resolvedBaseUrl: 'https://relay.example.com/v1',
+      chatModels: [{ id: 'gpt-5.4', label: 'gpt-5.4' }],
+      embeddingCandidates: [], rerankCandidates: [], embeddingResult: null, latencyMs: 10,
+    };
+    let vendors: Array<Record<string, unknown>> = [];
+    let first = true;
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_vendor_configs') return vendors;
+      if (cmd === 'get_model_profiles') return [];
+      if (cmd === 'get_model_assignments') return null;
+      if (cmd === 'save_vendor_configs') vendors = args.configs.map((v: VendorConfig) => ({ ...v, apiKey: '***' }));
+      if (cmd === failedCommand && first) { first = false; throw new Error('offline'); }
+    });
+    let resumeVendorId: string | undefined;
+    const onSaved = (id: string) => { resumeVendorId = id; };
+    await expect(provisionByokSlots(probe, detection.sanitizedApiKey, { onSaved })).rejects.toThrow();
+    const retry = await provisionByokSlots(probe, detection.sanitizedApiKey, { resumeVendorId, onSaved });
+    expect(retry.vendor.id).toEqual(resumeVendorId);
+    expect(vendors).toHaveLength(1);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'save_vendor_configs')).toHaveLength(1);
+  });
+
   it('preserves existing vendor protocol and supportsOpenAIResponses when gateway probe is inconclusive', async () => {
     const existingWireVendor = {
       id: 'vendor-existing-relay',

@@ -51,6 +51,26 @@ describe('Essay grading regressions (apply rendering, radar viewBox, model setti
     expect(container.textContent).not.toContain('spends');
   });
 
+  it('reserves the score row while grading, then shows dimensions only on request', () => {
+    const text = 'Read <good>this</good> paragraph.';
+    const { container, rerender } = render(<StreamingAnnotatedText text={text} isStreaming />);
+    const paragraph = container.querySelector('[data-essay-paragraph="1"]');
+    const pending = screen.getByRole('status');
+    expect(pending).toHaveClass('h-12');
+    expect(pending.compareDocumentPosition(paragraph!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+
+    const result = text + '<score total="6" max="9"><dim name="Task" score="6" max="9">Review this</dim></score>';
+    rerender(<StreamingAnnotatedText text={result} isStreaming={false} />);
+    expect(container.querySelector('.essay-score-header')).toHaveClass('h-12');
+    const toggle = screen.getByRole('button', { name: 'score.dimensions' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('Review this')).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByText('Review this')).toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(screen.queryByText('Review this')).toBeNull();
+  });
+
   it('uses overflow-visible and generous viewBox padding on ScoreCard RadarChart', () => {
     const { container } = render(
       <ScoreCard

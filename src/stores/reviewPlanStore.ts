@@ -10,13 +10,12 @@
  * 🆕 2026-01 新增
  */
 
+import { useMemo } from 'react';
 import { create } from 'zustand';
 import { devtools, subscribeWithSelector } from 'zustand/middleware';
 import { invoke } from '@tauri-apps/api/core';
 import { dispatchTypedEvent } from '@/events';
 import { debugLog } from '../debug-panel/debugMasterSwitch';
-import { showGlobalNotification } from '../components/UnifiedNotification';
-import i18n from '@/i18n';
 import type { QuestionImage, QuestionMaterial } from '@/api/questionBankApi';
 
 /** 与 features/learning-today/todayLearningStore.ts 的 TODAY_LEARNING_REFRESH_EVENT 同名（避免 stores → feature 反向依赖）。 */
@@ -108,6 +107,8 @@ export interface DueReviewsResult {
 
 /** 复习统计 */
 export interface ReviewStats {
+  /** Relative to the host's clock. Older hosts omit this field. */
+  next_refresh_in_ms?: number;
   exam_id: string | null;
   total_plans: number;
   new_count: number;
@@ -128,6 +129,8 @@ export interface ReviewStats {
 /** 处理复习结果 */
 export interface ProcessReviewResult {
   plan: ReviewPlan;
+  /** 本次评分同时更新题目状态时返回，用于本轮重练。 */
+  question_updated_at?: string;
   passed: boolean;
   new_interval: number;
   next_review_date: string;
@@ -154,6 +157,7 @@ export type ReviewQuality = 0 | 1 | 2 | 3 | 4 | 5;
  */
 export interface ReviewSessionQuestion {
   id: string;
+  updated_at?: string;
   content: string;
   answer?: string;
   explanation?: string;
@@ -238,6 +242,7 @@ interface ReviewPlanState {
 
   // 日历数据
   calendarData: CalendarHeatmapData[];
+  calendarLoading: boolean;
 
   // 加载状态
   isLoading: boolean;
@@ -246,7 +251,7 @@ interface ReviewPlanState {
 
   // Actions - 数据获取
   setCurrentExam: (examId: string | null) => void;
-  loadDueReviews: (examId?: string, untilDate?: string) => Promise<void>;
+  loadDueReviews: (examId?: string, untilDate?: string, options?: { refresh: boolean }) => Promise<void>;
   loadDueReviewsWithFilter: (filter: DueReviewsFilter) => Promise<DueReviewsResult>;
   loadStats: (examId?: string) => Promise<void>;
   refreshStats: (examId?: string) => Promise<ReviewStats>;
@@ -267,7 +272,9 @@ interface ReviewPlanState {
     planId: string,
     quality: ReviewQuality,
     userAnswer?: string,
-    timeSpentSeconds?: number
+    timeSpentSeconds?: number,
+    expectedUpdatedAt?: string,
+    expectedQuestionUpdatedAt?: string,
   ) => Promise<ProcessReviewResult>;
   getReviewHistory: (planId: string, limit?: number) => Promise<ReviewHistory[]>;
 
@@ -275,6 +282,7 @@ interface ReviewPlanState {
   startSession: (items: ReviewItemWithQuestion[], examId?: string) => void;
   endSession: () => void;
   submitReview: (quality: ReviewQuality, userAnswer?: string) => Promise<void>;
+  reloadCurrentReview: () => Promise<boolean>;
   skipCurrentQuestion: () => void;
   getCurrentItem: () => ReviewItemWithQuestion | null;
   getSessionProgress: () => { current: number; total: number };
@@ -289,16 +297,6 @@ interface ReviewPlanState {
   getTodayDueCount: () => number;
 }
 
-// 请求版本保护：仅允许最新请求回写状态
-let dueReviewsRequestSeq = 0;
-let allPlansRequestSeq = 0;
-let statsRequestSeq = 0;
-let calendarRequestSeq = 0;
-// 并发去重：启动期多个组件同时拉取相同统计/到期队列时共享一次 IPC
-const inFlightStatsRequests = new Map<string, Promise<void>>();
-const inFlightDueReviewsRequests = new Map<string, Promise<void>>();
-// 会话评分提交去重：防止快速连按（键盘 1-4 连击）对同一题重复提交
-let submitInFlight = false;
 /** 单轮复习会话中同一题评 Again 最多重排进队次数（防死循环） */
 const MAX_AGAIN_REQUEUES = 2;
 /** 评 Again 后延后插入的题数间隔 */
@@ -318,14 +316,55 @@ const formatLocalDate = (d: Date): string => {
 // Store 实现
 // ============================================================================
 
-export const useReviewPlanStore = create<ReviewPlanState>()(
-  devtools(
+// 只在整批读取成功后更新视图，避免把加载中的第一页当成完整的复习队列。
+async function readPlanPages(
+  fetchPage: (offset: number) => Promise<DueReviewsResult>,
+  isCurrent: () => boolean,
+): Promise<ReviewPlan[]> {
+  const plans: ReviewPlan[] = [];
+  while (isCurrent()) {
+    const page = await fetchPage(plans.length);
+    plans.push(...page.plans);
+    if (!page.has_more || !page.plans.length || plans.length >= page.total) break;
+  }
+  return plans;
+}
+
+async function refreshAfterPlanChange(state: ReviewPlanState) {
+  const examId = state.currentExamId ?? undefined;
+  await Promise.all([
+    state.loadDueReviews(examId, undefined, { refresh: true }),
+    state.refreshStats(examId),
+  ]);
+}
+
+async function readReviewItem(item: ReviewItemWithQuestion): Promise<ReviewItemWithQuestion | null> {
+  const [plan, question] = await Promise.all([
+    invoke<ReviewPlan | null>('review_plan_get', { planId: item.plan.id }),
+    invoke<ReviewSessionQuestion | null>('qbank_get_question', { questionId: item.plan.question_id }),
+  ]);
+  if (!plan || !question || plan.status === 'suspended' ||
+    plan.exam_id !== item.plan.exam_id || plan.question_id !== question.id) return null;
+  return { plan, question };
+}
+
+function createReviewPlanStore(examId?: string) {
+  // 版本和并发去重都只在同一个实例内生效，避免保活标签互相取消请求。
+  let dueReviewsRequestSeq = 0;
+  let allPlansRequestSeq = 0;
+  let statsRequestSeq = 0;
+  let calendarRequestSeq = 0;
+  const inFlightStatsRequests = new Map<string, Promise<void>>();
+  const inFlightDueReviewsRequests = new Map<string, Promise<void>>();
+  let submitInFlight = false;
+
+  return create<ReviewPlanState>()(devtools(
     subscribeWithSelector((set, get) => ({
       // 初始状态
       dueReviews: [],
       allPlans: [],
       stats: null,
-      currentExamId: null,
+      currentExamId: examId ?? null,
       session: {
         isActive: false,
         examId: null,
@@ -339,7 +378,8 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
         requeueCounts: {},
       },
       calendarData: [],
-      isLoading: false,
+      calendarLoading: Boolean(examId),
+      isLoading: Boolean(examId),
       isProcessing: false,
       error: null,
 
@@ -356,27 +396,36 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
       },
 
       // 数据获取
-      loadDueReviews: async (examId, untilDate) => {
+      loadDueReviews: async (examId, untilDate, options) => {
         const dedupeKey = `${examId || '__all__'}::${untilDate || ''}`;
         const existing = inFlightDueReviewsRequests.get(dedupeKey);
-        if (existing) return existing;
+        // 暂停、恢复或后台修改会改变后续页的偏移量，必须从第一页重新读取。
+        if (existing && !options?.refresh) return existing;
 
         const requestId = ++dueReviewsRequestSeq;
         set({ isLoading: true, error: null });
 
         const task = (async () => {
           try {
-            const result = await invoke<DueReviewsResult>('review_plan_get_due', {
-              examId: examId || null,
-              untilDate: untilDate || null,
-            });
+            // 普通接口固定取前 500 条，仅筛选接口支持指定偏移。
+            const plans = await readPlanPages(
+              offset => offset === 0
+                ? invoke<DueReviewsResult>('review_plan_get_due', {
+                    examId: examId || null,
+                    untilDate: untilDate || null,
+                  })
+                : invoke<DueReviewsResult>('review_plan_get_due_with_filter', {
+                    filter: { exam_id: examId || null, until_date: untilDate || null, limit: 500, offset },
+                  }),
+              () => requestId === dueReviewsRequestSeq,
+            );
 
             if (requestId !== dueReviewsRequestSeq) {
               return;
             }
 
             set({
-              dueReviews: result.plans,
+              dueReviews: plans,
               isLoading: false,
             });
           } catch (err: unknown) {
@@ -440,6 +489,7 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
             set({ stats });
           } catch (err: unknown) {
             debugLog.error('[ReviewPlanStore] loadStats failed:', err);
+            if (requestId === statsRequestSeq) set({ error: String(err) });
           }
         })().finally(() => {
           if (inFlightStatsRequests.get(dedupeKey) === task) {
@@ -476,18 +526,17 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
         set({ isLoading: true, error: null });
 
         try {
-          const result = await invoke<DueReviewsResult>('review_plan_list_by_exam', {
-            examId,
-            limit: 1000,
-            offset: 0,
-          });
+          const plans = await readPlanPages(
+            offset => invoke<DueReviewsResult>('review_plan_list_by_exam', { examId, limit: 1000, offset }),
+            () => requestId === allPlansRequestSeq,
+          );
 
           if (requestId !== allPlansRequestSeq) {
             return;
           }
 
           set({
-            allPlans: result.plans,
+            allPlans: plans,
             currentExamId: examId,
             isLoading: false,
           });
@@ -586,6 +635,7 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
       },
 
       suspendPlan: async (planId) => {
+        set({ isProcessing: true });
         try {
           const plan = await invoke<ReviewPlan>('review_plan_suspend', { planId });
 
@@ -594,15 +644,18 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
             allPlans: state.allPlans.map((p) => (p.id === planId ? plan : p)),
           }));
           dispatchTodayLearningRefresh();
-
+          await refreshAfterPlanChange(get());
           return plan;
         } catch (err: unknown) {
           debugLog.error('[ReviewPlanStore] suspendPlan failed:', err);
           throw err;
+        } finally {
+          set({ isProcessing: false });
         }
       },
 
       resumePlan: async (planId) => {
+        set({ isProcessing: true });
         try {
           const plan = await invoke<ReviewPlan>('review_plan_resume', { planId });
 
@@ -610,14 +663,14 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
             allPlans: state.allPlans.map((p) => (p.id === planId ? plan : p)),
           }));
 
-          // 刷新到期复习
-          await get().loadDueReviews(get().currentExamId || undefined);
           dispatchTodayLearningRefresh();
-
+          await refreshAfterPlanChange(get());
           return plan;
         } catch (err: unknown) {
           debugLog.error('[ReviewPlanStore] resumePlan failed:', err);
           throw err;
+        } finally {
+          set({ isProcessing: false });
         }
       },
 
@@ -648,7 +701,7 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
       },
 
       // 复习处理
-      processReview: async (planId, quality, userAnswer, timeSpentSeconds) => {
+      processReview: async (planId, quality, userAnswer, timeSpentSeconds, expectedUpdatedAt, expectedQuestionUpdatedAt) => {
         set({ isProcessing: true });
 
         try {
@@ -659,6 +712,8 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
             quality,
             userAnswer: userAnswer ?? null,
             timeSpentSeconds: timeSpentSeconds ?? null,
+            ...(expectedUpdatedAt != null ? { expectedUpdatedAt } : {}),
+            ...(expectedQuestionUpdatedAt != null ? { expectedQuestionUpdatedAt } : {}),
           });
 
           // 更新本地状态
@@ -727,6 +782,21 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
         });
       },
 
+      reloadCurrentReview: async () => {
+        const { session } = get();
+        const index = session.currentIndex;
+        const item = session.queue[index];
+        if (!session.isActive || !item || submitInFlight) return false;
+        const fresh = await readReviewItem(item);
+        const current = get().session;
+        if (!fresh || !current.isActive || current.startTime !== session.startTime ||
+          current.currentIndex !== index || current.queue[index] !== item) return false;
+        const queue = [...current.queue];
+        queue[index] = fresh;
+        set({ session: { ...current, queue, questionStartTime: Date.now() } });
+        return true;
+      },
+
       submitReview: async (quality, userAnswer) => {
         const { session, processReview } = get();
         if (!session.isActive || session.currentIndex >= session.queue.length) return;
@@ -746,8 +816,17 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
             currentItem.plan.id,
             quality,
             userAnswer,
-            timeSpent
+            timeSpent,
+            currentItem.plan.updated_at,
+            currentItem.question?.updated_at,
           );
+
+          // Reuse the committed revisions for both Again and the completion
+          // screen's "Review again". Never reuse the pre-rating plan.
+          const savedItem: ReviewItemWithQuestion = { ...currentItem, plan: result.plan };
+          if (currentItem.question && result.question_updated_at != null) {
+            savedItem.question = { ...currentItem.question, updated_at: result.question_updated_at };
+          }
 
           set((state) => {
             // ★ 状态残留修复：请求在途时会话被 endSession/startSession 替换，
@@ -755,8 +834,8 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
             if (
               !state.session.isActive ||
               state.session.startTime !== sessionStartTime ||
-              state.session.queue[state.session.currentIndex]?.plan.id !==
-                currentItem.plan.id
+              state.session.currentIndex !== session.currentIndex ||
+              state.session.queue[session.currentIndex] !== currentItem
             ) {
               return {};
             }
@@ -772,23 +851,15 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
 
             // 评 Again（quality === 0）时重排到当前队列靠后位置，让本轮真正巩固一次（带防死循环上限）
             const prevRequeues = state.session.requeueCounts?.[currentItem.plan.id] ?? 0;
-            const shouldRequeue = quality === 0 && prevRequeues < MAX_AGAIN_REQUEUES;
-            let nextQueue = state.session.queue;
+            const nextQueue = [...state.session.queue];
+            nextQueue[session.currentIndex] = savedItem;
             let nextRequeueCounts = state.session.requeueCounts ?? {};
-            if (shouldRequeue) {
-              const requeuedItem: ReviewItemWithQuestion = {
-                ...currentItem,
-                plan: result.plan,
-              };
+            if (quality === 0 && prevRequeues < MAX_AGAIN_REQUEUES) {
               const insertAt = Math.min(
                 state.session.queue.length,
                 state.session.currentIndex + 1 + AGAIN_REQUEUE_GAP,
               );
-              nextQueue = [
-                ...state.session.queue.slice(0, insertAt),
-                requeuedItem,
-                ...state.session.queue.slice(insertAt),
-              ];
+              nextQueue.splice(insertAt, 0, savedItem);
               nextRequeueCounts = {
                 ...nextRequeueCounts,
                 [currentItem.plan.id]: prevRequeues + 1,
@@ -882,6 +953,7 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
       loadCalendarData: async (startDate, endDate, examId) => {
         // ★ 竞态修复：快速翻月/切换题目集时只允许最新请求回写
         const requestId = ++calendarRequestSeq;
+        set({ calendarLoading: true, error: null });
         try {
           const data = await invoke<CalendarHeatmapData[]>(
             'review_plan_get_calendar_data',
@@ -889,14 +961,15 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
               startDate: startDate || null,
               endDate: endDate || null,
               examId: examId || null,
+              timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
             },
           );
           if (requestId !== calendarRequestSeq) return;
-          set({ calendarData: data });
+          set({ calendarData: data, calendarLoading: false });
         } catch (err: unknown) {
           if (requestId !== calendarRequestSeq) return;
           debugLog.error('[ReviewPlanStore] loadCalendarData failed:', err);
-          showGlobalNotification('error', i18n.t('common:calendar.loadFailed'));
+          set({ calendarLoading: false, error: String(err) });
         }
       },
 
@@ -915,9 +988,17 @@ export const useReviewPlanStore = create<ReviewPlanState>()(
         return get().dueReviews.filter((p) => p.next_review_date === today).length;
       },
     })),
-    { name: 'ReviewPlanStore', enabled: import.meta.env.DEV }
-  )
-);
+    { name: 'ReviewPlanStore', enabled: import.meta.env.DEV && !examId }
+  ));
+}
+
+// 评分与退出保护共享会话；计划页和日历按挂载实例持有读数据，关闭时随视图释放。
+export const useReviewPlanStore = createReviewPlanStore();
+
+export function useReviewViewStore(examId?: string) {
+  const useViewStore = useMemo(() => createReviewPlanStore(examId), [examId]);
+  return useViewStore();
+}
 
 // ============================================================================
 // Hooks

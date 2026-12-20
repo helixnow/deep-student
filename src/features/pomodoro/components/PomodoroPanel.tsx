@@ -12,7 +12,7 @@
  * - 设置表单复用 SnappySlider / Switch / SegmentedControl / Slider，不用原生 number/checkbox/select
  *
  * 移动端（isSmallScreen 或 coarse 指针）重排：大号等宽时间 + 单一主 CTA（≥44px）
- * + 次要操作收进「⋯」内联横滑区；空闲态折叠为单行迷你条，运行中展开。
+ * + 次要操作收进「⋯」可折叠区域；正在进行的阶段操作始终可见。
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -40,6 +40,7 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
+import { useIsKeyboardShown } from '@/hooks/useKeyboardHeight';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { DsButton } from '@/components/ui/DsButton';
@@ -54,7 +55,7 @@ import { useWindowStore } from '@/features/workbench/core/windowStore';
 import { POMODORO_RECORD_SAVED_EVENT, usePomodoroStore } from '../stores/usePomodoroStore';
 import { getPomodoroTodayStats, type PomodoroTodayStats } from '../api';
 import { noiseEngine, NOISE_TYPES, type NoiseType } from '../noiseEngine';
-import { formatFocusDisplay, formatFocusTooltip } from '../utils/focusDuration';
+import { formatFocusDisplay, formatFocusTooltip, formatPomodoroPhase, MIN_FOCUS_SECONDS_FOR_CREDIT } from '../utils/focusDuration';
 import { useLocalDateKey } from '../utils/localDate';
 import { PomodoroStatsContent } from './PomodoroStatsPopover';
 import { RollingTime } from './RollingTime';
@@ -86,7 +87,7 @@ const ExtendChips: React.FC<{
           aria-label={t('pomodoro.controls.extendTitle', { count: minutes })}
           className={cn(
             'gap-0 !rounded-full !px-2.5 text-xs font-medium tabular-nums transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
-            touch ? 'h-11 flex-shrink-0 !px-3 text-xs' : 'h-6',
+            touch ? 'flex-shrink-0 !px-3 text-sm' : 'h-6',
             className,
           )}
         >
@@ -466,7 +467,9 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     mode,
     status,
     timeLeft,
+    currentTaskId,
     currentTaskTitle,
+    sessionStartTime,
     settings,
     completedPomodorosToday,
     sessionCountUp,
@@ -550,11 +553,12 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     [inlinePanel],
   );
 
-  // 移动端布局：小屏或触屏主输入设备时重排（大号时间 + 单主 CTA + 「⋯」横滑区）
+  // 移动端布局：小屏或触屏主输入设备时重排（大号时间 + 单主 CTA + 「⋯」次要操作）
   const { isSmallScreen } = useBreakpoint();
   const isTouchPrimary = useMediaQuery('(pointer: coarse)');
   const isMobile = isSmallScreen || isTouchPrimary;
-  // 空闲态折叠为单行迷你条；「⋯」展开次要操作横滑区
+  const keyboardShown = useIsKeyboardShown();
+  // 「⋯」仅展开辅助工具和统计，不影响当前阶段的控制按钮
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
 
   useEffect(() => {
@@ -670,6 +674,12 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
   const elapsedWorkSeconds =
     mode === 'work' ? (isCountUpWork ? timeLeft : Math.max(0, totalDuration - timeLeft)) : 0;
 
+  const isShortFocusPreview = mode === 'work' && elapsedWorkSeconds < MIN_FOCUS_SECONDS_FOR_CREDIT;
+  const finishLabel = isShortFocusPreview
+    ? t('pomodoro.controls.finishEarlyShort')
+    : t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' });
+  const finishHint = isShortFocusPreview ? t('pomodoro.controls.finishEarlyShortHint') : finishLabel;
+
   const handleStop = useCallback(() => {
     if (mode === 'work' && elapsedWorkSeconds > 10 && !confirmingStop) {
       setConfirmingStop(true);
@@ -698,10 +708,16 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     keepPanelFocusAlive,
   ]);
 
-  // 阶段切换（含自然完成）后残留的确认态失效
+  const handleFinish = () => {
+    if (isShortFocusPreview) handleStop();
+    else if (isCountUpWork) completeCurrentSession();
+    else finishWorkEarly();
+  };
+
+  // 换任务时 mode 仍可能是 work，旧一轮的停止确认不能沿用。
   useEffect(() => {
     cancelStopConfirm();
-  }, [mode, cancelStopConfirm]);
+  }, [mode, currentTaskId, sessionStartTime, cancelStopConfirm]);
 
   useEffect(() => clearConfirmTimer, [clearConfirmTimer]);
 
@@ -764,31 +780,32 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
   );
 
   const getModeInfo = (): ModeInfo => {
+    const label = formatPomodoroPhase(mode, status, t);
     switch (mode) {
       case 'work':
         return {
-          label: t('pomodoro.modes.focusing'),
+          label,
           icon: <Brain size={14} />,
           colorClass: 'text-primary',
           progressClass: 'bg-primary',
         };
       case 'short_break':
         return {
-          label: t('pomodoro.modes.shortBreak'),
+          label,
           icon: <Coffee size={14} />,
           colorClass: 'text-[color:hsl(var(--success))]',
           progressClass: 'bg-[color:hsl(var(--success))]',
         };
       case 'long_break':
         return {
-          label: t('pomodoro.modes.longBreak'),
+          label,
           icon: <Coffee size={14} />,
           colorClass: 'text-[color:hsl(var(--info))]',
           progressClass: 'bg-[color:hsl(var(--info))]',
         };
       default:
         return {
-          label: t('pomodoro.modes.idle'),
+          label,
           icon: <Timer size={14} />,
           colorClass: 'text-muted-foreground',
           progressClass: 'bg-[color:var(--shell-workspace-border)]',
@@ -959,7 +976,6 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
   // ==== 停止 / 放弃确认（内联二次确认，随处复用）====
   const abandonConfirmLabel = t('pomodoro.controls.abandonConfirm');
   const abandonLabel = t('pomodoro.controls.abandon');
-  const keepGoingLabel = t('pomodoro.controls.keepGoing');
   const renderStopControl = (touch: boolean) => {
     if (mode === 'idle') return null;
     if (confirmingStop) {
@@ -971,11 +987,11 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
         >
           <span
             className={cn(
-              'text-xs font-medium text-[color:hsl(var(--destructive))]',
-              touch ? 'px-1' : 'pl-1',
+              'font-medium text-[color:hsl(var(--destructive))]',
+              touch ? 'w-full text-sm tabular-nums' : 'pl-1 text-xs',
             )}
           >
-            {abandonConfirmLabel}
+            {touch ? t('pomodoro.controls.stopProgress', { time: formatTime(elapsedWorkSeconds) }) : abandonConfirmLabel}
           </span>
           <DsButton
             type="button"
@@ -987,7 +1003,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             aria-label={abandonLabel}
             className={cn(
               '!px-2.5 text-xs font-medium transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
-              touch ? 'h-11 flex-shrink-0' : 'h-7',
+              touch ? 'flex-shrink-0 text-sm' : 'h-7',
             )}
           >
             {abandonLabel}
@@ -997,14 +1013,12 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             variant="ghost"
             size="sm"
             onClick={() => cancelStopConfirm()}
-            title={keepGoingLabel}
-            aria-label={keepGoingLabel}
             className={cn(
               '!px-2 text-xs transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
-              touch ? 'h-11 flex-shrink-0' : 'h-7',
+              touch ? 'flex-shrink-0 text-sm' : 'h-7',
             )}
           >
-            {keepGoingLabel}
+            {t('common:actions.cancel')}
           </DsButton>
         </span>
       );
@@ -1020,10 +1034,10 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
         aria-label={t('pomodoro.controls.stop')}
         className={cn(
           'flex-shrink-0 gap-1.5 whitespace-nowrap text-xs font-medium !border-border/75 !bg-background/90 !text-foreground transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!border-[color:hsl(var(--destructive))]/50 hover:!bg-[color:hsl(var(--destructive))]/10 hover:!text-[color:hsl(var(--destructive))] active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100',
-          touch ? 'h-11 !px-3' : 'h-7 !px-2.5',
+          touch ? '!px-1 text-sm' : 'h-7 !px-2.5',
         )}
       >
-        <Square size={touch ? 14 : 12} weight="fill" aria-hidden="true" className="shrink-0" />
+        {(!touch || isBreakMode) && <Square size={touch ? 14 : 12} weight="fill" aria-hidden="true" className="shrink-0" />}
         <span>{t('pomodoro.controls.stop')}</span>
       </DsButton>
     );
@@ -1153,124 +1167,26 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     );
   }
 
-  return (
-    // 面板是 Todo 中屏最底部元素：预留移动端安全区，避免手势条遮挡统计行（桌面端变量为 0）
-    <div
-      ref={panelRootRef}
-      tabIndex={-1}
-      data-pomodoro-mode={mode}
-      onKeyDown={handlePanelKeyDown}
-      className={cn(
-        'pomodoro-panel-root flex-shrink-0 min-w-0 pb-[var(--mobile-safe-area-bottom,0px)] outline-none transition-colors duration-300 ease-standard motion-reduce:transition-none',
-        panelSurfaceClass,
-      )}
-    >
+  const panelDetails = (
+    <>
       {/* 内联展开区（设置/统计）：面板向上「长出」，不走浮层（宿主提供子屏时按钮直开子屏，此区不会被触发） */}
       {inlineExpandArea}
-      {isMobile ? (
-        // ===== 移动端紧凑布局：计时数字并入顶行，避免三层堆叠抢占待办可视高度 =====
-        <div className="pomodoro-panel-inner flex min-w-0 flex-col gap-1 px-3 py-1.5 sm:px-6">
-          {/* 行 1：模式 + 等宽时间 + 任务胶囊 + 主 CTA + ⋯ */}
-          <div className="flex flex-wrap min-w-0 items-center gap-1.5">
+      {isMobile && (mode !== 'idle' || mobileMoreOpen) && (
+        <div
+          className="pomodoro-panel-inner flex min-w-0 flex-col gap-1 px-3 pt-1.5 sm:px-6"
+          data-collapse-on-quick-add={
+            keyboardShown && mode === 'work' && !isRunning && !mobileMoreOpen && !confirmingStop ? '' : undefined
+          }
+        >
+          {currentTaskTitle && mode !== 'idle' && (
             <span
-              className={cn(
-                'inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium transition-colors duration-150 ease-standard',
-                modeInfo.colorClass,
-              )}
+              data-testid="pomodoro-active-task-badge"
+              className="block min-w-0 truncate text-sm text-muted-foreground"
+              title={currentTaskTitle}
             >
-              {modeInfo.icon}
-              {modeInfo.label}
+              {currentTaskTitle}
             </span>
-            {mode === 'idle' ? (
-              <span className="font-mono text-sm font-medium tabular-nums text-muted-foreground">
-                {formatTime(timeLeft)}
-              </span>
-            ) : (
-              <span className="inline-flex items-baseline gap-1">
-                <RollingTime
-                  text={formatTime(timeLeft)}
-                  className="font-mono text-xl font-semibold leading-none tabular-nums text-foreground"
-                />
-                {!isCountUpWork ? (
-                  <span className="font-mono text-2xs tabular-nums text-muted-foreground">
-                    / {formatTime(totalDuration)}
-                  </span>
-                ) : (
-                  <span className="text-2xs text-muted-foreground">
-                    {t('pomodoro.countUpLabel')}
-                  </span>
-                )}
-              </span>
-            )}
-            {currentTaskTitle && mode !== 'idle' && (
-              <span
-                data-testid="pomodoro-active-task-badge"
-                className="study-shell-badge min-w-0 max-w-full shrink truncate sm:max-w-[10rem]"
-                title={currentTaskTitle}
-              >
-                <span className="min-w-0 truncate">{currentTaskTitle}</span>
-              </span>
-            )}
-            <div className="ml-auto flex flex-shrink-0 items-center gap-1.5">
-              {pauseLocked && isRunning && !isCountUpWork && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <DsButton
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => setShowStrictHint((v) => !v)}
-                      aria-expanded={showStrictHint}
-                      className="h-11 rounded-md !px-2 text-xs text-muted-foreground/60"
-                    >
-                      {t('pomodoro.strictBadge')}
-                    </DsButton>
-                  </TooltipTrigger>
-                  <TooltipContent side="top">{t('pomodoro.strictHint')}</TooltipContent>
-                </Tooltip>
-              )}
-              {/* 单一主 CTA：开始/暂停/继续（44px 触控） */}
-              {!(pauseLocked && isRunning) && (
-                <DsButton
-                  variant={mode === 'idle' || !isRunning ? 'primary' : 'utility'}
-                  size="sm"
-                  onClick={handleTogglePlay}
-                  title={isRunning ? t('pomodoro.controls.pause') : mode === 'idle' ? t('pomodoro.controls.startFocus') : t('pomodoro.controls.resume')}
-                  aria-label={isRunning ? t('pomodoro.controls.pause') : mode === 'idle' ? t('pomodoro.controls.startFocus') : t('pomodoro.controls.resume')}
-                  className={cn(
-                    'h-11 min-w-[2.75rem] gap-1.5 !px-3.5 text-sm transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100',
-                    ctaAccentClass,
-                  )}
-                >
-                  <IconSwap
-                    active={isRunning}
-                    a={<Play size={18} />}
-                    b={<Pause size={18} />}
-                  />
-                  <span className="hidden min-[360px]:inline">
-                    {isRunning ? t('pomodoro.controls.pause') : mode === 'idle' ? t('pomodoro.controls.start') : t('pomodoro.controls.resume')}
-                  </span>
-                </DsButton>
-              )}
-              {/* 次要操作收纳开关 */}
-              <DsButton
-                variant="ghost"
-                size="icon"
-                iconOnly
-                onClick={() => setMobileMoreOpen((v) => !v)}
-                aria-expanded={mobileMoreOpen || mode !== 'idle'}
-                title={t('pomodoro.controls.more', '更多操作')}
-                aria-label={t('pomodoro.controls.more', '更多操作')}
-                className={cn(
-                  '!h-11 !w-11 transition-colors duration-150 ease-standard',
-                  mobileMoreOpen && 'text-primary',
-                )}
-              >
-                <DotsThree size={20} weight="bold" />
-              </DsButton>
-            </div>
-          </div>
-
+          )}
           {/* 细线进度条 */}
           {mode !== 'idle' && (
             <div className="ui-rise-in motion-reduce:animate-none h-1 overflow-hidden rounded-full bg-[color:var(--shell-workspace-border)]">
@@ -1284,92 +1200,96 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             </div>
           )}
 
-          {/* 行 3：次要操作区（运行中常显；空闲态由 ⋯ 展开）——自动换行绝不在 390px+125% 下横向溢出裁切 */}
-          {(mode !== 'idle' || mobileMoreOpen) && (
-            <div
-              data-testid="pomodoro-mobile-secondary-bar"
-              className="ui-rise-in motion-reduce:animate-none flex flex-wrap items-center gap-1.5 min-w-0"
-            >
-              {renderStopControl(true)}
-              {renderDurationPresets(true)}
-              {mode === 'work' && (
-                <>
-                  <DsButton
-                    variant="utility"
-                    size="sm"
-                    onClick={() => (isCountUpWork ? completeCurrentSession() : finishWorkEarly())}
-                    title={t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}
-                    aria-label={t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}
-                    className="h-11 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 !px-3 text-xs transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
-                  >
-                    <CheckCircle size={16} className="shrink-0" />
-                    <span className="min-w-0 truncate">{t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}</span>
-                  </DsButton>
+          <div
+            data-testid="pomodoro-mobile-secondary-bar"
+            className="ui-rise-in motion-reduce:animate-none flex flex-wrap items-center gap-1.5 min-w-0"
+          >
+            {renderDurationPresets(true)}
+            {mode !== 'idle' && (
+              <div className="pomodoro-phase-actions flex max-w-full grow flex-wrap items-center gap-1">
+                {renderStopControl(true)}
+                {mode === 'work' && !confirmingStop && (
+                  <>
+                    <DsButton
+                      variant="utility"
+                      size="sm"
+                      onClick={handleFinish}
+                      title={finishHint}
+                      aria-label={finishLabel}
+                      className="grow !px-1 text-sm transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
+                    >
+                      {t(isShortFocusPreview ? 'pomodoro.controls.finishPreviewCompact' : 'pomodoro.controls.finishCompact')}
+                    </DsButton>
+                    <DsButton
+                      type="button"
+                      variant="utility"
+                      size="sm"
+                      onClick={() => skipPhase()}
+                      title={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
+                      aria-label={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
+                      className="!border-border/75 !bg-background/90 !px-1 text-sm font-medium !text-foreground transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-muted/80 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
+                    >
+                      {t('pomodoro.controls.skipPhase')}
+                    </DsButton>
+                  </>
+                )}
+                {(mode === 'short_break' || mode === 'long_break') && (
                   <DsButton
                     type="button"
                     variant="utility"
                     size="sm"
-                    onClick={() => skipPhase()}
-                    title={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
-                    aria-label={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
-                    className="h-11 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 whitespace-nowrap !border-border/75 !bg-background/90 !px-3 text-xs font-medium !text-foreground transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-muted/80 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
+                    data-testid="pomodoro-skip-break-btn"
+                    onClick={handleSkipBreak}
+                    title={t('pomodoro.controls.skipBreak')}
+                    aria-label={t('pomodoro.controls.skipBreak')}
+                    className="grow !border-border/75 !bg-background/90 !px-1.5 text-sm font-medium !text-foreground transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-muted/80 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
                   >
                     <SkipForward size={15} weight="fill" aria-hidden="true" className="shrink-0" />
-                    <span className="min-w-0 truncate">{t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}</span>
+                    {t('pomodoro.controls.skipBreak')}
                   </DsButton>
-                </>
-              )}
-              {(mode === 'short_break' || mode === 'long_break') && (
-                <DsButton
-                  type="button"
-                  variant="utility"
-                  size="sm"
-                  data-testid="pomodoro-skip-break-btn"
-                  onClick={handleSkipBreak}
-                  title={t('pomodoro.controls.skipBreak')}
-                  aria-label={t('pomodoro.controls.skipBreak')}
-                  className="h-11 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 whitespace-nowrap !border-border/75 !bg-background/90 !px-3 text-xs font-medium !text-foreground transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-muted/80 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
-                >
-                  <SkipForward size={15} weight="fill" aria-hidden="true" className="shrink-0" />
-                  <span className="min-w-0 truncate">{t('pomodoro.controls.skipBreak')}</span>
-                </DsButton>
-              )}
-              {/* 延长阶段：休息中常显；专注倒计时临近结束时也给机会 */}
-              {showExtendChips && <ExtendChips touch onExtend={extendPhase} />}
-              <DsButton
-                variant="ghost"
-                size="icon"
-                iconOnly
-                onClick={toggleNoise}
-                title={noiseEnabled ? t('pomodoro.controls.noiseOff') : t('pomodoro.controls.noiseOn')}
-                aria-label={noiseEnabled ? t('pomodoro.controls.noiseOff') : t('pomodoro.controls.noiseOn')}
-                className={cn(mobileIconBtnClass, noiseEnabled && 'text-primary')}
-              >
-                <IconSwap
-                  active={noiseEnabled}
-                  a={<SpeakerSlash size={16} />}
-                  b={<SpeakerHigh size={16} weight="fill" />}
-                />
-              </DsButton>
-              {mode !== 'idle' && (
+                )}
+              </div>
+            )}
+            {/* 休息时常显，专注加时归入更多，剩余两分钟时不挤走待办。 */}
+            {showExtendChips && (isBreakMode || mobileMoreOpen) && <ExtendChips touch onExtend={extendPhase} />}
+            {mobileMoreOpen && (
+              <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5">
                 <DsButton
                   variant="ghost"
                   size="icon"
                   iconOnly
-                  onClick={() => setImmersive(true)}
-                  title={t('pomodoro.controls.enterImmersive')}
-                  aria-label={t('pomodoro.controls.enterImmersive')}
-                  className={mobileIconBtnClass}
+                  onClick={toggleNoise}
+                  title={noiseEnabled ? t('pomodoro.controls.noiseOff') : t('pomodoro.controls.noiseOn')}
+                  aria-label={noiseEnabled ? t('pomodoro.controls.noiseOff') : t('pomodoro.controls.noiseOn')}
+                  className={cn(mobileIconBtnClass, noiseEnabled && 'text-primary')}
                 >
-                  <ArrowsOut size={16} />
+                  <IconSwap
+                    active={noiseEnabled}
+                    a={<SpeakerSlash size={16} />}
+                    b={<SpeakerHigh size={16} weight="fill" />}
+                  />
                 </DsButton>
-              )}
-              {renderStatsControl(mobileIconBtnClass, 16)}
-              {renderSettingsControl(mobileIconBtnClass, 16)}
-            </div>
-          )}
+                {mode !== 'idle' && (
+                  <DsButton
+                    variant="ghost"
+                    size="icon"
+                    iconOnly
+                    onClick={() => setImmersive(true)}
+                    title={t('pomodoro.controls.enterImmersive')}
+                    aria-label={t('pomodoro.controls.enterImmersive')}
+                    className={mobileIconBtnClass}
+                  >
+                    <ArrowsOut size={16} />
+                  </DsButton>
+                )}
+                {renderStatsControl(mobileIconBtnClass, 16)}
+                {renderSettingsControl(mobileIconBtnClass, 16)}
+              </div>
+            )}
+          </div>
         </div>
-      ) : (
+      )}
+      {!isMobile && (
       <div
         className={cn(
           'pomodoro-panel-bar flex flex-wrap items-center gap-1.5 sm:gap-x-3 sm:gap-y-1.5 min-w-0 px-3 sm:px-6',
@@ -1377,7 +1297,10 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
         )}
       >
         {/* 计时与状态：空闲态单行极简（无重复 44px 空环），运行态展示进度环与大号计时 */}
-        <div className="flex min-w-0 flex-[1_1_11rem] flex-wrap items-center gap-x-2 gap-y-1">
+        <div className={cn(
+          'flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1',
+          mode === 'idle' ? 'flex-[1_1_11rem]' : 'flex-[1_1_20rem]',
+        )}>
           {mode !== 'idle' && (
             <HeroRing
               progress={progress}
@@ -1401,7 +1324,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
           {currentTaskTitle && mode !== 'idle' && (
             <span
               data-testid="pomodoro-active-task-badge"
-              className="study-shell-badge min-w-0 max-w-full shrink truncate sm:max-w-[160px]"
+              className="study-shell-badge order-last min-w-0 max-w-full flex-[0_1_auto] truncate !border-0 !bg-transparent !px-0"
               title={currentTaskTitle}
             >
               <span className="min-w-0 truncate">{currentTaskTitle}</span>
@@ -1524,13 +1447,13 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
               <DsButton
                 variant="utility"
                 size="sm"
-                onClick={() => (isCountUpWork ? completeCurrentSession() : finishWorkEarly())}
-                title={t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}
-                aria-label={t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}
+                onClick={handleFinish}
+                title={finishHint}
+                aria-label={finishLabel}
                 className="h-7 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 !border-[color:hsl(var(--success))]/35 !bg-[color:hsl(var(--success))]/10 !px-2.5 text-xs !text-[color:hsl(var(--success))] transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-[color:hsl(var(--success))]/15 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
               >
                 <CheckCircle size={14} className="shrink-0" />
-                <span className="min-w-0 truncate">{t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}</span>
+                <span className="min-w-0 truncate">{finishLabel}</span>
               </DsButton>
               <DsButton
                 variant="ghost"
@@ -1649,14 +1572,14 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
       {noiseQuickRow}
 
       {/* 严格模式说明行：tap 徽章展开（触屏等价物），再次 tap 收起 */}
-      {showStrictHint && pauseLocked && isRunning && !isCountUpWork && (
+      {showStrictHint && pauseLocked && (isMobile || !isCountUpWork) && (
         <div className="px-4 pb-1.5 text-xs text-muted-foreground sm:px-6">
           {t('pomodoro.strictHint')}
         </div>
       )}
 
-      {/* 今日已完成番茄计数徽标 + 每日目标 + 连续达标：桌面空闲态已合并入主单行，运行中/移动端展示独立状态条 */}
-      {(isMobile || mode !== 'idle') && (
+      {/* 今日已完成番茄计数徽标 + 每日目标 + 连续达标：桌面空闲态合并入主行，手机随更多操作展开 */}
+      {(isMobile ? mobileMoreOpen : mode !== 'idle') && (
       <div className="pomodoro-panel-footer flex flex-wrap items-center gap-1.5 min-w-0 px-3 pb-2.5 font-mono text-xs tabular-nums text-muted-foreground sm:px-6">
         <span
           data-testid="pomodoro-today-badge"
@@ -1741,6 +1664,102 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
           </span>
         )}
       </div>
+      )}
+    </>
+  );
+
+  return (
+    <div
+      ref={panelRootRef}
+      tabIndex={-1}
+      data-pomodoro-mode={mode}
+      onKeyDown={handlePanelKeyDown}
+      className={cn(
+        'pomodoro-panel-root min-w-0 pb-[var(--mobile-safe-area-bottom,0px)] outline-none transition-colors duration-300 ease-standard motion-reduce:transition-none',
+        isMobile ? 'flex min-h-0 flex-col' : 'flex-shrink-0',
+        panelSurfaceClass,
+      )}
+    >
+      {/* 主控固定在安全区上方；横屏空间不足时只滚动展开的工具、统计和阶段操作。 */}
+      {isMobile ? (
+        <div className="min-h-0 overflow-y-auto overscroll-contain">{panelDetails}</div>
+      ) : panelDetails}
+      {isMobile && (
+        <div className="pomodoro-panel-bar flex min-w-0 flex-shrink-0 items-center gap-1.5 px-3 py-1.5 sm:px-6">
+          <div className="flex min-w-0 flex-1 flex-col items-start">
+            <span className={cn('inline-flex items-center gap-1 text-sm font-medium leading-tight', modeInfo.colorClass)}>
+              {modeInfo.icon}
+              {modeInfo.label}
+            </span>
+            <span className="inline-flex items-baseline gap-1">
+              <RollingTime
+                text={formatTime(timeLeft)}
+                className="font-mono text-xl font-semibold leading-none tabular-nums text-foreground"
+              />
+              {mode !== 'idle' && (
+                <span className="font-mono text-sm leading-none tabular-nums text-muted-foreground">
+                  {isCountUpWork ? t('pomodoro.countUpLabel') : `/ ${formatTime(totalDuration)}`}
+                </span>
+              )}
+            </span>
+          </div>
+          <div className="ml-auto flex flex-shrink-0 items-center gap-1.5">
+            {pauseLocked && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <DsButton
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setShowStrictHint((v) => !v)}
+                    aria-expanded={showStrictHint}
+                    className="rounded-md !px-2 text-sm text-muted-foreground"
+                  >
+                    {t('pomodoro.strictBadge')}
+                  </DsButton>
+                </TooltipTrigger>
+                <TooltipContent side="top">{t('pomodoro.strictHint')}</TooltipContent>
+              </Tooltip>
+            )}
+            {/* 单一主 CTA：开始/暂停/继续（44px 触控） */}
+            {!pauseLocked && (
+              <DsButton
+                variant={mode === 'idle' || !isRunning ? 'primary' : 'utility'}
+                size="icon"
+                iconOnly
+                onClick={handleTogglePlay}
+                title={isRunning ? t('pomodoro.controls.pause') : mode === 'idle' ? t('pomodoro.controls.startFocus') : t('pomodoro.controls.resume')}
+                aria-label={isRunning ? t('pomodoro.controls.pause') : mode === 'idle' ? t('pomodoro.controls.startFocus') : t('pomodoro.controls.resume')}
+                className={cn(
+                  'text-sm transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100',
+                  ctaAccentClass,
+                )}
+              >
+                <IconSwap
+                  active={isRunning}
+                  a={<Play size={18} />}
+                  b={<Pause size={18} />}
+                />
+              </DsButton>
+            )}
+            {/* 次要操作收纳开关 */}
+            <DsButton
+              variant="ghost"
+              size="icon"
+              iconOnly
+              onClick={() => setMobileMoreOpen((v) => !v)}
+              aria-expanded={mobileMoreOpen}
+              title={t('pomodoro.controls.more', '更多操作')}
+              aria-label={t('pomodoro.controls.more', '更多操作')}
+              className={cn(
+                'transition-colors duration-150 ease-standard',
+                mobileMoreOpen && 'text-primary',
+              )}
+            >
+              <DotsThree size={20} weight="bold" />
+            </DsButton>
+          </div>
+        </div>
       )}
     </div>
   );

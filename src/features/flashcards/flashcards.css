@@ -341,6 +341,14 @@
 }
 
 /* --- 卡面舞台：透视 + 阴影层次 --- */
+.wb-fc-session {
+  overflow-y: auto;
+}
+
+.wb-fc-session > .wb-fc-card-stage {
+  min-height: 8rem;
+}
+
 .wb-fc-card-stage {
   display: flex;
   flex: 1;
@@ -666,10 +674,7 @@
 
 /* --- 内联编辑面板 --- */
 .wb-fc-edit-panel {
-  border: 1px solid var(--wb-glass-border, hsl(var(--border) / 50%));
-  border-radius: 12px;
-  background: var(--fc-surface, hsl(var(--card)));
-  box-shadow: var(--wb-shadow-idle, 0 1px 2px hsl(var(--foreground) / 5%));
+  gap: 10px;
   animation: wb-fc-fade-up 180ms var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
@@ -689,6 +694,9 @@
 /* --- 错误条 --- */
 .wb-fc-session-error {
   flex-shrink: 0;
+  max-height: 33%;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   padding: 8px 10px;
   border: 1px solid hsl(var(--destructive) / 30%);
   border-radius: 8px;
@@ -750,15 +758,17 @@
 
 .wb-fc-summary-stats {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
-  gap: 20px;
+  gap: 8px 12px;
 }
 
 .wb-fc-summary-stat {
   display: flex;
+  flex: 1 0 0;
   flex-direction: column;
   gap: 1px;
-  min-width: 0;
+  min-width: max-content;
 }
 
 .wb-fc-summary-stat-value {
@@ -790,7 +800,7 @@
 
 .wb-fc-dist-row {
   display: grid;
-  grid-template-columns: 3.5em minmax(0, 1fr) 2em;
+  grid-template-columns: 3.5em minmax(0, 1fr) minmax(2.5em, max-content);
   align-items: center;
   gap: 8px;
   font-size: 11px;
@@ -838,10 +848,14 @@
   background: hsl(201deg 90% 50% / 85%);
 }
 
-.wb-fc-summary-remaining {
-  margin: 0;
-  font-size: 11px;
-  color: hsl(var(--muted-foreground));
+@media (width < 420px) {
+  .wb-fc-summary-stats:has(> :nth-child(4)) .wb-fc-summary-stat {
+    flex-basis: calc(50% - 6px);
+  }
+
+  .wb-fc-summary-actions > button {
+    padding-inline: 4px;
+  }
 }
 
 /* --- 共用 keyframes --- */
@@ -998,7 +1012,6 @@
   }
 
   .wb-fc-session {
-    overflow-y: auto;
     gap: 8px;
     padding-top: 4px;
   }
@@ -1015,10 +1028,6 @@
 
   .wb-fc-session-notice > span > svg {
     display: none;
-  }
-
-  .wb-fc-session > .wb-fc-card-stage {
-    min-height: 8rem;
   }
 
   .wb-fc-keycap,
@@ -1067,5 +1076,85 @@
 @media (prefers-reduced-motion: reduce) {
   .wb-fc-swipe-card {
     transition: none;
+  }
+}
+
+.wb-fc-edit-fields {
+  padding: 4px 4px calc(8px + var(--keyboard-inset, 0px));
+}
+
+.wb-fc-edit-fields > * {
+  flex-shrink: 0;
+}
+
+.wb-fc-edit-actions {
+  border-top: 1px solid hsl(var(--border) / 55%);
+  padding-top: 10px;
+}
+
+.wb-fc-session-actions {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+@container fc-app (width < 620px) {
+  .wb-fc-session-toolbar {
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+
+  .wb-fc-session-toolbar > .wb-fc-session-overview {
+    flex-basis: 100%;
+  }
+
+  .wb-fc-session-actions {
+    margin-left: auto;
+  }
+
+  .wb-fc-edit-actions .wb-fc-shortcut-hint {
+    display: none;
+  }
+
+  .wb-fc-nav {
+    padding: 4px 6px 0;
+  }
+
+  .wb-fc-nav .wb-fc-tab {
+    flex: 1;
+    padding-inline: 5px;
+    gap: 3px;
+  }
+}
+
+/* 手机横屏仍有桌面导航和标题栏，给卡面、评分按钮各留出独立空间。 */
+@media (height <= 500px) and (orientation: landscape) {
+  .wb-fc-session {
+    gap: 6px;
+    padding-block: 6px calc(8px + var(--mobile-safe-area-bottom, 0px));
+  }
+
+  .wb-fc-session-notice {
+    align-items: center;
+    flex-shrink: 0;
+    padding-block: 0;
+    border: 0;
+    background: transparent;
+    color: hsl(var(--muted-foreground));
+  }
+
+  .wb-fc-card-content:not([data-template-mode]) {
+    padding: 12px 16px 24px;
+  }
+
+  @container fc-app (width >= 480px) {
+    .wb-fc-session-toolbar > .wb-fc-session-overview {
+      flex-basis: 0;
+    }
+  }
+}
+
+@container fc-app (width < 420px) {
+  .wb-fc-nav .wb-fc-tab > svg {
+    display: none;
   }
 }

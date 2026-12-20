@@ -15,6 +15,7 @@ import {
 } from '@/features/agent-mesh';
 import type { ModelInfo } from '../../utils/parseModelMentions';
 import {
+  agentMentionLabel,
   isAgentMentionItem,
   isExternalCliMentionItem,
 } from './useModelMentionAutocomplete';
@@ -97,7 +98,7 @@ export const ModelMentionChip: React.FC<ModelMentionChipProps> = ({
         data-agent-handle={model.agentHandle}
       >
         <AgentIcon size={12} weight="duotone" className="shrink-0 text-primary/85" />
-        <span className="max-w-[110px] truncate">@{model.agentHandle}</span>
+        <span className="max-w-[110px] truncate">@{agentMentionLabel(model)}</span>
         {!disabled && (
           <DsButton
             variant="ghost"

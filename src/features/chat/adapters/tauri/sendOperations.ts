@@ -20,11 +20,12 @@ import {
   buildSendContextRefsWithPaths,
   getPendingContextRefs,
   validateAndCleanupContextRefs,
+  validateContextRefs,
   logSendContextRefsSummary,
   collectContextTypeHints,
   truncateContextByTokens,
 } from '../contextHelper';
-import type { ContextSnapshot } from '../../context/types';
+import type { ContextRef, ContextSnapshot } from '../../context/types';
 import { logAttachment } from '../../debug/chatV2Logger';
 import {
   filterStagedPathMap,
@@ -73,6 +74,9 @@ export async function sendMessage(host: TauriAdapterHost, content: string, attac
 
   let committedAssistantId: string | undefined;
   try {
+    // Capture the immutable composer state before the first IPC round trip.
+    const sendStateSnapshot = host.getCurrentState();
+    let pendingContextRefs = getPendingContextRefs(host.storeApi ?? host.store);
     const backendStreamActive = await invoke<boolean>('chat_v2_has_active_stream', {
       sessionId: host.sessionId,
     });
@@ -82,11 +86,6 @@ export async function sendMessage(host: TauriAdapterHost, content: string, attac
     // 1. 前端生成消息 ID（消息 ID 统一方案 B）
     const userMessageId = host.generateMessageId();
     const assistantMessageId = host.generateMessageId();
-    const sendStateSnapshot = host.getCurrentState();
-
-    // ⚠️ 统一上下文注入：先获取 pendingContextRefs（sendMessageWithIds 会清空）
-    // ★ 使用 storeApi 获取最新状态
-    let pendingContextRefs = getPendingContextRefs(host.storeApi ?? host.store);
 
     // 🆕 P1 修复：验证并清理已删除的资源引用
     // 在发送前检查资源是否仍然存在，移除无效引用
@@ -115,6 +114,8 @@ export async function sendMessage(host: TauriAdapterHost, content: string, attac
         attachments,
         userMessageId,
         assistantMessageId,
+        pendingContextRefs,
+        sendStateSnapshot,
       );
       committedAssistantId = assistantMessageId;
       resetBridgeState(host.sessionId);
@@ -400,24 +401,23 @@ export async function executeSendMessage(
   content: string,
   attachments: AttachmentMeta[] | undefined,
   userMessageId: string,
-  assistantMessageId: string
+  assistantMessageId: string,
+  queuedRefs?: ContextRef[]
 ): Promise<void> {
   console.log(LOG_PREFIX, 'Executing sendMessage:', { content: content.substring(0, 50), userMessageId, assistantMessageId });
 
   let localTurnCommitted = false;
   try {
+    // Capture the immutable composer state before the first IPC round trip.
+    const sendStateSnapshot = host.getCurrentState();
+    let pendingContextRefs = queuedRefs ?? getPendingContextRefs(host.storeApi ?? host.store);
     const backendStreamActive = await invoke<boolean>('chat_v2_has_active_stream', {
       sessionId: host.sessionId,
     });
     if (backendStreamActive) {
       throw new Error('Session has an active stream. Please wait for completion or cancel first.');
     }
-    const sendStateSnapshot = host.getCurrentState();
 
-    // ========== 🆕 统一上下文注入（必须在 sendMessageWithIds 之前获取） ==========
-    // 0. 先获取 pendingContextRefs（sendMessageWithIds 会清空它们）
-    // ★ 使用 storeApi 获取最新状态，this.store 是构造时的快照，不是响应式的
-    let pendingContextRefs = getPendingContextRefs(host.storeApi ?? host.store);
     logAttachment('adapter', 'get_pending_context_refs', {
       count: pendingContextRefs.length,
       refs: pendingContextRefs.map(r => ({ resourceId: r.resourceId, typeId: r.typeId, hash: r.hash })),
@@ -426,11 +426,10 @@ export async function executeSendMessage(
     // 🆕 P1 修复：验证并清理已删除的资源引用
     // 在发送前检查资源是否仍然存在，移除无效引用
     if (pendingContextRefs.length > 0) {
-      pendingContextRefs = await validateAndCleanupContextRefs(
-        host.storeApi ?? host.store,
-        pendingContextRefs,
-        { notifyUser: true, logDetails: true }
-      );
+      const validation = { notifyUser: true, logDetails: true };
+      pendingContextRefs = queuedRefs
+        ? (await validateContextRefs(pendingContextRefs, validation)).validRefs
+        : await validateAndCleanupContextRefs(host.storeApi ?? host.store, pendingContextRefs, validation);
       console.log(LOG_PREFIX, 'After validation:', pendingContextRefs.length, 'valid refs');
     }
 
@@ -450,6 +449,8 @@ export async function executeSendMessage(
         attachments,
         userMessageId,
         assistantMessageId,
+        pendingContextRefs,
+        queuedRefs ? undefined : sendStateSnapshot,
       );
       localTurnCommitted = true;
       // Attachment preparation may outlive another send. Only a committed turn owns the stream.

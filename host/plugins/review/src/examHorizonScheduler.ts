@@ -228,6 +228,7 @@ export interface SettleSprintSessionRequest {
   defaultDeckIdOverride?: string | null;
   readinessBefore: ExamReadinessSnapshot;
   totalElapsedSeconds: number;
+  studyTimeSource?: 'presence';
   completedItems: SprintCompletedItemRecord[];
   clientMindmapSignalsAfter?: ClientMindmapReciteSignal[] | null;
 }

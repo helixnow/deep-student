@@ -1,13 +1,12 @@
 /**
- * backup-v2 / GC cloud repository lease (`backup_lease.rs`).
+ * Backup repository and per-device manifest leases (`backup_lease.rs`).
  *
- * This module only reserves a mutual-exclusion primitive for future backup-v2
- * repository writes and GC; there is no incremental backup implementation and no
- * production entry point wires it up. Record-level sync keeps using
+ * Incremental backup and GC use the repository lease. Whole ZIP publication
+ * uses only its own device's manifest lease. Record-level sync keeps using
  * `sync_lease` and `E_SYNC_LEASE_HELD`.
  *
  * Isolation from the record-level sync lease is a hard constraint:
- * - namespace is fixed to `backup-v2/locks/`; objects under
+ * - repository and manifest leases have disjoint namespaces. Objects under
  *   `data_governance/locks/sync-target` are never read or written;
  * - the stable error code is `E_BACKUP_LEASE_HELD`, never `E_SYNC_LEASE_HELD`;
  * - truncated listings, unreadable leases and corrupted leases inside their
@@ -16,6 +15,7 @@
 
 import type { CloudStorage } from '../api.ts';
 import { parseRfc3339, toRfc3339 } from '../../../platform/time/index.ts';
+import { deviceIdShortHash } from './device_id.ts';
 import { CloudStorageError } from './errors.ts';
 import {
   type ActiveLease,
@@ -96,6 +96,21 @@ export const BACKUP_LEASE_SPEC: LeaseSpec = {
 };
 
 export type BackupRepoLeaseGuard = LeaseGuard;
+
+/** Cloned profiles may share a device ID. Limit contention to that one index. */
+export function acquireBackupManifestLease(storage: CloudStorage, deviceId: string): Promise<LeaseGuard> {
+  const holder = deviceIdShortHash(deviceId);
+  const prefix = `backup-locks/${holder}/`;
+  return acquireLease({
+    ...BACKUP_LEASE_SPEC,
+    prefix,
+    keyFor: operationId => `${prefix}${operationId}.json`,
+    target: `backup-manifest-${holder}`,
+    heldError: active => new CloudStorageError('Conflict',
+      `[${BACKUP_LEASE_HELD_ERROR_CODE}] 此设备的备份记录正在更新，请稍后重试（锁预计 ${expiresLabel(active)} 到期）`,
+      { code: BACKUP_LEASE_HELD_ERROR_CODE }),
+  }, storage, holder, DEFAULT_BACKUP_LEASE_TTL_MS, { liveness: null });
+}
 
 /** Acquires the backup-v2 repository lease with the default 10-minute TTL. */
 export async function acquireBackupRepoLease(

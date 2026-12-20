@@ -291,7 +291,7 @@ export default definePlugin({
         const { args } = stripRemoteCallTail(raw);
         if (typeof args[0] === 'string' && typeof args[1] === 'boolean') {
           return orchestrator.setHumanControlled({
-            chatSessionId: args[0],
+            chatSessionId: orchestrator.storage.getThread(args[0].trim())?.chatSessionId ?? '',
             threadId: args[0],
             humanControlled: args[1],
           });

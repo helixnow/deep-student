@@ -8,10 +8,12 @@ import {
   fileZipSink,
   fileZipSource,
   nodeZipCodec,
+  type ZipCompressionMethod,
 } from '../../../../platform/zip/index.ts';
 import { ioMessage, isPathWithin } from '../io.ts';
-import { isPortableExcludedRelativePath } from '../zip-policy.ts';
-import type { ArchiveFiles, ArchiveIo } from '../zip-io.ts';
+import { isPortableExcludedRelativePath, isPortableExportExcluded } from '../zip-policy.ts';
+import type { ArchiveFiles, ArchiveIo, ArchiveWriter } from '../zip-io.ts';
+import { indexManifestFiles, type BackupManifest } from '../manifest-model.ts';
 
 export const PORTABLE_ZIP_PASSWORD_NOT_NEEDED_MESSAGE =
   '该 ZIP 不是加密全保真备份，无需提供备份密码；请去掉密码后重试导入';
@@ -26,6 +28,7 @@ export interface ZipExportOptions {
   encryptionPassword?: string | null;
   sealFullArchive?: boolean;
   deleteSourceOnSuccess?: boolean;
+  beforePublish?: () => void;
   /** 未加密便携 ZIP 导出时排除回收站软删除内容 */
   excludeTrash?: boolean;
 }
@@ -66,6 +69,7 @@ export interface WalkEntry {
   absolute: string;
   isDirectory: boolean;
   size: number;
+  sha256?: string | null;
 }
 
 export interface ExtractBudget {
@@ -170,10 +174,16 @@ export async function ensureZipOutputOutsideSource(sourceDir: string, outputPath
 
 export async function walkExportEntries(
   root: string,
+  manifest: BackupManifest,
   options: { includePortableExcluded?: boolean } = {},
 ): Promise<WalkEntry[]> {
   const entries: WalkEntry[] = [];
   const includePortableExcluded = options.includePortableExcluded === true;
+  const pending = indexManifestFiles(manifest);
+  if (!includePortableExcluded) {
+    for (const path of pending.keys()) if (isPortableExportExcluded(path)) pending.delete(path);
+    for (const asset of manifest.assets?.files ?? []) if (isPortableExportExcluded(asset.original_path)) pending.delete(asset.relative_path);
+  }
   const visit = async (dir: string, prefix: string): Promise<void> => {
     for (const name of (await readdir(dir)).sort()) {
       const absolute = join(dir, name);
@@ -184,16 +194,49 @@ export async function walkExportEntries(
       if (metadata.isSymbolicLink()) throw new Error(`导出期间发现符号链接: ${absolute}`);
       if (metadata.isDirectory()) {
         entries.push({ relative: rel, absolute, isDirectory: true, size: 0 });
+        const count = entries.length;
         await visit(absolute, rel);
+        if (entries.length === count) entries.pop();
       } else if (metadata.isFile()) {
-        entries.push({ relative: rel, absolute, isDirectory: false, size: metadata.size });
+        const declared = pending.get(rel);
+        // Never archive unlisted sidecars, credentials or other files left beside a snapshot.
+        if (!declared && rel !== 'manifest.json') continue;
+        if (declared && rel !== KEY_SEED_RELATIVE_PATH && metadata.size !== declared.size) {
+          throw new Error(`备份文件大小与清单不符: ${rel}`);
+        }
+        pending.delete(rel);
+        entries.push({ relative: rel, absolute, isDirectory: false, size: metadata.size, sha256: declared?.sha256 });
       } else {
         throw new Error(`备份目录包含非常规文件: ${absolute}`);
       }
     }
   };
   await visit(root, '');
+  if (pending.size) throw new Error(`备份缺少清单中声明的文件: ${pending.keys().next().value}`);
   return entries;
+}
+
+/** Compare the exact bytes written to either ZIP layer, including when checksums.sha256 is disabled. */
+export async function writeVerifiedZipFile(
+  writer: ArchiveWriter, file: WalkEntry, compression: ZipCompressionMethod, isCancelled: () => boolean,
+): Promise<string> {
+  const current = await lstat(file.absolute);
+  if (current.isSymbolicLink() || !current.isFile()) throw new Error(`导出文件在读取前变为非常规条目: ${file.absolute}`);
+  const hash = createHash('sha256');
+  const written = await writer.addFile(file.relative, file.absolute, {
+    compression,
+    verifyOpened: (size, regular) => {
+      if (!regular || size !== file.size) throw new Error(`导出文件在打开期间发生变化: ${file.absolute}`);
+    },
+    onData: chunk => {
+      if (isCancelled()) throw zipCancelled('导出');
+      hash.update(chunk);
+    },
+  });
+  if (written.size !== file.size) throw new Error(`导出文件读取大小变化: ${file.absolute} expected=${file.size}, actual=${written.size}`);
+  const digest = hash.digest('hex');
+  if (file.sha256 && digest !== file.sha256.toLowerCase()) throw new Error(`备份文件 SHA-256 与清单不符: ${file.relative}`);
+  return digest;
 }
 
 export async function walkActualFiles(root: string): Promise<string[]> {

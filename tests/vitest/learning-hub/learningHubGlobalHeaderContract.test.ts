@@ -16,7 +16,12 @@ describe('learning hub desktop header ownership', () => {
     expect(appSource).toContain('data-shell-slot={activeShell.toolbarSlot}');
     const { views } = await readOfficialShellEntries();
     expect(views.get('learning-hub')?.shell?.toolbarSlot).toBe('learning-hub-toolbar');
-    expect(appSource).toContain('<DesktopShellHeaderPortalProvider value={desktopShellHeaderPortalValue}>');
+    // Chat adds a separate pane target. The Finder still needs the page toolbar target.
+    expect(appSource).toContain('ref={setDesktopPageHeaderTarget}');
+    expect(appSource).toContain('target: desktopPageHeaderTarget');
+    expect(appSource).toContain('desktopShellHeaderPortalValue={desktopShellHeaderPortalValue}');
+    expect(appSource).toMatch(/const headerPortalValue = React\.useMemo\(\(\) => \(\{\s*\.\.\.desktopShellHeaderPortalValue,\s*chatPaneTarget,\s*\}/);
+    expect(appSource).toContain('<DesktopShellHeaderPortalProvider value={headerPortalValue}>');
     expect(pageSource).toContain("useDesktopShellHeaderPortal('learning-hub')");
     expect(pageSource).toContain('toolbarPortalTarget={desktopShellHeaderTarget}');
     expect(pageSource).toContain('toolbarPortalMode="shell"');

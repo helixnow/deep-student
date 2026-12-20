@@ -23,6 +23,17 @@ describe('ChatV2 i18n production contract', () => {
     expect(flattenLeafKeys(zhChatV2).sort()).toEqual(flattenLeafKeys(enChatV2).sort());
   });
 
+  it('translates the built-in CLI draft action and preserves handoff and import values', () => {
+    const action = 'messageItem.contributedActions.dstu.agent-mesh.dispatch-external-cli';
+    for (const locale of [zhChatV2, enChatV2]) {
+      expect(flattenLeafKeys(locale)).toContain(action);
+      expect(locale.handoffReturn.buttonWithView).toContain('{{view}}');
+      expect(locale.browser.importSuccess).toContain('{{messageCount}}');
+    }
+    expect(enChatV2.messageItem.contributedActions.dstu['agent-mesh']['dispatch-external-cli'])
+      .toBe('Draft for coding CLI');
+  });
+
   it('owns the audited accessibility and export copy in chatV2 locales', () => {
     expect(zhChatV2.common.clearSearch).toBeTruthy();
     expect(enChatV2.common.clearSearch).toBeTruthy();

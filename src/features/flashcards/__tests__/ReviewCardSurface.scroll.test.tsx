@@ -139,3 +139,20 @@ describe('ReviewCardSurface scroll gestures', () => {
     expect(flip).not.toHaveBeenCalled();
   });
 });
+
+it('opens the answer and the next question at the top of a scrolled viewport', () => {
+  const props = {
+    card: { id: 'one', front: '题干', back: '答案' },
+    template: null, templateLoading: false, disabled: false,
+    onFlip: vi.fn(), frontLabel: '正面', backLabel: '背面', flipAriaLabel: '翻面',
+    flipHint: '翻面', noFrontText: '无', noBackText: '无',
+  };
+  const ui = render(<ReviewCardSurface {...props} flipped={false} />);
+  const viewport = ui.getByTestId('review-viewport');
+  viewport.scrollTop = 180;
+  ui.rerender(<ReviewCardSurface {...props} flipped />);
+  expect(viewport.scrollTop).toBe(0);
+  viewport.scrollTop = 150;
+  ui.rerender(<ReviewCardSurface {...props} card={{ ...props.card, id: 'two' }} flipped={false} />);
+  expect(viewport.scrollTop).toBe(0);
+});

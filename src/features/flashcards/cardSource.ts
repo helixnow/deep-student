@@ -6,6 +6,8 @@
  * 复习会话拿到的到期卡不带来源字段时，按卡片 id 回查卡片库补齐。
  */
 import { dispatchTypedEvent } from '@/events/registry';
+import { isWorkbenchHostEnabled } from '@/shared/workbenchHost';
+import { isMobilePlatform } from '@/utils/platform';
 import type { AnkiLibraryCard } from '@/types';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import {
@@ -15,7 +17,7 @@ import {
   serializeSemanticAnchor,
   type SemanticAnchor,
 } from '@/ui-kernel/contracts/interop';
-import { listAnkiLibraryCards } from '@/utils/chatApi';
+import { invoke } from '@tauri-apps/api/core';
 import {
   cardMediaSourceTexts,
   findCardMediaSource,
@@ -57,8 +59,6 @@ const MEDIA_REF_ALT_RE = /\[(?:媒体|media)\s*@\s*([^\s:\]]+?)\s*:\s*(\d{1,3}(?
 const BRACKET_TIMESTAMP_RE = /\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g;
 const MEDIA_FILE_EXT_RE = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|wav|ogg|opus|flac|aac|bilibili)$/i;
 const PDF_FOCUS_RETRY_DELAYS_MS = [0, 250, 800, 1600, 3000, 5000] as const;
-const LOOKUP_PAGE_SIZE = 200;
-const LOOKUP_HINT_CHARS = 40;
 
 const activePdfFocusCleanups = new Map<string, () => void>();
 
@@ -152,8 +152,14 @@ function findMediaSourceFromRef(
   return null;
 }
 
-function openSemanticAnchorUri(anchorUri: string): Promise<void> {
+async function openSemanticAnchorUri(anchorUri: string, source: string): Promise<void> {
   const parsed = parseNormalizedSemanticAnchor(anchorUri);
+  // 手机的资料库阅读器可能仍挂载在相邻屏上。只在该页面内翻页不会呈现它，
+  // 还会绕过「返回复习」。用与普通资料出处相同的导航和选文定位。
+  if (parsed?.kind === 'pdf' && !parsed.rect && isMobilePlatform() && !isWorkbenchHostEnabled()) {
+    dispatchResourceNavigation(parsed.resourceId, { page: parsed.page, quote: parsed.quote, source });
+    return;
+  }
   const canonicalUri = parsed ? (safeSerializeSemanticAnchor(parsed) ?? anchorUri) : anchorUri;
   return getAppKernel()
     .anchors.reveal(canonicalUri, { splitIfClosed: true, pulse: true })
@@ -162,7 +168,7 @@ function openSemanticAnchorUri(anchorUri: string): Promise<void> {
 
 function dispatchResourceNavigation(
   resourceId: string,
-  options: { page?: number; quote?: string },
+  options: { page?: number; quote?: string; source: string },
 ): void {
   const cleanId = resourceId.trim();
   if (!cleanId) return;
@@ -175,19 +181,23 @@ function dispatchResourceNavigation(
 
   activePdfFocusCleanups.get(cleanId)?.();
 
-  dispatchTypedEvent(
-    'pdf-ref:open',
-    {
-      sourceId: cleanId,
-      path: dstuPath,
-      ...(validPage !== undefined ? { pageNumber: validPage } : {}),
-      ...(cleanQuote ? { quote: cleanQuote } : {}),
-    },
-    'document',
-  );
+  // 经典壳的 pdf-ref:open 由聊天面板消费。避免隐藏面板抢先处理资料库的跳页请求。
+  if (isWorkbenchHostEnabled()) {
+    dispatchTypedEvent(
+      'pdf-ref:open',
+      {
+        sourceId: cleanId,
+        path: dstuPath,
+        ...(validPage !== undefined ? { pageNumber: validPage } : {}),
+        ...(cleanQuote ? { quote: cleanQuote } : {}),
+      },
+      'document',
+    );
+  }
   dispatchTypedEvent('NAVIGATE_TO_VIEW', {
     view: 'learning-hub',
     openResource: dstuPath,
+    ...(options.source === 'flashcards-review' ? { returnTo: 'flashcards' } : {}),
   });
 
   if (validPage === undefined && !cleanQuote) return;
@@ -248,13 +258,13 @@ export function openCardSourceRef(ref: CardSourceRef, source = 'flashcards-libra
   if (ref.anchorUri) {
     const parsedAnchor = parseNormalizedSemanticAnchor(ref.anchorUri);
     if (parsedAnchor) {
-      void openSemanticAnchorUri(ref.anchorUri);
+      void openSemanticAnchorUri(ref.anchorUri, source);
       return;
     }
   }
   if (!ref.id) return;
   if (parseNormalizedSemanticAnchor(ref.id)) {
-    void openSemanticAnchorUri(ref.id);
+    void openSemanticAnchorUri(ref.id, source);
     return;
   }
   const refMedia = findMediaSourceFromRef(ref);
@@ -268,15 +278,15 @@ export function openCardSourceRef(ref: CardSourceRef, source = 'flashcards-libra
   }
   if (ref.kind === 'mindmap') {
     const uri = safeSerializeSemanticAnchor({ kind: 'mindmap', resourceId: ref.id });
-    if (uri) void openSemanticAnchorUri(uri);
+    if (uri) void openSemanticAnchorUri(uri, source);
     return;
   }
   if (ref.kind === 'qbank') {
     const uri = safeSerializeSemanticAnchor({ kind: 'qbank', resourceId: ref.id });
-    if (uri) void openSemanticAnchorUri(uri);
+    if (uri) void openSemanticAnchorUri(uri, source);
     return;
   }
-  dispatchResourceNavigation(ref.id, { page: ref.page, quote: ref.quote });
+  dispatchResourceNavigation(ref.id, { page: ref.page, quote: ref.quote, source });
 }
 
 /** 通过 workbench 公共入口懒加载打开聊天会话，避免深路径依赖聊天内部文件。 */
@@ -595,20 +605,18 @@ export function openCardSourceTarget(
   source = 'flashcards-library',
 ): Promise<void> | void {
   if (target.kind === 'anchor') {
-    return openSemanticAnchorUri(target.anchorUri);
+    return openSemanticAnchorUri(target.anchorUri, source);
   }
   if (target.kind === 'ref') openCardSourceRef(target.ref, source);
   else if (target.kind === 'media') openCardMediaSource(target.media.resourceId, target.media.seconds);
   else jumpToChatSession(target.sessionId);
 }
 
-/** 按卡片 id 回查卡片库（复用库的 LIKE 搜索 + 按 id 精确匹配；复习会话的到期卡不带来源字段）。 */
-export async function findLibraryCard(cardId: string, hint: string): Promise<AnkiLibraryCard | null> {
-  const search = hint.replace(/\s+/g, ' ').trim().slice(0, LOOKUP_PAGE_SIZE);
-  const trimmedHint = search.slice(0, LOOKUP_HINT_CHARS);
-  if (!cardId || !trimmedHint) return null;
-  const response = await listAnkiLibraryCards({ search: trimmedHint, page: 1, page_size: LOOKUP_PAGE_SIZE });
-  return response.items?.find((item) => item.id === cardId) ?? null;
+/** 直接按卡号取来源。相同题面、空题面和多页卡库均不影响定位。 */
+export async function findLibraryCard(cardId: string): Promise<AnkiLibraryCard | null> {
+  const id = cardId.trim();
+  if (!id) return null;
+  return invoke<AnkiLibraryCard | null>('get_anki_library_card_content', { cardId: id });
 }
 
 export { cardMediaSourceTexts };

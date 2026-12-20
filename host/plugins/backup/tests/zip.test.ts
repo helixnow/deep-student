@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import JSZip from 'jszip';
 import { afterEach, expect, it } from 'vitest';
@@ -10,6 +10,8 @@ import {
   zipContainsEncryptedSecrets,
 } from '../src/zip.ts';
 import { ENCRYPTED_SECRETS_ENTRY, SEALED_BACKUP_DECRYPT_FAILED_CODE, SEALED_BACKUP_PASSWORD_REQUIRED_CODE } from '../src/zip-codes.ts';
+import { ZipFileReader, ZipFileWriter } from '../../../platform/zip/index.ts';
+import { archiveEntries } from '../src/zip-policy.ts';
 import { loadManifest, saveManifest, updateCoverage, validateForSlotRestore } from '../src/manifest.ts';
 import {
   createBackupHost, createDatabaseFile, createRealStorage, fullBackupFiles, fullManifest, hostBackupRoot,
@@ -89,6 +91,46 @@ it('test_export_with_custom_output_path', async () => {
   }, () => undefined, () => false);
   expect(result.zipPath).toBe(output);
   expect(existsSync(output)).toBe(true);
+});
+
+it.for([false, true])('exports only declared bytes and preserves the previous archive on damage (sealed=%s)', async sealed => {
+  const { host } = await setup();
+  const { dir } = makeBackup(host, 'stable');
+  const outputPath = join(host.app.dataDir, 'previous.zip');
+  const undeclared = 'persistent/device-token.txt';
+  const path = join(dir, 'persistent', 'webview_settings.json');
+  writeFileSync(join(dir, undeclared), 'do-not-export');
+  const password = sealed ? 'study-zip-password' : null;
+  const run = () => exportBackupToZip(host.ctx, dir, {
+    compressionLevel: 6, includeChecksums: false, outputPath,
+    encryptionPassword: password, sealFullArchive: sealed,
+  }, () => undefined, () => false);
+  await run();
+  const good = readFileSync(outputPath);
+  const target = join(host.app.dataDir, 'reopened');
+  await importBackupFromZip(host.ctx, outputPath, target, {
+    password, skipExisting: false, onProgress: () => undefined, isCancelled: () => false,
+  });
+  expect(existsSync(join(target, undeclared))).toBe(false);
+  writeFileSync(path, '{"theme":"FAKE"}');
+  await expect(run()).rejects.toThrow('SHA-256');
+  expect(readFileSync(outputPath)).toEqual(good);
+  renameSync(path, join(host.app.dataDir, 'displaced.json'));
+  await expect(run()).rejects.toThrow('备份缺少清单中声明的文件');
+  expect(readFileSync(outputPath)).toEqual(good);
+  expect(readFileSync(join(dir, undeclared), 'utf8')).toBe('do-not-export');
+});
+
+it('cancelling at final checksum leaves the previously published ZIP intact', async () => {
+  const { host } = await setup();
+  const { dir } = makeBackup(host);
+  const outputPath = join(host.app.dataDir, 'keep.zip');
+  writeFileSync(outputPath, 'last known good');
+  let cancelled = false;
+  await expect(exportBackupToZip(host.ctx, dir, {
+    compressionLevel: 6, includeChecksums: true, outputPath,
+  }, progress => { if (progress.progress === 95) cancelled = true; }, () => cancelled)).rejects.toThrow('用户取消导出');
+  expect(readFileSync(outputPath, 'utf8')).toBe('last known good');
 });
 
 it('test_export_excludes_crypto_secrets', async () => {
@@ -544,6 +586,36 @@ it('test_resumable_import_never_skips_manifest_json', async () => {
   expect(readFileSync(join(target, 'manifest.json'), 'utf8')).toBe(expectedManifest);
 });
 
+it('resuming rewrites a stale same-size attachment using the ZIP entry CRC', async () => {
+  const { host } = await setup();
+  const { dir } = makeBackup(host, 'stale-science', { 'documents/science.pdf': 'math-v2' });
+  const result = await exportBackupToZip(host.ctx, dir, { compressionLevel: 6, includeChecksums: true }, () => undefined, () => false);
+  const target = join(host.app.dataDir, 'resume-target');
+  mkdirSync(join(target, 'documents'), { recursive: true });
+  writeFileSync(join(target, 'documents/science.pdf'), 'math-v1');
+  await importBackupFromZip(host.ctx, result.zipPath, target, {
+    password: null, skipExisting: true, onProgress: () => undefined, isCancelled: () => false,
+  });
+  expect(readFileSync(join(target, 'documents/science.pdf'), 'utf8')).toBe('math-v2');
+});
+
+it('rejects duplicate entry names before extracting either the portable ZIP or a sealed payload', async () => {
+  const { host } = await setup();
+  const path = join(host.app.dataDir, 'repeated.zip');
+  const writer = await ZipFileWriter.create(path);
+  await writer.addBuffer('manifest.json', '{}');
+  await writer.addBuffer('manifest.json', '{"replacement":true}');
+  await writer.finish();
+  const target = join(host.app.dataDir, 'repeated-target');
+  await expect(importBackupFromZip(host.ctx, path, target, {
+    password: null, skipExisting: false, onProgress: () => undefined, isCancelled: () => false,
+  })).rejects.toThrow('ZIP 包含重复路径: manifest.json');
+  expect(existsSync(target)).toBe(false);
+  const reader = await ZipFileReader.open(path);
+  try { expect(() => validateSecretsArchive(archiveEntries(reader))).toThrow('密封载荷包含重复路径: manifest.json'); }
+  finally { await reader.close(); }
+});
+
 it('test_export_excludes_encrypted_user_skills_domain', async () => {
   const { host } = await setup();
   const root = hostBackupRoot(host);
@@ -584,6 +656,71 @@ it('test_import_rejects_symlinked_destination_parent', async () => {
     password: null, skipExisting: false, onProgress: () => undefined, isCancelled: () => false,
   })).rejects.toThrow('ZIP 解压目标路径不允许包含符号链接');
   expect(existsSync(join(external, 'payload.bin'))).toBe(false);
+});
+
+it('round trips highly compressible study files, including earlier encrypted ZIPs that exceeded the ratio limit', async () => {
+  const created = await createBackupHost({
+    secrets: true, storageFactory: (dataDir, activeDir) => createRealStorage(activeDir, dataDir),
+  });
+  hosts.push(created);
+  const { host } = created;
+  const { dir, manifest } = makeFullSqliteBackup(host, 'high-ratio');
+  const name = 'assets/documents/练习.txt';
+  const original = Buffer.from('练习题内容'.repeat(16_384));
+  mkdirSync(join(dir, 'assets', 'documents'), { recursive: true });
+  writeFileSync(join(dir, name), original);
+  manifest.files.push({ path: name, size: original.length, sha256: sha256(original) });
+  updateCoverage(manifest, 'asset-root:documents', 'complete', [name]);
+  saveManifest(join(dir, 'manifest.json'), manifest);
+  const password = 'zip-study-password';
+  const options = { onProgress: () => undefined, isCancelled: () => false, skipExisting: false };
+  const portable = await exportBackupToZip(host.ctx, dir, {
+    compressionLevel: 6, includeChecksums: true,
+  }, options.onProgress, options.isCancelled);
+  const portableDir = join(host.app.dataDir, 'portable-study');
+  await importBackupFromZip(host.ctx, portable.zipPath, portableDir, { ...options, password: null });
+  expect(readFileSync(join(portableDir, name)).equals(original)).toBe(true);
+  const sealed = await exportBackupToZip(host.ctx, dir, {
+    compressionLevel: 6, includeChecksums: true, encryptionPassword: password, sealFullArchive: true,
+  }, options.onProgress, options.isCancelled);
+  const target = join(host.app.dataDir, 'sealed-study');
+  await importBackupFromZip(host.ctx, sealed.zipPath, target, { ...options, password });
+  expect(readFileSync(join(target, name)).equals(original)).toBe(true);
+  const outer = await JSZip.loadAsync(readFileSync(sealed.zipPath));
+  const payload = join(host.app.dataDir, 'study.dsbk');
+  const inner = join(host.app.dataDir, 'inner-study.zip');
+  writeFileSync(payload, await outer.file(ENCRYPTED_SECRETS_ENTRY)!.async('nodebuffer'));
+  await host.ctx.secrets.backup.decryptBackupFile(payload, inner, password);
+  const reader = await ZipFileReader.open(inner);
+  try {
+    const entry = reader.find(name)!;
+    expect(entry.compressedSize).toBe(original.length);
+    expect(() => validateSecretsArchive(archiveEntries(reader), { allowFullArchive: true })).not.toThrow();
+  } finally { await reader.close(); }
+
+  // Recreate the old writer's deflated inner archive. The input itself must exceed 200:1.
+  const old = await JSZip.loadAsync(readFileSync(inner));
+  writeFileSync(inner, await old.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
+  const oldReader = await ZipFileReader.open(inner);
+  try {
+    const entries = archiveEntries(oldReader);
+    expect(() => validateSecretsArchive(entries, { allowFullArchive: true })).toThrow('密封载荷压缩比异常');
+    const wrong = structuredClone(manifest);
+    wrong.files.find(file => file.path === name)!.size += 1;
+    expect(() => validateSecretsArchive(entries, { allowFullArchive: true, decryptedManifest: wrong })).toThrow('密封载荷压缩比异常');
+  } finally { await oldReader.close(); }
+  await host.ctx.secrets.backup.encryptBackupFile(inner, payload, password);
+  const publicManifest = JSON.parse(await outer.file('manifest.json')!.async('string'));
+  const bytes = readFileSync(payload);
+  publicManifest.files[0].size = bytes.length;
+  publicManifest.files[0].sha256 = sha256(bytes);
+  outer.file('manifest.json', JSON.stringify(publicManifest));
+  outer.file(ENCRYPTED_SECRETS_ENTRY, bytes);
+  const historic = join(host.app.dataDir, 'earlier.zip');
+  writeFileSync(historic, await outer.generateAsync({ type: 'nodebuffer' }));
+  const historicTarget = join(host.app.dataDir, 'historic-study');
+  await importBackupFromZip(host.ctx, historic, historicTarget, { ...options, password });
+  expect(readFileSync(join(historicTarget, name)).equals(original)).toBe(true);
 });
 
 it('test_sealed_payload_stores_key_seed_as_plaintext', async () => {

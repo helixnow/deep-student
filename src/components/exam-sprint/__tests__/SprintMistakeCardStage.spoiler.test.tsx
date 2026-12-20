@@ -69,6 +69,28 @@ function makeMistakeItem(overrides: Partial<SprintCompoundMistakeItem> = {}): Sp
 }
 
 describe('SprintMistakeCardStage anti-spoiler & card switch state reset', () => {
+  it('keeps a revealed selection legible and ungraded without an answer key', () => {
+    const onSelectOptionKey = vi.fn();
+    render(
+      <SprintMistakeCardStage
+        item={makeMistakeItem({ answer: '', images: [], materials: [] })}
+        revealed
+        selectedOptionKeys={['A']}
+        scratchpadText=""
+        onSelectOptionKey={onSelectOptionKey}
+        onScratchpadChange={vi.fn()}
+        onReveal={vi.fn()}
+      />,
+    );
+
+    const choice = screen.getByTestId('sprint-option-A');
+    expect(choice).toBeDisabled();
+    expect(choice).toHaveClass('disabled:!opacity-100', 'border-primary/50');
+    expect(screen.queryByTestId('sprint-mistake-feedback')).toBeNull();
+    fireEvent.click(choice);
+    expect(onSelectOptionKey).not.toHaveBeenCalled();
+  });
+
   it('filters capitalized Answer/Source roles on front face, reveals answer images on back, and resets originalExpanded when item changes', async () => {
     const firstItem = makeMistakeItem();
     const { rerender } = render(

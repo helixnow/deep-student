@@ -3,6 +3,21 @@
 /* eslint-disable */
 import type * as Shared from './_shared.ts';
 
+/** MissingRecordsPreview */
+export type MissingRecordsPreview = {
+  preview_id: string | null;
+  candidate_count: number;
+  tables: MissingTableCount[];
+  skipped_existing: number;
+  skipped_dependencies: number;
+  skipped_ambiguous: number;
+};
+/** MissingTableCount */
+export type MissingTableCount = {
+  database_name: string;
+  table_name: string;
+  count: number;
+};
 /** deep_student_lib::data_governance::commands_sync::BatchQuarantineResult */
 export type BatchQuarantineResult = {
   success: number;
@@ -96,7 +111,7 @@ export type RepoCheckProblem = {
   detail: string;
 };
 /** dstu_sync::cloud_storage::repo_check::RepoCheckProblemKind */
-export type RepoCheckProblemKind = "missingObject" | "checksumMismatch" | "undecodableDsbkHeader" | "plaintextInEncryptedRepo" | "encryptedWithoutMarker" | "orphanObject" | "tempLeftover" | "corruptManifest" | "conflictingManifestEntry" | "corruptEncryptionMarker" | "objectReadFailed";
+export type RepoCheckProblemKind = "missingObject" | "checksumMismatch" | "undecodableDsbkHeader" | "plaintextInEncryptedRepo" | "encryptedWithoutMarker" | "orphanObject" | "unlistedBackup" | "tempLeftover" | "corruptManifest" | "conflictingManifestEntry" | "corruptEncryptionMarker" | "objectReadFailed";
 /** dstu_sync::cloud_storage::repo_check::RepoCheckReport */
 export type RepoCheckReport = {
   status: RepoCheckStatus;
@@ -191,6 +206,17 @@ export type SyncResultResponse = {
   duration_ms: number;
   error_message: string | null;
 };
+/** RestoredSyncRecord */
+export type RestoredSyncRecord = {
+  source: "conflict" | "quarantine" | "history";
+  table_name: string;
+  record_id: string;
+  reason: string;
+  side: string | null;
+  source_device_id: string | null;
+  created_at: string;
+  data_json: string | null;
+};
 /** deep_student_lib::data_governance::commands_sync::SyncSnapshotBatchRow */
 export type SyncSnapshotBatchRow = {
   database_name: string;
@@ -207,6 +233,7 @@ export type SyncStatusResponse = {
   partial: boolean;
   errors: string[];
   has_pending_changes: boolean;
+  has_local_sync_data?: boolean;
   total_pending_changes: number;
   total_synced_changes: number;
   databases: DatabaseSyncStatusResponse[];
@@ -256,6 +283,7 @@ export type UnsyncedItemsReport = {
   totalUnsynced: number;
   blobEntriesTotal: number;
   assetEntriesTotal: number;
+  recordRootState?: "empty" | "populated" | "unknown";
   encryptionEnabled: boolean;
   generatedAt: string;
 };
@@ -343,6 +371,7 @@ export interface Commands {
     };
     result: {
       data_json: string | null;
+      answer_merge_json?: string;
     };
     error: string;
   };
@@ -394,6 +423,17 @@ export interface Commands {
     result: RecordConflictRow[];
     error: string;
   };
+  /** host/plugins/sync/src/plugin.ts */
+  data_governance_list_restored_sync_records: {
+    args: {
+      databaseName: string;
+      batchId: string;
+      offset?: number;
+      limit?: number;
+    };
+    result: RestoredSyncRecord[];
+    error: string;
+  };
   /** src/data_governance/commands_sync.rs:5186 `data_governance_list_sync_snapshot_batches` */
   data_governance_list_sync_snapshot_batches: {
     args: {
@@ -443,6 +483,14 @@ export interface Commands {
       credentials?: string | Record<string, unknown> | null;
     };
     result: boolean;
+    error: string;
+  };
+  /** host/plugins/sync/src/plugin.ts */
+  data_governance_preview_missing_records: {
+    args: {
+      cloudConfig: Shared.CloudStorageConfig;
+    };
+    result: MissingRecordsPreview;
     error: string;
   };
   /** src/data_governance/commands_sync.rs:5010 `data_governance_purge_resolved_conflicts` */
@@ -525,6 +573,7 @@ export interface Commands {
       direction: string;
       cloudConfig?: Shared.CloudStorageConfig | null;
       strategy?: string | null;
+      previewId?: string | null;
     };
     result: SyncExecutionResponse;
     error: string;
@@ -568,6 +617,8 @@ export type DataGovernanceListQuarantineCommandArgs = Commands['data_governance_
 export type DataGovernanceListQuarantineCommandResult = Commands['data_governance_list_quarantine']['result'];
 export type DataGovernanceListRecordConflictsCommandArgs = Commands['data_governance_list_record_conflicts']['args'];
 export type DataGovernanceListRecordConflictsCommandResult = Commands['data_governance_list_record_conflicts']['result'];
+export type DataGovernanceListRestoredSyncRecordsCommandArgs = Commands['data_governance_list_restored_sync_records']['args'];
+export type DataGovernanceListRestoredSyncRecordsCommandResult = Commands['data_governance_list_restored_sync_records']['result'];
 export type DataGovernanceListSyncSnapshotBatchesCommandArgs = Commands['data_governance_list_sync_snapshot_batches']['args'];
 export type DataGovernanceListSyncSnapshotBatchesCommandResult = Commands['data_governance_list_sync_snapshot_batches']['result'];
 export type DataGovernanceListUnsyncedItemsCommandArgs = Commands['data_governance_list_unsynced_items']['args'];
@@ -580,6 +631,8 @@ export type DataGovernancePairingGetCloudCredentialsCommandArgs = Commands['data
 export type DataGovernancePairingGetCloudCredentialsCommandResult = Commands['data_governance_pairing_get_cloud_credentials']['result'];
 export type DataGovernancePairingSaveCloudCredentialsCommandArgs = Commands['data_governance_pairing_save_cloud_credentials']['args'];
 export type DataGovernancePairingSaveCloudCredentialsCommandResult = Commands['data_governance_pairing_save_cloud_credentials']['result'];
+export type DataGovernancePreviewMissingRecordsCommandArgs = Commands['data_governance_preview_missing_records']['args'];
+export type DataGovernancePreviewMissingRecordsCommandResult = Commands['data_governance_preview_missing_records']['result'];
 export type DataGovernancePurgeResolvedConflictsCommandArgs = Commands['data_governance_purge_resolved_conflicts']['args'];
 export type DataGovernancePurgeResolvedConflictsCommandResult = Commands['data_governance_purge_resolved_conflicts']['result'];
 export type DataGovernanceRepoCheckCommandArgs = Commands['data_governance_repo_check']['args'];

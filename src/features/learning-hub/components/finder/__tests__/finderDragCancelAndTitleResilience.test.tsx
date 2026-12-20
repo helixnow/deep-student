@@ -139,6 +139,85 @@ const sampleItems: DstuNode[] = [
   },
 ];
 
+describe('Android touch with a fine primary pointer', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+  });
+
+  it.each(['list', 'grid'] as const)('distinguishes same-name lecture files in %s search results', viewMode => {
+    const items: DstuNode[] = [250, 350].map((size, index) => ({
+      ...sampleItems[1]!, type: 'textbook', id: `tb_${index}`, sourceId: `tb_${index}`,
+      path: `/tb_${index}`, name: '概率论期末讲义.pdf', size, metadata: { snippet: '条件概率' },
+    }));
+    const props = {
+      viewMode, selectedIds: new Set<string>(), onSelect: vi.fn(), onOpen: vi.fn(),
+      onContextMenu: vi.fn(), isLoading: false, error: null,
+    };
+    const { container, rerender } = render(<FinderFileList {...props} items={items} />);
+    const label = (index: number) =>
+      container.querySelector(`[data-item-id="tb_${index}"]`)?.getAttribute('aria-label');
+    expect(label(0)).toBe('250 B · 概率论期末讲义.pdf');
+    expect(label(1)).toBe('350 B · 概率论期末讲义.pdf');
+    rerender(<FinderFileList {...props} items={items.map(item => ({ ...item, size: 350 })).reverse()} />);
+    expect(label(0)).toBe('#1 · 概率论期末讲义.pdf');
+    expect(label(1)).toBe('#2 · 概率论期末讲义.pdf');
+    rerender(<FinderFileList {...props} items={items.slice(0, 1)} />);
+    expect(label(0)).toBe('概率论期末讲义.pdf');
+    expect(items[0]!.name).toBe('概率论期末讲义.pdf');
+  });
+
+  it.each(['list', 'grid'] as const)('cancels a touch drag before the long-press menu in %s', viewMode => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 14)');
+    const onContextMenu = vi.fn();
+    const onContainerContextMenu = vi.fn();
+    const onSpecialDrop = vi.fn();
+    const { container } = render(
+      <FinderFileList
+        items={sampleItems}
+        viewMode={viewMode}
+        selectedIds={new Set()}
+        onSelect={vi.fn()}
+        onOpen={vi.fn()}
+        onContextMenu={onContextMenu}
+        onContainerContextMenu={onContainerContextMenu}
+        specialDropTargets={[{ id: 'trash', label: '回收站' }]}
+        onSpecialDrop={onSpecialDrop}
+        isLoading={false}
+        error={null}
+      />,
+    );
+    const active = { id: 'file_dragged' };
+    act(() => capturedDndProps.onDragStart?.({ active }));
+    expect(container.querySelector('[data-finder-drag-drop-bar]')).not.toBeNull();
+    fireEvent.contextMenu(screen.getByRole('listbox'));
+    expect(onContextMenu).toHaveBeenCalledWith(expect.anything(), sampleItems[1]);
+    expect(onContainerContextMenu).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-finder-drag-drop-bar]')).toBeNull();
+    act(() => capturedDndProps.onDragEnd?.({ active, over: { id: 'special:trash' } }));
+    expect(onSpecialDrop).not.toHaveBeenCalled();
+  });
+
+  it.each(['list', 'grid'] as const)('opens %s items on one tap but keeps explicit selection and trash safe', viewMode => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 14)');
+    const onOpen = vi.fn();
+    const onSelect = vi.fn();
+    const props = { item: sampleItems[0]!, viewMode, isSelected: false, onOpen, onSelect };
+    const { rerender } = render(<FinderFileItem {...props} />);
+    const name = () => screen.getByText('目标文件夹');
+    fireEvent.click(name());
+    expect(onOpen).toHaveBeenCalledOnce();
+    expect(onSelect).not.toHaveBeenCalled();
+    for (const options of [{ multiSelectMode: true }, { isTrashView: true }]) {
+      rerender(<FinderFileItem {...props} {...options} />);
+      fireEvent.click(name());
+      fireEvent.doubleClick(name());
+      expect(onSelect).toHaveBeenLastCalledWith('toggle');
+      expect(onOpen).toHaveBeenCalledOnce();
+    }
+  });
+});
+
 describe('Finder drag-cancel ghost drop-indicator cleanup', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -506,5 +585,75 @@ describe('80-char mixed CJK/Latin/Emoji/special-char title resilience in Finder'
     expect(quickLookHeader?.className).toContain('flex-1');
     expect(quickLookHeader?.className).toContain('truncate');
     expect(document.querySelectorAll('script')).toHaveLength(0);
+  });
+});
+
+it('keeps focus in Quick Look, reserves Space for buttons and restores the opener', () => {
+  const close = vi.fn();
+  const launcher = render(<button>Preview item</button>).getByRole('button', { name: 'Preview item' });
+  launcher.focus();
+  const panel = render(
+    <FinderQuickLook item={{
+      id: 'preview', sourceId: 'preview', type: 'folder', path: '/folder', name: 'folder',
+      createdAt: 1, updatedAt: 1,
+    }} onOpen={vi.fn()} onClose={close} />,
+  );
+  const buttons = document.querySelectorAll<HTMLButtonElement>('[data-finder-quick-look] button');
+  expect(buttons[0]).toHaveFocus();
+  fireEvent.keyDown(buttons[0], { key: 'Tab', shiftKey: true });
+  expect(buttons[1]).toHaveFocus();
+  expect(fireEvent.keyDown(buttons[1], { key: ' ' })).toBe(true);
+  expect(close).not.toHaveBeenCalled();
+  fireEvent.keyDown(buttons[1], { key: 'Escape' });
+  expect(close).toHaveBeenCalledTimes(1);
+  panel.unmount();
+  expect(launcher).toHaveFocus();
+});
+
+describe('Finder mixed input', () => {
+  afterEach(cleanup);
+
+  it('continues a pointer range from the moving edge and keeps focus on a virtual page change', () => {
+    const items = ['a', 'b', 'c', 'd', 'e'].map((id) => ({ ...sampleItems[1], id, name: id }));
+    const change = vi.fn();
+    const list = (ids: string[]) => (
+      <FinderFileList
+        items={items}
+        viewMode="list"
+        selectedIds={new Set(ids)}
+        onSelect={vi.fn()}
+        onSelectionChange={change}
+        onOpen={vi.fn()}
+        onContextMenu={vi.fn()}
+        isLoading={false}
+        error={null}
+      />
+    );
+    const { container, rerender } = render(list([]));
+    const row = (id: string) => container.querySelector<HTMLElement>(`[data-item-id="${id}"] > div`)!;
+    fireEvent.click(row('a'));
+    rerender(list(['a']));
+    fireEvent.click(row('d'), { shiftKey: true });
+    rerender(list(['a', 'b', 'c', 'd']));
+    fireEvent.keyDown(row('d'), { key: 'ArrowDown', shiftKey: true });
+    expect(change).toHaveBeenLastCalledWith(new Set(['a', 'b', 'c', 'd', 'e']));
+    expect(screen.getByRole('listbox')).toHaveFocus();
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowUp', shiftKey: true });
+    expect(change).toHaveBeenLastCalledWith(new Set(['a', 'b', 'c', 'd']));
+  });
+
+  it('keeps version and extension in a separate grid line with the full title available', () => {
+    const name = '量子实验实验室安全培训操作规范与常见问题处理记录第六章附件_v09.pdf';
+    render(
+      <FinderFileItem
+        item={{ ...sampleItems[1], name, type: 'file' }}
+        viewMode="grid"
+        isSelected={false}
+        onSelect={vi.fn()}
+        onOpen={vi.fn()}
+        onContextMenu={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('_v09.pdf').parentElement).toHaveAttribute('title', name);
   });
 });

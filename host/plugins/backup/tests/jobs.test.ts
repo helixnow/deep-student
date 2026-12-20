@@ -131,3 +131,30 @@ it('data_governance_cleanup_persisted_jobs removes only terminal completed/cance
   expect(await host.invoke('data_governance_cleanup_persisted_jobs')).toBe(1);
   expect(jobs.loadPersistedJobs().map(job => job.job_id)).toEqual([failed.job_id]);
 });
+
+it('keeps a timeout checkpoint through late callbacks and isolates a retry with the same id', async () => {
+  const host = await setup();
+  const jobs = host.ctx.backup.jobs;
+  const old = jobs.createJob('export');
+  old.setParams(defaultJobParams());
+  old.markRunning('scan', 25, null, 1, 4);
+  old.initCheckpoint(4);
+  old.updateCheckpoint('vfs');
+  old.setMaxDuration(0);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  jobs.cleanupCompletedJobs(3600);
+  expect(jobs.getJob(old.job_id)).toMatchObject({ status: 'failed', resumable: true });
+  old.cancelled('late cancellation');
+  expect(jobs.listResumableJobs()).toMatchObject([{ checkpoint: { processed_items: ['vfs'] } }]);
+
+  const retry = jobs.restoreJobFromPersisted(jobs.listResumableJobs()[0]!);
+  retry.markRunning('scan', 25, null, 1, 4);
+  expect(old.isCancelled()).toBe(true);
+  old.updateCheckpoint('late');
+  old.fail('late failure');
+  old.cancelled('late cancellation');
+  expect(jobs.getJob(retry.job_id)).toMatchObject({ status: 'running', progress: 25 });
+  expect(retry.getProcessedItems()).toEqual(['vfs']);
+  retry.fail('retry failed');
+  expect(jobs.listResumableJobs()).toMatchObject([{ error_message: 'retry failed', checkpoint: { processed_items: ['vfs'] } }]);
+});

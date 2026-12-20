@@ -36,6 +36,22 @@ describe('Path-Granularity FileLeaseTable', () => {
     expect(patternsOverlap('src/*.{ts,tsx}', 'src/styles.css')).toBe(false);
   });
 
+  it('rolls back only a fresh unrenewed grant, even when a queued request wakes', async () => {
+    const table = createTable();
+    const target = { rootPath: '/repo', patterns: ['src/queued.ts'], holderAgentId: 'codex', threadId: 'turn' };
+    await table.acquireLease({ ...target, holderAgentId: 'claude', threadId: 'other' });
+    const releases: (() => boolean)[] = [];
+    const pending = table.acquireLease({ ...target, waitMs: 2_000, onNewLease: fn => releases.push(fn) });
+    table.releaseAgentLeases('claude', 'other');
+    expect((await pending).granted).toBe(true);
+    expect(releases[0]!()).toBe(true);
+    await table.acquireLease({ ...target, onNewLease: fn => releases.push(fn) });
+    await table.acquireLease({ ...target, onNewLease: fn => releases.push(fn) });
+    expect(releases).toHaveLength(2);
+    expect(releases[1]!()).toBe(false);
+    expect(table.listActiveLeases().map(l => l.pattern)).toEqual(target.patterns);
+  });
+
   it('grants disjoint leases in parallel and allows re-entrant TTL refresh by the same holder', async () => {
     const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'dstu-lease-root-'));
     tempDirs.push(root);

@@ -4,6 +4,7 @@ import {
   type BackupJobEvent,
   isBackupJobTerminal,
 } from '../api/dataGovernance';
+import { registerEventEntries } from './useEventRegistry';
 
 interface UseBackupJobListenerOptions {
   onProgress?: (event: BackupJobEvent) => void;
@@ -55,18 +56,21 @@ export function useBackupJobListener(
 
       setIsListening(true);
 
-      // Track whether a terminal event has already been dispatched
-      const terminalHandled = { current: false };
-
+      let unsubscribe: (() => void) | undefined;
+      const cleanup = () => {
+        removeReconnect();
+        unsubscribe?.();
+      };
+      // A previous job's asynchronous registration or query can finish after
+      // the next one started. Its late reply must not close the new listener.
+      const active = () => mountedRef.current && unlistenRef.current === cleanup;
       const handleEvent = (event: BackupJobEvent) => {
-        if (!mountedRef.current || terminalHandled.current) {
-          return;
-        }
+        if (!active() || event.job_id !== jobId) return;
 
         optionsRef.current.onProgress?.(event);
 
         if (isBackupJobTerminal(event.status)) {
-          terminalHandled.current = true;
+          stopListening();
           if (event.status === 'completed') {
             // Transport completion is not business success.  A job may reach the
             // completed state with result.success=false after a fail-close
@@ -93,55 +97,47 @@ export function useBackupJobListener(
           } else if (event.status === 'cancelled') {
             optionsRef.current.onCancelled?.(event);
           }
-
-          stopListening();
         }
       };
 
-      const unlisten = await DataGovernanceApi.listenBackupProgress(
-        jobId,
-        (event: BackupJobEvent) => {
-          if (!mountedRef.current) {
-            unlisten();
-            return;
+      const refresh = async (reconnected: boolean) => {
+        try {
+          const job = await DataGovernanceApi.getBackupJob(jobId);
+          if (!active()) return;
+          if (job) {
+            if (reconnected || isBackupJobTerminal(job.status) || job.cancellable === true) {
+              handleEvent({ ...job, processed_items: 0, total_items: 0, cancellable: job.cancellable ?? false });
+            }
+          } else if (reconnected) {
+            // An in-memory job may be gone after the same Host restarted.
+            handleEvent({
+              job_id: jobId, kind: 'export', status: 'failed', phase: 'failed',
+              progress: 0, processed_items: 0, total_items: 0, cancellable: false,
+              created_at: '', message: 'E_BACKUP_JOB_UNAVAILABLE',
+            });
           }
-          handleEvent(event);
+        } catch {
+          // Keep listening if the connection fails again during the query.
         }
-      );
-
-      if (mountedRef.current) {
-        unlistenRef.current = unlisten;
-      } else {
-        unlisten();
+      };
+      const onReconnect = () => { void refresh(true); };
+      unlistenRef.current = cleanup;
+      const removeReconnect = registerEventEntries([
+        { target: 'window', type: 'ds-webui-reconnected', listener: onReconnect },
+      ]);
+      try {
+        unsubscribe = await DataGovernanceApi.listenBackupProgress(jobId, handleEvent);
+      } catch (error) {
+        if (!active()) return;
+        stopListening();
+        throw error;
+      }
+      if (!active()) {
+        unsubscribe();
         return;
       }
-
-      // Polling fallback: check current job state once after listener setup.
-      // This catches terminal events emitted between job start and listener registration.
-      try {
-        const job = await DataGovernanceApi.getBackupJob(jobId);
-        if (job && mountedRef.current && !terminalHandled.current) {
-          if (isBackupJobTerminal(job.status as BackupJobEvent['status']) || job.cancellable === true) {
-            handleEvent({
-              job_id: job.job_id,
-              kind: job.kind,
-              status: job.status,
-              phase: job.phase || '',
-              progress: job.progress ?? 0,
-              message: job.message,
-              processed_items: 0,
-              total_items: 0,
-              cancellable: job.cancellable ?? false,
-              created_at: job.created_at,
-              started_at: job.started_at,
-              finished_at: job.finished_at,
-              result: job.result,
-            } as BackupJobEvent);
-          }
-        }
-      } catch {
-        // Polling fallback is best-effort; event listener is the primary mechanism
-      }
+      // A fast job can finish before the Host has acknowledged the listener.
+      await refresh(false);
     },
     [stopListening]
   );

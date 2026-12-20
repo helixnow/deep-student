@@ -203,6 +203,44 @@ beforeEach(() => {
 // 自动同步默认关
 // ============================================================================
 
+describe('同步概览读取范围', () => {
+  it.each(['unavailable', 'partial', 'unknown', 'no log'] as const)(
+    '读取不完整时不显示零待传或首次连接提示 （%s）',
+    (reason) => {
+      const syncStatus: SyncTabProps['syncStatus'] = reason === 'unavailable' ? null : {
+        device_id: 'tablet', has_pending_changes: false, total_pending_changes: 0, total_synced_changes: 0,
+        partial: reason === 'partial', last_sync_at: null,
+        databases: [{ id: 'vfs', has_change_log: reason !== 'no log', pending_changes: 0, synced_changes: 0,
+          last_sync_at: null, knowledge: reason === 'unknown' ? 'unknown' : 'known' }],
+      };
+      render(<SyncTab {...makeProps({ syncStatus, cloudSyncConfigured: true })} />);
+      const overview = screen.getByTestId('sync-status-overview-card');
+      const summary = screen.getByTestId('sync-presync-summary');
+      expect(within(overview).getAllByText('—')).toHaveLength(2);
+      expect(summary).toHaveTextContent(syncStatus ? 'data:governance.presync_partial' : 'data:governance.presync_unknown');
+      expect(summary).toHaveTextContent('data:governance.presync_scope');
+      expect(summary).not.toHaveTextContent('data:governance.presync_summary_desc');
+      if (reason === 'unknown' || reason === 'no log') expect(summary).toHaveTextContent('data:governance.sync_count_unknown');
+      expect(screen.queryByTestId('sync-first-connect-merge-notice')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('sync-pending-breakdown-toggle'));
+      expect(overview).not.toHaveTextContent('sync:pendingBreakdown.empty');
+    },
+  );
+
+  it('旧宿主带完整日志和真实零值时仍可以区分已读的数据库', () => {
+    const props = makeProps({ cloudSyncConfigured: true, syncStatus: {
+      device_id: 'older', has_pending_changes: false, total_pending_changes: 0, total_synced_changes: 0,
+      last_sync_at: null, databases: [{ id: 'vfs', has_change_log: true, pending_changes: 0, synced_changes: 0, last_sync_at: null }],
+    } });
+    render(<SyncTab {...props} />);
+    expect(screen.getByTestId('sync-presync-summary')).toHaveTextContent('data:governance.presync_summary_desc');
+    expect(screen.getByTestId('sync-first-connect-merge-notice')).toBeInTheDocument();
+    expect(mockTranslate).toHaveBeenCalledWith('data:governance.presync_summary_desc', {
+      databases: 1, pending: 0, synced: 0,
+    });
+  });
+});
+
 describe('SyncTab 自动同步开关', () => {
   it('已配置云端时展示开关，默认（store enabled=false）为未开启', () => {
     render(

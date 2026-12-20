@@ -21,7 +21,7 @@ export interface AnkiLibraryCard extends AnkiCard {
   isDue: boolean;
 }
 
-/** 卡片库读取共用的 22 列（列表查询额外读 `source_ref`，详情查询额外读 `document_id`）。 */
+/** 卡片库行的公共字段。 */
 interface AnkiLibraryCardBaseRow {
   id: string;
   task_id: string;
@@ -47,9 +47,10 @@ interface AnkiLibraryCardBaseRow {
   source_session_id: string | null;
 }
 
-/** `load_anki_library_card_record` 的 23 列。 */
+/** 按 ID 读取带来源，受限的 Agent 分页只读取定位字段。 */
 export interface AnkiLibraryCardRow extends AnkiLibraryCardBaseRow {
   document_id: string;
+  source_ref_json?: unknown;
 }
 
 /** `list_anki_library_cards_filtered` 的 23 列（`database/mod.rs:7904-7930`）。 */
@@ -92,25 +93,22 @@ function decodeCardFields(row: AnkiLibraryCardBaseRow, sourceRef: unknown): Anki
 
 /** `map_anki_library_record_row`（`database/mod.rs:279-329`）。 */
 export function decodeAnkiLibraryCardRow(row: AnkiLibraryCardRow): AnkiLibraryCard {
-  // 加载器不读 `anki_generation_options_json`，`source_ref` 恒为 None。
-  return decodeCardFields(row, null);
+  return decodeCardFields(row, decodeSourceRef(row.source_ref_json));
 }
 
-/** `decodeAnkiLibraryListRow` 的 row mapper（`database/mod.rs:7933-7985`）。 */
-export function decodeAnkiLibraryListRow(row: AnkiLibraryListRow): AnkiLibraryCard {
-  let sourceRef: unknown = null;
-  if (row.source_ref_json !== null && row.source_ref_json !== undefined) {
-    if (typeof row.source_ref_json !== 'string') {
-      throw new LibraryQueryError('database', 'source_ref 列不是文本');
-    }
-    try {
-      sourceRef = JSON.parse(row.source_ref_json) as unknown;
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      sourceRef = null;
-    }
+function decodeSourceRef(raw: unknown): unknown {
+  if (typeof raw !== 'string') return null;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return null;
   }
-  const card = decodeCardFields(row, sourceRef);
+}
+
+/** 列表采用适合展示的背面，单卡编辑仍读取原始字段。 */
+export function decodeAnkiLibraryListRow(row: AnkiLibraryListRow): AnkiLibraryCard {
+  const card = decodeCardFields(row, decodeSourceRef(row.source_ref_json));
   card.back = readableAnkiBack(card.back, Object.entries(card.extra_fields));
   return card;
 }

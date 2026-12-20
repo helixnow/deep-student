@@ -1,11 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { AttachmentMeta } from '../../types/message';
-import type { ContextRef } from '../../../resources/types';
-import type {
-  BranchSessionResult,
-  EditMessageResult,
-  RetryMessageResult,
-} from '../../../adapters/types';
+import type { BranchSessionResult } from '../../../adapters/types';
 import type {
   AuthorityMode,
   BlockingInteraction,
@@ -38,6 +32,7 @@ export function ensurePlanGateEventHandlerRegistered(): void {
         toolCallId,
         toolName: String(payload.toolName ?? ''),
         summary: String(payload.summary ?? ''),
+        expiresAt: typeof payload.expiresAt === 'number' ? payload.expiresAt : undefined,
         timeoutSeconds: Number(payload.timeoutSeconds ?? 60) || 60,
         arguments: (payload.arguments as Record<string, unknown> | undefined) ?? {},
       });
@@ -159,6 +154,7 @@ export function createToolApprovalSlice(
       toolCallId: string;
       toolName: string;
       summary: string;
+      expiresAt?: number;
       timeoutSeconds: number;
       arguments?: Record<string, unknown>;
     }): void => {
@@ -168,6 +164,7 @@ export function createToolApprovalSlice(
         toolCallId: payload.toolCallId,
         toolName: payload.toolName,
         summary: payload.summary,
+        expiresAt: payload.expiresAt ?? Date.now() + payload.timeoutSeconds * 1000,
         timeoutSeconds: payload.timeoutSeconds,
         arguments: payload.arguments,
       }));
@@ -237,7 +234,7 @@ export function createToolApprovalSlice(
     },
 
     setRetryCallback: (
-      callback: ((messageId: string, modelOverride?: string) => Promise<RetryMessageResult>) | null,
+      callback: Parameters<ChatStore['setRetryCallback']>[0],
     ): void => {
       set({ _retryCallback: callback } as Partial<ChatStoreState>);
       console.log('[ChatStore] Retry callback', callback ? 'set' : 'cleared');
@@ -249,19 +246,14 @@ export function createToolApprovalSlice(
     },
 
     setEditAndResendCallback: (
-      callback: ((messageId: string, newContent: string, newContextRefs?: ContextRef[]) => Promise<EditMessageResult>) | null,
+      callback: Parameters<ChatStore['setEditAndResendCallback']>[0],
     ): void => {
       set({ _editAndResendCallback: callback } as Partial<ChatStoreState>);
       console.log('[ChatStore] EditAndResend callback', callback ? 'set' : 'cleared');
     },
 
     setSendCallback: (
-      callback: ((
-        content: string,
-        attachments: AttachmentMeta[] | undefined,
-        userMessageId: string,
-        assistantMessageId: string,
-      ) => Promise<void>) | null,
+      callback: Parameters<ChatStore['setSendCallback']>[0],
     ): void => {
       set({ _sendCallback: callback } as Partial<ChatStoreState>);
       console.log('[ChatStore] Send callback', callback ? 'set' : 'cleared');

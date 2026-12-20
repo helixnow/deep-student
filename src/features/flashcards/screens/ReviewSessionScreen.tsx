@@ -38,6 +38,7 @@ import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { useAnkiTemplateLoader } from '@/hooks/useAnkiTemplateLoader';
 import { replayCardAudio } from '@/components/anki/utils/cardMedia';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { controlOwnsActivation } from '@/utils/keyboard';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { cn } from '@/utils/cn';
 import { speak as speakTts, stop as stopTts } from '@/utils/tts';
@@ -45,8 +46,8 @@ import { hasValidCloze, insertClozeDeletion, nextClozeIndex } from '../cloze';
 import {
   cardMediaSourceTexts,
   openCardSourceTarget,
+  resolveCardSource,
   resolveCardUnderlyingAnchors,
-  type CardUnderlyingAnchor,
 } from '../cardSource';
 import {
   findReviewCardMediaSource,
@@ -74,6 +75,7 @@ import {
 import { RatingBar } from '../review/RatingBar';
 import { ReviewCardSurface } from '../review/ReviewCardSurface';
 import { SessionSummary } from '../review/SessionSummary';
+import { usePersistedUndoExpiry } from '../hooks/usePersistedUndoExpiry';
 import { UndoNudge } from '../review/UndoNudge';
 import { formatDuration, useCardAnswerClock, useNow } from '../review/useSessionClock';
 import { openReviewCardSource } from '../review/openReviewCardSource';
@@ -172,6 +174,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   const errorKind = useFsrsReviewStore((state) => state.errorKind);
   const lastRated = useFsrsReviewStore((state) => state.lastRated);
   const lastReview = useFsrsReviewStore((state) => state.lastReview);
+  usePersistedUndoExpiry(lastReview);
   const lastSuspended = useFsrsReviewStore((state) => state.lastSuspended);
   const resumeLabel = lastSuspended?.reason === 'bury' ? t('session.unbury') : t('session.resume');
   const retryBatchRequest = useFsrsReviewStore((state) => state.retryBatchRequest);
@@ -208,6 +211,8 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     if (!current) return;
     void openReviewCardSource(current).then((opened) => {
       if (!opened) showGlobalNotification('info', t('session.noSource'));
+    }).catch(() => {
+      showGlobalNotification('warning', t('session.sourceFailed'));
     });
   }, [current, t]);
   const askAi = React.useCallback(() => {
@@ -495,7 +500,15 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       text: current.text,
       extra_fields: current.extraFields,
     });
-    return resolveCardUnderlyingAnchors({ extraFields: current.extraFields }, texts);
+    const card = { extraFields: current.extraFields };
+    const anchors = resolveCardUnderlyingAnchors(card, texts);
+    if (current.extraFields?._origin_kind === 'pdf-quick-local') {
+      const source = resolveCardSource(card, texts);
+      if (source?.kind === 'anchor' && !anchors.some(item => item.anchorUri === source.anchorUri)) {
+        anchors.unshift({ ...source, kind: 'pdf' });
+      }
+    }
+    return anchors;
   }, [current]);
   const lastReviewMediaSource = React.useMemo(() => {
     if (!lastReview || lastReview.rating !== 1) return null;
@@ -519,36 +532,29 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       <span className="truncate">{t('review.rewatchSource', { time: source.label })}</span>
     </DsButton>
   );
-  const renderUnderlyingAnchorChip = (anchor: CardUnderlyingAnchor) => (
+  const taskPage = current?.ankiCardId && !currentMediaSource && !currentUnderlyingAnchors.length &&
+    !current.extraFields?._source_anchor ? current.sourcePage : undefined;
+  const renderSourceChip = (label: string, onClick: () => void, key: string) => (
     <DsButton
-      key={anchor.anchorUri}
+      key={key}
       type="button"
       variant="ghost"
       size="sm"
       className="wb-fc-media-chip max-w-full gap-1 rounded-full text-xs tabular-nums"
-      aria-label={`${t('session.viewSource')} ${anchor.locatorLabel}`}
-      title={anchor.locatorLabel}
+      aria-label={`${t('session.viewSource')} ${label}`}
+      title={label}
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
       }}
-      onClick={() =>
-        void openCardSourceTarget(
-          {
-            kind: 'anchor',
-            anchorUri: anchor.anchorUri,
-            locatorLabel: anchor.locatorLabel,
-          },
-          'flashcards-review',
-        )
-      }
+      onClick={onClick}
     >
       <ArrowSquareOut size={11} aria-hidden="true" />
-      <span className="truncate">{anchor.locatorLabel}</span>
+      <span className="truncate">{label}</span>
     </DsButton>
   );
 
   // ---- 前端计时（本卡用时 + 本轮用时） ----
-  const cardKey = current ? `${current.id}:${current.ankiCardId ?? ''}` : null;
+  const cardKey = current ? `${current.id}:${current.ankiCardId ?? ''}:${current.lastReviewMs ?? ''}` : null;
   React.useEffect(() => {
     speakSeqRef.current += 1;
     setSpeaking(false);
@@ -587,8 +593,19 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
 
   // ---- 剩余队列计数（new = 从未评过；learn = 已有复习记录） ----
   const upcoming = React.useMemo(
-    () => queue.slice(queueIndex).filter((card) => card.suspended !== true),
+    () => queue.slice(queueIndex).filter((card) => !card.suspended && !card.buried),
     [queue, queueIndex],
+  );
+  // 评分反馈只解释刚刚延后的卡。完成页汇总本轮，独立于有长度上限的撤销栈。
+  const deferredCount = React.useMemo(
+    () => queue.filter((card) => (
+      card.buried && card.deferredByLogId && (isSessionEnded || card.deferredByLogId === lastReview?.logId)
+    )).length,
+    [queue, isSessionEnded, lastReview?.logId],
+  );
+  const deferredNotice = deferredCount ? t('session.deferredSiblings', { count: deferredCount }) : undefined;
+  const deferredFeedback = deferredNotice && (
+    <span className="min-w-0 text-center leading-5 [overflow-wrap:anywhere]">{deferredNotice}</span>
   );
   const remainingCount = upcoming.length;
   const newCount = React.useMemo(
@@ -638,10 +655,14 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   }, [flip, flipped]);
 
   const handleRate = React.useCallback((rating: FsrsRating) => {
-    if (ratingBusy || !flipped) return;
+    const live = useFsrsReviewStore.getState();
+    const active = live.queue[live.queueIndex];
+    if (ratingBusy || !flipped || !active || active.id !== current?.id || active.lastReviewMs !== current.lastReviewMs) return;
     flashRating(rating);
-    void rate(rating, getAnswerDuration());
-  }, [flashRating, flipped, rate, ratingBusy, getAnswerDuration]);
+    void rate(rating, getAnswerDuration(), change => {
+      showGlobalNotification('info', t(change === 'restored' ? 'session.reviewRestored' : 'session.ratedElsewhere'));
+    });
+  }, [current, flashRating, flipped, rate, ratingBusy, getAnswerDuration, t]);
 
   const handleRateClick = React.useCallback((
     rating: FsrsRating,
@@ -661,9 +682,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   // F07：只有一张学习卡时，评分后回插的是同一张卡，cardKey 不变 → flyout 飞出
   // 状态不会复位，下一次展示可能不可见。叠加 sessionRatedCount 作为「本轮作答」
   // 身份，使每次评分/撤销都触发一次复位。
-  const swipeResetKey = current
-    ? `${current.id}:${current.ankiCardId ?? ''}:${sessionRatedCount}`
-    : null;
+  const swipeResetKey = cardKey ? `${cardKey}:${sessionRatedCount}` : null;
   const swipe = useSwipeRating({
     enabled: swipeEnabled,
     resetKey: swipeResetKey,
@@ -740,8 +759,10 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
 
   const onKeyDown = React.useCallback((rawEvent: Event) => {
     const event = rawEvent as KeyboardEvent;
-    if (event.isComposing || event.keyCode === 229 || event.repeat) return;
+    if (event.defaultPrevented || event.repeat || isComposingKeyEvent(event) || controlOwnsActivation(event)) return;
     if (isEditableTarget(event.target)) return;
+    // 菜单项用 Enter / 空格确认，不能同时把已展开的卡评为「良好」。
+    if (event.target instanceof Element && event.target.closest('[role="menu"]')) return;
     // 盖在闪卡上的模态层（如跨题目集错题复习）里的空格 / 数字键归模态层，背后不翻面不评分
     if (isKeyEventFromOtherModal(event)) return;
     if (ratingBusy || editing) return;
@@ -854,7 +875,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   );
 
   const onEditKeyDown = React.useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (isComposingKeyEvent(event)) return;
+    if (isComposingKeyEvent(event) || ratingBusy) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -881,32 +902,28 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     subtitle: !editing && current && !sessionDone ? t('review.ratedRemaining', { rated: sessionRatedCount, left: remainingCount, defaultValue: '{{rated}} rated · {{left}} left' }) : undefined,
     onBack: handleMobileBack,
     rightActions: editing ? (
-      <DsButton variant="ghost" size="icon" className="!min-h-11 !min-w-11" aria-label={t('session.saveEdit')} disabled={ratingBusy || !draftIsValid} onClick={() => void saveEdit()}>
+      <DsButton variant="ghost" size="icon" aria-label={t('session.saveEdit')} disabled={ratingBusy || !draftIsValid} onClick={() => void saveEdit()}>
         <FloppyDisk size={20} />
       </DsButton>
     ) : <>
-      {current && !sessionDone && (
-        <DsButton
-          variant="ghost"
-          size="icon"
-          className="!min-h-11 !min-w-11"
-          aria-label={ttsLabel}
-          aria-pressed={speaking}
-          disabled={!speechText}
-          onClick={handleToggleSpeak}
-        >
-          {speaking ? <Stop size={20} /> : <SpeakerHigh size={20} />}
-        </DsButton>
-      )}
-      <DsButton variant="ghost" size="icon" className="!min-h-11 !min-w-11" aria-label={t('session.undo')} disabled={!canUndoInSession || ratingBusy} onClick={handleUndoWithFeedback}>
+      <DsButton variant="ghost" size="icon" aria-label={t('session.undo')} disabled={!canUndoInSession || ratingBusy} onClick={handleUndoWithFeedback}>
         <ArrowCounterClockwise size={20} />
       </DsButton>
       {(current || (lastSuspended && lastSuspended.reason !== 'leech')) && <AppMenu>
         <AppMenuTrigger asChild>
-          <DsButton variant="ghost" size="icon" className="!min-h-11 !min-w-11" aria-label={t('common:more')}><DotsThree size={22} /></DsButton>
+          <DsButton variant="ghost" size="icon" aria-label={t('common:more')}><DotsThree size={22} /></DsButton>
         </AppMenuTrigger>
         <AppMenuContent align="end" width={200}>
           {current && <>
+            {!sessionDone && (
+              <AppMenuItem
+                icon={speaking ? <Stop size={18} /> : <SpeakerHigh size={18} />}
+                disabled={!speechText}
+                onClick={handleToggleSpeak}
+              >
+                {ttsLabel}
+              </AppMenuItem>
+            )}
             <AppMenuItem icon={<ArrowSquareOut size={18} />} onClick={openSource}>{t('session.viewSource')}</AppMenuItem>
             <AppMenuItem icon={<ChatCircleText size={18} />} onClick={askAi}>{t('session.askAi')}</AppMenuItem>
             {cardActionEntries.map((entry) => {
@@ -953,7 +970,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
           size="sm"
           variant="default"
           disabled={ratingBusy}
-          onClick={() => void rate(lastRated)}
+          onClick={() => handleRate(lastRated)}
           className="shrink-0 text-xs"
         >
           <ArrowClockwise size={14} />
@@ -1024,6 +1041,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       <SessionSummary
         empty={showAsEmpty}
         headline={headline}
+        deferredNotice={deferredNotice}
         ratedCount={sessionRatedCount}
         ratingCounts={sessionRatingCounts}
         bestStreak={sessionBestStreak}
@@ -1068,18 +1086,20 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   // 底部留出移动端手势导航安全区（评分栏贴屏幕底部，避免与 Home indicator 冲突）
   return (
     <div className="wb-fc-session flex h-full min-h-0 flex-col gap-3 px-4 pt-4 pb-[calc(1rem+var(--mobile-safe-area-bottom,0px))] sm:px-5 sm:pt-5 sm:pb-[calc(1.25rem+var(--mobile-safe-area-bottom,0px))]">
-      <div
-        className="wb-fc-session-progress"
-        role="progressbar"
-        aria-valuemin={0}
-        aria-valuemax={sessionTotal}
-        aria-valuenow={sessionRatedCount}
-        aria-label={t('review.progressLabel')}
-      >
-        <div className="wb-fc-session-progress-fill" style={{ width: `${progressPct}%` }} />
-      </div>
+      {!editing && (
+        <div
+          className="wb-fc-session-progress"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={sessionTotal}
+          aria-valuenow={sessionRatedCount}
+          aria-label={t('review.progressLabel')}
+        >
+          <div className="wb-fc-session-progress-fill" style={{ width: `${progressPct}%` }} />
+        </div>
+      )}
 
-      {sessionMode === 'batch' && !batchNoticeDismissed ? (
+      {!editing && sessionMode === 'batch' && !batchNoticeDismissed ? (
         <div
           role="status"
           className="wb-fc-session-notice mx-auto flex w-full max-w-[44rem] items-start justify-between gap-2 rounded-md border border-info/40 bg-info/10 px-3 py-2 text-xs text-foreground"
@@ -1158,13 +1178,14 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       {mobileChrome && learningWaitMs != null && !editing && (
         <p className="mx-auto w-full max-w-[44rem] text-xs text-muted-foreground">{t('review.learningStepHint', { time: formatDuration(learningWaitMs) })}</p>
       )}
-      {!mobileChrome && <div className="wb-fc-session-toolbar text-muted-foreground/75">
+      {!mobileChrome && !editing && <div className="wb-fc-session-toolbar text-muted-foreground/75">
       <div className="wb-fc-session-overview flex items-center justify-between gap-2">
         <DsButton
           type="button"
           variant="ghost"
           size="sm"
           onClick={exitSession}
+          disabled={ratingBusy}
           aria-label={t('session.exit')}
           className="wb-fc-session-exit gap-1 border-transparent text-muted-foreground/75 hover:bg-foreground/[0.04] hover:text-foreground"
         >
@@ -1361,12 +1382,9 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       </div>}
 
       {editing ? (
-        <ScrollArea
-          applyDefaultViewportClassName={false}
-          className="wb-fc-edit-panel mx-auto min-h-0 w-full max-w-[44rem] flex-1"
-          onKeyDown={onEditKeyDown}
-        >
-          <div className="flex min-h-full flex-col gap-3 p-4">
+        <div className="wb-fc-edit-panel mx-auto flex min-h-0 w-full max-w-[44rem] flex-1 flex-col" onKeyDown={onEditKeyDown}>
+          <ScrollArea applyDefaultViewportClassName={false} className="min-h-0 flex-1">
+          <div className="wb-fc-edit-fields flex min-h-full flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div
               role="group"
@@ -1424,7 +1442,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               </span>
             </DsButton>
           </div>
-          <label className="flex min-h-0 flex-1 flex-col gap-1.5 text-left text-xs font-medium text-muted-foreground">
+          <label className="flex flex-1 flex-col gap-1.5 text-left text-xs font-medium text-muted-foreground">
             {t('session.front')}
             <textarea
               ref={editFrontRef}
@@ -1440,7 +1458,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               {t('session.invalidClozeEdit')}
             </p>
           ) : null}
-          <label className="flex min-h-0 flex-1 flex-col gap-1.5 text-left text-xs font-medium text-muted-foreground">
+          <label className="flex flex-1 flex-col gap-1.5 text-left text-xs font-medium text-muted-foreground">
             {t('session.back')}
             <textarea
               value={draftBack}
@@ -1458,13 +1476,15 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               className="h-9 text-base font-normal sm:text-sm"
             />
           </label>
-          {!mobileChrome && <div className="flex items-center justify-between gap-2">
+          </div>
+          </ScrollArea>
+          {!mobileChrome && <div className="wb-fc-edit-actions flex flex-wrap items-center gap-2">
             <span className="wb-fc-shortcut-hint" aria-hidden="true">
               <kbd className="wb-fc-keycap">Esc</kbd> {t('session.cancelEdit')}
               <span className="wb-fc-shortcut-sep">·</span>
               <kbd className="wb-fc-keycap">⌘/Ctrl+Enter</kbd> {t('session.saveEdit')}
             </span>
-            <div className="flex gap-2">
+            <div className="ml-auto flex gap-2">
               <DsButton
                 type="button"
                 variant="ghost"
@@ -1486,8 +1506,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               </DsButton>
             </div>
           </div>}
-          </div>
-        </ScrollArea>
+        </div>
       ) : (
         <ReviewCardSurface
           card={current}
@@ -1526,10 +1545,15 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
             </DsButton>
           ) : null}
           backAccessory={
-            currentMediaSource || currentUnderlyingAnchors.length > 0 ? (
+            currentMediaSource || taskPage || currentUnderlyingAnchors.length > 0 ? (
               <div className="flex max-w-full flex-wrap items-center gap-1">
                 {currentMediaSource ? renderMediaChip(currentMediaSource) : null}
-                {currentUnderlyingAnchors.map(renderUnderlyingAnchorChip)}
+                {taskPage ? renderSourceChip(`p.${taskPage}`, openSource, 'task-page') : null}
+                {currentUnderlyingAnchors.map(({ locatorLabel, anchorUri }) => renderSourceChip(
+                  locatorLabel,
+                  () => void openCardSourceTarget({ kind: 'anchor', anchorUri, locatorLabel }, 'flashcards-review'),
+                  anchorUri,
+                ))}
               </div>
             ) : null
           }
@@ -1538,16 +1562,17 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
 
       {!editing ? (
         <>
-          {persistedUndoBanner}
+          {!mobileChrome && !flipped && persistedUndoBanner}
           <div className="wb-fc-undo-anchor">
             <UndoNudge
-              receiptId={showPersistedUndoBanner ? null : (lastReview?.logId ?? null)}
+              receiptId={lastReview?.persisted ? null : (lastReview?.logId ?? null)}
               rating={lastReview?.rating ?? null}
               currentCardId={current?.id ?? null}
               ratedCardId={lastReview?.cardStateId ?? null}
               flipped={flipped}
               secondaryAction={lastAgainCard ? (
                 <div className="flex flex-wrap items-center gap-1">
+                  {deferredFeedback}
                   {lastReviewMediaSource ? renderMediaChip(lastReviewMediaSource) : null}
                   <DsButton
                     type="button"
@@ -1581,7 +1606,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                     </DsButton>
                   ) : null}
                 </div>
-              ) : (lastReviewMediaSource ? renderMediaChip(lastReviewMediaSource) : null)}
+              ) : (lastReviewMediaSource ? renderMediaChip(lastReviewMediaSource) : deferredFeedback)}
             />
           </div>
           <RatingBar

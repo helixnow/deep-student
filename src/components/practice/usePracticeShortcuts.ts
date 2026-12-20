@@ -20,7 +20,7 @@ export interface PracticeShortcutOptions {
   rootRef: RefObject<HTMLElement>;
   optionKeys?: string[];
   actions: ShortcutActions;
-  primaryLabel?: 'editor.shortcutSubmit' | 'batch.shortcutSaveNext' | 'editor.nextQuestion';
+  primaryLabel?: 'editor.shortcutSubmit' | 'batch.shortcutSaveNext' | 'editor.nextQuestion' | 'mockExam.jumpToUnanswered' | 'batch.checkSubmission';
 }
 
 const COMMANDS = [

@@ -99,7 +99,7 @@ export function createResourceCreators({
         if (!isMountedRef.current) return;
 
         if (result.ok) {
-          showGlobalNotification('success', t(successMessageKey));
+          if (type !== 'mindmap' || !onOpenApp) showGlobalNotification('success', t(successMessageKey));
           handleRefresh();
           if (selectCreated) {
             // 列表选中跟到新建的条目（否则高亮还停在之前选中的文件上）

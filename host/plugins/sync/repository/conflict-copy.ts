@@ -6,12 +6,17 @@ import { SyncError } from '../src/errors.ts';
 import { MAX_DRIFT_MS } from '../src/hlc.ts';
 import { lwwTimestampMillis, timestampValueToLwwString } from '../src/lww.ts';
 import { getDefaultNoteHistory } from './apply-shared.ts';
-import { latestConflictSideData } from './conflicts.ts';
-import { normalizeSqliteSecondDeleteTimestamp } from './record-data.ts';
+import { latestConflictSideData, listUnresolvedConflictIds } from './conflicts.ts';
+import { getRecordData, normalizeSqliteSecondDeleteTimestamp, SYNC_FIELD_DELTAS_KEY } from './record-data.ts';
+import { vaultUnknownFields } from './unknown-fields.ts';
 import {
+  buildPrimaryKeyPredicate,
   columnDeclaredType,
+  isLocalDerivedSyncColumn,
   jsonValueToSqlParam,
   logicalRecordId,
+  parseRecordKeyValues,
+  primaryKeyColumns,
   quoteIdentifier,
   syncCompositeKeyColumns,
   tableExists,
@@ -59,7 +64,7 @@ export function ensurePendingChangeLog(
   recordId: string,
   operation: 'INSERT' | 'UPDATE' | 'DELETE',
   now: string,
-): void {
+): number | bigint | undefined {
   if (!tableExists(tx, '__change_log')) return;
   const pendingCount = Number(
     tx.pluck<number | bigint>(
@@ -68,11 +73,11 @@ export function ensurePendingChangeLog(
     ) ?? 0,
   );
   if (pendingCount === 0) {
-    tx.run(
+    return tx.run(
       `INSERT INTO __change_log (table_name, record_id, operation, changed_at, sync_version)
        VALUES (?1, ?2, ?3, ?4, 0)`,
       [tableName, recordId, operation, now],
-    );
+    ).lastInsertRowid;
   }
 }
 
@@ -187,20 +192,23 @@ export function bumpUpdatedAtAndLog(
 ): void {
   if (!tableExists(tx, tableName)) return;
   if (tableHasColumn(tx, tableName, 'updated_at')) {
-    try {
-      const sample = tx.get<{ updated_at: unknown }>(
-        `SELECT updated_at FROM ${quoteIdentifier(tableName)} WHERE id = ?1`,
-        [recordId],
+    const keys = primaryKeyColumns(tx, tableName);
+    const values = parseRecordKeyValues(tableName, recordId, keys);
+    const sample = tx.get<{ updated_at: unknown }>(
+      `SELECT updated_at FROM ${quoteIdentifier(tableName)} WHERE ${buildPrimaryKeyPredicate(keys)}`,
+      values,
+    );
+    if (sample !== undefined) {
+      const nextVal = timestampForColumn(tx, tableName, 'updated_at', now, epochMs, sample.updated_at);
+      // Publishing the selected plan changes its revision, not its schedule.
+      // A legacy edit with an already stale FSRS revision must stay stale.
+      const refreshPlan = tableName === 'review_plans' && tableHasColumn(tx, tableName, 'fsrs_plan_revision')
+        ? ', fsrs_plan_revision = CASE WHEN fsrs_plan_revision = updated_at THEN ?1 ELSE fsrs_plan_revision END'
+        : '';
+      tx.run(
+        `UPDATE ${quoteIdentifier(tableName)} SET updated_at = ?1${refreshPlan} WHERE ${buildPrimaryKeyPredicate(keys, 2)}`,
+        [nextVal, ...values],
       );
-      if (sample !== undefined) {
-        const nextVal = timestampForColumn(tx, tableName, 'updated_at', now, epochMs, sample.updated_at);
-        tx.run(
-          `UPDATE ${quoteIdentifier(tableName)} SET updated_at = ?1 WHERE id = ?2`,
-          [nextVal, recordId],
-        );
-      }
-    } catch (_err) {
-      void _err;
     }
   }
   ensurePendingChangeLog(tx, tableName, recordId, 'UPDATE', now);
@@ -340,13 +348,36 @@ export function insertClonedTableRow(
     `INSERT INTO ${quoteIdentifier(tableName)} (${insertCols.join(', ')}) VALUES (${placeholders})`,
     insertVals,
   );
+  // A conflict copy has a new primary key. Its forward-compatible fields cannot
+  // be recovered from the original key once the other side replaces that row.
+  const known = new Set(cols.map(column => column.name));
+  const opaque = (key: string) => !known.has(key) && !isLocalDerivedSyncColumn(tableName, key)
+    && key !== NOTE_RESOURCE_BASELINE_FIELD && key !== SYNC_FIELD_DELTAS_KEY;
+  const unknown = Object.fromEntries(Object.entries(rowObj).filter(([key]) => opaque(key)));
+  const deltas = rowObj[SYNC_FIELD_DELTAS_KEY];
+  if (isJsonObject(deltas)) {
+    const extra = Object.fromEntries(Object.entries(deltas).filter(([key]) => opaque(key)));
+    if (Object.keys(extra).length) unknown[SYNC_FIELD_DELTAS_KEY] = extra;
+  }
+  if (Object.keys(unknown).length) vaultUnknownFields(tx, tableName, cloneId, unknown, now);
   ensurePendingChangeLog(tx, tableName, cloneId, 'INSERT', now);
+}
+
+export function isNoteSelfReference(row: Record<string, unknown>, resourceId: unknown): boolean {
+  if (typeof resourceId !== 'string' || row.resource_id !== resourceId || typeof row.locator_json !== 'string') return false;
+  try {
+    const locator = parseJsonLossless(row.locator_json);
+    return isJsonObject(locator) && typeof locator.type === 'string' && locator.type !== 'card';
+  } catch {
+    return false;
+  }
 }
 
 function cloneNoteAuxiliaryRows(
   tx: SqlExecutor,
   sourceNoteId: string,
   cloneNoteId: string,
+  cloneResourceId: DbJson | undefined,
   now: string,
   epochMs: number,
 ): void {
@@ -379,15 +410,29 @@ function cloneNoteAuxiliaryRows(
       for (const [k, v] of Object.entries(fmt)) {
         fmtObj[k] = (v ?? null) as DbJson;
       }
+      // A revision belongs to one note. The copy starts its own history.
+      if (Object.hasOwn(fmtObj, 'baseline_version_id')) fmtObj.baseline_version_id = null;
       insertClonedTableRow(tx, 'note_document_formats', fmtObj, 'note_id', cloneNoteId, now, epochMs);
     }
   }
-  if (tableHasColumn(tx, 'note_document_revisions', 'version_id')) {
-    try {
-      getDefaultNoteHistory()?.snapshotNotes?.(tx, [cloneNoteId], 'remote_sync');
-    } catch (_err) {
-      void _err;
+  if (typeof cloneResourceId === 'string' && tableHasColumn(tx, 'note_learning_relations', 'note_id')) {
+    const sourceResourceId = tx.pluck('SELECT resource_id FROM notes WHERE id = ?1', [sourceNoteId]);
+    const relations = tx.all<Record<string, DbJson>>(
+      'SELECT * FROM note_learning_relations WHERE note_id = ?1', [sourceNoteId],
+    );
+    for (const relation of relations) {
+      // Match notes.sync.retargetNoteRelations. Card locators and links to other
+      // resources keep their original targets, even when the target is missing.
+      const copy = {
+        ...relation, note_id: cloneNoteId, revision: 1,
+        resource_id: isNoteSelfReference(relation, sourceResourceId) ? cloneResourceId : relation.resource_id ?? null,
+      };
+      insertClonedTableRow(tx, 'note_learning_relations', copy, 'id', globalThis.crypto.randomUUID(), now, epochMs);
     }
+    if (relations.length) getDefaultNoteHistory()?.retargetNoteRelations?.(tx, cloneNoteId, cloneResourceId);
+  }
+  if (tableHasColumn(tx, 'note_document_revisions', 'version_id')) {
+    getDefaultNoteHistory()?.snapshotNotes?.(tx, [cloneNoteId], 'remote_sync');
   }
 }
 
@@ -463,6 +508,60 @@ export function captureLocalLinkedNoteConflictBeforeOverwrite(
   return null;
 }
 
+/** current_revision_id has no SQL FK, and evidence only has separate FKs to
+ * the card and revision. Check ownership of either side before committing a
+ * resolution, including a second writer's version selected as the winner. */
+export function readInsightConflictSource(tx: SqlExecutor, recordId: string, copy: Record<string, DbJson>) {
+  const invalid = new SyncError('无法核实灵感卡版本或证据的归属，未解决冲突');
+  if (copy.id !== recordId || copy.deleted_at != null || typeof copy.current_revision_id !== 'string') throw invalid;
+  const head = copy.current_revision_id;
+  const hasQuarantine = tableExists(tx, '__sync_quarantine');
+  const activeRow = (table: string, id: string) => {
+    const row = getRecordData(tx, table, id, 'id');
+    if (!isJsonObject(row) || row.deleted_at != null || listUnresolvedConflictIds(tx, table, id).length
+        || (hasQuarantine && tx.get('SELECT 1 FROM __sync_quarantine WHERE table_name=?1 AND record_id=?2', [table, id]))) {
+      throw invalid;
+    }
+    return row;
+  };
+  const revision = activeRow('insight_revisions', head);
+  if (revision.insight_id !== recordId) throw invalid;
+  // The memory service de-duplicates immutable resource bodies by content.
+  // An old inline revision may have no resource_id.
+  if (typeof revision.resource_id === 'string') activeRow('resources', revision.resource_id);
+  const evidence = tx.all<{ id: string }>(`SELECT id FROM insight_evidence
+    WHERE (revision_id=?1 OR (insight_id=?2 AND revision_id IS NULL)) AND deleted_at IS NULL`, [head, recordId])
+    .map(({ id }) => {
+      const row = activeRow('insight_evidence', id);
+      if (row.insight_id !== recordId) throw invalid;
+      if (typeof row.resource_id === 'string') activeRow('resources', row.resource_id);
+      return row;
+    });
+  return { revision, evidence };
+}
+
+/** An insight revision belongs to exactly one card. Sharing the original
+ * current_revision_id would render the copy but give it an empty history.
+ * Keep the current text and its evidence, never the source's learning ledger. */
+function cloneInsight(
+  tx: SqlExecutor, recordId: string, copy: Record<string, DbJson>, cloneId: string, now: string, epochMs: number,
+): void {
+  const { revision, evidence } = readInsightConflictSource(tx, recordId, copy);
+  const revisionId = globalThis.crypto.randomUUID();
+  const fresh = { device_id: null, local_version: 0 };
+  insertClonedTableRow(tx, 'insights', {
+    ...copy, ...fresh, current_revision_id: revisionId, recall_count: 0, shown_count: 0, useful_count: 0, last_recalled_at: null,
+  }, 'id', cloneId, now, epochMs);
+  insertClonedTableRow(tx, 'insight_revisions', {
+    ...revision, ...fresh, insight_id: cloneId,
+  }, 'id', revisionId, now, epochMs);
+  for (const row of evidence) {
+    insertClonedTableRow(tx, 'insight_evidence', {
+      ...row, ...fresh, insight_id: cloneId, revision_id: row.revision_id == null ? null : revisionId,
+    }, 'id', globalThis.crypto.randomUUID(), now, epochMs);
+  }
+}
+
 export function createLocalConflictCopy(
   tx: SqlExecutor,
   tableName: string,
@@ -492,10 +591,10 @@ export function createLocalConflictCopy(
       const origResId = typeof recordedLocalSnapshot.resource_id === 'string'
         ? recordedLocalSnapshot.resource_id
         : null;
-      const origResRow = origResId
-        ? tx.get<Record<string, unknown>>('SELECT * FROM resources WHERE id = ?1', [origResId])
-        : undefined;
-      const rawBody = capturedLocalNoteBody.body ?? '';
+      const originalResource = origResId ? getRecordData(tx, 'resources', origResId, 'id') : null;
+      const origResRow = isJsonObject(originalResource) ? originalResource : undefined;
+      const rawBody = capturedLocalNoteBody.body;
+      if (rawBody === null) throw new SyncError('无法读取冲突副本的笔记正文，未解决冲突');
       const finalResData = capturedLocalNoteBody.isRawResourceData
         ? rawBody
         : encodeResourceDataPreservingShape(tx, origResRow?.data, rawBody);
@@ -516,7 +615,7 @@ export function createLocalConflictCopy(
       clonedNote.resource_id = cloneResId;
     }
     insertClonedTableRow(tx, 'notes', clonedNote, idColumn, cloneId, now, epochMs);
-    cloneNoteAuxiliaryRows(tx, recordId, cloneId, now, epochMs);
+    cloneNoteAuxiliaryRows(tx, recordId, cloneId, clonedNote.resource_id, now, epochMs);
     return;
   }
 
@@ -556,7 +655,7 @@ export function createLocalConflictCopy(
         conflictCopyLabel,
       );
       insertClonedTableRow(tx, 'notes', baseNote, 'id', cloneNoteId, now, epochMs);
-      cloneNoteAuxiliaryRows(tx, linkedNote.id, cloneNoteId, now, epochMs);
+      cloneNoteAuxiliaryRows(tx, linkedNote.id, cloneNoteId, cloneResId, now, epochMs);
       return;
     }
 
@@ -619,5 +718,6 @@ export function createLocalConflictCopy(
       break;
     }
   }
+  if (tableName === 'insights') return cloneInsight(tx, recordId, copy, cloneId, now, epochMs);
   insertClonedTableRow(tx, tableName, copy, idColumn, cloneId, now, epochMs);
 }

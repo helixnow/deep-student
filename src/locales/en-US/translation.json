@@ -25,6 +25,12 @@
     "no_translation": "No corresponding translation"
   },
   "target_section": {
+    "vocab_deck": "Translation vocabulary",
+    "save_flashcard_failed": "Couldn’t save the vocabulary flashcard",
+    "saved_as_flashcard": "Flashcard saved and added to the review queue",
+    "saved_as_flashcard_short": "Saved",
+    "retry_flashcard_queue": "Retry queueing",
+    "save_as_flashcard": "Save as flashcard",
     "title": "Translation Result",
     "placeholder": "Translation result will appear here",
     "copy": "Copy",

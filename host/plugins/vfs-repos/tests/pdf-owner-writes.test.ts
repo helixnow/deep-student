@@ -64,7 +64,27 @@ describe('PDF/media table-owner writes', { timeout: 120_000 }, () => {
     expect(fileRow(file.id)).toEqual({ ...before, ocr_pages_json: pages });
   });
 
-  it('writes extracted text, preview json, OCR pages and compressed blob hash with SQL now', () => {
+  it('advances file versions for consecutive background writes, even while the device clock is behind', () => {
+    const file = newFile('media-clock');
+    let previous = Date.now() + 1000;
+    db.run('UPDATE files SET updated_at = ?1 WHERE id = ?2', [new Date(previous).toISOString(), file.id]);
+    for (const write of [
+      () => files().backfillExtractedText(db, file.id, 'first'),
+      () => files().updatePdfExtractedText(db, file.id, 'corrected', 2),
+      () => files().updatePdfPreview(db, file.id, '{"pages":[]}', 2),
+      () => files().updatePdfPreviewOnly(db, file.id, '{"pages":[1]}'),
+      () => files().updatePdfOcrPages(db, file.id, '["page"]'),
+      () => files().updateCompressedBlobHash(db, file.id, 'compressed'),
+    ]) {
+      write();
+      const updated = String(fileRow(file.id).updated_at);
+      expect(updated).toMatch(RUST_NOW);
+      expect(Date.parse(updated)).toBeGreaterThan(previous);
+      previous = Date.parse(updated);
+    }
+  });
+
+  it('writes extracted text, preview json, OCR pages and compressed blob hash with UTC millisecond versions', () => {
     const file = newFile('pdf-owner-payload');
 
     resetUpdatedAt(file.id);
@@ -72,32 +92,32 @@ describe('PDF/media table-owner writes', { timeout: 120_000 }, () => {
     let row = fileRow(file.id);
     expect(row.extracted_text).toBe('page text');
     expect(row.page_count).toBe(3);
-    expect(row.updated_at).toMatch(SQL_NOW);
+    expect(row.updated_at).toMatch(RUST_NOW);
 
     resetUpdatedAt(file.id);
     files().updatePdfPreview(db, file.id, '{"pages":[]}', 4);
     row = fileRow(file.id);
     expect(row.preview_json).toBe('{"pages":[]}');
     expect(row.page_count).toBe(4);
-    expect(row.updated_at).toMatch(SQL_NOW);
+    expect(row.updated_at).toMatch(RUST_NOW);
 
     resetUpdatedAt(file.id);
     files().updatePdfPreviewOnly(db, file.id, '{"pages":[1]}');
     row = fileRow(file.id);
     expect(row.preview_json).toBe('{"pages":[1]}');
-    expect(row.updated_at).toMatch(SQL_NOW);
+    expect(row.updated_at).toMatch(RUST_NOW);
 
     resetUpdatedAt(file.id);
     files().updatePdfOcrPages(db, file.id, '{"pages":[]}');
     row = fileRow(file.id);
     expect(row.ocr_pages_json).toBe('{"pages":[]}');
-    expect(row.updated_at).toMatch(SQL_NOW);
+    expect(row.updated_at).toMatch(RUST_NOW);
 
     resetUpdatedAt(file.id);
     files().updateCompressedBlobHash(db, file.id, 'blob-compressed');
     row = fileRow(file.id);
     expect(row.compressed_blob_hash).toBe('blob-compressed');
-    expect(row.updated_at).toMatch(SQL_NOW);
+    expect(row.updated_at).toMatch(RUST_NOW);
   });
 
   it('keeps the compressed hash write inside the caller transaction', () => {

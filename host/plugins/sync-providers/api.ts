@@ -4,7 +4,7 @@ import type { FileInfo } from '../../../contracts/ipc/generated/L23-sync-provide
 
 export type { Context, CloudStorageConfig, FileInfo };
 export type { StorageProvider, WebDavConfig, S3Config, FtpConfig } from '../../../contracts/ipc/generated/_shared.ts';
-export type { BackupVersion, DownloadResult, UploadResult, SyncStatus } from '../../../contracts/ipc/generated/L23-sync-providers.ts';
+export type { BackupVersion, DownloadResult, RecoveredObject, UploadResult, SyncStatus } from '../../../contracts/ipc/generated/L23-sync-providers.ts';
 
 export type UploadProgressCallback = (done: number, total: number) => void;
 export type DownloadProgressCallback = (done: number, total: number) => void;
@@ -25,7 +25,8 @@ export type RuntimeCloudStorageConfig = CloudStorageConfig & { [insecureTranspor
 export interface CloudStorage {
   providerName(): string;
   instanceBindingHint(): string;
-  checkConnection(): Promise<void>;
+  /** Inspection must never provision a missing WebDAV or FTP directory. */
+  checkConnection(mode?: 'read-only'): Promise<void>;
   put(key: string, data: Uint8Array): Promise<void>;
   get(key: string): Promise<Uint8Array | null>;
   getBounded(key: string, maxBytes: number): Promise<Uint8Array | null>;
@@ -180,6 +181,9 @@ export {
   S3_UNSUPPORTED_IN_THIS_BUILD_MESSAGE,
   configErrorToAppError,
   configRoot,
+  cloudTargetLocation,
+  CloudTargetChangedError,
+  CloudConfigAccessError,
   isLocalEndpoint,
   isLoopbackHost,
   providerDisplay,

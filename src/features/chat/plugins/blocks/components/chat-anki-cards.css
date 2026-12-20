@@ -6,6 +6,104 @@
  * 文件末尾统一做 prefers-reduced-motion 降级。
  */
 
+.chat-v2-anki-cards-block {
+  container: chat-cards / inline-size;
+}
+
+.canki-action-meta:empty,
+.canki-footer-controls:empty {
+  display: none;
+}
+
+/* Popover 在按钮外还有一层 inline-flex。允许该层跟随牌组列缩小。 */
+.canki-action-meta > div {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@container chat-cards (width < 400px) {
+  .canki-action-meta,
+  .canki-footer-controls,
+  .canki-review-group {
+    flex-basis: 100%;
+  }
+
+  .canki-action-meta .canki-deck,
+  .canki-footer-controls button:not(.app-menu-trigger) {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    height: auto;
+    min-height: var(--touch-target-size);
+    gap: 4px;
+    padding-inline: 4px;
+    line-height: 1.3;
+    white-space: normal;
+  }
+
+  .canki-action-meta .canki-deck {
+    justify-content: flex-start;
+  }
+
+  .canki-deck > span {
+    display: -webkit-box;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+}
+
+@container chat-cards (width < 240px) {
+  .canki-review-icon {
+    display: none;
+  }
+}
+
+/* Use the message width, including in split desktop windows. */
+@container chat-cards (width < 580px) {
+  .canki-batch button {
+    min-width: 40px;
+    min-height: 40px;
+    padding-inline: 0;
+  }
+
+  .canki-action-meta .canki-duration,
+  .canki-batch-label,
+  .canki-count {
+    display: none;
+  }
+
+  .canki-batch button svg {
+    width: 17px;
+    height: 17px;
+  }
+}
+
+@container chat-cards (width < 480px) {
+  .chat-v2-anki-cards-block .canki-layout {
+    display: none;
+  }
+}
+
+.chat-v2-anki-cards-block .card-3d-flat-list {
+  gap: 0;
+}
+
+.chat-v2-anki-cards-block .card-3d-flat-shell + .card-3d-flat-shell {
+  border-top: 1px solid hsl(var(--border) / 55%);
+}
+
+.chat-v2-anki-cards-block .card-3d-flat-shell,
+.chat-v2-anki-cards-block .card-3d-flat-item {
+  border-radius: 0;
+}
+
+.chat-v2-anki-cards-block .card-3d-flat-item {
+  border: 0;
+  box-shadow: none;
+}
+
 /* ============ 卡片逐张滑入（stagger 通过 --canki-stagger 注入） ============ */
 
 @keyframes canki-kf-card-in {
@@ -70,9 +168,9 @@
 .canki-shimmer {
   background: linear-gradient(
     100deg,
-    hsl(var(--muted) / 0.5) 40%,
-    hsl(var(--muted) / 0.95) 50%,
-    hsl(var(--muted) / 0.5) 60%
+    hsl(var(--muted) / 50%) 40%,
+    hsl(var(--muted) / 95%) 50%,
+    hsl(var(--muted) / 50%) 60%
   );
   background-size: 200% 100%;
   animation: canki-kf-shimmer 1.6s linear infinite;
@@ -115,13 +213,13 @@
 .canki-cloze {
   border-radius: 4px;
   padding: 0 3px;
-  background: hsl(var(--primary) / 0.14);
+  background: hsl(var(--primary) / 14%);
   color: hsl(var(--primary));
   font-weight: 500;
 }
 
 .canki-cloze-hidden {
-  background: hsl(var(--muted) / 0.9);
+  background: hsl(var(--muted) / 90%);
   color: hsl(var(--muted-foreground));
   letter-spacing: 0.05em;
 }
@@ -160,7 +258,7 @@
 
   .canki-shimmer {
     animation: none;
-    background: hsl(var(--muted) / 0.6);
+    background: hsl(var(--muted) / 60%);
   }
 
   .canki-flip-face {

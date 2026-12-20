@@ -247,9 +247,13 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({ className, apiConf
               <div className="w-4 h-4 border-2 border-muted-foreground/30 border-t-primary rounded-full animate-spin" />
             </div>
           ) : engines.length > 0 ? (
-            engines.map((engine, index) => (
+            engines.map((engine, index) => {
+              const displayName = formatOcrEngineDisplayName(engine.engineType, engine.name, t);
+              return (
               <div
                 key={engine.configId}
+                role="group"
+                aria-label={displayName}
                 className={cn(
                   "group flex items-center gap-2 py-1.5 px-1.5 rounded transition-colors duration-200",
                   engine.enabled ? "" : "opacity-50"
@@ -264,6 +268,7 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({ className, apiConf
                 <Switch
                   size="sm"
                   checked={engine.enabled}
+                  aria-label={displayName}
                   onCheckedChange={() => handleToggleEnabled(engine.configId)}
                   disabled={saving}
                   title={engine.enabled ? t('settings:ocr.click_to_disable') : t('settings:ocr.click_to_enable')}
@@ -277,7 +282,7 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({ className, apiConf
                       "text-sm truncate",
                       engine.enabled ? "text-foreground" : "text-foreground/50"
                     )}>
-                      {formatOcrEngineDisplayName(engine.engineType, engine.name, t)}
+                      {displayName}
                     </span>
                     
                     {engine.isFree && (
@@ -315,22 +320,23 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({ className, apiConf
                 </div>
 
                 {/* 操作按钮(触屏常显) */}
-                <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity shrink-0">
+                <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity shrink-0">
                   {/* 触屏下放大到 ≥40px 触控目标，避免 20px 排序/删除按钮误触 */}
-                  <DsButton variant="ghost" size="icon" iconOnly onClick={() => handleMoveUp(index)} disabled={index === 0 || saving} className="!h-5 !w-5 !p-0 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 text-muted-foreground/40 hover:text-foreground disabled:invisible" title={t('settings:ocr.move_up')} aria-label={t('settings:ocr.move_up')}>
+                  <DsButton variant="ghost" size="icon" iconOnly onClick={() => handleMoveUp(index)} disabled={index === 0 || saving} className="!h-5 !w-5 !p-0 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 text-muted-foreground/40 hover:text-foreground disabled:invisible" title={t('settings:ocr.move_up')} aria-label={`${t('settings:ocr.move_up')} ${displayName}`}>
                     <CaretUp size={12} weight="bold" />
                   </DsButton>
-                  <DsButton variant="ghost" size="icon" iconOnly onClick={() => handleMoveDown(index)} disabled={index === engines.length - 1 || saving} className="!h-5 !w-5 !p-0 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 text-muted-foreground/40 hover:text-foreground disabled:invisible" title={t('settings:ocr.move_down')} aria-label={t('settings:ocr.move_down')}>
+                  <DsButton variant="ghost" size="icon" iconOnly onClick={() => handleMoveDown(index)} disabled={index === engines.length - 1 || saving} className="!h-5 !w-5 !p-0 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 text-muted-foreground/40 hover:text-foreground disabled:invisible" title={t('settings:ocr.move_down')} aria-label={`${t('settings:ocr.move_down')} ${displayName}`}>
                     <CaretDown size={12} weight="bold" />
                   </DsButton>
                   {engine.engineType !== 'system_ocr' && (
-                    <DsButton variant="ghost" size="icon" iconOnly onClick={() => setDeleteTarget({ configId: engine.configId, name: engine.name })} disabled={saving} className="!h-5 !w-5 !p-0 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 text-muted-foreground/30 hover:text-destructive ml-0.5" title={t('common:delete')} aria-label={t('settings:a11y.delete')}>
+                    <DsButton variant="ghost" size="icon" iconOnly onClick={() => setDeleteTarget({ configId: engine.configId, name: engine.name })} disabled={saving} className="!h-5 !w-5 !p-0 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 text-muted-foreground/30 hover:text-destructive ml-0.5" title={t('common:delete')} aria-label={`${t('settings:a11y.delete')} ${displayName}`}>
                       <X size={12} weight="bold" />
                     </DsButton>
                   )}
                 </div>
               </div>
-            ))
+              );
+            })
           ) : (
             <div className="mx-1 my-1.5 py-3 px-2">
               <p className="text-xs text-muted-foreground/60">{t('settings:ocr.no_engines')}</p>

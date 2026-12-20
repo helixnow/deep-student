@@ -64,5 +64,22 @@ it('compares the actual App render/assembly with the e73e0d98 oracle (all 17 vie
     media.mockRestore();
   }
   if (revision) fs.writeFileSync(file, `${JSON.stringify({ baseline: revision, sequence, scenarios }, null, 2)}\n`);
-  expect({ baseline: 'e73e0d98', sequence, scenarios }).toEqual(JSON.parse(fs.readFileSync(file, 'utf8')));
+  const actual = { baseline: 'e73e0d98', sequence, scenarios };
+  const expected = JSON.parse(fs.readFileSync(file, 'utf8')) as typeof actual;
+  if (!revision) {
+    // The desktop title bar now hosts the right pane controls after chat search.
+    // Keep the original e73e0d98 oracle intact, including mobile and all other views.
+    const desktop = expected.scenarios.find(scenario => !scenario.small)!;
+    const chatSteps = desktop.steps.filter(step => step.view === 'chat-v2');
+    expect(chatSteps).toHaveLength(2);
+    for (const step of chatSteps) {
+      expect(step.chrome[2].slot).toBe('chat-search');
+      step.chrome.splice(3, 0, {
+        role: null, layer: null, slot: 'chat-pane',
+        class: 'pointer-events-none isolate flex h-full shrink-0 items-center justify-end empty:hidden',
+        style: null,
+      });
+    }
+  }
+  expect(actual).toEqual(expected);
 });

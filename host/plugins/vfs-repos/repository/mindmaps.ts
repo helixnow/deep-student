@@ -10,6 +10,7 @@ import {
   type VfsFolderItem,
   type VfsMindMap,
   type VfsMindMapVersion,
+  type VfsResource,
   type VfsUpdateMindMapParams,
 } from '../api.ts';
 import { databaseResult, rollbackIgnoringFailure } from './errors.ts';
@@ -484,7 +485,7 @@ export class MindmapRepo implements MindmapRepository {
           }
         }
 
-        if (this.shouldCopyOnWriteResource(conn, current.resourceId)) {
+        if (this.shouldCopyOnWriteResource(conn, currentResource)) {
           const resource = this.resources.createOrReuse(
             conn, 'mindmap', normalizedContent, mindmapId, 'mindmaps', null);
           finalResourceId = resource.resourceId;
@@ -497,7 +498,11 @@ export class MindmapRepo implements MindmapRepository {
       finalNormalizedContent = normalizedContent;
     }
 
-    const finalTitle = params.title ?? current.title;
+    // A metadata-only rename can leave contentUpdatedAt unchanged. Preserve that rename
+    // when saving a draft that was still displaying the generated file name.
+    const finalTitle = params.expectedTitle != null && params.expectedTitle !== current.title
+      ? current.title
+      : params.title ?? current.title;
     const finalDescription = params.description ?? current.description;
     const finalDefaultView = params.defaultView ?? current.defaultView;
     const finalTheme = params.theme ?? current.theme;
@@ -584,8 +589,10 @@ export class MindmapRepo implements MindmapRepository {
       'SELECT COUNT(*) FROM mindmaps WHERE resource_id = ?1', [resourceId]) ?? 0));
   }
 
-  /** Historical snapshots in mindmap_versions must stay immutable on copy-on-write edits. */
-  private shouldCopyOnWriteResource(conn: SqlExecutor, resourceId: string): boolean {
+  /** A chat may keep a resource even when two autosaves share a version entry. */
+  private shouldCopyOnWriteResource(conn: SqlExecutor, resource: VfsResource): boolean {
+    if (resource.refCount > 0) return true;
+    const resourceId = resource.id;
     if (this.countActiveMindmapsByResourceIdWithConn(conn, resourceId) > 1) return true;
     const versionRefs = Number(conn.pluck<number>(
       'SELECT COUNT(*) FROM mindmap_versions WHERE resource_id = ?1', [resourceId]) ?? 0);
@@ -762,49 +769,29 @@ export class MindmapRepo implements MindmapRepository {
   }
 
   private purgeMindmapInner(conn: SqlExecutor, mindmapId: string): void {
-    const row = conn.get<Row>('SELECT resource_id FROM mindmaps WHERE id = ?1', [mindmapId]);
-    const resourceId = row === undefined ? null : optionalText(row.resource_id);
-
-    const versionResourceIds: string[] = [];
-    for (const versionRow of conn.all<Row>(
-      'SELECT resource_id FROM mindmap_versions WHERE mindmap_id = ?1', [mindmapId])) {
-      const versionResourceId = optionalText(versionRow.resource_id);
-      if (versionResourceId === null) {
-        logWarn('[VFS::MindMapRepo] Failed to read version resource_id during purge');
-        continue;
-      }
-      versionResourceIds.push(versionResourceId);
-    }
+    const resources = conn.all<{ resource_id: string }>(
+      `SELECT resource_id FROM mindmaps WHERE id = ?1
+       UNION SELECT resource_id FROM mindmap_versions WHERE mindmap_id = ?1`,
+      [mindmapId]);
 
     conn.run('DELETE FROM mindmap_versions WHERE mindmap_id = ?1', [mindmapId]);
     conn.run('DELETE FROM mindmaps WHERE id = ?1', [mindmapId]);
     conn.run("DELETE FROM folder_items WHERE item_id = ?1 AND item_type = 'mindmap'", [mindmapId]);
 
-    if (resourceId !== null) {
-      this.resources.decrementRef(conn, resourceId);
-      const mindmapRefs = Number(conn.pluck<number>(
-        'SELECT COUNT(*) FROM mindmaps WHERE resource_id = ?1', [resourceId]) ?? 0);
-      const versionRefs = Number(conn.pluck<number>(
-        'SELECT COUNT(*) FROM mindmap_versions WHERE resource_id = ?1', [resourceId]) ?? 0);
-      if (mindmapRefs === 0 && versionRefs === 0) {
-        purgeIndexArtifactsByResource(conn, resourceId);
-        conn.run('DELETE FROM resources WHERE id = ?1', [resourceId]);
-      }
-    }
+    for (const row of resources) this.purgeOrphanedResource(conn, row.resource_id);
+  }
 
-    for (const versionResourceId of versionResourceIds) {
-      const newCount = this.resources.decrementRef(conn, versionResourceId);
-      if (newCount <= 0) {
-        const mindmapRefs = Number(conn.pluck<number>(
-          'SELECT COUNT(*) FROM mindmaps WHERE resource_id = ?1', [versionResourceId]) ?? 0);
-        const versionRefs = Number(conn.pluck<number>(
-          'SELECT COUNT(*) FROM mindmap_versions WHERE resource_id = ?1', [versionResourceId]) ?? 0);
-        if (mindmapRefs === 0 && versionRefs === 0) {
-          purgeIndexArtifactsByResource(conn, versionResourceId);
-          conn.run('DELETE FROM resources WHERE id = ?1', [versionResourceId]);
-        }
-      }
-    }
+  private purgeOrphanedResource(conn: SqlExecutor, resourceId: string): void {
+    // Map and version creation never increment ref_count. Only the external
+    // owner (for example a chat message) can release its own reference.
+    const orphaned = conn.get(
+      `SELECT 1 FROM resources WHERE id = ?1 AND ref_count = 0
+         AND NOT EXISTS (SELECT 1 FROM mindmaps WHERE resource_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM mindmap_versions WHERE resource_id = ?1)`,
+      [resourceId]);
+    if (!orphaned) return;
+    purgeIndexArtifactsByResource(conn, resourceId);
+    conn.run('DELETE FROM resources WHERE id = ?1', [resourceId]);
   }
 
   setFavorite(conn: SqlExecutor, mindmapId: string, isFavorite: boolean): void {
@@ -974,17 +961,7 @@ export class MindmapRepo implements MindmapRepository {
     }
 
     const resourceIds = [...new Set(pruned.map(([, resourceId]) => resourceId))].sort();
-    for (const resourceId of resourceIds) {
-      this.resources.decrementRef(conn, resourceId);
-      const mindmapRefs = Number(conn.pluck<number>(
-        'SELECT COUNT(*) FROM mindmaps WHERE resource_id = ?1', [resourceId]) ?? 0);
-      const versionRefs = Number(conn.pluck<number>(
-        'SELECT COUNT(*) FROM mindmap_versions WHERE resource_id = ?1', [resourceId]) ?? 0);
-      if (mindmapRefs === 0 && versionRefs === 0) {
-        purgeIndexArtifactsByResource(conn, resourceId);
-        conn.run('DELETE FROM resources WHERE id = ?1', [resourceId]);
-      }
-    }
+    for (const resourceId of resourceIds) this.purgeOrphanedResource(conn, resourceId);
   }
 
   getVersions(conn: SqlExecutor, mindmapId: string): VfsMindMapVersion[] {
@@ -1099,7 +1076,7 @@ export class MindmapRepo implements MindmapRepository {
     }
 
     let finalResourceId = current.resourceId;
-    if (this.shouldCopyOnWriteResource(conn, current.resourceId)) {
+    if (this.shouldCopyOnWriteResource(conn, currentResource)) {
       const resource = this.resources.createOrReuse(
         conn, 'mindmap', normalizedContent, version.mindmapId, 'mindmaps', null);
       finalResourceId = resource.resourceId;

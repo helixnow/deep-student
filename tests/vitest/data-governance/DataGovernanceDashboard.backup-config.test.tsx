@@ -28,6 +28,9 @@ const mockSetBackupConfig = vi.hoisted(() => vi.fn());
 const mockTranslate = vi.hoisted(() => (key: string) => key);
 
 const mockDataGovernanceApi = vi.hoisted(() => ({
+  getAutoBackupStatus: vi.fn(),
+  listenBackupProgress: vi.fn(),
+  isBackupJobTerminal: (status: string) => ['failed', 'completed', 'cancelled'].includes(status),
   getMigrationStatus: vi.fn(),
   runHealthCheck: vi.fn(),
   getBackupList: vi.fn(),
@@ -130,6 +133,8 @@ const defaultBackupConfig = {
 };
 
 beforeEach(() => {
+  mockDataGovernanceApi.getAutoBackupStatus.mockResolvedValue({ lastAttemptAt: null, lastSuccessAt: null });
+  mockDataGovernanceApi.listenBackupProgress.mockResolvedValue(() => undefined);
   mockDataGovernanceApi.listBackupJobs.mockResolvedValue([]);
   mockDataGovernanceApi.getMaintenanceStatus.mockResolvedValue({
     is_in_maintenance_mode: false,
@@ -216,6 +221,43 @@ describe('DataGovernanceDashboard backup settings panel rendering', () => {
     await waitFor(() => {
       expect(mockGetBackupConfig).toHaveBeenCalledTimes(1);
     });
+    expect(mockDataGovernanceApi.getAutoBackupStatus).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes failed and successful automatic jobs while the panel is open', async () => {
+    mockGetBackupConfig.mockResolvedValue(enabledAutoBackupConfig);
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    expect(await screen.findByText('data:governance.auto_status_waiting')).toBeInTheDocument();
+    const onProgress = mockDataGovernanceApi.listenBackupProgress.mock.calls.at(-1)![1];
+    mockDataGovernanceApi.getAutoBackupStatus.mockResolvedValueOnce({
+      lastError: 'destination not mounted', lastAttemptAt: '2026-12-19T12:00:00Z', nextDueAt: '2026-12-19T13:00:00Z',
+    });
+    act(() => onProgress({ kind: 'export', status: 'failed' }));
+    expect(await screen.findByText('data:governance.auto_status_failed')).toBeInTheDocument();
+    expect(screen.queryByText('data:governance.auto_status_success')).not.toBeInTheDocument();
+    expect(screen.getByText(/destination not mounted/)).toBeInTheDocument();
+    const before = mockDataGovernanceApi.getBackupList.mock.calls.length;
+    mockDataGovernanceApi.getAutoBackupStatus.mockResolvedValueOnce({
+      lastSuccessAt: '2026-12-19T13:00:00Z', nextDueAt: '2026-12-20T13:00:00Z',
+    });
+    act(() => onProgress({ kind: 'export', status: 'completed', result: { stats: { automatic: true } } }));
+    expect(await screen.findByText('data:governance.auto_status_success')).toBeInTheDocument();
+    expect(screen.queryByText('data:governance.auto_status_failed')).not.toBeInTheDocument();
+    expect(mockDataGovernanceApi.getBackupList).toHaveBeenCalledTimes(before + 1);
+  });
+
+  it('does not claim a new backup succeeded when the last attempt is unresolved or status is unavailable', async () => {
+    mockGetBackupConfig.mockResolvedValue(enabledAutoBackupConfig);
+    mockDataGovernanceApi.getAutoBackupStatus
+      .mockRejectedValueOnce(new Error('status unavailable'))
+      .mockResolvedValueOnce({ lastAttemptAt: '2026-12-20T10:00:00Z', lastSuccessAt: null });
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    expect(await screen.findByText('data:governance.auto_status_unavailable')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'common:actions.retry' }));
+    expect(await screen.findByText('data:governance.auto_status_attempt')).toBeInTheDocument();
+    expect(screen.queryByText('data:governance.auto_status_success')).not.toBeInTheDocument();
   });
 
   it('expands settings panel and loads config when clicked', async () => {
@@ -400,7 +442,7 @@ describe('DataGovernanceDashboard max backup count', () => {
     expect(input).toHaveValue(10);
   });
 
-  it('updates max backup count and saves config on change', async () => {
+  it('updates the maximum on blur without saving an intermediate value', async () => {
     mockGetBackupConfig.mockResolvedValue(enabledAutoBackupConfig);
     mockSetBackupConfig.mockResolvedValue(undefined);
 
@@ -415,7 +457,11 @@ describe('DataGovernanceDashboard max backup count', () => {
     const input = screen.getByRole('spinbutton');
 
     await act(async () => {
+      fireEvent.change(input, { target: { value: '2' } });
+      await new Promise(resolve => setTimeout(resolve, 550));
+      expect(mockSetBackupConfig).not.toHaveBeenCalled();
       fireEvent.change(input, { target: { value: '20' } });
+      fireEvent.blur(input);
     });
 
     // setBackupConfig 应被调用，且 maxBackupCount 为 20
@@ -428,7 +474,7 @@ describe('DataGovernanceDashboard max backup count', () => {
     });
   });
 
-  it('clamps max backup count to valid range (1-100)', async () => {
+  it('rejects invalid counts and commits the complete numeric value, including 1e2', async () => {
     mockGetBackupConfig.mockResolvedValue(enabledAutoBackupConfig);
     mockSetBackupConfig.mockResolvedValue(undefined);
 
@@ -442,10 +488,15 @@ describe('DataGovernanceDashboard max backup count', () => {
 
     const input = screen.getByRole('spinbutton');
 
-    // 输入超过 100 的值应被截断到 100
-    await act(async () => {
-      fireEvent.change(input, { target: { value: '200' } });
-    });
+    for (const value of ['200', '0', '-1', '1.5']) {
+      fireEvent.change(input, { target: { value } });
+      fireEvent.blur(input);
+      expect(screen.getByText(/max_backup_count_invalid/)).toBeInTheDocument();
+      expect(input).toHaveValue(10);
+    }
+    expect(mockSetBackupConfig).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: '1e2' } });
+    fireEvent.blur(input);
 
     await waitFor(() => {
       expect(mockSetBackupConfig).toHaveBeenCalledWith(
@@ -454,6 +505,28 @@ describe('DataGovernanceDashboard max backup count', () => {
         }),
       );
     });
+  });
+
+  it('leaves the saved limit unchanged until a reduction is confirmed', async () => {
+    mockGetBackupConfig.mockResolvedValue(enabledAutoBackupConfig);
+    mockSetBackupConfig.mockResolvedValue(undefined);
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    await expandSettingsPanel();
+    const input = await screen.findByRole('spinbutton');
+    const lower = () => {
+      fireEvent.change(input, { target: { value: '3' } });
+      fireEvent.blur(input);
+    };
+    lower();
+    fireEvent.click(await screen.findByRole('button', { name: /common:actions.cancel/ }));
+    expect(input).toHaveValue(10);
+    expect(mockSetBackupConfig).not.toHaveBeenCalled();
+    lower();
+    fireEvent.click(await screen.findByRole('button', { name: /max_backup_count_confirm$/ }));
+    await waitFor(() => expect(mockSetBackupConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ maxBackupCount: 3 }),
+    ));
   });
 
   it('sets maxBackupCount to null when input is cleared', async () => {
@@ -473,6 +546,7 @@ describe('DataGovernanceDashboard max backup count', () => {
     // 清空输入框表示无限制
     await act(async () => {
       fireEvent.change(input, { target: { value: '' } });
+      fireEvent.blur(input);
     });
 
     await waitFor(() => {

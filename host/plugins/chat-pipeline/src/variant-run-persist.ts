@@ -22,11 +22,13 @@ export function saveMultiVariantResults(deps: PersistDeps, sessionId: string, us
   const now = Date.now();
   try {
     deps.connection().transaction(tx => {
-      const user = owner.buildUserMessage({ id: userMessageId, sessionId, content: userContent, attachments: [],
-        contextSnapshot: snapshot, canonicalContent: canonical, executionSnapshot: null, timestamp: now });
-      if (options.userMessageOrigin != null) { user.message._meta ??= {}; user.message._meta.inboundOrigin = structuredClone(options.userMessageOrigin); }
-      owner.createMessageWithConn(tx, user.message);
-      owner.createBlockWithConn(tx, user.block);
+      if (!options.skipUserMessageSave) {
+        const user = owner.buildUserMessage({ id: userMessageId, sessionId, content: userContent, attachments: [],
+          contextSnapshot: snapshot, canonicalContent: canonical, executionSnapshot: null, timestamp: now });
+        if (options.userMessageOrigin != null) { user.message._meta ??= {}; user.message._meta.inboundOrigin = structuredClone(options.userMessageOrigin); }
+        owner.createMessageWithConn(tx, user.message);
+        owner.createBlockWithConn(tx, user.block);
+      }
       const ids: string[] = [];
       const pending: PersistenceBlock[] = [];
       let index = 0;
@@ -67,7 +69,23 @@ export function saveMultiVariantResults(deps: PersistDeps, sessionId: string, us
         ...(snapshot === null ? {} : { contextSnapshot: snapshot }),
         ...(runtime === null ? {} : { skillRuntimeBefore: runtime, skillRuntimeAfter: runtime }) },
         activeVariantId: active, variants, sharedContext: structuredClone(shared) };
-      owner.createMessageWithConn(tx, assistant);
+      if (options.targetVariantId) {
+        const existing = owner.getMessageWithConn(tx, assistantMessageId);
+        if (!existing) throw new ChatV2Error('MessageNotFound', assistantMessageId);
+        // Keep older versions and their blocks. Only replace this retry's reservation.
+        const prior = existing.variants?.filter(v => v.id !== options.targetVariantId) ?? [];
+        const selected = prior.find(v => v.id === existing.activeVariantId);
+        owner.updateMessageWithConn(tx, {
+          ...assistant,
+          timestamp: existing.timestamp,
+          _meta: { ...existing._meta, ...assistant._meta },
+          variants: [...prior, ...variants],
+          activeVariantId: selected?.id ?? active,
+          blockIds: selected?.blockIds ?? ids,
+        });
+      } else {
+        owner.createMessageWithConn(tx, assistant);
+      }
       if (snapshot !== null && ((snapshot.userRefs?.length ?? 0) + (snapshot.retrievalRefs?.length ?? 0)) > 0) {
         deps.incrementResourceRefsWithinSave([...(snapshot.userRefs ?? []), ...(snapshot.retrievalRefs ?? [])].map(ref => ref.resourceId));
       }

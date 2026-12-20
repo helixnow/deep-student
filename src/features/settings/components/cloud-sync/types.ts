@@ -15,6 +15,7 @@ export type RepoCheckProblemKind =
   | 'plaintextInEncryptedRepo'
   | 'encryptedWithoutMarker'
   | 'orphanObject'
+  | 'unlistedBackup'
   | 'tempLeftover'
   | 'corruptManifest'
   | 'conflictingManifestEntry'
@@ -26,6 +27,17 @@ export interface RepoCheckProblem {
   objectKey?: string;
   versionId?: string;
   detail: string;
+}
+
+export type RecoverableBackup = RepoCheckProblem & {
+  kind: 'orphanObject' | 'unlistedBackup';
+  versionId: string;
+  objectKey: string;
+};
+
+export function isRecoverableBackup(problem: RepoCheckProblem): problem is RecoverableBackup {
+  return (problem.kind === 'orphanObject' || problem.kind === 'unlistedBackup')
+    && !!problem.versionId && !!problem.objectKey;
 }
 
 /** 巡检报告（与后端 `RepoCheckReport` 对齐） */
@@ -75,6 +87,7 @@ export interface SyncOpProgress {
   bytesTotal: number;
   isTransferring: boolean; // 是否处于文件传输阶段（有字节进度）
   error: string | null; // 阶段失败时的错误文本
+  retryable?: boolean;
 }
 
 export const CONFIG_STORAGE_KEY = cloudApi.CLOUD_STORAGE_CONFIG_V2_STORAGE_KEY;

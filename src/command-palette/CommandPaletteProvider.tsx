@@ -19,6 +19,10 @@ import React, {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { emit } from '@tauri-apps/api/event';
+import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
+import { MENU_COMMAND_PALETTE_EVENT, menuAccelerator } from '@/menu';
 import type { CurrentView } from '@/types/navigation';
 import {
   getWorkbenchHostBridge,
@@ -31,7 +35,7 @@ import {
 import type { CommandView, DependencyResolver, Command } from './registry/types';
 import { commandRegistry } from './registry/commandRegistry';
 import { shortcutManager } from './registry/shortcutManager';
-import { normalizeShortcut, buildShortcutString } from './registry/shortcutUtils';
+import { normalizeShortcut, buildShortcutString, isPaletteShortcutBlocked } from './registry/shortcutUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 
@@ -124,6 +128,8 @@ export function CommandPaletteProvider({
     setSessionSearchOnly(false);
     setIsOpen(true);
   }, [workbenchActive]);
+  useEventRegistry([{ target: 'window', type: MENU_COMMAND_PALETTE_EVENT, listener: open }], [open]);
+
   const openSessionSearch = useCallback(() => {
     if (workbenchActive) {
       if (getWorkbenchHostBridge()) {
@@ -285,6 +291,18 @@ export function CommandPaletteProvider({
     return () => { unsub1(); unsub2(); };
   }, []);
 
+  useEffect(() => {
+    if (readShellPlatform()?.os !== 'macos') return;
+    const accelerators = {
+      command_palette: menuAccelerator(shortcutManager.getShortcut('global.command-palette')),
+      preferences: menuAccelerator(shortcutManager.getShortcut('nav.goto.settings')),
+      new_session: menuAccelerator(shortcutManager.getShortcut('chat.new-session')),
+      toggle_sidebar: menuAccelerator(shortcutManager.getShortcut('chat.toggle-sidebar')),
+    };
+    void emit('menu://configure', { accelerators })
+      .catch((error) => console.warn('[menu-bridge] shortcut sync failed', error));
+  }, [indexVersion]);
+
   /**
    * 缓存索引：normalizedShortcut → Command[]
    *
@@ -395,7 +413,7 @@ export function CommandPaletteProvider({
         !e.altKey &&
         !shortcutManager.hasCustomShortcut('global.command-palette')
       ) {
-        if (isInRichEditor) return;
+        if (isInRichEditor || isPaletteShortcutBlocked(e)) return;
         e.__dsCommandPaletteHandled = true;
         e.preventDefault();
         e.stopPropagation();
@@ -423,6 +441,7 @@ export function CommandPaletteProvider({
         const matchedCommand = resolveShortcut(normalized, activeCommandView, activeDeps);
 
         if (matchedCommand) {
+          if (matchedCommand.id === 'global.command-palette' && isPaletteShortcutBlocked(e)) return;
           e.preventDefault();
           if (matchedCommand.id === 'global.command-palette') {
             e.__dsCommandPaletteHandled = true;

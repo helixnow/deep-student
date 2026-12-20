@@ -1,4 +1,6 @@
 import React from 'react';
+import { registerNoteEditor, unregisterNoteEditor } from '@/shared/notes/noteEditorRegistry';
+import type { CrepeEditorApi } from '@/components/crepe/types';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppWindowProps } from '../../../core/types';
@@ -93,22 +95,30 @@ vi.mock('@/dstu', () => ({
   updatedAtToVersionToken: (ms: number) => new Date(ms).toISOString(),
 }));
 
+const discardNoteDraft = vi.fn(() => true);
+const resumeNoteDraft = vi.fn();
+
 vi.mock('@/features/learning-hub/apps/UnifiedAppPanel', () => ({
   default: function MockUnifiedAppPanel(props: Record<string, unknown>) {
     panelProps.push(props);
     const id = String(props.resourceId);
     React.useEffect(() => {
       panelMountCounts[id] = (panelMountCounts[id] ?? 0) + 1;
-    }, [id]);
+      const editor = {
+        prepareToClose: () => ({ discard: discardNoteDraft, resume: resumeNoteDraft }),
+      } as CrepeEditorApi;
+      registerNoteEditor(id, editor, props.hostWindowId as string);
+      return () => unregisterNoteEditor(id, editor, props.hostWindowId as string);
+    }, [id, props.hostWindowId]);
     return <div data-testid={`note-editor-${id}`} />;
   },
 }));
 
 vi.mock('@/features/mindmap/MindMapContentView', () => ({
-  MindMapContentView: (props: Record<string, unknown>) => {
+  MindMapContentView: React.forwardRef((props: Record<string, unknown>, _ref) => {
     mindmapProps.push(props);
     return <div data-testid={`mindmap-editor-${String(props.resourceId)}`} />;
-  },
+  }),
 }));
 
 import { dstu } from '@/dstu';
@@ -131,6 +141,7 @@ import {
 import {
   clearPendingNotesFindQueriesForTests,
   consumeNotesFindQuery,
+  consumeNotesFindRequest,
 } from '@/events/notesFindQuery';
 
 function props(overrides: Partial<AppWindowProps> = {}): AppWindowProps {
@@ -531,6 +542,23 @@ describe('NotesWorkspaceApp', () => {
     });
   });
 
+  it('returns focus to the originating tab on Escape inside a menu repositioned at the viewport edge', async () => {
+    await openThreeWorkspaceTabs();
+    const tab = screen.getByRole('tab', { name: '课堂笔记' });
+    vi.spyOn(tab, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(window.innerWidth - 2, window.innerHeight - 32, 80, 30),
+    );
+    tab.focus();
+    fireEvent.keyDown(tab, { key: 'F10', shiftKey: true });
+    const menu = await screen.findByRole('menu');
+    const pin = within(menu).getAllByRole('menuitemcheckbox')[0];
+    await waitFor(() => expect(pin).toHaveFocus());
+    expect(parseFloat(menu.style.left)).toBeLessThan(window.innerWidth - 2);
+    fireEvent.keyDown(pin, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    expect(tab).toHaveFocus();
+  });
+
   it('stops closing other tabs when the first dirty-tab confirmation is cancelled', async () => {
     const requestConfirmation = vi.fn(async () => false);
     const unregisterConfirmation = registerContentCloseConfirmationHandler(requestConfirmation);
@@ -571,6 +599,8 @@ describe('NotesWorkspaceApp', () => {
   });
 
   it('guards dirty tabs through the Workbench confirmation layer and maps Cmd+W to the active tab', async () => {
+    discardNoteDraft.mockClear();
+    resumeNoteDraft.mockClear();
     let allowClose = false;
     const requestConfirmation = vi.fn(async () => allowClose);
     const unregisterConfirmation = registerContentCloseConfirmationHandler(requestConfirmation);
@@ -585,10 +615,13 @@ describe('NotesWorkspaceApp', () => {
       expect(nativeConfirm).not.toHaveBeenCalled();
       expect(screen.getByRole('tab', { name: /未命名笔记|课堂笔记/ })).toBeInTheDocument();
 
+      expect(resumeNoteDraft).toHaveBeenCalledOnce();
+      expect(discardNoteDraft).not.toHaveBeenCalled();
       allowClose = true;
       fireEvent.keyDown(window, { key: 'w', metaKey: true });
       await waitFor(() => {
         expect(requestConfirmation).toHaveBeenCalledTimes(2);
+        expect(discardNoteDraft).toHaveBeenCalledOnce();
         expect(screen.queryByRole('tab', { name: /未命名笔记|课堂笔记/ })).toBeNull();
       });
     } finally {
@@ -853,7 +886,10 @@ describe('NotesWorkspaceApp', () => {
     const resource = await screen.findByRole('treeitem', { name: /课堂笔记/ });
 
     fireEvent.contextMenu(resource);
-    fireEvent.click(screen.getByRole('menuitem', { name: /新建文件夹|New folder/ }));
+    const create = screen.getByRole('menuitem', { name: /^(新建|Create)$/ });
+    fireEvent.click(create);
+    expect(create).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(await screen.findByRole('menuitem', { name: /新建文件夹|New folder/ }));
     const input = await screen.findByRole('textbox', { name: /新建文件夹|New folder/ });
     await act(async () => {
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
@@ -877,6 +913,30 @@ describe('NotesWorkspaceApp', () => {
     });
 
     await waitFor(() => expect(createEmpty).toHaveBeenCalledWith({ type: 'note', folderId: undefined }));
+  });
+
+  it('moves tree selection from the previous note on creation and tab changes, allowing explicit multi-selection', async () => {
+    const { createEmpty } = await import('@/dstu');
+    vi.mocked(createEmpty).mockResolvedValueOnce({ ok: true, value: extraNotes[0] } as never);
+    render(<NotesWorkspaceApp {...props()} />);
+    const first = await screen.findByRole('treeitem', { name: /课堂笔记/ });
+    fireEvent.click(first);
+    await screen.findByTestId('note-editor-note_1');
+    expect(first).toHaveAttribute('aria-selected', 'true');
+
+    mockLibraryWithThreeNotes();
+    dispatchWorkspaceCommand('create-note');
+    await screen.findByTestId('note-editor-note_2');
+    const second = await screen.findByRole('treeitem', { name: /第二笔记/ });
+    expect(second).toHaveAttribute('aria-selected', 'true');
+    expect(first).toHaveAttribute('aria-selected', 'false');
+
+    fireEvent.click(screen.getByRole('tab', { name: '课堂笔记' }));
+    expect(first).toHaveAttribute('aria-selected', 'true');
+    expect(second).toHaveAttribute('aria-selected', 'false');
+    fireEvent.click(second, { ctrlKey: true });
+    expect(first).toHaveAttribute('aria-selected', 'true');
+    expect(second).toHaveAttribute('aria-selected', 'true');
   });
 
   it('creates a note in the active note parent folder', async () => {
@@ -973,6 +1033,23 @@ describe('NotesWorkspaceApp', () => {
     await waitFor(() => {
       expect(consumeNotesFindQuery('note_1')).toBe('内容');
     });
+  });
+
+  it('delivers a specific preview match to a cold note mount without raising its keyboard', async () => {
+    search.mockResolvedValue({ ok: true, value: [nodes[0]] });
+    getContent.mockResolvedValue({ ok: true, value: '第一段内容\n第二段内容待复习' });
+    render(<NotesWorkspaceApp {...props()} />);
+    await screen.findByText('课堂笔记');
+    dispatchWorkspaceCommand('search-content');
+    const dialog = await screen.findByRole('region', { name: /Search notes|搜索笔记/ });
+    fireEvent.change(within(dialog).getByRole('combobox'), { target: { value: '内容' } });
+    fireEvent.click(await within(dialog).findByRole('button', { name: /Show matches in this note|展开本篇匹配/ }));
+    fireEvent.click(await within(dialog).findByRole('button', { name: /第二段.*待复习/ }));
+    await screen.findByTestId('note-editor-note_1');
+    await waitFor(() => expect(consumeNotesFindRequest('note_1')).toEqual({
+      noteId: 'note_1', query: '内容', readFirst: true,
+      match: { index: 1, before: '第二段', after: '待复习' },
+    }));
   });
 
   it('toggles the backlinks panel from a workspace command', async () => {

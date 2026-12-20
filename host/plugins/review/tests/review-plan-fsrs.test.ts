@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppError, CommandError } from '../../../platform/errors/api.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
+import { QuestionRepo } from '../../vfs-repos/repository/questions.ts'; // boundary-allow cross-plugin-impl: verify question and plan revisions in SQLite
 import { ReviewPlanRepo } from '../../vfs-repos/repository/review-plans.ts'; // boundary-allow cross-plugin-impl: exercise the SQLite repository in review and sync integration
 import type { ReviewPlan } from '../../vfs-repos/api.ts';
 import { localDateKey } from '../src/local-date.ts';
@@ -122,6 +123,35 @@ describe('ReviewPlanService with the real repository', () => {
     return { db, repo, service, storage };
   }
 
+  it('rejects stale ratings before writing the plan, history or a new question status', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    const { db, repo } = setup();
+    const questions = new QuestionRepo();
+    const service = new ReviewPlanService(db, { questions, reviewPlans: repo });
+    const plan = service.createReviewPlan('q1', 'e1');
+    const original = questions.getQuestion(db, 'q1')!;
+    db.run("UPDATE questions SET content = '2 + 3 = ?', updated_at = '2026-01-02T00:00:00+00:00' WHERE id = 'q1'");
+    const edited = questions.getQuestion(db, 'q1')!;
+    const rate = (expectedPlan: string, expectedQuestion: string) =>
+      service.processReviewWithExpected(plan.id, 0, '4', 2, expectedPlan, expectedQuestion);
+    expect(() => rate(plan.updated_at, original.updated_at)).toThrow(/REVIEW_CONFLICT/);
+    expect(service.getPlan(plan.id)).toEqual(plan);
+    expect(service.getReviewHistory(plan.id, null)).toEqual([]);
+    expect(questions.getQuestion(db, 'q1')).toEqual(edited);
+
+    vi.setSystemTime(NOW + 5000);
+    const saved = rate(plan.updated_at, edited.updated_at);
+    const revision = questions.getQuestion(db, 'q1')!.updated_at;
+    expect(saved.question_updated_at).toBe(revision);
+    expect(saved.plan.rating_previews).toBeDefined();
+    expect(saved.plan.rating_previews).toEqual(service.attachPlanPreviews(service.getPlan(plan.id))?.rating_previews);
+    expect(() => rate(plan.updated_at, revision)).toThrow(/REVIEW_CONFLICT/);
+    db.run("UPDATE questions SET deleted_at = '2026-01-03T00:00:00+00:00' WHERE id = 'q1'");
+    expect(() => rate(saved.plan.updated_at, revision)).toThrow(/REVIEW_CONFLICT/);
+    expect(service.getReviewHistory(plan.id, null)).toEqual([saved.history]);
+  });
+
   function syncFixture() {
     vi.useFakeTimers({ toFake: ['Date'] });
     let time = NOW;
@@ -163,11 +193,14 @@ describe('ReviewPlanService with the real repository', () => {
     expect(service.getDueReviews('e1', localDateKey()).total).toBe(0);
     expect(service.getDueReviews('e1', localDateKey(new Date(NOW + DAY))).total).toBe(1);
     expect(service.getReviewStats('e1').due_today).toBe(0);
+    expect(service.getReviewStats('e1').next_refresh_in_ms).toBe(60_000);
     vi.setSystemTime(NOW + 59_999);
+    expect(service.getReviewStats('e1').next_refresh_in_ms).toBe(1);
     expect(service.getDueReviews('e1', null).plans).toEqual([]);
     vi.setSystemTime(NOW + 60_000);
     expect(service.getDueReviewsWithFilter({ exam_id: 'e1' }).plans.map(item => item.id)).toEqual([created.id]);
     expect(service.getReviewStats('e1').due_today).toBe(1);
+    expect(service.getReviewStats('e1').next_refresh_in_ms).toBe(new Date(NOW).setHours(24, 0, 0, 0) - NOW - 60_000);
 
     const easy = service.processReview(created.id, 5, null, null);
     expect(easy.passed).toBe(true);

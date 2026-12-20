@@ -138,7 +138,12 @@ describe('Stage 5 CloudStorage, DevicePairing & ACL Sanitization UI', () => {
     render(<CloudStorageSection />);
 
     const endpointInput = await screen.findByPlaceholderText('cloudStorage:webdav.endpointPlaceholder');
+    await waitFor(() => expect(endpointInput).toHaveValue('https://saved.example.com/dav'));
     fireEvent.change(endpointInput, { target: { value: 'https://draft.example.com/dav' } });
+    expect(screen.getByTestId('cloud-config-disabled-reasons')).toHaveTextContent('cloudStorage:errors.credentialTargetChanged');
+    expect(screen.getByRole('button', { name: 'cloudStorage:actions.save' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'cloudStorage:actions.testConnection' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('cloudStorage:webdav.password'), { target: { value: 'new-key' } });
     fireEvent.click(screen.getByRole('button', { name: 'cloudStorage:actions.testConnection' }));
 
     await waitFor(() => {

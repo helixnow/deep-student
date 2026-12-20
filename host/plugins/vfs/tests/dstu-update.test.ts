@@ -75,6 +75,22 @@ describe('dstu_update', { timeout: 30_000 }, () => {
     return { resourceId, updatedAt };
   }
 
+  it('checks current memory membership on append without preventing ordinary note edits', async () => {
+    const folder = await createFolder('我的记忆');
+    const note = await create({
+      type: 'note', name: '复习提纲', content: '原稿', metadata: { folderId: folder.id },
+    });
+    const path = `/${note.id}`;
+    const previous = await update({ path, resourceType: 'note', content: '第一次追加', appendToNote: true });
+    conn.run("INSERT OR REPLACE INTO memory_config (key, value) VALUES ('memory_root_folder_id', ?1)", [folder.id]);
+    await expect(update({
+      path, resourceType: 'note', content: '不应写入', appendToNote: true, expectedUpdatedAtMs: previous.updatedAt,
+    })).rejects.toThrow('notes.append_target_unavailable');
+    expect(conn.pluck<string>('SELECT data FROM resources WHERE id = ?1', [previous.resourceId!])).toBe('第一次追加');
+    const edited = await update({ path, resourceType: 'note', content: '编辑记忆条目' });
+    expect(conn.pluck<string>('SELECT data FROM resources WHERE id = ?1', [edited.resourceId!])).toBe('编辑记忆条目');
+  });
+
   it('updates note content, replaces the superseded resource and emits an update event', async () => {
     const folder = await createFolder('数学');
     const note = await create({

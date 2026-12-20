@@ -150,6 +150,11 @@ export interface AnkiBlockUiState {
   editDraft: AnkiCardEditDraft | null;
   /** 用户为本块选择的牌组名（保存/导出/同步共用） */
   deckName?: string;
+  /** 共享窗口结束后只缓存用户修改，不复制窗口内容。 */
+  desktopDraft?: {
+    format: 'basic' | 'cloze';
+    edits: Record<number, { selected?: boolean; question?: string; cloze?: string; answer?: string }>;
+  };
 }
 
 const DEFAULT_STATE: AnkiBlockUiState = {

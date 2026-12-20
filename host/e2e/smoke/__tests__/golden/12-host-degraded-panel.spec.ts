@@ -12,7 +12,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launchApp, newRoot, repoRoot, type LaunchedApp } from '../support/app.ts';
 import { passFirstRun, waitForBridge } from '../support/onboarding.ts';
-import { dispatchWindowEvent, openDockApp } from '../support/renderer.ts';
+import { dispatchWindowEvent, openDockApp, revealDock } from '../support/renderer.ts';
 
 /** Thrown by `__fixtures__/degraded-anki-plugin.ts`. */
 const DEGRADED_ANKI_REASON = 'W12 smoke: dstu.anki apply failed on purpose';
@@ -52,6 +52,7 @@ test.describe.serial('⑫ degraded Host plugin → FeatureUnavailablePanel (FE-A
     expect(degraded.map((d) => d.id)).not.toContain('dstu.notes');
     expect(await app.invoke('get_anki_stats', {})).toMatchObject({ kind: 'error' });
     expect(app.mainLog()).not.toMatch(/falling back to the official profile/);
+    await revealDock(app.page);
     await expect(app.page.getByTestId('wb-dock')).toBeVisible();
   });
 

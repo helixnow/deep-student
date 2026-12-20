@@ -67,6 +67,39 @@ describe('PDF page references by conversation', () => {
     expect(main.result.current.getSelectedPagesContext?.()?.text).toContain('Page two in the main draft');
   });
 
+  it('carries the pages and extracted text across a layout remount of the same chat store', async () => {
+    const owner = {};
+    const target = { targetSessionId: 'responsive', sourceId: 'book', selectionId: 'selection-a' };
+    const desktop = renderHook(() => usePdfPageRefs('responsive', owner));
+    act(() => {
+      select(target, [1, 5]);
+      deliverText(target, 5, 'Extracted on desktop');
+    });
+    desktop.unmount();
+    const mobile = renderHook(() => usePdfPageRefs('responsive', owner));
+    await act(async () => {});
+    expect(mobile.result.current.pageRefs?.pages).toEqual([1, 5]);
+    expect(mobile.result.current.buildRefTags()).toBe('[PDF@book:1][PDF@book:5]');
+    expect(mobile.result.current.getSelectedPagesContext?.()?.text).toContain('Extracted on desktop');
+    act(() => deliverText(target, 1, 'Extracted after resize'));
+    expect(mobile.result.current.getSelectedPagesContext?.()?.text).toContain('Extracted after resize');
+    mobile.unmount();
+    await act(async () => {});
+    const reopened = renderHook(() => usePdfPageRefs('responsive', owner));
+    expect(reopened.result.current.hasPageRefs).toBe(false);
+  });
+
+  it('does not transfer a draft to a different store or conversation', () => {
+    const owner = {};
+    const first = renderHook(() => usePdfPageRefs('first', owner));
+    act(() => select({ targetSessionId: 'first', sourceId: 'file', selectionId: 'selection-1' }, [1]));
+    first.unmount();
+    const other = renderHook(() => usePdfPageRefs('first', {}));
+    expect(other.result.current.hasPageRefs).toBe(false);
+    const switched = renderHook(() => usePdfPageRefs('second', owner));
+    expect(switched.result.current.hasPageRefs).toBe(false);
+  });
+
   it('drops a previous conversation selection on session change and ignores extraction after clearing', () => {
     const composer = renderHook(({ id }) => usePdfPageRefs(id), { initialProps: { id: 'old' } });
     const target = { targetSessionId: 'old', sourceId: 'file_notes', selectionId: 'first' };

@@ -103,6 +103,22 @@ describe('question table-owner write entries', { timeout: 120_000 }, () => {
     expect(repo().getQuestion(db, question.id)).toMatchObject({ is_correct: null, correct_count: 0 });
   });
 
+  it('keeps an already removed question and its submissions together on an exam reset', () => {
+    insertExam('exam-subset');
+    const removed = pendingQuestion('exam-subset', 'hidden');
+    const active = pendingQuestion('exam-subset', 'visible');
+    const hiddenAnswer = pendingSubmission(removed.id, 'retained');
+    pendingSubmission(active.id, 'reset');
+    repo().deleteQuestion(db, removed.id);
+    const before = db.get('SELECT * FROM questions WHERE id=?1', [removed.id]);
+    const stats = db.transaction(tx => repo().resetExamProgress(tx, 'exam-subset', '2026-11-05T00:00:00Z'));
+    expect(stats).toMatchObject({ total_count: 1, total_attempts: 0 });
+    expect(db.get('SELECT * FROM questions WHERE id=?1', [removed.id])).toEqual(before);
+    expect(db.all('SELECT id,question_id,user_answer FROM answer_submissions')).toEqual([
+      { id: hiddenAnswer, question_id: removed.id, user_answer: 'retained' },
+    ]);
+  });
+
   it('reset_exam_progress clears progress and submissions, then refreshes stats', () => {
     insertExam('exam-reset');
     const first = pendingQuestion('exam-reset', 'first');
@@ -131,6 +147,25 @@ describe('question table-owner write entries', { timeout: 120_000 }, () => {
     expect(db.pluck<number>('SELECT COUNT(*) FROM answer_submissions WHERE question_id=?1', [first.id])).toBe(0);
     expect(repo().getQuestion(db, second.id)).toMatchObject({ status: 'in_progress', attempt_count: 1 });
     expect(() => repo().resetQuestionProgress(db, 'missing', '2026-11-04T00:00:00Z')).toThrow('missing: not found');
+  });
+
+  it('ignores a legacy rolled-back answer and only releases its request when reused', () => {
+    insertExam('old-rollback');
+    const q = pendingQuestion('old-rollback');
+    const retired = repo().insertSubmission(db, q.id, 'old', true, 'manual', 'reset');
+    const other = repo().insertSubmission(db, q.id, 'other', true, 'manual', 'other');
+    db.run("UPDATE answer_submissions SET deleted_at='2026-11-04T12:10:00Z',submitted_at='2026-11-04T12:00:00Z'");
+    const day = db.pluck<string>("SELECT DATE('2026-11-04T12:00:00Z','localtime')")!;
+    expect(repo().getSubmissionById(db, retired)).toBeNull();
+    expect(repo().getSubmissionByClientRequest(db, q.id, 'reset')).toBeNull();
+    expect(repo().getSubmissionsWithSnapshots(db, q.id, 1)).toEqual([]);
+    expect(repo().dailyProgressRows(db, 'old-rollback', day)).toEqual({ ids: [], correct: 0 });
+    expect(() => repo().applySubmissionVerdict(db, q.id, retired, false, 'manual', '2026-11-04T12:20:00Z')).toThrow();
+    const next = pendingSubmission(q.id, 'new', 'reset');
+    expect(next).not.toBe(retired);
+    expect(repo().getSubmissions(db, q.id, 5)).toEqual([expect.objectContaining({ id: next, user_answer: 'new' })]);
+    expect(repo().insertSubmission(db, q.id, 'duplicate', false, 'manual', 'reset')).toBe(next);
+    expect(db.pluck('SELECT id FROM answer_submissions WHERE deleted_at IS NOT NULL')).toBe(other);
   });
 
   it('daily_progress_rows reads submission facts without duplicating legacy last_attempt rows', () => {

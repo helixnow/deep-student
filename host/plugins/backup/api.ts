@@ -27,6 +27,8 @@ export interface BackupJobParams {
   include_assets: boolean;
   asset_types?: string[];
   zip_path?: string;
+  /** Only an import handed off by this host owns the source after resume. */
+  cloud_transfer?: boolean;
   backup_id?: string;
   output_path?: string;
   compression_level?: number;
@@ -76,6 +78,8 @@ export interface BackupJobManager {
   createJob(kind: BackupJobKind): BackupJobContext;
   createJobWithId(id: string, kind: BackupJobKind): BackupJobContext;
   requestCancel(id: string): boolean;
+  /** Refuse later cancellations once an atomic publication starts. */
+  beginCommit(id: string): boolean;
   listJobs(): BackupJobSummary[];
   getJob(id: string): BackupJobSummary | null;
   persistJob(id: string): void;
@@ -176,7 +180,7 @@ export interface BackupService {
     includeAssets?: boolean | null; assetTypes?: string[] | null;
   }): BackupJobStartResponse;
   /** `hydrate_cloud_config` (cloud_credentials.rs:127): SSOT shape + secure-store secrets. */
-  hydrateCloudConfig(config: RuntimeCloudStorageConfig): Promise<void>;
+  hydrateCloudConfig(config: RuntimeCloudStorageConfig, expectedGeneration?: bigint): Promise<void>;
   /** `BackupManager::cleanup_old_backups`：保留最新 keepCount 个完整快照，返回被删除的备份 ID。 */
   cleanupOldBackups(keepCount: number): Promise<string[]>;
   /**
@@ -250,3 +254,7 @@ export type SyncGovernance = Pick<BackupService, 'hydrateCloudConfig' | 'acquire
 export function syncGovernance(ctx: Context): SyncGovernance {
   return (ctx.reflect?.get('mobileSyncGovernance', false) as SyncGovernance | undefined) ?? ctx.backup;
 }
+
+// Shared by archive verification and sync's active attachment selection.
+export { collectNoteAssetPaths } from './repository/vfs-attachments.ts';
+export { collectBlobField, matchesInlineImage, VFS_BLOB_FIELDS } from './repository/blob-fields.ts';

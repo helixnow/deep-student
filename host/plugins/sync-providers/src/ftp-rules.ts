@@ -4,6 +4,7 @@
  */
 
 import { MEMORY_GET_BUDGET_EXCEEDED } from './traits.ts';
+import { CloudStorageError } from './errors.ts';
 
 const RETRY_ATTEMPTS = 3;
 
@@ -102,7 +103,7 @@ export async function withRetry<T>(operation: () => Promise<T>): Promise<T> {
     try {
       return await operation();
     } catch (error) {
-      if (isBudgetExceededError(error)) throw error;
+      if (isBudgetExceededError(error) || (error instanceof CloudStorageError && error.value.error_type === 'Validation')) throw error;
       lastError = error;
       if (attempt === RETRY_ATTEMPTS - 1) break;
     }

@@ -146,6 +146,7 @@ beforeEach(() => {
   mockLanguage.current = 'zh-CN';
   act(() => { useSystemStatusStore.getState().exitMaintenanceMode(); });
   mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'data_governance_list_unsynced_items') return { recordRootState: 'populated', items: [] };
     if (cmd === 'data_governance_create_pairing_code') {
       return mockCreatePairingCode(args);
     }
@@ -208,6 +209,14 @@ describe('Stage 5 R2-C regressions', () => {
     });
     expect(mockCloudApi.testConnectionDraft).not.toHaveBeenCalled();
 
+    fireEvent.change(rootInput, { target: { value: 'another-folder' } });
+    fireEvent.click(screen.getByRole('button', { name: 'cloudStorage:actions.testConnection' }));
+    await waitFor(() => expect(mockCloudApi.testConnectionDraft).toHaveBeenCalledWith(
+      expect.objectContaining({ root: 'another-folder' }),
+      expect.objectContaining({ webdavPassword: undefined }),
+      expect.objectContaining({ useStoredProviderCredential: true }),
+    ));
+    expect(mockCloudApi.publishCloudConfig).not.toHaveBeenCalled();
     // Clearing username shows inline disabled reason explaining why Save/Test are disabled
     const userInput = screen.getByPlaceholderText('cloudStorage:webdav.usernamePlaceholder');
     fireEvent.change(userInput, { target: { value: '' } });
@@ -286,6 +295,7 @@ describe('Stage 5 R2-C regressions', () => {
     }));
     const onRunSync = vi.fn(async () => true);
 
+    mockCloudApi.resolveCloudStorageConfig.mockResolvedValue({ provider: 'webdav', root: 'notes', webdav: { endpoint: 'https://dav.test/root', username: 'u' } } as never);
     render(<DevicePairingSection cloudConfigured={true} onRunSync={onRunSync} />);
     const pinInput = await screen.findByPlaceholderText(/6 位|sync:pairing\.pinPlaceholder/);
     fireEvent.change(pinInput, { target: { value: '111111' } });
@@ -298,9 +308,10 @@ describe('Stage 5 R2-C regressions', () => {
     expect(usedPin).toMatch(/^\d{6}$/);
     expect((pinInput as HTMLInputElement).value).toBe(usedPin);
 
-    fireEvent.click(screen.getByRole('button', { name: '生成并立即推送本机最新快照' }));
+    fireEvent.click(screen.getByRole('button', { name: '先同步再生成配对码' }));
+    fireEvent.click(await screen.findByRole('button', { name: '确认同步并生成' }));
     await waitFor(() => {
-      expect(onRunSync).toHaveBeenCalledWith('upload');
+      expect(onRunSync).toHaveBeenCalledWith('bidirectional', expect.objectContaining({ root: 'notes' }));
       expect(mockCreatePairingCode).toHaveBeenCalledTimes(2);
     });
 

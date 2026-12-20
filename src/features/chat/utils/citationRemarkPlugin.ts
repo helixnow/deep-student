@@ -468,15 +468,17 @@ export const CITATION_PLACEHOLDER_STYLES = `
 .pdf-ref-badge-placeholder {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-height: 24px;
   gap: 0.2rem;
   padding: 0.1rem 0.45rem;
   margin: 0 0.15rem;
-  font-size: 0.7rem;
+  font-size: max(12px, 0.8rem);
   font-weight: 500;
   letter-spacing: 0.01em;
   border-radius: 0.375rem;
   background: linear-gradient(135deg, hsl(210 85% 55% / 0.1), hsl(225 80% 60% / 0.1));
-  color: hsl(215 80% 50%);
+  color: hsl(215 80% 39%);
   border: 1px solid hsl(215 80% 55% / 0.2);
   cursor: pointer;
   transition: all 0.2s ease;
@@ -484,6 +486,23 @@ export const CITATION_PLACEHOLDER_STYLES = `
   text-decoration: none;
   line-height: 1.4;
   white-space: nowrap;
+}
+
+.pdf-ref-badge-placeholder:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .pdf-ref-badge-placeholder {
+    min-height: var(--touch-target-size);
+    min-width: var(--touch-target-size);
+  }
+
+  /* 窄屏保留完整页码与触控高度，给相邻正文、中文句末标点留出空间。 */
+  .pdf-ref-badge-placeholder svg {
+    display: none;
+  }
 }
 
 .pdf-ref-badge-placeholder:hover {

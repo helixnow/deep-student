@@ -229,7 +229,7 @@ export function PluginDetail({
       {settings ? <Section title={t('manager.settings')} testId="plugin-detail-settings">{settings}</Section> : null}
 
       {/* A workshop plugin: what it stores and a way to clear it (its data stays when it is uninstalled or rolled back). */}
-      {work ? <Section title={t('workshop.dataLabel')} testId="plugin-detail-data-section"><PluginDataSection pluginId={plugin.id} name={name} /></Section> : null}
+      {work ? <Section title={t('workshop.dataLabel')} testId="plugin-detail-data-section"><PluginDataSection key={plugin.id} pluginId={plugin.id} name={name} /></Section> : null}
 
       <Section title={t('manager.version')} testId="plugin-detail-version">
         <p className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm">

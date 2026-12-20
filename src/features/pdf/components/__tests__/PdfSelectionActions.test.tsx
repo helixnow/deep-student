@@ -490,6 +490,16 @@ describe('academic paper reading upgrades (reflow, lenses, pin-to-annotation, sh
     expect(popover.textContent).toContain('Self-attention mechanism');
   });
 
+  it('keeps study actions visible without a desktop drag handle in the phone layout', () => {
+    const view = renderActions({ isMobileLike: true, interopResourceId: 'res_pdf_1' });
+    selectTextInsidePage();
+    view.rerender(<view.Host />);
+    const toolbar = view.container.querySelector('[data-selection-toolbar]')!;
+    expect(toolbar).toHaveClass('ds-pdf__selection-grid');
+    expect(toolbar.querySelector('[draggable="true"]')).toBeNull();
+    expect(toolbar.querySelectorAll('button').length).toBeGreaterThanOrEqual(8);
+  });
+
   it('merges highlight headerSlot and draggable excerpt chip into a single SelectionToolbar popover', () => {
     selectionState = { ...selectionState, isVisible: false };
     const view = renderActions({

@@ -28,6 +28,7 @@ import {
   CheckCircle,
   Circle,
   Palette,
+  MagicWand,
   Highlighter,
   Note,
   Copy,
@@ -48,11 +49,13 @@ import {
 } from '@phosphor-icons/react';
 import {
   AppMenu,
+  AppMenuSubLevelProvider,
   AppMenuTrigger,
   AppMenuContent,
   AppMenuItem,
   AppMenuSeparator,
 } from '@/components/ui/app-menu';
+import { MindMapSubmenu } from '../../components/shared/MindMapSubmenu';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -61,6 +64,11 @@ import { useMindMapStore, useMindMapStoreApi } from '../../store';
 import type { MindMapNode } from '../../types';
 import type { MindMapKeymap } from '../../utils/mindmapPreferences';
 import { getQuickTextColors, getQuickBgColors } from '../../constants';
+import {
+  copyNodesWithSystemClipboard,
+  cutNodesWithSystemClipboard,
+  pasteNodesWithSystemClipboard,
+} from '../../hooks/mindMapClipboardActions';
 import { useMindMapDarkMode } from '../../hooks/useMindMapTheme';
 import { exportMindMapSelectionToHandoutNote } from '../../interop/handoutExport';
 import { serializeNodesToOutlineText } from '../../utils/node/outlineText';
@@ -121,13 +129,9 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
     deleteNode,
     toggleCollapse,
     setFocusedNodeId,
-    copyNodes,
-    cutNodes,
-    pasteNodes,
     toggleNodeFlashcard,
     blankBranchNodes,
   } = useOutlineStoreActions();
-  const hasClipboard = useMindMapStore((state) => !!state.clipboard);
   const mindmapId = useMindMapStore((state) => state.mindmapId);
   const mapTitle = useMindMapStore((state) => state.metadata?.title);
   const rootTitle = useMindMapStore((state) => state.document.root.text);
@@ -137,6 +141,16 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
   const isCollapsed = !!node.collapsed;
   const isFlashcard = node.isFlashcard === true;
   const shortcuts = getOutlineShortcutLabels(keymap);
+
+  const collapseItem = hasChildren && (
+    <AppMenuItem
+      icon={isCollapsed ? <CaretRight size={16} /> : <CaretDown size={16} />}
+      shortcut={isCollapsed ? shortcuts.expand : shortcuts.collapse}
+      onClick={() => toggleCollapse(node.id)}
+    >
+      {isCollapsed ? t('actions.expand') : t('actions.collapse')}
+    </AppMenuItem>
+  );
 
   const isCoarsePointer = useSharedOutlineCoarsePointer();
   const storeApi = useMindMapStoreApi();
@@ -268,7 +282,7 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
           <DotsThree size={16} />
         </DsButton>
       </AppMenuTrigger>
-      <AppMenuContent align="end" className="min-w-[196px]">
+      <AppMenuContent align="end" width="min(248px, calc(100vw - 24px))" className="mm-node-menu">
         <AppMenuItem
           icon={<Plus className="w-4 h-4" />}
           shortcut={shortcuts.addChild}
@@ -304,370 +318,358 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
         >
           {t('contextMenu.linkResource')}
         </AppMenuItem>
-        {!isRoot && (
-          <>
-            <AppMenuSeparator />
-            <AppMenuItem
-              icon={<TextIndent size={16} />}
-              shortcut={shortcuts.indent}
-              disabled={!(structureFlags & OUTLINE_STRUCTURE_FLAG.indent)}
-              onClick={() => runStructure('indent')}
-            >
-              {t('outline.indent')}
-            </AppMenuItem>
-            <AppMenuItem
-              icon={<TextOutdent size={16} />}
-              shortcut={shortcuts.outdent}
-              disabled={!(structureFlags & OUTLINE_STRUCTURE_FLAG.outdent)}
-              onClick={() => runStructure('outdent')}
-            >
-              {t('outline.outdent')}
-            </AppMenuItem>
-            <AppMenuItem
-              icon={<ArrowUp size={16} />}
-              shortcut={shortcuts.moveUp}
-              disabled={!(structureFlags & OUTLINE_STRUCTURE_FLAG.moveUp)}
-              onClick={() => runStructure('moveUp')}
-            >
-              {t('outline.moveUp')}
-            </AppMenuItem>
-            <AppMenuItem
-              icon={<ArrowDown size={16} />}
-              shortcut={shortcuts.moveDown}
-              disabled={!(structureFlags & OUTLINE_STRUCTURE_FLAG.moveDown)}
-              onClick={() => runStructure('moveDown')}
-            >
-              {t('outline.moveDown')}
-            </AppMenuItem>
-            {isCoarsePointer && canEnterSelectMode && (
+        <AppMenuSeparator />
+        <AppMenuSubLevelProvider hoverDelay={220}>
+          {!isRoot && (
+            <MindMapSubmenu icon={<TextIndent size={16} />} label={t('contextMenu.moveGroup')}>
+              {collapseItem}
               <AppMenuItem
-                icon={<ListChecks size={16} />}
-                onClick={triggerSelectMode}
+                icon={<TextIndent size={16} />}
+                shortcut={shortcuts.indent}
+                disabled={!(structureFlags & OUTLINE_STRUCTURE_FLAG.indent)}
+                onClick={() => runStructure('indent')}
               >
-                {t('outline.selectMultiple')}
+                {t('outline.indent')}
               </AppMenuItem>
-            )}
-          </>
-        )}
-        <AppMenuSeparator />
-        {isTaskNode ? (
-          <>
+              <AppMenuItem
+                icon={<TextOutdent size={16} />}
+                shortcut={shortcuts.outdent}
+                disabled={!(structureFlags & OUTLINE_STRUCTURE_FLAG.outdent)}
+                onClick={() => runStructure('outdent')}
+              >
+                {t('outline.outdent')}
+              </AppMenuItem>
+              <AppMenuItem
+                icon={<ArrowUp size={16} />}
+                shortcut={shortcuts.moveUp}
+                disabled={!(structureFlags & OUTLINE_STRUCTURE_FLAG.moveUp)}
+                onClick={() => runStructure('moveUp')}
+              >
+                {t('outline.moveUp')}
+              </AppMenuItem>
+              <AppMenuItem
+                icon={<ArrowDown size={16} />}
+                shortcut={shortcuts.moveDown}
+                disabled={!(structureFlags & OUTLINE_STRUCTURE_FLAG.moveDown)}
+                onClick={() => runStructure('moveDown')}
+              >
+                {t('outline.moveDown')}
+              </AppMenuItem>
+            </MindMapSubmenu>
+          )}
+          {!isRoot && isCoarsePointer && canEnterSelectMode && (
             <AppMenuItem
-              icon={node.completed ? <Circle size={16} /> : <CheckCircle size={16} />}
-              shortcut={shortcuts.toggleComplete}
-              onClick={() => updateNode(node.id, { completed: !node.completed })}
+              icon={<ListChecks size={16} />}
+              onClick={triggerSelectMode}
             >
-              {node.completed ? t('contextMenu.unmarkComplete') : t('contextMenu.markComplete')}
+              {t('outline.selectMultiple')}
             </AppMenuItem>
-            <AppMenuItem
-              icon={<Circle size={16} />}
-              onClick={() => updateNode(node.id, { completed: undefined })}
-            >
-              {t('mindmap:outline.removeTask', { defaultValue: '移除任务' })}
-            </AppMenuItem>
-          </>
-        ) : (
-          <AppMenuItem
-            icon={<CheckCircle size={16} />}
-            onClick={() => updateNode(node.id, { completed: false })}
-          >
-            {t('mindmap:outline.convertToTask', { defaultValue: '转为任务' })}
-          </AppMenuItem>
-        )}
+          )}
+          <MindMapSubmenu icon={<Palette size={16} />} label={t('contextMenu.textStyleGroup')}>
+            {/* 文本格式 B / I / U / S；DsButton 内建 coarse >=44px 触控命中 */}
+            <div className="mm-menu-format px-2 py-1">
+              <DsButton
+                variant="ghost"
+                size="icon"
+                className={cn(
+                  'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
+                  node.style?.fontWeight === 'bold' && 'bg-accent',
+                )}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateNode(node.id, {
+                    style: { ...node.style, fontWeight: node.style?.fontWeight === 'bold' ? undefined : 'bold' },
+                  });
+                }}
+                title={t('contextMenu.bold')}
+              >
+                <TextB size={16} />
+              </DsButton>
+              <DsButton
+                variant="ghost"
+                size="icon"
+                className={cn(
+                  'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
+                  node.style?.fontStyle === 'italic' && 'bg-accent',
+                )}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateNode(node.id, {
+                    style: { ...node.style, fontStyle: node.style?.fontStyle === 'italic' ? undefined : 'italic' },
+                  });
+                }}
+                title={t('contextMenu.italic')}
+              >
+                <TextItalic size={16} />
+              </DsButton>
+              <DsButton
+                variant="ghost"
+                size="icon"
+                className={cn(
+                  'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
+                  node.style?.textDecoration === 'underline' && 'bg-accent',
+                )}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateNode(node.id, {
+                    style: {
+                      ...node.style,
+                      textDecoration: node.style?.textDecoration === 'underline' ? undefined : 'underline',
+                    },
+                  });
+                }}
+                title={t('contextMenu.underline')}
+              >
+                <TextUnderline size={16} />
+              </DsButton>
+              <DsButton
+                variant="ghost"
+                size="icon"
+                className={cn(
+                  'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
+                  node.style?.textDecoration === 'line-through' && 'bg-accent',
+                )}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateNode(node.id, {
+                    style: {
+                      ...node.style,
+                      textDecoration: node.style?.textDecoration === 'line-through' ? undefined : 'line-through',
+                    },
+                  });
+                }}
+                title={t('contextMenu.strikethrough')}
+              >
+                <TextStrikethrough size={16} />
+              </DsButton>
+              {([['h1', TextHOne], ['h2', TextHTwo], ['h3', TextHThree]] as const).map(([level, Icon]) => (
+                <DsButton
+                  variant="ghost"
+                  size="icon"
+                  key={level}
+                  className={cn(
+                    'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
+                    node.style?.headingLevel === level && 'bg-accent',
+                  )}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    updateNode(node.id, {
+                      style: {
+                        ...node.style,
+                        headingLevel: node.style?.headingLevel === level ? undefined : level,
+                      },
+                    });
+                  }}
+                  title={t(`contextMenu.${level === 'h1' ? 'heading1' : level === 'h2' ? 'heading2' : 'heading3'}`)}
+                >
+                  <Icon size={16} />
+                </DsButton>
+              ))}
+              <DsButton
+                variant="ghost"
+                size="icon"
+                className={cn(
+                  'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
+                  !node.style?.headingLevel && 'bg-accent',
+                )}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateNode(node.id, { style: { ...node.style, headingLevel: undefined } });
+                }}
+                title={t('contextMenu.normalText')}
+              >
+                <TextT size={16} />
+              </DsButton>
+            </div>
 
-        {/* 学习与 AI 动作：与导图画布对齐 */}
-        <AppMenuSeparator />
-        <AppMenuItem
-          icon={<Cards size={16} />}
-          onClick={() => toggleNodeFlashcard(node.id, !isFlashcard)}
-          data-testid="outline-menu-flashcard"
-        >
-          {t(isFlashcard ? 'mn5.unprojectFlashcard' : 'mn5.projectAsFlashcard', {
-            defaultValue: isFlashcard ? '取消投影闪卡' : '投影为闪卡',
-          })}
-        </AppMenuItem>
-        <AppMenuItem
-          icon={<EyeSlash size={16} />}
-          onClick={handleBlankBranch}
-          data-testid="outline-menu-blank-branch"
-        >
-          {t('recite.blankBranch', { defaultValue: '挖空整个分支' })}
-        </AppMenuItem>
-        <AppMenuItem
-          icon={<Article size={16} />}
-          disabled={exportingHandout}
-          onClick={handleExportHandout}
-          data-testid="outline-menu-export-handout"
-        >
-          {t('mn5.exportHandout', { defaultValue: '导出讲义笔记' })}
-        </AppMenuItem>
-        {mindmapId && (
-          <>
-            <AppMenuItem
-              icon={<Quotes size={16} />}
-              onClick={() => sendNodeToChat(undefined)}
-              data-testid="outline-menu-quote-chat"
-            >
-              {t('toolbar.quoteToChat', { defaultValue: '引用到 AI 对话' })}
-            </AppMenuItem>
-            <AppMenuItem
-              icon={<TreeStructure size={16} />}
-              onClick={() =>
-                handleAiNodeAction(
-                  'expand',
-                  t('ai.expandPrompt', { defaultValue: '请围绕以下思维导图节点进行结构化扩写，补充关键子节点：' }),
-                )
-              }
-              data-testid="outline-menu-ai-expand"
-            >
-              {t('ai.expand', { defaultValue: 'AI 扩写' })}
-            </AppMenuItem>
-            <AppMenuItem
-              icon={<ListBullets size={16} />}
-              onClick={() =>
-                handleAiNodeAction(
-                  'summarize',
-                  t('ai.summarizePrompt', { defaultValue: '请提炼总结以下思维导图分支的核心要点：' }),
-                )
-              }
-              data-testid="outline-menu-ai-summarize"
-            >
-              {t('ai.summarize', { defaultValue: 'AI 总结' })}
-            </AppMenuItem>
-          </>
-        )}
-
-        <AppMenuSeparator />
-        {/* 文本格式 B / I / U / S；DsButton 内建 coarse >=44px 触控命中 */}
-        <div className="flex flex-wrap items-center gap-1 px-2 py-1">
-          <DsButton
-            variant="ghost"
-            size="icon"
-            className={cn(
-              'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
-              node.style?.fontWeight === 'bold' && 'bg-accent',
-            )}
-            onClick={(e) => {
-              e.stopPropagation();
-              updateNode(node.id, {
-                style: { ...node.style, fontWeight: node.style?.fontWeight === 'bold' ? undefined : 'bold' },
-              });
-            }}
-            title={t('contextMenu.bold')}
-          >
-            <TextB size={16} />
-          </DsButton>
-          <DsButton
-            variant="ghost"
-            size="icon"
-            className={cn(
-              'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
-              node.style?.fontStyle === 'italic' && 'bg-accent',
-            )}
-            onClick={(e) => {
-              e.stopPropagation();
-              updateNode(node.id, {
-                style: { ...node.style, fontStyle: node.style?.fontStyle === 'italic' ? undefined : 'italic' },
-              });
-            }}
-            title={t('contextMenu.italic')}
-          >
-            <TextItalic size={16} />
-          </DsButton>
-          <DsButton
-            variant="ghost"
-            size="icon"
-            className={cn(
-              'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
-              node.style?.textDecoration === 'underline' && 'bg-accent',
-            )}
-            onClick={(e) => {
-              e.stopPropagation();
-              updateNode(node.id, {
-                style: {
-                  ...node.style,
-                  textDecoration: node.style?.textDecoration === 'underline' ? undefined : 'underline',
-                },
-              });
-            }}
-            title={t('contextMenu.underline')}
-          >
-            <TextUnderline size={16} />
-          </DsButton>
-          <DsButton
-            variant="ghost"
-            size="icon"
-            className={cn(
-              'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
-              node.style?.textDecoration === 'line-through' && 'bg-accent',
-            )}
-            onClick={(e) => {
-              e.stopPropagation();
-              updateNode(node.id, {
-                style: {
-                  ...node.style,
-                  textDecoration: node.style?.textDecoration === 'line-through' ? undefined : 'line-through',
-                },
-              });
-            }}
-            title={t('contextMenu.strikethrough')}
-          >
-            <TextStrikethrough size={16} />
-          </DsButton>
-          <div className="w-px h-4 bg-border mx-0.5" />
-          {([['h1', TextHOne], ['h2', TextHTwo], ['h3', TextHThree]] as const).map(([level, Icon]) => (
-            <DsButton
-              variant="ghost"
-              size="icon"
-              key={level}
-              className={cn(
-                'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
-                node.style?.headingLevel === level && 'bg-accent',
-              )}
-              onClick={(e) => {
-                e.stopPropagation();
-                updateNode(node.id, {
-                  style: {
-                    ...node.style,
-                    headingLevel: node.style?.headingLevel === level ? undefined : level,
-                  },
-                });
-              }}
-              title={t(`contextMenu.${level === 'h1' ? 'heading1' : level === 'h2' ? 'heading2' : 'heading3'}`)}
-            >
-              <Icon size={16} />
-            </DsButton>
-          ))}
-          <DsButton
-            variant="ghost"
-            size="icon"
-            className={cn(
-              'w-7 h-7 flex items-center justify-center rounded transition-colors motion-reduce:transition-none',
-              !node.style?.headingLevel && 'bg-accent',
-            )}
-            onClick={(e) => {
-              e.stopPropagation();
-              updateNode(node.id, { style: { ...node.style, headingLevel: undefined } });
-            }}
-            title={t('contextMenu.normalText')}
-          >
-            <TextT size={16} />
-          </DsButton>
-        </div>
-
-        <AppMenuSeparator />
-        {/* 暗色自适应文字色板 */}
-        <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-muted-foreground select-none">
-          <Palette size={16} className="flex-shrink-0" />
-          <span>{t('contextMenu.textColor')}</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-1 [@media(pointer:coarse)]:gap-3 px-2 py-1.5">
-          {quickTextColors.map((color) => (
-            <DsButton
-              variant="ghost"
-              key={color}
-              className={cn(
-                'relative w-[18px] h-[18px] rounded-full border-2 transition-colors motion-reduce:transition-none flex-shrink-0',
-                "[@media(pointer:coarse)]:!w-6 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']",
-                node.style?.textColor === color
-                  ? 'border-primary ring-2 ring-primary/60 ring-offset-1 ring-offset-[var(--menu-shell-surface)]'
-                  : 'border-transparent hover:border-[var(--mm-text-secondary)] hover:ring-2 hover:ring-[var(--mm-border-strong)]',
-              )}
-              style={{ backgroundColor: color }}
-              aria-label={t('contextMenu.selectColor', { color, defaultValue: `选择颜色 ${color}` })}
-              onClick={(e) => {
-                e.stopPropagation();
-                updateNode(node.id, { style: { ...node.style, textColor: color } });
-              }}
-            />
-          ))}
-          <DsButton
-            variant="ghost"
-            className="relative w-[18px] h-[18px] rounded-full border border-border flex items-center justify-center text-muted-foreground hover:bg-[var(--interactive-hover)] transition-colors motion-reduce:transition-none flex-shrink-0 [@media(pointer:coarse)]:!w-6 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']"
-            aria-label={t('contextMenu.clearColor', { defaultValue: '清除颜色' })}
-            onClick={(e) => {
-              e.stopPropagation();
-              updateNode(node.id, { style: { ...node.style, textColor: undefined } });
-            }}
-          >
-            <X className="w-2.5 h-2.5" />
-          </DsButton>
-        </div>
-
-        {/* 暗色自适应高亮背景色板 */}
-        <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-muted-foreground select-none">
-          <Highlighter size={16} className="flex-shrink-0" />
-          <span>{t('contextMenu.highlight')}</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-1 [@media(pointer:coarse)]:gap-3 px-2 py-1.5">
-          {quickBgColors.map((color) => (
-            <DsButton
-              variant="ghost"
-              key={color}
-              className={cn(
-                'relative w-[18px] h-[18px] rounded-full border-2 transition-colors motion-reduce:transition-none flex-shrink-0',
-                "[@media(pointer:coarse)]:!w-6 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']",
-                node.style?.bgColor === color
-                  ? 'border-primary ring-2 ring-primary/60 ring-offset-1 ring-offset-[var(--menu-shell-surface)]'
-                  : 'border-transparent hover:border-[var(--mm-text-secondary)] hover:ring-2 hover:ring-[var(--mm-border-strong)]',
-              )}
-              style={{ backgroundColor: color }}
-              aria-label={t('contextMenu.selectColor', { color, defaultValue: `选择颜色 ${color}` })}
-              onClick={(e) => {
-                e.stopPropagation();
-                updateNode(node.id, { style: { ...node.style, bgColor: color } });
-              }}
-            />
-          ))}
-          <DsButton
-            variant="ghost"
-            className="relative w-[18px] h-[18px] rounded-full border border-border flex items-center justify-center text-muted-foreground hover:bg-[var(--interactive-hover)] transition-colors motion-reduce:transition-none flex-shrink-0 [@media(pointer:coarse)]:!w-6 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']"
-            aria-label={t('contextMenu.clearColor', { defaultValue: '清除颜色' })}
-            onClick={(e) => {
-              e.stopPropagation();
-              updateNode(node.id, { style: { ...node.style, bgColor: undefined } });
-            }}
-          >
-            <X className="w-2.5 h-2.5" />
-          </DsButton>
-        </div>
-
-        <AppMenuSeparator />
-        <AppMenuItem
-          icon={<Copy className="w-4 h-4" />}
-          shortcut={shortcuts.copy}
-          onClick={() => copyNodes([node.id])}
-        >
-          {t('contextMenu.copy')}
-        </AppMenuItem>
-        <AppMenuItem
-          icon={<Scissors className="w-4 h-4" />}
-          shortcut={shortcuts.cut}
-          disabled={isRoot}
-          onClick={() => cutNodes([node.id])}
-        >
-          {t('contextMenu.cut')}
-        </AppMenuItem>
-        <AppMenuItem
-          icon={<ClipboardText size={16} />}
-          shortcut={shortcuts.paste}
-          disabled={!hasClipboard}
-          onClick={() => pasteNodes(node.id)}
-        >
-          {t('contextMenu.pasteAsChild')}
-        </AppMenuItem>
-        {hasChildren && (
-          <>
             <AppMenuSeparator />
+            {/* 暗色自适应文字色板 */}
+            <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-muted-foreground select-none">
+              <Palette size={16} className="flex-shrink-0" />
+              <span>{t('contextMenu.textColor')}</span>
+            </div>
+            <div className="mm-menu-swatches px-2 py-1.5">
+              {quickTextColors.map((color) => (
+                <DsButton
+                  variant="ghost"
+                  key={color}
+                  className={cn(
+                    'relative w-[18px] h-[18px] rounded-full border-2 transition-colors motion-reduce:transition-none flex-shrink-0',
+                    "[@media(pointer:coarse)]:!w-6 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']",
+                    node.style?.textColor === color
+                      ? 'border-primary ring-2 ring-primary/60 ring-offset-1 ring-offset-[var(--menu-shell-surface)]'
+                      : 'border-transparent hover:border-[var(--mm-text-secondary)] hover:ring-2 hover:ring-[var(--mm-border-strong)]',
+                  )}
+                  style={{ backgroundColor: color }}
+                  aria-label={t('contextMenu.selectColor', { color, defaultValue: `选择颜色 ${color}` })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    updateNode(node.id, { style: { ...node.style, textColor: color } });
+                  }}
+                />
+              ))}
+              <DsButton
+                variant="ghost"
+                className="relative w-[18px] h-[18px] rounded-full border border-border flex items-center justify-center text-muted-foreground hover:bg-[var(--interactive-hover)] transition-colors motion-reduce:transition-none flex-shrink-0 [@media(pointer:coarse)]:!w-6 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']"
+                aria-label={t('contextMenu.clearColor', { defaultValue: '清除颜色' })}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateNode(node.id, { style: { ...node.style, textColor: undefined } });
+                }}
+              >
+                <X className="w-2.5 h-2.5" />
+              </DsButton>
+            </div>
+
+            {/* 暗色自适应高亮背景色板 */}
+            <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-muted-foreground select-none">
+              <Highlighter size={16} className="flex-shrink-0" />
+              <span>{t('contextMenu.highlight')}</span>
+            </div>
+            <div className="mm-menu-swatches px-2 py-1.5">
+              {quickBgColors.map((color) => (
+                <DsButton
+                  variant="ghost"
+                  key={color}
+                  className={cn(
+                    'relative w-[18px] h-[18px] rounded-full border-2 transition-colors motion-reduce:transition-none flex-shrink-0',
+                    "[@media(pointer:coarse)]:!w-6 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']",
+                    node.style?.bgColor === color
+                      ? 'border-primary ring-2 ring-primary/60 ring-offset-1 ring-offset-[var(--menu-shell-surface)]'
+                      : 'border-transparent hover:border-[var(--mm-text-secondary)] hover:ring-2 hover:ring-[var(--mm-border-strong)]',
+                  )}
+                  style={{ backgroundColor: color }}
+                  aria-label={t('contextMenu.selectColor', { color, defaultValue: `选择颜色 ${color}` })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    updateNode(node.id, { style: { ...node.style, bgColor: color } });
+                  }}
+                />
+              ))}
+              <DsButton
+                variant="ghost"
+                className="relative w-[18px] h-[18px] rounded-full border border-border flex items-center justify-center text-muted-foreground hover:bg-[var(--interactive-hover)] transition-colors motion-reduce:transition-none flex-shrink-0 [@media(pointer:coarse)]:!w-6 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']"
+                aria-label={t('contextMenu.clearColor', { defaultValue: '清除颜色' })}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateNode(node.id, { style: { ...node.style, bgColor: undefined } });
+                }}
+              >
+                <X className="w-2.5 h-2.5" />
+              </DsButton>
+            </div>
+          </MindMapSubmenu>
+          <MindMapSubmenu icon={<Cards size={16} />} label={t('contextMenu.studyGroup')}>
             <AppMenuItem
-              icon={isCollapsed ? <CaretRight size={16} /> : <CaretDown size={16} />}
-              shortcut={isCollapsed ? shortcuts.expand : shortcuts.collapse}
-              onClick={() => toggleCollapse(node.id)}
+              icon={<Cards size={16} />}
+              onClick={() => toggleNodeFlashcard(node.id, !isFlashcard)}
+              data-testid="outline-menu-flashcard"
             >
-              {isCollapsed ? t('actions.expand') : t('actions.collapse')}
+              {t(isFlashcard ? 'mn5.unprojectFlashcard' : 'mn5.projectAsFlashcard', {
+                defaultValue: isFlashcard ? '取消投影闪卡' : '投影为闪卡',
+              })}
             </AppMenuItem>
-          </>
-        )}
+            <AppMenuItem
+              icon={<EyeSlash size={16} />}
+              onClick={handleBlankBranch}
+              data-testid="outline-menu-blank-branch"
+            >
+              {t('recite.blankBranch', { defaultValue: '挖空整个分支' })}
+            </AppMenuItem>
+            <AppMenuItem
+              icon={<Article size={16} />}
+              disabled={exportingHandout}
+              onClick={handleExportHandout}
+              data-testid="outline-menu-export-handout"
+            >
+              {t('mn5.exportHandout', { defaultValue: '导出讲义笔记' })}
+            </AppMenuItem>
+          </MindMapSubmenu>
+          {mindmapId && (
+            <MindMapSubmenu icon={<MagicWand size={16} />} label={t('contextMenu.aiAssistant')}>
+              <AppMenuItem
+                icon={<Quotes size={16} />}
+                onClick={() => sendNodeToChat(undefined)}
+                data-testid="outline-menu-quote-chat"
+              >
+                {t('toolbar.quoteToChat', { defaultValue: '引用到 AI 对话' })}
+              </AppMenuItem>
+              <AppMenuItem
+                icon={<TreeStructure size={16} />}
+                onClick={() =>
+                  handleAiNodeAction(
+                    'expand',
+                    t('ai.expandPrompt', { defaultValue: '请围绕以下思维导图节点进行结构化扩写，补充关键子节点：' }),
+                  )
+                }
+                data-testid="outline-menu-ai-expand"
+              >
+                {t('ai.expand', { defaultValue: 'AI 扩写' })}
+              </AppMenuItem>
+              <AppMenuItem
+                icon={<ListBullets size={16} />}
+                onClick={() =>
+                  handleAiNodeAction(
+                    'summarize',
+                    t('ai.summarizePrompt', { defaultValue: '请提炼总结以下思维导图分支的核心要点：' }),
+                  )
+                }
+                data-testid="outline-menu-ai-summarize"
+              >
+                {t('ai.summarize', { defaultValue: 'AI 总结' })}
+              </AppMenuItem>
+            </MindMapSubmenu>
+          )}
+          {isTaskNode ? (
+            <MindMapSubmenu icon={<CheckCircle size={16} />} label={t('contextMenu.taskActions')}>
+              <AppMenuItem
+                icon={node.completed ? <Circle size={16} /> : <CheckCircle size={16} />}
+                shortcut={shortcuts.toggleComplete}
+                onClick={() => updateNode(node.id, { completed: !node.completed })}
+              >
+                {node.completed ? t('contextMenu.unmarkComplete') : t('contextMenu.markComplete')}
+              </AppMenuItem>
+              <AppMenuItem
+                icon={<Circle size={16} />}
+                onClick={() => updateNode(node.id, { completed: undefined })}
+              >
+                {t('mindmap:outline.removeTask', { defaultValue: '移除任务' })}
+              </AppMenuItem>
+            </MindMapSubmenu>
+          ) : (
+            <AppMenuItem
+              icon={<CheckCircle size={16} />}
+              onClick={() => updateNode(node.id, { completed: false })}
+            >
+              {t('mindmap:outline.convertToTask', { defaultValue: '转为任务' })}
+            </AppMenuItem>
+          )}
+          <MindMapSubmenu icon={<ClipboardText size={16} />} label={t('contextMenu.clipboardGroup')}>
+            <AppMenuItem
+              icon={<Copy className="w-4 h-4" />}
+              shortcut={shortcuts.copy}
+              onClick={() => copyNodesWithSystemClipboard(storeApi, [node.id], t)}
+            >
+              {t('contextMenu.copy')}
+            </AppMenuItem>
+            <AppMenuItem
+              icon={<Scissors className="w-4 h-4" />}
+              shortcut={shortcuts.cut}
+              disabled={isRoot}
+              onClick={() => cutNodesWithSystemClipboard(storeApi, [node.id], t)}
+            >
+              {t('contextMenu.cut')}
+            </AppMenuItem>
+            <AppMenuItem
+              icon={<ClipboardText size={16} />}
+              shortcut={shortcuts.paste}
+              onClick={() => void pasteNodesWithSystemClipboard(storeApi, node.id, t)}
+            >
+              {t('contextMenu.pasteAsChild')}
+            </AppMenuItem>
+          </MindMapSubmenu>
+          {isRoot && collapseItem}
+        </AppMenuSubLevelProvider>
         {!isRoot && (
           <>
             <AppMenuSeparator />

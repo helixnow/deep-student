@@ -260,6 +260,7 @@
   "score": {
     "points": "{{score}} pts",
     "total": "Total Score",
+    "viewTotal": "View score",
     "dimensions": "Score Breakdown",
     "view_bars": "Bar view",
     "view_radar": "Radar view",

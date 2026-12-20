@@ -182,7 +182,7 @@ export type {
 export {
   getLastRegisteredNoteId,
   subscribeLastRegisteredNoteId,
-} from './aiEditControlRegistry';
+} from '@/shared/notes/aiEditControlRegistry';
 
 // 多标签页标题消歧（workbench 笔记标签栏消费）
 export { disambiguateTabTitles, visualWidth } from '@/shared/notes/tabTitleDisambiguation';

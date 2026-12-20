@@ -1,10 +1,8 @@
 /**
  * [R11-unsynced-ui] SyncTab 挂载行锁定测试
  *
- * 锁定：未同步文件清单面板在 SyncTab 常驻挂载（不依赖云端已配置 / 有无冲突），
- * 且只拿到 refreshSignal，不接收任何同步写入口。SyncTab 本轮只允许加挂载
- * 行——双轨错误分类器（classifySyncError / classifySyncE2eeError）不动，
- * 由既有 r09-ux-sync-tab 测试继续钉住。
+ * 未同步文件清单常驻挂载，仅在已配置云端时提供受草稿保护的同步入口。
+ * 同步计数、云端配置状态或最后同步时间发生变化时均须刷新。
  */
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,11 +25,14 @@ const autoSyncState = vi.hoisted(() => ({
   enabled: false,
   setEnabled: vi.fn(),
 }));
+const syncState = vi.hoisted(() => ({ hasUnsavedCloudDraft: false }));
 vi.mock('@/stores/syncStatusStore', () => ({
+  useGlobalSyncStore: { getState: () => syncState },
   useAutoSyncStore: (selector: (s: typeof autoSyncState) => unknown) =>
     selector(autoSyncState),
   ensureAutoSyncSchedulerStarted: vi.fn(),
 }));
+vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
 
 vi.mock(
   '@/features/settings/components/data-governance/RecordConflictsPanel',
@@ -64,15 +65,14 @@ vi.mock('@/components/ui/DsDialog', () => ({
 }));
 
 // 捕获挂载 props 的未同步面板桩
-const unsyncedPanelProps = vi.hoisted(
-  () => [] as Array<{ refreshSignal?: string | number }>,
-);
+type PanelProps = React.ComponentProps<typeof import(
+  '@/features/settings/components/data-governance/UnsyncedItemsPanel'
+).UnsyncedItemsPanel>;
+const unsyncedPanelProps = vi.hoisted(() => [] as PanelProps[]);
 vi.mock(
   '@/features/settings/components/data-governance/UnsyncedItemsPanel',
   () => ({
-    UnsyncedItemsPanel: (props: {
-      refreshSignal?: string | number;
-    }) => {
+    UnsyncedItemsPanel: (props: PanelProps) => {
       unsyncedPanelProps.push(props);
       return <div data-testid="unsynced-items-stub" />;
     },
@@ -109,6 +109,7 @@ function makeProps(overrides: Partial<SyncTabProps> = {}): SyncTabProps {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  syncState.hasUnsavedCloudDraft = false;
   unsyncedPanelProps.length = 0;
 });
 
@@ -118,25 +119,47 @@ describe('SyncTab 未同步清单面板挂载', () => {
 
     expect(screen.getByTestId('unsynced-items-stub')).toBeInTheDocument();
     expect(unsyncedPanelProps.length).toBeGreaterThan(0);
-    // refreshSignal 与冲突面板同源（pending:synced:cloudConfigured），同步或配置变更后自动刷新
-    expect(unsyncedPanelProps[0]).toEqual({ refreshSignal: '0:0:0' });
+    expect(unsyncedPanelProps[0]).toStrictEqual({
+      refreshSignal: '0:0:0:',
+      onRecordRootChange: expect.any(Function),
+      onRunSync: undefined,
+    });
   });
 
   it('refreshSignal 跟随同步计数变化（同步完成后面板自动重查）', () => {
     const { rerender } = render(<SyncTab {...makeProps()} />);
-    rerender(
-      <SyncTab
-        {...makeProps({
-          syncStatus: {
-            total_pending_changes: 3,
-            total_synced_changes: 7,
-            device_id: 'dev-1',
-            databases: [],
-          } as never,
-        })}
-      />,
-    );
-    const last = unsyncedPanelProps[unsyncedPanelProps.length - 1];
-    expect(last.refreshSignal).toBe('3:7:0');
+    const syncStatus = {
+      has_pending_changes: true,
+      total_pending_changes: 3,
+      total_synced_changes: 7,
+      device_id: 'dev-1',
+      databases: [],
+      last_sync_at: null,
+    };
+    const props = makeProps({ syncStatus });
+    rerender(<SyncTab {...props} />);
+    expect(unsyncedPanelProps.at(-1)?.refreshSignal).toBe('3:7:0:');
+    expect(unsyncedPanelProps.at(-1)?.onRunSync).toBeUndefined();
+
+    rerender(<SyncTab {...props} cloudSyncConfigured />);
+    expect(unsyncedPanelProps.at(-1)?.refreshSignal).toBe('3:7:1:');
+    const last_sync_at = '2026-02-07T10:00:00Z';
+    rerender(<SyncTab {...props} cloudSyncConfigured syncStatus={{ ...syncStatus, last_sync_at }} />);
+    expect(unsyncedPanelProps.at(-1)?.refreshSignal).toBe(`3:7:1:${last_sync_at}`);
+    expect(props.onRunSync).not.toHaveBeenCalled();
+  });
+
+  it('已配置时同步入口遵守未保存草稿保护，保存后才允许双向同步', () => {
+    const props = makeProps({ cloudSyncConfigured: true });
+    syncState.hasUnsavedCloudDraft = true;
+    const { rerender } = render(<SyncTab {...props} />);
+    unsyncedPanelProps.at(-1)?.onRunSync?.();
+    expect(props.onSetCloudSettingsEditorOpen).toHaveBeenCalledWith(true);
+    expect(props.onRunSync).not.toHaveBeenCalled();
+
+    syncState.hasUnsavedCloudDraft = false;
+    rerender(<SyncTab {...props} />);
+    unsyncedPanelProps.at(-1)?.onRunSync?.();
+    expect(props.onRunSync).toHaveBeenCalledExactlyOnceWith('bidirectional', 'keep_latest');
   });
 });

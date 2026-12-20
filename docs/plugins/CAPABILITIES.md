@@ -1883,6 +1883,7 @@ graph LR
 - `data_governance_discard_all_quarantine`
 - `data_governance_get_sync_status`
 - `data_governance_get_pending_breakdown`
+- `data_governance_list_restored_sync_records`
 - `data_governance_list_sync_snapshot_batches`
 - `data_governance_purge_resolved_conflicts`
 - `data_governance_list_quarantine`

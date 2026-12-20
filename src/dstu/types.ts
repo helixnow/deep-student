@@ -296,7 +296,7 @@ export interface DstuApi {
     path: string,
     content: string,
     resourceType: string,
-    options?: { expectedUpdatedAtMs?: number },
+    options?: { expectedUpdatedAtMs?: number; appendToNote?: boolean },
   ): Promise<DstuNode>;
 
   /**

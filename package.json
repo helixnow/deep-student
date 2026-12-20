@@ -1,6 +1,6 @@
 {
   "name": "deep-student",
-  "version": "0.20.26",
+  "version": "0.20.27",
   "private": true,
   "description": "AI-native study workbench for deep reading, spaced repetition, practice, and knowledge mastery across Desktop, Web/PWA, and Mobile.",
   "license": "AGPL-3.0-or-later",
@@ -102,7 +102,7 @@
     "tiktoken": "1.0.22",
     "tough-cookie": "^4.1.4",
     "ts-fsrs": "6.0.0",
-    "undici": "7.30.1",
+    "undici": "7.30.5",
     "upng-js": "^2.1.0",
     "yaml": "^2.8.2"
   },
@@ -163,6 +163,7 @@
     "@radix-ui/react-slot": "^1.2.3",
     "@radix-ui/react-switch": "^1.2.6",
     "@sentry/browser": "^8.50.0",
+    "@swc/core": "1.16.1",
     "@tanstack/react-virtual": "^3.13.12",
     "@tauri-apps/api": "~2.11.0",
     "@tauri-apps/plugin-clipboard-manager": "~2.2",

@@ -432,23 +432,115 @@
 
 /* stylelint-disable selector-class-pattern */
 
-/* 右上角紧凑悬浮胶囊搜索栏（挂在 .ds-pdf__main 内，脱离文档流零位移） */
+/* 浮动查找不挤压纸页。状态、原句单独占行，给窄屏查询词留下空间。 */
 .ds-pdf__search-bar {
   position: absolute;
   top: 10px;
   right: 12px;
   z-index: 130;
   display: flex;
-  align-items: center;
-  gap: 6px;
-  width: min(312px, calc(100% - 24px));
-  min-height: var(--ds-pdf-search-h);
-  padding: 2px 6px 2px 10px;
-  border-radius: 9999px;
-  background: hsl(var(--popover) / 95%);
+  flex-direction: column;
+  width: min(372px, calc(100% - 24px));
+  max-height: calc(100% - 16px);
+  padding: 2px 6px;
+  border-radius: var(--radius-shell-control, 12px);
+  background: hsl(var(--popover) / 98%);
   backdrop-filter: var(--composer-panel-backdrop-filter, none);
   border: 1px solid hsl(var(--border) / 45%);
   box-shadow: var(--shadow-shell-floating, 0 6px 20px rgb(0 0 0 / 12%));
+}
+
+.ds-search-controls {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-height: var(--ds-pdf-search-h);
+}
+
+.ds-search-controls .ds-search-icon {
+  margin-left: 5px;
+}
+
+.ds-search-matches-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  padding-inline: 6px;
+  border-radius: 8px;
+  white-space: nowrap;
+  background: hsl(var(--muted) / 55%);
+  color: hsl(var(--muted-foreground));
+}
+
+.ds-search-matches-toggle[aria-expanded='true'],
+.ds-search-matches-toggle:hover {
+  background: hsl(var(--accent));
+  color: hsl(var(--accent-foreground));
+}
+
+.ds-search-hits {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: min(230px, 42vh);
+  border-top: 1px solid hsl(var(--border) / 55%);
+}
+
+.ds-search-hit {
+  display: flex;
+  position: absolute;
+  left: 0;
+  width: 100%;
+  padding-inline: 8px;
+  align-items: center;
+  gap: 10px;
+  border-radius: 6px;
+  text-align: left;
+  font-size: 14px;
+}
+
+.ds-search-hit[aria-current],
+.ds-search-hit:hover {
+  background: hsl(var(--accent));
+  color: hsl(var(--accent-foreground));
+}
+
+.ds-search-hit > span:first-child {
+  flex-shrink: 0;
+  min-width: 4em;
+  text-align: end;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: hsl(var(--muted-foreground));
+}
+
+/* 46px 的虚拟行内容纳两行，窄屏也能看见前文之后的匹配词。 */
+.ds-search-hit > span:last-child {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  line-height: 1.35;
+  font-weight: 400;
+}
+
+.ds-search-hit mark {
+  word-break: keep-all;
+  color: inherit;
+  background: hsl(var(--primary) / 16%);
+  font-weight: 600;
+}
+
+.ds-search-controls + [role='status'] {
+  font-size: 12px;
+  padding: 0 6px 6px;
+  color: hsl(var(--muted-foreground));
 }
 
 /* 限定在 PDF 搜索栏内：ds-search-input 也是共用 Input（type=search）的标记类，
@@ -478,14 +570,8 @@
   white-space: nowrap;
 }
 
-.ds-search-no-results {
-  color: hsl(var(--destructive));
-}
-
-/* 增量搜索扫描进度（命中实时展示，此处只标注扫描位置） */
 .ds-search-progress {
   font-variant-numeric: tabular-nums;
-  opacity: 0.8;
 }
 
 /* ============================================================================
@@ -1246,6 +1332,11 @@
   font-size: var(--font-size-sm);
   gap: 5px;
   border-radius: 9999px;
+}
+
+/* Android WebView 可能将文字上沿的触摸转给上一行工具栏。让整个按钮统一接收触摸。 */
+.is-android .ds-pdf__jump-pill-btn > span {
+  pointer-events: none;
 }
 
 .ds-pdf__jump-pill-icon,
@@ -2200,6 +2291,30 @@
     opacity: 1;
   }
 
+  .ds-pdf__select-btn,
+  .ds-search-matches-toggle {
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
+  }
+
+  .ds-pdf__toolbar .ds-pdf__select-btn {
+    padding-inline: 6px;
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+  }
+
+  .ds-pdf__toolbar .ds-pdf__select-btn.selected {
+    color: hsl(var(--primary));
+    background: hsl(var(--primary) / 10%);
+  }
+
+  .ds-pdf__toolbar .ds-pdf__select-btn.selected .ds-pdf__select-checkbox {
+    border-color: hsl(var(--primary));
+  }
+
   /* stylelint-disable selector-class-pattern */
 
   /* 学术阅读新增小图标按钮与分段胶囊在触屏下补齐 44×44px 触控热区 */
@@ -3102,15 +3217,27 @@
   height: calc(34px + var(--ds-pdf-safe-bottom));
 }
 
+.ds-pdf__toolbar--top .ds-pdf__toolbar-center--top,
 .ds-pdf__toolbar--bottom .ds-pdf__toolbar-center {
   position: relative;
   flex-shrink: 0;
 }
 
-.ds-pdf__toolbar--bottom [role='alert'] {
-  position: absolute;
-  right: 0;
+.ds-pdf__toolbar--top .ds-page-jump-error {
+  top: calc(100% + 6px);
+}
+
+.ds-pdf__toolbar--bottom .ds-page-jump-error {
   bottom: calc(100% + 6px);
+}
+
+.ds-page-jump-error {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100cqi - 16px);
+  white-space: normal;
   z-index: 10;
   padding: 4px 8px;
   border-radius: var(--radius-shell-control, 12px);
@@ -3257,9 +3384,8 @@
   .ds-pdf__search-bar {
     top: 8px;
     right: 8px;
-    width: min(280px, calc(100% - 16px));
-    gap: 4px;
-    padding: 2px 6px 2px 8px;
+    width: calc(100% - 16px);
+    padding: 0 6px;
   }
 
   .ds-pdf__search-bar .ds-search-input {
@@ -3442,14 +3568,13 @@
     }
   }
 
-  .ds-pdf__toolbar--bottom [role='alert'] {
+  .ds-pdf__toolbar [role='alert'] {
     max-width: calc(100cqi - 16px);
     white-space: normal;
   }
 
-  .ds-pdf__search-bar {
-    gap: 3px;
-    padding: 0 6px;
+  .ds-search-controls {
+    gap: 1px;
   }
 
   .ds-search-icon {
@@ -3511,7 +3636,37 @@
   }
 }
 
+/* 引用跳页会把目标页对齐到视口顶部。手机上给返回操作独立留位，避免盖住题干。 */
+@media (pointer: coarse), (width <= 767.98px) {
+  .ds-pdf__jump-pill {
+    position: static;
+    z-index: auto;
+    flex-shrink: 0;
+    max-width: none;
+    border: 0;
+    border-bottom: 1px solid hsl(var(--border) / 35%);
+    border-radius: 0;
+    padding: 0 8px;
+    background: hsl(var(--background));
+    box-shadow: none;
+    backdrop-filter: none;
+  }
+
+  .ds-pdf__jump-pill-btn {
+    flex-shrink: 1;
+  }
+
+  .ds-pdf__jump-pill-close {
+    margin-inline-start: auto;
+  }
+
+  .ds-pdf-viewer.chrome-hidden .ds-pdf__jump-pill {
+    display: none;
+  }
+}
+
 @media (pointer: coarse) {
+  .ds-pdf__toolbar--bottom,
   .ds-pdf__toolbar--top {
     overflow: visible;
   }

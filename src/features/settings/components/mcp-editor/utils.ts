@@ -1,5 +1,23 @@
+import { saveSettings } from '@/utils/settingsApi';
 import type { McpToolConfig } from '../hookDepsTypes';
 import type { McpTestResult } from './types';
+import type { SystemConfig } from '../types';
+
+export function mcpPolicySettings(config: Pick<SystemConfig,
+  | 'mcpAdvertiseAll' | 'mcpWhitelist' | 'mcpBlacklist' | 'mcpTimeoutMs'
+  | 'mcpRateLimit' | 'mcpCacheMax' | 'mcpCacheTtlMs'
+>) {
+  const values = {
+    'mcp.tools.advertise_all_tools': String(config.mcpAdvertiseAll),
+    'mcp.tools.whitelist': config.mcpWhitelist,
+    'mcp.tools.blacklist': config.mcpBlacklist,
+    'mcp.performance.timeout_ms': String(config.mcpTimeoutMs ?? 15000),
+    'mcp.performance.rate_limit_per_second': String(config.mcpRateLimit ?? 10),
+    'mcp.performance.cache_max_size': String(config.mcpCacheMax ?? 500),
+    'mcp.performance.cache_ttl_ms': String(config.mcpCacheTtlMs ?? 300000),
+  };
+  return { values, save: () => saveSettings(values) };
+}
 
 export const normalizeFrontendResult = (r: Record<string, unknown> | null | undefined): McpTestResult => ({ success: !!r?.success, tools_count: typeof r?.tools_count === 'number' ? r.tools_count : (Array.isArray(r?.tools) ? r.tools.length : undefined), tools: Array.isArray(r?.tools) ? r.tools as McpTestResult['tools'] : undefined });
 

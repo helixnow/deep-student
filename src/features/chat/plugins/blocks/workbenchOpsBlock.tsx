@@ -633,7 +633,7 @@ const WorkbenchOpsBlock: React.FC<BlockComponentProps> = React.memo(({ block, st
             {isActive ? (
               <TextShimmer className="text-[11px]" duration={1.5} spread={3}>
                 {isAwaitingApproval
-                  ? t('blocks.workbenchOps.status.approval', '等待允许')
+                  ? t('approval.awaitingApproval')
                   : t(`blocks.workbenchOps.status.${statusKey}`)}
               </TextShimmer>
             ) : (
@@ -687,7 +687,7 @@ const WorkbenchOpsBlock: React.FC<BlockComponentProps> = React.memo(({ block, st
           ) : (
             <TextShimmer className="text-xs text-muted-foreground" duration={1.5} spread={3}>
               {isAwaitingApproval
-                ? t('blocks.workbenchOps.status.approval', '等待允许')
+                ? t('approval.awaitingApproval')
                 : t('blocks.workbenchOps.status.running')}
             </TextShimmer>
           )}

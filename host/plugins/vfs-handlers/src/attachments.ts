@@ -3,6 +3,8 @@ import type { Context } from '@deepseek-ai/cordis';
 import { CommandError } from '../../../kernel/api.ts';
 import { FileError, type FileOperations } from '../../../platform/files/api.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
+import { sha256HexSync } from '../../../platform/crypto/sync.ts';
+import { MAX_IMAGE_BYTES } from '../../vfs-repos/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { FileRepository, FolderRepository, VfsAttachment } from '../../vfs-repos/api.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
@@ -14,7 +16,7 @@ export interface AttachmentService {
   getById(id: string): VfsAttachment | null;
   resolveFileId(id: string): string | null;
   getContent(id: string): string | null;
-  getContentBounded(id: string, maxBytes: number): string | null;
+  getContentBounded(id: string, maxBytes: number, expectedImageHash?: string): string | null;
   deleteAttachment(id: string): void;
 }
 export interface AttachmentDeps {
@@ -67,11 +69,18 @@ export function remove(deps: AttachmentDeps, id: string) {
   deps.log.info('[VFS::handlers] vfs_delete_attachment: id=%s', id);
   return command(() => { valid(id, ['att_']); service(deps).deleteAttachment(id); return null; });
 }
-export function content(deps: AttachmentDeps, id: string, maxBytes: number | null): Promise<VfsAttachmentContentResult> {
+export function content(deps: AttachmentDeps, id: string, maxBytes: number | null, expectedImageHash?: string | null): Promise<VfsAttachmentContentResult> {
   deps.log.info('[VFS::handlers] vfs_get_attachment_content: START id=%s', id);
   return asyncCommand(async () => {
     try { valid(id, ['att_', 'file_', 'tb_', 'img_', 'res_']); }
     catch (error) { deps.log.error('[VFS::handlers] Invalid attachment ID format: %s', id); throw error; }
+    if (expectedImageHash != null) {
+      if (typeof expectedImageHash !== 'string' || !/^[0-9a-f]{64}$/i.test(expectedImageHash)) {
+        throw new Error('Invalid image content hash');
+      }
+      expectedImageHash = expectedImageHash.toLowerCase();
+      maxBytes = Math.min(MAX_IMAGE_BYTES, maxBytes ?? MAX_IMAGE_BYTES);
+    }
     if (id.startsWith('res_')) {
       const resolved = service(deps).resolveFileId(id);
       if (resolved === null) {
@@ -84,6 +93,7 @@ export function content(deps: AttachmentDeps, id: string, maxBytes: number | nul
     if (id.startsWith('img_')) {
       const scope = deps.blobScope();
       for (const { relative, hash } of questionImagePaths(deps.conn(), id, deps.log)) {
+        if (expectedImageHash && hash.toLowerCase() !== expectedImageHash) continue;
         // RUST-FIX(RF-W04-blob-relative-path-escape): Rust reads blobs_dir.join(relative_path) unchecked.
         // Lexical guard first, then the blob scope re-checks the real path (a symlink may not leave blobs_dir).
         if (containedBlobPath(deps.blobsDir(), relative) === null) {
@@ -106,6 +116,7 @@ export function content(deps: AttachmentDeps, id: string, maxBytes: number | nul
         }
         try {
           const data = await scope.readBytes(relative);
+          if (expectedImageHash && sha256HexSync(data) !== expectedImageHash) continue;
           deps.log.info('[VFS::handlers] vfs_get_attachment_content: img_ resolved via blob hash=%s, size=%d', hash, data.byteLength);
           return { content: toBase64(data), found: true };
         }
@@ -118,7 +129,9 @@ export function content(deps: AttachmentDeps, id: string, maxBytes: number | nul
     deps.log.info('[VFS::handlers] vfs_get_attachment_content: file meta for %s: resource_id=%s, blob_hash=%s, original_path=%s',
       id, metadata?.resourceId ?? null, metadata?.blobHash ?? null, metadata?.originalPath ?? null);
     try {
-      const value = maxBytes === null ? service(deps).getContent(id) : service(deps).getContentBounded(id, maxBytes);
+      const value = maxBytes === null ? service(deps).getContent(id)
+        : expectedImageHash ? service(deps).getContentBounded(id, maxBytes, expectedImageHash)
+          : service(deps).getContentBounded(id, maxBytes);
       if (value === null) deps.log.warn('[VFS::handlers] vfs_get_attachment_content: NOT FOUND id=%s', id);
       else deps.log.info('[VFS::handlers] vfs_get_attachment_content: SUCCESS id=%s, content_len=%d', id, utf8ByteLength(value));
       return { content: value, found: value !== null };

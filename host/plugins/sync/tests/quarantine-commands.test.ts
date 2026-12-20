@@ -6,6 +6,7 @@ import type { EngineChange } from '../src/change-payload.ts';
 import { serializeSyncChange } from '../src/change-payload.ts';
 import { retryAllQuarantine, retryQuarantine } from '../src/quarantine-commands.ts';
 import { ensureQuarantineTable, stableSyncValueHash, syncPayloadHash } from '../repository/quarantine.ts';
+import { applyDownloadedChangesToDatabases } from '../repository/apply-databases.ts';
 import { openTestDatabase, type TestDatabase } from './test-db.ts';
 
 const suite = describe;
@@ -85,6 +86,22 @@ function seedQuarantine(
 }
 
 suite('quarantine commands', () => {
+  it('reports just the newly saved unresolved snapshots when an automatic replay needs a decision', () => {
+    const db = createDb();
+    const note = (id: string) => change({ record_id: id, operation: 'Insert',
+      data: { id, title: 'cloud', updated_at: '2026-01-02T00:00:00Z' } });
+    const trigger = (id: string) => applyDownloadedChangesToDatabases(
+      storageFor(db), [note('unrelated-' + id)], 'UseCloud', 'device-local');
+    for (const id of ['first', 'second']) {
+      seedQuarantine(db, note(id));
+      db.run("INSERT INTO notes(id, title, updated_at) VALUES (?1, 'local', '2026-01-01T00:00:00Z')", [id]);
+      expect(trigger(id)).toMatchObject({ total_success: 1, total_conflicts: 2, total_failed: 0 });
+      expect(db.pluck('SELECT title FROM notes WHERE id = ?1', [id])).toBe('local');
+    }
+    expect(trigger('third')).toMatchObject({ total_success: 1, total_conflicts: 0 });
+    expect(db.pluck('SELECT count(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(4);
+  });
+
   it('retry_quarantine_applies_valid_payload_and_clears_entry', async () => {
     const db = createDb();
     const id = seedQuarantine(db, change());
@@ -128,6 +145,27 @@ suite('quarantine commands', () => {
     expect(Number(db.pluck<number>(
       "SELECT COUNT(*) FROM __sync_conflicts WHERE record_id = 'note-1' AND resolved_at IS NULL",
     ))).toBe(2);
+  });
+
+  it('does not turn an already applied payload into a conflict after another replay changed the baseline', async () => {
+    const db = createDb();
+    const id = seedQuarantine(db, change());
+    db.run("INSERT INTO notes (id, title, updated_at) VALUES ('note-1', 'cloud', '2026-01-03T00:00:00Z')");
+    await expect(retryQuarantine(storageFor(db), paths, 'vfs', id)).resolves.toBe(true);
+    expect(db.pluck('SELECT count(*) FROM __sync_quarantine')).toBe(0);
+    expect(db.pluck("SELECT updated_at FROM notes WHERE id = 'note-1'")).toBe('2026-01-03T00:00:00Z');
+    if (db.pluck("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__sync_conflicts'")) {
+      expect(db.pluck('SELECT count(*) FROM __sync_conflicts')).toBe(0);
+    }
+  });
+
+  it('keeps an explicit delete as a deletion even if its legacy preimage matches the local edit', async () => {
+    const db = createDb();
+    const id = seedQuarantine(db, change({ operation: 'Delete' }));
+    db.run("INSERT INTO notes (id, title, updated_at) VALUES ('note-1', 'cloud', '2026-01-02T00:00:00Z')");
+    await expect(retryQuarantine(storageFor(db), paths, 'vfs', id)).resolves.toBe(true);
+    expect(db.pluck("SELECT data_json FROM __sync_conflicts WHERE side = 'cloud'")).toBe('null');
+    expect(db.pluck("SELECT title FROM notes WHERE id = 'note-1'")).toBe('cloud');
   });
 
   it('retry_quarantine_conflict_guard_preserves_unsynced_local_and_records_both_sides', async () => {

@@ -1,10 +1,18 @@
 import { dispatchTypedEvent } from './registry';
 
+/** Saved-note preview location. The editor rechecks this against its live text. */
+export interface NotesFindMatch {
+  index: number;
+  before: string;
+  after: string;
+}
+
 export interface NotesFindQuery {
   noteId: string;
   query: string;
   /** Land on the highlighted sentence without raising the soft keyboard. */
   readFirst?: boolean;
+  match?: NotesFindMatch;
 }
 
 export const NOTES_FIND_QUERY_EVENT = 'notes:find-query';

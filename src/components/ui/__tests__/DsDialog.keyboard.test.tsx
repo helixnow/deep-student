@@ -9,10 +9,12 @@ import {
   DsDialogTitle,
 } from '../DsDialog';
 
-vi.mock('@/hooks/useBreakpoint', () => ({ useIsMobile: () => false }));
+const viewport = vi.hoisted(() => ({ mobile: false }));
+vi.mock('@/hooks/useBreakpoint', () => ({ useIsMobile: () => viewport.mobile }));
 vi.mock('@/hooks/useKeyboardHeight', () => ({ useKeyboardHeight: () => 0, getLayoutViewportObscuredHeight: () => 0 }));
 
 beforeEach(() => {
+  viewport.mobile = false;
   // JSDOM has no layout; model visible controls for the real focus trap.
   vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockImplementation(function () { return this.parentElement; });
 });
@@ -32,6 +34,22 @@ function Harness({ initiallyOpen = false, autoFocus = false }: { initiallyOpen?:
 }
 
 describe('DsDialog keyboard layers', () => {
+  it('keeps an open dialog visible and focused when it becomes a bottom sheet', async () => {
+    const { rerender } = render(<Harness initiallyOpen />);
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Draft' } });
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
+    for (const mobile of [true, false]) {
+      viewport.mobile = mobile;
+      rerender(<Harness initiallyOpen />);
+      const dialog = screen.getByRole('dialog');
+      expect(dialog.classList.contains('rounded-b-none')).toBe(mobile);
+      await waitFor(() => expect(dialog).toBeVisible());
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue('Draft');
+    }
+  });
+
   it.each([{ isComposing: true }, { keyCode: 229 }])('does not consume IME Escape (%j)', (composition) => {
     render(<Harness initiallyOpen />);
     expect(fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape', ...composition })).toBe(true);

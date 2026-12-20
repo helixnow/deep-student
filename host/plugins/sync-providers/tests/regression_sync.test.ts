@@ -77,6 +77,36 @@ const ITEMS_SCHEMA = `
   END;
 `;
 
+// The original shipped Rust schema (eddd54dcb) predates data_hash, but
+// already distinguished unresolved conflicts via resolved_at.
+const LEGACY_CONFLICTS_SCHEMA = `
+  CREATE TABLE __sync_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_name TEXT NOT NULL, record_id TEXT NOT NULL,
+    side TEXT NOT NULL CHECK(side IN ('local','cloud')), data_json TEXT NOT NULL,
+    winning_device_id TEXT, losing_device_id TEXT,
+    detected_at TEXT NOT NULL DEFAULT (datetime('now')),
+    resolved_at TEXT, resolution TEXT
+  );
+`;
+
+function expectRestoredConflicts(db: DatabaseHandle, localIds: string[], archived: string[][]): void {
+  expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(0);
+  expect(db.pluck('SELECT COUNT(*) FROM __change_log')).toBe(0);
+  // Only resolved comparison keys survive, never the old publication queue.
+  expect(db.all(`SELECT table_name, record_id, side, resolution FROM __sync_conflicts ORDER BY record_id`))
+    .toEqual(localIds.map(record_id => ({
+      table_name: 'test_items', record_id, side: 'local', resolution: 'restored_pending',
+    })));
+  expect(db.all<{ record_id: string; side: string; payload: string }>(`
+    SELECT json_extract(data_json,'$.record_id') AS record_id,
+           json_extract(data_json,'$.side') AS side,
+           json_extract(data_json,'$.data_json') AS payload
+    FROM __sync_record_history WHERE reason='restored_source'
+      AND json_extract(data_json,'$.source')='conflict' ORDER BY 1
+  `).map(row => [row.record_id, row.side, row.payload])).toEqual(archived);
+}
+
 function newDb(): DatabaseHandle {
   const db = newHandle();
   db.exec(ITEMS_SCHEMA);
@@ -261,16 +291,15 @@ describe('sync regression R06-R09: reset baseline bounds', () => {
 
   it('r08_reset_baseline_excludes_system_tables', () => {
     const db = newDb();
-    db.exec(`CREATE TABLE __sync_conflicts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL, record_id TEXT NOT NULL,
-        side TEXT NOT NULL CHECK(side IN ('local','cloud')), data_json TEXT NOT NULL,
-        detected_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
+    db.exec(`${LEGACY_CONFLICTS_SCHEMA}
       INSERT INTO __sync_conflicts (table_name, record_id, side, data_json, detected_at)
-      VALUES ('t', 'rid', 'local', '{}', '2024-01-01');`);
+      VALUES ('test_items', 'rid', 'local', '{"title":"prior"}', '2024-01-01');
+      CREATE TABLE __internal (local_version INTEGER, sync_version INTEGER);
+      INSERT INTO __internal VALUES (5, 1);`);
     insertItem(db, 'n1', 'hello', '2024-01-01T00:00:00Z');
     host.ctx.sync.resetSyncBaselineAfterRestore(db);
-    expect(Number(db.pluck('SELECT COUNT(*) FROM __sync_conflicts') ?? 0)).toBe(0);
+    expect(db.pluck('SELECT sync_version FROM __internal')).toBe(1);
+    expectRestoredConflicts(db, ['n1', 'rid'], [['rid', 'local', '{"title":"prior"}']]);
   });
 
   it('r09_reset_baseline_is_idempotent', () => {
@@ -335,17 +364,16 @@ describe('sync regression R10-R13: post-restore baseline', () => {
 
   it('r13_post_restore_clears_unresolved_conflicts', () => {
     const db = newDb();
-    db.exec(`CREATE TABLE __sync_conflicts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL, record_id TEXT NOT NULL,
-        side TEXT NOT NULL CHECK(side IN ('local','cloud')), data_json TEXT NOT NULL,
-        detected_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
+    db.exec(`${LEGACY_CONFLICTS_SCHEMA}
       INSERT INTO __sync_conflicts (table_name, record_id, side, data_json, detected_at)
-      VALUES ('test_items', 'old_conflict', 'local', '{}', '2024-01-01'),
-             ('test_items', 'old_conflict2', 'cloud', '{}', '2024-01-02');`);
+      VALUES ('test_items', 'old_conflict', 'local', '{"title":"left"}', '2024-01-01'),
+             ('test_items', 'old_conflict2', 'cloud', '{"title":"right"}', '2024-01-02');`);
     insertItem(db, 'new', 'x', '2024-01-01T00:00:00Z');
     host.ctx.sync.resetSyncBaselineAfterRestore(db);
-    expect(Number(db.pluck('SELECT COUNT(*) FROM __sync_conflicts') ?? 0)).toBe(0);
+    expectRestoredConflicts(db, ['new', 'old_conflict'], [
+      ['old_conflict', 'local', '{"title":"left"}'],
+      ['old_conflict2', 'cloud', '{"title":"right"}'],
+    ]);
   });
 });
 

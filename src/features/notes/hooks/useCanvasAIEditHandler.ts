@@ -3,7 +3,7 @@ import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import i18n from '@/i18n';
 import type { CrepeEditorApi } from '@/components/crepe';
-import { registerNoteAIEditControl } from '../aiEditControlRegistry';
+import { registerNoteAIEditControl } from '@/shared/notes/aiEditControlRegistry';
 import {
   useAIEditState,
   computeProposedContent,
@@ -38,6 +38,7 @@ type LocalCanvasAIEditRequest = CanvasAIEditRequest & {
 
 /** ★ 2.1 AI 编辑检查点：接受后仍可回滚整轮（P2 起为每笔记栈，上限 MAX_AI_EDIT_CHECKPOINTS 条） */
 export interface AIEditCheckpoint {
+  requestId?: string;
   /** 栈条目 id（回滚/忽略按 id 定位） */
   id: string;
   /** 编辑前的完整内容 */
@@ -258,6 +259,7 @@ export function useCanvasAIEditHandler({
         // P2：accept 时补算 diffLines（等待确认期间的用户编辑会使 startEdit 时的 diff 陈旧），
         // 随检查点入栈供回滚与核对。
         const entry: AIEditCheckpoint = {
+          requestId: request.requestId,
           id: `cp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
           originalContent: contentBeforeApply,
           resultContent: proposedContent,
@@ -349,6 +351,18 @@ export function useCanvasAIEditHandler({
   useEffect(() => {
     if (!noteId || !enabled) return;
     return registerNoteAIEditControl(noteId, {
+      undoSuggestion: async (requestId) => {
+        const pending = pendingRequestRef.current;
+        if (pending) {
+          if (pending.requestId !== requestId) return false;
+          await handleReject();
+          return pendingRequestRef.current === null;
+        }
+        const top = checkpointsRef.current.at(-1);
+        if (!top || top.stale || top.requestId !== requestId) return false;
+        await rollbackCheckpoint(top.id);
+        return !checkpointsRef.current.some((entry) => entry.id === top.id);
+      },
       hasPendingSuggestion: () => pendingRequestRef.current != null,
       rejectPendingSuggestion: async () => {
         if (pendingRequestRef.current != null) {

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { createStore } from 'zustand/vanilla';
 import i18n from '@/i18n';
+import { resourceStoreApi } from '@/features/chat/resources';
 import zhAgentMesh from '@/locales/zh-CN/agentMesh.json';
 import enAgentMesh from '@/locales/en-US/agentMesh.json';
 import {
@@ -363,6 +364,13 @@ describe('Agent Mesh Composer @agent Mention, Folder Pill & Routing', () => {
   });
 
   it('fast-paths 1 external @agent directly to agentMesh.startTurn with PDF context, and wires QueuedMessageStack Steer to agentMesh.steerTurn while running', async () => {
+    const createPageBundle = vi.spyOn(resourceStoreApi, 'createOrReuse').mockResolvedValueOnce({
+      resourceId: 'page-selection-4', hash: 'snapshot-4', isNew: true,
+    });
+    const readPageBundle = vi.spyOn(resourceStoreApi, 'get').mockImplementationOnce(async () => ({
+      id: 'page-selection-4', hash: 'snapshot-4', type: 'retrieval',
+      data: createPageBundle.mock.calls[0][0].data, createdAt: 1, refCount: 1,
+    }));
     const startTurnSpy = vi.fn(async (req) => ({
       threadId: 'thread-claude-1',
       thread: {
@@ -453,6 +461,13 @@ describe('Agent Mesh Composer @agent Mention, Folder Pill & Routing', () => {
     );
     expect(startTurnSpy.mock.calls[0][0].prompt).toContain('<study_context source="raft-atc14.pdf"');
     expect(startTurnSpy.mock.calls[0][0].prompt).toContain('150ms and 300ms');
+
+    expect(startTurnSpy.mock.calls[0][0].contextRefs).toMatchObject([
+      { resourceId: 'page-selection-4', hash: 'snapshot-4', typeId: 'selection' },
+    ]);
+    expect(JSON.parse(createPageBundle.mock.calls[0][0].data).source.pagesContext).toBe(true);
+    readPageBundle.mockRestore();
+    createPageBundle.mockRestore();
 
     // Thread is now waiting_children; user types another message -> enqueues into QueuedMessageStack
     store.getState().setInputValue('心跳间隔改为 50ms 并补跑单测');

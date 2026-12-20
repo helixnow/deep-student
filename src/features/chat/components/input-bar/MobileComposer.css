@@ -1,0 +1,46 @@
+/* The keyboard, safe areas and notices all reduce the height of the chat pane.
+   Let the editor shrink inside that pane, keeping the toolbar outside its scrollport. */
+.chat-v2 .chat-composer-motion-frame--docked:has(.mobile-composer),
+.chat-v2 .chat-composer-motion-frame--docked:has(.mobile-composer) > div,
+.chat-v2 .mobile-composer,
+.mobile-composer > [data-slot="thread-content-shell"],
+.mobile-composer [data-composer-panel-anchor],
+.mobile-composer [data-slot="composer-body"] {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 1;
+  min-height: 0;
+}
+
+.mobile-composer [data-slot="composer-body"] {
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+/* While typing, the keyboard already covers the bottom navigation area. */
+.mobile-composer[data-keyboard-active="true"] {
+  --mobile-safe-area-bottom: 0px;
+}
+
+.mobile-composer [data-slot="composer-body"] > :not([data-slot="composer-text-viewport"]) {
+  flex-shrink: 0;
+}
+
+/* The native field scrolls to the actual caret even after a font or width
+   change. Never center a multi-screen textarea inside the entire chat. */
+.mobile-composer [data-slot="composer-text-viewport"] {
+  min-height: min(40px, 100%);
+  overflow: hidden;
+}
+
+.mobile-composer [data-slot="composer-text-viewport"] > textarea {
+  display: block;
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+@media (max-height: 480px) {
+  .chat-v2 .mobile-composer { padding-top: 4px; }
+  .mobile-composer [data-composer-panel-anchor] { padding-block: 4px; }
+  .mobile-composer [data-slot="composer-body"] { margin-bottom: 4px; }
+}

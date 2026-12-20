@@ -42,15 +42,17 @@ describe('ConfigForm', () => {
     render(<ConfigForm {...baseProps} schema={{ type: 'object', dict: {
       autoExport: { type: 'boolean', meta: { description: '启用自动导出' } },
       endpoint: { type: 'string', meta: { description: '导出地址' } },
+      mode: { type: 'union', list: [{ type: 'const', value: 'slow' }, { type: 'const', value: 'fast' }], meta: { description: '运行方式' } },
     } }} />);
-    expect(screen.getByRole('switch', { name: '启用自动导出' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: '启用自动导出' })).toBeInTheDocument();
     expect(screen.getByLabelText('导出地址')).toBeInTheDocument();
+    expect(screen.getByRole('radiogroup', { name: '运行方式' })).toBeInTheDocument();
     expect(screen.getByText('autoExport')).toBeInTheDocument();
   });
-  it('RF-W35-config-schema-form: renders switches, segmented options, text and number inputs from the schema with defaults', () => {
+  it('RF-W35-config-schema-form: renders checkboxes, segmented options, text and number inputs from the schema with defaults', () => {
     render(<ConfigForm {...baseProps} />);
 
-    expect(screen.getByRole('switch', { name: 'enabled' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'enabled' })).toBeChecked();
     expect(screen.getByRole('radiogroup', { name: 'mode' })).toBeInTheDocument();
     expect(screen.getByRole('radio', { name: 'balanced' })).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByLabelText('endpoint')).toHaveValue('https://example.test');
@@ -70,7 +72,7 @@ describe('ConfigForm', () => {
       />,
     );
 
-    await user.click(screen.getByRole('switch', { name: 'enabled' }));
+    await user.click(screen.getByRole('checkbox', { name: 'enabled' }));
     await user.click(screen.getByRole('radio', { name: 'fast' }));
     await user.clear(screen.getByLabelText('endpoint'));
     await user.type(screen.getByLabelText('endpoint'), 'https://changed.test');
@@ -146,13 +148,16 @@ describe('ConfigForm', () => {
     render(<ConfigForm {...baseProps} values={{ label: 'x' }} saving />);
 
     expect(screen.getByRole('button', { name: '保存中' })).toBeDisabled();
-    expect(screen.getByRole('switch', { name: 'enabled' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'enabled' })).toBeDisabled();
+    expect(screen.getByRole('spinbutton')).toBeDisabled();
+    for (const input of screen.getAllByRole('textbox')) expect(input).toBeDisabled();
+    for (const option of screen.getAllByRole('radio')) expect(option).toBeDisabled();
   });
 
   it('reports the empty configuration state without inventing fields', async () => {
     render(<ConfigForm {...baseProps} schema={null} values={{ arbitrary: 1 }} onSave={vi.fn()} />);
 
     expect(screen.getByText('该插件没有可编辑的配置项')).toBeInTheDocument();
-    await waitFor(() => expect(screen.queryByRole('switch')).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('checkbox')).toBeNull());
   });
 });

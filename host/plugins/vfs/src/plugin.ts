@@ -430,17 +430,17 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       'dstu_folder_get',
       ({ folderId }) => getFolderCommand(deps, folderId),
     );
-    ctx.commands.register<{ folderId: string; title: string }>(
+    ctx.commands.register<{ folderId: string; title: string; expectedName?: string | null }>(
       'dstu_folder_rename',
-      ({ folderId, title }) => renameFolderCommand(deps, folderId, title),
+      ({ folderId, title, expectedName }) => renameFolderCommand(deps, folderId, title, expectedName),
     );
     ctx.commands.register<{ folderId: string }>(
       'dstu_folder_delete',
       ({ folderId }) => deleteFolderCommand(deps, folderId),
     );
-    ctx.commands.register<{ folderId: string; newParentId?: string | null }>(
+    ctx.commands.register<{ folderId: string; newParentId?: string | null; expectedLocation?: { folderId: string | null } | null }>(
       'dstu_folder_move',
-      ({ folderId, newParentId }) => moveFolderCommand(deps, folderId, newParentId),
+      ({ folderId, newParentId, expectedLocation }) => moveFolderCommand(deps, folderId, newParentId, expectedLocation?.folderId),
     );
     ctx.commands.register<{ folderId: string; isExpanded: boolean }>(
       'dstu_folder_set_expanded',
@@ -454,9 +454,9 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       'dstu_folder_remove_item',
       ({ itemType, itemId }) => removeFolderItemCommand(deps, itemType, itemId),
     );
-    ctx.commands.register<{ itemType: string; itemId: string; newFolderId?: string | null }>(
+    ctx.commands.register<{ itemType: string; itemId: string; newFolderId?: string | null; expectedLocation?: { folderId: string | null } | null }>(
       'dstu_folder_move_item',
-      ({ itemType, itemId, newFolderId }) => moveFolderItemCommand(deps, itemType, itemId, newFolderId),
+      ({ itemType, itemId, newFolderId, expectedLocation }) => moveFolderItemCommand(deps, itemType, itemId, newFolderId, expectedLocation?.folderId),
     );
     ctx.commands.register<Record<string, never>>('dstu_folder_list', () => listFoldersCommand(deps));
     ctx.commands.register<Record<string, never>>('dstu_folder_get_tree', () => getFolderTreeCommand(deps));
@@ -557,12 +557,13 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
         dst,
       ),
     );
-    ctx.commands.register<{ path: string; newName: string }>(
+    ctx.commands.register<{ path: string; newName: string; expectedName?: string | null }>(
       'dstu_rename',
-      ({ path, newName }) => renameCommand(
+      ({ path, newName, expectedName }) => renameCommand(
         { database, log: ctx.logger, emit: (event, payload) => ctx.backendEvents.emit(event, payload) },
         path,
         newName,
+        expectedName,
       ),
     );
     ctx.commands.register<DstuSetMetadataArgs>(

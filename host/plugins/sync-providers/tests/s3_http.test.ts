@@ -4,7 +4,8 @@
  */
 
 import './local-fs-fixture.ts';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -12,6 +13,7 @@ import { NodeHttpHandler } from '@smithy/node-http-handler';
 import type { HttpRequest } from '@smithy/types';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import type { HttpRequestInit, HttpService } from '../../../platform/http/api.ts';
+import { createDesktopHttp } from '../../../platform/http/index.ts';
 import { setHttpLookup } from '../src/http.ts';
 import { S3Storage } from '../src/s3.ts';
 import { createS3RequestHandler } from '../src/s3_http.ts';
@@ -231,6 +233,30 @@ describe('s3.rs operation_attempt_timeout', () => {
 });
 
 describe('S3Storage goes through ctx.http', () => {
+  it('finishes a file download when the server closes during write backpressure', async () => {
+    // undici #5360 could throw from the socket end handler, outside fetch's promise.
+    const bytes = Buffer.alloc(2 * 1024 * 1024 + 17, 0x24);
+    const server = await listen((req, res) => {
+      res.writeHead(200, { 'content-length': String(bytes.length), connection: 'close' });
+      res.end(req.method === 'HEAD' ? undefined : bytes);
+    });
+    const http = createDesktopHttp({ env: {}, platformProxy: async () => null });
+    setHttpLookup(() => http);
+    const dir = await mkdtemp(join(tmpdir(), 's3-close-'));
+    const localPath = join(dir, 'download.zip');
+    try {
+      const storage = new S3Storage({
+        endpoint: `http://127.0.0.1:${server.port}`, bucket: 'bucket', accessKeyId: 'a', secretAccessKey: 's',
+        region: 'us-east-1', pathStyle: true,
+      }, 'root');
+      await storage.getFile('backups/fixture.zip', localPath);
+      expect((await readFile(localPath)).equals(bytes)).toBe(true);
+    } finally {
+      await http.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('cancels multipart retry backoff but still aborts the incomplete upload', async () => {
     const controller = new AbortController();
     setCancelToken(controller.signal);

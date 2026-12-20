@@ -23,8 +23,10 @@ import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { cn } from '@/utils/cn';
+import { controlOwnsActivation } from '@/utils/keyboard';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { resourceTypeAnchorKind } from '@/shared/resource-types/lookup';
+import { checkpointStudyTime } from '@/shared/studyTimeSession';
 import { speak as speakTts, stop as stopTts } from '@/utils/tts';
 import SprintFsrsCardStage from './cards/SprintFsrsCardStage';
 import SprintMistakeCardStage, {
@@ -706,6 +708,8 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
 
   useEffect(() => {
     if (phase.kind !== 'active') return undefined;
+    // Reading the first question is already study, before the first reveal.
+    void checkpointStudyTime('sprint-open');
     const timer = window.setInterval(() => {
       const next = Math.max(0, Math.floor((Date.now() - sessionStartedAtRef.current) / 1000));
       setElapsedSeconds(next);
@@ -1064,7 +1068,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   const onWindowKeyDown = useCallback(
     (rawEvent: Event) => {
       const event = rawEvent as KeyboardEvent;
-      if (isComposingKeyEvent(event) || event.defaultPrevented || event.repeat) return;
+      if (isComposingKeyEvent(event) || event.defaultPrevented || event.repeat || controlOwnsActivation(event)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
 
       if (event.key === 'Escape') {
@@ -1264,6 +1268,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       aria-modal="true"
       aria-label={t('examSprint.player.dialogLabel')}
       data-testid="unified-daily-sprint-player"
+      data-study-active={phase.kind === 'active'}
       data-split-docked={splitDocked ? 'true' : undefined}
       style={{
         zIndex: Z_INDEX.modal,

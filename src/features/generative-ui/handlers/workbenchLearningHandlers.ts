@@ -4,7 +4,6 @@
 
 import i18next from 'i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { workbenchBus } from '@/features/workbench';
 import { getTodayLearningSnapshot } from '@/features/learning-today/todayLearningStore';
 import { openTodayReviewTarget } from '@/features/learning-today/openTodayReview';
 import { fileManager } from '@/utils/fileManager';
@@ -15,6 +14,9 @@ function fallbackLabel(key: string, defaultValue: string): string {
   const text = i18next.t(`generativeUi:${key}`, { defaultValue });
   return typeof text === 'string' && text ? text : defaultValue;
 }
+
+// The public workbench entry includes app views. Load it only when an action opens one.
+const loadWorkbenchBus = async () => (await import('@/features/workbench')).workbenchBus;
 
 const FLASHCARDS_DUE_ACTIVATE = {
   typeId: 'flashcards',
@@ -56,7 +58,7 @@ export function createWorkbenchLearningHandlers(
         const today = getTodayLearningSnapshot();
         if (today.cards === 0 && today.mistakes > 0) openTodayReviewTarget('mistakes');
         else if (today.cards === 0 && today.notes > 0) openTodayReviewTarget('notes');
-        else await workbenchBus.activateDetailed(FLASHCARDS_DUE_ACTIVATE);
+        else await (await loadWorkbenchBus()).activateDetailed(FLASHCARDS_DUE_ACTIVATE);
       },
     },
     'review-mistakes': {
@@ -72,7 +74,7 @@ export function createWorkbenchLearningHandlers(
       get label() { return labels.openQbank ?? fallbackLabel('workbench.briefing.open_qbank', '打开题目集'); },
       riskLevel: 'low',
       handler: async () => {
-        workbenchBus.launch({ typeId: 'exam', reason: 'api' });
+        (await loadWorkbenchBus()).launch({ typeId: 'exam', reason: 'api' });
       },
     },
     'export-plan': {
@@ -97,7 +99,7 @@ export function createWorkbenchLearningHandlers(
           );
           return;
         }
-        workbenchBus.launch({ typeId: 'files', reason: 'api' });
+        (await loadWorkbenchBus()).launch({ typeId: 'files', reason: 'api' });
       },
     },
     'review-notes': {
@@ -113,7 +115,7 @@ export function createWorkbenchLearningHandlers(
       get label() { return labels.openTaskDashboard ?? fallbackLabel('workbench.dashboard.open_task_dashboard', '打开制卡任务'); },
       riskLevel: 'low',
       handler: async () => {
-        workbenchBus.launch({ typeId: 'taskDashboard', reason: 'api' });
+        (await loadWorkbenchBus()).launch({ typeId: 'taskDashboard', reason: 'api' });
       },
     },
   };

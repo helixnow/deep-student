@@ -9,7 +9,7 @@ import type { ChatToolRuntime, JsonValue, PipelineSendRequest } from '../api.ts'
 import { PlanGateManager } from '../src/authority-mode.ts';
 import { historyMessage } from '../src/history-replay.ts';
 import { makeTransientSkillMessage } from '../src/microcompact.ts';
-import { CITATION_GUIDE, PromptBuilder, RESPONSE_LANGUAGE_RULE } from '../src/prompt-builder.ts';
+import { ANSWER_SCOPE_RULES, CITATION_GUIDE, PromptBuilder, RESPONSE_LANGUAGE_RULE } from '../src/prompt-builder.ts';
 import { combineUserContent } from '../src/context.ts';
 import { REQUEST_MANIFEST_TAG, buildRequestManifest, topLevelSections, withRequestManifest,
   type RequestManifest } from '../src/request-manifest.ts';
@@ -32,12 +32,13 @@ describe('manifest contents', () => {
     const sections = topLevelSections(prompt, hasher);
     const names = sections.map(section => section.name);
     expect(names.slice(names.indexOf('system_instructions'))).toEqual([
-      'system_instructions', 'response_language', 'learner_communication_rules', 'citation_rules',
+      'system_instructions', 'response_language', 'learner_communication_rules', 'citation_rules', 'answer_scope',
     ]);
     expect(sections.find(section => section.name === 'system_instructions')).toMatchObject(
       digest('<system_instructions>\n基础指令\n</system_instructions>'));
     expect(sections.find(section => section.name === 'response_language')).toMatchObject(digest(RESPONSE_LANGUAGE_RULE));
     expect(sections.find(section => section.name === 'citation_rules')).toMatchObject(digest(CITATION_GUIDE));
+    expect(sections.find(section => section.name === 'answer_scope')).toMatchObject(digest(ANSWER_SCOPE_RULES));
     expect(sections.reduce((sum, section) => sum + section.bytes, 0) + 2 * (sections.length - 1)).toBe(Buffer.byteLength(prompt, 'utf8'));
   });
 

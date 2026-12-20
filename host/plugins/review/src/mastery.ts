@@ -117,9 +117,10 @@ export class Mastery extends Service implements MasteryService {
     if (concept === null) throw appError('Validation', 'mastery concept_key unavailable for question');
     return database(() => {
       const outcome = correct ? 'correct' : 'wrong', base = `me_qbank_${submissionId}`, chain = repo.correctionChain(conn, base);
-      if (!chain.length) return this._record(conn, base, 'qbank', concept, questionId, outcome);
+      const meta = { subject: subjectFromTags(tags) };
+      if (!chain.length) return this._record(conn, base, 'qbank', concept, questionId, outcome, meta);
       const latest = chain.filter(e => e.deleted_at === null).sort((a, b) => b.revision - a.revision)[0];
-      if (latest?.outcome === outcome) return repo.recomputeStateWithConn(conn, concept);
+      if (latest?.outcome === outcome) return repo.recomputeStateWithConn(conn, concept, meta);
       const stale = new Set<string>(), now = utcNow().rfc;
       for (const e of chain.filter(e => e.deleted_at === null)) {
         repo.tombstone(conn, e.id, now); if (e.concept_key !== concept) stale.add(e.concept_key);
@@ -128,7 +129,7 @@ export class Mastery extends Service implements MasteryService {
       const correctionId = `${base}_r${revision}`;
       repo.insertCorrection(conn, correctionId, now, concept, questionId, outcome);
       for (const c of stale) repo.recomputeStateWithConn(conn, c);
-      const state = repo.recomputeStateWithConn(conn, concept);
+      const state = repo.recomputeStateWithConn(conn, concept, meta);
       this.ctx.logger('review').info(
         '[Mastery] qbank verdict corrected submission=%s -> %s (%s) concept=%s score=%s total=%d',
         submissionId, outcome, correctionId, concept, state.score.toFixed(3), state.total,
@@ -146,11 +147,32 @@ export class Mastery extends Service implements MasteryService {
     repo.insertInsightRecallVerdict(conn, insightId, sessionId, success, now);
   }
   recomputeAllStatesWithConn(conn: SqlExecutor): number {
-    return database(() => { const concepts = repo.allConcepts(conn); for (const c of concepts) repo.recomputeStateWithConn(conn, c); return concepts.length; });
+    return database(() => {
+      const concepts = repo.allConcepts(conn);
+      const subjects = repo.qbankSubjects(conn, subjectFromTags);
+      for (const concept of concepts) {
+        const subject = subjects.get(concept) ?? (concept.startsWith('item:') ? null : subjectFromTags([concept]));
+        repo.recomputeStateWithConn(conn, concept, { subject });
+      }
+      return concepts.length;
+    });
   }
   syncAllLearnerProfiles(): number {
-    const states = database(() => repo.allStates(this._db()));
+    const states = database(() => {
+      const db = this._db();
+      repo.restoreMissingSubjects(db, () => this.ctx.storage.database('mistakes'), subjectFromTags, false);
+      return repo.allStates(db);
+    });
     for (const state of states) this.syncLearnerProfile(state); return states.length;
+  }
+  refreshMissingSubjects(): number {
+    const db = this._db();
+    const filled = database(() => repo.restoreMissingSubjects(db, () => this.ctx.storage.database('mistakes'), subjectFromTags, true));
+    for (const concept of filled) {
+      const state = this.getState(concept);
+      if (state) this.syncLearnerProfile(state);
+    }
+    return filled.size;
   }
   getState(concept: string): MasteryState | null { return database(() => repo.getState(this._db(), concept)); }
   weakConcepts(limit: number): MasteryState[] { return database(() => repo.weakConcepts(this._db(), limit)); }
@@ -171,6 +193,7 @@ export class Mastery extends Service implements MasteryService {
       if (sink) {
         database(() => sink.upsertWeakPointFromMastery(this._db(), state.conceptKey, {
           score: state.score, total: state.total, wrongCount: state.wrongCount, recentWrongSummary: summary,
+          lastSignalAt: state.lastSignalAt,
           ...(meta?.subject ? { subject: meta.subject } : {}),
           ...(meta && meta.relapseCount > 0 ? { relapseCount: meta.relapseCount } : {}),
         }));
@@ -178,7 +201,9 @@ export class Mastery extends Service implements MasteryService {
           '[Mastery] upserted weak_point source=mastery concept=%s', state.conceptKey,
         );
       }
-    } else if (state.total === 0 || state.score > repo.RECOVER_SCORE_THRESHOLD) {
+    } else if (state.total === 0 || state.score > repo.RECOVER_SCORE_THRESHOLD
+      || (sink && state.total < repo.MIN_TOTAL_FOR_WEAK
+        && database(() => repo.hasRetractedEvents(this._db(), state.conceptKey)))) {
       if (sink) {
         database(() => sink.removeWeakPointFromMastery(this._db(), state.conceptKey));
         this.ctx.logger('review').debug(

@@ -426,6 +426,14 @@
             "x-option": "null"
           },
           "optional": true
+        },
+        {
+          "key": "forImport",
+          "rustName": "for_import",
+          "schema": {
+            "type": "boolean"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -518,6 +526,62 @@
         "items": {
           "$ref": "#/$defs/BackupVersion"
         }
+      },
+      "error": {
+        "$ref": "_shared.json#/$defs/AppError"
+      },
+      "frontend": "app"
+    },
+    {
+      "name": "cloud_sync_recover_object",
+      "lane": "L23-sync-providers",
+      "source": "host/plugins/sync-providers/src/entry.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "config",
+          "rustName": "config",
+          "schema": {
+            "$ref": "_shared.json#/$defs/CloudStorageConfig"
+          },
+          "optional": false
+        },
+        {
+          "key": "objectKey",
+          "rustName": "object_key",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/RecoveredObject"
+      },
+      "error": {
+        "$ref": "_shared.json#/$defs/AppError"
+      },
+      "frontend": "app"
+    },
+    {
+      "name": "cloud_sync_release_transfer",
+      "lane": "L23-sync-providers",
+      "source": "host/plugins/sync-providers/src/entry.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "path",
+          "rustName": "path",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        }
+      ],
+      "injected": [],
+      "result": {
+        "type": "boolean"
       },
       "error": {
         "$ref": "_shared.json#/$defs/AppError"
@@ -814,6 +878,22 @@
       ],
       "additionalProperties": false,
       "x-rust": "dstu_sync::cloud_storage::traits::FileInfo"
+    },
+    "RecoveredObject": {
+      "type": "object",
+      "properties": {
+        "localPath": {
+          "type": "string"
+        },
+        "manifestChecksumVerified": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "localPath",
+        "manifestChecksumVerified"
+      ],
+      "additionalProperties": false
     },
     "SyncStatus": {
       "type": "object",

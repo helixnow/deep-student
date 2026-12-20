@@ -27,6 +27,7 @@ import {
   subscribeWorkbenchGestureFrames,
   type WorkbenchGestureFrameSignal,
 } from '@/features/workbench/core/workbenchGestureFollowers';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import './AppMenu.css';
 
@@ -365,6 +366,7 @@ export function AppMenuContent({
     constrained?: boolean;
   }>({ top: 0, left: 0, origin: 'top', availableHeight: 0 });
   const [internalSearchValue, setInternalSearchValue] = React.useState('');
+  const menuViewport = React.useRef<HTMLDivElement>(null);
   const fallbackContentRef = React.useRef<HTMLDivElement | null>(null);
   const contentRef = ctx?.contentRef ?? fallbackContentRef;
   const portalContainerRef = React.useRef<HTMLElement | null>(null);
@@ -453,7 +455,12 @@ export function AppMenuContent({
         // 下方放得下就向下；否则上方放得下就向上；两边都放不下时选空间大的一侧，
         // 并把菜单高度限制在该侧（内部滚动）。之前两边都放不下时整体贴到视口底部，
         // 菜单会盖住自己的触发按钮和顶部状态栏（导图「更多操作」这类长菜单）。
-        const naturalHeight = Math.max(contentRect.height, contentEl.scrollHeight);
+        // 限高菜单的滚动在内层。测量未裁切内容，防止位置观察器把收缩后的
+        // 高度误当成自然高度，再次展开菜单并遮住触发器。
+        const inner = menuViewport.current;
+        const overflow = inner ? Math.max(0, inner.scrollHeight - inner.clientHeight) : 0;
+        const desiredHeight = Math.max(contentRect.height + overflow, contentEl.scrollHeight);
+        const naturalHeight = typeof maxHeight === 'number' ? Math.min(maxHeight, desiredHeight) : desiredHeight;
         const spaceBelow = viewport.height - pad - (triggerRect.bottom + gap);
         const spaceAbove = triggerRect.top - gap - pad;
         if (naturalHeight <= spaceBelow) {
@@ -567,7 +574,7 @@ export function AppMenuContent({
       removeVisualViewportListener();
       unsubscribeGestureFrames();
     };
-  }, [align, collisionPadding, contentRef, contextPositionX, contextPositionY, menuMode, shouldRender, triggerRef]);
+  }, [align, collisionPadding, contentRef, contextPositionX, contextPositionY, maxHeight, menuMode, shouldRender, triggerRef]);
 
   const getEnabledItems = React.useCallback((): HTMLElement[] => {
     const root = contentRef.current;
@@ -706,7 +713,14 @@ export function AppMenuContent({
         // 否则保持 CSS（.app-menu-content 默认 110）行为不变，避免污染既有调用点。
         // 调用方传入的 style.zIndex 优先级最高（兼容显式覆盖）。
         ...(nestedZ !== null ? { zIndex: nestedZ } : {}),
-        ...(maxHeight ? { maxHeight, display: 'flex', flexDirection: 'column' as const, overflow: 'hidden' } : {}),
+        ...(maxHeight ? {
+          maxHeight: position.constrained
+            ? `min(${typeof maxHeight === 'number' ? `${maxHeight}px` : maxHeight}, ${position.availableHeight}px)`
+            : maxHeight,
+          display: 'flex',
+          flexDirection: 'column' as const,
+          overflow: 'hidden',
+        } : {}),
         '--app-menu-available-height': position.availableHeight
           ? `${position.availableHeight}px`
           : undefined,
@@ -734,7 +748,7 @@ export function AppMenuContent({
       )}
       <AppMenuSubLevelProvider>
         {maxHeight ? (
-          <CustomScrollArea style={{ flex: 1, minHeight: 0 }}>
+          <CustomScrollArea viewportRef={menuViewport} style={{ flex: 1, minHeight: 0 }}>
             {children}
           </CustomScrollArea>
         ) : (
@@ -863,14 +877,21 @@ AppMenuItem.displayName = 'AppMenuItem';
 // 没有协调器时多个飞出层会同时叠加显示。
 interface AppMenuSubLevelContextValue {
   activeSubId: string | null;
+  hoverDelay: number;
+  protectUntil: React.MutableRefObject<number>;
   setActiveSubId: React.Dispatch<React.SetStateAction<string | null>>;
 }
 
 const AppMenuSubLevelContext = React.createContext<AppMenuSubLevelContextValue | null>(null);
 
-function AppMenuSubLevelProvider({ children }: { children: React.ReactNode }) {
+/** Share sibling selection inside an existing menu shell. Click and keyboard never wait. */
+export function AppMenuSubLevelProvider({ children, hoverDelay = 0 }: { children: React.ReactNode; hoverDelay?: number }) {
   const [activeSubId, setActiveSubId] = React.useState<string | null>(null);
-  const value = React.useMemo(() => ({ activeSubId, setActiveSubId }), [activeSubId]);
+  const protectUntil = React.useRef(0);
+  const value = React.useMemo(
+    () => ({ activeSubId, setActiveSubId, hoverDelay, protectUntil }),
+    [activeSubId, hoverDelay],
+  );
   return (
     <AppMenuSubLevelContext.Provider value={value}>
       {children}
@@ -893,6 +914,7 @@ interface AppMenuSubContextValue {
   openOnClick: boolean;
   keyboardFocusRequest: number;
   openSub: () => void;
+  hoverSub: () => void;
   openSubWithKeyboard: () => void;
   closeSub: () => void;
   toggleSub: () => void;
@@ -908,14 +930,46 @@ export function AppMenuSub({ children, openOnClick = false }: AppMenuSubProps) {
   const [keyboardFocusRequest, setKeyboardFocusRequest] = React.useState(0);
   const triggerRef = React.useRef<HTMLDivElement>(null);
   const contentRef = React.useRef<HTMLDivElement>(null);
-  const closeTimerRef = React.useRef<number | null>(null);
+  const hoverTimerRef = React.useRef<number | null>(null);
   const subId = React.useId();
   const levelCtx = React.useContext(AppMenuSubLevelContext);
+  const hoverDelay = levelCtx?.hoverDelay ?? 0;
+  const protectUntil = levelCtx?.protectUntil;
 
-  const clearCloseTimer = React.useCallback(() => {
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
+  // Crossing a neighbouring row on the way to the flyout must not replace it.
+  // Project the previous pointer position onto the flyout's near edge, including left flips.
+  React.useEffect(() => {
+    if (!open || shouldOpenOnClick || !hoverDelay || !protectUntil) return;
+    let previous: MouseEvent | undefined;
+    const dispose = registerEventEntries([{
+      target: 'document', type: 'mousemove', listener: (event) => {
+        const point = event as MouseEvent;
+        const from = previous;
+        previous = point;
+        const panel = contentRef.current;
+        if (!panel || !from || panel.contains(point.target as Node)) {
+          protectUntil.current = 0;
+          return;
+        }
+        const rect = panel.getBoundingClientRect();
+        const edge = from.clientX < rect.left ? rect.left : rect.right;
+        const progress = (point.clientX - from.clientX) / (edge - from.clientX);
+        const movingInside = progress > 0 && progress <= 1
+          && point.clientY >= from.clientY + progress * (rect.top - from.clientY)
+          && point.clientY <= from.clientY + progress * (rect.bottom - from.clientY);
+        protectUntil.current = movingInside ? Date.now() + 360 : 0;
+      },
+    }]);
+    return () => {
+      dispose();
+      protectUntil.current = 0;
+    };
+  }, [hoverDelay, open, protectUntil, shouldOpenOnClick]);
+
+  const clearHoverTimer = React.useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
     }
   }, []);
 
@@ -928,26 +982,26 @@ export function AppMenuSub({ children, openOnClick = false }: AppMenuSubProps) {
   }, [levelCtx, subId]);
 
   const openSub = React.useCallback(() => {
-    clearCloseTimer();
+    clearHoverTimer();
     claimActive();
     setOpen(true);
-  }, [claimActive, clearCloseTimer]);
+  }, [claimActive, clearHoverTimer]);
 
   const openSubWithKeyboard = React.useCallback(() => {
-    clearCloseTimer();
+    clearHoverTimer();
     claimActive();
     setOpen(true);
     setKeyboardFocusRequest((request) => request + 1);
-  }, [claimActive, clearCloseTimer]);
+  }, [claimActive, clearHoverTimer]);
 
   const closeSub = React.useCallback(() => {
-    clearCloseTimer();
+    clearHoverTimer();
     releaseActive();
     setOpen(false);
-  }, [clearCloseTimer, releaseActive]);
+  }, [clearHoverTimer, releaseActive]);
 
   const toggleSub = React.useCallback(() => {
-    clearCloseTimer();
+    clearHoverTimer();
     const next = !open;
     if (next) {
       claimActive();
@@ -955,33 +1009,44 @@ export function AppMenuSub({ children, openOnClick = false }: AppMenuSubProps) {
       releaseActive();
     }
     setOpen(next);
-  }, [claimActive, clearCloseTimer, open, releaseActive]);
+  }, [claimActive, clearHoverTimer, open, releaseActive]);
 
-  const scheduleClose = React.useCallback(() => {
+  const scheduleHover = React.useCallback((action: () => void, delay: number) => {
+    clearHoverTimer();
+    if (!delay) return action();
+    const limit = Date.now() + 1200;
+    const commit = () => {
+      if (protectUntil && Date.now() < Math.min(limit, protectUntil.current)) {
+        hoverTimerRef.current = window.setTimeout(commit, 80);
+      } else {
+        action();
+      }
+    };
+    hoverTimerRef.current = window.setTimeout(commit, delay);
+  }, [clearHoverTimer, protectUntil]);
+
+  const hoverSub = () => scheduleHover(openSub, open ? 0 : hoverDelay);
+  const scheduleClose = () => {
     if (shouldOpenOnClick) return;
-    clearCloseTimer();
-    closeTimerRef.current = window.setTimeout(() => {
-      releaseActive();
-      setOpen(false);
-      closeTimerRef.current = null;
-    }, 120);
-  }, [clearCloseTimer, releaseActive, shouldOpenOnClick]);
+    if (!open) return clearHoverTimer();
+    scheduleHover(closeSub, hoverDelay ? 360 : 120);
+  };
 
   // 同级互斥：另一个同级子菜单成为激活项时，本子菜单立即收合
   const levelActiveSubId = levelCtx?.activeSubId;
   React.useEffect(() => {
     if (!levelCtx) return;
     if (open && levelActiveSubId !== subId) {
-      clearCloseTimer();
+      clearHoverTimer();
       setOpen(false);
     }
-  }, [clearCloseTimer, levelActiveSubId, levelCtx, open, subId]);
+  }, [clearHoverTimer, levelActiveSubId, levelCtx, open, subId]);
 
   React.useEffect(() => {
     return () => {
-      clearCloseTimer();
+      clearHoverTimer();
     };
-  }, [clearCloseTimer]);
+  }, [clearHoverTimer]);
   
   return (
     <AppMenuSubContext.Provider value={{
@@ -992,6 +1057,7 @@ export function AppMenuSub({ children, openOnClick = false }: AppMenuSubProps) {
       openOnClick: shouldOpenOnClick,
       keyboardFocusRequest,
       openSub,
+      hoverSub,
       openSubWithKeyboard,
       closeSub,
       toggleSub,
@@ -999,9 +1065,13 @@ export function AppMenuSub({ children, openOnClick = false }: AppMenuSubProps) {
     }}>
       <div 
         className="app-menu-sub"
-        onMouseEnter={shouldOpenOnClick ? undefined : openSub}
         onMouseLeave={shouldOpenOnClick ? undefined : scheduleClose}
-        onBlur={shouldOpenOnClick ? undefined : scheduleClose}
+        onBlur={(event) => {
+          if (event.defaultPrevented) return;
+          const next = event.relatedTarget;
+          if (next instanceof Node && (contentRef.current?.contains(next) || triggerRef.current?.contains(next))) return;
+          scheduleClose();
+        }}
       >
         {children}
       </div>
@@ -1035,13 +1105,14 @@ export function AppMenuSubTrigger({ icon, children, disabled, className, onClick
         if (event.defaultPrevented) return;
         if (!disabled) {
           if (subCtx?.openOnClick) return;
-          subCtx?.openSub();
+          subCtx?.hoverSub();
         }
       }}
       onClick={(event) => {
         onClick?.(event);
-        if (event.defaultPrevented || disabled || !subCtx?.openOnClick) return;
-        subCtx.toggleSub();
+        if (event.defaultPrevented || disabled || !subCtx) return;
+        if (subCtx.openOnClick) subCtx.toggleSub();
+        else subCtx.openSub();
       }}
       onKeyDown={(event) => {
         onKeyDown?.(event);
@@ -1051,7 +1122,7 @@ export function AppMenuSubTrigger({ icon, children, disabled, className, onClick
           event.stopPropagation();
           subCtx.openSubWithKeyboard();
         }
-        if (event.key === 'Escape' || event.key === 'ArrowLeft') {
+        if (subCtx.open && (event.key === 'Escape' || event.key === 'ArrowLeft')) {
           event.preventDefault();
           event.stopPropagation();
           subCtx.closeSub();
@@ -1067,10 +1138,15 @@ export function AppMenuSubTrigger({ icon, children, disabled, className, onClick
   );
 }
 
-export type AppMenuSubContentProps = React.HTMLAttributes<HTMLDivElement>;
+export interface AppMenuSubContentProps extends React.HTMLAttributes<HTMLDivElement> {
+  /** On narrow screens an overlapping submenu needs an explicit route back. */
+  backLabel?: string;
+}
 
 export function AppMenuSubContent({
   className,
+  style,
+  backLabel,
   children,
   onKeyDown,
   onFocusCapture,
@@ -1083,6 +1159,7 @@ export function AppMenuSubContent({
     left: number;
     top: number;
     availableHeight: number;
+    overlapsTrigger: boolean;
   } | null>(null);
   const presence = useMotionPresence(!!subCtx?.open, {
     exitMs: readCssDurationMs('--dropdown-close-dur', 150),
@@ -1156,14 +1233,16 @@ export function AppMenuSubContent({
       const maxTop = Math.max(viewportPadding, viewport.height - contentRect.height - viewportPadding);
       const top = Math.min(Math.max(viewportPadding, targetTop), maxTop);
       const availableHeight = Math.max(0, viewport.height - viewportPadding * 2);
+      const overlapsTrigger = left < triggerRect.right && left + contentRect.width > triggerRect.left;
 
       setPosition((prev) => (
         prev
         && prev.left === left
         && prev.top === top
         && prev.availableHeight === availableHeight
+        && prev.overlapsTrigger === overlapsTrigger
           ? prev
-          : { left, top, availableHeight }
+          : { left, top, availableHeight, overlapsTrigger }
       ));
     };
 
@@ -1201,6 +1280,11 @@ export function AppMenuSubContent({
   const handleSubContentKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     onKeyDown?.(event);
     if (event.defaultPrevented) return;
+    if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]')
+      && (event.nativeEvent.isComposing || event.key.startsWith('Arrow') || event.key === 'Home' || event.key === 'End')) {
+      event.stopPropagation();
+      return;
+    }
     const items = getEnabledItems();
     const active = document.activeElement instanceof HTMLElement
       ? document.activeElement.closest<HTMLElement>(
@@ -1265,16 +1349,14 @@ export function AppMenuSubContent({
         onFocusCapture?.(event);
         if (!event.defaultPrevented) subCtx.openSub();
       }}
-      onBlur={(event) => {
-        onBlur?.(event);
-        if (!event.defaultPrevented) subCtx.scheduleClose();
-      }}
+      onBlur={onBlur}
       onKeyDown={handleSubContentKeyDown}
       style={{
         position: 'fixed',
         left: position?.left ?? 8,
         top: position?.top ?? 8,
         visibility: position ? 'visible' : 'hidden',
+        ...style,
         pointerEvents: presence.exiting || !subCtx.open ? 'none' : undefined,
         '--app-menu-available-height': position?.availableHeight
           ? `${position.availableHeight}px`
@@ -1283,6 +1365,20 @@ export function AppMenuSubContent({
       {...rest}
     >
       <AppMenuSubLevelProvider>
+        {backLabel && position?.overlapsTrigger && (
+          <AppMenuItem
+            className="app-menu-sub-back"
+            icon={<CaretRight className="rotate-180" />}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              subCtx.closeSub();
+              subCtx.triggerRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            {backLabel}
+          </AppMenuItem>
+        )}
         {children}
       </AppMenuSubLevelProvider>
     </div>,

@@ -70,7 +70,10 @@ describe('SandboxWorkbenchSurface', () => {
     const { container } = render(<SandboxWorkbenchSurface embedded />);
 
     expect(screen.getByRole('heading', { name: 'Open Preview' })).toBeInTheDocument();
-    expect(container.querySelector('iframe')).not.toBeNull();
+    const iframe = container.querySelector('iframe');
+    expect(iframe).not.toBeNull();
+    expect(iframe).toHaveAttribute('title', 'Open Preview');
+    expect(iframe).toHaveAttribute('sandbox', '');
   });
 
   it('keeps the iframe mounted when refreshing the session metadata', () => {

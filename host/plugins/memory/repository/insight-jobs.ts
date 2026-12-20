@@ -13,6 +13,16 @@ function databaseResult<T>(action: () => T): T {
   }
 }
 
+/** Older corrections used the same payload as a first projection. A
+ * completed materialization is evidence that a missing card should stay
+ * absent even on a device which never received its old synthetic task. */
+export function hasCompletedProjection(conn: SqlExecutor, insightId: string): boolean {
+  return Boolean(conn.pluck(`SELECT EXISTS(SELECT 1 FROM insight_jobs
+    WHERE job_type='srs_projection' AND dedupe_key=?1 AND status='done' AND deleted_at IS NULL
+    AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.insight_id')=?2
+      AND json_extract(payload_json,'$.refresh_only') IS NOT 1 END)`, ['srs:' + insightId, insightId]));
+}
+
 export function enqueueWithConn(conn: SqlExecutor, jobType: string, dedupeKey: string, payloadJson: string): string | null {
   let existing: string | undefined;
   try {
@@ -53,6 +63,11 @@ export function claimDueWithConn(conn: SqlExecutor, workerId: string, limit: num
     }
     return claimed;
   });
+}
+export function completeNewRefreshWithConn(conn: SqlExecutor, jobId: string): void {
+  databaseResult(() => conn.run(`UPDATE insight_jobs SET status='done', updated_at=?2
+    WHERE id=?1 AND job_type='srs_projection' AND status='queued' AND deleted_at IS NULL
+      AND attempt=0 AND lease_owner IS NULL`, [jobId, nowIso()]));
 }
 export function completeWithConn(conn: SqlExecutor, jobId: string): void {
   databaseResult(() => conn.run(`UPDATE insight_jobs

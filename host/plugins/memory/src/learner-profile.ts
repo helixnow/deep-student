@@ -10,9 +10,12 @@ import {
   parseScopeBinding,
   type MemoryScopeBinding,
 } from './hard-rules.ts';
+import { isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 
 export const LEARNER_PROFILE_NOTE_TITLE = '__learner_profile__';
 export const LEARNER_PROFILE_HISTORY_NOTE_TITLE = '__learner_profile_history__';
+export const WEAK_POINT_SOURCE_MASTERY = 'mastery';
+export const MASTERY_WEAK_POINT_SUBJECT = '掌握度';
 export const LEARNER_PROFILE_MAX_CHARS = 4000;
 export const MAX_WEAK_POINTS = 20;
 export const MAX_GOALS = 10;
@@ -90,6 +93,23 @@ export function emptyProfileUpdate(): LearnerProfileUpdate {
   };
 }
 
+/** Only an unmodified, entirely event-derived profile and its exact history
+ * can be regenerated without making a choice about user-owned fields. */
+export function isAutomaticProfileHistory(body: string, history: string): boolean {
+  const rows = history.split('\n');
+  if (rows.length < 2 || rows.at(-1) !== body) return false;
+  let version = 0;
+  for (const json of rows) {
+    const profile = learnerProfileFromJson(json);
+    if (!profile || profile.version <= version || !Number.isFinite(Date.parse(profile.updated_at))
+        || !profile.weak_points.every(point => isMasteryPoint(point) && point.binding == null)) return false;
+    const expected = { ...emptyProfile(), version: profile.version, updated_at: profile.updated_at, weak_points: profile.weak_points };
+    if (learnerProfileToJson(expected) !== json) return false;
+    version = profile.version;
+  }
+  return true;
+}
+
 export function emptyPreferencesPatch(): PreferencesPatch {
   return {
     explanation_style: null, language: null, pace: null, others_add: [], others_remove: [],
@@ -118,6 +138,65 @@ function saturatingAddU32(left: number, right: number): number {
   return Math.min(0xffffffff, left + right);
 }
 
+export function isMasteryPoint(point: WeakPoint): boolean {
+  return point.source === WEAK_POINT_SOURCE_MASTERY && (point.binding?.kind ?? 'global') === 'global';
+}
+
+/** Only derived entries may be evicted to make room for a mastery projection. */
+function trimMasteryPoints(profile: LearnerProfile): void {
+  while (profile.weak_points.length > MAX_WEAK_POINTS || renderedCharCount(profile) > LEARNER_PROFILE_MAX_CHARS) {
+    let drop = -1;
+    for (let index = 0; index < profile.weak_points.length; index++) {
+      const point = profile.weak_points[index]!;
+      if (!isMasteryPoint(point)) continue;
+      const candidate = profile.weak_points[drop];
+      if (!candidate || point.evidence_count < candidate.evidence_count
+        || (point.evidence_count === candidate.evidence_count && point.knowledge_point > candidate.knowledge_point)) {
+        drop = index;
+      }
+    }
+    if (drop < 0) return;
+    profile.weak_points.splice(drop, 1);
+  }
+}
+
+/** The event log owns one cumulative projection per concept. A replay is a no-op. */
+export function projectMasteryPoint(profile: LearnerProfile, concept: string, incoming: WeakPoint | null): boolean {
+  const key = asciiLower(concept.trim());
+  const matches = (point: WeakPoint) => (point.binding?.kind ?? 'global') === 'global'
+    && asciiLower(point.knowledge_point.trim()) === key;
+  const before = profile.weak_points;
+  const previous = before.find(point => matches(point) && isMasteryPoint(point));
+  if (!previous && !incoming) return false;
+  let next = incoming;
+  if (next) {
+    if (next.subject === MASTERY_WEAK_POINT_SUBJECT && previous?.subject) {
+      next = { ...next, subject: previous.subject };
+    }
+    const subject = next.subject;
+    if (before.some(point => matches(point) && !isMasteryPoint(point)
+      && (subject === MASTERY_WEAK_POINT_SUBJECT || asciiLower(point.subject.trim()) === asciiLower(subject)))) {
+      next = null;
+    }
+  }
+  const points: WeakPoint[] = [];
+  for (const point of before) {
+    if (!matches(point) || !isMasteryPoint(point)) {
+      points.push(point);
+    } else if (next) {
+      const unchanged = point.subject === next.subject && point.knowledge_point === next.knowledge_point
+        && point.evidence_count === next.evidence_count && point.error_pattern === next.error_pattern
+        && point.last_seen === next.last_seen;
+      points.push(unchanged ? point : { ...point, ...next });
+      next = null;
+    }
+  }
+  if (next) points.push(next);
+  profile.weak_points = points;
+  if (incoming) trimMasteryPoints(profile);
+  return before.length !== points.length || before.some((point, index) => point !== points[index]);
+}
+
 /** Rust `LearnerProfile::merge_update` (merge semantics, mutates and reports change). */
 export function mergeLearnerProfileUpdate(profile: LearnerProfile,
   update: LearnerProfileUpdate): boolean {
@@ -125,9 +204,20 @@ export function mergeLearnerProfileUpdate(profile: LearnerProfile,
 
   for (const incoming of update.weak_points_add) {
     if (incoming.subject.trim() === '' || incoming.knowledge_point.trim() === '') continue;
+    if (isMasteryPoint(incoming)) {
+      if (projectMasteryPoint(profile, incoming.knowledge_point, incoming)) changed = true;
+      continue;
+    }
     const existing = profile.weak_points.find(wp =>
-      weakPointKeyEq(wp.subject, wp.knowledge_point, incoming.subject, incoming.knowledge_point));
-    if (existing !== undefined) {
+      weakPointKeyEq(wp.subject, wp.knowledge_point, incoming.subject, incoming.knowledge_point)
+      && (wp.binding?.kind ?? 'global') === (incoming.binding?.kind ?? 'global')
+      && (wp.binding?.id ?? null) === (incoming.binding?.id ?? null));
+    if (existing !== undefined && isMasteryPoint(existing)) {
+      // An explicit edit takes ownership, including an edit with no source.
+      profile.weak_points[profile.weak_points.indexOf(existing)] = {
+        ...incoming, evidence_count: Math.max(1, incoming.evidence_count),
+      };
+    } else if (existing !== undefined) {
       existing.evidence_count = saturatingAddU32(existing.evidence_count,
         Math.max(1, incoming.evidence_count));
       if (incoming.error_pattern.trim() !== '') existing.error_pattern = incoming.error_pattern;
@@ -364,7 +454,7 @@ export function enforceProfileCharLimit(profile: LearnerProfile): boolean {
   return trimmed;
 }
 
-function weakPointJson(wp: WeakPoint): Record<string, unknown> {
+function weakPointJson(wp: WeakPoint): Record<string, DbJson> {
   return {
     subject: wp.subject,
     knowledge_point: wp.knowledge_point,
@@ -372,8 +462,30 @@ function weakPointJson(wp: WeakPoint): Record<string, unknown> {
     evidence_count: wp.evidence_count,
     last_seen: wp.last_seen ?? null,
     ...(wp.source === null || wp.source === undefined ? {} : { source: wp.source }),
-    ...(wp.binding === null || wp.binding === undefined ? {} : { binding: wp.binding }),
+    ...(wp.binding === null || wp.binding === undefined ? {} : { binding: { ...wp.binding } }),
   };
+}
+
+/** A derived update only owns its global mastery entry and version metadata.
+ * Carry the rest of a newer client's JSON, including extension fields and
+ * exact numeric values, through a replay or history restore. */
+export function writeProfileProjection(profile: LearnerProfile, original: string,
+  before?: readonly WeakPoint[]): string {
+  const raw = parseJsonLossless(original);
+  if (!isJsonObject(raw)) throw new Error('Invalid learner profile document');
+  raw.version = profile.version;
+  raw.updated_at = profile.updated_at;
+  if (before) {
+    const rows = Array.isArray(raw.weak_points) ? raw.weak_points : [];
+    raw.weak_points = profile.weak_points.map(point => {
+      const unchanged = before.indexOf(point);
+      if (unchanged >= 0) return rows[unchanged]!;
+      const old = rows[before.findIndex(previous => isMasteryPoint(previous)
+        && asciiLower(previous.knowledge_point.trim()) === asciiLower(point.knowledge_point.trim()))];
+      return { ...(isJsonObject(old) ? old : {}), ...weakPointJson(point) };
+    });
+  }
+  return stringifyJsonLossless(raw);
 }
 
 /** Rust `LearnerProfile::to_json` (persisted reserved-note shape, fingerprint included). */
@@ -606,8 +718,10 @@ export function mergeProfilesForSync(a: LearnerProfile, b: LearnerProfile): Lear
       && (wp.binding?.kind ?? 'global') === (oldWp.binding?.kind ?? 'global')
       && (wp.binding?.id ?? null) === (oldWp.binding?.id ?? null));
     if (existing !== undefined) {
-      if (oldWp.evidence_count > existing.evidence_count) {
-        Object.assign(existing, oldWp);
+      // A manual entry wins over derived evidence. Two derived entries use
+      // the newer projection because a correction may have reduced the count.
+      if (!isMasteryPoint(oldWp) && (isMasteryPoint(existing) || oldWp.evidence_count > existing.evidence_count)) {
+        weakPoints[weakPoints.indexOf(existing)] = { ...oldWp };
       }
     } else {
       weakPoints.push({
@@ -639,6 +753,7 @@ export function mergeProfilesForSync(a: LearnerProfile, b: LearnerProfile): Lear
     recent_status: newer.recent_status ?? null,
     last_promotion_fingerprint: newer.last_promotion_fingerprint ?? null,
   };
+  trimMasteryPoints(merged);
   enforceProfileCharLimit(merged);
   return merged;
 }

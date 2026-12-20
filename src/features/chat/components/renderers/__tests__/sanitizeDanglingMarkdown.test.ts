@@ -2,6 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { sanitizeDanglingMarkdown } from '../sanitizeDanglingMarkdown';
 
 describe('sanitizeDanglingMarkdown', () => {
+  it('keeps a partial link visible when formatting an interrupted draft', () => {
+    const input = 'Use **one** example [unfinished';
+    expect(sanitizeDanglingMarkdown(input, { preservePartialLinks: true }).text).toBe(input);
+    expect(sanitizeDanglingMarkdown('Keep **both', { preservePartialLinks: true }).text).toBe('Keep **both**');
+  });
+
   it('closes an unclosed bold marker at the tail', () => {
     const { text, touched } = sanitizeDanglingMarkdown('前文 **加粗内容');
     expect(touched).toBe(true);

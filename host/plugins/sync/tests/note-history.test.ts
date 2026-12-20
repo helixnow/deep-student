@@ -163,6 +163,29 @@ function remoteUpdate(
     source_device_id: 'peer', data: { ...data, updated_at: table === 'resources' ? Date.parse(changedAt) : changedAt, ...fields } };
 }
 
+it.each(['archived', 'missing history', 'different writer', 'favorite changed'] as const)(
+  'only retires earlier cloud edits demonstrably included in a later resolution (%s)', scenario => {
+    const note = noteRepository.createNote({ title: 'Earlier', content: '正文' }, db());
+    const history = payloads().find(change => change.table_name === 'note_document_revisions'
+      && isJsonObject(change.data) && change.data.title === note.title);
+    if (!history) throw new Error('Missing note history');
+    noteRepository.updateNote(note.id, { title: 'Resolved' }, db());
+    db().run('UPDATE __change_log SET sync_version=1');
+    const earlier = remoteUpdate('notes', note.id, new Date(Date.now() - 5000).toISOString(), {
+      title: 'Earlier', is_favorite: scenario === 'favorite changed' ? 1 : 0,
+    });
+    earlier.source_device_id = 'original';
+    const resolution = remoteUpdate('notes', note.id, new Date(Date.now() + 5000).toISOString(), {});
+    resolution.source_device_id = 'resolver';
+    history.source_device_id = scenario === 'different writer' ? 'another' : 'resolver';
+    const changes = scenario === 'missing history' ? [resolution, earlier] : [resolution, earlier, history];
+    expect(applyDownloadedChangesToDatabases(storage, changes, 'KeepLatest', 'local'))
+      .toMatchObject({ total_failed: 0, db_errors: [] });
+    expect(db().pluck('SELECT title FROM notes WHERE id=?1', [note.id])).toBe('Resolved');
+    expect(listUnresolvedConflictIds(handle(), 'notes', note.id)).toHaveLength(scenario === 'archived' ? 0 : 1);
+  },
+);
+
 function resourceHash(noteId: string, body: string): string {
   return createHash('sha256').update(`${noteId}:${body}`).digest('hex');
 }

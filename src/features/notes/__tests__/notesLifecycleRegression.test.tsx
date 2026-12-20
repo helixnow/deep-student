@@ -17,6 +17,11 @@ const mocks = vi.hoisted(() => ({
   createFromStagedUpload: vi.fn(),
   stageIncomingFile: vi.fn(),
   finishIncomingShare: vi.fn(),
+  readIncomingImage: vi.fn(),
+  saveImageAsset: vi.fn(),
+  trash: vi.fn(),
+  restore: vi.fn(),
+  injectToChat: vi.fn(async () => ({ success: true })),
   isContentDirty: vi.fn(() => false),
   saveContentNow: vi.fn(async () => true),
   registerContentSaveHandler: vi.fn(() => () => {}),
@@ -27,7 +32,9 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn(async (command: string) => {
+  invoke: vi.fn(async (command: string, args: unknown) => {
+    if (command === 'vfs_get_attachment_content') return mocks.readIncomingImage(args);
+    if (command === 'notes_save_asset') return mocks.saveImageAsset(args);
     if (command === 'notes_state_list') return [];
     if (command === 'notes_state_put') return { id: 'draft-1', revision: 1 };
     if (command === 'notes_state_delete') return true;
@@ -50,6 +57,8 @@ vi.mock('@/hooks/useTauriDragAndDrop', () => ({
 
 vi.mock('@/dstu', () => ({
   dstu: {
+    delete: mocks.trash,
+    restore: mocks.restore,
     get: (...args: unknown[]) => mocks.get(...args),
     getContent: (...args: unknown[]) => mocks.getContent(...args),
     list: (...args: unknown[]) => mocks.list(...args),
@@ -102,7 +111,7 @@ vi.mock('@/features/notes/markdownWindowSettings', () => ({
 }));
 
 vi.mock('@/features/learning-hub/hooks/useVfsContextInject', () => ({
-  useVfsContextInject: () => ({ injectToChat: vi.fn(async () => ({ success: true })) }),
+  useVfsContextInject: () => ({ injectToChat: mocks.injectToChat }),
 }));
 
 vi.mock('../../../../mobile/src/shell/android-native', () => ({
@@ -161,6 +170,7 @@ import NoteContentView, {
 } from '@/features/learning-hub/apps/views/NoteContentView';
 import { resetDailyNoteInFlightForTests } from '@/shared/notes';
 import { ShareDialog } from '../../../../mobile/src/shell/incoming-share';
+import { sessionManager } from '@/features/chat/core/session/sessionManager';
 
 function makeLongLines(prefix: string, count: number): string[] {
   return Array.from({ length: count }, (_, idx) => `${prefix} line ${idx + 1}`);
@@ -332,6 +342,161 @@ describe('Notes Lifecycle End-to-End Regression Suite', () => {
     expect(diskMarkdown.trimEnd().split('\n')).toHaveLength(500);
   });
 
+  it.each([true, false])('reads image bytes instead of a document summary for shared notes (available %s)', async (available) => {
+    const share = {
+      id: 'a1224193-8627-4956-bfd3-96ffd45c2f48', receivedAt: Date.now(),
+      files: [{ id: 'b', name: 'b.png', mime: 'image/png' }],
+    };
+    const noteId = 'note_a122419386274956bfd396ffd45c2f48';
+    const onDone = vi.fn();
+    mocks.stageIncomingFile.mockResolvedValueOnce({ uploadId: 'b', size: 3 });
+    mocks.createFromStagedUpload.mockResolvedValueOnce({
+      ok: true, value: { id: 'file_4', name: 'b.png', type: 'image' },
+    });
+    mocks.readIncomingImage.mockResolvedValueOnce({ found: available, content: available ? 'data:image/png;base64,YWJj' : null });
+    mocks.saveImageAsset.mockResolvedValue({ relative_path: 'notes_assets/f/b.png' });
+    mocks.importMarkdownContent.mockResolvedValueOnce({ ok: true, value: { id: noteId, type: 'note', name: '分享' } });
+    mocks.finishIncomingShare.mockResolvedValueOnce(undefined);
+    render(<ShareDialog share={share} onRetry={vi.fn()} onDone={onDone} />);
+    fireEvent.click(screen.getByRole('button', { name: '新建笔记并打开' }));
+    await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+    expect(mocks.readIncomingImage).toHaveBeenCalledWith({ attachmentId: 'file_4' });
+    if (available) {
+      expect(mocks.saveImageAsset).toHaveBeenCalledWith(expect.objectContaining({ noteId, base64Data: 'YWJj' }));
+    } else {
+      expect(mocks.saveImageAsset).not.toHaveBeenCalled();
+    }
+    const lastLine = mocks.importMarkdownContent.mock.calls[0][1].split('\n').at(-1);
+    expect(lastLine).toBe(available ? '![b.png](notes_assets/f/b.png)' : '[b.png](vfs://file_4)');
+  });
+
+  it('escapes Markdown in shared filenames without merging separate files that share a name', async () => {
+    const name = '讲义[版本]_(1)_ 100%# & 💡.pdf';
+    const share = {
+      id: 'e893ef97-781d-4f12-9311-1a06761c2acb', receivedAt: Date.now(),
+      files: ['a', 'b'].map(id => ({ id, name, mime: 'application/pdf' })),
+    };
+    mocks.stageIncomingFile.mockImplementation(async file => ({ uploadId: file.id, size: 3 }));
+    mocks.createFromStagedUpload.mockImplementation(async ({ uploadId }) =>
+      ({ ok: true, value: { id: 'file_' + uploadId, name, type: 'file' } }));
+    mocks.importMarkdownContent.mockResolvedValueOnce({
+      ok: true, value: { id: 'note_e893ef97781d4f1293111a06761c2acb', type: 'note', name: '分享' },
+    });
+    const onDone = vi.fn();
+    render(<ShareDialog share={share} onRetry={vi.fn()} onDone={onDone} />);
+    fireEvent.click(screen.getByRole('button', { name: '新建笔记并打开' }));
+    await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+    const body = mocks.importMarkdownContent.mock.calls[0][1] as string;
+    const label = '讲义\\[版本\\]\\_(1)\\_ 100%# \\& 💡.pdf';
+    expect(body.split('\n').filter(line => line.includes('vfs://'))).toEqual([
+      '[' + label + '](vfs://file_a)', '[' + label + '](vfs://file_b)',
+    ]);
+  });
+
+  it('reimports a cleaned file if closing the share failed before native acknowledgement', async () => {
+    const share = {
+      id: 'recover-file', receivedAt: Date.now(),
+      files: ['a', 'b'].map(id => ({ id, name: id + '.pdf', mime: 'application/pdf', path: '/tmp/' + id })),
+    };
+    const onDone = vi.fn();
+    const open = () => render(<ShareDialog share={share} onRetry={vi.fn()} onDone={onDone} />);
+    mocks.stageIncomingFile.mockImplementation(async (file) => ({ uploadId: file.id, size: 1 }))
+      .mockResolvedValueOnce({ uploadId: 'a', size: 1 })
+      .mockRejectedValueOnce(new Error('second file failed'));
+    mocks.createFromStagedUpload.mockImplementation(async ({ uploadId, name }) =>
+      ({ ok: true, value: { id: uploadId, name, type: 'file' } }));
+    mocks.trash.mockResolvedValueOnce({ ok: true });
+    mocks.finishIncomingShare.mockRejectedValueOnce(new Error('finish failed')).mockResolvedValueOnce(undefined);
+    const first = open();
+    const save = () => fireEvent.click(screen.getByRole('button', { name: '存入资料库' }));
+    save();
+    await screen.findByText('second file failed');
+    fireEvent.click(screen.getByText('关闭'));
+    await screen.findByText('finish failed');
+    expect(mocks.trash).toHaveBeenCalledWith('/a');
+    expect(onDone).not.toHaveBeenCalled();
+    first.unmount();
+    open();
+    save();
+    await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+    expect(mocks.stageIncomingFile.mock.calls.map(([file]) => file.id)).toEqual(['a', 'b', 'a', 'b']);
+  });
+
+  it('only acknowledges a mixed share after the user restores the trashed file with its original ID', async () => {
+    const a = { id: 'file_a', type: 'file', name: 'A.pdf' };
+    const b = { id: 'file_b', type: 'file', name: 'B.png' };
+    const key = 'dstu-incoming-share:recover-files';
+    localStorage.setItem(key, JSON.stringify({ nodes: { a, b }, attached: [] }));
+    mocks.get.mockImplementation(async path => ({
+      ok: true, value: path === '/file_a' ? a : { ...b, metadata: { deletedAt: '2026-01-01' } },
+    }));
+    mocks.restore.mockResolvedValueOnce({ ok: false, error: { toUserMessage: () => 'restore failed' } })
+      .mockResolvedValueOnce({ ok: true, value: b });
+    const onDone = vi.fn();
+    render(<ShareDialog share={{ id: 'recover-files', receivedAt: Date.now(), files: [
+      { id: 'a', name: a.name, mime: 'application/pdf', path: '/tmp/a.pdf' },
+      { id: 'b', name: b.name, mime: 'image/png', path: '/tmp/b.png' },
+    ] }} onRetry={vi.fn()} onDone={onDone} />);
+    fireEvent.click(screen.getByRole('button', { name: '存入资料库' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('B.png');
+    expect(mocks.restore).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '恢复并继续' }));
+    await screen.findByText('restore failed');
+    expect(mocks.finishIncomingShare).not.toHaveBeenCalled();
+    expect(localStorage.getItem(key)).toContain('file_b');
+    fireEvent.click(screen.getByRole('button', { name: '恢复并继续' }));
+    await waitFor(() => expect(onDone).toHaveBeenCalledOnce());
+    expect(mocks.restore).toHaveBeenCalledWith('/file_b');
+    expect(mocks.stageIncomingFile).not.toHaveBeenCalled();
+    expect(mocks.finishIncomingShare).toHaveBeenCalledOnce();
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it.each(['new-note', 'daily-note'])('retains a share when its previous %s has been trashed', async action => {
+    const id = 'resume-' + action;
+    const key = 'dstu-incoming-share:' + id;
+    localStorage.setItem(key, JSON.stringify(action === 'new-note'
+      ? { nodes: { text: { id: 'note_old', type: 'note', name: 'Old note' } }, attached: [] }
+      : { nodes: {}, attached: [], dailyAppendedId: 'note_old' }));
+    mocks.get.mockResolvedValueOnce({ ok: true, value: null });
+    const onDone = vi.fn();
+    render(<ShareDialog share={{ id, text: 'recoverable content', receivedAt: Date.now() }} onRetry={vi.fn()} onDone={onDone} />);
+    fireEvent.click(screen.getByRole('button', { name: action === 'new-note' ? '新建笔记并打开' : /追加到今日学习笔记/ }));
+    await screen.findByText(/从回收站恢复后重试/);
+    expect(onDone).not.toHaveBeenCalled();
+    expect(mocks.finishIncomingShare).not.toHaveBeenCalled();
+    expect(localStorage.getItem(key)).toContain('note_old');
+    localStorage.removeItem(key);
+  });
+
+  it('does not attach the journal or stale files when resuming a text share after a failed daily append', async () => {
+    const current = vi.spyOn(sessionManager, 'getCurrentSessionId').mockReturnValue('session-share');
+    try {
+      localStorage.setItem('dstu-incoming-share:resume', JSON.stringify({
+        nodes: {
+          daily: { id: 'private-journal', type: 'note', name: 'Diary' },
+          stale: { id: 'old-file', type: 'file', name: 'Old' },
+        },
+        attached: [],
+      }));
+      mocks.importMarkdownContent.mockResolvedValueOnce({
+        ok: true, value: { id: 'selected-text', type: 'note', name: 'Shared text' },
+      });
+      const onDone = vi.fn();
+      render(<ShareDialog
+        share={{ id: 'resume', text: 'selected text', receivedAt: Date.now() }}
+        onRetry={vi.fn()}
+        onDone={onDone}
+      />);
+      fireEvent.click(screen.getByRole('button', { name: '添加到对话' }));
+      await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+      expect(mocks.injectToChat).toHaveBeenCalledTimes(1);
+      expect(mocks.injectToChat).toHaveBeenCalledWith(expect.objectContaining({ sourceId: 'selected-text' }));
+    } finally {
+      current.mockRestore();
+    }
+  });
+
   it('[P1-2] enables note & daily-journal capture for PDF shares via DsDialog, enforces OCC retry, and refuses to overwrite dirty open notes', async () => {
     mocks.stageIncomingFile.mockResolvedValue({ uploadId: 'up_pdf_1', size: 2048 });
     mocks.createFromStagedUpload.mockResolvedValue({
@@ -397,6 +562,7 @@ describe('Notes Lifecycle End-to-End Regression Suite', () => {
     // Case B: Editor flushes cleanly; 1st dstu.update hits CONFLICT, 2nd retries with fresh expectedUpdatedAtMs and succeeds
     mocks.isContentDirty.mockReturnValue(false);
     mocks.get
+      .mockResolvedValueOnce({ ok: true, value: { id: 'file_pdf_1', name: 'lecture-slides.pdf', type: 'file' } })
       .mockResolvedValueOnce({ ok: true, value: { ...dailyNode, updatedAt: 3_000 } })
       .mockResolvedValueOnce({ ok: true, value: { ...dailyNode, updatedAt: 4_500 } });
     mocks.update

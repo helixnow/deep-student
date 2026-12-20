@@ -15,6 +15,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useReminderBlock } from '../../reminderAvailability';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowRight,
@@ -27,6 +28,8 @@ import {
   CheckCircle,
   Clock,
   Flag,
+  LockSimple,
+  Pause,
   Play,
   Repeat,
   Tag,
@@ -37,8 +40,14 @@ import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Input } from '@/components/ui/shad/Input';
 import { Textarea } from '@/components/ui/shad/Textarea';
-import { usePomodoroStore } from '@/features/pomodoro';
-import { listPomodorosByTodo, type PomodoroRecord } from '@/features/pomodoro/api';
+import {
+  formatClock,
+  formatPomodoroPhase,
+  listPomodorosByTodo,
+  usePomodoroStore,
+  usePomodoroTaskSwitch,
+  type PomodoroRecord,
+} from '@/features/pomodoro';
 import { listAllTags } from '../../api';
 import { useTodoStore } from '../../stores/useTodoStore';
 import type {
@@ -50,6 +59,7 @@ import type {
 import {
   PRIORITY_CONFIG,
   REPEAT_OPTIONS,
+  firstWorkday,
   localToday,
   nextRepeatOccurrence,
   parseRepeatRule,
@@ -118,6 +128,12 @@ const CHECK_POP_MS = 300;
 /** 内联提示自动收起时长 */
 const HINT_DISMISS_MS = 4000;
 
+/** 只有当前任务的时钟订阅秒数，避免每秒重渲染整张编辑表单。 */
+function TaskFocusTime() {
+  const time = usePomodoroStore((s) => s.timeLeft);
+  return <span role="timer" className="font-mono tabular-nums">{formatClock(time)}</span>;
+}
+
 /**
  * TodoMainPanel 在 document 上监听的列表快捷键（j/k 导航、Space/x 勾选、
  * Delete 删除、n/「/」聚焦输入等）。面板内的按键统一阻断冒泡——
@@ -160,6 +176,8 @@ export const TodoItemDetail: React.FC<{
   const [priority, setPriority] = useState<TodoPriority>(item.priority as TodoPriority);
   const [dueDate, setDueDate] = useState(item.dueDate || '');
   const [dueTime, setDueTime] = useState(item.dueTime || '');
+  const reminderBlock = useReminderBlock();
+  const [showSettingsHelp, setShowSettingsHelp] = useState(false);
   const [reminder, setReminder] = useState(normalizeReminderValue(item.reminder));
   const [estimatedPomodoros, setEstimatedPomodoros] = useState(item.estimatedPomodoros || 0);
   const [intervalDraft, setIntervalDraft] = useState('');
@@ -441,9 +459,25 @@ export const TodoItemDetail: React.FC<{
     void toggleItem(item.id);
   }, [isCompleted, item.id, toggleItem]);
 
-  const handleStartFocus = useCallback(() => {
-    usePomodoroStore.getState().start(item.id, item.title);
-  }, [item.id, item.title]);
+  const { chooseTask, taskDialog } = usePomodoroTaskSwitch();
+  const focusStatus = usePomodoroStore((s) =>
+    s.mode === 'work' && s.currentTaskId === item.id ? s.status : null,
+  );
+  const strictMode = usePomodoroStore((s) => s.settings.strictMode);
+  const pauseLocked = focusStatus === 'running' && strictMode;
+  const focusAction = pauseLocked
+    ? t('todo:pomodoro.strictHint')
+    : focusStatus === 'running'
+      ? t('todo:pomodoro.controls.pause')
+      : focusStatus === 'paused'
+        ? t('todo:pomodoro.controls.resume')
+        : t('todo:actions.startFocusSession');
+  const handleStartFocus = () => chooseTask(item.id, item.title, 'start');
+  const handleToggleFocus = () => {
+    if (focusStatus === 'running') usePomodoroStore.getState().pause();
+    else if (focusStatus === 'paused') usePomodoroStore.getState().resume();
+    else handleStartFocus();
+  };
 
   // 重复规则直接从 item 派生（updateItem 后 store 刷新，prop 同步更新）
   const repeatRule = useMemo(() => parseRepeatRule(item.repeatJson), [item.repeatJson]);
@@ -484,16 +518,15 @@ export const TodoItemDetail: React.FC<{
       } else {
         // 同频率保留 quickAdd 解析出的自定义间隔与多选星期
         const sameFreq = repeatRule && repeatRule.freq === freq;
-        const interval = sameFreq ? repeatRule.interval : 1;
-        const byWeekday = sameFreq && freq === 'weekly' ? repeatRule.byWeekday : undefined;
-        changes.repeatJson = serializeRepeatRule({ freq, interval, byWeekday });
+        changes.repeatJson = serializeRepeatRule(sameFreq ? repeatRule : { freq, interval: 1 });
         // 重复任务必须有到期日（后端生成下一次依赖 dueDate）
-        if (!dueDate) {
-          const today = localToday();
-          changes.dueDate = today;
-          draftRef.current.dueDate = today;
-          syncCommitted({ dueDate: today });
-          setDueDate(today);
+        const start = dueDate || localToday();
+        const anchor = freq === 'weekdays' ? firstWorkday(start) : start;
+        if (dueDate !== anchor) {
+          changes.dueDate = anchor;
+          draftRef.current.dueDate = anchor;
+          syncCommitted({ dueDate: anchor });
+          setDueDate(anchor);
         }
       }
       if (changes.dueDate !== undefined) {
@@ -539,7 +572,10 @@ export const TodoItemDetail: React.FC<{
   // ===== 日期/提醒快捷 chip =====
   // 以本地日期为 key：面板跨午夜常驻时预设自动滚动到新的一天
   const todayKey = localToday();
-  const quickDates = useMemo(() => getQuickDateOptions(), [todayKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Tomorrow and next Monday can be the same date. Keep one selected shortcut.
+  const quickDates = useMemo(() => getQuickDateOptions().filter(
+    (option, i, all) => all.findIndex(other => other.date === option.date) === i,
+  ), [todayKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const applyDueDate = useCallback(
     (date: string) => {
@@ -856,6 +892,7 @@ export const TodoItemDetail: React.FC<{
   // 字段级 Esc（标题/备注、标签/子任务草稿）在各自 handler 内 stopPropagation
   const handlePanelKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
+      if (!e.currentTarget.contains(e.target as Node)) return;
       if (e.key === 'Escape') {
         // 面板消费 Esc 后阻断冒泡：TodoMainPanel 的 document 级 Esc
         // （清多选/关面板）不再与本层级（确认条→日历→面板）双重触发
@@ -906,7 +943,7 @@ export const TodoItemDetail: React.FC<{
       )}
     >
       <div className="flex items-center justify-between border-b border-border/25 px-5 py-3">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <DsButton
             type="button"
             variant="ghost"
@@ -934,24 +971,33 @@ export const TodoItemDetail: React.FC<{
               </div>
             )}
           </DsButton>
-          <span className="text-sm font-medium text-muted-foreground">
-            {t('todo:detail.title')}
-          </span>
-          <SaveTick pulse={savePulse} />
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2">
+            <span className="text-sm font-medium leading-none text-muted-foreground">
+              {t('todo:detail.title')}
+            </span>
+            <SaveTick pulse={savePulse} />
+          </div>
         </div>
-        <div className="flex items-center gap-1">
-          {/* 触屏行尾播放按钮已收敛到详情：这里提供「开始专注」入口 */}
-          {!isCompleted && (
+        <div className="flex shrink-0 items-center gap-1">
+          <div className={cn(
+            'flex min-h-8 flex-col items-end justify-center gap-0.5 text-sm font-medium leading-none',
+            focusStatus === 'running' ? 'text-primary' : 'text-muted-foreground',
+          )}>
+            <span role="status">{focusStatus && formatPomodoroPhase('work', focusStatus, t)}</span>
+            {focusStatus && <TaskFocusTime />}
+          </div>
+          {(!isCompleted || focusStatus) && (
             <DsButton
               variant="utility"
               size="icon"
               iconOnly
-              onClick={handleStartFocus}
-              title={t('todo:actions.startFocusSession')}
-              aria-label={t('todo:actions.startFocusSession')}
-              className="lg:h-7 lg:w-7"
+              onClick={handleToggleFocus}
+              disabled={pauseLocked}
+              title={focusAction}
+              aria-label={focusAction}
+              className={cn('lg:h-7 lg:w-7', focusStatus && '!text-primary')}
             >
-              <Play size={16} />
+              {pauseLocked ? <LockSimple size={16} /> : focusStatus === 'running' ? <Pause size={16} /> : <Play size={16} />}
             </DsButton>
           )}
           {!hideCloseButton && (
@@ -1102,7 +1148,7 @@ export const TodoItemDetail: React.FC<{
         {/* 子任务区（仅顶层任务；紧随描述置于首屏可见区，提供逐条勾选框、删除线与实时进度） */}
         {!isSubtask && (
           <div className={SECTION_CLASS}>
-            <SubtaskSection item={item} subtasks={subtasks} />
+            <SubtaskSection key={item.id} item={item} subtasks={subtasks} />
           </div>
         )}
 
@@ -1238,43 +1284,70 @@ export const TodoItemDetail: React.FC<{
             />
           </div>
 
-          <div className={PROPERTY_ROW_CLASS}>
+          <div className={cn(PROPERTY_ROW_CLASS, 'grid grid-cols-[minmax(0,1fr)_auto] gap-y-1 @[400px]/todo-detail:grid-cols-[5.25rem_minmax(0,1fr)_auto]')}>
             <span className="flex w-[5.25rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               <Bell size={14} />
               {t('todo:fields.reminder')}
             </span>
-            <div className="flex flex-1 items-center gap-1.5">
-              <Input
-                ref={reminderRef}
-                type="datetime-local"
-                data-testid="todo-detail-reminder"
-                aria-label={t('todo:fields.reminder')}
-                value={reminder}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  draftRef.current.reminder = next;
-                  setReminder(next);
-                  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(next)) {
-                    applyReminder(next);
-                  }
-                }}
-                onBlur={handleBlur}
-                className="flex-1"
-              />
-              {reminder && (
-                <DsButton
-                  variant="utility"
-                  size="icon"
-                  iconOnly
-                  onClick={() => applyReminder('')}
-                  aria-label={t('todo:reminder.clear')}
-                  className="lg:h-6 lg:w-6"
-                >
-                  <X size={13} />
-                </DsButton>
-              )}
-            </div>
+            <Input
+              ref={reminderRef}
+              type="datetime-local"
+              data-testid="todo-detail-reminder"
+              aria-label={t('todo:fields.reminder')}
+              value={reminder}
+              onChange={(e) => {
+                const next = e.target.value;
+                draftRef.current.reminder = next;
+                setReminder(next);
+                if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(next)) {
+                  applyReminder(next);
+                }
+              }}
+              onBlur={handleBlur}
+              className="col-span-full row-start-2 min-w-0 px-2 @[400px]/todo-detail:col-span-1 @[400px]/todo-detail:col-start-2 @[400px]/todo-detail:row-start-1"
+            />
+            {reminder && (
+              <DsButton
+                variant="utility"
+                size="icon"
+                iconOnly
+                onClick={() => applyReminder('')}
+                aria-label={t('todo:reminder.clear')}
+                className="col-start-2 row-start-1 @[400px]/todo-detail:col-start-3 lg:h-6 lg:w-6"
+              >
+                <X size={13} />
+              </DsButton>
+            )}
           </div>
+
+          {reminder && item.status === 'pending' && (
+            <>
+              {dueDate && reminder > (dueDate + 'T' + (dueTime || '23:59')) && (
+                <p role="status" className="py-1 text-xs text-[color:hsl(var(--warning))]">
+                  {t('todo:reminder.late')}
+                </p>
+              )}
+              {reminderBlock && (
+                <div role="status" className="flex flex-wrap items-center gap-x-2 rounded-lg bg-muted px-3 py-2 text-xs leading-relaxed">
+                  <span>{t(reminderBlock === 'policy' ? 'todo:reminder.policyOff' :
+                    showSettingsHelp ? 'todo:reminder.manualSettings' : 'todo:reminder.allowInSettings')}</span>
+                  {reminderBlock === 'permission' && (
+                    <DsButton type="button" size="sm" variant="ghost" className="min-h-11 text-primary"
+                      onClick={async () => {
+                        try {
+                          const { invoke } = await import('@tauri-apps/api/core');
+                          await invoke('plugin:notification|open_settings');
+                        } catch {
+                          setShowSettingsHelp(true);
+                        }
+                      }}>
+                      {t('todo:reminder.openSettings')}
+                    </DsButton>
+                  )}
+                </div>
+              )}
+            </>
+          )}
 
           {/* 提醒快捷 chip（准点/提前 15 分/提前 1 小时）——需要截止日期作基准 */}
           <InlineReveal open={Boolean(dueDate)}>
@@ -1469,12 +1542,13 @@ export const TodoItemDetail: React.FC<{
           <LinkedResourcesSection item={item} onSaved={markSaved} />
         </div>
 
+        {taskDialog}
         {/* 专注历史（有记录才显示） */}
         {pomodoroHistory.length > 0 && (
           <div className={SECTION_CLASS}>
             <FocusHistorySection
               records={pomodoroHistory}
-              onStartFocus={isCompleted ? undefined : handleStartFocus}
+              onStartFocus={isCompleted || focusStatus ? undefined : handleStartFocus}
             />
           </div>
         )}

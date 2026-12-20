@@ -8,7 +8,7 @@ import { workbenchBus } from '../../core/workbenchBus';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import type { LaunchReason } from '../../core/types';
 import { createSessionWithDefaults } from '@/features/chat/core/session/createSessionWithDefaults';
-import { requestChatSessionNavigation } from '@/features/chat/navigation/pendingChatNavigation';
+import { requestChatSessionNavigation, type ChatSearchTarget } from '@/features/chat/navigation/pendingChatNavigation';
 import { CHAT_APP_TYPE_ID, CHAT_SESSION_APP_TYPE_ID, registerChatApp } from './register';
 
 export interface LaunchNewChatSessionOptions {
@@ -25,7 +25,11 @@ export interface LaunchNewChatSessionResult {
 }
 
 /** 聚焦 Chat 单例并切换到指定会话；冷启动/冻结恢复窗口由导航握手覆盖。 */
-export function openChatSession(sessionId: string, reason: LaunchReason = 'api'): string | null {
+export function openChatSession(
+  sessionId: string,
+  reason: LaunchReason = 'api',
+  target?: ChatSearchTarget,
+): string | null {
   registerChatApp();
   const windowId = workbenchBus.launch({
     typeId: CHAT_APP_TYPE_ID,
@@ -34,7 +38,8 @@ export function openChatSession(sessionId: string, reason: LaunchReason = 'api')
   });
   // ChatV2Page 已就绪 → 立即派发 navigate-to-session；
   // 未就绪（窗口刚开、页面冷启动中）→ 挂起，初始加载完成后消费。
-  requestChatSessionNavigation(sessionId);
+  if (target) requestChatSessionNavigation(sessionId, target);
+  else requestChatSessionNavigation(sessionId);
   return windowId;
 }
 

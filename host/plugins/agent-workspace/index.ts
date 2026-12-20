@@ -97,7 +97,7 @@ export default definePlugin({
     const coordinator = new WorkspaceCoordinator({
       workspacesDir: path.join(ctx.storage.locations.activeDir, 'workspaces'),
       io: {
-        open: dbPath => ctx.storage.openFile(dbPath, { profile: 'workspace' }),
+        open: (dbPath, mustExist) => ctx.storage.openFile(dbPath, { profile: 'workspace', mustExist }),
         close: db => ctx.storage.close(db as DatabaseHandle),
       },
       chatV2Db: ctx.storage.database('chat_v2'),

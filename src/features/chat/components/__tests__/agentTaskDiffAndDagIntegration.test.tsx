@@ -351,7 +351,12 @@ describe('Lane 2 Integration: Chat V2 Barrel Exports, ChangesSection TurnDiffRev
     window.addEventListener('CHAT_V2_SET_INPUT', onSetInput);
 
     try {
-      render(<AgentTaskPanel store={store as unknown as StoreApi<any>} />);
+      const setInputValue = vi.fn();
+      const chatStore = createStore(() => ({
+        sessionId: 'sess-dag-1', inputValue: '现有草稿', setInputValue,
+        messageOrder: [], messageMap: new Map(), blocks: new Map(),
+      }));
+      render(<AgentTaskPanel store={store as unknown as StoreApi<any>} chatStore={chatStore as unknown as StoreApi<any>} />);
 
       // 展开 AgentTaskPanel
       fireEvent.click(screen.getByRole('button', { name: /完成洛必达法则典型例题/i }));
@@ -417,11 +422,13 @@ describe('Lane 2 Integration: Chat V2 Barrel Exports, ChangesSection TurnDiffRev
       expect(screen.getByTestId('dag-todo-item-step-3')).toHaveAttribute('data-dag-status', 'ready');
       expect(screen.queryByTestId('dag-blocked-badge-step-3')).not.toBeInTheDocument();
 
-      // 点击已解锁任务 step-3 的「派发」按钮，验证触发输入框填入事件与全局提示
+      // 点击已解锁任务 step-3 的「填入输入框」，只修改当前会话
       const step3Card = screen.getByTestId('dag-todo-item-step-3');
-      fireEvent.click(within(step3Card).getByRole('button', { name: '派发' }));
-      expect(inputEvents).toHaveLength(1);
-      expect(inputEvents[0].content).toContain('整理泰勒展开高阶余项笔记');
+      fireEvent.click(within(step3Card).getByRole('button', { name: /填入输入框|Add to draft|insertReadyTask/ }));
+      expect(inputEvents).toHaveLength(0);
+      expect(setInputValue).toHaveBeenCalledTimes(1);
+      expect(setInputValue.mock.calls[0][0]).toMatch(/^现有草稿\n\n/);
+      expect(setInputValue.mock.calls[0][0]).toContain('整理泰勒展开高阶余项笔记');
       expect(showGlobalNotificationMock).toHaveBeenCalledWith('info', '已将就绪任务填入输入框');
     } finally {
       window.removeEventListener('CHAT_V2_SET_INPUT', onSetInput);

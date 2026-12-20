@@ -60,6 +60,31 @@ describe('composer resource picker', () => {
     }
   });
 
+  it('shows one result for each PDF ID while preserving distinct files with identical names', async () => {
+    const pdf = { id: 'file_a', name: '课件.pdf', path: '/课件.pdf', type: 'textbook' };
+    list.mockResolvedValueOnce({ ok: true, value: [] });
+    search.mockResolvedValueOnce({ ok: true, value: [
+      pdf, { ...pdf, type: 'file' }, { ...pdf, id: 'file_b' }, { ...pdf, id: 'file_b', type: 'file' },
+    ] });
+    render(<ComposerResourcePicker store={createChatStore('pdf-search')} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: '课件' } });
+    const choices = await screen.findAllByRole('button', { name: /^课件\.pdf/ });
+    expect(choices).toHaveLength(2);
+    expect(choices[0]).toHaveAccessibleName(/file_a$/);
+    expect(choices[1]).toHaveAccessibleName(/file_b$/);
+  });
+
+  it('shows byte counts in the visible and accessible labels for PDFs with the same name', async () => {
+    const pdf = { id: 'file_one', name: '讲义.pdf', path: '/file_one', type: 'textbook', size: 25125 };
+    list.mockResolvedValueOnce({ ok: true, value: [pdf, { ...pdf, id: 'file_two', size: 24750 }] });
+    render(<ComposerResourcePicker store={createChatStore('pdf-twins')} onClose={vi.fn()} />);
+    const choices = await screen.findAllByRole('button', { name: /^讲义\.pdf/ });
+    expect(choices).toHaveLength(2);
+    expect(choices[0]).toHaveTextContent(/25\D?125/);
+    expect(choices[1]).toHaveAccessibleName(/24\D?750/);
+    expect(choices[1]?.title).toBe(choices[1]?.getAttribute('aria-label'));
+  });
+
   it('uses session model2OverrideId for multimodal image injection and hides internal __*__ memory nodes', async () => {
     const store = createChatStore('override-vision-picker');
     store.getState().setChatParams({

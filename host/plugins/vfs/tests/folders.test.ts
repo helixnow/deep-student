@@ -82,6 +82,30 @@ describe('dstu folder commands', { timeout: 30_000 }, () => {
     );
   };
 
+  it('keeps newer changes during undo and distinguishes an explicit root from an unguarded move', async () => {
+    const group = await create('课程');
+    const other = await create('备考');
+    const child = await create('复习', { parentId: group.id });
+    const folderId = child.id;
+    await invoke('dstu_folder_rename', { folderId, title: '新标题' });
+    await expect(invoke('dstu_folder_rename', { folderId, title: '旧标题', expectedName: '复习' }))
+      .rejects.toContain('conflict');
+    await invoke('dstu_folder_move', { folderId, newParentId: null });
+    await invoke('dstu_folder_move', { folderId, newParentId: other.id, expectedLocation: { folderId: null } });
+    await expect(invoke('dstu_folder_move', {
+      folderId, newParentId: group.id, expectedLocation: { folderId: null },
+    })).rejects.toContain('conflict');
+    expect(await invoke('dstu_folder_get', { folderId })).toMatchObject({ parentId: other.id, title: '新标题' });
+    const item = { itemType: 'note', itemId: 'note_root' };
+    await invoke('dstu_folder_add_item', { ...item, folderId: group.id });
+    await invoke('dstu_folder_move_item', { ...item, newFolderId: null });
+    await invoke('dstu_folder_move_item', { ...item, newFolderId: other.id, expectedLocation: { folderId: null } });
+    await expect(invoke('dstu_folder_move_item', {
+      ...item, newFolderId: group.id, expectedLocation: { folderId: null },
+    })).rejects.toContain('conflict');
+    expect(conn.pluck('SELECT folder_id FROM folder_items WHERE item_id=?1', [item.itemId])).toBe(other.id);
+  });
+
   it('test_valid_item_types', async () => {
     const folder = await create('类型');
     const validTypes = ['note', 'textbook', 'exam', 'translation', 'essay', 'image', 'file', 'mindmap'];

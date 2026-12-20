@@ -100,6 +100,8 @@ export interface MasteryWeakPointEvidence {
   total: number;
   wrongCount: number;
   recentWrongSummary: string;
+  /** Timestamp of the last contributing event, including after remote replay. */
+  lastSignalAt?: string | null;
   /** Real subject extracted from tags/source (RFC-001 M2), falls back to '掌握度' when absent. */
   subject?: string | null;
   /** Number of times this concept relapsed from mastered back to active weakness. */
@@ -130,6 +132,8 @@ export interface MasteryService {
   recomputeAllStatesWithConn(conn: SqlExecutor): number;
   syncLearnerProfile(state: Wire.MasteryState): void;
   syncAllLearnerProfiles(): number;
+  /** Fill missing subjects when the source rows arrive after the event batch. */
+  refreshMissingSubjects(): number;
   getState(concept: string): Wire.MasteryState | null;
   weakConcepts(limit: number): Wire.MasteryState[];
   overviewSummary(limit: number): Wire.MasteryOverviewSummary;

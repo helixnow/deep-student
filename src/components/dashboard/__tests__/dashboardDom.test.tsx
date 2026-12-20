@@ -148,12 +148,12 @@ async function settle() {
   });
 }
 
-let TodayCommandCenter: typeof import('../TodayCommandCenter').TodayCommandCenter;
-let SOTADashboard: typeof import('../../SOTADashboardLite').SOTADashboard;
+let TodayCommandCenter: typeof import('@/app/components/dashboard/TodayCommandCenter').TodayCommandCenter;
+let SOTADashboard: typeof import('@/app/components/dashboard/SOTADashboardLite').SOTADashboard;
 
 beforeAll(async () => {
-  ({ TodayCommandCenter } = await import('../TodayCommandCenter'));
-  ({ SOTADashboard } = await import('../../SOTADashboardLite'));
+  ({ TodayCommandCenter } = await import('@/app/components/dashboard/TodayCommandCenter'));
+  ({ SOTADashboard } = await import('@/app/components/dashboard/SOTADashboardLite'));
   await import('@/ui-kernel/bootstrap');
 }, 30_000);
 

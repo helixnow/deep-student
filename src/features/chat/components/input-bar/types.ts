@@ -340,8 +340,8 @@ export interface InputBarUIProps {
   pendingContextRefs?: ContextRef[];
   /** 移除单个上下文引用 */
   onRemoveContextRef?: (resourceId: string) => void;
-  /** 清空所有上下文引用 */
-  onClearContextRefs?: () => void;
+  /** 只清空本次显示的引用，不误清附件或已绑定技能 */
+  onClearContextRefs?: (resourceIds: string[]) => void;
   /** 打开当前输入栏对应的学习资源选择器。 */
   onOpenResourceLibrary?: () => void;
   /** 附件上传创建 ContextRef 后回调（避免跨模块全局事件） */
@@ -385,6 +385,8 @@ export interface InputBarUIProps {
 
   // ========== PDF 页码引用（精准提问） ==========
 
+  /** 仅在手动引用选文或选页时显示。 */
+  studyScopeChip?: React.ReactNode;
   /** 当前选中的 PDF 页码引用 */
   pdfPageRefs?: PdfPageRefsState | null;
   /** 移除单个页码引用 */

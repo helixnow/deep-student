@@ -56,30 +56,42 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = React.useRef(false);
 
+  const [spaceLoad, setSpaceLoad] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [spaceRetry, setSpaceRetry] = useState(0);
+
   // Mode B browser state
   const [browsePath, setBrowsePath] = useState<string>('/');
   const [browseStack, setBrowseStack] = useState<Array<{ path: string; label: string }>>([]);
   const [browseNodes, setBrowseNodes] = useState<DstuNode[]>([]);
+  const [browseFailed, setBrowseFailed] = useState(false);
+  const [browseRetry, setBrowseRetry] = useState(0);
   const [browseLoading, setBrowseLoading] = useState(false);
 
   // Ensure spaces are hydrated even if Learning Hub was opened before Chat sidebar
   useEffect(() => {
-    if (!open) return;
-    if (spaces.length > 0) return;
+    if (!open || !item?.itemId || spaces.length > 0) {
+      setSpaceLoad('ready');
+      return;
+    }
     let cancelled = false;
+    setSpaceLoad('loading');
     invoke<SessionGroup[]>('chat_v2_list_groups', { status: 'active' })
-      .then((groups) => {
-        if (!cancelled && Array.isArray(groups) && groups.length > 0) {
-          void useStudySpaceStore.getState().hydrateFromGroups(groups);
+      .then(async (groups) => {
+        if (cancelled) return;
+        if (!Array.isArray(groups)) {
+          setSpaceLoad('failed');
+          return;
         }
+        if (groups.length > 0) await useStudySpaceStore.getState().hydrateFromGroups(groups);
+        if (!cancelled) setSpaceLoad('ready');
       })
       .catch(() => {
-        // Ignore in isolated unit test environments.
+        if (!cancelled) setSpaceLoad('failed');
       });
     return () => {
       cancelled = true;
     };
-  }, [open, spaces.length]);
+  }, [open, item?.itemId, spaces.length, spaceRetry]);
 
   const candidateSpaces = useMemo(() => {
     if (!item) return spaces;
@@ -108,6 +120,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
     if (!open || item || !targetSpace) return;
     let cancelled = false;
     setBrowseLoading(true);
+    setBrowseFailed(false);
     dstu
       .list(browsePath)
       .then((res) => {
@@ -118,11 +131,11 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
           );
           setBrowseNodes(filtered);
         } else {
-          setBrowseNodes([]);
+          setBrowseFailed(true);
         }
       })
       .catch(() => {
-        if (!cancelled) setBrowseNodes([]);
+        if (!cancelled) setBrowseFailed(true);
       })
       .finally(() => {
         if (!cancelled) setBrowseLoading(false);
@@ -130,7 +143,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [browsePath, item, open, targetSpace]);
+  }, [browsePath, browseRetry, item, open, targetSpace]);
 
   useEffect(() => {
     if (!open) {
@@ -250,7 +263,14 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
         <ScrollArea className="max-h-[320px]">
           <div className="p-4">
             {item ? (
-              loading && candidateSpaces.length === 0 ? (
+              spaceLoad === 'failed' && spaces.length === 0 ? (
+                <div role="status" className="flex flex-wrap items-center justify-center gap-2 py-6 text-sm text-muted-foreground">
+                  {t('learningHub:spaceMount.loadSpacesFailed')}
+                  <DsButton variant="ghost" size="sm" onClick={() => setSpaceRetry((n) => n + 1)}>
+                    {t('common:retry')}
+                  </DsButton>
+                </div>
+              ) : (loading || spaceLoad === 'loading') && candidateSpaces.length === 0 ? (
                 <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
                   <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" />
                   <span>{t('common:loading')}</span>
@@ -356,6 +376,13 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                   <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
                     <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" />
                     <span>{t('common:loading')}</span>
+                  </div>
+                ) : browseFailed ? (
+                  <div role="status" className="flex flex-wrap items-center justify-center gap-2 py-6 text-sm text-muted-foreground">
+                    {t('chatV2:studySpace.mounts.loadFailed')}
+                    <DsButton variant="ghost" size="sm" onClick={() => setBrowseRetry((n) => n + 1)}>
+                      {t('common:retry')}
+                    </DsButton>
                   </div>
                 ) : browseNodes.length === 0 ? (
                   <div className="py-6 text-center text-sm text-muted-foreground">

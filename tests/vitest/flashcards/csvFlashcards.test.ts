@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import {
+  countCsvCardsByDeck,
   parseFlashcardsFromCsv,
   serializeFlashcardsToCsv,
 } from '@/features/flashcards/library/csvFlashcards';
@@ -107,6 +108,96 @@ describe('csvFlashcards', () => {
         noteType: 'Cloze',
       },
     ]);
+  });
+
+  it('keeps numbered content and optional fields after a short first record', () => {
+    const parsed = parseFlashcardsFromCsv('#1: Define osmosis,water moves\napple,苹果,fruit,Study', false);
+    expect(parsed.cards).toMatchObject([
+      { front: '#1: Define osmosis', back: 'water moves' },
+      { front: 'apple', back: '苹果', tags: ['fruit'], deck: 'Study' },
+    ]);
+    expect(parsed.skippedRows).toBe(0);
+  });
+
+  it('reserves Anki metadata columns before allocating front and back', () => {
+    const parsed = parseFlashcardsFromCsv('#separator:Tab\n#deck column:1\nDeck1\tHello\tWorld');
+    expect(parsed).toMatchObject({
+      frontColumn: 2, backColumn: 3,
+      cards: [{ front: 'Hello', back: 'World', deck: 'Deck1', tags: [] }],
+    });
+    const mixed = parseFlashcardsFromCsv('#tags column:2\n#notetype column:1\nBasic,fruit,apple,苹果');
+    expect(mixed.cards).toMatchObject([{ front: 'apple', back: '苹果', tags: ['fruit'] }]);
+    const header = parseFlashcardsFromCsv('Front,Translation,Tags\napple,苹果,fruit');
+    expect(header.cards).toMatchObject([{ front: 'apple', back: '苹果', tags: ['fruit'] }]);
+    const columns = parseFlashcardsFromCsv('#columns:Front,Back\nword,definition\napple,苹果');
+    expect(columns.cards.map((card) => card.front)).toEqual(['word', 'apple']);
+  });
+
+  it('counts each distinct cloze number once per row in each deck preview', () => {
+    const parsed = parseFlashcardsFromCsv([
+      'Front,Back,Deck',
+      '{{c1::Paris}} in {{c2::France}},places,A',
+      '{{c1::X}} or {{c1::Y}},logic,B',
+      'Question,Answer,A',
+    ].join('\n'));
+    expect([...countCsvCardsByDeck(parsed.cards)]).toEqual([['A', 3], ['B', 1]]);
+  });
+
+  it('reads quoted #columns in file order and reports unclosed header quotes at the source line', () => {
+    const parsed = parseFlashcardsFromCsv([
+      '\uFEFF#separator:Comma',
+      '#deck column:3',
+      '#tags column:2',
+      '#columns:"背面","标签","牌组","备注,选填","正面"',
+      '"苹\r\n果",词汇,英语,,"#1: ""apple"""',
+    ].join('\r\n'));
+    expect(parsed).toMatchObject({
+      headerDetected: false, skippedRows: 0, frontColumn: 5, backColumn: 1,
+      cards: [{ front: '#1: "apple"', back: '苹\r\n果', tags: ['词汇'], deck: '英语' }],
+    });
+    const bad = parseFlashcardsFromCsv('\uFEFF#separator:Comma\r\n#columns:"Front","Back\r\nQ1,A1');
+    expect(bad).toMatchObject({ cards: [], unclosedQuoteLine: 2 });
+  });
+
+  it('does not infer a front header from the first tag in a declared tags column', () => {
+    const parsed = parseFlashcardsFromCsv('#deck column:1\n#tags column:2\nDeck,word,apple,苹果\nEnglish,Fruit,banana,香蕉');
+    expect(parsed.headerDetected).toBe(false);
+    expect(parsed.cards).toMatchObject([
+      { deck: 'Deck', tags: ['word'], front: 'apple', back: '苹果' },
+      { deck: 'English', tags: ['Fruit'], front: 'banana', back: '香蕉' },
+    ]);
+  });
+
+  it('places field-only #columns around numbered metadata without shifting explicit placeholders', () => {
+    for (const columns of ['Back\tFront', '\tBack\t\tFront']) {
+      const parsed = parseFlashcardsFromCsv([
+        '#separator:Tab', '#deck column:1', '#tags column:3',
+        `#columns:${columns}`, '英语\t苹果\t水果\tapple',
+      ].join('\n'));
+      expect(parsed.cards).toMatchObject([{ front: 'apple', back: '苹果', deck: '英语', tags: ['水果'] }]);
+    }
+  });
+
+  it('distinguishes literal punctuation from delimiters using later records', () => {
+    const semicolon = parseFlashcardsFromCsv('apple;苹果,水果;词汇\nbanana;香蕉;词汇');
+    expect(semicolon.delimiter).toBe(';');
+    expect(semicolon.cards.map((card) => card.back)).toEqual(['苹果,水果', '香蕉']);
+    const comma = parseFlashcardsFromCsv('apple,苹果,fruit;food\nbanana,香蕉,fruit');
+    expect(comma.delimiter).toBe(',');
+    expect(comma.cards[0].tags).toEqual(['fruit', 'food']);
+    expect(parseFlashcardsFromCsv('apple\t"苹果\n未闭合')).toMatchObject({ delimiter: '\t', unclosedQuoteLine: 1 });
+  });
+
+  it('matches the host for mixed-case, zero-padded, repeated and empty cloze markers', () => {
+    const parsed = parseFlashcardsFromCsv([
+      'Front,Back,Deck',
+      '{{C01::西安}}在{{C2::陕西}}，又称{{c1::长安}},,城市',
+      '{{c1::}}在{{c2::江苏}},省份,地理',
+      '{{C3::北京}}和{{C03::上海}},,城市',
+    ].join('\n'));
+    expect(parsed.skippedRows).toBe(0);
+    expect(parsed.cards[0].front).toBe('{{c1::西安}}在{{c2::陕西}}，又称{{c1::长安}}');
+    expect([...countCsvCardsByDeck(parsed.cards)]).toEqual([['城市', 3], ['地理', 2]]);
   });
 
   it('auto-detects tab vs comma delimiter even when commas appear inside quoted TSV cells', () => {

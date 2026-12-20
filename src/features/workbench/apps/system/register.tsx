@@ -14,9 +14,13 @@
  * 由 P11 在 workbench 启动入口（apps/registerAll）统一调用 registerSystemApps()。
  */
 import React from 'react';
+import i18next from 'i18next';
 import { AppIconImage } from '../../icons/appIcons';
 import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
 import { contributeWorkbenchApp } from '../../core/appContributions';
+import { useWindowStore } from '../../core/windowStore';
+import { isWindowDirty } from '../../core/windowCloseGuard';
+import { requestContentCloseConfirmation } from '../content/ContentCloseConfirmation';
 import type { ActivationContext } from '../../core/types';
 import { ankiTaskBadgeSource } from './ankiTaskSource';
 import { flashcardsDueBadgeSource } from './flashcardsDueSource';
@@ -56,9 +60,12 @@ export async function handleFlashcardsActivation(ctx: ActivationContext) {
   switch (ctx.action) {
     case 'startReview': {
       const payload = ctx.payload && typeof ctx.payload === 'object'
-        ? ctx.payload as { screen?: unknown; mode?: unknown; cardIds?: unknown; cards?: unknown }
+        ? ctx.payload as { screen?: unknown; mode?: unknown; resumeIfActive?: boolean; cardIds?: unknown; cards?: unknown }
         : null;
       if (payload?.screen === 'session' && payload.mode === 'due') {
+        if (payload.resumeIfActive === true && store.screen === 'session' && store.queue[store.queueIndex]) {
+          return ackIf(true);
+        }
         return startDueReview();
       }
       if (payload?.screen === 'session' && payload.mode === 'batch' && Array.isArray(payload.cardIds)) {
@@ -238,6 +245,15 @@ export function registerSystemApps(): void {
     defaultFrame: { w: 980, h: 680 },
     minSize: { w: 640, h: 460 },
     render: React.lazy(() => import('./SkillsAppWindow')),
+    canClose: () => {
+      // Skills is a single-instance window. Closing from its title bar or
+      // the workbench does not pass through the editor's Back/Escape handler.
+      const win = Object.values(useWindowStore.getState().windows).find(w => w.typeId === 'skills');
+      if (!win || !isWindowDirty(win.id)) return true;
+      return requestContentCloseConfirmation({
+        description: i18next.t('skills:editor.unsaved_changes_confirm'),
+      });
+    },
     agentManifest: skillsAgentManifest,
   });
 
@@ -303,6 +319,13 @@ export function registerSystemApps(): void {
     defaultFrame: { w: 1020, h: 700 },
     minSize: { w: 560, h: 420 },
     render: React.lazy(() => import('./SettingsAppWindow')),
+    canClose: () => {
+      const win = Object.values(useWindowStore.getState().windows).find(w => w.typeId === 'settings');
+      if (!win || !isWindowDirty(win.id)) return true;
+      return requestContentCloseConfirmation({
+        description: i18next.t('common:confirmMessages.unsaved_changes'),
+      });
+    },
     agentManifest: settingsAgentManifest,
   });
 

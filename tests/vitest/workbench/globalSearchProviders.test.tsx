@@ -173,6 +173,39 @@ describe('globalSearchProviders — debounce & abort', () => {
     expect(result.current.loading).toBe(false);
   });
 
+  it('失败来源可单独重试，保留成功的聊天及当前检索词', async () => {
+    dstuSearchMock.mockResolvedValueOnce({ ok: false, error: new Error('offline') });
+    const { result } = renderHook(() => useResourceSearch('algebra', true));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+    expect(result.current.failures).toEqual(['files']);
+    expect(result.current.sessionResults[0].sessionId).toBe('sess_1');
+    expect(dstuSearchMock).toHaveBeenCalledTimes(1);
+    act(() => result.current.retry());
+    expect(result.current.sessionResults[0].sessionId).toBe('sess_1');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+    expect(result.current.failures).toEqual([]);
+    expect(dstuSearchMock).toHaveBeenCalledTimes(2);
+    expect(dstuSearchMock).toHaveBeenLastCalledWith('algebra', expect.anything());
+  });
+
+  it('全文命中带上消息和检索词', async () => {
+    const openChat = vi.fn();
+    const provider = createChatProvider(makeHost({ openChat }), 'messages');
+    const [item] = await provider.search('algebra', new AbortController().signal);
+    expect(item.id).toBe('chat:sess_1:m1');
+    await item.open();
+    expect(openChat).toHaveBeenCalledWith('sess_1', { messageId: 'm1', query: 'algebra' });
+  });
+
+  it('会话范围命中同一段正文时仍只打开会话', async () => {
+    const openChat = vi.fn();
+    const provider = createChatProvider(makeHost({ openChat }));
+    const [item] = await provider.search('algebra', new AbortController().signal);
+    expect(item.id).toBe('chat:sess_1');
+    await item.open();
+    expect(openChat.mock.calls).toEqual([['sess_1']]);
+  });
+
   it('(b) 过期响应（先发后至）不覆盖新结果', async () => {
     let resolveSlow: (value: unknown) => void = () => undefined;
     const slowPromise = new Promise((resolve) => {
@@ -226,6 +259,10 @@ describe('globalSearchProviders — debounce & abort', () => {
     });
 
     expect(result.current.data[0]?.title).toBe('New note');
+
+    rerender({ q: 'other' });
+    expect(result.current.data).toEqual([]);
+    expect(result.current.loading).toBe(true);
     expect(result.current.data.some((item) => item.title === 'Stale note')).toBe(false);
   });
 

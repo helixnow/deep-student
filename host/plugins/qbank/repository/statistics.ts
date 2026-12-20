@@ -10,7 +10,7 @@ const activityUnion = (condition: string, startIndex: number, endIndex: number,
       MAX(CASE WHEN s.is_correct = 1 THEN 1 ELSE 0 END) AS correct
     FROM answer_submissions s
     INNER JOIN questions q ON q.id = s.question_id
-    WHERE ${condition}
+    WHERE ${condition} AND s.deleted_at IS NULL
     GROUP BY DATE(s.submitted_at, 'localtime'), s.question_id
     UNION ALL
     SELECT DATE(q.last_attempt_at, 'localtime') AS date, q.id,
@@ -18,7 +18,7 @@ const activityUnion = (condition: string, startIndex: number, endIndex: number,
     FROM questions q
     WHERE ${condition}
       AND q.last_attempt_at IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM answer_submissions s2 WHERE s2.question_id = q.id)
+      AND NOT EXISTS (SELECT 1 FROM answer_submissions s2 WHERE s2.question_id = q.id AND s2.deleted_at IS NULL)
   )
   WHERE date >= ?${startIndex} AND date ${endOperator} ?${endIndex}
   GROUP BY date ORDER BY date ASC`;
@@ -60,7 +60,7 @@ export function trendBetween(db: SqlExecutor, examId: string | null, start: stri
       SUM(CASE WHEN s.is_correct = 1 THEN 1 ELSE 0 END) AS correct_count
     FROM answer_submissions s
     INNER JOIN questions q ON s.question_id = q.id
-    WHERE ${condition} AND s.submitted_at IS NOT NULL
+    WHERE ${condition} AND s.deleted_at IS NULL AND s.submitted_at IS NOT NULL
       AND DATE(s.submitted_at, 'localtime') >= ? AND DATE(s.submitted_at, 'localtime') <= ?
     GROUP BY DATE(s.submitted_at, 'localtime') ORDER BY date ASC`, params);
 }
@@ -72,12 +72,12 @@ export function streakDates(db: SqlExecutor, examId: string | null, today: strin
       SELECT DATE(s.submitted_at, 'localtime') AS date
       FROM answer_submissions s
       INNER JOIN questions q ON q.id = s.question_id
-      WHERE ${condition}
+      WHERE ${condition} AND s.deleted_at IS NULL
       UNION
       SELECT DATE(q.last_attempt_at, 'localtime') AS date
       FROM questions q
       WHERE ${condition} AND q.last_attempt_at IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM answer_submissions s2 WHERE s2.question_id = q.id)
+        AND NOT EXISTS (SELECT 1 FROM answer_submissions s2 WHERE s2.question_id = q.id AND s2.deleted_at IS NULL)
     )
     WHERE date IS NOT NULL AND date <= ?${dateIndex}
     ORDER BY date DESC LIMIT 3700`,

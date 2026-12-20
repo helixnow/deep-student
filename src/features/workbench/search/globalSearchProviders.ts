@@ -5,15 +5,20 @@
  * 异步内容检索（dstu、chat）各自 250ms 防抖 + AbortController 语义（过期结果丢弃）。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo } from 'react';
+import { useAbortableDebouncedQuery, type DebouncedProviderState, type ReportSearchFailure } from '@/hooks/useAbortableDebouncedQuery';
+export { useAbortableDebouncedQuery, type DebouncedProviderState } from '@/hooks/useAbortableDebouncedQuery';
 import { invoke } from '@tauri-apps/api/core';
 import { search as dstuSearch } from '@/dstu/api';
+import { formatDstuSearchSubtitle, stripSnippetMarkers } from '@/dstu/searchSubtitle';
+export { formatDstuSearchSubtitle, isInternalDstuPath, stripSnippetMarkers } from '@/dstu/searchSubtitle';
 import type { DstuNode } from '@/dstu/types';
 import type { AnkiLibraryCard, AnkiLibraryListResponse } from '@/types';
 import type { Command } from '@/command-palette/registry/types';
 import type { AppDefinition } from '../core/types';
 import { workbenchBus } from '../core/workbenchBus';
 import { resourceTypeToAppTypeId } from '../apps/content/typeMap';
+import type { ChatSearchTarget } from '@/features/chat/navigation/pendingChatNavigation';
 import { openChatSession } from '../apps/chat/newSession';
 
 export const GLOBAL_SEARCH_DEBOUNCE_MS = 250;
@@ -44,7 +49,7 @@ export interface GlobalSearchProvider {
   debounceMs: number;
   /** 触发检索的最小 trim 后字符数 */
   minChars: number;
-  search: (query: string, signal: AbortSignal) => Promise<GlobalSearchItem[]>;
+  search: (query: string, signal: AbortSignal, reportFailure?: ReportSearchFailure) => Promise<GlobalSearchItem[]>;
 }
 
 export interface ContentSearchHit {
@@ -73,30 +78,12 @@ export interface FlashcardSearchItem {
   snippet: string;
 }
 
-/** FTS snippet 可能包含 <b> / <mark> 高亮标记与 HTML 实体，纯文本展示时还原并剥离 */
-export function stripSnippetMarkers(snippet: string): string {
-  return snippet
-    .replace(/<\/?(?:b|mark)>/gi, '')
-    .replace(/&quot;/g, '"')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 /** 将卡片字段里的 Cloze 标记与 HTML 标签清理为可读摘要文本 */
 function stripCardMarkup(raw: string): string {
-  return raw
+  return stripSnippetMarkers(raw
     .replace(/\{\{c\d+::([^:}]+)(?:::[^}]*)?\}\}/gi, '$1')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&quot;/g, '"')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/&nbsp;/gi, ' '));
 }
 
 function readCardDeck(card: AnkiLibraryCard & { deck?: unknown; deckName?: unknown }): string | undefined {
@@ -110,35 +97,6 @@ function readCardDeck(card: AnkiLibraryCard & { deck?: unknown; deckName?: unkno
     if (typeof raw === 'string' && raw.trim()) return raw.trim();
   }
   return undefined;
-}
-
-const INTERNAL_DSTU_SEGMENT_RE =
-  /^(?:note|tb|fld|exam|tr|essay|img|att|retrieval|res|file|mm|mindmap)_[A-Za-z0-9_-]+$/;
-
-/** 判断路径是否完全由内部资源 ID 段构成（如 `/note_xxx`、`/fld_a/note_b`） */
-export function isInternalDstuPath(path: string | undefined): boolean {
-  if (!path) return false;
-  const segments = path.split('/').filter(Boolean);
-  return segments.length > 0 && segments.every((seg) => INTERNAL_DSTU_SEGMENT_RE.test(seg));
-}
-
-function formatReadableDstuPath(path: string | undefined): string {
-  if (!path) return '';
-  const segments = path.split('/').filter(Boolean);
-  if (segments.length === 0) return '';
-  const readableSegments = segments.filter((seg) => !INTERNAL_DSTU_SEGMENT_RE.test(seg));
-  if (readableSegments.length === 0) return '';
-  return `/${readableSegments.join('/')}`;
-}
-
-/** 格式化 DSTU 搜索结果副标题：正文 snippet 存在时优先展示命中片段并附带可读路径，屏蔽内部 ID 段 */
-export function formatDstuSearchSubtitle(node: DstuNode): string {
-  const rawSnippet = typeof node.metadata?.snippet === 'string'
-    ? stripSnippetMarkers(node.metadata.snippet)
-    : '';
-  const readablePath = formatReadableDstuPath(node.path);
-  if (!rawSnippet) return readablePath;
-  return readablePath ? `${rawSnippet} · ${readablePath}` : rawSnippet;
 }
 
 /** 格式化闪卡搜索结果副标题：牌组 + 背面摘要 / 标签 */
@@ -176,7 +134,7 @@ export async function fetchDstuSearchResults(
   if (signal.aborted) return [];
   const settled = await dstuSearch(query, { limit: limit + 4 });
   if (signal.aborted) return [];
-  if (!settled.ok) return [];
+  if (!settled.ok) throw settled.error;
   return settled.value.filter((node) => node.type !== 'folder').slice(0, limit);
 }
 
@@ -192,49 +150,45 @@ export async function fetchFlashcardSearchResults(
   if (signal.aborted) return [];
   const trimmed = query.trim();
   if (!trimmed) return [];
-  try {
-    const response = await invoke<AnkiLibraryListResponse | null>('list_anki_library_cards', {
-      request: {
-        search: trimmed,
-        page: 1,
-        pageSize: limit,
-        includeDecks: false,
-      },
-    });
-    if (signal.aborted || !response || typeof response !== 'object' || !Array.isArray(response.items)) {
-      return [];
-    }
-    const items: FlashcardSearchItem[] = [];
-    const seen = new Set<string>();
-    for (const raw of response.items) {
-      if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id || seen.has(raw.id)) {
-        continue;
-      }
-      seen.add(raw.id);
-      const card = raw as AnkiLibraryCard & { deck?: unknown; deckName?: unknown };
-      const rawFront = card.front || card.fields?.Front || card.text || '';
-      const rawBack = card.back || card.fields?.Back || '';
-      const front = stripCardMarkup(rawFront) || card.id;
-      const back = stripCardMarkup(rawBack);
-      const deck = readCardDeck(card);
-      const tags = Array.isArray(card.tags)
-        ? card.tags.filter((tag): tag is string => typeof tag === 'string' && tag.trim().length > 0)
-        : [];
-      const snippet = back ? back.slice(0, 140) : tags.slice(0, 3).map((tag) => `#${tag}`).join(' ');
-      items.push({
-        cardId: card.id,
-        front: front.slice(0, 140),
-        back,
-        ...(deck ? { deck } : {}),
-        tags,
-        snippet,
-      });
-      if (items.length >= limit) break;
-    }
-    return items;
-  } catch {
+  const response = await invoke<AnkiLibraryListResponse | null>('list_anki_library_cards', {
+    request: {
+      search: trimmed,
+      page: 1,
+      pageSize: limit,
+      includeDecks: false,
+    },
+  });
+  if (signal.aborted || !response || typeof response !== 'object' || !Array.isArray(response.items)) {
     return [];
   }
+  const items: FlashcardSearchItem[] = [];
+  const seen = new Set<string>();
+  for (const raw of response.items) {
+    if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id || seen.has(raw.id)) {
+      continue;
+    }
+    seen.add(raw.id);
+    const card = raw as AnkiLibraryCard & { deck?: unknown; deckName?: unknown };
+    const rawFront = card.front || card.fields?.Front || card.text || '';
+    const rawBack = card.back || card.fields?.Back || '';
+    const front = stripCardMarkup(rawFront) || card.id;
+    const back = stripCardMarkup(rawBack);
+    const deck = readCardDeck(card);
+    const tags = Array.isArray(card.tags)
+      ? card.tags.filter((tag): tag is string => typeof tag === 'string' && tag.trim().length > 0)
+      : [];
+    const snippet = back ? back.slice(0, 140) : tags.slice(0, 3).map((tag) => `#${tag}`).join(' ');
+    items.push({
+      cardId: card.id,
+      front: front.slice(0, 140),
+      back,
+      ...(deck ? { deck } : {}),
+      tags,
+      snippet,
+    });
+    if (items.length >= limit) break;
+  }
+  return items;
 }
 
 interface ListedChatSessionRow {
@@ -280,6 +234,8 @@ export async function fetchChatSearchResults(
   query: string,
   signal: AbortSignal,
   limit = CHAT_RESULT_LIMIT,
+  reportFailure?: ReportSearchFailure,
+  scope: 'messages' | 'sessions' = 'messages',
 ): Promise<SessionSearchItem[]> {
   if (signal.aborted) return [];
   const trimmedQuery = query.trim();
@@ -297,6 +253,8 @@ export async function fetchChatSearchResults(
   ]);
   if (signal.aborted) return [];
 
+  if (contentResult.status === 'rejected') reportFailure?.('messages');
+  if (sessionResult.status === 'rejected') reportFailure?.('sessions');
   const hits = contentResult.status === 'fulfilled' && Array.isArray(contentResult.value)
     ? contentResult.value
     : [];
@@ -306,10 +264,18 @@ export async function fetchChatSearchResults(
 
   const sessionResults: SessionSearchItem[] = [];
   const seen = new Set<string>();
+  // 先给不同会话留一个位置，再用其余的消息命中补空位。一个消息的多个块只占一行。
+  const additionalHits: SessionSearchItem[] = [];
+  const seenMessages = new Set<string>();
   for (const item of hits) {
-    if (!item?.sessionId || seen.has(item.sessionId)) continue;
+    if (!item?.sessionId) continue;
+    const repeated = seen.has(item.sessionId);
+    if (repeated && (scope === 'sessions' || !item.messageId)) continue;
+    if (item.messageId && seenMessages.has(item.messageId)) continue;
+    if (item.messageId) seenMessages.add(item.messageId);
     seen.add(item.sessionId);
-    sessionResults.push({
+    const collection = repeated ? additionalHits : sessionResults;
+    collection.push({
       sessionId: item.sessionId,
       title: item.sessionTitle || '',
       snippet: stripSnippetMarkers(item.snippet),
@@ -350,6 +316,7 @@ export async function fetchChatSearchResults(
     ]);
     if (signal.aborted) return [];
 
+    if (ungroupedSettled.status === 'rejected' || groupedSettled.status === 'rejected') reportFailure?.('sessions');
     const listedRows: ListedChatSessionRow[] = [];
     const seenListed = new Set<string>();
     const pushRows = (rows: unknown) => {
@@ -417,7 +384,7 @@ export async function fetchChatSearchResults(
     }
   }
 
-  return sessionResults;
+  return sessionResults.concat(additionalHits.slice(0, limit - sessionResults.length));
 }
 
 /** Workbench 下打开学习资源并聚焦目标内容（与 command-palette openFileFromPalette 对齐） */
@@ -531,8 +498,9 @@ export async function openFlashcardInWorkbench(
 }
 
 /** Workbench 下打开聊天会话并定位 */
-export function openChatInWorkbench(sessionId: string): void {
-  openChatSession(sessionId, 'command');
+export function openChatInWorkbench(sessionId: string, target?: ChatSearchTarget): void {
+  if (target) openChatSession(sessionId, 'command', target);
+  else openChatSession(sessionId, 'command');
 }
 
 // ---------------------------------------------------------------------------
@@ -546,7 +514,7 @@ export interface WorkbenchSearchHost {
   openApp: (typeId: string) => void;
   openCommand: (id: string) => void | Promise<void>;
   openDstu: (node: DstuNode) => void | Promise<void>;
-  openChat: (sessionId: string) => void | Promise<void>;
+  openChat: (sessionId: string, target?: ChatSearchTarget) => void | Promise<void>;
   openFlashcard?: (card: FlashcardSearchItem, query: string) => void | Promise<void>;
   untitledSessionTitle?: string;
 }
@@ -618,13 +586,15 @@ export function createDstuProvider(host: WorkbenchSearchHost): GlobalSearchProvi
     kind: 'dstu',
     debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
     minChars: CONTENT_SEARCH_MIN_CHARS,
-    search: async (query, signal) => {
+    search: async (query, signal, reportFailure) => {
       const trimmed = query.trim();
       const [dstuSettled, flashcardSettled] = await Promise.allSettled([
         fetchDstuSearchResults(trimmed, signal),
         fetchFlashcardSearchResults(trimmed, signal),
       ]);
       if (signal.aborted) return [];
+      if (dstuSettled.status === 'rejected') reportFailure?.('files');
+      if (flashcardSettled.status === 'rejected') reportFailure?.('flashcards');
       const nodes = dstuSettled.status === 'fulfilled' ? dstuSettled.value : [];
       const cards = flashcardSettled.status === 'fulfilled' ? flashcardSettled.value : [];
 
@@ -666,26 +636,27 @@ export function createDstuProvider(host: WorkbenchSearchHost): GlobalSearchProvi
   };
 }
 
-export function createChatProvider(host: WorkbenchSearchHost): GlobalSearchProvider {
+export function createChatProvider(host: WorkbenchSearchHost, scope: 'sessions' | 'messages' = 'sessions'): GlobalSearchProvider {
   return {
     id: 'chat',
     kind: 'chat',
     debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
     minChars: CHAT_SEARCH_MIN_CHARS,
-    search: async (query, signal) => {
+    search: async (query, signal, reportFailure) => {
       const q = query.trim();
-      const sessions = await fetchChatSearchResults(q, signal);
+      const sessions = await fetchChatSearchResults(q, signal, CHAT_RESULT_LIMIT, reportFailure, scope);
       if (signal.aborted) return [];
       const untitled = host.untitledSessionTitle ?? '未命名会话';
       return sessions.map((item, index) => {
         const displayTitle = item.title || untitled;
+        const target = scope === 'messages' && item.messageId ? { messageId: item.messageId, query: q } : undefined;
         return {
-          id: `chat:${item.sessionId}`,
+          id: target ? `chat:${item.sessionId}:${target.messageId}` : `chat:${item.sessionId}`,
           kind: 'chat' as const,
           title: displayTitle,
           subtitle: item.snippet,
           score: Math.max(scoreByRank(index) * 0.8, matchScore(displayTitle, q) * 0.82),
-          open: () => host.openChat(item.sessionId),
+          open: () => target ? host.openChat(item.sessionId, target) : host.openChat(item.sessionId),
         };
       });
     },
@@ -743,71 +714,6 @@ export function createDstuProviderWithNodeCapture(
  */
 export function openChatInWorkbenchForAgent(sessionId: string): string | null {
   return openChatSession(sessionId, 'api');
-}
-
-// ---------------------------------------------------------------------------
-// 单 provider：独立防抖 + AbortController（过期丢弃）
-// ---------------------------------------------------------------------------
-
-export interface DebouncedProviderState<T> {
-  data: T;
-  loading: boolean;
-}
-
-/**
- * 对单个异步查询做防抖 + 取消。过期响应（先发后至 / abort）不会写入 state。
- * 导出供行为级测试与 useResourceSearch 复用。
- */
-export function useAbortableDebouncedQuery<T>(
-  query: string,
-  enabled: boolean,
-  fetcher: (query: string, signal: AbortSignal) => Promise<T>,
-  options: { debounceMs: number; minChars: number; empty: T },
-): DebouncedProviderState<T> {
-  const { debounceMs, minChars, empty } = options;
-  const [data, setData] = useState<T>(empty);
-  const [loading, setLoading] = useState(false);
-  const requestSeq = useRef(0);
-  const fetcherRef = useRef(fetcher);
-  fetcherRef.current = fetcher;
-  const emptyRef = useRef(empty);
-  emptyRef.current = empty;
-
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (!enabled || trimmed.length < minChars) {
-      requestSeq.current += 1;
-      setData(emptyRef.current);
-      setLoading(false);
-      return undefined;
-    }
-
-    const seq = ++requestSeq.current;
-    const controller = new AbortController();
-    setLoading(true);
-
-    const timer = setTimeout(() => {
-      void (async () => {
-        try {
-          const result = await fetcherRef.current(trimmed, controller.signal);
-          if (controller.signal.aborted || seq !== requestSeq.current) return;
-          setData(result);
-          setLoading(false);
-        } catch {
-          if (controller.signal.aborted || seq !== requestSeq.current) return;
-          setData(emptyRef.current);
-          setLoading(false);
-        }
-      })();
-    }, debounceMs);
-
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [query, enabled, debounceMs, minChars]);
-
-  return { data, loading };
 }
 
 export interface GlobalSearchState {

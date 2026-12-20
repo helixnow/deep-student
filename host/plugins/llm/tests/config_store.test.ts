@@ -15,6 +15,7 @@ import {
 } from '../src/protocol.ts';
 import { PROVIDER_PROTOCOL_REGISTRY_DOCUMENT } from '../src/data/provider_protocol_registry.ts';
 import { setLlmLogger } from '../src/logging.ts';
+import { checkRequestInputBudget, effectiveRequestInputLimit } from '../src/input_guard.ts';
 
 class MemorySettings implements SettingsStore {
   readonly plain = new Map<string, string>();
@@ -224,6 +225,81 @@ const protocolOf = (config: ApiConfig): ProtocolConfigLike => ({
 });
 
 describe('llm_manager/mod.rs configuration', () => {
+  it('probes only matching built-in entries and falls back to individual reads on enumeration failure', async () => {
+    const reads: string[] = [];
+    const requests: string[][] = [];
+    let directoryError = false;
+    class IndexedSettings extends MemorySettings {
+      async filterSecretCandidates(keys: readonly string[]) {
+        requests.push([...keys]);
+        if (directoryError) throw new Error('directory unavailable');
+        return new Set(keys.filter(key => this.secrets.has(key)));
+      }
+      override async getSecret(key: string) {
+        reads.push(key);
+        return super.getSecret(key);
+      }
+    }
+    const settings = new IndexedSettings();
+    const { store } = makeStore(settings);
+    const key = 'siliconflow.api_key';
+    await store.vendorConfigsForRuntime();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toContain(key);
+    expect(reads).toEqual([]);
+    settings.secrets.set(key, 'offline fixture');
+    const masked = await store.getVendorConfigs();
+    expect(masked.find(vendor => vendor.id === 'builtin-siliconflow')?.apiKey).toBe('***');
+    expect(reads).toEqual([key]);
+    directoryError = true;
+    const fallback = await store.vendorConfigsForRuntime();
+    expect(fallback.find(vendor => vendor.id === 'builtin-siliconflow')?.apiKey).toBe('offline fixture');
+    expect(reads).toContain('builtin-siliconflow.api_key');
+    directoryError = false;
+    settings.secrets.clear();
+    reads.length = 0;
+    await store.vendorConfigsForRuntime();
+    expect(reads).toEqual([]);
+  });
+
+  it('resolves the relay window on save and for existing profiles while respecting explicit limits', async () => {
+    const { store, settings } = makeStore();
+    const config = apiDefaults({
+      model: 'deepseek-v4-1-flash-1017', providerType: 'openai', providerScope: 'openai',
+      authMode: 'none', apiProtocol: 'openai_chat_completions', baseUrl: 'https://relay.invalid/v1',
+      supportsTools: true, maxOutputTokens: 8192,
+    });
+    await store.saveApiConfigurations([config]);
+    const profile = (await store.getModelProfiles()).find(item => item.id === config.id)!;
+    expect(profile.contextWindow).toBe(1_000_000);
+
+    const request = { messages: [{ role: 'tool', content: '制卡'.repeat(14_750) }] };
+    for (const contextWindow of [null, 32_768]) {
+      await store.saveModelProfiles([{ ...profile, contextWindow }]);
+      const reopened = makeStore(settings).store;
+      const runtime = (await reopened.getApiConfigs()).find(item => item.id === config.id)!;
+      expect(runtime.contextWindow).toBe(contextWindow ?? 1_000_000);
+      const limit = effectiveRequestInputLimit(runtime, 911_808);
+      expect(limit).toBe(contextWindow === null ? 911_808 : 24_576);
+      expect(checkRequestInputBudget(request, limit, runtime, false) === null).toBe(contextWindow === null);
+    }
+  });
+
+  it('reports a failed vendor write and still saves the next queued change in order', async () => {
+    const { store } = makeStore();
+    const sequence: string[] = [];
+    const failed = store.withVendorWrite(async () => {
+      sequence.push('first');
+      await Promise.resolve();
+      sequence.push('failed');
+      throw new Error('storage unavailable');
+    });
+    const next = store.withVendorWrite(async () => { sequence.push('next'); });
+    await expect(failed).rejects.toThrow('storage unavailable');
+    await expect(next).resolves.toBeUndefined();
+    expect(sequence).toEqual(['first', 'failed', 'next']);
+  });
+
   it('logs missing profile vendors before skipping them (L02-06)', async () => {
     const { store, settings } = makeStore();
     const profile = { ...profileFixture('orphan-profile', 'Orphan', 'orphan', false, false), vendorId: 'missing-vendor' };

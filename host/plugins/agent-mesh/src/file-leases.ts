@@ -43,6 +43,7 @@ export interface AcquireLeaseInput {
   ttlMs?: number;
   waitMs?: number;
   signal?: AbortSignal;
+  onNewLease?: (release: () => boolean) => void;
 }
 
 export type AcquireLeaseResult =
@@ -65,6 +66,7 @@ interface WaiterEntry {
   threadId: string;
   ttlMs: number;
   enqueuedAt: number;
+  onNewLease?: AcquireLeaseInput['onNewLease'];
   deadlineTimer: ReturnType<typeof setTimeout> | null;
   abortCleanup: (() => void) | null;
   settled: boolean;
@@ -443,6 +445,7 @@ export class FileLeaseTable {
     threadId: string,
     ttlMs: number,
     now: number,
+    onNewLease?: AcquireLeaseInput['onNewLease'],
   ): ActiveFileLease[] {
     const granted: ActiveFileLease[] = [];
     const expiresAt = now + ttlMs;
@@ -479,6 +482,14 @@ export class FileLeaseTable {
           expiresAt,
         };
         this.#leases.set(created.leaseId, created);
+        onNewLease?.(() => {
+          // A path-based release would also remove overlapping globs. A renewal replaces the object.
+          if (this.#leases.get(created.leaseId) !== created) return false;
+          this.#leases.delete(created.leaseId);
+          this.#scheduleNextExpiryTimer();
+          this.#drainWaiters();
+          return true;
+        });
         granted.push({ ...created });
       }
     }
@@ -534,6 +545,7 @@ export class FileLeaseTable {
           waiter.threadId,
           waiter.ttlMs,
           now,
+          waiter.onNewLease,
         );
         waiter.resolve({
           granted: true,
@@ -591,6 +603,7 @@ export class FileLeaseTable {
         threadId,
         ttlMs,
         startedAt,
+        input.onNewLease,
       );
       return { granted: true, leases, waitedMs: 0 };
     }
@@ -612,6 +625,7 @@ export class FileLeaseTable {
         threadId,
         ttlMs,
         enqueuedAt: startedAt,
+        onNewLease: input.onNewLease,
         deadlineTimer: null,
         abortCleanup: null,
         settled: false,
@@ -638,6 +652,7 @@ export class FileLeaseTable {
             waiter.threadId,
             waiter.ttlMs,
             now,
+            waiter.onNewLease,
           );
           resolve({
             granted: true,

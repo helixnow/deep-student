@@ -2,8 +2,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { createSettingsStore } from '../../../platform/settings/index.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { createPayloadCodec } from '../src/payload.ts';
+import { syncPreferences } from '../src/preferences-sync.ts';
 import { runFileLevelSync, FileLevelProgress, type FileLevelSyncOptions } from '../src/file-level-sync.ts';
 import { OptionalEmitter, SyncProgressEmitter } from '../src/emitter.ts';
 import type { CloudStorage } from '../../sync-providers/api.ts';
@@ -36,8 +38,63 @@ async function setup() {
       validateTombstoneTimestamp: vi.fn(), pathModifiedAfter: () => false,
     },
   };
-  return { root, cloud, options, localStorage };
+  return { root, cloud, files, options, localStorage };
 }
+
+it('keeps consent and transfer choices on this device and forwards only the winning preferences with their original times', async () => {
+  const f = await setup();
+  const db = f.localStorage.openFile(':memory:');
+  try {
+    db.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');
+    const settings = createSettingsStore({ db: () => db, secureStore: () => null, isSensitiveKey: () => false });
+    const first = '2026-02-01 01:00:00';
+    const last = '2026-02-01T12:00:00.123456+08:00';
+    const after = '2026-02-01T04:00:01Z';
+    settings.save('theme_custom_color', 'red', first);
+    settings.save('pdf.settings', 'normal', first);
+    settings.save('sync.include_skills', 'false', first);
+    settings.save('sync.include_plugins', 'false', first);
+    settings.save('skill.ui.trust_overrides', '{}', first);
+    const path = 'data_governance/preferences/b.json';
+    const rows = [
+      { key: 'theme_custom_color', value: 'blue', updatedAt: last, privateExtra: 'secret' },
+      { key: 'pdf.settings', value: 'normal', updatedAt: last },
+      { key: 'shortcuts.custom', value: 'remote', updatedAt: last },
+      { key: 'sync.include_skills', value: 'true', updatedAt: last },
+      { key: 'sync.include_plugins', value: 'true', updatedAt: last },
+      { key: 'skill.ui.enable_overrides', value: '{"plugin":true}', updatedAt: last },
+      { key: 'skill.ui.trust_overrides', value: '{"plugin":true}', updatedAt: last },
+      { key: 'cloud_storage_credentials', value: 'secret', updatedAt: last },
+    ];
+    const bytes = await f.options.codec.encode(new TextEncoder().encode(JSON.stringify(rows)));
+    f.cloud.listOutcome = async () => ({ truncated: false, files: [{ key: path, size: bytes.length, lastModified: last }] });
+    f.cloud.get = async key => {
+      if (key !== path) return null;
+      settings.save('shortcuts.custom', 'local', after);
+      return bytes;
+    };
+    await syncPreferences(f.cloud, settings, 'a', 'Bidirectional', f.options.codec);
+    const synced = [
+      { key: 'theme_custom_color', value: 'blue', updatedAt: last },
+      { key: 'pdf.settings', value: 'normal', updatedAt: last },
+      { key: 'shortcuts.custom', value: 'local', updatedAt: after },
+    ];
+    expect(settings.listByPrefix('')).toEqual(expect.arrayContaining(synced));
+    expect(settings.get('sync.include_skills')).toBe('false');
+    expect(settings.get('sync.include_plugins')).toBe('false');
+    expect(settings.get('skill.ui.enable_overrides')).toBeNull();
+    expect(settings.get('skill.ui.trust_overrides')).toBe('{}');
+    expect(settings.get('cloud_storage_credentials')).toBeNull();
+    const payload = f.files.get('data_governance/preferences/a.json')!;
+    const forwarded = JSON.parse(new TextDecoder().decode(await f.options.codec.decode(payload)));
+    expect(forwarded).toHaveLength(synced.length);
+    expect(forwarded).toEqual(expect.arrayContaining(synced));
+  } finally {
+    f.localStorage.close(db);
+    f.options.codec.dispose();
+    f.localStorage.dispose();
+  }
+});
 it('a missing workspace barrier reports failure while blob and asset stages continue', async () => {
   const f = await setup(); const events = { emit: vi.fn() };
   const progress = new FileLevelProgress(new OptionalEmitter(new SyncProgressEmitter(events, vi.fn())), 20, 80);

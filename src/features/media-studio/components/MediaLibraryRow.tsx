@@ -204,7 +204,6 @@ export const MediaLibraryRow = memo(function MediaLibraryRow({
   const hasTranscript = item.transcript.completedSegments > 0;
   const locale = i18n.resolvedLanguage ?? i18n.language ?? 'zh-CN';
   const meta = [
-    duration,
     item.lastWatchedAt
       ? t('mediaStudio:row.lastWatched', { time: formatRelativeTime(item.lastWatchedAt, now, locale) })
       : t('mediaStudio:row.notStarted'),

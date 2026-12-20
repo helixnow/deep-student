@@ -7,6 +7,7 @@ import { ankiApiAdapter } from '@/services/ankiApiAdapter';
 import type { AnkiCard } from '@/types';
 import type { ChatToolResultProps } from '@/ui-kernel/contracts/chat';
 import { buildAnkiGenerationOptions } from './ankiCardsBlockFields';
+import { getAnkiBlockUiState, patchAnkiBlockUiState } from './ankiCardsBlockState';
 
 type Format = 'basic' | 'cloze';
 interface Card {
@@ -43,10 +44,10 @@ export function readDraft(input: Record<string, unknown>, output: unknown): Draf
     matched: receipt.matched.map(value => value === true) };
 }
 
-function editableCard(card: Card) {
+function editableCard(card: Card, matched: boolean) {
   // Keep the question as context even if the answer covers the whole source sentence.
   const cloze = typeof card.cloze === 'string' && card.cloze.trim() ? card.cloze.trim() : card.question + ' ___';
-  return { ...card, cloze, selected: true };
+  return { ...card, cloze, matched, selected: matched };
 }
 type EditableCard = ReturnType<typeof editableCard>;
 
@@ -59,7 +60,10 @@ function validCard(card: EditableCard, format: Format) {
 export function toLibraryCard(card: EditableCard, format: Format, id: string, deck: string, source: string): AnkiCard {
   const answer = card.answer.trim();
   const front = format === 'cloze' ? card.cloze.trim().replace('___', () => '{{c1::' + answer + '}}') : card.question.trim();
-  const fields = { _deck: deck, Source: [source, card.location].filter(Boolean).join(' · '), Quote: card.quote };
+  const fields = {
+    _deck: deck, Source: [source, card.location].filter(Boolean).join(' · '), Quote: card.quote,
+    _source_quote_status: card.matched ? 'matched' : 'unverified',
+  };
   return {
     id, front, back: answer, tags: [], images: [],
     ...(format === 'cloze'
@@ -80,10 +84,15 @@ const primary = 'bg-primary text-primary-foreground hover:bg-primary/90 hover:te
 
 function CardReview({ draft, blockId, sessionId }: { draft: Draft; blockId: string; sessionId?: string }) {
   const { t } = useTranslation('chatV2');
-  const [cards, setCards] = useState(() => draft.cards.map(editableCard));
+  const [restored] = useState(() => getAnkiBlockUiState(blockId));
+  const [edits, setEdits] = useState(() => restored.desktopDraft?.edits ?? {});
+  const cards = draft.cards.map((card, i) => ({ ...editableCard(card, draft.matched[i]), ...edits[i] }));
   const [page, setPage] = useState(0);
-  const [deck, setDeck] = useState(draft.deck);
-  const [format, setFormat] = useState<Format>(draft.format);
+  const [deck, setDeck] = useState(restored.deckName ?? draft.deck);
+  const [format, setFormat] = useState<Format>(restored.desktopDraft?.format ?? draft.format);
+  useEffect(() => {
+    patchAnkiBlockUiState(blockId, { deckName: deck, desktopDraft: { edits, format } });
+  }, [blockId, deck, edits, format]);
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [showSaved, setShowSaved] = useState(false);
@@ -165,7 +174,7 @@ function CardReview({ draft, blockId, sessionId }: { draft: Draft; blockId: stri
   if (!saved || error === 'readError') return alert;
   const showDraft = remaining.length > 0 && (!saved.length || reviewRemaining);
   const receipt = saved.length > 0 && (
-      <section className="min-w-0 space-y-2 rounded-xl border border-border p-3 [overflow-wrap:anywhere]" data-testid="desktop-cards-saved">
+      <section className="min-w-0 space-y-2 rounded-xl border border-border bg-background p-3 [overflow-wrap:anywhere]" data-testid="desktop-cards-saved">
         <div className="flex flex-wrap items-center justify-between gap-2 text-ui">
           <span className="flex min-w-0 items-center gap-2 font-medium">
             <CheckCircle size={18} className="shrink-0 text-primary" />{t('desktop.saved', { count: saved.length, deck: deckName })}
@@ -184,7 +193,12 @@ function CardReview({ draft, blockId, sessionId }: { draft: Draft; blockId: stri
             <p className="whitespace-pre-wrap font-medium">{row.front.replace(/\{\{c1::[\s\S]*?\}\}/g, '___')}</p>
             <p className="whitespace-pre-wrap">{row.back}</p>
             <p className="text-xs text-muted-foreground">{row.extra_fields?.Source}</p>
-            <blockquote className="text-xs text-muted-foreground">{row.extra_fields?.Quote}</blockquote>
+            {row.extra_fields?.Quote && (
+              <blockquote className="text-xs text-muted-foreground">
+                {t(row.extra_fields._source_quote_status === 'matched' ? 'desktop.matchShort' : 'desktop.unverifiedShort')}
+                {' · '}{row.extra_fields.Quote}
+              </blockquote>
+            )}
           </div>
         ))}
       </section>
@@ -201,9 +215,9 @@ function CardReview({ draft, blockId, sessionId }: { draft: Draft; blockId: stri
   );
   const index = Math.min(page, remaining.length - 1);
   const { item: card, i: originalIndex } = remaining[index]!;
-  const patch = (change: Partial<EditableCard>) => {
+  const patch = (change: Partial<Pick<EditableCard, 'question' | 'answer' | 'cloze' | 'selected'>>, i = originalIndex) => {
     setError(null);
-    setCards(current => current.map((item, i) => i === originalIndex ? { ...item, ...change } : item));
+    setEdits(current => ({ ...current, [i]: { ...current[i], ...change } }));
   };
 
   return (
@@ -219,6 +233,45 @@ function CardReview({ draft, blockId, sessionId }: { draft: Draft; blockId: stri
         </span>
       </header>
       <p className="text-xs leading-relaxed text-muted-foreground">{t('desktop.draftIntro')}</p>
+      {remaining.length > 1 && (
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>{t('desktop.candidates', { count: remaining.length })}</span>
+            <span aria-live="polite">{t('desktop.selected', { count: chosen.length })}</span>
+          </div>
+          <ol className="max-h-48 min-w-0 divide-y divide-border overflow-y-auto rounded-xl border border-border">
+            {remaining.map(({ item, i, id }, position) => (
+              <li key={id} className={index === position ? 'flex items-center bg-primary/5' : 'flex items-center'}>
+                <DsButton
+                  iconOnly size="sm" disabled={saving} aria-pressed={item.selected}
+                  aria-label={t('desktop.selectCandidate', { index: i + 1 })}
+                  onClick={() => patch({ selected: !item.selected }, i)}
+                  className="mx-1 size-9 shrink-0 text-primary"
+                >
+                  {item.selected
+                    ? <CheckCircle size={18} weight="fill" className="text-primary" />
+                    : <span className="size-4 rounded-full border border-muted-foreground/70" />}
+                </DsButton>
+                <DsButton
+                  disabled={saving} aria-current={index === position ? 'step' : undefined}
+                  onClick={() => { setPage(position); setEditing(false); }}
+                  className="h-auto min-w-0 flex-1 justify-start py-2 pl-0 pr-2 text-left text-foreground lg:h-auto"
+                >
+                  <span className="block min-w-0 flex-1 space-y-0.5">
+                    <span className="block truncate text-ui leading-5">{i + 1}. {format === 'basic' ? item.question : item.cloze}</span>
+                    <span className="flex min-w-0 items-center gap-2 text-xs font-normal leading-5 text-muted-foreground">
+                      <span className={draft.matched[i] ? 'shrink-0' : 'shrink-0 text-warning'}>
+                        {t(draft.matched[i] ? 'desktop.matchShort' : 'desktop.unverifiedShort')}
+                      </span>
+                      <span className="truncate">{item.quote}</span>
+                    </span>
+                  </span>
+                </DsButton>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
       <div className="rounded-xl border border-border">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-2">
           <label className="flex cursor-pointer items-center gap-2 text-xs">
@@ -233,6 +286,13 @@ function CardReview({ draft, blockId, sessionId }: { draft: Draft; blockId: stri
             <DsButton iconOnly size="sm" aria-label={t('desktop.next')} disabled={index + 1 === remaining.length || saving}
               onClick={() => setPage(index + 1)}><CaretRight size={15} /></DsButton>
           </div>
+        </div>
+        <div className="px-3 pt-2 text-xs leading-relaxed text-muted-foreground">
+          <span className="font-medium">{draft.source}</span>
+          {card.location && <span> · {t('desktop.suggestedLocation', { location: card.location })}</span>}
+          {!draft.matched[originalIndex] && (
+            <p className="mt-1 text-warning">{t('desktop.unmatched')}</p>
+          )}
         </div>
         <div className="flex flex-wrap gap-3 p-3">
           <div className="min-w-0 flex-[1_1_15rem] space-y-3">
@@ -252,26 +312,29 @@ function CardReview({ draft, blockId, sessionId }: { draft: Draft; blockId: stri
             ) : (
               <>
                 <p className="whitespace-pre-wrap text-sm font-medium leading-relaxed">{format === 'basic' ? card.question : card.cloze}</p>
-                <div className="whitespace-pre-wrap rounded-lg bg-muted/60 p-3 leading-relaxed">{card.answer}</div>
+                <div className="rounded-lg bg-muted/60 p-3 leading-relaxed">
+                  <p className="mb-1 text-xs text-muted-foreground">
+                    {t(edits[originalIndex]?.answer === undefined ? 'desktop.aiAnswer' : 'desktop.editedAnswer')}
+                  </p>
+                  <p className="whitespace-pre-wrap">{card.answer}</p>
+                </div>
               </>
             )}
             {format === 'cloze' && !validCard(card, format) && <p role="alert" className="text-xs text-destructive">{t('desktop.clozeInvalid')}</p>}
           </div>
-          {expanded && (
+          {(expanded || !draft.matched[originalIndex]) && (
             <aside className="min-w-0 flex-[1_1_13rem] space-y-2 rounded-lg bg-primary/5 p-3" data-testid="desktop-card-source">
-              <div className="space-y-1 text-xs text-muted-foreground">
-                <p>{draft.source}</p>
-                {card.location && <p>{card.location}</p>}
-              </div>
+              <p className="text-xs text-muted-foreground">{t(draft.matched[originalIndex] ? 'desktop.matched' : 'desktop.unverifiedShort')}</p>
               <blockquote className="whitespace-pre-wrap border-l-2 border-primary/50 pl-2 leading-relaxed">{card.quote}</blockquote>
-              <p className="text-xs text-muted-foreground">{t(draft.matched[originalIndex] ? 'desktop.matched' : 'desktop.unmatched')}</p>
             </aside>
           )}
         </div>
         <div className="flex flex-wrap justify-between gap-1 px-2 pb-2">
-          <DsButton size="sm" aria-expanded={expanded} onClick={() => setExpanded(v => !v)} data-testid="desktop-source">
-            <BookOpen size={15} />{t(expanded ? 'desktop.hideSource' : 'desktop.source')}
-          </DsButton>
+          {draft.matched[originalIndex] && (
+            <DsButton size="sm" aria-expanded={expanded} onClick={() => setExpanded(v => !v)} data-testid="desktop-source">
+              <BookOpen size={15} />{t(expanded ? 'desktop.hideSource' : 'desktop.source')}
+            </DsButton>
+          )}
           <DsButton size="sm" onClick={() => setEditing(v => !v)} disabled={saving} data-testid="desktop-edit-card">
             <PencilSimple size={15} />{t(editing ? 'desktop.review' : 'desktop.draftEdit')}
           </DsButton>

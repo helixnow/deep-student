@@ -1,5 +1,6 @@
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApisTab } from '../ApisTab';
@@ -85,6 +86,7 @@ const api = {
 } as ApiConfig;
 
 interface RenderSubjectOptions {
+  onAddVendorModels?: React.ComponentProps<typeof ApisTab>['onAddVendorModels'];
   inlineEditState?: { profileId: string; api: ApiConfig } | null;
   isAddingNewModel?: boolean;
   isEditingVendor?: boolean;
@@ -145,6 +147,7 @@ function renderSubject(options: RenderSubjectOptions = {}) {
         handleBatchCreateConfigs={noop}
         handleBatchConfigsCreated={noop}
         onReorderVendors={noop}
+        onAddVendorModels={nextOptions.onAddVendorModels}
       />
     );
   };
@@ -169,6 +172,52 @@ describe('VendorDetailPanel responsive model editor', () => {
     probeGatewayProtocolsMock.mockReset();
     resolveApiKeyMock.mockReset();
     resolveApiKeyMock.mockResolvedValue(null);
+  });
+
+  it('opens an identified import panel with the missing key hint and can collapse it again', async () => {
+    const user = userEvent.setup();
+    renderSubject({ onAddVendorModels: vi.fn() });
+    const toggle = screen.getByRole('button', { name: 'settings:vendor_panel.fetch_models_button' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const panel = document.getElementById(toggle.getAttribute('aria-controls')!);
+    expect(panel).toHaveTextContent('settings:vendor_model_fetcher.need_api_key');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(panel).not.toBeInTheDocument();
+  });
+
+  it('puts secondary actions in the first forward tab pass on a cold desktop card', async () => {
+    const previousMatchMedia = window.matchMedia;
+    window.matchMedia = query => ({
+      matches: query.includes('hover: hover'),
+      media: query,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+      onchange: null,
+    });
+    try {
+      const user = userEvent.setup();
+      renderSubject();
+      expect(screen.queryByTitle('settings:api_config.toggle_favorite')).toBeNull();
+      const edits = screen.getAllByTitle('common:actions.edit');
+      const edit = edits[edits.length - 1];
+      act(() => edit.focus());
+      for (const title of ['settings:api_config.toggle_favorite', 'settings:api_config.test_button', 'common:actions.delete']) {
+        await user.tab();
+        expect(document.activeElement).toHaveAttribute('title', title);
+      }
+      await user.tab();
+      expect(document.activeElement).toHaveAttribute('role', 'switch');
+      await user.tab({ shift: true });
+      expect(document.activeElement).toHaveAttribute('title', 'common:actions.delete');
+    } finally {
+      window.matchMedia = previousMatchMedia;
+    }
   });
 
   it('opens the dialog editor instead of the squeezed inline editor below xl', () => {
@@ -338,6 +387,16 @@ describe('VendorDetailPanel responsive model editor', () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(probeGatewayProtocolsMock.mock.calls[0]?.[2]?.vendorId).toBeUndefined();
+
+    rerender({
+      vendorOverride: customVendor,
+      isEditingVendor: true,
+      vendorFormData: { ...customVendor, baseUrl: 'https://other.example.com/v1', apiKey: 'test-only' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Detect protocols' }));
+    expect(probeGatewayProtocolsMock).toHaveBeenLastCalledWith(
+      'https://other.example.com/v1', 'test-only', { signal: expect.any(AbortSignal) },
+    );
 
     // Single-protocol provider (nvidia) with custom URL must NOT show dead Detect protocols button
     const nvidiaProxy: VendorConfig = {

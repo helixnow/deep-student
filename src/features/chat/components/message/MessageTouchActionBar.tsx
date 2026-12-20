@@ -94,6 +94,25 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
     }, BACK_PRIORITY.overlay);
   }, [open]);
 
+  // Keep the active row inside the message viewport when it expands or a
+  // larger font, keyboard or composer changes the space above the input.
+  useEffect(() => {
+    const row = rootRef.current;
+    const list = row?.closest('[data-slot="message-list"]');
+    if (!open || !row || !list) return;
+    const reveal = () => {
+      const bounds = list.getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      if (bounds.height && rect.height && (rect.top < bounds.top || rect.bottom > bounds.bottom)) {
+        row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    };
+    const observer = new ResizeObserver(reveal);
+    observer.observe(list);
+    observer.observe(row);
+    return () => observer.disconnect();
+  }, [open]);
+
   // 外点关闭（pointerdown：触摸滚动/拖选不产生 mousedown）+ Escape 关闭
   const handleDocumentPointerDown = useCallback((e: Event) => {
     const target = (e as PointerEvent).target as Node | null;
@@ -180,9 +199,10 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
     }
   }, [canDelete, isDeleting, deleteArmed, disarmDelete, onDelete, onClose]);
 
-  // 字号/图标由按钮契约的移动端规则接管（13px 字 + 18px 图标 @44px 壳）；
-  // 此前 text-ui(12px) 压过契约字号导致壳大字小
-  const barButtonClassName = 'flex-1 min-w-0 justify-center gap-1.5 !px-2 font-medium';
+  // Narrow rows keep Copy, then Save as Note, before the secondary labels.
+  // Each icon keeps its full touch target and name. Confirmation gets the row.
+  const barButtonClassName = 'grow min-w-[var(--touch-target-size)] justify-center gap-1 !px-1 font-medium';
+  const deleteLabel = t(deleteArmed ? 'messageItem.actions.deleteConfirmTitle' : 'messageItem.actions.delete');
 
   return (
     <div
@@ -197,71 +217,79 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
           role="toolbar"
           aria-label={t('messageItem.touchBar.ariaLabel')}
           className={cn(
-            'mt-2 flex items-stretch gap-1 rounded-2xl border p-1',
+            'mt-2 flex flex-wrap items-stretch gap-[min(0.25rem,4px)] rounded-2xl border p-1 [container-type:inline-size]',
             'border-[color:var(--composer-panel-border,hsl(var(--border)))]',
             'bg-[color:var(--surface-root,hsl(var(--background)))]',
             'shadow-[var(--shadow-shell-soft)]'
           )}
         >
-          <DsButton
-            variant="ghost"
-            size="sm"
-            className={barButtonClassName}
-            onClick={handleCopy}
-            tabIndex={open ? 0 : -1}
-            aria-label={t('messageItem.actions.copy')}
-          >
-            <IconSwap
-              active={copied}
-              a={<CopySimple className="h-4 w-4" />}
-              b={<Check className="h-4 w-4 text-success" />}
-            />
-            <span>{t('messageItem.actions.copy')}</span>
-          </DsButton>
+          {!deleteArmed && (
+            <>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                className={barButtonClassName}
+                onClick={handleCopy}
+                tabIndex={open ? 0 : -1}
+                aria-label={t('messageItem.actions.copy')}
+                title={t('messageItem.actions.copy')}
+              >
+                <IconSwap
+                  active={copied}
+                  a={<CopySimple className="h-4 w-4" />}
+                  b={<Check className="h-4 w-4 text-success" />}
+                />
+                <span className="[@container(max-width:16rem)]:hidden">{t('messageItem.actions.copy')}</span>
+              </DsButton>
 
-          {isUser && onEdit && (
-            <DsButton
-              variant="ghost"
-              size="sm"
-              className={barButtonClassName}
-              onClick={handleEdit}
-              disabled={!canEdit}
-              tabIndex={open ? 0 : -1}
-              aria-label={t('messageItem.actions.edit')}
-            >
-              <PencilSimple className="h-4 w-4" />
-              <span>{t('messageItem.actions.edit')}</span>
-            </DsButton>
-          )}
+              {isUser && onEdit && (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  className={barButtonClassName}
+                  onClick={handleEdit}
+                  disabled={!canEdit}
+                  tabIndex={open ? 0 : -1}
+                  aria-label={t('messageItem.actions.edit')}
+                  title={t('messageItem.actions.edit')}
+                >
+                  <PencilSimple className="h-4 w-4" />
+                  <span className="[@container(max-width:16rem)]:hidden">{t('messageItem.actions.edit')}</span>
+                </DsButton>
+              )}
 
-          {!isUser && onSaveAsNote && (
-            <DsButton
-              variant="ghost"
-              size="sm"
-              className={barButtonClassName}
-              onClick={handleSaveAsNote}
-              disabled={isSavingNote}
-              tabIndex={open ? 0 : -1}
-              aria-label={t('messageItem.actions.saveAsNote')}
-            >
-              <BookmarkSimple className="h-4 w-4 shrink-0" />
-              <span className="truncate">{t('messageItem.actions.saveAsNoteShort', { defaultValue: '存笔记' })}</span>
-            </DsButton>
-          )}
+              {!isUser && onSaveAsNote && (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  className={barButtonClassName}
+                  onClick={handleSaveAsNote}
+                  disabled={isSavingNote}
+                  tabIndex={open ? 0 : -1}
+                  aria-label={t('messageItem.actions.saveAsNote')}
+                  title={t('messageItem.actions.saveAsNote')}
+                >
+                  <BookmarkSimple className="h-4 w-4 shrink-0" />
+                  <span className="[@container(max-width:20rem)]:hidden">{t('messageItem.actions.saveAsNote')}</span>
+                </DsButton>
+              )}
 
-          {!isUser && onRetry && (
-            <DsButton
-              variant="ghost"
-              size="sm"
-              className={barButtonClassName}
-              onClick={handleRetry}
-              disabled={isLocked || isRetrying}
-              tabIndex={open ? 0 : -1}
-              aria-label={t('messageItem.actions.regenerate')}
-            >
-              <ArrowCounterClockwise className={cn('h-4 w-4', isRetrying && 'animate-spin')} />
-              <span>{t('messageItem.actions.regenerate')}</span>
-            </DsButton>
+              {!isUser && onRetry && (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  className={barButtonClassName}
+                  onClick={handleRetry}
+                  disabled={isLocked || isRetrying}
+                  tabIndex={open ? 0 : -1}
+                  aria-label={t('messageItem.actions.regenerate')}
+                  title={t('messageItem.actions.regenerate')}
+                >
+                  <ArrowCounterClockwise className={cn('h-4 w-4', isRetrying && 'animate-spin')} />
+                  <span className="[@container(max-width:29rem)]:hidden">{t('messageItem.actions.regenerate')}</span>
+                </DsButton>
+              )}
+            </>
           )}
 
           <DsButton
@@ -277,17 +305,18 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
             disabled={!canDelete || isDeleting}
             tabIndex={open ? 0 : -1}
             aria-live="polite"
-            aria-label={deleteArmed ? t('messageItem.actions.deleteConfirmTitle') : t('messageItem.actions.delete')}
+            aria-label={deleteLabel}
+            title={deleteLabel}
           >
             <Trash className={cn('h-4 w-4', isDeleting && 'animate-pulse')} />
-            <span>{deleteArmed ? t('messageItem.actions.deleteConfirmTitle') : t('messageItem.actions.delete')}</span>
+            <span className={deleteArmed ? 'whitespace-normal' : '[@container(max-width:29rem)]:hidden'}>{deleteLabel}</span>
           </DsButton>
 
           <DsButton
             variant="ghost"
             size="icon"
             iconOnly
-            className="shrink-0 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+            className="ml-auto shrink-0"
             onClick={deleteArmed ? disarmDelete : onClose}
             tabIndex={open ? 0 : -1}
             aria-label={t('common.cancel')}

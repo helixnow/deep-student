@@ -93,6 +93,7 @@ async function onDevice<T>(
       secrets: {
         backup: backupCrypto,
         openStore: () => ({
+          getStagedCloudCredentialsRecord: async () => null,
           getCloudCredentials: async () => null,
           saveCloudCredentials: async () => undefined,
           deleteCloudCredentials: async () => undefined,

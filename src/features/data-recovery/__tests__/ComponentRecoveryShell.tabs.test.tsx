@@ -62,3 +62,15 @@ describe('RF-W09-recovery-shell-tab-roles: ComponentRecoveryShell tabs', () => {
     expect(next).toHaveAttribute('aria-selected', 'true');
   });
 });
+
+it('keeps a failed startup check distinct from a database migration failure', () => {
+  render(<ComponentRecoveryShell components={[{
+    component: 'startup_preflight', status: 'blocked', reason: 'service unavailable',
+  }]} />);
+  expect(screen.getByRole('tablist', { name: 'data:recovery.startup_unavailable' })).toBeVisible();
+  expect(screen.getByText('data:recovery.startup_unavailable_hint')).toBeVisible();
+  expect(screen.getByText('data:recovery.startup_diagnostics')).toBeVisible();
+  fireEvent.click(screen.getByRole('tab', { name: 'data:recovery.component_tab_next' }));
+  expect(screen.getByText('data:recovery.startup_unavailable_next')).toBeVisible();
+  expect(screen.queryByText('data:recovery.component_next_description')).toBeNull();
+});

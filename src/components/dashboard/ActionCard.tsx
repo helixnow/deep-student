@@ -4,7 +4,7 @@ import { CircleNotch, ArrowRight } from '@phosphor-icons/react';
 export interface ActionCardProps {
   icon: React.ReactNode;
   label: string;
-  count: number;
+  count: number | null;
   hint: string;
   highlight: boolean;
   spinning?: boolean;
@@ -34,7 +34,7 @@ export const ActionCard: React.FC<ActionCardProps> = ({ icon, label, count, hint
     <span className="flex-1 min-w-0">
       <span className="block text-[13px] text-muted-foreground">{label}</span>
       <span className="block text-[20px] font-semibold leading-tight tabular-nums text-foreground">
-        {count}
+        {count ?? '—'}
       </span>
     </span>
     {/* 触屏无 hover：常显"前往"提示，保证入口可发现 */}

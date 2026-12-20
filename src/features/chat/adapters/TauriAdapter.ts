@@ -93,7 +93,7 @@ export class ChatV2TauriAdapter {
   private readonly adapterInstanceId: number;
   private unregisterStreamingBlockSaver: (() => void) | null = null;
   private cancelScheduledFullHistoryLoad: (() => void) | null = null;
-  private fullHistoryLoadInFlight = false;
+  private fullHistoryLoadInFlight: Promise<void> | null = null;
   private fullHistoryLoadComplete = false;
   /**
    * 🚀 长会话内存窗口化（2026-09-25）：已加载历史的连续窗口起点（backend
@@ -475,9 +475,10 @@ export class ChatV2TauriAdapter {
     content: string,
     attachments: AttachmentMeta[] | undefined,
     userMessageId: string,
-    assistantMessageId: string
+    assistantMessageId: string,
+    queuedRefs?: ContextRef[]
   ): Promise<void> {
-    return sendOperations.executeSendMessage(this.asHost(), content, attachments, userMessageId, assistantMessageId);
+    return sendOperations.executeSendMessage(this.asHost(), content, attachments, userMessageId, assistantMessageId, queuedRefs);
   }
 
   /**
@@ -587,7 +588,7 @@ export class ChatV2TauriAdapter {
 
   /** 手动加载更早历史（🚀 长会话内存窗口化）：从连续窗口起点向更老一页
    * 请求 `chat_v2_load_messages_page`，合并后窗口起点向 0 推进（窗口始终
-   * 连续）。空闲期自动补页在途时跳过（避免窗口竞态）；全量已完成或窗口
+   * 连续）。空闲期自动补页在途时等待同一请求（避免窗口竞态）；全量已完成或窗口
    * 已抵达最老端时无可补。 */
   loadEarlierMessages(): Promise<void> {
     return historyLoading.loadEarlierMessages(this.asHost());

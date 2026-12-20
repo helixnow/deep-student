@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { QUICK_ASSISTANT_SHORTCUT } from './config';
+import { requestChatSessionNavigation, type ChatSearchTarget } from '@/shared/pendingChatNavigation';
 import { isMobilePlatform } from '@/utils/platform';
 
 export const QUICK_ASSISTANT_LABEL = 'quick-assistant';
@@ -14,6 +15,7 @@ export interface QuickAssistantOpenTarget {
   /** 资源目标的 DSTU 路径（openResource 处理器按路径打开，非根目录资源不能用 /{id}） */
   path?: string;
   view?: string;
+  target?: ChatSearchTarget;
 }
 
 function isTauri(): boolean {
@@ -60,11 +62,7 @@ export async function initializeQuickAssistantMainBridge(): Promise<() => void> 
     const target = event.payload;
     if (target.kind === 'session' && target.id) {
       window.dispatchEvent(new CustomEvent('NAVIGATE_TO_VIEW', { detail: { view: 'chat-v2' } }));
-      for (const delay of [50, 400, 1200]) {
-        window.setTimeout(() => {
-          window.dispatchEvent(new CustomEvent('navigate-to-session', { detail: { sessionId: target.id } }));
-        }, delay);
-      }
+      requestChatSessionNavigation(target.id, target.target);
       return;
     }
     if (target.kind === 'resource' && (target.path || target.id)) {

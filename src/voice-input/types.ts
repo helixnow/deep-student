@@ -77,6 +77,7 @@ export type VoiceInputPhase = 'idle' | 'recording' | 'transcribing';
 
 export interface VoiceInputState {
   phase: VoiceInputPhase;
+  awaitingMicrophone?: boolean;
   elapsedMs: number;
   hotkey: string;
   level: number;

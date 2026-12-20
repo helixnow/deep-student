@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
+import { answerDeviceProbe } from './device-probe-fixture.ts';
 import type { BridgeTransport } from '../../electron/preload/bridge.ts';
 import type { InvokeMessage, MainToRenderer } from '../../electron/shell/bridge-messages.ts';
 
@@ -16,7 +17,7 @@ class FakeSocket extends EventTarget {
   readyState = 0;
   sent: string[] = [];
   constructor(_url: string) { super(); FakeSocket.instances.push(this); }
-  send(data: string) { this.sent.push(data); }
+  send(data: string) { if (!answerDeviceProbe(this, data)) this.sent.push(data); }
   open() { this.readyState = 1; this.dispatchEvent(new Event('open')); }
   close() { this.readyState = 3; this.dispatchEvent(new Event('close')); }
   reply(callbackId: number, otherId: number, value: unknown) {

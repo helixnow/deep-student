@@ -192,6 +192,21 @@ describe('mindmap_repo.rs', { timeout: 120_000 }, () => {
     expect(versions.filter(version => versionIds.includes(version.versionId))).toHaveLength(20);
   });
 
+  it('prunes an old version without releasing a chat reference to its content', () => {
+    const created = mindmaps().createMindmap(db, { title: 'A', content: doc({ text: 'root' }) });
+    const cited = mindmaps().createVersion(db, created.id, doc({ text: 'cited' }), 'A', 'cited', 'manual');
+    resources().incrementRef(db, cited.resourceId);
+    db.run('UPDATE mindmap_versions SET created_at = ?1 WHERE version_id = ?2',
+      ['2000-01-01T00:00:00.000Z', cited.versionId]);
+    for (let index = 0; index < 20; index += 1) {
+      mindmaps().createVersion(db, created.id, doc({ text: `v${index}` }), 'A', `label-${index}`, 'manual');
+    }
+    expect(mindmaps().getVersion(db, cited.versionId)).toBeNull();
+    expect(resources().getResource(db, cited.resourceId)).toMatchObject({
+      data: doc({ text: 'cited' }), refCount: 1,
+    });
+  });
+
   it('copies the resource when another mindmap (including a deleted one) shares it', () => {
     const created = mindmaps().createMindmap(db, { title: 'A', content: doc({ text: 'shared' }) });
     const oldResourceId = created.resourceId;

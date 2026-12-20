@@ -48,10 +48,9 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in hsl, hsl(var(--border)) 60%, transparent 40%);
-  border-radius: 8px;
-  background: color-mix(in hsl, hsl(var(--card)) 92%, transparent 8%);
+  padding-block: 4px 12px;
+  border-bottom: 1px solid hsl(var(--border) / 55%);
+  overflow-wrap: anywhere;
 }
 
 .fc-lib-composer-hint {
@@ -384,7 +383,6 @@
 .fc-lib-row {
   position: relative;
   outline: none;
-  border-radius: 8px;
   transition: background-color 120ms ease-out;
 }
 
@@ -409,6 +407,10 @@
   align-items: flex-start;
   gap: 10px;
   cursor: pointer;
+}
+
+.fc-lib-row-heading {
+  font-weight: 600;
 }
 
 .fc-lib-row-check {
@@ -752,6 +754,24 @@
   background: transparent;
 }
 
+/* 单页滚动时表头随内容一起移动，避免盖在题面上。 */
+.fc-lib-screen[data-single-scroll='true'] .fc-lib-list-head {
+  position: static;
+  min-height: 44px;
+  padding-inline: 12px;
+  background: transparent;
+}
+
+.fc-lib-screen[data-single-scroll='true'] .fc-lib-row {
+  padding-inline: 12px 0;
+}
+
+@media (hover: none) {
+  .fc-lib-row:hover:not([data-selected], [data-expanded]) {
+    background: transparent;
+  }
+}
+
 /* ===== 移动端库页 ======================================================== */
 @media (width <= 767.98px) {
   .fc-lib-screen .wb-fc-search input {
@@ -857,12 +877,6 @@
     display: none;
   }
 
-  .fc-lib-list-head {
-    min-height: 44px;
-    padding-inline: 0;
-    background: transparent;
-  }
-
   .fc-lib-queue-head {
     align-items: flex-start;
     padding: 9px 12px;
@@ -887,6 +901,22 @@
 
   .fc-lib-row-main > .min-w-0 {
     min-width: 0;
+  }
+
+  /* 利用两枚触控按钮已有的行高，保留题面和答案的开头。 */
+  .fc-lib-row .wb-fc-row-front,
+  .fc-lib-row .wb-fc-row-back {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: var(--font-size-ui, 13px);
+  }
+
+  .fc-lib-row .wb-fc-row-back {
+    font-size: var(--font-size-sm, 12px);
+    text-wrap: pretty;
   }
 
   .fc-lib-row-actions {
@@ -956,6 +986,8 @@
   height: auto;
   gap: 10px;
   padding: 10px 14px;
+  min-height: 100%;
+  padding-bottom: calc(16px + var(--keyboard-inset, 0px) + var(--mobile-safe-area-bottom, 0px));
 }
 
 /* ---------- 分页栏（首页/末页/直达页码/每页条数） ---------- */
@@ -979,5 +1011,91 @@
   .fc-lib-page-size-select,
   .fc-lib-page-jump-input {
     font-size: 16px;
+  }
+}
+
+/* 表单与筛选可超出分屏子窗，列表和翻页仍能滚动到达。 */
+.fc-lib-screen:not([data-single-scroll]) {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.fc-lib-screen:not([data-single-scroll]) > :not(.wb-fc-list) {
+  flex-shrink: 0;
+}
+
+.fc-lib-screen:not([data-single-scroll]) > .wb-fc-list {
+  min-height: min(12rem, 40vh);
+}
+
+.fc-lib-draft-fields {
+  display: grid;
+  align-items: end;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+
+.fc-lib-types {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 2px;
+  border-radius: 8px;
+  padding: 2px;
+  background: hsl(var(--muted) / 60%);
+}
+
+.fc-lib-composer textarea:focus-visible,
+.fc-lib-mobile-composer textarea:focus-visible {
+  outline: 2px solid hsl(var(--ring) / 55%);
+  outline-offset: 1px;
+}
+
+.fc-lib-csv-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 8px;
+}
+
+.fc-lib-csv-preview > :first-child {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
+.fc-lib-mobile-composer > * {
+  flex-shrink: 0;
+}
+
+@container fc-app (width < 600px) {
+  .fc-lib-types {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .fc-lib-types > button {
+    height: auto;
+    min-height: var(--touch-target-size, 44px);
+    padding: 4px;
+    white-space: normal;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+
+  .fc-lib-import .fc-lib-dropzone {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .fc-lib-import .fc-lib-csv-deck {
+    min-width: 0;
+    flex-basis: 100%;
+  }
+
+  .fc-lib-composer-actions .fc-lib-create-cta {
+    flex: 1;
+    width: auto;
   }
 }

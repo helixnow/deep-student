@@ -142,9 +142,11 @@ describe('browser session helpers', () => {
   });
 
   it('produces the camelCase snapshot with RFC3339 timestamps', () => {
-    const s = session();
+    // AutoSi omits a zero fraction. Exercise both formats without racing the wall clock.
+    const created = new Date('2026-12-20T07:59:40.000Z');
+    const s = new BrowserSession('bs_1', 'https://a.example/', '/tmp/p', null, null, created);
     s.setTitle('A');
-    s.markLoaded();
+    s.markLoaded(null, new Date('2026-12-20T07:59:40.123Z'));
     const snapshot = s.snapshot();
     expect(snapshot).toMatchObject({
       id: 'bs_1', label: 'browser-content', title: 'A', url: 'https://a.example/',
@@ -153,7 +155,8 @@ describe('browser session helpers', () => {
       chatSessionId: null, profilePath: '/tmp/p',
       userTakeover: false, sharedTab: null, pendingHandoff: null,
     });
-    expect(snapshot.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+00:00$/);
+    expect(snapshot.createdAt).toBe('2026-12-20T07:59:40+00:00');
+    expect(snapshot.updatedAt).toBe('2026-12-20T07:59:40.123+00:00');
     s.markClosed();
     expect(s.snapshot()).toMatchObject({ alive: false, loading: false });
     expect(defaultOpenSessionOptions()).toEqual({

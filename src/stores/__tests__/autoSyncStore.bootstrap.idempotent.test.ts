@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // 与 autoSyncStore.bootstrap.test.ts 相同的隔离：performAutoSyncOnce 动态
 // import 这两个模块；config=null → 单轮结果 skipped_unconfigured。
 vi.mock('@/utils/cloudStorageApi', () => ({
+  getDeviceId: vi.fn(async () => 'current-device'),
   loadStoredCloudStorageConfigWithCredentials: vi.fn(async () => null),
   getCredentialStatus: vi.fn(),
 }));

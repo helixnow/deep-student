@@ -1,6 +1,6 @@
 import type React from 'react';
 import type { DstuNode } from '@/dstu';
-import { X, Trash } from '@phosphor-icons/react';
+import { MagnifyingGlass, Trash } from '@phosphor-icons/react';
 import { Input } from '@/components/ui/shad/Input';
 import { DsButton } from '@/components/ui/DsButton';
 import type { SidebarT } from './sidebarConstants';
@@ -42,7 +42,8 @@ export function SidebarMobileToolbar({
     >
       {mobileSearchExpanded ? (
         // 搜索框展开态
-        <div className="flex-1 flex items-center gap-1">
+        <div className="relative flex min-w-0 flex-1 items-center gap-1">
+          <MagnifyingGlass size={16} aria-hidden="true" className="pointer-events-none absolute left-3 z-10 text-muted-foreground" />
           <Input
             type="search"
             placeholder={searchPlaceholder}
@@ -50,21 +51,21 @@ export function SidebarMobileToolbar({
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             // iOS 保留 16px 地板，同时继续响应界面字号缩放。
-            className="h-[var(--touch-target-size)] text-[max(16px,var(--font-size-lg))] flex-1"
-            autoFocus
+            enterKeyHint="search"
+            className="h-[var(--touch-target-size)] min-w-0 flex-1 pl-9 text-[max(16px,var(--font-size-lg))]"
+            autoFocus={!searchQuery}
             disabled={!canSearchInCurrentView}
           />
           <DsButton
             variant="ghost"
-            size="icon"
-            iconOnly
+            size="sm"
+            className="shrink-0 text-primary"
             onClick={() => {
               setMobileSearchExpanded(false);
               setSearchQuery('');
             }}
-            aria-label={t('common:close')}
           >
-            <X className="w-5 h-5" />
+            {t('common:cancel')}
           </DsButton>
         </div>
       ) : (

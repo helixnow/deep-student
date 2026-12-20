@@ -64,8 +64,13 @@ function fakeSecrets(
       return {
         async getCloudCredentials() { return activeCredentials; },
         async cloudCredentialsActiveGeneration() { return activeGeneration; },
-        async writeStagedCloudCredentials(update: Record<string, string>) {
-          staged = { generation: activeGeneration + 1n, credentials: { ...update } };
+        async getStagedCloudCredentialsRecord() { return staged; },
+        async getSecret() { return staged ? "pending" : null; },
+        async writeStagedCloudCredentials(update: Record<string, string>, _preexisting: boolean,
+          options?: { replace?: boolean; publication?: unknown }) {
+          const supplied = Object.fromEntries(Object.entries(update).filter(([, value]) => value.trim()));
+          staged = { generation: activeGeneration + 1n, credentials: { ...(options?.replace ? {} : activeCredentials), ...supplied },
+            ...(options?.publication ? { publication: options.publication } : {}) };
           return staged.generation;
         },
         async commitStagedCloudCredentials(expected: bigint) {
@@ -115,6 +120,7 @@ function baseSecrets(): Record<string, unknown> {
     openStore(): unknown {
       return {
         async getCloudCredentials() { return null; },
+        async getStagedCloudCredentialsRecord() { return null; },
         async cloudCredentialsActiveGeneration() { return 0n; },
       };
     },
@@ -162,7 +168,9 @@ export async function createBackupHost(
   host.ctx.provide('startupGate', startupGate);
   const storage = options.storageFactory?.(dataDir, activeDir) ?? options.storage ?? {
     locations: { activeDir, activeSlot: 'slotA', dataLocalDir: dataDir },
-    openFile: () => ({ pluck: () => 'ok' }),
+    // Synthetic "sqlite:<id>" fixtures have no VFS tables or referenced blobs.
+    // SQLite round trips use createRealStorage or the full storage service below.
+    openFile: () => ({ pluck: () => 'ok', iterate: () => [][Symbol.iterator]() }),
     close: () => undefined,
     enterMaintenance: async () => ({
       databases: ['mistakes', 'vfs', 'chat_v2', 'llm_usage'],

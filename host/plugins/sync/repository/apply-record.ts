@@ -4,6 +4,7 @@ import { blockedByOpaqueLegacyDelete } from './deletion-metadata.ts';
 export { rehydrateUnknownFieldsIfColumnsExist } from './unknown-fields.ts';
 import { getSafe } from './sqlite-values.ts';
 import { availableNoteResourceHash } from './resource-hash.ts';
+import { liveBlobReferences } from './apply-refcounts.ts';
 import type { CoordinatedDatabaseName, DatabaseHandle, SqlExecutor, SqlParam, StorageService } from '../../../platform/storage/api.ts';
 import { fs } from '../src/local-runtime.ts';
 import type { EngineChange } from '../src/change-payload.ts';
@@ -14,6 +15,7 @@ import { syncClassificationRegistry } from '../src/classification.ts';
 import { MAX_DRIFT_MS } from '../src/hlc.ts';
 import { isJsonFloat, isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { compareLwwTimestamps, lwwDevicePair, lwwTimestampMillis, timestampValueToLwwString } from '../src/lww.ts';
+import { chatCreationTime } from './apply-order.ts';
 import { recomputeTodoCompletedPomodorosIfRelevant } from './pomodoro-counts.ts';
 import { snapshotRecordWithData } from './history.ts';
 import { newBatchId, REASON_POLICY_OVERRIDE } from '../src/history.ts';
@@ -282,6 +284,7 @@ function localDeleteVersion(
   recordId: string,
   idColumn: string,
   defaultDeviceId: string,
+  stored: DeleteVersion | null,
 ): DeleteVersion | null {
   let latest: DeleteVersion | null = null;
   if (tableHasColumn(db, tableName, 'deleted_at')) {
@@ -299,13 +302,18 @@ function localDeleteVersion(
 
   if (!tableExists(db, '__change_log')) return latest;
   try {
-    const base = "FROM __change_log WHERE table_name=?1 AND upper(operation)='DELETE'";
+    // Trigger echoes inherit the exact published timestamp. The durable
+    // version already owns this deletion, including its device and sequence.
+    const echo = stored && tableHasColumn(db, '__change_log', 'sync_version');
+    const base = "FROM __change_log WHERE table_name=?1 AND upper(operation)='DELETE'"
+      + (echo ? ' AND (COALESCE(sync_version,0)=0 OR changed_at<>?2)' : '');
+    const params = echo ? [tableName, stored.changedAt] : [tableName];
     const key = logicalRecordId(tableName, recordId);
     const rows = syncCompositeKeyColumns(tableName)
       ? db.all<{ record_id: string; changed_at: string }>(
-        `SELECT record_id, changed_at ${base}`, [tableName],
+        `SELECT record_id, changed_at ${base}`, params,
       ).filter(candidate => logicalRecordId(tableName, candidate.record_id) === key)
-      : db.all<{ changed_at: string }>(`SELECT changed_at ${base} AND record_id=?2`, [tableName, recordId]);
+      : db.all<{ changed_at: string }>(`SELECT changed_at ${base} AND record_id=?${params.length + 1}`, [...params, recordId]);
     for (const row of rows) {
       const version = { changedAt: normalizeSqliteSecondDeleteTimestamp(String(row.changed_at)), sourceDeviceId: defaultDeviceId, sourceSeq: 0n };
       if (latest === null || compareOperationVersions(version, latest) > 0) latest = version;
@@ -334,14 +342,25 @@ function changeVersion(change: EngineChange, defaultDeviceId: string): DeleteVer
   };
 }
 
+/** Use the same time, writer and sequence tie-breaks as the delete guard
+ * when comparing different writers' unseen changes during upload preflight. */
+export function comparePublishedVersions(left: EngineChange, right: EngineChange): number {
+  return compareOperationVersions(changeVersion(left, ''), changeVersion(right, ''));
+}
+
 export function upsertBlockedByDeleteVersion(
   db: SqlExecutor,
   change: EngineChange,
   idColumn: string,
   defaultDeviceId: string,
 ): boolean {
+  // A release on one device does not invalidate the same immutable content
+  // attached independently on another device, even when its upload is older.
+  // The owner still has its own normal delete/version checks.
+  if (change.table_name === 'blobs' && isJsonObject(change.data)
+    && change.data.hash === change.record_id && /^[0-9a-f]{64}$/i.test(change.record_id)) return false;
   const stored = storedDeleteVersion(db, change.table_name, change.record_id);
-  const local = localDeleteVersion(db, change.table_name, change.record_id, idColumn, defaultDeviceId);
+  const local = localDeleteVersion(db, change.table_name, change.record_id, idColumn, defaultDeviceId, stored);
   const deleteVersion = local !== null && (stored === null || compareOperationVersions(local, stored) > 0) ? local : stored;
   if (deleteVersion === null) return false;
   const incoming = changeVersion(change, defaultDeviceId);
@@ -411,20 +430,41 @@ function recordDeleteVersion(db: SqlExecutor, change: EngineChange, defaultDevic
   }
 }
 
+/** A receiving SQLite trigger timestamps the write at arrival. That can be
+ * later than a subsequent restore from the same publisher. Preserve the
+ * origin for this operation's own triggers, including FK cascade deletes. */
+export function suppressDownloadedEcho(db: SqlExecutor, floor: bigint, change: EngineChange, deviceId: string,
+  syncVersion = Math.floor(Date.now() / 1000)): void {
+  if (!tableHasColumn(db, '__change_log', 'changed_at')) return suppressEchoChangeLog(db, syncVersion, floor);
+  const version = changeVersion(change, deviceId);
+  for (const row of db.all<{ table_name: string; record_id: string }>(
+    "SELECT DISTINCT table_name,record_id FROM __change_log WHERE id>?1 AND sync_version=0 AND UPPER(operation)='DELETE'", [floor])) {
+    recordDeleteVersion(db, { ...row, operation: 'Delete', data: null, changed_at: version.changedAt,
+      source_device_id: version.sourceDeviceId, source_seq: version.sourceSeq }, deviceId);
+  }
+  suppressEchoChangeLog(db, syncVersion, floor, { changedAt: version.changedAt });
+}
+
 /** mod.rs:8390: archive callers must preserve all local DELETE versions first. */
 export function prepareDeleteVersionsForCleanup(db: SqlExecutor, localDeviceId: string): void {
   ensureDeleteVersionsTable(db);
   if (!tableExists(db, '__change_log')) return;
-  let rows;
-  try { rows = db.iterate<Record<string, unknown>>("SELECT table_name, record_id, changed_at FROM __change_log WHERE upper(operation)='DELETE' ORDER BY id"); }
-  catch (error) { databaseError(`准备 DELETE 版本回填失败: ${message(error)}`); }
-  try {
-    for (;;) {
-      let next;
-      try { next = rows.next(); }
-      catch (error) { databaseError(`读取 DELETE 版本回填失败: ${message(error)}`); }
-      if (next.done) break;
-      const row = next.value;
+  const independent = tableHasColumn(db, '__change_log', 'sync_version')
+    ? ` AND (COALESCE(c.sync_version,0)=0 OR NOT EXISTS (
+        SELECT 1 FROM __sync_delete_versions v WHERE v.table_name=c.table_name
+        AND v.record_id=c.record_id AND v.changed_at=c.changed_at))` : '';
+  // Native SQLite drivers may reject writes while a cursor is live on
+  // this connection. Finish a bounded read before persisting versions.
+  let after = 0n;
+  for (;;) {
+    let rows;
+    try {
+      rows = allSafe(db, `SELECT id, table_name, record_id, changed_at
+        FROM __change_log c WHERE id>?1 AND UPPER(operation)='DELETE' ${independent} ORDER BY id LIMIT 500`, [after]);
+    } catch (error) { databaseError(`读取 DELETE 版本回填失败: ${message(error)}`); }
+    if (!rows.length) return;
+    for (const row of rows) {
+      after = BigInt(row.id as number | bigint);
       for (const [index, name] of ['table_name', 'record_id', 'changed_at'].entries()) {
         const value = row[name];
         if (typeof value === 'string') continue;
@@ -436,7 +476,7 @@ export function prepareDeleteVersionsForCleanup(db: SqlExecutor, localDeviceId: 
         operation: 'Delete', data: null, change_log_id: null, database_name: null,
         suppress_change_log: true, source_device_id: localDeviceId, source_seq: null }, localDeviceId);
     }
-  } finally { rows.return?.(); }
+  }
 }
 
 function clearDeleteVersion(db: SqlExecutor, tableName: string, recordId: string): void {
@@ -468,7 +508,8 @@ function evaluateCloudUpsertFreshness(
   idColumn: string,
 ): UpsertFreshness {
   if (change.data === null) return { kind: 'proceed' };
-  const cloudString = cloudUpdatedAtString(change.data);
+  const cloudString = cloudUpdatedAtString(change.data)
+    ?? (change.operation === 'Insert' ? chatCreationTime(change.table_name, change.data) : null);
   if (cloudString === null) return { kind: 'proceed' };
 
   const cloudMillis = lwwTimestampMillis(cloudString);
@@ -481,9 +522,7 @@ function evaluateCloudUpsertFreshness(
   if (!tableHasColumn(db, change.table_name, 'updated_at')) return { kind: 'proceed' };
   const localData = getRecordData(db, change.table_name, change.record_id, idColumn);
   if (localData === null) return { kind: 'proceed' };
-  const localString = timestampValueToLwwString(
-    typeof localData === 'object' && !Array.isArray(localData) && !isJsonFloat(localData) ? localData.updated_at : null,
-  );
+  const localString = cloudUpdatedAtString(localData) ?? chatCreationTime(change.table_name, localData);
   if (localString === null) return { kind: 'proceed' };
   const [localDevice, cloudDevice] = lwwDevicePair(localData, change.data, change.source_device_id ?? null);
   const order = compareLwwTimestamps(
@@ -623,21 +662,13 @@ function applySingleRecord(
   data: DbJson,
   allowFieldMerge: boolean,
   context: ApplyContext,
-  databaseName?: string | null,
   changedAt?: string,
 ): void {
-  ensureRowSyncTableAllowed(db, tableName, databaseName, context.allowSyncTestFixtureTables);
   const noteHistory = context.noteHistory ?? getDefaultNoteHistory();
 
-  if (tableName === 'note_document_revisions') {
-    if (!noteHistory?.applyRevision) {
-      databaseError('note history service unavailable (L10 note_format_repo)');
-    }
-    noteHistory.applyRevision(db, recordId, data);
-    return;
-  }
-  noteHistory?.validateIncoming?.(db, tableName, recordId, data);
-  const historyNotes = noteHistory?.affectedNotes?.(db, tableName, recordId) ?? [];
+  const isRevision = tableName === 'note_document_revisions';
+  if (!isRevision) noteHistory?.validateIncoming?.(db, tableName, recordId, data);
+  const historyNotes = isRevision ? [] : noteHistory?.affectedNotes?.(db, tableName, recordId) ?? [];
   let previousNoteResource: string | null = null;
   let skipBeforeSyncForMetadataOnlyNote = false;
   if (tableName === 'notes' && historyNotes.length > 0) {
@@ -651,8 +682,8 @@ function applySingleRecord(
             const localVal = existingNote[field] ?? null;
             const remoteVal = data[field] ?? null;
             if (localVal === remoteVal) return true;
-            return stringifyJsonLossless(canonicalizeSyncValueForCompare(localVal))
-              === stringifyJsonLossless(canonicalizeSyncValueForCompare(remoteVal));
+            return stringifyJsonLossless(canonicalizeSyncValueForCompare(localVal, 'column'))
+              === stringifyJsonLossless(canonicalizeSyncValueForCompare(remoteVal, 'column'));
           };
           skipBeforeSyncForMetadataOnlyNote =
             sameField('resource_id')
@@ -714,6 +745,13 @@ function applySingleRecord(
   }
   vaultUnknownFields(db, tableName, recordId, unknown, changedAt);
   if (Object.keys(obj).length === 0) databaseError(`记录数据为空: ${recordId}`);
+  if (isRevision) {
+    // Immutable history is owned by the note service. Only pass columns its
+    // schema can consume and round-trip future fields through the same vault.
+    if (!noteHistory?.applyRevision) databaseError('note history service unavailable (L10 note_format_repo)');
+    noteHistory.applyRevision(db, recordId, obj);
+    return;
+  }
 
   const reviveRecord = Object.hasOwn(obj, 'deleted_at')
     && obj.deleted_at === null
@@ -797,6 +835,20 @@ function applySingleRecord(
     }
   }
 
+  // These two links have no SQLite foreign key. The parent may have
+  // failed its own savepoint even when present in the transfer file.
+  // Check after alias remapping, including when replaying quarantine.
+  if ((tableName === 'fsrs_card_states' || tableName === 'fsrs_review_logs')
+      && typeof obj.anki_card_id === 'string') {
+    if (!getSafe(db, 'SELECT 1 FROM anki_cards WHERE id=?1', [obj.anki_card_id])) {
+      databaseError(`复习记录缺少对应卡片，请先恢复卡片再重试：${recordId}`);
+    }
+    if (tableName === 'fsrs_review_logs' && typeof obj.card_state_id === 'string'
+        && !getSafe(db, 'SELECT 1 FROM fsrs_card_states WHERE id=?1 AND anki_card_id=?2', [obj.card_state_id, obj.anki_card_id])) {
+      databaseError(`评分缺少同一卡片的复习状态，请先恢复复习状态再重试：${recordId}`);
+    }
+  }
+
   const { columns, placeholders, values, columnList } = buildInsertParts(obj);
 
   const localBefore = new Map<string, DbJson>();
@@ -841,6 +893,15 @@ function applySingleRecord(
   } catch (error) {
     if (!message(error).includes('UNIQUE constraint failed')) {
       databaseError(`UPSERT (OnConflict) 记录失败: ${message(error)}`);
+    }
+    // Submission retries have already been mapped to their canonical ID.
+    // A surviving, different ID may be an unresolved pre-reset answer.
+    // Never overwrite its contents through the request-number index.
+    if (tableName === 'answer_submissions') {
+      databaseError(`作答编号仍属于另一条作答记录，请先处理进度重置冲突：${recordId}`);
+    }
+    if (tableName === 'fsrs_card_states') {
+      databaseError(`卡片仍有另一份复习进度，请先处理进度重置冲突：${recordId}`);
     }
     const fallbackSql = getFallbackUpsertSql(db, { databaseName: null }, tableName, tableIdent, columns, placeholders, columnList, pkColumns);
     try {
@@ -968,6 +1029,9 @@ export function applySingleChange(
   context: ApplyContext,
   forceMetadataRefresh = false,
 ): boolean {
+  // Deletions, conflict resolutions and quarantine replays must observe the
+  // same table ownership as inserts, before touching rows or tombstones.
+  ensureRowSyncTableAllowed(db, change.table_name, change.database_name, context.allowSyncTestFixtureTables);
   if (change.operation !== 'Delete') {
     const recordId = resolveLegacyCompositeUpsertId(change.table_name, change.record_id, change.data);
     if (recordId !== change.record_id) change = { ...change, record_id: recordId };
@@ -979,13 +1043,12 @@ export function applySingleChange(
       const parentExists = Boolean(db.pluck('SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1)', [change.data.note_id]));
       if (!parentExists) return false;
     }
-    applySingleRecord(db, change.table_name, change.record_id, change.data, false, context, change.database_name);
+    applySingleRecord(db, change.table_name, change.record_id, change.data, false, context, change.changed_at);
     return true;
   }
   ensureDeleteVersionsTable(db);
 
   if (change.operation === 'Delete') {
-    ensureTableAllowedAndExists(db, change.table_name);
     const tableIdent = quoteIdentifier(change.table_name);
     const hasTombstone = tableHasColumn(db, change.table_name, 'deleted_at');
     const pkColumns = primaryKeyColumns(db, change.table_name);
@@ -1047,6 +1110,11 @@ export function applySingleChange(
     // (preserving FK-safe tombstones). Explicit physical purges emitted from SQL `DELETE` triggers
     // carry `hard_delete: true` and physically delete the row so it leaves Trash and never resurrects.
     const isHardPurge = change.hard_delete === true;
+
+    if (change.table_name === 'blobs'
+      && (context.blobInUse?.(change.record_id) ?? liveBlobReferences(db, [change.record_id]).has(change.record_id))) {
+      return false;
+    }
 
     if (isHardPurge && change.table_name === 'resources' && tableExists(db, 'notes')) {
       const stillReferenced = Boolean(
@@ -1126,7 +1194,7 @@ export function applySingleChange(
     }
     if (freshness.kind === 'skipStale') {
       const localData = getRecordData(db, change.table_name, change.record_id, idColumn);
-      const isSemanticEcho = localData !== null && recordsSemanticallyEqualForSync(localData, change.data);
+      const isSemanticEcho = localData !== null && recordsSemanticallyEqualForSync(localData, change.data, change.table_name);
       if (!isSemanticEcho) {
         saveConflictRecord(db, {
           table_name: change.table_name,
@@ -1142,20 +1210,32 @@ export function applySingleChange(
   }
 
   const localData = getRecordData(db, change.table_name, change.record_id, idColumn);
-  if (localData !== null && recordsSemanticallyEqualForSync(localData, change.data)) {
+  if (localData !== null && recordsSemanticallyEqualForSync(localData, change.data, change.table_name)) {
     const updatedAtChanged = forceMetadataRefresh
       && isJsonObject(localData)
       && isJsonObject(change.data)
       && Object.hasOwn(change.data, 'updated_at')
       && localData.updated_at !== change.data.updated_at;
     if (!updatedAtChanged) {
+      // An equal value can still supersede an older edit from a third writer.
+      // Keep the causal timestamp without replacing local-only metadata, replaying
+      // a partial upsert, or acknowledging an unsent local change as overwritten.
+      const cloudTime = cloudUpdatedAtString(change.data);
+      const localTime = cloudUpdatedAtString(localData);
+      if (!skipLww && cloudTime !== null && lwwTimestampMillis(cloudTime) !== null
+        && (localTime === null || compareLwwTimestamps(cloudTime, '', '', localTime, '', '') > 0)
+        && tableHasColumn(db, change.table_name, 'updated_at')) {
+        const pk = primaryKeyColumns(db, change.table_name);
+        db.run(`UPDATE ${quoteIdentifier(change.table_name)} SET updated_at=?1 WHERE ${buildPrimaryKeyPredicate(pk, 2)}`,
+          [cloudTime, ...parseRecordKeyValues(change.table_name, change.record_id, pk)]);
+      }
       observeRemoteChangeTimestamp(db, change, context.deviceId);
       return false;
     }
   }
 
   applySingleRecord(db, change.table_name, change.record_id, change.data, allowFieldMerge, context,
-    change.database_name, changeVersion(change, context.deviceId).changedAt);
+    changeVersion(change, context.deviceId).changedAt);
   clearDeleteVersion(db, change.table_name, change.record_id);
   observeRemoteChangeTimestamp(db, change, context.deviceId);
   return true;

@@ -285,7 +285,9 @@ export function installGlobalErrorReporter(): () => void {
   window.addEventListener('unhandledrejection', handleRejection, true);
   const blankScreenTimer = window.setTimeout(() => {
     const root = document.getElementById('root');
-    if (!root || root.childElementCount === 0) {
+    // The initial consent screen is rendered into document.body before the app shell.
+    const consent = document.querySelector('[data-startup-consent]');
+    if ((!root || root.childElementCount === 0) && !consent?.getClientRects().length) {
       void reportFrontendError('Application root is empty after startup timeout', {
         kind: 'BLANK_SCREEN',
         component: 'root',

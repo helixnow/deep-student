@@ -12,11 +12,13 @@ import type { MindMapBatchNodeUpdate } from '../store/mindmapStoreTypes';
 import { useMindMapIsActive } from '../MindMapActiveContext';
 import { collectTopLevelNodeIds, flattenVisibleNodeRefs } from '../utils/node/traverse';
 import type { MindMapNode, NodeStyle } from '../types';
+import { flattenOutlineTree, resolveSearchPathIds } from '../utils/searchFilter';
 import { findNextUnrevealedBlank } from '../utils/reciteNavigation';
 import {
   findSpatialMindMapNeighbor,
   getMindMapPreferences,
 } from '../utils/mindmapPreferences';
+import { filterOutdentableNodeIds } from '../views/outline/outlineStructureActions';
 import { eventMatchesShortcut } from '../constants/shortcuts';
 
 // ============================================================================
@@ -158,9 +160,34 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
       return;
     }
 
+    // 画布布局可异步挂载新节点。只有键盘仍归当前画布时才恢复原生焦点。
+    let pendingFocus: MutationObserver | undefined;
     const unsubscribeEditingReset = storeApi.subscribe((state, prev) => {
       if (prev.editingNodeId && !state.editingNodeId) {
         clearPendingTypeToEditChar();
+      }
+      if (state.focusedNodeId === prev.focusedNodeId && state.editingNodeId === prev.editingNodeId &&
+          state.editingNoteNodeId === prev.editingNoteNodeId) return;
+      pendingFocus?.disconnect();
+      const canvas = containerRefRef.current?.current;
+      const id = state.focusedNodeId;
+      if (!canvas || !id || state.editingNodeId || state.editingNoteNodeId || state.mindmapId !== prev.mindmapId) return;
+      const restoreFocus = () => {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && active !== document.body && active !== canvas &&
+            !(canvas.contains(active) && active.matches('.react-flow__node, [role="treeitem"]'))) return true;
+        if (isBlockedByGlobalOverlay(active)) return true;
+        const escaped = globalThis.CSS?.escape?.(id) ?? id.replace(/["\\]/g, '\\$&');
+        const item = canvas.querySelector<HTMLElement>(`.react-flow__node[data-id="${escaped}"] [role="treeitem"]`);
+        if (!item) return false;
+        if (active !== item) item.focus({ preventScroll: true });
+        return true;
+      };
+      if (!restoreFocus()) {
+        pendingFocus = new MutationObserver(() => {
+          if (restoreFocus()) pendingFocus?.disconnect();
+        });
+        pendingFocus.observe(canvas, { childList: true, subtree: true });
       }
     });
 
@@ -171,6 +198,12 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
+      // A selected node survives a tab switch. It must not take keystrokes
+      // from the workspace tab strip, another editor or another canvas.
+      const canvas = containerRefRef.current?.current;
+      if (canvas && target instanceof Element && target !== canvas.ownerDocument.body && !canvas.contains(target)) {
+        return;
+      }
       const tagName = target?.tagName ?? '';
       const isMod = e.metaKey || e.ctrlKey;
       const lowerKey = e.key.toLowerCase();
@@ -355,7 +388,27 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
       // 无选中节点时跳过
       if (!focusedNodeId) return;
 
-      const root = document.root;
+      const root = (storeState.viewRootId && getCachedNodeIndex(document.root).nodeById.get(storeState.viewRootId)) || document.root;
+      const filtered = storeState.hideCompleted || (storeState.searchFilterMode && !!storeState.searchQuery.trim());
+      const getVisibleNodes = () => {
+        if (!filtered) return flattenVisibleNodeRefs(root);
+        const pathIds = resolveSearchPathIds(root, {
+          enabled: storeState.searchFilterMode, query: storeState.searchQuery, matchIds: storeState.searchResults,
+        });
+        return flattenOutlineTree(root, { hideCompleted: storeState.hideCompleted, pathIds }).map(row => row.node);
+      };
+      const enterChild = (node: MindMapNode) => {
+        const child = filtered ? getVisibleNodes().find(item => getCachedNodeIndex(root).parentById.get(item.id)?.id === node.id)
+          : node.children[0];
+        if (child) navigateTo(child.id);
+      };
+      const navigateTo = (id: string) => {
+        storeApi.setState({ focusedNodeId: id, selection: [id], selectionAnchorId: id });
+      };
+      const outdentSelection = () => {
+        const ids = filterOutdentableNodeIds(document.root, selection.length ? selection : [focusedNodeId], storeState.viewRootId);
+        if (ids.length) storeState.outdentNodes(ids);
+      };
 
       // 背诵模式下：仅允许导航和折叠/展开，屏蔽所有编辑操作
       if (reciteMode) {
@@ -364,16 +417,16 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           case 'ArrowDown': {
             e.preventDefault();
             handled();
-            const visibleNodes = flattenVisibleNodeRefs(root);
+            const visibleNodes = getVisibleNodes();
             const currentIndex = visibleNodes.findIndex((n) => n.id === focusedNodeId);
             if (e.key === 'ArrowUp' && currentIndex > 0) {
-              storeState.setFocusedNodeId(visibleNodes[currentIndex - 1].id);
+              navigateTo(visibleNodes[currentIndex - 1].id);
             } else if (
               e.key === 'ArrowDown' &&
               currentIndex >= 0 &&
               currentIndex < visibleNodes.length - 1
             ) {
-              storeState.setFocusedNodeId(visibleNodes[currentIndex + 1].id);
+              navigateTo(visibleNodes[currentIndex + 1].id);
             }
             return;
           }
@@ -386,7 +439,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
               storeState.toggleCollapse(focusedNodeId);
             } else {
               const parent = treeIndex.parentById.get(focusedNodeId);
-              if (parent) storeState.setFocusedNodeId(parent.id);
+              if (parent) navigateTo(parent.id);
             }
             return;
           }
@@ -397,7 +450,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
             if (node && node.collapsed) {
               storeState.toggleCollapse(focusedNodeId);
             } else if (node && node.children.length > 0) {
-              storeState.setFocusedNodeId(node.children[0].id);
+              enterChild(node);
             }
             return;
           }
@@ -405,14 +458,14 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           case ' ': {
             e.preventDefault();
             handled();
-            const visibleNodes = flattenVisibleNodeRefs(root);
+            const visibleNodes = getVisibleNodes();
             const targetBlank = findNextUnrevealedBlank(
               visibleNodes,
               focusedNodeId,
               revealedBlanks,
             );
             if (targetBlank) {
-              storeState.setFocusedNodeId(targetBlank.nodeId);
+              navigateTo(targetBlank.nodeId);
               storeState.revealBlank(targetBlank.nodeId, targetBlank.rangeIndex);
             }
             return;
@@ -474,7 +527,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           if (currentRect) {
             const nextId = findSpatialMindMapNeighbor(currentRect, candidates, direction);
             if (!nextId) return false;
-            storeState.setFocusedNodeId(nextId);
+            navigateTo(nextId);
             return true;
           }
         }
@@ -498,7 +551,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           direction,
         );
         if (!nextId) return false;
-        storeState.setFocusedNodeId(nextId);
+        navigateTo(nextId);
         return true;
       };
 
@@ -591,7 +644,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
         if (eventMatchesShortcut(e, 'alt+ArrowLeft')) {
           e.preventDefault();
           handled();
-          storeState.outdentNodes(selection.length > 0 ? selection : [focusedNodeId]);
+          outdentSelection();
           return;
         }
         if (eventMatchesShortcut(e, 'alt+ArrowRight')) {
@@ -612,13 +665,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           ).duplicateNodes;
           if (typeof maybeDuplicate === 'function') {
             const targetIds = selection.length > 0 ? selection : [focusedNodeId];
-            const newIds = maybeDuplicate(
-              collectTopLevelNodeIds(root, targetIds, { excludeRoot: true }),
-            );
-            if (newIds && newIds.length > 0) {
-              storeState.setSelection(newIds);
-              storeState.setFocusedNodeId(newIds[newIds.length - 1]);
-            }
+            maybeDuplicate(collectTopLevelNodeIds(root, targetIds, { excludeRoot: true }));
           }
           return;
         }
@@ -748,10 +795,10 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           e.preventDefault();
           handled();
           if (focusSpatialNeighbor('up')) return;
-          const visibleNodes = flattenVisibleNodeRefs(root);
+          const visibleNodes = getVisibleNodes();
           const currentIndex = visibleNodes.findIndex((n) => n.id === focusedNodeId);
           if (currentIndex > 0) {
-            storeState.setFocusedNodeId(visibleNodes[currentIndex - 1].id);
+            navigateTo(visibleNodes[currentIndex - 1].id);
           }
           return;
         }
@@ -759,10 +806,10 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           e.preventDefault();
           handled();
           if (focusSpatialNeighbor('down')) return;
-          const visibleNodes = flattenVisibleNodeRefs(root);
+          const visibleNodes = getVisibleNodes();
           const currentIndex = visibleNodes.findIndex((n) => n.id === focusedNodeId);
           if (currentIndex >= 0 && currentIndex < visibleNodes.length - 1) {
-            storeState.setFocusedNodeId(visibleNodes[currentIndex + 1].id);
+            navigateTo(visibleNodes[currentIndex + 1].id);
           }
           return;
         }
@@ -777,7 +824,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           } else {
             const parent = treeIndex.parentById.get(focusedNodeId);
             if (parent) {
-              storeState.setFocusedNodeId(parent.id);
+              navigateTo(parent.id);
             }
           }
           return;
@@ -790,7 +837,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           if (node && node.collapsed) {
             storeState.toggleCollapse(focusedNodeId);
           } else if (node && node.children.length > 0) {
-            storeState.setFocusedNodeId(node.children[0].id);
+            enterChild(node);
           }
           return;
         }
@@ -829,12 +876,10 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           e.preventDefault();
           handled();
           if (e.shiftKey) {
-            handled();
-            storeState.outdentNodes(selection.length > 0 ? selection : [focusedNodeId]);
+            outdentSelection();
             return;
           }
           if (selection.length > 1) {
-            handled();
             storeState.indentNodes(selection);
             return;
           }
@@ -875,6 +920,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
     window.document.addEventListener('keydown', handleKeyDown, true);
     window.document.addEventListener('compositionend', handleCompositionEnd, true);
     return () => {
+      pendingFocus?.disconnect();
       unsubscribeEditingReset();
       window.document.removeEventListener('keydown', handleKeyDown, true);
       window.document.removeEventListener('compositionend', handleCompositionEnd, true);

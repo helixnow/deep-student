@@ -1,7 +1,7 @@
 /**
  * FE-A1 layer 1, production assembly: tests/visual/__golden__/slots/app-assembly.json.
- * The real `createAppUiKernel()` after the chat plugin module is imported (as the app does once chat
- * loads), so late-installed official UI plugins and the chat block/event/mode registries are covered
+ * The real `createAppUiKernel()` after loading chat and opening the lazy editor, so late-installed
+ * official UI plugins and the chat block/event/mode registries are covered
  * too, with their owners. Same check/update switch as slot-snapshot.test.ts.
  */
 import fs from 'node:fs';
@@ -35,6 +35,7 @@ async function capture(): Promise<SlotSnapshot> {
   const componentNames = new Map<unknown, string>(Object.entries(studyIcons).map(([name, value]) => [value, name]));
   const kernel = await createAppUiKernel();
   try {
+    await import('@/components/crepe/CrepeEditor');
     await settle();
     const snapshot = captureSlotSnapshot(kernel, SLOT_SCENARIOS['desktop-prod-normal-uilab-off']!, { componentNames });
     const registries = captureRegistries({ 'chat.blocks': blockRegistry, 'chat.events': eventRegistry, 'chat.modes': modeRegistry }, { componentNames });

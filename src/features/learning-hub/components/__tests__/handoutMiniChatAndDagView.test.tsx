@@ -210,6 +210,26 @@ describe('Lane 3 三大高价值新视图组件集成测试', () => {
       );
     });
 
+    it('窄栏的目录与更多操作共用一处展开空间，切换时保留筛选条件', () => {
+      render(<HandoutReaderView document={{ ...SAMPLE_HANDOUT_DOC, courseName: SAMPLE_HANDOUT_DOC.title }} />);
+      expect(screen.getAllByText(SAMPLE_HANDOUT_DOC.title)).toHaveLength(1);
+      const toc = screen.getByRole('button', { name: '目录与筛选' });
+      const actions = screen.getByRole('button', { name: '更多讲义操作' });
+      expect(toc).toHaveAttribute('aria-expanded', 'false');
+      expect(actions).toHaveAttribute('aria-expanded', 'false');
+      fireEvent.click(toc);
+      expect(toc).toHaveAttribute('aria-expanded', 'true');
+      const filters = screen.getByRole('group', { name: '难度筛选' });
+      fireEvent.click(within(filters).getByRole('button', { name: '竞赛挑战' }));
+      fireEvent.click(actions);
+      expect(toc).toHaveAttribute('aria-expanded', 'false');
+      expect(toc).toHaveTextContent('竞赛挑战');
+      expect(actions).toHaveAttribute('aria-expanded', 'true');
+      fireEvent.click(toc);
+      expect(actions).toHaveAttribute('aria-expanded', 'false');
+      expect(within(filters).getByRole('button', { name: '竞赛挑战' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
     it('1.3 支持按难度等级（foundation / intermediate / olympiad）筛选章节目录与正文', () => {
       render(<HandoutReaderView document={SAMPLE_HANDOUT_DOC} />);
 
@@ -867,8 +887,8 @@ describe('Lane 3 三大高价值新视图组件集成测试', () => {
       );
     });
 
-    it('3.4 支持将 Ready 任务一键派发至当前会话执行', () => {
-      const { store, plan, todo1 } = createSampleDagStore();
+    it('3.4 只有 Ready 任务可以将任务和计划填入当前会话输入框', () => {
+      const { store, plan, todo1, todo2 } = createSampleDagStore();
       const onDispatchTodo = vi.fn();
       render(
         <ProjectKnowledgeDagDrawer
@@ -878,17 +898,17 @@ describe('Lane 3 三大高价值新视图组件集成测试', () => {
       );
 
       const todo1Item = screen.getByTestId(`dag-todo-item-${todo1.id}`);
-      fireEvent.click(within(todo1Item).getByRole('button', { name: '派发' }));
+      const blockedItem = screen.getByTestId(`dag-todo-item-${todo2.id}`);
+      expect(within(blockedItem).queryByRole('button', { name: '填入输入框' })).toBeNull();
+      fireEvent.click(within(todo1Item).getByRole('button', { name: '填入输入框' }));
 
       expect(onDispatchTodo).toHaveBeenCalledTimes(1);
       expect(onDispatchTodo.mock.calls[0][0]).toMatchObject({
         todoId: todo1.id,
         target: 'current_session',
         planId: plan.id,
+        prompt: `完成正交函数系基础积分推导\n\n${plan.body}`,
       });
-      expect(onDispatchTodo.mock.calls[0][0].prompt).toContain(
-        '完成正交函数系基础积分推导',
-      );
     });
 
     it('3.5 关联课堂笔记支持正常编辑保存，且在并发修改引发乐观锁版本冲突时拦截并支持重新读取', () => {

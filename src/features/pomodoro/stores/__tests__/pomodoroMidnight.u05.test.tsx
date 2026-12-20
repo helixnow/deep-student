@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 const mocks = vi.hoisted(() => ({
   createPomodoroRecord: vi.fn(async () => ({ id: 'rec-u05' })),
@@ -111,6 +111,28 @@ describe('U05 Pomodoro midnight crossover & cross-timezone date boundaries', () 
     vi.useRealTimers();
     vi.unstubAllEnvs();
     resetStore();
+  });
+
+  it('retries the displayed range after a daily statistics failure', async () => {
+    mocks.getPomodoroDailyStats.mockRejectedValueOnce(new Error('offline'));
+    render(<PomodoroStatsContent />);
+    const retry = await screen.findByText('common:retry');
+    expect(screen.queryByText('pomodoro.statsPopover.empty')).toBeNull();
+    fireEvent.click(retry);
+    await screen.findByText('pomodoro.statsPopover.empty');
+    expect(mocks.getPomodoroDailyStats).toHaveBeenLastCalledWith(7);
+  });
+
+  it('retries only the failed comparison and hourly data without clearing the main chart', async () => {
+    mocks.getPomodoroDailyStats.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('offline'));
+    mocks.listPomodorosInRange.mockRejectedValueOnce(new Error('offline'));
+    render(<PomodoroStatsContent />);
+    const retry = await screen.findByText('common:retry');
+    expect(screen.getByText('pomodoro.statsPopover.partialLoadFailed')).toBeInTheDocument();
+    await act(async () => { fireEvent.click(retry); });
+    expect(mocks.getPomodoroDailyStats.mock.calls).toEqual([[7], [14], [14]]);
+    expect(mocks.listPomodorosInRange).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('common:retry')).toBeNull();
   });
 
   it('formats 23:58 and 00:05 with zero UTC off-by-one shift across UTC-5, UTC+8, and UTC+9', () => {

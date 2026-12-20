@@ -48,7 +48,9 @@ async function publishWorkspaceDeletions(storage: CloudStorage, entries: () => r
   await validateRemoteFormat(storage, true, options);
   const remote = adaptTombstoneStorage(storage), { codec, deviceId, tombstones } = options;
   const manifest = await tombstones.downloadWorkspaceTombstonesForDevice(remote, codec, deviceId);
-  for (const [id, deleted_at] of entries()) manifest.entries[id.startsWith('ws_') ? id : `ws_${id}`] = { deleted_at, device_id: deviceId };
+  // The queue stores the logical ID. The filename prefix is separate,
+  // including for IDs generated as ws_<ULID>.
+  for (const [id, deleted_at] of entries()) manifest.entries[`ws_${id}`] = { deleted_at, device_id: deviceId };
   manifest.entries = prune(manifest.entries, tombstones);
   await tombstones.uploadWorkspaceTombstones(remote, codec, deviceId, manifest);
 }

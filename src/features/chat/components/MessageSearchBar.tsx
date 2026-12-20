@@ -14,6 +14,7 @@ export const CHAT_OPEN_MESSAGE_SEARCH_EVENT = 'chat-v2:open-message-search';
 
 export interface MessageSearchBarProps {
   placement?: 'floating' | 'header';
+  floatingPanelRef?: React.Ref<HTMLDivElement>;
   query: string;
   matchCount: number;
   activeMatchIndex: number;
@@ -34,6 +35,7 @@ export interface MessageSearchBarProps {
 
 export const MessageSearchBar: React.FC<MessageSearchBarProps> = ({
   placement = 'floating',
+  floatingPanelRef,
   query,
   matchCount,
   activeMatchIndex,
@@ -119,6 +121,12 @@ export const MessageSearchBar: React.FC<MessageSearchBarProps> = ({
 
   const isHeaderPlacement = placement === 'header';
   const hasQuery = query.trim().length > 0;
+  const controlClass = cn(
+    '!rounded-full text-muted-foreground hover:text-foreground',
+    isHeaderPlacement
+      ? '!size-[var(--shell-titlebar-control-height,28px)] [@media(pointer:coarse)]:!size-[var(--touch-target-size)]'
+      : '!size-[var(--touch-target-size)]',
+  );
 
   const content = (
     <div
@@ -132,13 +140,14 @@ export const MessageSearchBar: React.FC<MessageSearchBarProps> = ({
       data-slot="message-search-bar"
     >
       <div
+        ref={isHeaderPlacement ? undefined : floatingPanelRef}
         role="search"
         data-no-drag
         className={cn(
-          'pointer-events-auto ml-auto flex min-w-0 items-center gap-1.5 overflow-hidden',
+          'pointer-events-auto ml-auto flex min-w-0 items-center gap-x-[min(0.25rem,4px)] [container-type:inline-size]',
           isHeaderPlacement
-            ? 'desktop-shell-header-search-input w-full max-w-[320px] rounded-lg border border-border/70 bg-background/95 px-2.5 shadow-sm'
-            : 'h-12 w-full max-w-md rounded-[var(--chat-radius-pill,var(--radius-shell-toolbar,16px))] border border-border/70 bg-background/95 px-3 shadow-floating backdrop-blur-sm',
+            ? 'desktop-shell-header-search-input w-full max-w-[320px] rounded-lg border border-border/70 bg-background/95 px-[min(0.625rem,10px)] shadow-sm'
+            : 'min-h-12 w-full max-w-md flex-wrap rounded-[var(--chat-radius-pill,var(--radius-shell-toolbar,16px))] border border-border/70 bg-background/95 px-2 shadow-floating backdrop-blur-sm',
           'transition-[border-color,box-shadow] duration-150',
           'focus-within:border-ring/70 focus-within:ring-2 focus-within:ring-ring/20',
         )}
@@ -147,7 +156,7 @@ export const MessageSearchBar: React.FC<MessageSearchBarProps> = ({
           size={isHeaderPlacement ? 14 : 20}
           weight="regular"
           aria-hidden="true"
-          className={cn('shrink-0 text-muted-foreground', !isHeaderPlacement && 'ml-1')}
+          className={cn('shrink-0 text-muted-foreground', isHeaderPlacement ? '[@container(max-width:18rem)]:hidden' : 'ml-1')}
         />
         <input
           ref={inputRef}
@@ -165,44 +174,45 @@ export const MessageSearchBar: React.FC<MessageSearchBarProps> = ({
               : 'px-1.5 py-1.5 text-md [@media(pointer:coarse)]:text-lg',
           )}
         />
-        {hasQuery ? (
-          <>
-            <span
-              aria-live="polite"
-              className={cn(
-                'shrink-0 whitespace-nowrap px-1 text-sm tabular-nums',
-                hasMatches ? 'text-muted-foreground' : 'text-destructive',
-              )}
-            >
+        {hasMatches && hasQuery ? (
+          // Keep the input and close control together. On a phone or in a narrow
+          // pane the entire results group moves below them, never just one arrow.
+          <div
+            className={cn(
+              'flex max-w-full shrink-0 flex-wrap items-center justify-end gap-x-1',
+              !isHeaderPlacement && '[@container(max-width:25rem)]:order-last [@container(max-width:25rem)]:basis-full [@container(max-width:25rem)]:border-t [@container(max-width:25rem)]:border-border/70',
+            )}
+          >
+            <span aria-live="polite" className="mr-auto px-1 text-sm tabular-nums text-muted-foreground">
               {resultLabel}
             </span>
-            <div aria-hidden="true" className="mx-0.5 h-7 w-px bg-border/70" />
-            <DsButton
-              variant="ghost"
-              size="icon"
-              iconOnly
-              onClick={onPrevious}
-              disabled={!hasMatches}
-              aria-label={t('messageList.search.previous')}
-              title={t('messageList.search.previous')}
-              className="!size-11 !rounded-full text-muted-foreground hover:text-foreground"
-            >
-              <CaretUp size={16} weight="bold" aria-hidden="true" />
-            </DsButton>
-            <DsButton
-              variant="ghost"
-              size="icon"
-              iconOnly
-              onClick={onNext}
-              disabled={!hasMatches}
-              aria-label={t('messageList.search.next')}
-              title={t('messageList.search.next')}
-              className="!size-11 !rounded-full text-muted-foreground hover:text-foreground"
-            >
-              <CaretDown size={16} weight="bold" aria-hidden="true" />
-            </DsButton>
-            <div aria-hidden="true" className="mx-0.5 h-7 w-px bg-border/70" />
-          </>
+            <div className="flex items-center">
+              <DsButton
+                variant="ghost"
+                size="icon"
+                iconOnly
+                onClick={onPrevious}
+                disabled={!hasMatches}
+                aria-label={t('messageList.search.previous')}
+                title={t('messageList.search.previous')}
+                className={controlClass}
+              >
+                <CaretUp size={16} weight="bold" aria-hidden="true" />
+              </DsButton>
+              <DsButton
+                variant="ghost"
+                size="icon"
+                iconOnly
+                onClick={onNext}
+                disabled={!hasMatches}
+                aria-label={t('messageList.search.next')}
+                title={t('messageList.search.next')}
+                className={controlClass}
+              >
+                <CaretDown size={16} weight="bold" aria-hidden="true" />
+              </DsButton>
+            </div>
+          </div>
         ) : null}
         <DsButton
           variant="ghost"
@@ -211,11 +221,16 @@ export const MessageSearchBar: React.FC<MessageSearchBarProps> = ({
           onClick={onClose}
           aria-label={t('messageList.search.close')}
           title={t('messageList.search.close')}
-          className="!size-8 !rounded-full text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:!size-11"
+          className={controlClass}
         >
           <X size={17} weight="regular" aria-hidden="true" />
         </DsButton>
       </div>
+      {hasQuery && !hasMatches && (
+        <span role="status" className="absolute right-0 top-full mt-1 w-full max-w-[320px] rounded-lg border border-border/70 bg-background px-3 py-2 text-sm text-muted-foreground shadow-sm whitespace-normal break-words">
+          {resultLabel}
+        </span>
+      )}
     </div>
   );
 

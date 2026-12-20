@@ -1,8 +1,9 @@
 /**
  * Full-session load. Rust source: `chat_v2/repo.rs:2404-2483`.
  */
-import type { LoadSessionResponse, MessageBlock } from '../api.ts';
+import type { ChatMessage, LoadSessionResponse, MessageBlock } from '../api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { managedAttachmentPath } from '../../../platform/util/managed-attachments.ts';
 import { ChatV2Error } from '../src/error.ts';
 import { errorText, type ChatLogger } from '../src/logger.ts';
 import { databaseOperation } from './errors.ts';
@@ -10,6 +11,18 @@ import { getSession } from './sessions.ts';
 import { getSessionMessages, rowToMessage, MESSAGE_COLUMNS } from './messages.ts';
 import { getSessionBlocks, rowToBlock, toWireBlock, BLOCK_COLUMNS_QUALIFIED, type BlockRow } from './blocks.ts';
 import { loadSessionState } from './session-state.ts';
+
+/** Only project the IPC response. Keep the original legacy snapshot and its sync history intact. */
+export function projectImagePreviews(messages: readonly ChatMessage[]): void {
+  for (const message of messages) {
+    if (!Array.isArray(message.attachments)) continue;
+    for (const attachment of message.attachments) {
+      if (attachment?.type !== 'image' || !attachment.previewUrl) continue;
+      const path = managedAttachmentPath(attachment.previewUrl);
+      if (path?.startsWith('images/') || path?.startsWith('notes_assets/')) attachment.previewUrl = path;
+    }
+  }
+}
 
 export function loadSessionFull(db: SqlExecutor, sessionId: string, log?: ChatLogger): LoadSessionResponse {
   return databaseOperation(() => {

@@ -6,6 +6,7 @@ import type {
 } from '../api.ts';
 import type { NoteDeleteHook, VfsHandlersHooks } from '../../vfs-handlers/api.ts';
 import type { FusedRetrievalHit } from '../../vfs-index/api.ts';
+import type { MemoryServiceImpl } from '../src/service.ts';
 
 let current: MemoryHost | undefined;
 afterEach(async () => { await current?.dispose(); current = undefined; vi.unstubAllEnvs(); });
@@ -32,6 +33,18 @@ function retrievalResponse(hits: FusedRetrievalHit[], topK: number) {
 
 function memoryRetrieval(host: MemoryHost): MemoryRetrievalService {
   return host.host.ctx.get('memoryRetrieval') as MemoryRetrievalService;
+}
+
+function seedSearchableMemory(host: MemoryHost) {
+  // Seed a visible candidate without the command's concurrent internal dedup search.
+  const service = host.host.ctx.memory as unknown as MemoryServiceImpl;
+  return service.write(null, 'Signal memory', 'signal cancellation token', 'create');
+}
+
+function providerEntry() {
+  let enter!: () => void;
+  const started = new Promise<void>(resolve => { enter = resolve; });
+  return { enter, started };
 }
 
 describe('L13 memoryRetrieval port', () => {
@@ -71,21 +84,29 @@ describe('L13 memoryRetrieval port', () => {
 
   it('search aborts the in-flight route instead of waiting for the retrieval result', async () => {
     current = await setupMemoryHost();
+    const written = seedSearchableMemory(current);
+    const provider = providerEntry();
     let resolveRetrieval!: (value: ReturnType<typeof retrievalResponse>) => void;
-    current.retrieval.responder = () => new Promise(resolve => { resolveRetrieval = resolve; });
+    current.retrieval.responder = () => new Promise(resolve => {
+      resolveRetrieval = resolve;
+      provider.enter();
+    });
     const controller = new AbortController();
-    const pending = memoryRetrieval(current).search('q', 3, controller.signal);
-    await expect.poll(() => current!.retrieval.requests.length).toBe(1);
+    const pending = memoryRetrieval(current).search('signal', 3, controller.signal);
+    await expect(Promise.race([provider.started, pending])).resolves.toBeUndefined();
+    expect(current.retrieval.requests).toHaveLength(1);
+    expect(current.retrieval.requests[0]!.resourceIds).toEqual([written.resourceId]);
     controller.abort();
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     // The owner result no longer leaks into memory post-processing/hit counters.
-    resolveRetrieval(retrievalResponse([], 9));
-    await Promise.resolve();
+    resolveRetrieval(retrievalResponse([fused(written.resourceId, 'signal cancellation token', 1)], 9));
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(current.db.pluck<number>(
       "SELECT COUNT(*) FROM notes WHERE tags LIKE '%_last_hit%'")).toBe(0);
   });
 
   it('search passes the same signal to the cancellable retrieval provider', async () => {
+    const provider = providerEntry();
     let received: AbortSignal | null = null;
     let providerAborted = false;
     current = await setupMemoryHost({
@@ -97,13 +118,15 @@ describe('L13 memoryRetrieval port', () => {
               providerAborted = true;
               reject(new Error('provider cancelled'));
             }, { once: true });
+            provider.enter();
           });
         },
       },
     });
+    seedSearchableMemory(current);
     const controller = new AbortController();
-    const pending = memoryRetrieval(current).search('q', 3, controller.signal);
-    await expect.poll(() => received !== null, { timeout: 3000 }).toBe(true);
+    const pending = memoryRetrieval(current).search('signal', 3, controller.signal);
+    await expect(Promise.race([provider.started, pending])).resolves.toBeUndefined();
     controller.abort();
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     expect(received).toBe(controller.signal);

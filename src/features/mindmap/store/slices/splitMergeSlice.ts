@@ -97,6 +97,8 @@ export const createSplitMergeSlice: MindMapSliceCreator<
         const focusOriginal = offset === 0 && text.length > 0;
         const focusId = focusOriginal ? nodeId : newId;
         state.focusedNodeId = focusId;
+        state.selection = [focusId];
+        state.selectionAnchorId = focusId;
         if (state.document.meta) {
           state.document.meta.lastFocusId = focusId;
         }

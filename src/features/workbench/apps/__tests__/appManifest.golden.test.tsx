@@ -21,6 +21,7 @@ vi.mock('@/features/browser/gates', async (importOriginal) => ({
 import { appRegistry } from '../../core/appRegistry';
 import { workbenchBus } from '../../core/workbenchBus';
 import { useWindowStore } from '../../core/windowStore';
+import { confirmWindowClose, setWindowDirty } from '../../core/windowCloseGuard';
 import type { AppDefinition } from '../../core/types';
 
 const GOLDEN = 'src/features/workbench/apps/__golden__/apps.json';
@@ -136,8 +137,26 @@ describe('Workbench app manifest (FE-B4 golden)', () => {
       fs.writeFileSync(GOLDEN, `${JSON.stringify(result, null, 2)}\n`, { flag: 'wx' });
     }
     const golden = JSON.parse(fs.readFileSync(GOLDEN, 'utf8'));
+    // These single-instance editors gained unsaved-draft guards after the FE-B4 capture.
+    for (const typeId of ['skills', 'settings']) {
+      const app = golden.registry.find((entry: AppDefinition) => entry.typeId === typeId);
+      expect(app.hooks.canClose).toBe(false);
+      app.hooks.canClose = true;
+      app.otherKeys = [...app.otherKeys, 'canClose'].sort();
+    }
     expect(result.registry).toEqual(golden.registry);
     expect(result).toEqual(golden);
+  });
+
+  it.each(['skills', 'settings'])('protects unsaved %s edits when no confirmation host is mounted', async (typeId) => {
+    const id = useWindowStore.getState().openWindow({ typeId, instanceKey: null });
+    try {
+      expect(await confirmWindowClose(id)).toBe(true);
+      setWindowDirty(id, true);
+      expect(await confirmWindowClose(id)).toBe(false);
+    } finally {
+      useWindowStore.getState().closeWindow(id);
+    }
   });
 
   it('keeps the four default Dock pins and every app lazily rendered', () => {

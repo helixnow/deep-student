@@ -270,6 +270,8 @@ export interface SettleSprintSessionRequest {
   defaultDeckIdOverride?: string | null;
   readinessBefore: ExamReadinessSnapshot;
   totalElapsedSeconds: number;
+  /** Presence time has its own local-midnight accounting and retry queue. */
+  studyTimeSource?: 'presence';
   completedItems: SprintCompletedItemRecord[];
   clientMindmapSignalsAfter?: ClientMindmapReciteSignal[] | null;
 }

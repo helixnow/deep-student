@@ -270,7 +270,6 @@
   padding: 8px 10px;
 }
 
-.wb-apps-item:hover,
 .wb-apps-item[data-wb-apps-active='true'] {
   background: color-mix(in hsl, hsl(var(--muted-foreground)) 14%, transparent 86%);
 }
@@ -287,6 +286,14 @@
 .wb-apps-item:focus-visible {
   outline: none;
   box-shadow: var(--wb-focus-ring);
+}
+
+/* 系统强制色隐藏阴影和自定义背景，输入框保留焦点时也要能看到选中项。 */
+@media (forced-colors: active) {
+  .wb-apps-item[data-wb-apps-active='true'] {
+    outline: 2px solid Highlight;
+    outline-offset: -3px;
+  }
 }
 
 .wb-apps-item-icon {
@@ -337,7 +344,6 @@
 }
 
 /* 网格视图：选中/悬停时图标轻微上浮（仅 transform） */
-.wb-apps-grid .wb-apps-item:hover .wb-apps-item-icon,
 .wb-apps-grid .wb-apps-item[data-wb-apps-active='true'] .wb-apps-item-icon {
   transform: translateY(-1px) scale(1.04);
 }
@@ -489,7 +495,6 @@
 @media (prefers-reduced-motion: reduce) {
   .wb-apps-item:active,
   .wb-apps-item .wb-apps-item-icon,
-  .wb-apps-grid .wb-apps-item:hover .wb-apps-item-icon,
   .wb-apps-grid .wb-apps-item[data-wb-apps-active='true'] .wb-apps-item-icon {
     transform: none;
   }
@@ -497,7 +502,7 @@
 
 :root[data-wb-material='minimal'] .wb-apps-item:active,
 :root[data-wb-material='minimal'] .wb-apps-item .wb-apps-item-icon,
-:root[data-wb-material='minimal'] .wb-apps-grid .wb-apps-item:hover .wb-apps-item-icon {
+:root[data-wb-material='minimal'] .wb-apps-grid .wb-apps-item[data-wb-apps-active='true'] .wb-apps-item-icon {
   transform: none;
 }
 
@@ -537,6 +542,22 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.wb-apps-command[data-wb-apps-kind='chat'] .wb-apps-command-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: hsl(var(--foreground) / 82%);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.wb-apps-command-desc mark.command-palette-highlight {
+  background-color: hsl(var(--warning) / 30%);
+  color: inherit;
 }
 
 .wb-apps-command-shortcut {

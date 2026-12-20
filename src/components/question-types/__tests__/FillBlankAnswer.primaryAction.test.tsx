@@ -90,6 +90,8 @@ describe('FillBlankAnswer primary Enter action', () => {
     renderAnswer(2, { onPrimaryAction, submitted: true });
     const [first, last] = getInputs();
 
+    expect(first).toBeDisabled();
+    expect(first).toHaveClass('disabled:!opacity-100');
     fireEvent.keyDown(first, { key: 'Enter' });
     fireEvent.keyDown(last, { key: 'Enter' });
 

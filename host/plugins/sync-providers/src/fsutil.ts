@@ -2,7 +2,7 @@
 
 import { dirname, join } from '../../../platform/util/path.ts';
 import { CloudStorageError, ioError } from './errors.ts';
-import { fs, type LocalFileHandle } from './local-fs.ts';
+import { fs, writeAllBytes, type LocalFileHandle } from './local-fs.ts';
 import { randomHex } from './random.ts';
 
 export interface OpenFile {
@@ -26,6 +26,25 @@ export async function statFile(path: string): Promise<{ size: number }> {
   return { size: info.size };
 }
 
+/** An offset equal to the object length is useful only if the complete file
+ * actually exists. Offset zero always downloads, including empty attachments. */
+export async function canReuseCompleteDownload(path: string, offset: number, total: number): Promise<boolean> {
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new CloudStorageError('Validation', '下载断点偏移量无效');
+  }
+  if (offset > total) {
+    throw new CloudStorageError('Validation', `本地断点（${offset} 字节）大于云端对象（${total} 字节），断点无效，请删除断点文件后整包重新下载`);
+  }
+  if (offset === 0 || offset !== total) return false;
+  const info = await fs.lstat(path).catch(error => {
+    throw new CloudStorageError('FileSystem', `无法读取本地断点文件，请重新下载: ${ioError(error)}`);
+  });
+  if (!info.isFile() || info.isSymbolicLink() || info.size !== offset) {
+    throw new CloudStorageError('FileSystem', `断点文件与续传起点（${offset} 字节）不一致，请重新下载`);
+  }
+  return true;
+}
+
 export async function randomTempName(nearPath: string, prefix: string, suffix: string): Promise<string> {
   const dir = dirname(nearPath);
   const name = `${prefix}${randomHex(8)}${suffix}`;
@@ -42,7 +61,7 @@ export async function openFile(path: string, mode: 'r' | 'w' | 'a'): Promise<Ope
   }
   return {
     async write(data) {
-      try { await handle.write(data); }
+      try { await writeAllBytes(handle, data); }
       catch (error) { throw new CloudStorageError('FileSystem', `写入文件失败: ${ioError(error)}`); }
     },
     async read(buffer, offset, length) {
@@ -64,13 +83,13 @@ export async function openFile(path: string, mode: 'r' | 'w' | 'a'): Promise<Ope
   };
 }
 
-/** Rename, falling back to copy+unlink (Windows cannot rename over an existing file). */
+/** All transports stage downloads beside the target. Copying onto the target
+ * after a failed rename can truncate a previous good backup on a full disk. */
 export async function renameOver(from: string, to: string): Promise<void> {
-  try { await fs.rename(from, to); return; }
-  catch {
-    try { await fs.copyFile(from, to); }
-    catch (error) { throw new CloudStorageError('FileSystem', `保存下载文件失败: ${ioError(error)}`); }
+  try { await fs.rename(from, to); }
+  catch (error) {
     await fs.unlink(from).catch(() => undefined);
+    throw new CloudStorageError('FileSystem', `保存下载文件失败: ${ioError(error)}`);
   }
 }
 

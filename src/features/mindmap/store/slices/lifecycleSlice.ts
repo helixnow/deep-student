@@ -261,6 +261,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
           state.reciteMode = false;
           state.revealedBlanks = {};
           state.reciteSessionLog = {};
+          state.reciteTarget = null;
           state.reciteReviewQueue = null;
           state.reciteReviewIndex = 0;
           // ACR 瞬态入场/退场/更新标记随文档重载清除
@@ -356,6 +357,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
         state.reciteMode = false;
         state.revealedBlanks = {};
         state.reciteSessionLog = {};
+        state.reciteTarget = null;
         state.reciteReviewQueue = null;
         state.reciteReviewIndex = 0;
         state.searchQuery = '';
@@ -451,6 +453,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
         state.reciteMode = false;
         state.revealedBlanks = {};
         state.reciteSessionLog = {};
+        state.reciteTarget = null;
         state.reciteReviewQueue = null;
         state.reciteReviewIndex = 0;
         state.viewRootId = null;

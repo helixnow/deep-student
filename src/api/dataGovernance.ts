@@ -5,6 +5,10 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import type { RestoredSyncRecord } from "../../contracts/ipc/generated/L20-sync";
+export type { RestoredSyncRecord };
+import { notifyLearningSync } from "../events/learningSync";
+import { checkpointStudyTime } from "../shared/studyTimeSession";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   SchemaRegistryResponse,
@@ -24,6 +28,9 @@ import type {
   ZipExportResultResponse,
   ZipImportResultResponse,
   SyncStatusResponse,
+  SyncRequestDirection,
+  SyncProgressDirection,
+  MissingRecordsPreview,
   ConflictDetectionResponse,
   SyncResultResponse,
   MergeStrategy,
@@ -52,20 +59,16 @@ import type { StartupComponentIssue } from '@/types/dataGovernance';
  * 查询后端维护模式状态
  * 用于应用启动时同步后端维护模式到前端 store
  */
-export async function getMaintenanceStatus(): Promise<{
+export interface MaintenanceStatus {
   is_in_maintenance_mode: boolean;
   blocked_components: string[];
+  current_operation?: { operation_id: string; kind: string } | null;
   component_health?: { components: StartupComponentIssue[] } | null;
   component_issues?: StartupComponentIssue[];
-}> {
-  return invoke<{
-    is_in_maintenance_mode: boolean;
-    blocked_components: string[];
-    component_health?: { components: StartupComponentIssue[] } | null;
-    component_issues?: StartupComponentIssue[];
-  }>(
-    "data_governance_get_maintenance_status",
-  );
+}
+
+export async function getMaintenanceStatus(): Promise<MaintenanceStatus> {
+  return invoke<MaintenanceStatus>("data_governance_get_maintenance_status");
 }
 
 // ==================== Schema 相关 API ====================
@@ -188,10 +191,11 @@ export interface AutoBackupStatus {
   lastJobId: string | null;
 }
 
-/**
- * 获取备份配置
- */
+// 备份页卸载时会立即提交防抖中的修改。重新进入时等这次写入结束，再读取实际值。
+let pendingBackupConfigSave = Promise.resolve();
+
 export async function getBackupConfig(): Promise<BackupConfig> {
+  await pendingBackupConfigSave;
   return invoke<BackupConfig>("get_backup_config");
 }
 
@@ -199,12 +203,35 @@ export async function getBackupConfig(): Promise<BackupConfig> {
  * 保存备份配置
  * @param config 备份配置
  */
-export async function setBackupConfig(config: BackupConfig): Promise<void> {
-  return invoke<void>("set_backup_config", { config });
+export function setBackupConfig(config: BackupConfig): Promise<void> {
+  const save = pendingBackupConfigSave.then(() => invoke<void>("set_backup_config", { config }));
+  // 调用方收到原始错误。后续读取和重试不继承上次失败。
+  pendingBackupConfigSave = save.catch(() => undefined);
+  return save;
 }
 
 export async function getAutoBackupStatus(): Promise<AutoBackupStatus> {
-  return invoke<AutoBackupStatus>("get_auto_backup_status");
+  // Both the desktop host and WebUI expose the scheduler's record via settings.
+  // Older installations also accept the five values in their stored tuple order.
+  const raw = await invoke<string | null>("get_setting", { key: "backup.auto_backup_status" });
+  const status: AutoBackupStatus = {
+    lastAttemptAt: null, lastSuccessAt: null, lastError: null, nextDueAt: null, lastJobId: null,
+  };
+  if (raw === null) return status;
+  const data = JSON.parse(raw);
+  const fields = Object.keys(status) as (keyof AutoBackupStatus)[];
+  if (!data || typeof data !== "object" || (Array.isArray(data) && data.length !== fields.length)) {
+    throw new Error("Invalid automatic backup status");
+  }
+  for (const [index, field] of fields.entries()) {
+    const value = Array.isArray(data) ? data[index] : data[field];
+    if (value == null) continue;
+    if (typeof value !== "string" || (field.endsWith("At") && !Number.isFinite(Date.parse(value)))) {
+      throw new Error("Invalid automatic backup status field " + field);
+    }
+    status[field] = value;
+  }
+  return status;
 }
 
 // ==================== 备份 API ====================
@@ -226,6 +253,7 @@ export async function runBackup(
   includeAssets?: boolean,
   assetTypes?: string[],
 ): Promise<BackupJobStartResponse> {
+  await checkpointStudyTime('snapshot');
   return invoke<BackupJobStartResponse>("data_governance_run_backup", {
     backupType,
     includeAssets,
@@ -287,10 +315,13 @@ export async function autoVerifyLatestBackup(): Promise<AutoVerifyResponse> {
 export async function restoreBackup(
   backupId: string,
   restoreAssets?: boolean,
+  cloudConfig?: CloudStorageConfig,
 ): Promise<BackupJobStartResponse> {
+  await checkpointStudyTime('snapshot');
   return invoke<BackupJobStartResponse>("data_governance_restore_backup", {
     backupId,
     restoreAssets,
+    ...(cloudConfig ? { cloudConfig } : {}),
   });
 }
 
@@ -705,6 +736,7 @@ export async function backupTiered(
   maxAssetSize?: number,
   assetTypes?: AssetType[],
 ): Promise<BackupJobStartResponse> {
+  await checkpointStudyTime('snapshot');
   return invoke<BackupJobStartResponse>("data_governance_backup_tiered", {
     tiers,
     includeDatabases,
@@ -735,6 +767,7 @@ export async function backupAndExportZip(
   assetTypes?: AssetType[],
   encryptionPassword?: string,
 ): Promise<BackupJobStartResponse> {
+  await checkpointStudyTime('snapshot');
   return invoke<BackupJobStartResponse>(
     "data_governance_backup_and_export_zip",
     {
@@ -778,6 +811,7 @@ export async function exportZip(
   includeChecksums?: boolean,
   encryptionPassword?: string,
   useStoredCloudEncryptionPassword?: boolean,
+  transfer?: { forCloudUpload: true; expectedCloudGeneration?: number },
 ): Promise<BackupJobStartResponse> {
   return invoke<BackupJobStartResponse>("data_governance_export_zip", {
     backupId,
@@ -786,6 +820,8 @@ export async function exportZip(
     includeChecksums,
     encryptionPassword,
     useStoredCloudEncryptionPassword,
+    ...(transfer?.forCloudUpload ? { forCloudUpload: true } : {}),
+    ...(transfer?.expectedCloudGeneration === undefined ? {} : { expectedCloudGeneration: transfer.expectedCloudGeneration }),
   });
 }
 
@@ -827,6 +863,11 @@ export async function getSyncStatus(): Promise<SyncStatusResponse> {
   return invoke<SyncStatusResponse>("data_governance_get_sync_status");
 }
 
+/** 只读核对当前云端的完整历史。执行补传必须再次核对本次预览。 */
+export async function previewMissingRecords(cloudConfig: CloudStorageConfig): Promise<MissingRecordsPreview> {
+  return invoke<MissingRecordsPreview>("data_governance_preview_missing_records", { cloudConfig });
+}
+
 /**
  * 检测同步冲突
  * @param cloudManifestJson 云端同步清单的 JSON 字符串（可选）
@@ -863,7 +904,7 @@ export async function resolveConflicts(
  * @param strategy 合并策略
  */
 export async function runSync(
-  direction: "upload" | "download" | "bidirectional",
+  direction: SyncRequestDirection,
   cloudConfig?: CloudStorageConfig,
   strategy?: MergeStrategy,
 ): Promise<SyncExecutionResponse> {
@@ -895,10 +936,9 @@ export async function importSyncData(
   inputPath: string,
   strategy?: MergeStrategy,
 ): Promise<SyncImportResponse> {
-  return invoke<SyncImportResponse>("data_governance_import_sync_data", {
-    inputPath,
-    strategy,
-  });
+  const result = await invoke<SyncImportResponse>("data_governance_import_sync_data", { inputPath, strategy });
+  if (result.imported_changes > 0) notifyLearningSync();
+  return result;
 }
 
 // ==================== 带进度回调的同步 API ====================
@@ -988,9 +1028,10 @@ export async function listenSyncProgress(
  * ```
  */
 export async function runSyncWithProgress(
-  direction: "upload" | "download" | "bidirectional",
+  direction: SyncProgressDirection,
   cloudConfig?: CloudStorageConfig,
   strategy?: MergeStrategy,
+  previewId?: string,
 ): Promise<SyncExecutionResponse> {
   return invoke<SyncExecutionResponse>(
     "data_governance_run_sync_with_progress",
@@ -998,6 +1039,7 @@ export async function runSyncWithProgress(
       direction,
       cloudConfig,
       strategy,
+      ...(previewId ? { previewId } : {}),
     },
   );
 }
@@ -1038,7 +1080,7 @@ export async function cancelSync(): Promise<boolean> {
  * ```
  */
 export async function runSyncWithProgressTracking(
-  direction: "upload" | "download" | "bidirectional",
+  direction: SyncRequestDirection,
   cloudConfig: CloudStorageConfig | undefined,
   options: SyncProgressListenerOptions,
   strategy?: MergeStrategy,
@@ -1134,6 +1176,7 @@ export async function restoreWithAssets(
   backupId: string,
   restoreAssets?: boolean,
 ): Promise<RestoreWithAssetsResponse> {
+  await checkpointStudyTime('snapshot');
   return invoke<RestoreWithAssetsResponse>(
     "data_governance_restore_with_assets",
     {
@@ -1482,7 +1525,7 @@ export async function purgeResolvedConflicts(
 export interface SyncSnapshotBatchRow {
   database_name: string;
   batch_id: string;
-  /** policy_override | conflict_resolve | rollback_undo */
+  /** policy_override | conflict_resolve | rollback_undo | restored_source */
   reason: string;
   created_at: string;
   record_count: number;
@@ -1499,6 +1542,15 @@ export async function listSyncSnapshotBatches(
     "data_governance_list_sync_snapshot_batches",
     { limit },
   );
+}
+
+/** Read-only contents from the source installation. Never replay them in this profile. */
+export async function listRestoredSyncRecords(
+  databaseName: string, batchId: string, offset: number, limit: number,
+): Promise<RestoredSyncRecord[]> {
+  return invoke<RestoredSyncRecord[]>("data_governance_list_restored_sync_records", {
+    databaseName, batchId, offset, limit,
+  });
 }
 
 /**
@@ -1521,10 +1573,12 @@ export async function rollbackSyncSnapshotBatch(
   databaseName: string,
   batchId: string,
 ): Promise<RollbackSnapshotResponse> {
-  return invoke<RollbackSnapshotResponse>(
+  const result = await invoke<RollbackSnapshotResponse>(
     "data_governance_rollback_sync_snapshot_batch",
     { databaseName, batchId },
   );
+  if (result.restored > 0 || result.deleted > 0) notifyLearningSync(databaseName);
+  return result;
 }
 
 // ==================== 同步检疫 API ====================
@@ -1558,10 +1612,9 @@ export async function retryQuarantine(
   databaseName: string,
   quarantineId: number,
 ): Promise<boolean> {
-  return invoke<boolean>("data_governance_retry_quarantine", {
-    databaseName,
-    quarantineId,
-  });
+  const applied = await invoke<boolean>("data_governance_retry_quarantine", { databaseName, quarantineId });
+  if (applied) notifyLearningSync(databaseName);
+  return applied;
 }
 
 export async function discardQuarantine(
@@ -1581,7 +1634,9 @@ export interface BatchQuarantineResult {
 }
 
 export async function retryAllQuarantine(): Promise<BatchQuarantineResult> {
-  return invoke<BatchQuarantineResult>("data_governance_retry_all_quarantine");
+  const result = await invoke<BatchQuarantineResult>("data_governance_retry_all_quarantine");
+  if (result.success > 0) notifyLearningSync();
+  return result;
 }
 
 export async function discardAllQuarantine(): Promise<BatchQuarantineResult> {
@@ -1736,6 +1791,7 @@ export const DataGovernanceApi = {
   detectConflicts,
   resolveConflicts,
   runSync,
+  previewMissingRecords,
   exportSyncData,
   importSyncData,
 
@@ -1753,6 +1809,7 @@ export const DataGovernanceApi = {
 
   // [R11-history] 记录级时点恢复（自动快照 / 单批回退）
   listSyncSnapshotBatches,
+  listRestoredSyncRecords,
   rollbackSyncSnapshotBatch,
   listQuarantine,
   retryQuarantine,

@@ -1246,6 +1246,8 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
   const renderInlineDetail = () => {
     if (!detailItem) return null;
     const detailDomain = extractDomain(detailItem.link);
+    const publication = [detailItem.academicMeta?.venue, detailItem.academicMeta?.year]
+      .filter(Boolean).join(' · ');
     return (
       <div
         key={detailItem.id}
@@ -1254,9 +1256,12 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
         role="region"
         aria-label={detailItem.title}
       >
-        <div className="font-semibold mb-2 flex items-center gap-2 border-b pb-2 shrink-0">
-          {groupIcon(detailItem.origin)}
-          <span className="truncate flex-1" title={detailItem.title}>{detailItem.title}</span>
+        <div className="mb-2 flex items-start gap-2 border-b pb-2 shrink-0">
+          <span className="mt-0.5 shrink-0">{groupIcon(detailItem.origin)}</span>
+          <div className="min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere]">
+            <div className="font-semibold">{detailItem.title}</div>
+            {publication && <div className="mt-1 text-xs text-muted-foreground">{publication}</div>}
+          </div>
           {renderScore(detailItem)}
           <DsButton
             variant="ghost"

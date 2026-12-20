@@ -4,6 +4,10 @@ import { AnchorRegistry } from '@/ui-kernel/services/anchors';
 import { usePdfAnchorReveal } from '../interop/usePdfAnchorReveal';
 
 let registry: AnchorRegistry;
+const focusWindow = vi.hoisted(() => vi.fn());
+vi.mock('@/features/workbench', () => ({
+  useWindowStore: { getState: () => ({ focusWindow }) },
+}));
 vi.mock('@/ui-kernel/bootstrap', () => ({ getAppKernel: () => ({ anchors: registry }) }));
 
 function setup(resourceId = 'pdf_a', numPages = 300) {
@@ -30,6 +34,16 @@ beforeEach(() => { registry = new AnchorRegistry(); });
 afterEach(() => { cleanup(); document.body.replaceChildren(); vi.useRealTimers(); });
 
 describe('PDF reveal lifecycle', () => {
+  it('raises an already mounted background reader before navigating to its source page', async () => {
+    const options = setup();
+    options.containerRef.current.dataset.wbWindowId = 'reader';
+    renderHook(() => usePdfAnchorReveal(options));
+    await act(async () => { await registry.reveal({ kind: 'pdf', resourceId: 'pdf_a', page: 17 }, { pulse: false }); });
+    expect(focusWindow).toHaveBeenCalledWith('reader');
+    expect(options.onNavigate).toHaveBeenCalledWith(17);
+    expect(focusWindow.mock.invocationCallOrder[0]).toBeLessThan(options.onNavigate.mock.invocationCallOrder[0]);
+  });
+
   it('routes two PDFs and a media viewer independently and unregisters only the disposed viewer', async () => {
     const a = setup();
     const b = setup('pdf_b');

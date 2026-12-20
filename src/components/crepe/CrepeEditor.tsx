@@ -45,6 +45,7 @@ import {
   readLocalImageFile,
   validateImageFile,
 } from './features/imageUpload';
+import { bindInternalFileLinks } from './internalFileLinks';
 import { bindBrowserImageUploads, createUploadLifecycle, handleNativeImageDrop, type UploadLifecycle } from './uploadLifecycle';
 import { applyCrepePlugins } from './plugins';
 import { installMilkdownCtxCompat } from './milkdownCtxCompat';
@@ -869,9 +870,17 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
               ...createImageBlockConfig(noteId, blobUrlRegistry),
               onImageLoadError: (event: Event) => {
                 const img = event.target;
-                if (!(img instanceof HTMLImageElement)) return;
+                if (!(img instanceof HTMLImageElement) || img.classList.contains('crepe-image--broken')) return;
+                // 本地相对路径可能在异步代理返回图片之前触发 error。
+                // 代理加载成功后恢复预览与灯箱，保留原始说明。
+                const fallback = i18next.t('notes:crepe.image.load_failed');
+                const hadAlt = Boolean(img.alt);
                 img.classList.add('crepe-image--broken');
-                if (!img.alt) img.alt = i18next.t('notes:crepe.image.load_failed');
+                if (!hadAlt) img.alt = fallback;
+                img.addEventListener('load', () => {
+                  img.classList.remove('crepe-image--broken');
+                  if (!hadAlt && img.alt === fallback) img.alt = '';
+                }, { once: true });
               },
             },
             [CrepeFeature.Placeholder]: {
@@ -1340,6 +1349,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
           : undefined;
 
         const uploadView = crepe.editor.ctx.get(editorViewCtx);
+        const unbindFileLinks = bindInternalFileLinks(container, uploadView);
         const unbindBrowserUploads = bindBrowserImageUploads({
           container,
           view: uploadView,
@@ -1380,6 +1390,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         }
 
         crepeStash.__imageUploadCleanup = () => {
+          unbindFileLinks();
           unbindBrowserUploads();
           uploadLifecycle.dispose();
           if (uploadsRef.current === uploadLifecycle) uploadsRef.current = null;

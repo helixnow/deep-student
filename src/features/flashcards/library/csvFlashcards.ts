@@ -1,9 +1,10 @@
 /**
  * RFC 4180 flashcard CSV serializer & parser.
  * Supports UTF-8 BOM, Basic and Cloze cards, multi-line quoted cells,
- * Anki `#separator:` / `#deck:` / `#notetype:` / `#columns:` header directives,
+ * Anki `#separator:` / `#deck:` / `#notetype:` / `#columns:` / `#tags:` header directives,
  * delimiter auto-detection (tab / comma / semicolon), and EN/ZH headers.
  */
+import { extractClozeOrdinals } from '@/services/ankiTemplateEngine';
 import { hasValidCloze } from '../cloze';
 
 export interface CsvExportableCard {
@@ -36,6 +37,9 @@ export interface CsvImportParseResult {
   skippedRows: number;
   delimiter: string;
   headerDetected: boolean;
+  frontColumn: number;
+  backColumn: number | null;
+  unclosedQuoteLine?: number;
 }
 
 const CSV_HEADER_COLUMNS = ['Front', 'Back', 'Tags', 'Deck', 'Type'] as const;
@@ -46,8 +50,8 @@ const FRONT_HEADERS = new Set([
 ]);
 
 const BACK_HEADERS = new Set([
-  'back', 'answer', 'a', 'definition', 'explanation', 'expl', 'meaning', 'extra',
-  '背面', '答案', '解析', '释义',
+  'back', 'answer', 'a', 'definition', 'explanation', 'expl', 'meaning', 'translation', 'extra',
+  '背面', '答案', '解析', '释义', '翻译', '译文',
 ]);
 
 const TAGS_HEADERS = new Set(['tags', 'tag', '标签']);
@@ -108,9 +112,11 @@ export function serializeFlashcardsToCsv(
 interface ParsedDirectives {
   body: string;
   separator: string | null;
+  tags: string;
   deck: string;
   noteType: string;
-  columns: string[] | null;
+  columns: { value: string; offset: number } | null;
+  guidColumn: number | null;
   tagsColumn: number | null;
   deckColumn: number | null;
   noteTypeColumn: number | null;
@@ -134,9 +140,11 @@ function parsePositiveColumnIndex(raw: string): number | null {
 
 function parseLeadingDirectives(content: string): ParsedDirectives {
   let separator: string | null = null;
+  let tags = '';
   let deck = '';
   let noteType = '';
-  let columns: string[] | null = null;
+  let columns: ParsedDirectives['columns'] = null;
+  let guidColumn: number | null = null;
   let tagsColumn: number | null = null;
   let deckColumn: number | null = null;
   let noteTypeColumn: number | null = null;
@@ -158,7 +166,7 @@ function parseLeadingDirectives(content: string): ParsedDirectives {
       continue;
     }
 
-    const directiveMatch = /^#([a-z0-9 _-]+):(.*)$/i.exec(trimmed);
+    const directiveMatch = /^#([a-z0-9 _-]+):(.*)$/i.exec(line.trimStart());
     if (!directiveMatch) break;
 
     const key = directiveMatch[1].trim().toLowerCase();
@@ -170,14 +178,20 @@ function parseLeadingDirectives(content: string): ParsedDirectives {
     } else if (key === 'notetype' || key === 'note type') {
       noteType = rawValue.trim();
     } else if (key === 'columns') {
-      const colSep = separator ?? (rawValue.includes('\t') ? '\t' : rawValue.includes(';') ? ';' : ',');
-      columns = rawValue.split(colSep).map((col) => col.trim()).filter(Boolean);
+      columns = { value: rawValue, offset: cursor };
+    } else if (key === 'tags') {
+      tags += ' ' + rawValue;
     } else if (key === 'tags column') {
       tagsColumn = parsePositiveColumnIndex(rawValue);
     } else if (key === 'deck column') {
       deckColumn = parsePositiveColumnIndex(rawValue);
     } else if (key === 'notetype column') {
       noteTypeColumn = parsePositiveColumnIndex(rawValue);
+    } else if (key === 'guid column') {
+      guidColumn = parsePositiveColumnIndex(rawValue);
+    } else if (key !== 'html') {
+      // Unknown prefixes (for example "#1: Define osmosis") are card content.
+      break;
     }
     cursor = nextCursor;
   }
@@ -185,9 +199,11 @@ function parseLeadingDirectives(content: string): ParsedDirectives {
   return {
     body: content.slice(cursor),
     separator,
+    tags,
     deck,
     noteType,
     columns,
+    guidColumn,
     tagsColumn,
     deckColumn,
     noteTypeColumn,
@@ -196,11 +212,10 @@ function parseLeadingDirectives(content: string): ParsedDirectives {
 
 function detectDelimiter(body: string): string {
   let inQuotes = false;
-  let tabs = 0;
-  let commas = 0;
-  let semicolons = 0;
+  let candidates: string[] | undefined;
+  const seen = new Set<string>();
 
-  for (let i = 0; i < body.length; i += 1) {
+  for (let i = 0; i <= body.length; i += 1) {
     const ch = body[i];
     if (ch === '"') {
       if (inQuotes && body[i + 1] === '"') {
@@ -210,23 +225,23 @@ function detectDelimiter(body: string): string {
       }
       continue;
     }
-    if (inQuotes) continue;
-    if (ch === '\r' || ch === '\n') {
-      if (tabs + commas + semicolons > 0) break;
-      continue;
+    if (inQuotes && i < body.length) continue;
+    if (ch === '\t' || ch === ',' || ch === ';') {
+      seen.add(ch);
+    } else if (seen.size && (ch === '\r' || ch === '\n' || i === body.length)) {
+      // An unquoted comma can be part of a TSV or semicolon-separated answer.
+      const common: string[] = (candidates ?? ['\t', ',', ';']).filter((value) => seen.has(value));
+      if (!common.length) break;
+      if (common.length === 1) return common[0];
+      candidates = common;
+      seen.clear();
     }
-    if (ch === '\t') tabs += 1;
-    else if (ch === ',') commas += 1;
-    else if (ch === ';') semicolons += 1;
   }
-
-  if (tabs > 0 && tabs >= commas && tabs >= semicolons) return '\t';
-  if (commas > 0) return ',';
-  if (semicolons > 0) return ';';
-  return ',';
+  return candidates?.[0] ?? ',';
 }
 
-function parseDelimitedRecords(body: string, delimiter: string): string[][] {
+function parseDelimitedRecords(body: string, delimiter: string) {
+  let quoteStart = -1;
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = '';
@@ -263,6 +278,7 @@ function parseDelimitedRecords(body: string, delimiter: string): string[][] {
       // Allow leading whitespace before an opening quote while still keeping unquoted mode strict.
       cell = '';
       inQuotes = true;
+      quoteStart = i;
       continue;
     }
 
@@ -283,11 +299,12 @@ function parseDelimitedRecords(body: string, delimiter: string): string[][] {
     cell += ch;
   }
 
-  if (cell.length > 0 || row.length > 0 || inQuotes) {
+  if (inQuotes) return { rows: [], quoteStart };
+  if (cell.length > 0 || row.length > 0) {
     pushRow();
   }
 
-  return rows;
+  return { rows, quoteStart: -1 };
 }
 
 interface ColumnMapping {
@@ -300,8 +317,10 @@ interface ColumnMapping {
 }
 
 function resolveColumnsFromNames(
-  names: readonly string[],
-  rowCount: number,
+  rawNames: readonly string[],
+  directives: ParsedDirectives,
+  firstRowIsHeader?: boolean,
+  dataWidth = rawNames.length,
 ): ColumnMapping {
   let frontIdx = -1;
   let backIdx = -1;
@@ -309,39 +328,66 @@ function resolveColumnsFromNames(
   let deckIdx = -1;
   let typeIdx = -1;
 
+  const names = rawNames.map((name) => name.trim().toLowerCase());
+  const declared = new Set([
+    directives.tagsColumn, directives.deckColumn, directives.noteTypeColumn, directives.guidColumn,
+  ].filter((column): column is number => column !== null));
+  // A field-only #columns list can omit the explicitly numbered metadata slots.
+  if (names.length < dataWidth && names.length + declared.size === dataWidth
+    && names.every((name) => FRONT_HEADERS.has(name) || BACK_HEADERS.has(name))) {
+    for (const index of [...declared].sort((a, b) => a - b)) {
+      if (index < dataWidth) names.splice(index, 0, '');
+    }
+  }
+  const available = (index: number, column: number | null = null) =>
+    column === null ? !declared.has(index) : index === column;
   for (let i = 0; i < names.length; i += 1) {
-    const normalized = names[i].trim().toLowerCase();
+    const normalized = names[i];
     if (!normalized) continue;
-    if (frontIdx < 0 && FRONT_HEADERS.has(normalized)) frontIdx = i;
-    else if (backIdx < 0 && BACK_HEADERS.has(normalized)) backIdx = i;
-    else if (tagsIdx < 0 && TAGS_HEADERS.has(normalized)) tagsIdx = i;
-    else if (deckIdx < 0 && DECK_HEADERS.has(normalized)) deckIdx = i;
-    else if (typeIdx < 0 && TYPE_HEADERS.has(normalized)) typeIdx = i;
+    if (frontIdx < 0 && available(i) && FRONT_HEADERS.has(normalized)) frontIdx = i;
+    else if (backIdx < 0 && available(i) && BACK_HEADERS.has(normalized)) backIdx = i;
+    else if (tagsIdx < 0 && available(i, directives.tagsColumn) && TAGS_HEADERS.has(normalized)) tagsIdx = i;
+    else if (deckIdx < 0 && available(i, directives.deckColumn) && DECK_HEADERS.has(normalized)) deckIdx = i;
+    else if (typeIdx < 0 && available(i, directives.noteTypeColumn) && TYPE_HEADERS.has(normalized)) typeIdx = i;
   }
 
   const matchedCount = [frontIdx, backIdx, tagsIdx, deckIdx, typeIdx].filter((idx) => idx >= 0).length;
-  const looksLikeHeader =
-    matchedCount >= 2 || (frontIdx >= 0 && rowCount > 1 && names.length <= 2);
+  // A lone match like "word,单词" is also a normal bilingual card.
+  const looksLikeHeader = firstRowIsHeader ?? (matchedCount >= 2 || (frontIdx === 0 && names.length === 1));
 
+  // Explicit metadata columns must never double as question/answer fields.
+  tagsIdx = directives.tagsColumn ?? (looksLikeHeader ? tagsIdx : -1);
+  deckIdx = directives.deckColumn ?? (looksLikeHeader ? deckIdx : -1);
+  typeIdx = directives.noteTypeColumn ?? (looksLikeHeader ? typeIdx : -1);
+  const reserved = new Set([tagsIdx, deckIdx, typeIdx, directives.guidColumn ?? -1]);
   if (!looksLikeHeader) {
-    return {
-      frontIdx: 0,
-      backIdx: 1,
-      tagsIdx: 2,
-      deckIdx: 3,
-      typeIdx: 4,
-      isHeaderRow: false,
-    };
+    frontIdx = -1;
+    backIdx = -1;
   }
+  // Without a header, later records may carry optional fields missing on row one.
+  const width = looksLikeHeader ? names.length : CSV_HEADER_COLUMNS.length + Number(directives.guidColumn !== null);
+  const unused = Array.from({ length: width }, (_, i) => i).filter((i) =>
+    !reserved.has(i) && i !== frontIdx && i !== backIdx);
+  if (frontIdx < 0) frontIdx = unused.shift() ?? -1;
+  if (backIdx < 0) backIdx = unused.shift() ?? -1;
+  if (!looksLikeHeader) {
+    if (tagsIdx < 0) tagsIdx = unused.shift() ?? -1;
+    if (deckIdx < 0) deckIdx = unused.shift() ?? -1;
+    if (typeIdx < 0) typeIdx = unused.shift() ?? -1;
+  }
+  return { frontIdx, backIdx, tagsIdx, deckIdx, typeIdx, isHeaderRow: looksLikeHeader };
+}
 
-  return {
-    frontIdx: frontIdx >= 0 ? frontIdx : 0,
-    backIdx,
-    tagsIdx,
-    deckIdx,
-    typeIdx,
-    isHeaderRow: true,
-  };
+export function countCsvCardsByDeck(cards: readonly ParsedCsvFlashcard[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const card of cards) {
+    // The save handler expands every distinct positive ordinal, even with an empty answer.
+    const count = card.front.includes('{{')
+      ? Math.max(1, extractClozeOrdinals(card.front).filter((index) => index > 0).length)
+      : 1;
+    counts.set(card.deck, (counts.get(card.deck) ?? 0) + count);
+  }
+  return counts;
 }
 
 function parseTagsCell(raw: string): string[] {
@@ -357,42 +403,37 @@ function parseTagsCell(raw: string): string[] {
 }
 
 /** Parse UTF-8 BOM / Anki directives / RFC 4180 CSV or TSV flashcard text. */
-export function parseFlashcardsFromCsv(rawContent: string): CsvImportParseResult {
+export function parseFlashcardsFromCsv(rawContent: string, firstRowIsHeader?: boolean): CsvImportParseResult {
   const normalized = rawContent.startsWith('\uFEFF') ? rawContent.slice(1) : rawContent;
   const directives = parseLeadingDirectives(normalized);
   const delimiter = directives.separator ?? detectDelimiter(directives.body);
-  const records = parseDelimitedRecords(directives.body, delimiter);
+  const columns = directives.columns && parseDelimitedRecords(
+    directives.columns.value, directives.separator ?? detectDelimiter(directives.columns.value),
+  );
+  const { rows: records, quoteStart } = parseDelimitedRecords(directives.body, delimiter);
 
-  if (records.length === 0) {
-    return { cards: [], skippedRows: 0, delimiter, headerDetected: false };
-  }
-
-  let mapping = resolveColumnsFromNames(records[0], records.length);
-  if (!mapping.isHeaderRow && directives.columns && directives.columns.length > 0) {
-    const fromDirective = resolveColumnsFromNames(directives.columns, records.length + 1);
-    mapping = {
-      ...fromDirective,
-      isHeaderRow: false,
+  let beforeQuote: number | undefined;
+  if (columns && columns.quoteStart >= 0) beforeQuote = directives.columns?.offset;
+  else if (quoteStart >= 0) beforeQuote = normalized.length - directives.body.length + quoteStart;
+  if (records.length === 0 || beforeQuote !== undefined) {
+    return {
+      cards: [], skippedRows: 0, delimiter, headerDetected: false, frontColumn: 1, backColumn: 2,
+      ...(beforeQuote !== undefined ? { unclosedQuoteLine: normalized.slice(0, beforeQuote).split(/\r\n?|\n/).length } : {}),
     };
   }
 
-  if (mapping.tagsIdx < 0 && directives.tagsColumn !== null) {
-    mapping.tagsIdx = directives.tagsColumn;
-  }
-  if (mapping.deckIdx < 0 && directives.deckColumn !== null) {
-    mapping.deckIdx = directives.deckColumn;
-  }
-  if (mapping.typeIdx < 0 && directives.noteTypeColumn !== null) {
-    mapping.typeIdx = directives.noteTypeColumn;
-  }
-
+  const mapping = columns?.rows[0] && !firstRowIsHeader
+    ? { ...resolveColumnsFromNames(columns.rows[0], directives, true, records[0].length), isHeaderRow: false }
+    : resolveColumnsFromNames(records[0], directives, firstRowIsHeader);
   const startRow = mapping.isHeaderRow ? 1 : 0;
   const cards: ParsedCsvFlashcard[] = [];
   let skippedRows = 0;
 
   for (let i = startRow; i < records.length; i += 1) {
     const row = records[i];
-    const front = (row[mapping.frontIdx] ?? '').trim();
+    // Accept the same ordinals as the host, using the spelling that study views mask.
+    const front = (row[mapping.frontIdx] ?? '').trim()
+      .replace(/\{\{[cC]0*([1-9]\d*)::([\s\S]*?)\}\}/g, '{{c$1::$2}}');
     const back = mapping.backIdx >= 0 ? (row[mapping.backIdx] ?? '').trim() : '';
     const tagsRaw = mapping.tagsIdx >= 0 ? (row[mapping.tagsIdx] ?? '') : '';
     const deck =
@@ -409,7 +450,7 @@ export function parseFlashcardsFromCsv(rawContent: string): CsvImportParseResult
     cards.push({
       front,
       back,
-      tags: parseTagsCell(tagsRaw),
+      tags: parseTagsCell(`${directives.tags} ${tagsRaw}`),
       deck,
       noteType: isCloze ? 'Cloze' : 'Basic',
     });
@@ -420,5 +461,7 @@ export function parseFlashcardsFromCsv(rawContent: string): CsvImportParseResult
     skippedRows,
     delimiter,
     headerDetected: mapping.isHeaderRow,
+    frontColumn: mapping.frontIdx + 1,
+    backColumn: mapping.backIdx < 0 ? null : mapping.backIdx + 1,
   };
 }

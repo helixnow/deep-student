@@ -6,13 +6,17 @@ import { CLOUD_ENCRYPTION_PASSWORD_MIN_CHARS } from '../data-governance/localize
 
 interface CloudConfirmDialogsProps {
   uploadConfirmOpen: boolean;
+  encryptedUpload: boolean;
   setUploadConfirmOpen: (open: boolean) => void;
   uploading: boolean;
   handleBackupAndUpload: () => Promise<void>;
   restoreConfirmOpen: boolean;
+  downloadAction: 'restore' | 'import';
   setRestoreConfirmOpen: (open: boolean) => void;
   pendingRestoreVersionId: string | null;
   pendingRestoreVersion: cloudApi.BackupVersion | undefined;
+  pendingDeleteVersion: cloudApi.BackupVersion | undefined;
+  historyRoot: string;
   handleRestore: () => Promise<void>;
   clearConfirmOpen: boolean;
   setClearConfirmOpen: (open: boolean) => void;
@@ -40,13 +44,17 @@ interface CloudConfirmDialogsProps {
 
 export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
   uploadConfirmOpen,
+  encryptedUpload,
   setUploadConfirmOpen,
   uploading,
   handleBackupAndUpload,
   restoreConfirmOpen,
+  downloadAction,
   setRestoreConfirmOpen,
   pendingRestoreVersionId,
   pendingRestoreVersion,
+  pendingDeleteVersion,
+  historyRoot,
   handleRestore,
   clearConfirmOpen,
   setClearConfirmOpen,
@@ -95,22 +103,47 @@ export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
           setUploadConfirmOpen(false);
           void handleBackupAndUpload();
         }}
-      />
+      >
+        <p className={encryptedUpload ? 'text-sm break-all' : 'text-sm font-medium text-destructive break-all'}>
+          {encryptedUpload
+            ? t('cloudStorage:upload.confirmEncrypted', { root: historyRoot || '/' })
+            : t('cloudStorage:upload.confirmPlaintext', { root: historyRoot || '/' })}
+        </p>
+      </DsAlertDialog>
 
       <DsAlertDialog
-        open={restoreConfirmOpen}
+        open={restoreConfirmOpen && downloadAction === 'import'}
+        onOpenChange={setRestoreConfirmOpen}
+        title={t('cloudStorage:history.importOnlyTitle')}
+        description={t('cloudStorage:history.importOnlyHint')}
+        confirmText={t('cloudStorage:history.importOnly')}
+        confirmVariant="primary"
+        cancelText={t('common:actions.cancel')}
+        disabled={!pendingRestoreVersion}
+        onConfirm={handleRestore}
+      >
+        {pendingRestoreVersion && (
+          <p className="text-sm break-all">
+            {historyRoot || '/'} · {pendingRestoreVersion.id} · {cloudApi.formatFileSize(pendingRestoreVersion.size)}
+          </p>
+        )}
+      </DsAlertDialog>
+
+      <DsAlertDialog
+        open={restoreConfirmOpen && downloadAction === 'restore'}
         onOpenChange={setRestoreConfirmOpen}
         title={t('cloudStorage:download.confirmTitle')}
         description={t('cloudStorage:download.warningDetail')}
         confirmText={t('cloudStorage:download.confirm')}
         cancelText={t('cloudStorage:download.cancel')}
         confirmVariant="warning"
-        disabled={cloudApi.isKnownPortableCloudBackup(pendingRestoreVersion)}
+        disabled={!pendingRestoreVersion || cloudApi.isKnownPortableCloudBackup(pendingRestoreVersion)}
         onConfirm={handleRestore}
       >
         {pendingRestoreVersionId && (
           <p className="text-sm font-medium">
             {t('cloudStorage:download.confirmVersion', { version: pendingRestoreVersionId })}
+            <span className="block break-all">{historyRoot || '/'} · {pendingRestoreVersion?.timestamp ? cloudApi.formatTimestamp(pendingRestoreVersion.timestamp) : ''}</span>
           </p>
         )}
         {pendingRestoreVersion?.recoveryKind === 'partial_archive' ? (
@@ -139,8 +172,15 @@ export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
         confirmText={t('cloudStorage:history.delete')}
         cancelText={t('common:actions.cancel')}
         confirmVariant="danger"
+        disabled={!pendingDeleteVersion}
         onConfirm={handleDeleteVersion}
-      />
+      >
+        {pendingDeleteVersion && (
+          <p className="text-sm break-all">
+            {historyRoot || '/'} · {pendingDeleteVersion.id} · {cloudApi.formatTimestamp(pendingDeleteVersion.timestamp)}
+          </p>
+        )}
+      </DsAlertDialog>
 
       <DsAlertDialog
         open={clearConfirmOpen}

@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
  *
  * 锁定三件事（都是"删掉也不会有编译错误、但会静默退化"的契约）：
  * - P2-1：用户指南 16 必须写明旧 .encryption-marker 被错密码设备
- *   抢先升级后的解锁步骤（人工删除/重写云端标记）；
+ *   抢先升级后的无损核查步骤，保留标记与云端备份；
  * - P2-2：云端 ZIP 下载断点续传——trait 默认实现 fail-closed、WebDAV
  *   声明支持、编排层保留断点并做整文件 SHA256 兜底；
  * - P3：加密全保真 ZIP 无密码导入必须在解压任何条目之前早失败
@@ -24,18 +24,28 @@ describe('P2-1: user guide 16 documents the wrong-password marker takeover unloc
     expect(guide).toContain('.encryption-marker');
     expect(guide).toContain('抢先');
     expect(guide).toContain('加密密码与该云端目录既有加密备份使用的密码不一致');
-    // 恢复不受标记影响，是"先自证密码正确"步骤的前提，必须写明。
-    expect(guide).toMatch(/下载与恢复不受标记影响|下载恢复不受影响/);
+    expect(guide).not.toMatch(/下载与恢复不受标记影响|下载恢复不受影响/);
   });
 
-  it('gives the concrete unlock steps: self-verify, delete marker, re-register, fix the bad device', () => {
-    expect(guide).toContain('先自证密码正确');
-    expect(guide).toContain('删除云端标记');
-    expect(guide).toMatch(/删除根目录下的 `\.encryption-marker`/);
-    // 只删标记这一个文件，绝不能引导用户去动备份对象。
-    expect(guide).toMatch(/不要.*碰.*`backups\/`/);
-    expect(guide).toContain('用正确密码重新登记');
-    expect(guide).toContain('纠正配错密码的设备');
+  it('checks a known encrypted backup without replacing local data or modifying the cloud marker', () => {
+    const instructions = guide.split('## 云端加密密码不一致时怎么办')[1]?.split('<details>')[0];
+    expect(instructions).toContain('暂停各端自动同步和上传');
+    expect(instructions).toContain('保留原目录、标记、`backups/` 和 `manifests/`');
+    expect(instructions).toContain('「仅导入」');
+    expect(instructions).toContain('不要用整机恢复来试密码');
+    expect(instructions).toContain('纠正配错密码的设备');
+    expect(instructions).toContain('新的空目录');
+    expect(guide).not.toMatch(/删除云端标记|删除根目录下的 `\.encryption-marker`|仅删除 `\.encryption-marker`/);
+
+    const english = read('docs/user-guide/en/06-sync-backup-mobile-webui.md');
+    expect(english).toContain('Preserve the entire original folder');
+    expect(english).toContain('Use **Import only** on a known encrypted version');
+    expect(english).not.toContain('Delete only `.encryption-marker`');
+    for (const locale of ['zh-CN', 'en-US']) {
+      const copy = JSON.parse(read(`src/locales/${locale}/cloudStorage.json`));
+      expect(copy.errors.e2eeMarkerCorrupted).not.toMatch(/删除或重写|delete or rewrite/i);
+      expect(JSON.stringify(copy)).not.toMatch(/孤儿对象不影响任何恢复|Orphaned objects never affect any restore/i);
+    }
   });
 
   it('has an FAQ entry routing the exact error message to the unlock section', () => {
@@ -86,7 +96,11 @@ describe('P2-2: resumable cloud ZIP download stays honest', () => {
 
   it('orchestration keeps the .part checkpoint and verifies the whole-file SHA256', () => {
     expect(syncManager).toContain('supportsResumableDownload()');
-    expect(syncManager).toContain('.${version.id}.zip.part');
+    // Internal imports can reuse a version ID across accounts. Bind their
+    // checkpoint to its content, preserving the original manual download ID.
+    expect(syncManager).toContain('importDestination ? `${version.id}.${version.checksum.toLowerCase()}` : version.id');
+    expect(syncManager).toContain('.${partialId}.zip.part');
+    expect(syncManager).toContain('prepareDownloadPartial?.(partialPath)');
     expect(syncManager).toContain('hashFileSha256');
     expect(syncManager).toContain('SHA256 校验失败');
   });

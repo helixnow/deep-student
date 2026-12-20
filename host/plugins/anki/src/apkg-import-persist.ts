@@ -107,20 +107,30 @@ export interface PersistPackageResult {
 function existingDocuments(db: SqlExecutor, cards: readonly ParsedCard[]): Map<ParsedCard, string> {
   const byIdentity = new Map<string, ParsedCard[]>();
   const noteIds = new Set<string>();
+  const guids = new Set<string>();
   for (const card of cards) {
     const { AnkiModelId, AnkiNoteId, AnkiCardOrd } = card.extraFields;
     if (!AnkiNoteId || !AnkiModelId || !AnkiCardOrd) continue;
     noteIds.add(AnkiNoteId);
-    const key = JSON.stringify([AnkiModelId, AnkiNoteId, AnkiCardOrd]);
-    const group = byIdentity.get(key);
-    if (group) group.push(card);
-    else byIdentity.set(key, [card]);
+    const guid = card.extraFields._anki_guid;
+    const keys = [JSON.stringify([AnkiModelId, AnkiNoteId, AnkiCardOrd])];
+    if (guid) {
+      guids.add(guid);
+      keys.push(JSON.stringify([guid, AnkiCardOrd]));
+    }
+    for (const key of keys) {
+      const group = byIdentity.get(key);
+      if (group) group.push(card);
+      else byIdentity.set(key, [card]);
+    }
   }
   const matched = new Map<ParsedCard, string>();
   if (!noteIds.size) return matched;
-  for (const row of iterateExistingApkgCards(db, noteIds)) {
-    const key = JSON.stringify([row.modelId, row.noteId, row.cardOrd]);
-    for (const card of byIdentity.get(key) ?? []) {
+  for (const row of iterateExistingApkgCards(db, noteIds, guids)) {
+    const byGuid = row.guid && byIdentity.get(JSON.stringify([row.guid, row.cardOrd]));
+    const candidates = byGuid || byIdentity.get(JSON.stringify([row.modelId, row.noteId, row.cardOrd]));
+    for (const card of candidates ?? []) {
+      if (row.guid && card.extraFields._anki_guid && card.extraFields._anki_guid !== row.guid) continue;
       if (card.front === row.front && card.back === row.back && card.text === row.text
         && !matched.has(card)) {
         matched.set(card, row.documentId);

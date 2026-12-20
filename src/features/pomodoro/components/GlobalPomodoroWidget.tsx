@@ -158,7 +158,11 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
   workbenchActive = false,
 }) => {
   const { t } = useTranslation('todo');
-  const { mode, status, timeLeft, currentTaskTitle, settings, sessionCountUp, sessionDuration, phaseExtraSeconds, pause, resume, stop, skipBreak, tick, syncCalendarDay, syncWallClock, isImmersive, setImmersive } = usePomodoroStore();
+  const {
+    mode, status, timeLeft, currentTaskId, currentTaskTitle, settings, sessionStartTime,
+    sessionCountUp, sessionDuration, phaseExtraSeconds, pause, resume, stop, skipBreak,
+    tick, syncCalendarDay, syncWallClock, isImmersive, setImmersive,
+  } = usePomodoroStore();
   const todayKey = useLocalDateKey();
 
   useEffect(() => {
@@ -183,7 +187,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
   }, [currentView, isTouchPrimary, isCompactViewport]);
   // 桌面 hover/聚焦展开（任务名 + 快捷控制）
   const [hovered, setHovered] = useState(false);
-  // 放弃专注的内联二次确认（3s 无操作自动还原）
+  // 放弃专注的内联二次确认（10s 无操作自动还原）
   const [confirmAbandon, setConfirmAbandon] = useState(false);
   const confirmTimerRef = useRef<number | null>(null);
 
@@ -292,30 +296,38 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
   }, []);
 
   // 视口尺寸变化时把药丸收回可视范围（避免吸附偏移悬在窗外）
-  const clampIntoViewport = useCallback((snapX: boolean) => {
+  const clampIntoViewport = useCallback((fromDrag: boolean) => {
     const el = pillRef.current;
-    if (!el) return;
+    if (!el || (!fromDrag && dragMovedRef.current)) return;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0) return;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
 
     let targetLeft = rect.left;
-    if (snapX) {
+    if (fromDrag) {
       // 左右边缘吸附：按药丸中心决定归属侧
       const snapLeft = rect.left + rect.width / 2 < vw / 2;
       targetLeft = snapLeft ? PILL_MARGIN : vw - PILL_MARGIN - rect.width;
     } else {
       targetLeft = Math.min(Math.max(rect.left, PILL_MARGIN), vw - PILL_MARGIN - rect.width);
     }
-    const targetTop = Math.min(Math.max(rect.top, PILL_MARGIN), vh - PILL_MARGIN - rect.height);
 
+    // offsetTop 不包含动画位移。键盘或转屏临时挤压视口时，只限位，不改用户拖动位置。
+    const baseTop = el.offsetTop;
+    const targetY = Math.min(
+      Math.max(fromDrag ? y.get() : pillOffset.y, PILL_MARGIN - baseTop),
+      vh - PILL_MARGIN - el.offsetHeight - baseTop,
+    );
     const targetX = x.get() + (targetLeft - rect.left);
-    const targetY = y.get() + (targetTop - rect.top);
     if (targetX !== x.get()) animate(x, targetX, motionSafe(springSoft));
-    if (targetY !== y.get()) animate(y, targetY, motionSafe(springSoft));
     pillOffset.x = targetX;
-    pillOffset.y = targetY;
+    if (fromDrag) {
+      pillOffset.y = targetY;
+      if (targetY !== y.get()) animate(y, targetY, motionSafe(springSoft));
+    } else {
+      y.jump(targetY);
+    }
   }, [x, y]);
 
   useEventRegistry(
@@ -427,10 +439,10 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
   // 触屏：沿用收起/展开开关；桌面：hover / 键盘聚焦或处于停止二次确认态时保持展开
   const expanded = isTouchPrimary ? (!collapsed || confirmAbandon) : (hovered || confirmAbandon);
 
-  // 阶段切回空闲时顺带清理确认态（不再因桌面鼠标移出瞬间清掉未确认的放弃态）
+  // 确认只对当前任务的当前阶段生效，移出悬浮条仍保留确认。
   useEffect(() => {
-    if (mode === 'idle') resetConfirmAbandon();
-  }, [mode, resetConfirmAbandon]);
+    resetConfirmAbandon();
+  }, [mode, currentTaskId, sessionStartTime, resetConfirmAbandon]);
 
   // 置顶小窗本身就是常驻投影，药丸再叠加只剩噪音（小窗被直接关闭时经
   // destroyed 镜像回落，药丸自动恢复）
@@ -439,7 +451,9 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
     isPomodoroMiniWindowOpen,
     () => false,
   );
-  const composerDockHeight = useComposerDockHeight();
+  // 聊天页在切到资料库后仍会保活，只有当前聊天需要避开它的输入栏。
+  const measuredComposerHeight = useComposerDockHeight();
+  const composerDockHeight = currentView === 'chat-v2' ? measuredComposerHeight : null;
   // 订阅键盘高度以确保持续向 :root 写入 --keyboard-inset，供触屏药丸避让软键盘
   useKeyboardInset();
 
@@ -453,6 +467,10 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
     !mobileDrawerOpen;
   const isBreak = mode === 'short_break' || mode === 'long_break';
   const avoidBottomDock = isTouchPrimary || isCompactViewport || Boolean(composerDockHeight);
+
+  useEffect(() => {
+    if (showPill && !isTouchPrimary) clampIntoViewport(false);
+  }, [showPill, isTouchPrimary, composerDockHeight, clampIntoViewport]);
 
   return (
     <>
@@ -603,8 +621,8 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
                         resetConfirmAbandon();
                       }}
                       className="flex-shrink-0 rounded-full text-muted-foreground hover:text-foreground"
-                      title={t('pomodoro.controls.keepGoing', { defaultValue: '继续专注' })}
-                      aria-label={t('pomodoro.controls.keepGoing', { defaultValue: '继续专注' })}
+                      title={t('common:actions.cancel')}
+                      aria-label={t('common:actions.cancel')}
                     >
                       <X size={controlIconSize} aria-hidden="true" />
                     </DsButton>

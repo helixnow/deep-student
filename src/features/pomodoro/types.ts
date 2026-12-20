@@ -118,7 +118,7 @@ export interface PomodoroState {
    */
   finishWorkEarly: () => void;
   /**
-   * 跳过当前阶段（专注阶段直接切入短休息且不记已完成番茄；休息阶段同 skipBreak）。
+   * 跳过专注时按中断保留已投入时长，直接切入短休息，不计完成数。休息阶段同 skipBreak。
    */
   skipPhase: () => void;
   /**

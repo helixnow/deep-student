@@ -24,6 +24,7 @@ import {
   getFolderItemsAllWithConn,
   getFolderTreeAllWithConn,
   getFolderWithConn,
+  isItemInFolderWithConn,
   listAllFoldersWithConn,
   moveFolderWithConn,
   moveItemToFolderWithConn,
@@ -117,12 +118,13 @@ export function getFolderCommand(deps: FolderCommandDeps, folderId: string): Vfs
   return command(() => getFolderWithConn(deps.database.getConnSafe(), folderId) ?? null);
 }
 
-export function renameFolderCommand(deps: FolderCommandDeps, folderId: string, title: string): null {
+export function renameFolderCommand(deps: FolderCommandDeps, folderId: string, title: string, expectedName?: string | null): null {
   return command(() => {
     validateTitle(title, deps.log);
     const conn = deps.database.getConnSafe();
     const folder = getFolderWithConn(conn, folderId);
     if (folder === undefined) fail('资源不存在');
+    if (expectedName != null && folder.title !== expectedName) fail('folders.conflict');
     renameFolderIfVersionWithConn(conn, folderId, title, folder.updatedAt, deps.log);
     return null;
   });
@@ -138,12 +140,21 @@ export function deleteFolderCommand(deps: FolderCommandDeps, folderId: string): 
   });
 }
 
-export function moveFolderCommand(deps: FolderCommandDeps, folderId: string, newParentId?: string | null): null {
+export function moveFolderCommand(deps: FolderCommandDeps, folderId: string, newParentId?: string | null, expectedFolderId?: string | null): null {
   return command(() => {
     if (newParentId !== undefined && newParentId !== null && newParentId === folderId) {
       fail(folderErrors.INVALID_PARENT);
     }
-    moveFolderWithConn(deps.database.getConnSafe(), folderId, newParentId ?? undefined, deps.log);
+    const db = deps.database.getConnSafe();
+    if (expectedFolderId === undefined) {
+      moveFolderWithConn(db, folderId, newParentId ?? undefined, deps.log);
+    } else {
+      db.transaction(tx => {
+        const current = getFolderWithConn(tx, folderId);
+        if (!current || (current.parentId ?? null) !== expectedFolderId || !folderExistsWithConn(tx, folderId)) fail('folders.conflict');
+        moveFolderWithConn(tx, folderId, newParentId ?? undefined, deps.log);
+      }, { behavior: 'immediate' });
+    }
     return null;
   });
 }
@@ -185,9 +196,18 @@ export function moveFolderItemCommand(
   itemType: string,
   itemId: string,
   newFolderId?: string | null,
+  expectedFolderId?: string | null,
 ): null {
   return command(() => {
-    moveItemToFolderWithConn(deps.database.getConnSafe(), itemType, itemId, newFolderId ?? undefined);
+    const db = deps.database.getConnSafe();
+    if (expectedFolderId === undefined) {
+      moveItemToFolderWithConn(db, itemType, itemId, newFolderId ?? undefined);
+    } else {
+      db.transaction(tx => {
+        if (!isItemInFolderWithConn(tx, itemType, itemId, expectedFolderId)) fail('folders.conflict');
+        moveItemToFolderWithConn(tx, itemType, itemId, newFolderId ?? undefined);
+      }, { behavior: 'immediate' });
+    }
     return null;
   });
 }

@@ -2,6 +2,7 @@ import { toRfc3339Opts } from '../../../platform/time/index.ts';
 
 export const REASON_POLICY_OVERRIDE = 'policy_override';
 export const REASON_CONFLICT_RESOLVE = 'conflict_resolve';
+export const REASON_RESTORED_SOURCE = 'restored_source';
 export const REASON_ROLLBACK_UNDO = 'rollback_undo';
 export const DEFAULT_MAX_BATCHES = 50;
 

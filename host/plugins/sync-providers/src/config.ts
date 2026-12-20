@@ -3,6 +3,7 @@ import { trim } from '../../../platform/util/portable.ts';
 import { insecureTransportAuthorized } from '../api.ts';
 import type { RuntimeCloudStorageConfig, PlatformStorageCapabilities, StorageProvider, WebDavConfig, S3Config, FtpConfig } from '../api.ts';
 import { CloudStorageError } from './errors.ts';
+import { CommandError } from '../../../platform/errors/api.ts';
 import { utf8Decode, utf8Encode } from './bytes.ts';
 
 // config.rs:24. The desktop Rust profile includes both native transports.
@@ -31,8 +32,37 @@ export class CloudStorageConfigError extends Error {
   }
 }
 
+/** The sync commands use a string rejection. Provider commands transport the
+ * same diagnostic as an AppError with a structured code. */
+export class CloudConfigAccessError extends CommandError {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(`[${code}] ${message}`);
+    this.code = code;
+  }
+}
+export class CloudTargetChangedError extends CloudConfigAccessError {
+  constructor() {
+    super('E_CLOUD_CONFIG_TARGET_CHANGED', '保存的云目录或账号已经变化，请重新打开同步设置，核对目标后再操作。');
+  }
+}
+
 export function configRoot(config: RuntimeCloudStorageConfig): string {
   return trim(trim(config.root ?? '').replace(/^\/+|\/+$/g, '')) || 'deep-student-sync';
+}
+
+/** Public fields only. An existing tab can name a different target from the
+ * saved one, even when its credentials are intentionally blank. */
+export function cloudTargetLocation(config: RuntimeCloudStorageConfig): string {
+  const provider = providerKey(config.provider);
+  const { webdav, s3, ftp } = config;
+  const fields = provider === 'webdav'
+    ? [webdav?.endpoint?.trim().replace(/\/+$/, ''), webdav?.username?.trim()]
+    : provider === 's3'
+      ? [s3?.endpoint?.trim().replace(/\/+$/, ''), s3?.bucket?.trim(), s3?.accessKeyId?.trim(),
+          s3?.region?.trim() || null, s3?.pathStyle ?? false]
+      : [ftp?.host?.trim(), ftp?.port ?? 21, ftp?.username?.trim(), ftp?.useTls ?? false];
+  return JSON.stringify([provider, configRoot(config), ...fields]);
 }
 
 export { isLoopbackHost };

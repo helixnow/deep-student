@@ -113,7 +113,51 @@ const menu = () => document.querySelector('[role="menu"].crepe-block-menu');
 const highlights = () => Array.from(document.querySelectorAll<HTMLElement>('[data-block-menu-target-pos]'));
 const action = (name: string) => document.querySelector<HTMLButtonElement>(`[data-block-command="${name}"]`)!;
 
+const group = (id: string) => menu()!.querySelector<HTMLElement>(`[data-block-group="block:${id}"]`)!;
+const openFormats = () => fireEvent.keyDown(group('turn-into'), { key: 'ArrowRight' });
+
 describe('CrepeEditor desktop block menu host wiring', () => {
+  it('marks the captured format and navigates only enabled actions without editing', async () => {
+    const { openHandle, dispatch } = await mountHost();
+    openHandle(true);
+    expect(menu()!.querySelectorAll('[role="menuitem"]')).toHaveLength(6);
+    openFormats();
+    expect(action('bullet-list')).toHaveAttribute('aria-current', 'true');
+    expect(action('bullet-list')).toBeDisabled();
+    fireEvent.keyDown(action('heading-1'), { key: 'ArrowLeft' });
+    expect(group('turn-into')).toHaveFocus();
+    const enabled = Array.from(menu()!.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)'));
+    fireEvent.keyDown(window, { key: 'End' });
+    expect(enabled.at(-1)).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(enabled[0]).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(menu()).toBeNull();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the keyboard command when scrolling moves a different row under the stationary mouse', async () => {
+    const { openHandle, dispatch } = await mountHost();
+    openHandle(true);
+    fireEvent.mouseMove(action('duplicate'));
+    expect(action('duplicate')).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'End' });
+    expect(group('layout')).toHaveFocus();
+    fireEvent.mouseOver(action('delete'));
+    expect(group('layout')).toHaveFocus();
+    expect(group('layout')).toHaveAttribute('data-active', 'true');
+    fireEvent.mouseMove(action('delete'));
+    expect(action('delete')).toHaveFocus();
+    openFormats();
+    fireEvent.mouseMove(action('heading-3'));
+    expect(action('heading-3')).toHaveFocus();
+    fireEvent.mouseOver(action('ordered-list'));
+    expect(action('heading-3')).toHaveFocus();
+    fireEvent.mouseMove(action('ordered-list'));
+    expect(action('ordered-list')).toHaveFocus();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it.each(['duplicate', 'delete', 'heading-2'])('handle %s targets the nested list item and highlights that exact unit', async (command) => {
     const { view, handle, dispatch, openHandle } = await mountHost();
     const expected = resolveBlockHandleTarget(view, handle)!;
@@ -124,6 +168,7 @@ describe('CrepeEditor desktop block menu host wiring', () => {
     expect(highlights()[0].style.background).toContain('var(--primary)');
     expect(highlights()[0].style.pointerEvents).toBe('none');
     expect(dispatch).not.toHaveBeenCalled();
+    if (command === 'heading-2') openFormats();
     fireEvent.click(action(command));
     expect(menu()).toBeNull();
     expect(highlights()).toHaveLength(0);

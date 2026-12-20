@@ -11,6 +11,7 @@ import type { SettingsSection } from '@/ui-kernel/contracts/settings';
 import { resolveSettingsBreadcrumbLabel } from '@/ui-kernel/settingsBreadcrumb';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
 import type { AppWindowProps } from '../../core/types';
+import { setWindowDirty } from '../../core/windowCloseGuard';
 import { useWindowStore } from '../../core/windowStore';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -19,8 +20,8 @@ import { WbSysFade, WorkbenchSidebarLayout, WbSysSkeleton } from './SystemWindow
 import { useWbSysSize } from './useWbSysSize';
 import './SettingsAppWindow.css';
 
-const Settings = React.lazy(() =>
-  import('@/features/settings/components/Settings').then((m) => ({ default: m.Settings })),
+const WorkbenchSettings = React.lazy(() =>
+  import('@/features/settings/components/Settings').then((m) => ({ default: m.WorkbenchSettings })),
 );
 const SettingsShellSidebar = React.lazy(() =>
   import('@/features/settings/components/SettingsShellSidebar').then((m) => ({
@@ -45,6 +46,7 @@ const SettingsAppWindow: React.FC<AppWindowProps> = ({
   const { t } = useTranslation(['workbench', 'settings', 'common']);
   const { ref, sizeClass } = useWbSysSize();
   const sectionEntries = useSlot<SettingsSection>('settings.sections');
+  const updateDraftStatus = React.useCallback((dirty: boolean) => setWindowDirty(windowId, dirty), [windowId]);
   const activeTab = useSettingsShellStore((state) => state.activeTab);
   const activeBreadcrumb = useMemo(
     () => resolveSettingsBreadcrumbLabel(sectionEntries, activeTab, t, { isMobile: false }),
@@ -181,11 +183,14 @@ const SettingsAppWindow: React.FC<AppWindowProps> = ({
           if (!host) return;
           const windowShell = host.closest<HTMLElement>('[data-wb-window]');
           if (windowShell && !windowShell.hasAttribute('data-focused')) return;
+          // The focused shortcut editor owns Escape and combinations like Ctrl+F.
+          // Let its local key handler run before interpreting them as window actions.
+          if (e.target instanceof Element && e.target.closest('[data-shortcut-editor]')) return;
 
           if (e.key === 'Escape' && !e.defaultPrevented && !isComposingKeyEvent(e)) {
             if (isEditableTarget(e.target)) return;
             const openInnerOverlay = host.querySelector(
-              '[data-wb-sys-drawer][data-open="true"], [data-mcp-inline-editor="true"]',
+              '[data-wb-sys-drawer][data-open="true"], [data-mcp-inline-editor="true"], [data-mcp-quick-actions="true"]',
             );
             if (openInnerOverlay) return;
             const openPortalOverlay = document.querySelector(
@@ -234,7 +239,7 @@ const SettingsAppWindow: React.FC<AppWindowProps> = ({
               }
             >
               <div className="absolute inset-0 min-h-0 min-w-0 max-w-full overflow-hidden">
-                <Settings onBack={requestClose} embeddedInWorkbench />
+                <WorkbenchSettings onBack={requestClose} onDraftDirtyChange={updateDraftStatus} />
               </div>
             </WorkbenchSidebarLayout>
           </WbSysFade>

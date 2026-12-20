@@ -176,6 +176,40 @@
   min-width: 0;
 }
 
+/* 格式条用留白分组，避免仅十余个图标之间同时出现五条竖线。 */
+.mm-format-scroller > .w-px {
+  width: 3px;
+  background: transparent;
+}
+
+.mm-format-bar button[aria-pressed='true'] {
+  background: var(--mm-primary-soft);
+  color: var(--mm-primary);
+}
+
+.mm-format-bar button:focus-visible {
+  outline-offset: -2px;
+}
+
+.mm-heading-picker button[aria-pressed] {
+  justify-content: flex-start;
+  gap: 10px;
+  text-align: start;
+}
+
+.mm-heading-picker button[aria-pressed='true'] {
+  color: var(--mm-primary);
+  background: var(--mm-primary-soft);
+}
+
+@media (pointer: coarse) {
+  .mm-format-bar button,
+  .mm-heading-picker button {
+    min-width: var(--touch-target-size, 44px);
+    min-height: var(--touch-target-size, 44px);
+  }
+}
+
 /* 平稳已保存态收起文字仅留圆点提示（悬停/读屏完整），未保存/保存中完整展示 */
 .mm-toolbar-save[data-save-state='saved'] {
   padding-inline: 5px;

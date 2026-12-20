@@ -14,7 +14,7 @@ import { listen } from '@tauri-apps/api/event';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type { ShellRequest } from '../../host/kernel/protocol.ts';
 import { createMobileHttp } from '../../host/platform/http/mobile.ts';
-import { MOBILE_APP_DATA_DIR } from '../../host/platform/storage-mobile/restore-intent.ts';
+import { MOBILE_APP_DATA_DIR, mobileRestoreActivationPath } from '../../host/platform/storage-mobile/restore-intent.ts';
 import { MOBILE_DIAGNOSTICS_PLUGIN_ID } from './diagnostics-id.ts';
 import { HostWorkerSupervisor } from './shell/host-supervisor.ts';
 import { MobileShell } from './shell/mobile-shell.ts';
@@ -32,7 +32,7 @@ import { decodeMobileAudio } from './shell/media-audio.ts';
 import { fetchWithTimeout } from './shell/http-fetch.ts';
 import { androidHttpRequest } from './shell/android-http.ts';
 import { createMobileDialogHandler } from './shell/dialog.ts';
-import { inferMimeType, opfsEnsureDir, opfsReadFile as readSandboxFile, opfsRemove, opfsWriteFile as writeSandboxFile, saveOpfsFileToSystem } from './shell/opfs.ts';
+import { inferMimeType, opfsEnsureDir, opfsExists, opfsReadFile as readSandboxFile, opfsRemove, opfsWriteFile as writeSandboxFile, saveOpfsFileToSystem } from './shell/opfs.ts';
 import mobilePackage from '../package.json';
 
 /**
@@ -182,17 +182,6 @@ async function shellHttpFetch(request: ShellHttpRequest): Promise<ShellHttpRespo
   };
 }
 
-async function opfsReadFile(path: string): Promise<File> {
-  const root = await navigator.storage.getDirectory();
-  const parts = path.split('/').filter(part => part !== '' && part !== '.');
-  const name = parts.pop();
-  if (!name) throw new Error(`invalid OPFS path: ${path}`);
-  let directory = root;
-  for (const part of parts) directory = await directory.getDirectoryHandle(part);
-  const handle = await directory.getFileHandle(decodeURIComponent(name));
-  return handle.getFile();
-}
-
 async function opfsWriteFile(path: string, bytes: Uint8Array, mimeType = 'application/zip'): Promise<void> {
   const root = await navigator.storage.getDirectory();
   const parts = path.split('/').filter(part => part !== '' && part !== '.');
@@ -211,43 +200,12 @@ async function opfsWriteFile(path: string, bytes: Uint8Array, mimeType = 'applic
 
 /** 把 OPFS 文件交给系统。Android 走原生文件选择器，其余平台使用 Web API。 */
 async function saveDocumentToSystem(path: string, fileName: string, mimeType: string): Promise<{ method: string } | null> {
-  const file = await opfsReadFile(path);
-  if (isNativeAndroid()) return saveAndroidDocument(file, fileName, mimeType);
-  const shareFile = new File([file], fileName, { type: mimeType });
-  const navigatorWithShare = navigator as Navigator & {
-    canShare?(data?: ShareData): boolean;
-    share?(data?: ShareData): Promise<void>;
-  };
-  if (navigatorWithShare.canShare?.({ files: [shareFile] }) === true && typeof navigatorWithShare.share === 'function') {
-    await navigatorWithShare.share({ files: [shareFile], title: fileName });
-    return { method: 'share' };
+  if (isNativeAndroid()) return saveAndroidDocument(await readSandboxFile(path), fileName, mimeType);
+  try { return await saveOpfsFileToSystem(path, fileName, mimeType); }
+  catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return null;
+    throw error;
   }
-  const picker = (window as unknown as {
-    showSaveFilePicker?: (options: {
-      suggestedName?: string;
-      types?: Array<{ description?: string; accept: Record<string, string[]> }>;
-    }) => Promise<{ createWritable(): Promise<{ write(data: Blob): Promise<void>; close(): Promise<void> }> }>;
-  }).showSaveFilePicker;
-  if (typeof picker === 'function') {
-    const handle = await picker.call(window, {
-      suggestedName: fileName,
-      ...(mimeType === 'application/zip' ? { types: [{ description: 'Deep Student backup', accept: { [mimeType]: ['.zip'] } }] } : {}),
-    });
-    const writable = await handle.createWritable();
-    await writable.write(shareFile);
-    await writable.close();
-    return { method: 'save-picker' };
-  }
-  const url = URL.createObjectURL(shareFile);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = fileName;
-  anchor.rel = 'noopener';
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  return { method: 'download' };
 }
 
 /**
@@ -472,10 +430,26 @@ let persistentStorageResult: Promise<boolean | null> = Promise.resolve(null);
 
 // bootMobileShell installs the bridge synchronously. serveHostCore queues early
 // commands until storage, migrations and startup recovery have finished.
-globalThis.__dstuMobile = bootMobileShell();
+/** Only a committed cutover leaves this marker. Check it before the worker can consume
+ * it or the React store can hydrate a previous installation's automatic upload consent. */
+async function pauseAutoSyncOnActivation(): Promise<void> {
+  if (!await opfsExists(mobileRestoreActivationPath(MOBILE_APP_DATA_DIR))) return;
+  const key = 'dstu-auto-sync';
+  const raw = localStorage.getItem(key);
+  if (!raw) return;
+  let intervalPreset: unknown;
+  try { intervalPreset = JSON.parse(raw)?.state?.intervalPreset; }
+  catch { /* boundary-allow empty-catch: corrupt schedule has no interval to preserve */ }
+  localStorage.setItem(key, JSON.stringify({
+    version: 2, state: { enabled: false, intervalPreset, lastOutcome: null, lastRunAtMs: null },
+  }));
+}
+
+const activationChecked = pauseAutoSyncOnActivation();
+globalThis.__dstuMobile = activationChecked.then(bootMobileShell);
 if (import.meta.env.MODE === 'app' && shouldMountApp({ mode: import.meta.env.MODE, search: location.search, hasRoot: document.getElementById('root') !== null })) {
-  const theme = restoreAndroidTheme();
-  Promise.all([globalThis.__dstuMobile, theme, import('virtual:dstu-app-entry')])
+  const theme = activationChecked.then(() => restoreAndroidTheme());
+  Promise.all([globalThis.__dstuMobile, theme, activationChecked.then(() => import('virtual:dstu-app-entry'))])
     .then(([, , app]) => {
       if (isNativeAndroid()) app.mountIncomingShares();
       void persistentStorageResult.then((granted) => {

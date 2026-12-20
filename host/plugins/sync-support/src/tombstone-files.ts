@@ -88,6 +88,7 @@ export async function applyBlobTombstones(
   deleteCloud: boolean,
   logger: TombstoneLogger,
   files: TombstoneLocalFiles,
+  removeLocal?: (path: string) => Promise<void>,
 ): Promise<string[]> {
   const affected: string[] = [];
   interface Plan { hash: string; entry: BlobTombstoneEntry; localPath: string | null }
@@ -110,7 +111,8 @@ export async function applyBlobTombstones(
     }
     if (localPath !== null && await files.exists(localPath)) {
       try {
-        await files.remove(localPath);
+        if (removeLocal) await removeLocal(localPath);
+        else await files.remove(localPath);
       } catch (error) {
         ioError(error);
       }

@@ -52,6 +52,7 @@ import {
   listDeletedTranslationsWithConn,
   listEssaySessionsWithConn,
   listExamsWithConn,
+  listFavoriteItemsWithConn,
   listFilesByTypeWithConn,
   listMindmapsWithConn,
   listNotesWithConn,
@@ -86,7 +87,7 @@ function compareRustStrings(left: string, right: string): number {
   return compareUtf8(left, right);
 }
 
-function isFavoriteMetadata(node: DstuNode): boolean {
+export function isFavoriteMetadata(node: DstuNode): boolean {
   if (node.metadata === null || typeof node.metadata !== 'object') return false;
   const metadata = node.metadata as Record<string, unknown>;
   return metadata.isFavorite === true || metadata.favorite === true || metadata.is_favorite === true;
@@ -128,7 +129,7 @@ function itemTypeToNodeType(itemType: string): DstuNodeType | undefined {
 function fetchResourceAsDstuNode(
   deps: DstuListDeps,
   conn: ReturnType<VfsDatabase['getConnSafe']>,
-  item: VfsFolderItem,
+  item: Pick<VfsFolderItem, 'itemId' | 'itemType'>,
 ): DstuNode | undefined {
   switch (item.itemType) {
     case 'note': {
@@ -280,10 +281,6 @@ export function listResourcesByTypeWithFolderPath(
   }
 }
 
-const FAVORITE_TYPES: readonly DstuNodeType[] = [
-  'note', 'textbook', 'exam', 'translation', 'essay', 'image', 'file', 'mindmap',
-];
-
 function listRoot(deps: DstuListDeps, options: DstuListOptions): DstuNode[] {
   const conn = deps.database.getConnSafe();
   const results: DstuNode[] = [];
@@ -342,14 +339,7 @@ function fetchMountedResourceAsDstuNode(
       return textbookToDstuNode(textbook);
     }
     default:
-      return fetchResourceAsDstuNode(deps, conn, {
-        id: mount.id,
-        folderId: mount.targetFolderId,
-        itemType: mount.itemType,
-        itemId: mount.itemId,
-        sortOrder: 0,
-        createdAt: 0,
-      });
+      return fetchResourceAsDstuNode(deps, conn, mount);
   }
 }
 
@@ -460,14 +450,17 @@ export function listCommand(
     const typeFilter = nodeTypeOfFilter(opts.getTypeFilter());
 
     if (opts.isFavorite === true) {
-      let results: DstuNode[] = [];
-      for (const nodeType of FAVORITE_TYPES) {
-        results = results.concat(listResourcesByTypeWithFolderPath(deps, nodeType, opts));
+      const conn = deps.database.getConnSafe();
+      const results: DstuNode[] = [];
+      for (const item of listFavoriteItemsWithConn(conn)) {
+        const node = fetchResourceAsDstuNode(deps, conn, item);
+        if (!node || isMemorySystemHiddenName(node.name) || !isFavoriteMetadata(node)) continue;
+        if (typeFilter && node.type !== typeFilter) continue;
+        node.path = getResourcePathWithConn(conn, item.itemId);
+        results.push(node);
       }
-      results = results.filter(isFavoriteMetadata);
-      results = results.filter(node => !isMemorySystemHiddenName(node.name));
       sortNodes(results, opts.sortBy ?? undefined, opts.sortOrder ?? undefined);
-      return results;
+      return paginate(results, opts.limit ?? results.length, opts.getOffset());
     }
 
     if (typeFilter !== undefined && (isRoot || opts.folderId === undefined)) {

@@ -15,15 +15,16 @@ import { sha256Hasher } from './hashing.ts';
 import { once } from 'node:events';
 import { mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from '../../../platform/util/path.ts';
-import { connect as netConnect, type Socket } from 'node:net';
+import { dirname, join } from '../../../platform/util/path.ts';
+import { connect as netConnect, isIP, type Socket } from 'node:net';
 import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 import type { DownloadProgressCallback, FileInfo, FtpConfig, ListOutcome, UploadProgressCallback } from '../api.ts';
 import { CloudStorageError, ioError } from './errors.ts';
-import { parseListEntry, parseMlsxTimestamp } from './ftp-listing.ts';
+import { parseListEntry, parseMlsxTimestamp, type FtpListEntry } from './ftp-listing.ts';
 import { defaultLogSink } from './logging.ts';
 import { chronoAutoSiZ } from './time.ts';
 import { openFile, randomTempName, renameOver, statFile } from './fsutil.ts';
+import { writeAllBytes } from './local-fs.ts';
 import {
   BoundedMemoryBody,
   CloudStorageBase,
@@ -128,6 +129,12 @@ class LineReader {
   }
 }
 
+function secureSocket(socket: Socket, host: string): TLSSocket {
+  // IP literals are valid certificate identities, but are not SNI names.
+  // Pass host for identity verification on both the control and data sockets.
+  return tlsConnect({ socket, host, servername: isIP(host) ? undefined : host, minVersion: 'TLSv1.2' });
+}
+
 class FtpControl {
   private socket: Socket | TLSSocket;
   private readonly reader = new LineReader();
@@ -154,10 +161,10 @@ class FtpControl {
   }
 
   /** ftp.rs:145: AUTH TLS upgrade; the caller re-issues PBSZ/PROT afterwards. */
-  async upgradeTls(servername: string): Promise<void> {
+  async upgradeTls(host: string): Promise<void> {
     const raw = this.socket;
     this.detach(raw);
-    const secure = tlsConnect({ socket: raw, servername, minVersion: 'TLSv1.2' });
+    const secure = secureSocket(raw, host);
     await withTimeout(
       once(secure, 'secureConnect').then(() => undefined),
       FTP_CONNECT_TIMEOUT_MS,
@@ -239,7 +246,7 @@ async function openDataSocket(control: FtpControl, host: string, secure: boolean
   });
   socket.setNoDelay(true);
   if (!secure) return socket;
-  const tlsSocket = tlsConnect({ socket, servername: host, minVersion: 'TLSv1.2' });
+  const tlsSocket = secureSocket(socket, host);
   tlsSocket.on('error', onError);
   await withTimeout(
     once(tlsSocket, 'secureConnect').then(() => undefined),
@@ -287,7 +294,7 @@ export async function streamToFile(
   let downloaded = 0;
   try {
     for await (const chunk of source) {
-      try { await handle.write(chunk); }
+      try { await writeAllBytes(handle, chunk); }
       catch (error) { throw new CloudStorageError('FileSystem', `写入临时下载文件失败：${ioError(error)}`); }
       hasher.update(chunk);
       downloaded += chunk.byteLength;
@@ -433,11 +440,11 @@ class FtpSession {
     const reply = await this.expect(`MDTM ${path}`, [213], reply =>
       new CloudStorageError('FileSystem', `FTP MDTM 失败：Invalid response: [${reply.code}] ${reply.text}`));
     const payload = reply.text.replace(/^\d{3}[ -]/, '');
-    const match = /(\d{14})/.exec(payload);
+    const match = /^(\d{14}(?:\.\d+)?)$/.exec(payload.trim());
     if (match === null) throw new CloudStorageError('FileSystem', `FTP MDTM 失败：无法解析时间（${reply.text}）`);
     // suppaftp MDTM uses NaiveTime::from_hms_opt, unlike MLSD's strptime:
     // its seconds field cannot contain a leap second.
-    const parsed = Number(match[1]!.slice(12)) > 59 ? null : parseMlsxTimestamp(match[1]!);
+    const parsed = Number(match[1]!.slice(12, 14)) > 59 ? null : parseMlsxTimestamp(match[1]!);
     if (parsed === null) throw new CloudStorageError('FileSystem', `FTP MDTM 失败：无法解析时间（${reply.text}）`);
     return parsed;
   }
@@ -668,10 +675,20 @@ export class FtpStorage extends CloudStorageBase {
     source: AsyncIterable<Uint8Array>,
     fileSize: number,
     progress?: UploadProgressCallback | null,
+    beforeRename?: () => Promise<void>,
   ): Promise<void> {
     const tempName = `${finalName}.tmp-${randomHex(16)}`;
-    await client.stor(tempName, source, fileSize, progress);
     try {
+      await client.stor(tempName, source, fileSize, progress);
+      // SIZE before RNTO. A server can return 226 for a short STOR. Checking
+      // only after RNTO would already have destroyed the previous version.
+      const stored = await client.sizeOrMissing(tempName);
+      if (stored === null || stored !== fileSize) {
+        throw new CloudStorageError('Validation', stored === null
+          ? '云端对象上传后不存在，已保留原版本'
+          : `云端对象上传后大小不一致：本地 ${fileSize} 字节，远端 ${stored} 字节，已保留原版本`);
+      }
+      await beforeRename?.();
       await client.rename(tempName, finalName);
     } catch (error) {
       await client.rm(tempName).catch(() => undefined);
@@ -679,13 +696,15 @@ export class FtpStorage extends CloudStorageBase {
     }
   }
 
-  override async checkConnection(): Promise<void> {
+  override async checkConnection(mode?: 'read-only'): Promise<void> {
     await this.withRetry(async () => {
       const client = await this.createClient();
       try {
         await client.cwd('/');
-        await this.ensureDirectory(client, this.root);
+        if (mode !== 'read-only') await this.ensureDirectory(client, this.root);
         await client.cwd(absolutePath(this.root));
+        // CWD permission can be granted without permission to list the root.
+        await this.readDirectory(client, absolutePath(this.root));
       } finally {
         await client.quit();
       }
@@ -693,25 +712,41 @@ export class FtpStorage extends CloudStorageBase {
   }
 
   override async put(key: string, data: Uint8Array): Promise<void> {
-    await this.withRetry(async () => {
-      const client = await this.createClient();
-      try {
-        await client.cwd('/');
-        await this.ensureDirectory(client, this.root);
-        await client.cwd(absolutePath(this.root));
+    await this.withRetry(() => this.putBytes(key, data));
+  }
 
-        const [parentPath, filename] = splitParentFilename(key);
-        if (parentPath) {
-          const fullParent = this.remotePath(parentPath);
-          await this.ensureDirectory(client, fullParent);
-          await client.cwd(absolutePath(fullParent));
-        }
-
-        await this.uploadReaderAtomic(client, filename, bufferSource(data), data.byteLength, null);
-      } finally {
-        await client.quit();
-      }
+  /** Recheck the target after STOR and SIZE, immediately before RNFR/RNTO.
+   * FTP has no atomic conditional rename. Never replay an unacknowledged
+   * guarded rename, which might already have committed. */
+  async putWithFinalCheck(
+    key: string, data: Uint8Array, maxBytes: number, check: (current: Uint8Array | null) => Promise<void>,
+  ): Promise<void> {
+    await this.putBytes(key, data, async (client, filename) => {
+      await check(await this.readBoundedHere(client, filename, key, maxBytes));
     });
+  }
+
+  private async putBytes(
+    key: string, data: Uint8Array, beforeRename?: (client: FtpSession, filename: string) => Promise<void>,
+  ): Promise<void> {
+    const client = await this.createClient();
+    try {
+      await client.cwd('/');
+      await this.ensureDirectory(client, this.root);
+      await client.cwd(absolutePath(this.root));
+
+      const [parentPath, filename] = splitParentFilename(key);
+      if (parentPath) {
+        const fullParent = this.remotePath(parentPath);
+        await this.ensureDirectory(client, fullParent);
+        await client.cwd(absolutePath(fullParent));
+      }
+
+      await this.uploadReaderAtomic(client, filename, bufferSource(data), data.byteLength, null,
+        beforeRename && (() => beforeRename(client, filename)));
+    } finally {
+      await client.quit();
+    }
   }
 
   override async get(key: string): Promise<Uint8Array | null> {
@@ -745,51 +780,84 @@ export class FtpStorage extends CloudStorageBase {
           throw error;
         }
 
-        const size = await client.sizeOrMissing(filename);
-        if (size === null) return null;
-
-        // The declared length is rejected before RETR: no data bytes are read.
-        ensureDeclaredLenWithinBudget('FTP', key, size, maxBytes);
-
-        if (size === 0) {
-          try {
-            await client.mdtm(filename);
-          } catch (error) {
-            if (isNotFoundError(error, { explicitOnly: true })) return null;
-            throw error;
-          }
-        }
-
-        const tempPath = join(tmpdir(), `ftp-get-${randomHex(8)}`);
-        let retrieval: Retrieval;
-        try {
-          retrieval = await client.retr(filename);
-        } catch (error) {
-          // The object can disappear after SIZE. A generic RETR refusal can
-          // also mean it exists but is unreadable, so require explicit absence.
-          if (isNotFoundError(error, { explicitOnly: true })) return null;
-          throw error;
-        }
-        try {
-          const checksum = await streamToFile(retrieval.stream, tempPath, size, null);
-          await retrieval.finalize();
-          void checksum;
-          const data = await readFile(tempPath).catch(error => {
-            throw new CloudStorageError('FileSystem', `读取临时文件失败：${ioError(error)}`);
-          });
-          ensureMemoryGetMatchesDeclaredLen('FTP', key, data.byteLength, size);
-          return new Uint8Array(data);
-        } finally {
-          await unlink(tempPath).catch(() => undefined);
-        }
+        return await this.readBoundedHere(client, filename, key, maxBytes);
       } finally {
         await client.quit();
       }
     });
   }
 
+  private async readBoundedHere(
+    client: FtpSession, filename: string, key: string, maxBytes: number,
+  ): Promise<Uint8Array | null> {
+    const size = await client.sizeOrMissing(filename);
+    if (size === null) return null;
+
+    // The declared length is rejected before RETR: no data bytes are read.
+    ensureDeclaredLenWithinBudget('FTP', key, size, maxBytes);
+
+    if (size === 0) {
+      try {
+        await client.mdtm(filename);
+      } catch (error) {
+        if (isNotFoundError(error, { explicitOnly: true })) return null;
+        throw error;
+      }
+    }
+
+    const tempPath = join(tmpdir(), `ftp-get-${randomHex(8)}`);
+    let retrieval: Retrieval;
+    try {
+      retrieval = await client.retr(filename);
+    } catch (error) {
+      // The object can disappear after SIZE. A generic RETR refusal can
+      // also mean it exists but is unreadable, so require explicit absence.
+      if (isNotFoundError(error, { explicitOnly: true })) return null;
+      throw error;
+    }
+    try {
+      const checksum = await streamToFile(retrieval.stream, tempPath, size, null);
+      await retrieval.finalize();
+      void checksum;
+      const data = await readFile(tempPath).catch(error => {
+        throw new CloudStorageError('FileSystem', `读取临时文件失败：${ioError(error)}`);
+      });
+      ensureMemoryGetMatchesDeclaredLen('FTP', key, data.byteLength, size);
+      return new Uint8Array(data);
+    } finally {
+      await unlink(tempPath).catch(() => undefined);
+    }
+  }
+
   override async list(prefix: string): Promise<FileInfo[]> {
     return (await this.listOutcome(prefix)).files;
+  }
+
+  private async readDirectory(client: FtpSession, directory: string): Promise<FtpListEntry[]> {
+    let rawEntries: string[];
+    try {
+      rawEntries = await client.mlsd(directory);
+    } catch (error) {
+      if (error instanceof CloudStorageError && error.value.error_type === 'Network') throw error;
+      if (isNotFoundError(error, { explicitOnly: true })) throw error;
+      rawEntries = await client.list(directory);
+    }
+    const entries: FtpListEntry[] = [];
+    for (const raw of rawEntries) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (/^total \d+$/.test(trimmed)) continue;
+      const entry = parseListEntry(raw);
+      if (entry === null) {
+        throw new CloudStorageError('Network', 'FTP 列表包含无法解析的条目，已拒绝把不完整结果当作成功');
+      }
+      if (entry.name === '.' || entry.name === '..') continue;
+      if (!entry.name || /[\0\r\n/\\]/.test(entry.name)) {
+        throw new CloudStorageError('Network', 'FTP 列表包含无效的文件名，不能安全地递归列举');
+      }
+      entries.push(entry);
+    }
+    return entries;
   }
 
   override async listOutcome(prefix: string): Promise<ListOutcome> {
@@ -816,29 +884,15 @@ export class FtpStorage extends CloudStorageBase {
           const fullDir = joinPaths(this.root, relativeDir);
           const fullDirAbs = absolutePath(fullDir);
 
-          let rawEntries: string[];
+          let entries: FtpListEntry[];
           try {
-            rawEntries = await client.mlsd(fullDirAbs);
-          } catch (mlsdError) {
-            if (mlsdError instanceof CloudStorageError && mlsdError.value.error_type === 'Network') throw mlsdError;
-            if (isNotFoundError(mlsdError, { explicitOnly: true })) continue;
-            try {
-              rawEntries = await client.list(fullDirAbs);
-            } catch (listError) {
-              if (isNotFoundError(listError, { explicitOnly: true })) continue;
-              throw listError;
-            }
+            entries = await this.readDirectory(client, fullDirAbs);
+          } catch (error) {
+            if (isNotFoundError(error, { explicitOnly: true })) continue;
+            throw error;
           }
 
-          for (const raw of rawEntries) {
-            const trimmed = raw.trim();
-            if (!trimmed) continue;
-            if (/^total \d+$/.test(trimmed)) continue;
-            const entry = parseListEntry(raw);
-            if (entry === null) {
-              throw new CloudStorageError('Network', `FTP 列表包含无法解析的条目，已拒绝把不完整结果当作成功: ${raw}`);
-            }
-            if (entry.name === '.' || entry.name === '..' || entry.name.startsWith('.')) continue;
+          for (const entry of entries) {
             const key = joinPaths(relativeDir, entry.name);
             if (entry.isDir) dirs.push(key);
             else files.push({ key, size: entry.size, lastModified: chronoAutoSiZ(entry.modified) });
@@ -916,12 +970,11 @@ export class FtpStorage extends CloudStorageBase {
   }
 
   override async putFile(key: string, localPath: string, progress?: UploadProgressCallback | null): Promise<string> {
-    const checksum = await this.withRetry(async () => {
-      let fileSize: number;
-      try { fileSize = (await statFile(localPath)).size; }
-      catch (error) { throw new CloudStorageError('FileSystem', `读取文件元信息失败：${ioError(error)}`); }
-
-      const hash = await this.hashFile(localPath);
+    let fileSize: number;
+    try { fileSize = (await statFile(localPath)).size; }
+    catch (error) { throw new CloudStorageError('FileSystem', `读取文件元信息失败：${ioError(error)}`); }
+    return this.withRetry(async () => {
+      const hasher = sha256Hasher();
       progress?.(0, fileSize);
 
       const client = await this.createClient();
@@ -937,30 +990,19 @@ export class FtpStorage extends CloudStorageBase {
           await client.cwd(absolutePath(fullParent));
         }
 
-        const source = await this.fileSource(localPath);
+        const source = this.fileSource(localPath, hasher);
         await this.uploadReaderAtomic(client, filename, source, fileSize, progress);
       } finally {
         await client.quit();
       }
-      return hash;
+      return hasher.digestHex();
     });
-
-    // STOR success is not enough: SIZE the object outside the retry loop so a
-    // deterministic short write is not repeated three times.
-    const fileSize = (await statFile(localPath)).size;
-    await this.verifyRemoteObjectSize(key, fileSize);
-    return checksum;
   }
 
   override async getFile(key: string, localPath: string, expectedChecksum?: string | null, progress?: DownloadProgressCallback | null): Promise<string> {
     return this.withRetry(async () => {
       const client = await this.createClient();
       try {
-        const info = await this.stat(key);
-        if (info === null) throw new CloudStorageError('NotFound', '云端文件不存在');
-        const totalSize = info.size;
-        progress?.(0, totalSize);
-
         await client.cwd('/');
         await client.cwd(absolutePath(this.root));
 
@@ -975,7 +1017,12 @@ export class FtpStorage extends CloudStorageBase {
           }
         }
 
-        const parentDir = localPath.includes('/') ? localPath.slice(0, localPath.lastIndexOf('/')) : '.';
+        // Use this session for SIZE and RETR: many FTP accounts allow only
+        // one control connection, including during a repository check.
+        const totalSize = await client.sizeOrMissing(filename);
+        if (totalSize === null) throw new CloudStorageError('NotFound', '云端文件不存在');
+        progress?.(0, totalSize);
+        const parentDir = dirname(localPath);
         await mkdir(parentDir, { recursive: true }).catch(error => {
           throw new CloudStorageError('FileSystem', `创建目录失败：${ioError(error)}`);
         });
@@ -1006,42 +1053,22 @@ export class FtpStorage extends CloudStorageBase {
     });
   }
 
-  private async hashFile(path: string): Promise<string> {
+  private async *fileSource(path: string, hasher: ReturnType<typeof sha256Hasher>): AsyncIterable<Uint8Array> {
     const handle = await open(path, 'r').catch(error => {
       throw new CloudStorageError('FileSystem', `打开文件失败：${ioError(error)}`);
     });
-    const hasher = sha256Hasher();
     try {
       const buffer = Buffer.alloc(READ_BLOCK);
       for (;;) {
         const { bytesRead } = await handle.read(buffer, 0, READ_BLOCK, null);
-        if (bytesRead === 0) break;
-        hasher.update(buffer.subarray(0, bytesRead));
+        if (bytesRead === 0) return;
+        const chunk = buffer.subarray(0, bytesRead);
+        hasher.update(chunk);
+        yield chunk;
       }
     } finally {
       await handle.close();
     }
-    return hasher.digestHex();
-  }
-
-  private async fileSource(path: string): Promise<AsyncIterable<Uint8Array>> {
-    const handle = await open(path, 'r').catch(error => {
-      throw new CloudStorageError('FileSystem', `打开文件失败：${ioError(error)}`);
-    });
-    return {
-      async *[Symbol.asyncIterator]() {
-        const buffer = Buffer.alloc(READ_BLOCK);
-        try {
-          for (;;) {
-            const { bytesRead } = await handle.read(buffer, 0, READ_BLOCK, null);
-            if (bytesRead === 0) return;
-            yield buffer.subarray(0, bytesRead);
-          }
-        } finally {
-          await handle.close();
-        }
-      },
-    };
   }
 }
 

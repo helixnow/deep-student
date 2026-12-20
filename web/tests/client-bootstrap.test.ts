@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from 'vitest';
+import { answerDeviceProbe } from './device-probe-fixture.ts';
 import type { BridgeTransport } from '../../electron/preload/bridge.ts';
 import type { InvokeMessage, MainToRenderer } from '../../electron/shell/bridge-messages.ts';
 
@@ -18,7 +19,7 @@ class FakeSocket extends EventTarget {
   readyState = 0;
   sent: Array<string | ArrayBuffer> = [];
   constructor(_url: string) { super(); FakeSocket.instances.push(this); }
-  send(data: string | ArrayBuffer) { this.sent.push(data); }
+  send(data: string | ArrayBuffer) { if (!answerDeviceProbe(this, data)) this.sent.push(data); }
   open() { this.readyState = 1; this.dispatchEvent(new Event('open')); }
   message(message: MainToRenderer) {
     this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
@@ -49,6 +50,15 @@ it('settles/coalesces invokes and preserves subscription identity across reconne
     transport.subscribe((result) => results.push(result));
     socket.open();
     await client.connected;
+
+    // WebviewWindow.getByLabel maps each label before bringing the main
+    // window forward after a quick-assistant navigation.
+    transport.send({ ...read(101, 102, ''), cmd: 'plugin:window|get_all_windows' });
+    await Promise.resolve();
+    expect(results.at(-1)).toMatchObject({
+      type: 'result', callbackId: 101, body: { kind: 'json', data: JSON.stringify(['main']) },
+    });
+    expect(socket.sent).toHaveLength(0);
 
     transport.send(read(1, 2, 'success'));
     transport.send(read(3, 4, 'success'));

@@ -235,6 +235,56 @@ describe('loadEarlierMessages（反向窗口续拉）', () => {
     ).toBe(150);
   });
 
+  it('首屏恢复时即可定位历史，无需等待模型配置或空闲回填', async () => {
+    const { adapter, store, prepends } = createHarness({
+      windowStartOffset: 0, totalCount: 138, initialLoadedCount: 0,
+    });
+    const hydration = deferred<void>();
+    const restored = deferred<void>();
+    store.restoreFromBackend = vi.fn();
+    const internal = adapter as unknown as Record<string, unknown>;
+    internal.reconcileLoadedAnkiBlocks = vi.fn();
+    internal.onDataRestored = () => restored.resolve();
+    internal.hydrateDefaultChatModelIfMissing = () => hydration.promise;
+    invokeMock
+      .mockResolvedValueOnce({ session: { id: SESSION_ID }, ...pageResponse(58, 80, 138) })
+      .mockResolvedValueOnce(pageResponse(0, 58, 138));
+    const loading = adapter.loadSession();
+    await restored.promise;
+    await adapter.loadEarlierMessages();
+    expect(prepends[0].messages).toHaveLength(58);
+    hydration.resolve();
+    await loading;
+    expect(internal.historyWindowStartOffset).toBe(0);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('全局搜索遇到已启动的后台回填时等到消息合并，不重复取页', async () => {
+    let start!: () => void;
+    vi.stubGlobal('requestIdleCallback', (run: () => void) => {
+      start = run;
+      return 1;
+    });
+    vi.stubGlobal('cancelIdleCallback', vi.fn());
+    try {
+      const { adapter, prepends } = createHarness({
+        windowStartOffset: 52, totalCount: 132, initialLoadedCount: 80,
+      });
+      const page = deferred<ReturnType<typeof pageResponse>>();
+      invokeMock.mockReturnValueOnce(page.promise);
+      (adapter as unknown as { scheduleFullHistoryLoad(): void }).scheduleFullHistoryLoad();
+      start();
+      const seenAtReturn = adapter.loadEarlierMessages().then(() => prepends.length);
+      await Promise.resolve();
+      expect(prepends).toHaveLength(0);
+      page.resolve(pageResponse(0, 52, 132));
+      expect(await seenAtReturn).toBe(1);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('取消 pending idle 回填后手动页先提交，再从新窗口恢复自动回填', async () => {
     const idleCallbacks: Array<() => void> = [];
     const cancelIdleCallback = vi.fn();

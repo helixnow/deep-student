@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu/types';
 
@@ -94,6 +94,14 @@ describe('S1-14(a) Resource Library visible upload entries', () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it('expands and focuses the hidden window search field on the search command', async () => {
+    const props = { breadcrumbs: [], onBreadcrumbClick: vi.fn(), searchQuery: '', titlebarMode: 'window' as const };
+    const { rerender } = render(<FinderToolbar {...props} searchExpandSeq={0} onSearchChange={vi.fn()} />);
+    expect(screen.queryByRole('searchbox', { name: '搜索' })).toBeNull();
+    rerender(<FinderToolbar {...props} searchExpandSeq={1} onSearchChange={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole('searchbox', { name: '搜索' })).toHaveFocus());
   });
 
   it('keeps FinderToolbar free of loud primary upload pills while retaining create menu trigger', () => {

@@ -56,6 +56,13 @@ export interface AgentMentionItem extends ModelInfo {
   sessionId?: string;
 }
 
+/** Keep generated template IDs for routing, but show the user's chosen CLI name. */
+export function agentMentionLabel(agent: AgentMentionItem): string {
+  return agent.agentHandle.startsWith('custom:') && agent.name.trim()
+    ? agent.name.trim()
+    : agent.agentHandle;
+}
+
 export interface BrowserTabMentionItem extends ModelInfo {
   mentionKind: 'browser_tab';
   tabId: string;

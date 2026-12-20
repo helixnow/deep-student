@@ -4,7 +4,6 @@ import {
   FileArrowUp,
   FileText,
   MagnifyingGlass,
-  Notebook,
   Robot,
   TreeStructure,
 } from '@phosphor-icons/react';
@@ -50,6 +49,7 @@ export interface WorkspacePaneProps {
   workspaceActive: boolean;
   onActivate: (key: string) => void;
   onTitleChange: (key: string, title: string) => void;
+  mindmapHandles?: Map<string, import('@/features/mindmap/MindMapContentView').MindMapContentViewHandle>;
   onSaveStateChange: (key: string, state: SaveState) => void;
   onCreateNote?: () => void;
   onCreateMindmap?: () => void;
@@ -72,6 +72,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   onActivate,
   onTitleChange,
   onSaveStateChange,
+  mindmapHandles,
   onCreateNote,
   onCreateMindmap,
   onOpenSearch,
@@ -127,57 +128,43 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
       {!active && (
         <div className="nes-empty-pane notes-empty-pane" data-nes-empty-pane>
           <div className="nes-empty-pane__inner ui-zoom-fade-in">
-            <div className="nes-empty-pane__icon" aria-hidden>
-              <Notebook size={48} weight="thin" />
-            </div>
-            <p className="nes-empty-pane__title">
-              {t('workbench:notesWorkspace.empty.paneTitle')}
-            </p>
-            <div className="nes-empty-pane__actions">
-              <DsButton
-                variant="ghost"
-                size="sm"
-                className="nes-action"
-                onClick={() => onCreateNote?.()}
-              >
-                <FileText size={14} aria-hidden />
-                {t('workbench:notesWorkspace.empty.paneNewNote')}
-              </DsButton>
+            <div className="nes-empty-pane__actions" role="group" aria-label={t('workbench:notesWorkspace.empty.paneTitle')}>
+              {onCreateNote && (
+                <DsButton variant="ghost" size="sm" className="nes-launch-row" onClick={onCreateNote}>
+                  <FileText size={17} aria-hidden />
+                  {t('workbench:notesWorkspace.empty.paneNewNote')}
+                  <kbd aria-hidden>{modKey}N</kbd>
+                </DsButton>
+              )}
               {onCreateMindmap && (
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  className="nes-action nes-action--ghost"
-                  onClick={() => onCreateMindmap()}
-                >
-                  <TreeStructure size={14} aria-hidden />
+                <DsButton variant="ghost" size="sm" className="nes-launch-row" onClick={onCreateMindmap}>
+                  <TreeStructure size={17} aria-hidden />
                   {t('notes:workspace.emptyNewMindmap')}
                 </DsButton>
               )}
-              <DsButton
-                variant="ghost"
-                size="sm"
-                className="nes-action nes-action--ghost"
-                onClick={() => onOpenSearch?.()}
-              >
-                <MagnifyingGlass size={14} aria-hidden />
-                {t('workbench:notesWorkspace.empty.paneOpenSearch')}
-              </DsButton>
-              <DsButton variant="ghost" size="sm" className="nes-action nes-action--ghost" onClick={onImport}>
-                <FileArrowUp size={14} aria-hidden />
-                {t('workbench:notesWorkspace.empty.paneImport', 'Import notes')}
-              </DsButton>
-              <DsButton variant="ghost" size="sm" className="nes-action nes-action--ghost" onClick={onAskAgent}>
-                <Robot size={14} aria-hidden />
-                {t('workbench:notesWorkspace.empty.paneAskAgent', 'Ask Agent')}
-              </DsButton>
+              {onOpenSearch && (
+                <DsButton variant="ghost" size="sm" className="nes-launch-row" onClick={onOpenSearch}>
+                  <MagnifyingGlass size={17} aria-hidden />
+                  {t('workbench:notesWorkspace.empty.paneOpenSearch')}
+                  <kbd aria-hidden>{modKey}P</kbd>
+                </DsButton>
+              )}
+              {onImport && (
+                <DsButton variant="ghost" size="sm" className="nes-launch-row" onClick={onImport}>
+                  <FileArrowUp size={17} aria-hidden />
+                  {t('workbench:notesWorkspace.empty.paneImport', 'Import notes')}
+                </DsButton>
+              )}
+              {onAskAgent && (
+                <DsButton variant="ghost" size="sm" className="nes-launch-row" onClick={onAskAgent}>
+                  <Robot size={17} aria-hidden />
+                  {t('workbench:notesWorkspace.empty.paneAskAgent', 'Ask Agent')}
+                </DsButton>
+              )}
             </div>
             {recentResources && recentResources.length > 0 && onOpenRecent && (
-              <div
-                className="flex w-full max-w-xs flex-col gap-1 border-t border-border/50 pt-3 text-left"
-                data-testid="notes-empty-recents"
-              >
-                <p className="px-2 text-2xs font-medium text-muted-foreground/70">
+              <div className="nes-recents" data-testid="notes-empty-recents">
+                <p className="px-2 pb-1 text-xs font-medium text-muted-foreground">
                   {t('notes:workspace.recentSectionTitle')}
                 </p>
                 {recentResources.map((node) => (
@@ -186,35 +173,15 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
                     variant="ghost"
                     size="sm"
                     title={node.name}
-                    className="h-7 w-full min-w-0 justify-start gap-2 px-2 text-xs text-muted-foreground hover:text-foreground transition-colors duration-150 motion-reduce:transition-none"
+                    className="nes-launch-row"
                     onClick={() => onOpenRecent(node)}
                   >
-                    <ResourceGlyph type={node.type === 'mindmap' ? 'mindmap' : 'note'} id={node.id} size={14} />
-                    <span className="min-w-0 truncate">
-                      {t('notes:workspace.resumeItem', { title: node.name })}
-                    </span>
+                    <ResourceGlyph type={node.type === 'mindmap' ? 'mindmap' : 'note'} id={node.id} size={17} />
+                    <span className="min-w-0 truncate">{node.name}</span>
                   </DsButton>
                 ))}
               </div>
             )}
-            <ul className="nes-empty-pane__hints">
-              <li className="nes-empty-pane__hint">
-                <kbd className="nes-kbd">{modKey}P</kbd>
-                <span>{t('notes:workspace.hintQuickSwitch')}</span>
-              </li>
-              <li className="nes-empty-pane__hint">
-                <kbd className="nes-kbd">{modKey}O</kbd>
-                <span>{t('workbench:notesWorkspace.empty.hintQuickOpen')}</span>
-              </li>
-              <li className="nes-empty-pane__hint">
-                <kbd className="nes-kbd">{modKey}N</kbd>
-                <span>{t('workbench:notesWorkspace.empty.hintNewNote')}</span>
-              </li>
-              <li className="nes-empty-pane__hint">
-                <kbd className="nes-kbd">{modKey}\</kbd>
-                <span>{t('notes:workspace.hintToggleSidebar')}</span>
-              </li>
-            </ul>
           </div>
         </div>
       )}
@@ -248,6 +215,10 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
               ) : (
                 <React.Suspense fallback={<MindMapPaneFallback />}>
                   <MindMapContentView
+                    ref={(handle) => {
+                      if (handle) mindmapHandles?.set(tab.key, handle);
+                      else mindmapHandles?.delete(tab.key);
+                    }}
                     resourceId={tab.id}
                     storeInstanceId={`${windowId}:${tab.key}`}
                     isActive={workspaceActive && visible}

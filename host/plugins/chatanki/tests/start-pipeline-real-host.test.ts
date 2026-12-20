@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import native from '../../../platform/native/index.ts';
 import { createSettingsStore } from '../../../platform/settings/index.ts';
@@ -15,7 +15,8 @@ import chat from '../../chat/index.ts';
 import type { ApiConfig, LLMManager, LlmStreamingService } from '../../llm/api.ts';
 import review from '../../review/index.ts';
 import chatanki from '../index.ts';
-import type { AnkiCard, DocumentTask, ToolExecutionContext, ToolResultInfo } from '../api.ts';
+import type { AnkiCard, CustomAnkiTemplate, DocumentTask, ToolExecutionContext, ToolResultInfo } from '../api.ts';
+import { ensureFieldExtractionRules, normalizeTemplateFields } from '../src/template-fields.ts';
 import type { ChatAnkiPipelineRegistry } from '../src/pipeline-registry.ts';
 
 const SESSION = 'sess_start_pipeline';
@@ -30,7 +31,7 @@ interface AnkiSurface {
   pipeline: Record<string, unknown>;
   documents: { getTasksForDocument(id: string): DocumentTask[] };
   cards: { getCardsForDocument(id: string): AnkiCard[] };
-  templates: { importBuiltinTemplatesIfEmpty(): void };
+  templates: { list(): CustomAnkiTemplate[] };
 }
 
 interface ChatAnkiSurface {
@@ -68,9 +69,10 @@ let streamHandler: StreamHandler = async () => ({ content: '', aborted: false })
 const streamLabels: string[] = [];
 let streamPrompts: string[] = [];
 
+let configured = true;
 const llm = {
-  async getApiConfigs() { return [apiConfig()]; },
-  async getModelAssignments() { return { anki_card_model_config_id: 'cfg' }; },
+  async getApiConfigs() { return configured ? [apiConfig()] : []; },
+  async getModelAssignments() { return { anki_card_model_config_id: configured ? 'cfg' : null }; },
   async getModel2Config() { return apiConfig(); },
   async decryptApiKey(key: string) { return key; },
 } as unknown as LLMManager;
@@ -127,7 +129,7 @@ beforeAll(async () => {
       agentApproval: { clearSessionRemembered() {}, rejectAllPending: () => 0 },
     },
   });
-  ankiSurface().templates.importBuiltinTemplatesIfEmpty();
+  expect(ankiSurface().templates.list()).toEqual([]);
   const db = storage.database('chat_v2');
   db.run(`INSERT INTO chat_v2_sessions (id, mode, persist_status, created_at, updated_at)
     VALUES (?1, 'chat', 'active', '2026-11-07T00:00:00+00:00', '2026-11-07T00:00:00+00:00')`, [SESSION]);
@@ -150,6 +152,7 @@ let onChunk: ChunkHook = () => undefined;
 let warns: string[] = [];
 
 beforeEach(() => {
+  configured = true;
   streamHandler = async () => ({ content: '', aborted: false });
   streamLabels.length = 0;
   streamPrompts = [];
@@ -239,15 +242,13 @@ it('front-half failures return failure results and persist no block', async () =
   expect((await start({ goal: ' ', content: 'x' })).error).toBe('goal is required');
   expect((await start({ goal: 'g', content: 'x', outputProtocol: 'XML' })).error)
     .toBe("invalid outputProtocol 'xml': expected auto | delimiter | json_object | json_schema");
-  expect((await start({ goal: 'g', content: 'x', templateMode: 'single', templateId: 'missing-tpl' })).error)
-    .toBe('指定模板不存在: missing-tpl');
   expect(events).toEqual([['tool_error', 'Invalid chatanki_start arguments: missing field `goal`']]);
   expect(storage.database('chat_v2').pluck<number>("SELECT COUNT(*) FROM chat_v2_blocks WHERE block_type = 'anki_cards'"))
     .toBe(before);
   expect(streamLabels).toEqual([]);
 });
 
-it('started: block row before return, guard live while the model streams, terminal success with the generated cards', async () => {
+it('first start without opening the picker: persists the block before streaming, then both generated cards', async () => {
   let release: () => void = () => undefined;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   streamHandler = async (_cancel, onDelta) => {
@@ -257,7 +258,10 @@ it('started: block row before return, guard live while the model streams, termin
   };
   onChunk = (update) => { if (streamingCount(update) === 1) release(); };
   const events: Event[] = [];
-  const result = await start({ goal: '细胞呼吸', content: '线粒体是细胞的能量工厂。', deckName: '生物', maxCards: 250 }, events);
+  const result = await start({
+    goal: '细胞呼吸', content: '线粒体是细胞的能量工厂。', deckName: '生物', maxCards: 250,
+    templateId: 'design-footnote',
+  }, events);
   expect(result.success).toBe(true);
   const out = result.output as Record<string, unknown>;
   const blockId = out.ankiBlockId as string;
@@ -325,6 +329,14 @@ it('started: block row before return, guard live while the model streams, termin
   expect(events.at(-2)).toEqual(['event', 'fsrs://changed', {
     source: 'agent', action: 'cards_persisted', entityIds: stored.map((c) => c.id), runId: blockId,
   }]);
+});
+
+it('a genuinely missing template still fails without creating a card block', async () => {
+  const before = messageBlockIds();
+  expect((await start({ goal: 'g', content: 'x', templateMode: 'single', templateId: 'missing-tpl' })).error)
+    .toBe('指定模板不存在: missing-tpl');
+  expect(messageBlockIds()).toEqual(before);
+  expect(streamLabels).toEqual([]);
 });
 
 it('generation start rejected by L16 validation: startFailed terminal block, Failed placeholder task bound to the session', async () => {
@@ -395,4 +407,157 @@ it('unloading chatanki cancels a running pipeline through the non-destructive pa
   expect(output(blockRow(blockId))).toMatchObject({ status: 'cancelled' });
   expect(service.pipelines.isActive(blockId)).toBe(false);
   await host.install(chatanki);
+});
+
+const sourceRef = {
+  kind: 'resource', id: 'file-biology', title: '植物生理.pdf', page: 7,
+  quote: '光反应在叶绿体的类囊体薄膜上进行。',
+};
+const selectionDeck = '划词制卡::植物生理';
+const selectionContent = '【前文上下文】\n光合作用分为两个阶段。\n\n【选中内容】\n'
+  + sourceRef.quote + '\n\n【后文上下文】\n随后进入碳同化阶段。';
+
+async function startSelection(): Promise<string> {
+  const templates = await host.invoke<CustomAnkiTemplate[]>('get_all_custom_templates', {});
+  const descriptions = templates.map(({ id, name, fields, description, generation_prompt }) => ({
+    id, name, fields: normalizeTemplateFields(fields), description, generation_prompt,
+  }));
+  const fields = Object.fromEntries(descriptions.map(t => [t.id, t.fields]));
+  const rules = Object.fromEntries(templates.map(t => [
+    t.id, ensureFieldExtractionRules(fields[t.id]!, t.field_extraction_rules),
+  ]));
+  const documentId = await host.invoke<string>('start_enhanced_document_processing', {
+    originalDocumentName: selectionDeck, documentContent: selectionContent,
+    options: {
+      deck_name: selectionDeck, source_ref: sourceRef, note_type: 'Basic', enable_images: true,
+      max_cards_per_mistake: 5, max_cards_total: 5, segment_overlap_size: 200, fsrs_feedback: false,
+      template_ids: templates.map(t => t.id), template_id: templates[0]!.id, template_descriptions: descriptions,
+      template_fields_by_id: fields, field_extraction_rules_by_id: rules, enable_llm_boundary_detection: true,
+      custom_requirements: '优先覆盖选中内容中的关键概念与事实。',
+    },
+  });
+  await host.invoke('set_document_session_source', { documentId, sessionId: SESSION });
+  await vi.waitFor(() => {
+    expect(host.eventsNamed('anki_generation_event')).toContainEqual({
+      DocumentProcessingCompleted: { document_id: documentId },
+    });
+  });
+  return documentId;
+}
+
+it.each(['chatanki', 'selection'])('%s cards keep their source through review and export', async (entry) => {
+  const selection = entry === 'selection';
+  const deckName = selection ? selectionDeck : '生物::光合作用';
+  const question = selection ? '光反应发生在哪里？' : '光反应产生哪两种供碳同化使用的物质？';
+  const answer = selection ? '叶绿体的类囊体薄膜上。' : 'ATP 和 NADPH。';
+  const material = '光反应产生的 ATP 和 NADPH 供碳同化使用。';
+  streamHandler = async (_cancel, onDelta) => {
+    const content = JSON.stringify({
+      template_id: selection ? 'design-footnote' : undefined,
+      Question: question, Answer: answer, Source: '植物生理 第 7 页', tags: ['生物', '光合作用'],
+    });
+    onDelta?.(content);
+    return { content, aborted: false };
+  };
+  let documentId: string;
+  if (selection) {
+    documentId = await startSelection();
+  } else {
+    const result = await start({ goal: '光合作用', content: material, deckName, maxCards: 5 });
+    const block = result.output as { ankiBlockId: string; documentId: string };
+    documentId = block.documentId;
+    await tools().backgroundSettled();
+    expect(output(blockRow(block.ankiBlockId))).toMatchObject({
+      documentId, status: 'completed', cards: [{ front: question, back: answer }],
+    });
+  }
+  expect(streamPrompts[0]).toContain(selection ? sourceRef.quote : material);
+  const tasks = ankiSurface().documents.getTasksForDocument(documentId);
+  expect(tasks).toMatchObject([{
+    status: 'Completed', original_document_name: deckName, content_segment: selection ? selectionContent : material,
+  }]);
+  const cards = ankiSurface().cards.getCardsForDocument(documentId);
+  expect(cards).toMatchObject([{
+    front: question, back: answer, template_id: 'design-footnote', is_error_card: false, tags: ['生物', '光合作用'],
+  }]);
+  const lookup = () => host.invoke<{ items: { stateId: string }[] }>('list_anki_library_cards', {
+    request: { search: question },
+  });
+  const { items } = await lookup();
+  expect(items).toMatchObject([{
+    id: cards[0]!.id, sourceSessionId: SESSION, sourceRef: selection ? sourceRef : null, enqueued: true,
+    tags: ['生物', '光合作用'],
+  }]);
+  const { logId } = await host.invoke<{ logId: string }>('fsrs_rate', {
+    cardStateId: items[0]!.stateId, rating: 3, durationMs: 1000, clientOpId: crypto.randomUUID(),
+  });
+  expect((await lookup()).items).toMatchObject([{ latestReview: { logId, rating: 3, undoable: true } }]);
+  const exported = await host.invoke<{ path: string }>('export_multi_template_apkg', {
+    cards, deckName, outputPath: path.join(dir, entry + '-photosynthesis.apkg'),
+  });
+  expect(fs.statSync(exported.path).size).toBeGreaterThan(0);
+  await host.invoke('fsrs_undo_last_review', { expectedLogId: logId, cardStateId: items[0]!.stateId });
+  expect((await lookup()).items).toMatchObject([{ latestReview: null }]);
+});
+
+it('missing model assignment ends both entry points without phantom cards or a pending chat block', async () => {
+  configured = false;
+  const selectionId = await startSelection();
+  const result = await start({ goal: '光合作用', content: sourceRef.quote, deckName: '生物' });
+  const { ankiBlockId, documentId } = result.output as { ankiBlockId: string; documentId: string };
+  await tools().backgroundSettled();
+  expect(streamLabels).toEqual([]);
+  for (const id of [selectionId, documentId]) {
+    expect(ankiSurface().documents.getTasksForDocument(id)).toMatchObject([
+      { status: 'Failed', error_message: expect.stringContaining('未配置') },
+    ]);
+    expect(ankiSurface().cards.getCardsForDocument(id)).toEqual([]);
+  }
+  expect(tools().pipelines.isActive(ankiBlockId)).toBe(false);
+  expect(blockRow(ankiBlockId)?.status).toBe('error');
+  expect(output(blockRow(ankiBlockId))).toMatchObject({ status: 'error', workflowStatus: 'failed' });
+});
+
+it('reports startup failures to tools and keeps saved cards without suggesting a batch retry', async () => {
+  const started = await start({ goal: '分清概率的分母', content: '未标记9330本中漏检20本', deckName: '../质检' });
+  const { ankiBlockId, documentId } = started.output as { ankiBlockId: string; documentId: string };
+  await tools().backgroundSettled();
+  async function call(name: string, args: object) {
+    const result = await tools().execute({ id: name, name: 'builtin-chatanki_' + name, arguments: args }, context([]));
+    expect(result.success).toBe(true);
+    return result.output;
+  }
+  const read = async () => [
+    await call('wait', { documentId, timeoutMs: 100 }),
+    await call('wait', { ankiBlockId, timeoutMs: 100 }),
+    await call('status', { documentId }),
+  ];
+  const detail = expect.stringContaining('failed to start card generation');
+  for (const result of await read()) {
+    expect(result).toMatchObject({
+      workflowStatus: 'failed', deliveryStatus: 'empty', usableCards: 0, shouldRetry: true,
+      error: detail, finalError: detail, issues: [{ severity: 'error', detail, recovered: false }],
+      progress: { counts: { total: 1, failed: 1 } },
+    });
+  }
+  // The persisted card block must keep the original key for localization.
+  expect(blockRow(ankiBlockId)?.error).toBe('blocks.ankiCards.errors.startFailed');
+
+  const cards = [
+    { front: '漏检率的分母？', back: '200' },
+    { front: '未标记书中漏检占比的分母？', back: '9330' },
+  ];
+  expect(await call('add_cards', { documentId, cards })).toMatchObject({ inserted: 2, enqueuedForReview: 2 });
+  const refreshed = await read();
+  for (const result of [...refreshed, output(blockRow(ankiBlockId))]) {
+    expect(result).toMatchObject({
+      workflowStatus: 'completed_with_warnings', generationStatus: 'failed', deliveryStatus: 'ready',
+      availableCards: 2, recoveredCards: 2, shouldRetry: false, error: null, finalError: null,
+      issues: [{ severity: 'warning', recovered: true, retryable: true }],
+      progress: { counts: { total: 1, failed: 1 }, cardsGenerated: 2 },
+    });
+  }
+  expect(blockRow(ankiBlockId)).toMatchObject({ status: 'success', error: null });
+  expect(ankiSurface().cards.getCardsForDocument(documentId)).toHaveLength(2);
+  expect(streamLabels).toEqual([]);
 });

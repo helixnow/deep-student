@@ -369,7 +369,7 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = ({
                 className="flex items-center justify-between gap-2"
               >
                 <dt className="text-muted-foreground">
-                  {t('chatV2:contextUsage.cacheHitRateLabel', '缓存命中率')}
+                  {t('chatV2:tokenUsage.cacheHitRate')}
                 </dt>
                 <dd className="font-mono tabular-nums text-success">
                   {Math.round(cacheHitRate * 100)}%

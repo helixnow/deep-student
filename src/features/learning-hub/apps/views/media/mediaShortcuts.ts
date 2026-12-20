@@ -2,6 +2,9 @@
  * 媒体播放器键盘快捷键的公共判定逻辑
  */
 
+import type { KeyboardEvent } from 'react';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+
 /**
  * 判断快捷键事件目标是否为自带键盘语义的交互控件
  * （按钮的空格/回车、滑杆的方向键应交给控件本身处理，避免双触发）
@@ -34,3 +37,14 @@ export function hasShortcutModifier(event: {
 
 /** 快进/快退步长（秒） */
 export const SKIP_SECONDS = 10;
+
+/** 按钮点击后仍可使用 J/K/L，输入框与弹出菜单保留原生键盘语义。 */
+export function isPlayerInputEvent(event: KeyboardEvent<HTMLElement>): boolean {
+  if (event.defaultPrevented || isComposingKeyEvent(event)) return true;
+  const target = event.target;
+  return target instanceof HTMLElement && (
+    !event.currentTarget.contains(target)
+    || target.isContentEditable
+    || Boolean(target.closest('input, textarea, select, [role="textbox"], [role="menu"]'))
+  );
+}

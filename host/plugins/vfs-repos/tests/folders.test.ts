@@ -238,6 +238,24 @@ describe('folder_repo.rs', { timeout: 120_000 }, () => {
       [note.resourceId, file.resourceId!])).toBe(0);
   });
 
+  it('restores only descendants deleted together, leaving older deletions recoverable separately', () => {
+    const parent = newFolder('父目录');
+    const older = newFolder('已单独删除', parent.id);
+    const current = newFolder('一同删除', parent.id);
+    for (const folder of [parent, older, current]) repo().createFolder(db, folder);
+    const keepTrashed = createNote('旧草稿', 'older', older.id);
+    const restore = createNote('本次草稿', 'current', current.id);
+    repo().deleteFolder(db, older.id);
+    repo().deleteFolder(db, parent.id);
+    repo().restoreFolder(db, parent.id);
+    expect(repo().folderExists(db, current.id)).toBe(true);
+    expect(repo().folderExists(db, older.id)).toBe(false);
+    expect(getLiveNote(keepTrashed.id)).toBeNull();
+    expect(getLiveNote(restore.id)?.title).toBe('本次草稿');
+    repo().restoreFolder(db, older.id);
+    expect(getLiveNote(keepTrashed.id)?.title).toBe('旧草稿');
+  });
+
   it('test_delete_folder_soft_deletes_owned_notes_and_restore_brings_them_back', () => {
     const folder = newFolder('级联软删');
     repo().createFolder(db, folder);

@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createBackupCrypto } from '../../../platform/secrets/backup-crypto.ts';
@@ -38,6 +39,7 @@ async function fixture() {
   } as unknown as AsyncTombstoneWriter;
   const host = await createTestHost({ provide: {
     backup: { hydrateCloudConfig: vi.fn(async () => undefined) }, paths: { deviceId: async () => 'device' },
+    storage: { pathOf: (name: string): string => join(host.ctx.app.dataDir, name + '.db') },
     syncProvider: { createStorage }, secrets: { backup: createBackupCrypto() },
   } }); hosts.push(host);
   const ctx = host.ctx as SyncContext, config = {} as RuntimeCloudStorageConfig;

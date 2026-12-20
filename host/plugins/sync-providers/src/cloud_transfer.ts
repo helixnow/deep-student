@@ -8,7 +8,9 @@
  */
 
 import { dirname, join } from '../../../platform/util/path.ts';
+import { FileError } from '../../../platform/files/api.ts';
 import type { BackupCrypto } from '../../../platform/secrets/api.ts';
+import { BackupCryptoError } from '../../../platform/secrets/dsbk-stream.ts';
 import { CloudStorageError, ioError } from './errors.ts';
 import { fs } from './local-fs.ts';
 import { defaultLogSink, type LogSink } from './logging.ts';
@@ -52,8 +54,8 @@ async function createTempFile(parent: string, prefix: string, suffix: string): P
 
 /**
  * cloud/mod.rs:453-460: create the encrypted temp file before encrypting.
- * Creation failure is `FileSystem`; encryption failure stays `Unknown` (Rust
- * `AppError::internal`). The temp file always lives next to the source ZIP.
+ * Destination I/O failure is `FileSystem`. Preserve the existing `Unknown`
+ * mapping for source and other encryption failures.
  */
 export async function prepareEncryptedUpload(
   backup: BackupCrypto,
@@ -74,6 +76,9 @@ export async function prepareEncryptedUpload(
     await backup.encryptBackupFile(sourcePath, tempPath, password);
   } catch (error) {
     await dispose();
+    if (error instanceof FileError || (error instanceof BackupCryptoError && error.ioOperation === 'write')) {
+      throw new CloudStorageError('FileSystem', `保存加密备份失败: ${error.message}`);
+    }
     throw new CloudStorageError('Unknown', `加密备份失败: ${errorMessage(error)}`);
   }
   return { path: tempPath, dispose };
@@ -116,6 +121,8 @@ export interface DownloadedObjectPolicy {
   cloudMarkerPresent: boolean;
   locallyRememberedEncrypted: boolean;
   plaintextHistoryOptIn: boolean;
+  /** An object recovered without its index must pass full envelope verification. */
+  requireEncryptedEnvelope?: boolean;
   encryptionPassword: string | null;
   log?: LogSink;
 }
@@ -131,6 +138,12 @@ export async function finishDownloadedObject(policy: DownloadedObjectPolicy): Pr
   const isEncrypted = policy.backup.isEncryptedBackup(head);
 
   try {
+    if (policy.requireEncryptedEnvelope && !isEncrypted) {
+      throw new CloudStorageError('Validation',
+        '[E_CLOUD_RECOVERY_UNVERIFIED_PLAINTEXT] 缺少可核对的清单，无法取回未加密的云端文件', {
+          code: 'E_CLOUD_RECOVERY_UNVERIFIED_PLAINTEXT',
+        });
+    }
     ensureDownloadNotDegraded({
       cloudMarkerPresent: policy.cloudMarkerPresent,
       locallyRememberedEncrypted: policy.locallyRememberedEncrypted,
@@ -165,6 +178,9 @@ export async function finishDownloadedObject(policy: DownloadedObjectPolicy): Pr
     await policy.backup.decryptBackupFile(downloadedPath, tempPath, password);
   } catch (error) {
     await fs.rm(tempPath, { force: true }).catch(() => undefined);
+    if (error instanceof FileError || (error instanceof BackupCryptoError && error.ioOperation)) {
+      throw new CloudStorageError('FileSystem', `解密备份时读写文件失败: ${error.message}`);
+    }
     throw new CloudStorageError('Validation', syncE2eeError(SYNC_E2EE_WRONG_PASSWORD_CODE,
       `解密备份失败（密码错或数据损坏）: ${errorMessage(error)}`));
   }

@@ -3,10 +3,12 @@ import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-li
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContextSnapshot } from '../../context/types';
 
-const { getResource, resolveRefs } = vi.hoisted(() => ({
+const { getResource, resolveRefs, invoke } = vi.hoisted(() => ({
   getResource: vi.fn(),
   resolveRefs: vi.fn(),
+  invoke: vi.fn(),
 }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('../../resources', () => ({ resourceStoreApi: { get: getResource } }));
 vi.mock('../../context/vfsRefApi', () => ({ resolveResourceRefsV2: resolveRefs }));
 vi.mock('../../context', () => ({ contextTypeRegistry: { getLabel: () => 'Image' } }));
@@ -54,6 +56,24 @@ beforeEach(() => {
 });
 
 describe('visible image preview loading', () => {
+  it('renders only supported local and inline legacy images without reading external paths', async () => {
+    invoke.mockResolvedValue(`data:image/png;base64,${PNG}`);
+    const attachments = [
+      'images/初一/课件 图.png', `data:image/png;base64,${PNG}`,
+      '/other/images/no.png', 'file:///Users/x.png', 'https://example.org/images/no.png',
+      'images/../not-allowed.png', 'images/other.db', 'images/%2e%2e%2funsafe.png',
+    ].map((previewUrl, index) => ({
+      id: String(index), name: '示例.png', type: 'image' as const, mimeType: 'image/png',
+      size: 1, status: 'ready' as const, previewUrl,
+    }));
+    const { result } = renderHook(() => useImagePreviewsFromRefs(undefined, 8, attachments));
+    await waitFor(() => expect(result.current.imagePreviews).toHaveLength(3));
+    expect(invoke.mock.calls).toEqual([
+      ['get_image_as_base64', { relativePath: `images/${encodeURIComponent('初一')}/${encodeURIComponent('课件 图.png')}` }],
+      ['get_image_as_base64', { relativePath: 'images/%252e%252e%252funsafe.png' }],
+    ]);
+    expect(getResource).not.toHaveBeenCalled();
+  });
   it('loads deferred attachments through the real expand control', async () => {
     render(<AttachmentRow context={snapshot(10)} />);
     await waitFor(() => expect(screen.getAllByRole('img')).toHaveLength(8));

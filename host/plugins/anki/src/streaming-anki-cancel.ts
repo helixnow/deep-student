@@ -7,7 +7,7 @@ import type { AnkiLogger } from './logger.ts';
 
 export interface StreamingAnkiDeps {
   db: DatabaseHandle | SqlExecutor;
-  regex: Pick<NativeRegex, 'compile' | 'isMatch'>;
+  regex: Pick<NativeRegex, 'compile' | 'isMatch'> | null;
   logger: Pick<AnkiLogger, 'debug' | 'info' | 'warn' | 'error'>;
 }
 

@@ -7,17 +7,19 @@ import type { AnkiCard, AnkiLibraryCard } from '@/types';
 import { serializeFlashcardsToCsv } from './csvFlashcards';
 
 const PAGE_SIZE = 200;
-const MAX_CARDS = 20_000;
 
-async function loadWholeLibrary(): Promise<AnkiLibraryCard[]> {
+// 按服务端返回的总数翻页。中途缺页或库发生变化时，不能把部分内容当作全库导出。
+async function loadWholeLibrary(): Promise<AnkiLibraryCard[] | null> {
   const all: AnkiLibraryCard[] = [];
-  for (let page = 1; all.length < MAX_CARDS; page += 1) {
-    const res = await listAnkiLibraryCards({ page, page_size: PAGE_SIZE });
-    const items = (res?.items ?? []) as AnkiLibraryCard[];
+  let expected: number | undefined;
+  for (let page = 1; ; page += 1) {
+    const { items, total } = await listAnkiLibraryCards({ page, page_size: PAGE_SIZE });
+    expected ??= total;
+    if (!Number.isSafeInteger(total) || total !== expected || all.length + items.length > total) return null;
     all.push(...items);
-    if (items.length < PAGE_SIZE || (typeof res?.total === 'number' && all.length >= res.total)) break;
+    if (all.length === total) return all;
+    if (!items.length) return null;
   }
-  return all;
 }
 
 function toExportCard(card: AnkiLibraryCard): AnkiCard {
@@ -32,18 +34,22 @@ function toExportCard(card: AnkiLibraryCard): AnkiCard {
 export type LibraryExportOutcome =
   | { status: 'exported'; count: number; filePath: string; missingMedia: number }
   | { status: 'cancelled' | 'empty' }
-  | { status: 'failed' };
+  | { status: 'failed'; reason?: 'incomplete' | 'no-content'; detail?: string };
 
 export async function exportLibraryApkg(
   selected: AnkiLibraryCard[],
   deckName: string,
 ): Promise<LibraryExportOutcome> {
   const cards = selected.length > 0 ? selected : await loadWholeLibrary();
+  if (!cards) return { status: 'failed', reason: 'incomplete' };
   if (cards.length === 0) return { status: 'empty' };
   const { exportCardsAsApkg } = await import('@/features/chat/anki');
   const result = await exportCardsAsApkg({ cards: cards.map(toExportCard), deckName });
   if (result.cancelled) return { status: 'cancelled' };
-  if (!result.success || !result.filePath) return { status: 'failed' };
+  if (!result.success || !result.filePath) {
+    if (result.skippedErrorCards) return { status: 'failed', reason: 'no-content' };
+    return result.error ? { status: 'failed', detail: result.error } : { status: 'failed' };
+  }
   return {
     status: 'exported',
     count: cards.length - (result.skippedErrorCards ?? 0),
@@ -57,6 +63,7 @@ export async function exportLibraryCsv(
   options: { defaultDeck?: string; fileName?: string; title?: string } = {},
 ): Promise<LibraryExportOutcome> {
   const cards = selected.length > 0 ? selected : await loadWholeLibrary();
+  if (!cards) return { status: 'failed', reason: 'incomplete' };
   if (cards.length === 0) return { status: 'empty' };
   const { fileManager } = await import('@/utils/fileManager');
   const content = serializeFlashcardsToCsv(cards, { defaultDeck: options.defaultDeck });

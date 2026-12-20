@@ -9,6 +9,7 @@ import backup from '../../backup/index.ts';
 import sync from '../index.ts';
 import type { EngineChange } from '../src/change-payload.ts';
 import { createManifest } from '../src/merge.ts';
+import { quarantineChange } from '../repository/quarantine.ts';
 import { createTestHost } from './host-fixture.ts';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -66,6 +67,69 @@ it('import_sync_data injects real mastery, rebuilds committed evidence and retur
   expect(db.pluck('SELECT COUNT(*) FROM __change_log WHERE sync_version = 0')).toBe(0);
   expect(host.events).toEqual([]);
   const permit = host.ctx.backup.tryAcquireOperation('backup'); permit.release();
+});
+
+it('rebuilds after manual, batch and unrelated automatic quarantine replay, including partial retractions', async () => {
+  const projected: number[] = [];
+  const removed: string[] = [];
+  const { host, db } = await fixture({
+    upsertWeakPointFromMastery: (conn, _concept, evidence) => {
+      expect(conn.inTransaction).toBe(false);
+      expect(evidence.lastSignalAt).toBe('2026-01-01T00:00:00Z');
+      projected.push(evidence.wrongCount);
+    },
+    removeWeakPointFromMastery: (_conn, concept) => { removed.push(concept); },
+  });
+  db.exec('CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT, updated_at TEXT)');
+  const enqueue = (change: EngineChange) => {
+    quarantineChange(db, change, 'deferred');
+    return Number(db.pluck('SELECT id FROM __sync_quarantine WHERE record_id = ?1', [change.record_id]));
+  };
+  const retry = (quarantineId: number) => host.invoke('data_governance_retry_quarantine',
+    { databaseName: 'vfs', quarantineId });
+  for (const id of ['a', 'b', 'c']) {
+    await expect(retry(enqueue(event(id)))).resolves.toBe(true);
+  }
+  expect(projected).toEqual([3]);
+  for (const id of ['d', 'e']) enqueue(event(id));
+  await expect(host.invoke('data_governance_retry_all_quarantine', {})).resolves.toEqual({ success: 2, failed: 0, errors: [] });
+  expect(projected).toEqual([3, 5]);
+  enqueue(event('f'));
+  await host.ctx.sync.applyDownloadedChangesToDatabases([{
+    database_name: 'vfs', table_name: 'notes', record_id: 'other', operation: 'Insert',
+    data: { id: 'other', title: 'other', updated_at: '2026-01-01T00:00:00Z' },
+    changed_at: '2026-01-01T00:00:00Z',
+  }], 'KeepLatest');
+  expect(projected).toEqual([3, 5, 6]);
+  expect(host.ctx.mastery.getState('代数')).toMatchObject({ total: 6, wrongCount: 6 });
+  for (const id of ['a', 'b', 'c', 'd']) {
+    enqueue({ ...event(id), operation: 'Delete', data: null, changed_at: '2026-01-02T00:00:00Z' });
+  }
+  await expect(host.invoke('data_governance_retry_all_quarantine', {})).resolves.toEqual({ success: 4, failed: 0, errors: [] });
+  expect(host.ctx.mastery.getState('代数')).toMatchObject({ total: 2, wrongCount: 2 });
+  expect(removed).toEqual(['代数']);
+  expect(db.pluck('SELECT count(*) FROM __sync_quarantine')).toBe(0);
+});
+
+it('backfills an existing weak point when a question is delivered separately from the answers', async () => {
+  const subjects: Array<string | null | undefined> = [];
+  const { host, db } = await fixture({
+    upsertWeakPointFromMastery: (_conn, _concept, evidence) => { subjects.push(evidence.subject); },
+    removeWeakPointFromMastery: () => { throw new Error('unexpected recovered concept'); },
+  });
+  db.exec(readFileSync('resources/app/migrations/vfs/V20261125__mastery_states_lifecycle.sql', 'utf8'));
+  db.exec('CREATE TABLE questions(id TEXT PRIMARY KEY, exam_id TEXT, tags TEXT, updated_at TEXT)');
+  await host.ctx.sync.applyDownloadedChangesToDatabases([event('q1'), event('q2'), event('q3')], 'KeepLatest');
+  expect(subjects).toEqual([undefined]);
+  const question: EngineChange = {
+    database_name: 'vfs', table_name: 'questions', record_id: 'q1', operation: 'Insert',
+    data: { id: 'q1', exam_id: 'exam', tags: '["代数","subject:数学"]', updated_at: '2026-01-01T00:00:00Z' },
+    changed_at: '2026-01-01T00:00:00Z',
+  };
+  await host.ctx.sync.applyDownloadedChangesToDatabases([question], 'KeepLatest');
+  expect(subjects).toEqual([undefined, '数学']);
+  expect(db.pluck("SELECT subject FROM mastery_states WHERE concept_key = '代数'")).toBe('数学');
+  expect(host.ctx.mastery.getState('代数')).toMatchObject({ total: 3, wrongCount: 3 });
 });
 
 it('public multi-database apply uses real mastery for remote tombstones and profile recovery', async () => {

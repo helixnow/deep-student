@@ -169,7 +169,7 @@ export async function runGradingQueue(host: PracticeGradingHost,
       if (response.ok) {
         let applied: { outcome: AppliedOutcome | null; sourceAvailable: boolean };
         try {
-          applied = applyPracticeVerdict(host, tx, job.question_id, target.submission_id,
+          applied = applyPracticeVerdict(host, tx, question, target.submission_id,
             response.value.verdict === 'correct');
         } catch (error) {
           const failure = new PracticeGradingFailure(

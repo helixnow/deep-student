@@ -18,6 +18,8 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor, act, within } from '@testing-library/react';
+import * as cloudApi from '@/utils/cloudStorageApi';
+import * as tauri from '@tauri-apps/api/core';
 
 // ============================================================================
 // Mocks
@@ -46,6 +48,7 @@ const mockDataGovernanceApi = vi.hoisted(() => ({
   getMaintenanceStatus: vi.fn(),
   getSyncStatus: vi.fn(),
   detectPruneGap: vi.fn(),
+  previewMissingRecords: vi.fn(),
   getAuditLogs: vi.fn(),
   runBackup: vi.fn(),
   backupTiered: vi.fn(),
@@ -290,6 +293,133 @@ describe('DataGovernanceDashboard SyncTab basic rendering', () => {
   afterEach(() => {
     useSystemStatusStore.getState().exitMaintenanceMode();
   });
+
+  it.each(['confirmed', 'changed', 'populated'] as const)('guards initialization of an empty record root (%s)', async (scenario) => {
+    const config = vi.spyOn(cloudApi, 'resolveCloudStorageConfig').mockResolvedValue(sampleCloudConfig);
+    const invoke = vi.spyOn(tauri, 'invoke').mockImplementation(async (command) => {
+      if (command === 'data_governance_list_unsynced_items') {
+        return { items: [], totalUnsynced: 0, recordRootState: scenario === 'populated' ? 'populated' : 'empty' };
+      }
+      return null;
+    });
+    try {
+      mockDataGovernanceApi.getSyncStatus.mockResolvedValue({
+        ...sampleSyncStatus, has_pending_changes: false, total_pending_changes: 0, has_local_sync_data: true,
+      });
+      mockDataGovernanceApi.runSyncWithProgress.mockResolvedValue({
+        success: true, direction: 'upload', changes_uploaded: 15, changes_downloaded: 0, conflicts_detected: 0,
+      });
+      render(<DataGovernanceDashboard embedded />);
+      await navigateToSyncTab();
+      const action = { name: 'data:governance.initialize_empty_action' };
+      if (scenario === 'populated') {
+        await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+          'data_governance_list_unsynced_items', expect.anything()
+        ));
+        expect(screen.queryByRole('button', action)).toBeNull();
+        return;
+      }
+      fireEvent.click(await screen.findByRole('button', action));
+      expect(mockDataGovernanceApi.runSyncWithProgress).not.toHaveBeenCalled();
+      fireEvent.click(await screen.findByRole('button', { name: 'common:actions.cancel' }));
+      expect(mockDataGovernanceApi.runSyncWithProgress).not.toHaveBeenCalled();
+      fireEvent.click(await screen.findByRole('button', action));
+      if (scenario === 'changed') {
+        mockLoadStoredCloudStorageConfigWithCredentials.mockResolvedValue({
+          ...sampleCloudConfig,
+          webdav: { ...sampleCloudConfig.webdav, username: 'another-account' },
+        });
+      }
+      fireEvent.click(await screen.findByRole('button', { name: 'data:governance.initialize_empty_submit' }));
+      if (scenario === 'changed') {
+        await waitFor(() => expect(useGlobalSyncStore.getState().progress?.error).toContain(
+          'initialize_target_changed'
+        ));
+        expect(mockDataGovernanceApi.runSyncWithProgress).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalledWith(
+          'initialize_empty', sampleCloudConfig, expect.any(String)
+        ));
+        expect(mockDataGovernanceApi.detectPruneGap).not.toHaveBeenCalled();
+      }
+    } finally {
+      config.mockRestore();
+      invoke.mockRestore();
+      useGlobalSyncStore.getState().endSync(null);
+    }
+  });
+
+  it.each(['confirmed', 'changed', 'empty', 'stale', 'incomplete', 'behind'] as const)(
+    'checks the destination and preview before recovering missing records (%s)',
+    async (scenario) => {
+      const config = vi.spyOn(cloudApi, 'resolveCloudStorageConfig').mockResolvedValue(sampleCloudConfig);
+      const invoke = vi.spyOn(tauri, 'invoke').mockImplementation(async (command) =>
+        command === 'data_governance_list_unsynced_items'
+          ? { items: [], totalUnsynced: 0, recordRootState: 'populated' }
+          : null);
+      const preview = {
+        preview_id: 'cancelled-preview', candidate_count: 2,
+        tables: [{ database_name: 'vfs', table_name: 'folder_items', count: 2 }],
+        skipped_existing: 3, skipped_dependencies: 1, skipped_ambiguous: 0,
+      };
+      try {
+        mockDataGovernanceApi.getSyncStatus.mockResolvedValue({
+          ...sampleSyncStatus, has_pending_changes: false, total_pending_changes: 0, has_local_sync_data: true,
+        });
+        const check = mockDataGovernanceApi.previewMissingRecords.mockReset();
+        if (scenario === 'behind' || scenario === 'incomplete') {
+          check.mockRejectedValue(new Error(scenario === 'behind'
+            ? 'E_SYNC_SUPPLEMENT_NEEDS_SYNC' : 'E_SYNC_SUPPLEMENT_UNSAFE_HISTORY'));
+        } else if (scenario === 'empty' || scenario === 'stale') {
+          check.mockResolvedValue({ ...preview, preview_id: null, candidate_count: scenario === 'empty' ? 0 : 2 });
+        } else {
+          check.mockResolvedValueOnce(preview).mockResolvedValueOnce({ ...preview, preview_id: 'current-preview' });
+        }
+        mockDataGovernanceApi.runSyncWithProgress.mockResolvedValue({
+          success: true, direction: 'upload_missing', changes_uploaded: 2, changes_downloaded: 0, conflicts_detected: 0,
+        });
+        render(<DataGovernanceDashboard embedded />);
+        await navigateToSyncTab();
+        const action = { name: 'data:governance.missing_check' };
+        const submit = { name: 'data:governance.missing_confirm' };
+        fireEvent.click(await screen.findByRole('button', action));
+        expect(mockDataGovernanceApi.runSyncWithProgress).not.toHaveBeenCalled();
+        if (scenario !== 'changed' && scenario !== 'confirmed') {
+          const status = {
+            stale: 'missing_preview_stale', empty: 'missing_none',
+            incomplete: 'missing_unsafe_history', behind: 'missing_needs_sync',
+          }[scenario];
+          expect(await screen.findByText(new RegExp(status))).toBeInTheDocument();
+          expect(screen.queryByRole('button', submit)).toBeNull();
+          expect(mockDataGovernanceApi.runSyncWithProgress).not.toHaveBeenCalled();
+          return;
+        }
+        expect(await screen.findByTitle('folder_items')).toBeInTheDocument();
+        fireEvent.click(await screen.findByRole('button', { name: 'common:actions.cancel' }));
+        expect(mockDataGovernanceApi.runSyncWithProgress).not.toHaveBeenCalled();
+        fireEvent.click(await screen.findByRole('button', action));
+        const confirm = await screen.findByRole('button', submit);
+        expect(check).toHaveBeenCalledTimes(2);
+        if (scenario === 'changed') {
+          mockLoadStoredCloudStorageConfigWithCredentials.mockResolvedValue({ ...sampleCloudConfig, root: '/other' });
+        }
+        fireEvent.click(confirm);
+        if (scenario === 'changed') {
+          await waitFor(() => expect(useGlobalSyncStore.getState().progress?.error).toContain('initialize_target_changed'));
+          expect(mockDataGovernanceApi.runSyncWithProgress).not.toHaveBeenCalled();
+        } else {
+          await waitFor(() => expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalledWith(
+            'upload_missing', sampleCloudConfig, expect.any(String), 'current-preview'
+          ));
+          expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        config.mockRestore();
+        invoke.mockRestore();
+        useGlobalSyncStore.getState().endSync(null);
+      }
+    },
+  );
 
   it('switches to sync tab and displays sync status overview', async () => {
     render(<DataGovernanceDashboard embedded />);

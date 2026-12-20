@@ -1,4 +1,10 @@
 {
+  "handoff": {
+    "busy": "请先处理当前草稿或等待本轮结束，再交接消息。",
+    "noCli": "没有可用的外部 CLI，请先在设置中连接助手。",
+    "ready": "已准备交给 {{agent}}，附带 {{count}} 份选文。请核对后发送。",
+    "missing": "选文不可用，尚未发送。请重新选取或移除这份引用。"
+  },
   "picker": {
     "localCodingCli": "本地编程 CLI",
     "cloudModels": "云端对话模型",
@@ -64,10 +70,16 @@
     "noPatch": "暂无补丁详情"
   },
   "approvalBar": {
+    "notDelivered": "审批回复未送达。请确认当前请求后重试。",
     "title": "{{agent}} 请求执行 {{tool}}",
     "toolOnlyTitle": "请求执行 {{tool}}",
     "target": "目标：{{target}}",
-    "command": "命令：{{command}}",
+    "readFile": "将读取文件「{{target}}」",
+    "writeFile": "将写入文件「{{target}}」",
+    "editFile": "将编辑文件「{{target}}」",
+    "fileChange": "本次修改涉及「{{target}}」",
+    "deleteFile": "要删除文件「{{target}}」吗？",
+    "command": "将执行命令 {{command}}",
     "reason": "原因：{{reason}}",
     "allowOnce": "允许一次",
     "allowSession": "本会话允许",

@@ -48,6 +48,7 @@ export function captureRestoreBaseline(host: TauriAdapterHost): SessionRestoreBa
     messageMap: state.messageMap,
     blocks: state.blocks,
     inputValue: state.inputValue,
+    pendingContextRefs: state.pendingContextRefs,
     messageIds: new Set(state.messageMap.keys()),
     blockIds: new Set(state.blocks.keys()),
     oldestMessageTimestamp,
@@ -140,7 +141,6 @@ export async function loadSession(host: TauriAdapterHost): Promise<void> {
 
     // 记录会话信息供第二阶段分页补页构造合并响应
     host.lastLoadedSessionInfo = response.session;
-
     // P0 available_skills 快照跨进程：应用重启后 provider prompt cache
     // 可能仍存活，优先用 session.metadata 中冻结的目录快照回灌内存，
     // 禁止按当时 live registry 重算（重启前中途装过技能会让 system 从
@@ -166,6 +166,13 @@ export async function loadSession(host: TauriAdapterHost): Promise<void> {
       });
     }
 
+    // 先设置分页起点，再发布首屏。消息定位可能在模型配置尚未回填时就请求第一个历史页。
+    const totalCount = response.totalMessageCount;
+    host.historyWindowStartOffset = typeof totalCount === 'number'
+      ? Math.max(0, totalCount - msgCount)
+      : 0;
+    host.fullHistoryLoadComplete = host.historyWindowStartOffset === 0;
+
     // 使用 Store 的 restoreFromBackend 方法恢复状态
     host.store.restoreFromBackend(response, restoreBaseline);
     clearAdapterErrorFlag(host.sessionId, host.getErrorStoreApi(), ['session_load_failed']);
@@ -190,18 +197,8 @@ export async function loadSession(host: TauriAdapterHost): Promise<void> {
     sessionSwitchPerf.mark('restore_end', { totalMs });
     console.log(LOG_PREFIX, 'Session restore finished', { totalMs });
 
-    // 第二阶段：还有更早历史时，首帧后空闲期分批回填并合并到头部。
-    // 🚀 长会话内存窗口化：回填有页数上限（HISTORY_BACKFILL_MAX_PAGES），
-    // 先初始化连续窗口起点（backend offset 语义），触顶后由滚动向上补页
-    // 按窗口起点续拉；≤500 条消息的会话回填行为与全量加载完全一致。
-    const totalCount = response.totalMessageCount;
-    const initialLoadedCount = response.messages?.length ?? 0;
-    if (typeof totalCount === 'number' && totalCount > initialLoadedCount) {
-      host.historyWindowStartOffset = totalCount - initialLoadedCount;
-      host.scheduleFullHistoryLoad();
-    } else {
-      host.historyWindowStartOffset = 0;
-    }
+    // 首屏已启动的消息定位可能已推进窗口，继续从最新位置空闲回填。
+    if (host.historyWindowStartOffset > 0) host.scheduleFullHistoryLoad();
   } catch (error) {
     if (sessionLoadTokens.get(host) !== loadToken || !host.isSessionRuntimeOwner()) return;
     console.error(LOG_PREFIX, 'Load session failed:', getErrorMessage(error));
@@ -221,10 +218,9 @@ export async function loadEarlierMessages(host: TauriAdapterHost): Promise<void>
   // 则直接让在途任务完成，避免两个请求读取同一个窗口起点。
   const resumeAutomaticBackfill = host.cancelScheduledFullHistoryLoad !== null;
   host.cancelScheduledFullHistoryLoad?.();
-  if (host.fullHistoryLoadInFlight) return;
-  host.fullHistoryLoadInFlight = true;
+  if (host.fullHistoryLoadInFlight) return host.fullHistoryLoadInFlight;
 
-  try {
+  const loadPage = async () => {
     const requestWindowStart = host.historyWindowStartOffset;
     const offset = Math.max(0, requestWindowStart - HISTORY_BACKFILL_PAGE_SIZE);
     const expectedCount = requestWindowStart - offset;
@@ -262,8 +258,13 @@ export async function loadEarlierMessages(host: TauriAdapterHost): Promise<void>
     );
     host.historyWindowStartOffset = offset;
     if (offset === 0) host.fullHistoryLoadComplete = true;
+  };
+  const pending = loadPage();
+  host.fullHistoryLoadInFlight = pending;
+  try {
+    await pending;
   } finally {
-    host.fullHistoryLoadInFlight = false;
+    if (host.fullHistoryLoadInFlight === pending) host.fullHistoryLoadInFlight = null;
     if (
       resumeAutomaticBackfill
       && !host.fullHistoryLoadComplete
@@ -336,13 +337,7 @@ export function scheduleFullHistoryLoad(host: TauriAdapterHost, attempt = 0): vo
     clearSchedule();
   };
 
-  const run = async () => {
-    if (started || cancelled) return;
-    started = true;
-    clearSchedule();
-    // cleanup()/重新 setup 会推进 setupGeneration，此时放弃过期的补齐任务
-    if (generation !== host.setupGeneration || !host.isSessionRuntimeOwner()) return;
-    host.fullHistoryLoadInFlight = true;
+  const backfill = async () => {
     try {
       // 首选：分批回填页（chat_v2_load_messages_page，每批 ~100 条，倒序推进）
       const pagedResult = await host.backfillHistoryByPages(generation);
@@ -381,8 +376,21 @@ export function scheduleFullHistoryLoad(host: TauriAdapterHost, attempt = 0): vo
         };
         host.cancelScheduledFullHistoryLoad = cancelRetry;
       }
+    }
+  };
+
+  const run = async () => {
+    if (started || cancelled) return;
+    started = true;
+    clearSchedule();
+    if (generation !== host.setupGeneration || !host.isSessionRuntimeOwner()) return;
+    // 同时到达的定位请求等待同一次补页，不能将尚未返回的页当成空页。
+    const pending = backfill();
+    host.fullHistoryLoadInFlight = pending;
+    try {
+      await pending;
     } finally {
-      host.fullHistoryLoadInFlight = false;
+      if (host.fullHistoryLoadInFlight === pending) host.fullHistoryLoadInFlight = null;
     }
   };
 

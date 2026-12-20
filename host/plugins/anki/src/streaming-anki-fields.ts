@@ -3,13 +3,16 @@
  * （`streaming_anki_service.rs:357-592`）。
  */
 import type {
+  AnkiGenerationOptions,
   FieldExtractionRule__De,
   FieldType__De,
 } from '../../../../contracts/ipc/generated/L16-anki.ts';
-import type { NativeRegex, NativeRegexPattern } from '../../../platform/native/api.ts';
+import { AppError } from '../../../platform/errors/api.ts';
+import type { NativeRegexPattern } from '../../../platform/native/api.ts';
 import { NativeRegexCompileError } from '../../../platform/native/api.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import type { AnkiLogger } from './logger.ts';
+import type { StreamingAnkiDeps } from './streaming-anki-cancel.ts';
 import { ERROR_CARD_RAW_PREVIEW_CHARS } from './streaming-anki-protocol.ts';
 import { eqIgnoreAsciiCase } from './streaming-anki-templates.ts';
 
@@ -178,12 +181,25 @@ export interface FieldViolation {
   message: string;
 }
 
+const missingRegex = () => AppError.configuration('当前设备不支持该模板的正则校验。请换用内置模板，或在桌面端制卡。');
+
+/** 和 extractFieldsWithRules 使用同一组规则，在请求模型前报告不支持的模板。 */
+export function checkTemplateValidation(options: AnkiGenerationOptions | null, regex: StreamingAnkiDeps['regex']): void {
+  if (regex !== null || options === null) return;
+  const groups = options.field_extraction_rules_by_id
+    ? Object.values(options.field_extraction_rules_by_id)
+    : [options.field_extraction_rules ?? {}];
+  for (const rules of groups) {
+    if (Object.values(rules).some(rule => rustTrim(rule.validation_pattern ?? '') !== '')) throw missingRegex();
+  }
+}
+
 /** `validate_field_against_rule`：违规只标记，不毙卡。 */
 export async function validateFieldAgainstRule(
   fieldName: string,
   value: string,
   rule: FieldExtractionRule__De,
-  regex: Pick<NativeRegex, 'compile' | 'isMatch'>,
+  regex: StreamingAnkiDeps['regex'],
   logger: Pick<AnkiLogger, 'warn'> = { warn() {} },
 ): Promise<FieldViolation[]> {
   const violations: FieldViolation[] = [];
@@ -224,6 +240,7 @@ export async function validateFieldAgainstRule(
 
   const pattern = rustTrim(rule.validation_pattern ?? '');
   if (pattern !== '') {
+    if (regex === null) throw missingRegex();
     let compiled: NativeRegexPattern | null;
     try {
       compiled = await regex.compile(pattern);

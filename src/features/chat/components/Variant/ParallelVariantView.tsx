@@ -362,13 +362,10 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
         canSwitch
           ? (e) => {
               const target = e.target instanceof Element ? e.target : null;
-              if (
-                target &&
-                target !== e.currentTarget &&
-                target.closest('button, a, input, textarea, select, [role="button"], [contenteditable="true"]')
-              ) {
-                return;
-              }
+              const action = target?.closest('button, a, input, textarea, select, summary, [role="button"], [contenteditable="true"]');
+              if (action && action !== e.currentTarget) return;
+              const selection = window.getSelection();
+              if (selection && !selection.isCollapsed && e.currentTarget.contains(selection.anchorNode)) return;
               handleSwitch();
             }
           : undefined

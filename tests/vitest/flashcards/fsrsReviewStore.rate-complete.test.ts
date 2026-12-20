@@ -735,6 +735,60 @@ describe('fsrsReviewStore rate completion', () => {
     expect(state.error).toBeNull();
   });
 
+  it('reviews current library fields instead of stale chat copies and pairs state versions by ID', async () => {
+    mockInvokeByCommand({
+      fsrs_enqueue_cards: {
+        enqueued: 0,
+        skipped: 2,
+        states: [
+          { id: 's2', ankiCardId: 'b', last_review_ms: 1234 },
+          { id: 's1', ankiCardId: 'a', lastReviewMs: null },
+        ],
+        reviewCards: [
+          { id: 's1', ankiCardId: 'a', templateId: 'footnote', front: '同名题', back: '修订答案',
+            extraFields: { Answer: '修订答案', Source: '修订版' }, tags: [], images: [] },
+          { id: 's2', ankiCardId: 'b', templateId: 'cloze', front: '', back: '', text: '{{c1::当前内容}}' },
+        ],
+      },
+      fsrs_rate: { logId: 'log1', cardState: { state: 2, lastReviewMs: 2345 } },
+    });
+    const started = await useFsrsReviewStore.getState().startBatchSession(['a', 'b', 'a'], [
+      { id: 'a', templateId: 'footnote', front: '同名题', back: '旧答案', extraFields: { Answer: '旧答案' },
+        tags: ['旧标签'], images: ['old.png'] },
+      { id: 'b', templateId: 'footnote', front: '同名题', back: '旧答案', text: '{{c1::旧内容}}' },
+    ]);
+    expect(started).toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith('fsrs_enqueue_cards', { ankiCardIds: ['a', 'b'] });
+    expect(useFsrsReviewStore.getState().queue).toMatchObject([
+      { id: 's1', ankiCardId: 'a', back: '修订答案', extraFields: { Answer: '修订答案', Source: '修订版' },
+        tags: [], images: [], lastReviewMs: null },
+      { id: 's2', ankiCardId: 'b', templateId: 'cloze', text: '{{c1::当前内容}}', front: '', back: '', lastReviewMs: 1234 },
+    ]);
+    useFsrsReviewStore.getState().flip();
+    await useFsrsReviewStore.getState().rate(3);
+    expect(invokeMock).toHaveBeenCalledWith('fsrs_rate', expect.objectContaining({
+      cardStateId: 's1', enforceExpectedLastReview: true, expectedLastReviewMs: null,
+    }));
+    useFsrsReviewStore.getState().flip();
+    await useFsrsReviewStore.getState().rate(4);
+    expect(invokeMock).toHaveBeenCalledWith('fsrs_rate', expect.objectContaining({
+      cardStateId: 's2', enforceExpectedLastReview: true, expectedLastReviewMs: 1234,
+    }));
+  });
+
+  it('fills missing template content from a matching launch card without replacing stored fields', async () => {
+    invokeMock.mockResolvedValueOnce({
+      states: [{ id: 's1', ankiCardId: 'a' }],
+      reviewCards: [{ id: 's1', ankiCardId: 'a', templateId: 'footnote', front: '修订问题' }],
+    });
+    await useFsrsReviewStore.getState().startBatchSession(['a'], [
+      { id: 'a', templateId: 'footnote', front: '旧问题', back: '答案', extraFields: { Source: '讲义' } },
+    ]);
+    expect(useFsrsReviewStore.getState().queue[0]).toMatchObject({
+      id: 's1', front: '修订问题', back: '答案', templateId: 'footnote', extraFields: { Source: '讲义' },
+    });
+  });
+
   it('merges suspension from states before starting a skipped-only batch', async () => {
     invokeMock.mockResolvedValueOnce({
       enqueued: 0,
@@ -1246,6 +1300,72 @@ describe('fsrsReviewStore rate completion', () => {
     expect(state.queueIndex).toBe(1);
     expect(state.sessionRatedCount).toBe(1);
     expect(state.dueTotal).toBe(4);
+  });
+
+  it('drops an outdated rating and a delayed peer event without forwarding the old answer to the next card', async () => {
+    useFsrsReviewStore.setState({
+      screen: 'session', flipped: true, queue: [
+        { id: 'a', front: 'Q', back: 'A', lastReviewMs: null },
+        { id: 'b', front: 'Q', back: 'B', lastReviewMs: null },
+      ],
+    });
+    const notify = vi.fn();
+    invokeMock.mockRejectedValueOnce({
+      error_type: 'Conflict',
+      details: { errorCode: 'fsrs_review_state_changed', cardStateId: 'a', lastReviewMs: 456 },
+    });
+    const pending = useFsrsReviewStore.getState().rate(3, 100, notify);
+    useFsrsReviewStore.getState().reconcileExternalRate(['a'], { cardLogPairs: [{ cardStateId: 'a', logId: 'peer' }] });
+    await pending;
+    useFsrsReviewStore.getState().reconcileExternalRate(['a']);
+    await useFsrsReviewStore.getState().rate(3);
+    expect(notify).toHaveBeenCalledWith('rated');
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'fsrs_rate')).toHaveLength(1);
+    expect(useFsrsReviewStore.getState()).toMatchObject({
+      queue: [{ id: 'b' }], flipped: false, lastRated: null, sessionRatedCount: 0,
+      error: null, pendingRateOp: null, pendingExternalRateIds: [], pendingExternalRatePairs: [],
+    });
+  });
+
+  it.each([null, 100])('returns an externally undone card to the question at lastReviewMs=%s', async (lastReviewMs) => {
+    useFsrsReviewStore.setState({
+      screen: 'session', flipped: true,
+      queue: [{ id: 'a', front: 'Q', back: 'A', lastReviewMs: 200 }],
+    });
+    const notify = vi.fn();
+    invokeMock.mockRejectedValueOnce(new Error(JSON.stringify({
+      error_type: 'Conflict',
+      details: { errorCode: 'fsrs_review_state_changed', cardStateId: 'a', lastReviewMs },
+    })));
+    await useFsrsReviewStore.getState().rate(3, 100, notify);
+    expect(notify).toHaveBeenCalledWith('restored');
+    expect(useFsrsReviewStore.getState()).toMatchObject({
+      queue: [{ id: 'a', lastReviewMs }], flipped: false, pendingRateOp: null, lastRated: null, error: null,
+    });
+    mockInvokeByCommand({ fsrs_rate: { logId: 'fresh', cardState: { lastReviewMs: 300, state: 2 } } });
+    useFsrsReviewStore.getState().flip();
+    await useFsrsReviewStore.getState().rate(4);
+    expect(invokeMock).toHaveBeenCalledWith('fsrs_rate', expect.objectContaining({
+      cardStateId: 'a', rating: 4, enforceExpectedLastReview: true, expectedLastReviewMs: lastReviewMs,
+    }));
+    expect(useFsrsReviewStore.getState().sessionRatedCount).toBe(1);
+  });
+
+  it('preserves other conflicts for retry but drops the stale banner if another window resolves the card', async () => {
+    useFsrsReviewStore.setState({ screen: 'session', flipped: true, queue: [
+      { id: 'a', front: 'Q', back: 'A' }, { id: 'b', front: 'Q', back: 'B' },
+    ] });
+    invokeMock.mockRejectedValueOnce({ error_type: 'Conflict', details: null, message: 'client op id already exists' });
+    const notify = vi.fn();
+    await useFsrsReviewStore.getState().rate(3, 123, notify);
+    expect(notify).not.toHaveBeenCalled();
+    expect(useFsrsReviewStore.getState()).toMatchObject({
+      flipped: true, pendingRateOp: { cardStateId: 'a' }, error: 'client op id already exists',
+    });
+    useFsrsReviewStore.getState().reconcileExternalRate(['a']);
+    expect(useFsrsReviewStore.getState()).toMatchObject({
+      queue: [{ id: 'b' }], flipped: false, error: null, errorKind: null, pendingRateOp: null,
+    });
   });
 
   it('reconcileExternalRate removes peer-rated cards but ignores local echo', () => {

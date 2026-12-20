@@ -1,5 +1,6 @@
 /** mod.rs:2725-3075. Returns acknowledgement candidates, never persists cursors. */
 import type { CloudStorage } from '../../sync-providers/api.ts';
+import type { StorageService } from '../../../platform/storage/api.ts';
 import { deviceIdShortHash } from '../../sync-providers/api.ts';
 import type { SyncStateStore } from '../../sync-support/api.ts';
 import type { NativeCompression } from '../../../platform/native/api.ts';
@@ -9,9 +10,12 @@ import { parseJsonLossless, type DbJson } from '../../../platform/util/lossless-
 import type { EngineChange } from './change-payload.ts';
 import { parseChangesPayload, parseLegacyPendingChanges } from './download-payload.ts';
 import { dedupeDownloadedChanges } from '../repository/record-data.ts';
-import { ensureRemoteInstanceId } from './manifest-upload.ts';
-import { readDeviceManifests } from './remote-manifest.ts';
-import type { ValidateRemoteFormatOptions } from './remote-format.ts';
+import { ensureRemoteInstanceId, schemaMismatchError } from './manifest-upload.ts';
+import { detectConflicts, type SyncManifest } from './merge.ts';
+import { canonicalDeviceManifests, readDeviceManifests } from './remote-manifest.ts';
+import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
+import { readRemoteInstanceId } from './change-availability.ts';
+import { assertNoUploadDeleteConflict } from './upload-policy.ts';
 import { SyncError } from './errors.ts';
 import {
   parseChangeKey, listAllChangeKeys, sequenceGaps, changeSequenceInventory,
@@ -21,6 +25,8 @@ import {
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 
 export interface DownloadChangesResult {
+  /** The remote namespace from which the candidate cursors were read. */
+  instance_id?: string;
   changes: EngineChange[];
   decode_failures: string[];
   cursor_advancements: Map<string, bigint>;
@@ -33,7 +39,7 @@ export async function commitDownloadProgress(
   storage: CloudStorage, downloaded: DownloadChangesResult, options: ValidateRemoteFormatOptions, openState: () => SyncStateStore,
 ): Promise<void> {
   options.assertLeaseHealthy?.();
-  const instance = await ensureRemoteInstanceId(storage, options, openState);
+  const instance = await ensureRemoteInstanceId(storage, options, openState, downloaded.instance_id);
   options.assertLeaseHealthy?.();
   const state = openState();
   for (const [device, seq] of downloaded.cursor_advancements) state.setCursor(instance, device, seq);
@@ -67,17 +73,77 @@ function compareChanges(a: OrderedChange, b: OrderedChange): number {
     || strCmp(a.change.record_id, b.change.record_id) || strCmp(a.change.operation.toUpperCase(), b.change.operation.toUpperCase());
 }
 
+/** Ordinary pulls and the no-cursor recovery check must validate identical bytes. */
+export async function readVerifiedChangeShard(
+  storage: CloudStorage, key: string, uploader: string, seq: bigint,
+  options: ValidateRemoteFormatOptions, compression: NativeCompression,
+) {
+  let data;
+  try { data = await storage.get(key); }
+  catch (error) { throw new SyncError(`Network error: 下载变更文件失败: ${message(error)}`); }
+  if (data === null) throw new SyncError(`Network error: 云端文件缺失/无法解密，已停在安全点：${key}`);
+  let payload;
+  try { payload = parseChangesPayload(await decodedValue(await options.codec.decode(data), compression)); }
+  catch (error) { throw new SyncError(`Network error: 云端文件缺失/无法解密，已停在安全点：${key} (${message(error)})`); }
+  const path = parseChangeKey(key)!;
+  if (payload.source_seq !== 0n && payload.source_seq !== seq) throw new SyncError(`Network error: 变更分片路径 seq 与 payload 不一致: ${key}`);
+  if (payload.source_device_id !== '' && payload.source_device_id !== uploader && !pathIdMatchesDevice(path.deviceId, payload.source_device_id)) {
+    throw new SyncError(`Network error: 变更分片路径 device 与 payload 不一致: ${key}`);
+  }
+  if (path.kind === 'v4Shard' && (payload.format_version !== 4n || payload.operation_id !== path.operationId)) {
+    throw new SyncError(`Network error: v4 变更分片 operation_id/format 与路径不一致: ${key}`);
+  }
+  return payload;
+}
+
 export async function downloadChanges(
   storage: CloudStorage, sinceVersion: bigint, perDbSince: ReadonlyMap<string, bigint> | null,
   options: ValidateRemoteFormatOptions, openState: () => SyncStateStore, compression: NativeCompression,
+  local?: SyncManifest,
 ): Promise<DownloadChangesResult> {
   const instanceId = await ensureRemoteInstanceId(storage, options, openState);
   const store = openState();
   let manifests;
   try { manifests = await readDeviceManifests(storage, options); }
   catch (error) { throw new SyncError(`Network error: 下载设备 manifest 失败: ${message(error)}`); }
+  // A merged manifest only retains the newest schema of each database. A
+  // current peer must not mask another writer with incompatible row shapes.
+  if (local) for (const peer of manifests.values()) {
+    if (peer.superseded_by != null || pathIdMatchesDevice(peer.device_id, options.deviceId)) continue;
+    const mismatch = schemaMismatchError(detectConflicts(local, peer));
+    if (mismatch) throw mismatch;
+  }
+  return readUnappliedChanges(storage, sinceVersion, perDbSince, options, store, compression, instanceId, manifests);
+}
+
+/** Caller holds the target lease. This read must neither create/bind an
+ * instance nor acknowledge a cursor, including when a legacy root has no id. */
+export async function checkUploadAgainstUnseenChanges(
+  storage: CloudStorage, options: ValidateRemoteFormatOptions, store: SyncStateStore, compression: NativeCompression,
+  manifests: ReadonlyMap<string, SyncManifest>, pending: readonly EngineChange[], localStorage: StorageService,
+): Promise<void> {
+  const instance = await readRemoteInstanceId(storage);
+  const { checkpoint } = await validateRemoteFormat(storage, false, options);
+  const incoming = await readUnappliedChanges(storage, 0n, null, options, store, compression, instance ?? '', canonicalDeviceManifests(manifests));
+  for (const [device, high] of Object.entries(checkpoint?.shard_cursors ?? {})) {
+    if (pathIdMatchesDevice(device, options.deviceId)) continue;
+    const cursor = (id: string) => incoming.cursor_advancements.get(id) ?? (instance ? store.getCursor(instance, id) : 0n);
+    const read = max(cursor(device), cursor(deviceIdShortHash(device)));
+    if (read < BigInt(high)) throw new SyncError(changeLogGapDiagnostic({
+      device_id: device, expected_seq: read + 1n, next_available_seq: null, published_max_seq: BigInt(high),
+    }));
+  }
+  assertNoUploadDeleteConflict(pending, incoming.changes, localStorage);
+}
+
+async function readUnappliedChanges(
+  storage: CloudStorage, sinceVersion: bigint, perDbSince: ReadonlyMap<string, bigint> | null,
+  options: ValidateRemoteFormatOptions, store: SyncStateStore,
+  compression: NativeCompression, instanceId: string, manifests: ReadonlyMap<string, SyncManifest>,
+): Promise<DownloadChangesResult> {
   const keys = await listAllChangeKeys(storage);
-  const gaps = sequenceGaps(changeSequenceInventory(keys, manifests, options.deviceId), manifests, store.cursors(instanceId), options.deviceId);
+  const cursors = instanceId ? store.cursors(instanceId) : new Map<string, bigint>();
+  const gaps = sequenceGaps(changeSequenceInventory(keys, manifests, options.deviceId), manifests, cursors, options.deviceId);
   if (gaps.length > 0) throw new SyncError(`Network error: ${gaps.map(changeLogGapDiagnostic).join('；')}`);
   const pathIds = new Set(keys.map(parseChangeKey).filter(item => item !== null).map(item => item.deviceId));
   const aliases = pathDeviceAliases(pathIds);
@@ -104,7 +170,7 @@ export async function downloadChanges(
         `Network error: 设备 ${uploader} 的不可变变更分片序号 ${files[i]!.seq} 对应多个对象（${files[i - 1]!.key} / ${files[i]!.key}），拒绝选择性覆盖`,
       );
     }
-    let expected = increment(max(store.getCursor(instanceId, uploader), store.getCursor(instanceId, deviceIdShortHash(uploader))));
+    let expected = increment(max(cursors.get(uploader) ?? 0n, cursors.get(deviceIdShortHash(uploader)) ?? 0n));
     const manifest = manifests.get(uploader) ?? [...manifests.values()].find(m => pathIdMatchesDevice(uploader, m.device_id));
     const published = max(BigInt(manifest?.published_max_seq ?? 0), files.at(-1)?.seq ?? 0n);
     for (const file of files) {
@@ -114,21 +180,7 @@ export async function downloadChanges(
         if (missingSequenceIsProven(expected, seq, published)) throw new SyncError(`Network error: 云端文件缺失/无法解密，已停在安全点：设备 ${uploader} 缺少序号 ${expected}（已发布到 ${published}）`);
         break;
       }
-      let data;
-      try { data = await storage.get(key); }
-      catch (error) { throw new SyncError(`Network error: 下载变更文件失败: ${message(error)}`); }
-      if (data === null) throw new SyncError(`Network error: 云端文件缺失/无法解密，已停在安全点：${key}`);
-      let payload;
-      try { payload = parseChangesPayload(await decodedValue(await options.codec.decode(data), compression)); }
-      catch (error) { throw new SyncError(`Network error: 云端文件缺失/无法解密，已停在安全点：${key} (${message(error)})`); }
-      const path = parseChangeKey(key)!;
-      if (payload.source_seq !== 0n && payload.source_seq !== seq) throw new SyncError(`Network error: 变更分片路径 seq 与 payload 不一致: ${key}`);
-      if (payload.source_device_id !== '' && payload.source_device_id !== uploader && !pathIdMatchesDevice(path.deviceId, payload.source_device_id)) {
-        throw new SyncError(`Network error: 变更分片路径 device 与 payload 不一致: ${key}`);
-      }
-      if (path.kind === 'v4Shard' && (payload.format_version !== 4n || payload.operation_id !== path.operationId)) {
-        throw new SyncError(`Network error: v4 变更分片 operation_id/format 与路径不一致: ${key}`);
-      }
+      const payload = await readVerifiedChangeShard(storage, key, uploader, seq, options, compression);
       const source = payload.source_device_id === '' ? uploader : payload.source_device_id;
       const sourceSeq = payload.source_seq === 0n ? seq : payload.source_seq;
       for (const change of payload.changes) all.push({ device: source, seq: sourceSeq, version,
@@ -139,11 +191,11 @@ export async function downloadChanges(
   }
   legacy.sort((a, b) => strCmp(a.device, b.device) || intCmp(a.version, b.version) || strCmp(a.key, b.key));
   for (const { device, version, key } of legacy) {
-    if (version < normalizeVersionToSeconds(sinceVersion) || store.isLegacyProcessed(instanceId, key)) continue;
+    if (version < normalizeVersionToSeconds(sinceVersion) || (instanceId && store.isLegacyProcessed(instanceId, key))) continue;
     let data;
     try { data = await storage.get(key); }
     catch (error) { throw new SyncError(`Network error: 下载 legacy 变更文件失败: ${message(error)}`); }
-    if (data === null) continue;
+    if (data === null) throw new SyncError(`Network error: legacy 云端变更文件缺失，已停在安全点：${key}`);
     let decrypted;
     try { decrypted = await options.codec.decode(data); }
     catch (error) { throw new SyncError(`Network error: legacy 云端变更无法解密，已停在安全点：${key} (${message(error)})`); }
@@ -174,5 +226,5 @@ export async function downloadChanges(
   all.sort(compareChanges);
   const changes = dedupeDownloadedChanges(all.map(item => item.change));
   options.logger?.info(`[sync] 从云端下载变更: since=${sinceVersion}, total=${changes.length}, deduped=${all.length - changes.length}, v3_devices=${advancements.size}, legacy=${processed.length}`);
-  return { changes, decode_failures: [], cursor_advancements: advancements, legacy_processed_keys: processed };
+  return { instance_id: instanceId, changes, decode_failures: [], cursor_advancements: advancements, legacy_processed_keys: processed };
 }

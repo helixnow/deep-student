@@ -16,49 +16,8 @@ import { now, nowEpochNanos, parseRfc3339, toRfc3339Opts } from '../../../platfo
 import { rustTrim, takeChars } from '../../../platform/util/index.ts';
 import { JsonReader, JsonSyntaxError } from '../../../platform/util/api.ts';
 
-export interface NoteAssetRef { kind: string; value: string }
-
-/** note_revision_repo.rs asset discovery: owned assets, quoted attributes, external references. */
-export function extractAssetRefs(content: string): NoteAssetRef[] {
-  const refs = new Map<string, NoteAssetRef>();
-  const add = (kind: string, value: string) => {
-    refs.set(`${kind}\u0000${value}`, { kind, value });
-  };
-  const owned = /notes_assets[/\\][^\s<>"'()\[\]{},?#]+/g;
-  for (const matched of content.matchAll(owned)) {
-    let value = matched[0];
-    try {
-      value = decodeURIComponent(value);
-    } catch {
-      value = matched[0];
-    }
-    add('notes_asset', value.replace(/\\/g, '/'));
-  }
-  const quoted = /[<"']([^<>"']*notes_assets[/\\][^<>"']+)[>"']/g;
-  for (const matched of content.matchAll(quoted)) {
-    const raw = matched[1] ?? '';
-    const start = raw.indexOf('notes_assets');
-    if (start < 0) continue;
-    let value = raw.slice(start);
-    try {
-      value = decodeURIComponent(value);
-    } catch {
-      value = raw.slice(start);
-    }
-    add('notes_asset', value.replace(/\\/g, '/'));
-  }
-  const external = /(?:https?:\/\/|pdfref:\/\/|file:\/\/)[^\s<>"'()\[\]{}]+/g;
-  for (const matched of content.matchAll(external)) {
-    const value = matched[0];
-    if (value.includes('notes_assets')) continue;
-    add(value.startsWith('http') ? 'remote_url' : 'external_resource', value);
-  }
-  return [...refs.values()].sort((a, b) => (a.kind === b.kind ? compare(a.value, b.value) : compare(a.kind, b.kind)));
-}
-
-function compare(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
+import { documentAssetRefs, extractAssetRefs, type NoteAssetRef } from '../src/asset-references.ts';
+export { extractAssetRefs, type NoteAssetRef } from '../src/asset-references.ts';
 
 function deepEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -71,17 +30,35 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return keys.every((key) => Object.prototype.hasOwnProperty.call(right, key) && deepEqual(left[key], right[key]));
 }
 
-function documentAssetRefs(content: string, props: unknown): NoteAssetRef[] {
-  const refs = new Map<string, NoteAssetRef>();
-  for (const ref of extractAssetRefs(content)) refs.set(`${ref.kind}\u0000${ref.value}`, ref);
-  if (props !== null && typeof props === 'object' && !Array.isArray(props)) {
-    for (const value of Object.values(props as Record<string, unknown>)) {
-      if (typeof value === 'string') {
-        for (const ref of extractAssetRefs(value)) refs.set(`${ref.kind}\u0000${ref.value}`, ref);
-      }
+/** A historical writer may have emitted an empty or partial asset index.
+ * The immutable Markdown and transfer undo bodies remain authoritative too.
+ * Stream candidate rows so a long revision timeline does not accumulate in JS. */
+function* historyAssetPaths(conn: SqlExecutor): Generator<string> {
+  const rows = conn.iterate<{ refs: string; body: string; props: string | null; target: string | null }>(
+    `SELECT asset_refs_json AS refs, content_md AS body, props_json AS props, NULL AS target
+       FROM note_document_revisions
+      WHERE INSTR(asset_refs_json, 'notes_assets') OR INSTR(asset_refs_json, '\\u')
+         OR INSTR(content_md, 'notes_assets') OR INSTR(props_json, 'notes_assets')
+      UNION ALL
+     SELECT asset_refs_json, source_before, NULL, target_before FROM note_transfer_operations
+      WHERE INSTR(asset_refs_json, 'notes_assets') OR INSTR(asset_refs_json, '\\u')
+         OR INSTR(source_before, 'notes_assets') OR INSTR(target_before, 'notes_assets')`);
+  for (const row of rows) {
+    const legacyAliases = new Set<string>();
+    const props: unknown = row.props?.includes('notes_assets') ? decodeJson(row.props) : null;
+    if (props || row.body.includes('notes_assets')) {
+      for (const ref of documentAssetRefs(row.body, props, legacyAliases)) if (ref.kind === 'notes_asset') yield ref.value;
+    }
+    if (row.target?.includes('notes_assets')) {
+      for (const ref of extractAssetRefs(row.target, legacyAliases)) if (ref.kind === 'notes_asset') yield ref.value;
+    }
+    // Keep index-only references. Discard only duplicate URL/prefix forms
+    // derived from the *same* quoted target by the previous parser. A path
+    // independently present in the document has already been yielded above.
+    for (const ref of decodeAssetRefs(row.refs)) {
+      if (ref.kind === 'notes_asset' && !legacyAliases.has(ref.value)) yield ref.value;
     }
   }
-  return [...refs.values()].sort((a, b) => (a.kind === b.kind ? compare(a.value, b.value) : compare(a.kind, b.kind)));
 }
 
 interface RevisionRow {
@@ -238,8 +215,8 @@ export const noteRevisionRepository = {
       JSON.stringify(documentAssetRefs(content, props)), source, toRfc3339Opts(instant.epochNanos, 'Nanos', true), bucket,
       format.content_format, format.format_version, format.serializer_version, restoredFrom,
     ]);
-    if (source === 'edit' || source === 'metadata') {
-      if (source === 'edit' && latest !== undefined) {
+    if (source === 'edit' || source === 'mastery' || source === 'metadata') {
+      if (source !== 'metadata' && latest !== undefined) {
         const policyUpdated = conn.one<{ updated_at: string }>('SELECT updated_at FROM note_history_retention WHERE id=1').updated_at;
         const previousCreated = parseRfc3339(latest.created_at);
         const policyChangedAt = parseRfc3339(policyUpdated);
@@ -247,12 +224,13 @@ export const noteRevisionRepository = {
           || (previousCreated !== null && policyChangedAt !== null
             && previousCreated.epochNanos >= policyChangedAt.epochNanos);
         if (policy.edit_bucket_seconds > 0 && latest.edit_bucket === bucket && samePolicy) {
-          conn.run("DELETE FROM note_document_revisions WHERE version_id=?1 AND source='edit' AND pinned=0 AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)", [latest.version_id]);
+          // Coalescing an automatic refresh must never erase a manual edit.
+          conn.run("DELETE FROM note_document_revisions WHERE version_id=?1 AND source=?2 AND pinned=0 AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)", [latest.version_id, source]);
         }
       }
       if (policy.max_edit_versions !== null) {
-        conn.run(`DELETE FROM note_document_revisions WHERE note_id=?1 AND source='edit' AND pinned=0
-           AND seq NOT IN (SELECT seq FROM note_document_revisions WHERE note_id=?1 AND source='edit' AND pinned=0
+        conn.run(`DELETE FROM note_document_revisions WHERE note_id=?1 AND source IN ('edit','mastery') AND pinned=0
+           AND seq NOT IN (SELECT seq FROM note_document_revisions WHERE note_id=?1 AND source IN ('edit','mastery') AND pinned=0
              AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)
              ORDER BY seq DESC LIMIT ?2)
            AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)`,
@@ -513,18 +491,7 @@ export const noteRevisionRepository = {
         }
       }
     }
-    for (const row of conn.all<{ asset_refs_json: string }>(
-      "SELECT asset_refs_json FROM note_document_revisions WHERE INSTR(asset_refs_json, 'notes_assets/') > 0 OR INSTR(asset_refs_json, '\\u') > 0")) {
-      for (const ref of decodeAssetRefs(row.asset_refs_json)) {
-        if (ref.kind === 'notes_asset') paths.add(ref.value);
-      }
-    }
-    for (const row of conn.all<{ asset_refs_json: string }>(
-      "SELECT asset_refs_json FROM note_transfer_operations WHERE INSTR(asset_refs_json, 'notes_assets/') > 0 OR INSTR(asset_refs_json, '\\u') > 0")) {
-      for (const ref of decodeAssetRefs(row.asset_refs_json)) {
-        if (ref.kind === 'notes_asset') paths.add(ref.value);
-      }
-    }
+    for (const path of historyAssetPaths(conn)) paths.add(path);
     const relResourceIds = conn.all<{ resource_id: string }>(
       'SELECT DISTINCT resource_id FROM note_learning_relations',
     ).map((row) => row.resource_id).filter((id) => assetResourceIds.has(id));
@@ -544,24 +511,7 @@ export const noteRevisionRepository = {
   assetIsReferenced(conn: SqlExecutor, relativePath: string): boolean {
     const path = relativePath.replace(/\\/g, '/').replace(/^active\//, '').replace(/^\.\//, '');
     if (!path.startsWith('notes_assets/')) return false;
-    const jsonNeedle = JSON.stringify(path).slice(1, -1);
-
-    for (const row of conn.all<{ asset_refs_json: string }>(
-      "SELECT asset_refs_json FROM note_document_revisions WHERE INSTR(asset_refs_json, ?) > 0 OR INSTR(asset_refs_json, '\\u') > 0",
-      [jsonNeedle],
-    )) {
-      if (decodeAssetRefs(row.asset_refs_json).some((ref) => ref.kind === 'notes_asset' && ref.value === path)) {
-        return true;
-      }
-    }
-    for (const row of conn.all<{ asset_refs_json: string }>(
-      "SELECT asset_refs_json FROM note_transfer_operations WHERE INSTR(asset_refs_json, ?) > 0 OR INSTR(asset_refs_json, '\\u') > 0",
-      [jsonNeedle],
-    )) {
-      if (decodeAssetRefs(row.asset_refs_json).some((ref) => ref.kind === 'notes_asset' && ref.value === path)) {
-        return true;
-      }
-    }
+    for (const retained of historyAssetPaths(conn)) if (retained === path) return true;
     const assetResourceIds = vfsRepoCall(
       () => noteResourceRepos().noteOwnerWrites.findResourceIdsByDataLikeWithConn(conn, '%notes_assets%'),
     );
@@ -605,7 +555,7 @@ export const noteRevisionRepository = {
       if (path.startsWith('notes_assets/')) normalized.add(path);
     }
     if (normalized.size === 0) return new Set();
-    if (normalized.size <= 16) {
+    if (normalized.size === 1) {
       const retained = new Set<string>();
       for (const path of normalized) {
         if (this.assetIsReferenced(conn, path)) retained.add(path);

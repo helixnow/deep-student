@@ -164,7 +164,13 @@ describe('360px mobile sidebar toggle non-overlapping layout (S3-17)', () => {
       resolve(process.cwd(), 'src/app/shell/AppShellChrome.tsx'),
       'utf8',
     );
-    expect(appShellSource).toContain('{!isSmallScreen && !workbenchActive && (');
+    // The compact Windows header keeps caption buttons, but the fixed desktop
+    // sidebar accessory must stay exclusively in the wide branch.
+    const titlebar = appShellSource.match(/<header\s+data-shell-layer="window-chrome"([\s\S]*?)<\/header>/)?.[1];
+    const branches = titlebar?.match(/\{isSmallScreen \? \(([\s\S]*?)\) : \(([\s\S]*)/);
+    expect(branches?.[1]).toContain('{windowActions}');
+    expect(branches?.[1]).not.toContain('desktop-shell-sidebar-top-accessory');
+    expect(branches?.[2]).toContain('desktop-shell-sidebar-top-accessory');
 
     const titleBarCss = readFileSync(
       resolve(process.cwd(), 'src/features/workbench/components/WindowTitleBar.css'),

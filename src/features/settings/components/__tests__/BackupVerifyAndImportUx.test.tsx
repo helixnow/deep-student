@@ -86,6 +86,7 @@ import {
 } from '@/features/settings/components/data-governance/BackupTab';
 import {
   BackupImportDialog,
+  buildSnapshotAriaLabelMap,
   classifyBackupImportError,
   formatBackupImportError,
 } from '@/features/settings/components/data-governance/BackupImportDialog';
@@ -119,6 +120,25 @@ function renderBackupTab(
 }
 
 describe('BUG-10: BackupTab & BackupImportDialog UX regressions', () => {
+  it('distinguishes the original and repeated desktop and mobile imports with the same source time', () => {
+    const paths = [
+      '20261219_180605_0239bd82_321_tiered',
+      '20261219_180640_c456b3a6_049_imported',
+      '20261219_181120_c6b409f6_595_imported',
+      'import_20261219_181120_a7b409f6',
+    ];
+    const labels = buildSnapshotAriaLabelMap(
+      paths.map((path) => ({ path, created_at: PRE_RESTORE_BACKUP.created_at })),
+      'Imported copy'
+    );
+    expect(new Set(labels.values()).size).toBe(4);
+    expect(labels.get(paths[0])).not.toContain('Imported copy');
+    for (const path of paths.slice(1)) {
+      expect(labels.get(path)).toContain('Imported copy');
+      expect(labels.get(path)).not.toContain('(ported)');
+    }
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockLanguage.current = 'en-US';
@@ -152,6 +172,26 @@ describe('BUG-10: BackupTab & BackupImportDialog UX regressions', () => {
     expect(
       screen.getAllByText('[恢复前安全快照]').length,
     ).toBeGreaterThanOrEqual(1);
+  });
+
+  it.each([
+    { action: 'delete', name: /^Delete .* snapshot$/i },
+    { action: 'export', name: /^Export .* backup ZIP$/i },
+  ])('shows only the snapshot name and time before confirming $action', async ({ action, name }) => {
+    const onDeleteBackup = vi.fn();
+    const onExportZip = vi.fn();
+    renderBackupTab({
+      backups: [{ ...PRE_RESTORE_BACKUP, path: '/private/student/study-snapshot' }],
+      onDeleteBackup,
+      onExportZip,
+    });
+    fireEvent.click(screen.getAllByRole('button', { name })[0]);
+    const details = await screen.findByTestId(`backup-${action}-confirm-details`);
+    expect(details).toHaveTextContent('study-snapshot');
+    expect(details).toHaveTextContent('2026');
+    expect(details).not.toHaveTextContent('/private/student');
+    expect(onDeleteBackup).not.toHaveBeenCalled();
+    expect(onExportZip).not.toHaveBeenCalled();
   });
 
   it('BackupTab Export Backup button spins strictly for zip_export and never for backup/tiered_backup/restore/zip_import/null', () => {

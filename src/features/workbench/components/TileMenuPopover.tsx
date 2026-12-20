@@ -11,7 +11,7 @@
  * 方向键在网格与沉浸行间循环移动，Enter/Space 选择，Esc 关闭。
  * 材质一律走 wb-glass 类名契约；进出动画 animationend + 超时兜底卸载。
  */
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowCounterClockwise, ArrowsOutSimple } from '@phosphor-icons/react';
 import type { DisplayMode } from '../core/types';
@@ -219,7 +219,7 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
     setPhase((prev) => (prev === 'closing' ? null : prev));
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open) {
       if (exitTimerRef.current) {
         clearTimeout(exitTimerRef.current);
@@ -227,12 +227,6 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
       }
       setPhase('open');
       setActive({ row: 1, col: 1 });
-      if (autoFocus) {
-        const raf = requestAnimationFrame(() => {
-          itemRefs.current.get('1:1')?.focus();
-        });
-        return () => cancelAnimationFrame(raf);
-      }
       return undefined;
     }
     if (phase === null) return undefined;
@@ -246,7 +240,15 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
     };
     // phase 故意不入依赖：关闭路径只由 open 翻转驱动，避免 closing→null 再入
     // eslint-disable-next-line react-hooks/exhaustive-deps -- see above
-  }, [open, autoFocus]);
+  }, [open]);
+
+  // Opening first changes the phase; focus only after the grid refs exist.
+  // A pointer hover should leave the user's current text field alone.
+  useLayoutEffect(() => {
+    if (open && autoFocus && phase === 'open') {
+      itemRefs.current.get('1:1')?.focus({ preventScroll: true });
+    }
+  }, [open, autoFocus, phase]);
 
   /** 虚拟行数 = 网格行 + 沉浸整行（索引 rows，单项占满一行） */
   const totalRows = rows + 1;
@@ -270,7 +272,7 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (phase === 'closing') return;
+    if (!open || phase !== 'open') return;
     switch (e.key) {
       case 'ArrowUp':
         e.preventDefault();
@@ -345,13 +347,13 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
         onRequestClose({ returnFocus: false });
       }}
       onPointerEnter={(e) => {
-        if (phase !== 'open') return;
+        if (!open || phase !== 'open') return;
         // Option 先于菜单打开被按下时，keydown 监听收不到；从指针事件补同步
         setAltHeld(e.altKey);
         onHoverChange?.(true);
       }}
       onPointerLeave={() => {
-        if (phase === 'open') onHoverChange?.(false);
+        if (open && phase === 'open') onHoverChange?.(false);
       }}
       onPointerDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
@@ -378,7 +380,7 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
             data-wb-tile-action={action}
             data-wb-tile-active={isActive ? 'true' : undefined}
             data-wb-tile-current={isCurrent ? 'true' : undefined}
-            disabled={phase === 'closing'}
+            disabled={!open || phase === 'closing'}
             onFocus={() => setActive({ row: r, col: c })}
             onClick={() => onSelect(action)}
             className="wb-tilemenu-item"
@@ -401,7 +403,7 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
         tabIndex={active.row === immersiveRow ? 0 : -1}
         data-wb-tile-action="immersive"
         data-wb-tile-active={active.row === immersiveRow ? 'true' : undefined}
-        disabled={phase === 'closing'}
+        disabled={!open || phase === 'closing'}
         onFocus={() => setActive((prev) => ({ row: immersiveRow, col: prev.col }))}
         onClick={() => onSelect('immersive')}
         className="wb-tilemenu-item wb-tilemenu-immersive"

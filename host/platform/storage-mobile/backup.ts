@@ -16,10 +16,17 @@ import type { Context } from '@deepseek-ai/cordis';
 import { CommandError } from '../../kernel/core.ts';
 import {
   MANIFEST_VERSION,
+  MAX_MANIFEST_BYTES,
+  ankiMediaWarning,
   markFull,
   markPartial,
   parseManifest,
+  predatesAnkiMediaCoverage,
+  manifestPathSizes,
   checkManifestCompatibility,
+  assertSupportedSchema,
+  isWorkspaceDatabase,
+  isWorkspaceDatabaseOrSidecar,
   validateUntrusted,
   validateForSlotRestore,
   newCoverageLedger,
@@ -29,18 +36,35 @@ import {
   type BackupManifest,
 } from '../../plugins/backup/src/manifest-model.ts';
 import { ENCRYPTED_SECRETS_ENTRY, SEALED_BACKUP_PASSWORD_REQUIRED_CODE, SEALED_BACKUP_DECRYPT_FAILED_CODE } from '../../plugins/backup/src/zip-codes.ts';
-import { archiveEntries, isPortableExcludedRelativePath, validateImportArchive, validateSecretsArchive } from '../../plugins/backup/src/zip-policy.ts';
+import {
+  archiveEntries, MAX_ARCHIVE_FILES, MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+  excludePortableTrashAssets, hasUnsealedDatabase, portableManifestObject, validateImportArchive, validateSecretsArchive,
+} from '../../plugins/backup/src/zip-policy.ts';
+import {
+  assertDatabaseAssetEvidence, databaseAssetReferences, retainLegacyAnkiArchive, workspaceDatabaseMatches,
+  VfsAttachmentError, type DatabaseAssetReference,
+} from '../../plugins/backup/src/vfs-attachments.ts';
+import {
+  CLOUD_CREDENTIAL_KEYS, deviceSyncSettingsForRestore, isCloudCredentialFile, sanitizeWebviewSettings,
+  type DeviceSyncSettings,
+} from '../../plugins/backup/src/portable-settings.ts';
+import { purgePortablePrivateSettings, purgePortableTrash } from '../../plugins/backup/repository/portable-trash.ts';
+import { portableReferences, type PortableReferences } from '../../plugins/backup/repository/portable-chat-trash.ts';
+import { localCloudBindingForRestore } from '../../plugins/backup/src/cloud-config.ts';
+import { ANDROID_CAPABILITIES } from '../../plugins/sync-providers/portable.ts';
+import type { BackupJobSummary, BackupJobResultPayload } from '../../../contracts/ipc/generated/L21-backup-governance.ts';
 import { catalog } from '../../plugins/backup/src/asset-catalog.ts';
 import { sealBackupSecrets } from './backup-cipher.ts';
 import { isFileNotFound, type FilesService, type WalkEntry } from '../files/api.ts';
+import { createMobileSecrets } from '../secrets/mobile.ts';
 import type { DatabaseName, MaintenanceLease } from '../storage/api.ts';
 import { ZipReader, ZipWriter, type ZipEntry } from '../zip/core/index.ts';
 import type { MobileStorageService } from './service.ts';
 import type { SqliteDatabase, SqliteRuntime } from './sqlite-wasm.ts';
-import { mobileRestoreIntentPath } from './restore-intent.ts';
+import { mobileRestoreActivationPath, mobileRestoreIntentPath } from './restore-intent.ts';
+import { MOBILE_MIGRATION_ORDER as CORE_DATABASES } from './migrations.ts';
 
 /** 桌面 `DatabaseId::all_ordered()`：移动端同样按这个顺序导出。 */
-const CORE_DATABASES = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'] as const;
 type CoreDatabase = (typeof CORE_DATABASES)[number];
 
 /** 归档内路径（桌面 `createBackup` 用 `<id>.db`；vfs 的恢复目标是 `databases/vfs.db`）。 */
@@ -54,9 +78,15 @@ const ARCHIVE_DATABASE: Readonly<Record<CoreDatabase, string>> = {
 const AUDIT_ARCHIVE = 'databases/audit.db';
 const ASSET_ROOTS = catalog.map(([root]) => root);
 const PERSISTENT_FILES = ['webview_settings.json', 'custom_grading_modes.json'] as const;
+const ISOLATED_ROOT = '.restore_pending_trust';
+const ISOLATED_DOMAINS = [
+  ['user-skills', 'persistent/user_skills'],
+  ['agents', 'assets/workspaces/agents'],
+] as const;
 const ROOT_CRYPTO = '.master_key';
 const SECURE_ROOT = '.secure';
-const MAX_SECRET_PAYLOAD = 256 * 1024 * 1024;
+// v1 is decoded in one allocation. Full snapshots use the existing streaming v2 envelope.
+const MAX_LEGACY_SECRET_PAYLOAD = 256 * 1024 * 1024;
 
 function cryptoRelative(path: string): string | null {
   if (path === 'crypto/.master_key') return ROOT_CRYPTO;
@@ -77,10 +107,8 @@ async function* readChunks(stream: ReadableStream<Uint8Array>): AsyncGenerator<U
 
 const MANIFEST_ENTRY = 'manifest.json';
 const SQLITE_HEADER = 'SQLite format 3\0';
-const MAX_ARCHIVE_ENTRIES = 100_000;
 /** 单个数据库要整块读进 WebView 内存（`importDb` 只收完整字节）；超过上限直接拒绝而不是 OOM。 */
 const MAX_DATABASE_BYTES = 1 << 30;
-const MAX_MANIFEST_BYTES = 4 << 20;
 
 export interface MobileBackupContext {
   readonly ctx: Context;
@@ -98,6 +126,9 @@ export interface MobileBackupSelection {
 interface MobileRestoreIntent {
   id: string;
   previousBackupId?: string;
+  /** Destination's non-secret SSOT, paired only with credentials from this device. */
+  destinationCloud?: string;
+  destinationSync?: DeviceSyncSettings;
 }
 
 export interface MobileRestoreStartup {
@@ -114,24 +145,14 @@ export interface BackupJobStart {
   message: string;
 }
 
-type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-
-interface JobResultPayload {
-  success: boolean;
-  output_path: string | null;
-  resolved_path?: string | null;
-  message: string | null;
-  error: string | null;
-  duration_ms: number | null;
-  requires_restart: boolean;
-  stats?: Record<string, unknown>;
-}
+type JobStatus = BackupJobSummary['status'];
+type JobResultPayload = BackupJobResultPayload;
 
 interface JobState {
   job_id: string;
   kind: 'export' | 'import';
   status: JobStatus;
-  phase: string;
+  phase: BackupJobSummary['phase'];
   progress: number;
   message: string | null;
   processed_items: number;
@@ -167,10 +188,11 @@ class MobileBackupJobs {
     return [...this.states.values()].some(state => state.status === 'queued' || state.status === 'running');
   }
 
-  create(kind: 'export' | 'import'): { id: string; update(update: Partial<JobState>): void; complete(result: JobResultPayload): void; check(): void; fail(message: string, cause?: unknown): void } {
+  create(operation: 'backup' | 'restore' | 'zip_export' | 'zip_import'): { id: string; update(update: Partial<JobState>): void; complete(result: JobResultPayload): void; check(): void; fail(message: string, cause?: unknown): void } {
     if (this.busy) throw new CommandError('已有备份任务运行，请等待完成');
     const id = `mobile-${this.ctx.crypto.randomUUID()}`;
-    const permit = mobileOperations.tryAcquire(kind === 'export' ? 'backup' : 'restore');
+    const permit = mobileOperations.tryAcquire(operation, id);
+    const kind = operation === 'restore' || operation === 'zip_import' ? 'import' : 'export';
     const state: JobState = {
       job_id: id, kind, status: 'queued', phase: 'queued', progress: 0, message: null,
       processed_items: 0, total_items: 0, created_at: now(), cancellable: true,
@@ -190,7 +212,7 @@ class MobileBackupJobs {
       const current = this.states.get(id);
       if (!current) return;
       permit.release();
-      Object.assign(current, { status, phase: status === 'completed' ? 'completed' : 'failed', progress: 100, message, finished_at: now(), result, cancellable: false });
+      Object.assign(current, { status, phase: status, progress: 100, message, finished_at: now(), result, cancellable: false });
       this.emit(current);
     };
     return {
@@ -218,7 +240,7 @@ class MobileBackupJobs {
     return true;
   }
 
-  get(id: string): Record<string, unknown> | null {
+  get(id: string): BackupJobSummary | null {
     const state = this.states.get(id);
     if (!state) return null;
     return {
@@ -233,12 +255,11 @@ class MobileBackupJobs {
       ...(state.finished_at === undefined ? {} : { finished_at: state.finished_at }),
       ...(state.result === undefined ? {} : { result: { ...state.result } }),
       resumable: false,
-      cancellable: state.cancellable,
     };
   }
 
-  list(): Array<Record<string, unknown>> {
-    return [...this.states.keys()].map(id => this.get(id)).filter((job): job is Record<string, unknown> => job !== null);
+  list(): BackupJobSummary[] {
+    return [...this.states.keys()].map(id => this.get(id)).filter((job): job is BackupJobSummary => job !== null);
   }
 
   private duration(id: string): number | null {
@@ -329,35 +350,86 @@ function assetRelative(name: string): string | null {
 }
 
 /** One path map for extraction and verification of the published stage. */
-function stagedArchiveTarget(archive: string): string | null {
+function stagedArchiveTarget(archive: string, destination?: string): string | null {
   safeArchivePath(archive);
   const db = databaseForArchive(archive);
   if (db) return archiveForDatabase(db);
-  const asset = assetRelative(archive);
-  if (asset && !asset.startsWith('workspaces/agents/')) return `live/${asset}`;
-  if (/^workspaces\/ws_[A-Za-z0-9_-]+\.db$/.test(archive)) return `live/${archive}`;
+  const asset = assetRelative(destination ?? archive);
+  const canonical = asset ? `assets/${asset}` : archive;
+  for (const [domain, prefix] of ISOLATED_DOMAINS) {
+    if (canonical.startsWith(`${prefix}/`)) return `live/${ISOLATED_ROOT}/${domain}/${canonical.slice(prefix.length + 1)}`;
+  }
+  if (asset) return `live/${asset}`;
+  if (isWorkspaceDatabase(archive)) return `live/${archive}`;
   const secret = cryptoRelative(archive);
   if (secret) return `root/${secret}`;
   const persistent = PERSISTENT_FILES.find(name => archive === `persistent/${name}`);
   return persistent ? `live/${persistent}` : null;
 }
 
-function declaredArchiveFiles(manifest: BackupManifest): Map<string, BackupFile> {
-  const declared = new Map(manifest.files.map(file => [file.path, file]));
+type DeclaredFile = BackupFile & { destination?: string };
+
+function declaredArchiveFiles(manifest: BackupManifest): Map<string, DeclaredFile> {
+  const declared = new Map<string, DeclaredFile>(manifest.files.map(file => [file.path, file]));
   for (const asset of manifest.assets?.files ?? []) {
     if (asset.is_directory || declared.has(asset.relative_path)) continue;
-    declared.set(asset.relative_path, { path: asset.relative_path, size: asset.size, sha256: asset.checksum ?? '' });
+    const destination = safeArchivePath(asset.original_path);
+    if (!destination.startsWith(`${asset.asset_type}/`) || !asset.relative_path.startsWith(`assets/${asset.asset_type}/`)) {
+      throw new CommandError(`备份资产恢复目标与类型不一致: ${asset.relative_path}`);
+    }
+    declared.set(asset.relative_path, { path: asset.relative_path, destination, size: asset.size, sha256: asset.checksum ?? '' });
   }
   return declared;
 }
 
-interface BlobReference { path: string; sha256: string; size: number }
+function restoredEvidence(file: DeclaredFile): BackupFile {
+  return file.destination ? { ...file, path: file.destination } : file;
+}
 
 function readRows(database: SqliteDatabase, sql: string, columns: number, read: (row: unknown[]) => void): void {
   const query = database.prepare(sql);
   try {
     while (query.step()) read(Array.from({ length: columns }, (_, column) => query.get(column)));
   } finally { query.finalize(); }
+}
+
+function snapshotSchemaVersion(database: SqliteDatabase): number {
+  let hasHistory = false;
+  readRows(database, 'PRAGMA table_info(refinery_schema_history)', 1, () => { hasHistory = true; });
+  let version = 0;
+  if (hasHistory) readRows(database, 'SELECT MAX(version) FROM refinery_schema_history', 1, ([value]) => { version = Number(value ?? 0); });
+  if (!Number.isSafeInteger(version) || version < 0) throw new CommandError('备份数据库迁移历史版本无效');
+  return version;
+}
+
+export function mobileAssetTypes() {
+  return catalog.map(([id, name, priority]) => ({ id, name, priority, relative_path: id }));
+}
+
+async function listFiles(files: FilesService, root: string): Promise<WalkEntry[]> {
+  const exists = await files.exists(root);
+  if (!exists) return [];
+  const entries: WalkEntry[] = [];
+  for await (const entry of files.walk(root, { includeDirectories: false })) {
+    if (entry.kind === 'file') entries.push(entry);
+  }
+  return entries.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+}
+
+export async function scanMobileAssets(files: FilesService, activeDir: string, requested?: string[] | null) {
+  const by_type: Record<string, { file_count: number; total_size: number }> = {};
+  let total_files = 0;
+  let total_size = 0;
+  for (const root of ASSET_ROOTS) {
+    if (requested?.length && !requested.includes(root)) continue;
+    const entries = await listFiles(files, `${activeDir}/${root}`);
+    let size = 0;
+    for (const entry of entries) size += (await files.stat(entry.path)).size;
+    by_type[root] = { file_count: entries.length, total_size: size };
+    total_files += entries.length;
+    total_size += size;
+  }
+  return { by_type, total_files, total_size };
 }
 
 export class MobileBackupService {
@@ -382,23 +454,80 @@ export class MobileBackupService {
   }
 
   async removeBackup(id: string): Promise<boolean> {
-    this.stageDirectory(id);
-    if (this.jobs.busy || await this.files.exists(this.restoreIntent)) throw new CommandError('备份或恢复正在进行');
+    const stage = this.stageDirectory(id);
+    if (this.jobs.busy || await this.files.exists(this.restoreIntent)
+      || await this.files.exists(mobileRestoreActivationPath(this.storage.locations.baseDir))) throw new CommandError('备份或恢复正在进行');
     const path = await this.existingZip(id);
-    if (!path) return false;
-    // Retain the user's archive outside the list rather than deleting the only possible recovery copy.
-    await this.files.rename(path, `${this.backupRoot}/archived/${id}-${this.ctx.crypto.randomUUID()}.zip`, { overwrite: false, createParents: true });
+    const hasStage = await this.files.exists(`${stage}/${MANIFEST_ENTRY}`);
+    if (!path && !hasStage) return false;
+    const archive = `${this.backupRoot}/archived/${id}-${this.ctx.crypto.randomUUID()}`;
+    // DirectoryHandle.move() is unavailable in some WebViews. A local ZIP already
+    // preserves its extracted cache, whereas a standalone import is itself the copy.
+    if (hasStage) {
+      if (!path) await this.copyBlobTree(stage, archive);
+      await this.files.rm(stage, { recursive: true, force: true });
+    }
+    if (path) await this.files.rename(path, `${archive}.zip`, { overwrite: false, createParents: true });
     return true;
+  }
+
+  /** Local ZIPs and imports staged by early Workers may still say full despite
+   * omitting all APKG media. Only those old ledgers need a database read here. */
+  private async listedIntegrity(
+    manifest: BackupManifest, damaged: boolean, read: (path: string) => Promise<Uint8Array>,
+  ) {
+    const warning = ankiMediaWarning(manifest);
+    if (!damaged && manifest.snapshot_kind === 'full' && manifest.key_policy !== 'included_encrypted'
+      && !manifest.is_incremental && predatesAnkiMediaCoverage(manifest)) {
+      try {
+        const file = manifest.files.find(entry => databaseForArchive(entry.path) === 'mistakes');
+        if (!file || file.size > MAX_DATABASE_BYTES) throw new CommandError('旧版备份卡片数据库缺失或过大');
+        const bytes = await read(file.path);
+        if (bytes.length !== file.size || await this.ctx.crypto.sha256Hex(bytes) !== file.sha256.toLowerCase()) {
+          throw new CommandError('旧版备份卡片数据库校验失败');
+        }
+        const references = await this.inspectSnapshot(bytes, file.path, new Set());
+        assertDatabaseAssetEvidence(references, [...declaredArchiveFiles(manifest).values()].map(restoredEvidence), () => false);
+      } catch (error) {
+        damaged = true;
+        if (error instanceof VfsAttachmentError && error.domain === 'asset-root:anki_media') warning.anki_media_missing = true;
+        this.ctx.logger('storage').warn(`旧版备份卡片数据库无法确认完整性：${failureMessage(error)}`);
+      }
+    }
+    return { damaged, warning };
   }
 
   async describeBackup(path: string) {
     const zip = await this.openZip(path);
     try {
-      const manifest = await this.manifestOf(zip.reader);
+      const manifest = await this.manifestOf(zip.reader, 'list');
+      if (manifest.is_incremental) {
+        return { backup_type: 'incremental', recovery_kind: 'partial_archive', restorable: false,
+          databases: Object.keys(manifest.schema_versions) };
+      }
       const full = manifest.snapshot_kind === 'full';
-      if (full) validateForSlotRestore(manifest);
-      return { backup_type: full ? 'full' : 'tiered', recovery_kind: full ? 'disaster_recovery' : 'partial_archive',
-        restorable: full, databases: Object.keys(manifest.schema_versions) };
+      const sealed = manifest.key_policy === 'included_encrypted' || zip.reader.entries.some(entry => entry.name === ENCRYPTED_SECRETS_ENTRY);
+      if (full && !sealed) validateForSlotRestore(manifest);
+      // A locked ZIP has a different outer file list. Only compare declared files
+      // to the central directory when both describe the same plaintext archive.
+      let missing = false;
+      if (!sealed && manifest.coverage) {
+        const sizes = manifestPathSizes(manifest);
+        for (const entry of zip.reader.entries) {
+          if (sizes.get(entry.name) === entry.size) sizes.delete(entry.name);
+        }
+        missing = sizes.size > 0;
+      }
+      const { damaged, warning } = await this.listedIntegrity(manifest, missing, async name => {
+        const entry = zip.reader.entries.find(item => item.name === name);
+        if (!entry || entry.size > MAX_DATABASE_BYTES) throw new CommandError('备份卡片数据库条目缺失或过大');
+        return zip.reader.readEntry(entry);
+      });
+      const restorable = full && !sealed && !damaged;
+      return { backup_type: full ? 'full' : 'tiered',
+        recovery_kind: damaged ? 'damaged' : restorable ? 'disaster_recovery' : 'partial_archive',
+        ...warning,
+        restorable, databases: Object.keys(manifest.schema_versions) };
     } finally { await zip.close(); }
   }
 
@@ -406,6 +535,79 @@ export class MobileBackupService {
   async existingZip(id: string): Promise<string | null> {
     const path = `${this.backupRoot}/${id}.zip`;
     return (await this.files.exists(path).catch(() => false)) ? path : null;
+  }
+
+  /** An external import has no local ZIP. Its manifest was written last, after
+   * checking the supplied password and every declared file. Keep it discoverable
+   * across restarts without storing another plaintext copy or retaining a password. */
+  async listImports(localIds: ReadonlySet<string>) {
+    const root = `${this.backupRoot}/imports`;
+    if (!await this.files.exists(root)) return [];
+    const result = [];
+    for (const entry of await this.files.readDir(root)) {
+      const id = entry.name;
+      if (entry.kind !== 'directory' || localIds.has(id) || sanitizeBackupId(id) !== id) continue;
+      const marker = `${entry.path}/${MANIFEST_ENTRY}`;
+      if (!await this.files.exists(marker)) continue;
+      try {
+        const { manifest, stage, restorable: eligible } = await this.readStage(id, 'list');
+        const stat = await this.files.stat(marker);
+        const declared = declaredArchiveFiles(manifest);
+        const missing = !await this.hasStagedFiles(stage, declared.values());
+        const { damaged, warning } = await this.listedIntegrity(manifest, missing,
+          name => this.files.readBytes(`${stage}/${stagedArchiveTarget(name)}`, { maxBytes: MAX_DATABASE_BYTES }));
+        const restorable = eligible && !damaged;
+        result.push({
+          path: id, created_at: new Date(stat.modifiedMs || Date.now()).toISOString(),
+          backup_type: manifest.is_incremental ? 'incremental' : eligible ? 'full' : 'tiered',
+          recovery_kind: damaged ? 'damaged' : restorable ? 'disaster_recovery' : 'partial_archive', restorable,
+          ...warning,
+          databases: Object.keys(manifest.schema_versions),
+          size: [...declared.values()].reduce((sum, file) => sum + file.size, stat.size),
+        });
+      } catch (error) { this.ctx.logger('storage').warn(`Cannot read imported backup ${id}: ${failureMessage(error)}`); }
+    }
+    return result;
+  }
+
+  private async hasStagedFiles(stage: string, files: Iterable<DeclaredFile>): Promise<boolean> {
+    for (const file of files) {
+      const target = stagedArchiveTarget(file.path, file.destination);
+      if (!target) continue;
+      try {
+        const info = await this.files.stat(`${stage}/${target}`);
+        if (info.kind !== 'file' || info.size !== file.size) return false;
+      } catch (error) {
+        if (isFileNotFound(error)) return false;
+        throw error;
+      }
+    }
+    return true;
+  }
+
+  /** Recreate the ZIP view for verification or export only. The caller owns the
+   * temporary file and never exposes it outside the sandbox. */
+  async zipFromImport(id: string, check?: CheckBackup): Promise<string> {
+    const { stage, manifest, restorable } = await this.readStage(id);
+    if (!restorable) markPartial(manifest);
+    manifest.backup_id = id;
+    const temp = this.temp('zip');
+    try {
+      await this.createZip(temp, async writer => {
+        for (const file of declaredArchiveFiles(manifest).values()) {
+          check?.();
+          const target = stagedArchiveTarget(file.path, file.destination);
+          if (!target) throw new CommandError(`移动端无法重建该备份文件：${file.path}`);
+          const input = await this.files.openRead(`${stage}/${target}`);
+          await writer.addStream(file.path, readChunks(input), { compression: 'stored', sizeHint: file.size, onData: check });
+        }
+        await writer.addBytes(MANIFEST_ENTRY, new TextEncoder().encode(JSON.stringify(manifest)), { compression: 'stored' });
+      });
+      return temp;
+    } catch (error) {
+      await this.files.rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   /** 交给主线程 Web Share / File System Access / 浏览器下载；失败不影响备份本身。 */
@@ -427,7 +629,7 @@ export class MobileBackupService {
   /** `recovery/backups/imports/<id>/` 的字节数（磁盘空间预检）。 */
   async stagedSize(id: string): Promise<number> {
     const stageDir = this.stageDirectory(id);
-    if (!await this.files.exists(stageDir)) {
+    if (!await this.files.exists(`${stageDir}/${MANIFEST_ENTRY}`)) {
       const local = await this.existingZip(id);
       if (!local) throw new CommandError(`备份不存在：${id}`);
       const zip = await this.openZip(local);
@@ -435,18 +637,14 @@ export class MobileBackupService {
       finally { await zip.close(); }
     }
     let size = 0;
-    try {
-      for await (const entry of this.files.walk(stageDir, { includeDirectories: false })) {
-        if (entry.kind === 'file') size += (await this.files.stat(entry.path)).size;
-      }
-    } catch {
-      return 0;
+    for await (const entry of this.files.walk(stageDir, { includeDirectories: false })) {
+      if (entry.kind === 'file') size += (await this.files.stat(entry.path)).size;
     }
     return size;
   }
 
   /** 把活动槽的全部核心库 + 审计库 + vfs_blobs 写进一个标准 ZIP。 */
-  async exportBackup(id: string, outputPath?: string | null, onProgress?: (done: number, total: number, file: string) => void, selection?: MobileBackupSelection, check?: CheckBackup, publish?: () => void, maintenance?: MaintenanceLease): Promise<{ zipPath: string; fileCount: number; totalSize: number; compressedSize: number; backupId: string }> {
+  async exportBackup(id: string, outputPath?: string | null, onProgress?: (done: number, total: number, file: string) => void, selection?: MobileBackupSelection, check?: CheckBackup, publish?: () => void, maintenance?: MaintenanceLease) {
     const zipPath = outputPath && outputPath.startsWith('/') ? outputPath : `${this.backupRoot}/${id}.zip`;
     await this.files.mkdir(this.backupRoot, { recursive: true }).catch(() => undefined);
     const partial = `${zipPath}.in-progress`;
@@ -470,63 +668,119 @@ export class MobileBackupService {
     };
     let totalSize = 0;
     let fileCount = 0;
+    const addDatabase = async (path: string, bytes: Uint8Array, database?: CoreDatabase) => {
+      if (bytes.byteLength > MAX_DATABASE_BYTES) throw new CommandError(`备份数据库过大: ${path}`);
+      assertSqliteDatabase(bytes, path);
+      const sha256 = await this.ctx.crypto.sha256Hex(bytes);
+      await writer.addBytes(path, bytes, { compression: 'stored' });
+      const file: BackupFile = { path, size: bytes.byteLength, sha256 };
+      if (database) file.database_id = database;
+      files.push(file);
+      totalSize += bytes.byteLength;
+      fileCount += 1;
+    };
     const staging: string[] = [];
     const schemaVersions: BackupManifest['schema_versions'] = {};
-    let attachments: BlobReference[] = [];
+    let attachments: DatabaseAssetReference[] = [];
+    const attachmentIssues: VfsAttachmentError[] = [];
+    const recordExistingDamage = (error: unknown) => {
+      // Only a mandatory pre-restore copy may contain pre-existing attachment damage.
+      // Read, write and cancellation failures still abort before any live data changes.
+      if (!maintenance || !(error instanceof VfsAttachmentError)) throw error;
+      attachmentIssues.push(error);
+      this.ctx.logger('storage').warn(`当前资料已损坏，恢复前仅归档现有数据：${error.message}`);
+    };
     try {
       // 1. 数据库一致性快照：VACUUM INTO 到 pool 内的临时文件，再整块读出写进 ZIP。
       const audited: Array<CoreDatabase | 'audit'> = [...(selection?.databases ?? CORE_DATABASES)];
       if (!selection && this.runtime.exists(this.storage.pathOf('audit'))) audited.push('audit');
+      // Hold all databases at the same cut, but release normal readers before hashing,
+      // compressing or copying attachments. During restore the caller owns the longer lease.
+      const lease = maintenance ?? await this.storage.enterMaintenance(audited);
+      try {
+        for (const [index, name] of audited.entries()) {
+          check?.();
+          const temp = `${this.storage.locations.baseDir}/backup-staging-${id}-${index}.db`;
+          staging.push(temp);
+          const version = this.snapshotFrozenDatabase(name, temp);
+          if (name !== 'audit') schemaVersions[name] = version;
+        }
+      } finally { if (!maintenance) lease.release(); }
       for (const [index, name] of audited.entries()) {
         check?.();
         const archive = name === 'audit' ? null : ARCHIVE_DATABASE[name];
-        const database = name === 'audit' ? 'audit' : name;
-        const temp = `${this.storage.locations.baseDir}/backup-staging-${id}-${index}.db`;
-        staging.push(temp);
-        if (maintenance?.databases.includes(database)) {
-          const version = this.snapshotFrozenDatabase(database, temp);
-          if (name !== 'audit') schemaVersions[name] = version;
-        } else {
-          await this.storage.database(database).backupTo(temp);
-          if (name !== 'audit') {
-            try { schemaVersions[name] = this.storage.migrations.currentVersion(name); }
-            catch { schemaVersions[name] = 0; }
-          }
+        const temp = staging[index]!;
+        if (!selection && (name === 'vfs' || name === 'chat_v2' || name === 'mistakes')) {
+          try { attachments = attachments.concat(this.snapshotAssetReferences(name, temp, check)); }
+          catch (error) { recordExistingDamage(error); }
         }
-        if (!selection && database === 'vfs') attachments = this.vfsBlobReferences(temp, check);
-        const bytes = this.runtime.exportFile(temp);
         const archivePath = archive ?? AUDIT_ARCHIVE;
-        assertSqliteDatabase(bytes, archivePath);
-        const sha256 = await this.ctx.crypto.sha256Hex(bytes);
-        await writer.addBytes(archivePath, bytes, { compression: 'stored' });
-        const file: BackupFile = { path: archivePath, size: bytes.byteLength, sha256 };
-        if (name !== 'audit') file.database_id = name;
-        files.push(file);
-        totalSize += bytes.byteLength;
-        fileCount += 1;
+        await addDatabase(archivePath, this.runtime.exportFile(temp), name === 'audit' ? undefined : name);
         onProgress?.(index + 1, audited.length + 1, archivePath);
       }
 
       const { activeDir, baseDir } = this.storage.locations;
       const requiredAssetPaths = new Set(attachments.map(reference => reference.path));
+      const ownedWorkspaces = new Set<string>();
       for (const root of selection?.assetRoots ?? ASSET_ROOTS) {
-        for (const entry of await this.listFiles(`${activeDir}/${root}`)) {
+        for (const entry of await listFiles(this.files, `${activeDir}/${root}`)) {
           // Upload staging and crash remnants are not user assets.
           if (root === 'vfs_blobs' && !selection && !requiredAssetPaths.has(`${root}/${entry.relativePath}`)
             && (entry.relativePath.startsWith('.staging/') || entry.relativePath.endsWith('.tmp'))) continue;
           if (selection?.maxAssetSize != null && (await this.files.stat(entry.path)).size > selection.maxAssetSize) continue;
-          await addFile(entry.path, `assets/${root}/${entry.relativePath}`);
+          const relative = `${root}/${entry.relativePath}`;
+          // Desktop workspace databases live next to workspace assets in OPFS, but have
+          // their own archive namespace. Never package a live WAL as an attachment.
+          if (isWorkspaceDatabase(relative)) {
+            if (selection) continue;
+            if (!requiredAssetPaths.has(relative)) await addFile(entry.path, relative);
+            else {
+              // Inspect exactly the bytes that enter the archive. A placeholder
+              // can have the same size and SQLite schema as a real workspace.
+              const bytes = await this.files.readBytes(entry.path, { maxBytes: MAX_DATABASE_BYTES });
+              await this.inspectSnapshot(bytes, relative, ownedWorkspaces, check);
+              await addDatabase(relative, bytes);
+            }
+          } else if (isWorkspaceDatabaseOrSidecar(relative)) {
+            if (!selection) throw new CommandError(`工作区数据库仍有未合并的日志：${relative}`);
+          } else {
+            await addFile(entry.path, `assets/${relative}`);
+          }
         }
       }
-      if (!selection) this.assertBlobEvidence(attachments, files, check);
+      if (!selection) {
+        try { assertDatabaseAssetEvidence(attachments, files, path => ownedWorkspaces.has(path), check); }
+        catch (error) { recordExistingDamage(error); }
+      }
       if (!selection) for (const name of PERSISTENT_FILES) {
         const source = `${activeDir}/${name}`;
         if (await this.files.exists(source)) await addFile(source, `persistent/${name}`);
       }
       if (!selection) {
+        // Installed packages live outside the active slot. Never trust or replace them on import.
+        for (const entry of await listFiles(this.files, `${baseDir}/skills`)) {
+          await addFile(entry.path, `persistent/user_skills/${entry.relativePath}`);
+        }
+        // A mobile → desktop transfer must carry forward unreviewed packages too. Preserve
+        // both versions when an independently installed package has the same relative path.
+        const included = new Map(files.map(file => [file.path, file]));
+        for (const [domain, prefix] of ISOLATED_DOMAINS) {
+          for (const entry of await listFiles(this.files, `${activeDir}/${ISOLATED_ROOT}/${domain}`)) {
+            let path = `${prefix}/${entry.relativePath}`;
+            const installed = included.get(path);
+            if (installed) {
+              const hash = this.ctx.crypto.createHasher('SHA-256');
+              for await (const chunk of readChunks(await this.files.openRead(entry.path))) { check?.(); hash.update(chunk); }
+              if (hash.digestHex() === installed.sha256) continue;
+              path = `${prefix}/.restored-${id}/${entry.relativePath}`;
+            }
+            await addFile(entry.path, path);
+            included.set(path, files[files.length - 1]!);
+          }
+        }
         const master = `${baseDir}/${ROOT_CRYPTO}`;
         if (await this.files.exists(master)) await addFile(master, `crypto/${ROOT_CRYPTO}`);
-        for (const entry of await this.listFiles(`${baseDir}/${SECURE_ROOT}`)) {
+        for (const entry of await listFiles(this.files, `${baseDir}/${SECURE_ROOT}`)) {
           const path = `crypto/${SECURE_ROOT}/${entry.relativePath}`;
           if (cryptoRelative(path) === null) throw new CommandError(`Unrecognized local secure store file: ${entry.relativePath}`);
           await addFile(entry.path, path);
@@ -535,8 +789,18 @@ export class MobileBackupService {
 
       // 3. 清单最后写：它要引用上面每个文件的大小与 SHA-256。
       check?.();
-      const manifest = this.buildManifest(id, files, selection === undefined, schemaVersions);
+      const restorable = selection === undefined && attachmentIssues.length === 0;
+      const manifest = this.buildManifest(id, files, restorable, schemaVersions);
+      for (const { domain, message } of attachmentIssues) {
+        updateCoverage(manifest, domain, 'failed', manifest.coverage!.domains[domain]!.paths, message);
+      }
+      if (attachmentIssues.length) markPartial(manifest);
+      validateUntrusted(manifest);
+      checkManifestCompatibility(manifest);
+      if (restorable) validateForSlotRestore(manifest);
       const manifestBytes = new TextEncoder().encode(`${JSON.stringify(manifest, null, 2)}\n`);
+      if (manifestBytes.length > MAX_MANIFEST_BYTES || fileCount + 1 > MAX_ARCHIVE_FILES ||
+          totalSize + manifestBytes.length > Number(MAX_ARCHIVE_UNCOMPRESSED_BYTES)) throw new CommandError('备份超出 ZIP 可导入范围');
       await writer.addBytes(MANIFEST_ENTRY, manifestBytes, { compression: 'stored' });
       const compressedSize = await writer.finish();
       await sink.sync();
@@ -545,7 +809,7 @@ export class MobileBackupService {
       publish?.();
       await this.files.rename(partial, zipPath, { overwrite: false });
       published = true;
-      return { zipPath, fileCount: fileCount + 1, totalSize: totalSize + manifestBytes.byteLength, compressedSize, backupId: id };
+      return { zipPath, fileCount: fileCount + 1, totalSize: totalSize + manifestBytes.byteLength, compressedSize, backupId: id, restorable };
     } finally {
       await sink.close().catch(() => undefined);
       if (!published) await this.files.rm(partial, { force: true }).catch(() => undefined);
@@ -562,13 +826,11 @@ export class MobileBackupService {
     if (!this.runtime.exists(path)) throw new CommandError(`备份缺少数据库：${name}`);
     const database = this.runtime.open(path);
     try {
+      // SAH pool has no shared-memory interface. A WAL source requires exclusive locking
+      // before *any* database access, just like MobileConnection's regular startup path.
+      database.exec('PRAGMA locking_mode = EXCLUSIVE');
       database.exec(`VACUUM INTO '${destination.replaceAll("'", "''")}'`);
-      if (name === 'audit') return 0;
-      let hasHistory = false;
-      readRows(database, 'PRAGMA table_info(refinery_schema_history)', 1, () => { hasHistory = true; });
-      let version = 0;
-      if (hasHistory) readRows(database, 'SELECT MAX(version) FROM refinery_schema_history', 1, ([value]) => { version = Number(value ?? 0); });
-      return version;
+      return name === 'audit' ? 0 : snapshotSchemaVersion(database);
     } finally {
       database.close();
     }
@@ -599,6 +861,8 @@ export class MobileBackupService {
       if (!file) { if (full) throw new CommandError(`备份缺少核心数据库 ${name}`); continue; }
       updateCoverage(manifest, `database:${name}`, 'complete', [file.path]);
     }
+    const workspaces = files.filter(file => isWorkspaceDatabase(file.path)).map(file => file.path);
+    if (workspaces.length) updateCoverage(manifest, 'workspaces-root', 'complete', workspaces);
     const audit = files.find(candidate => candidate.path === AUDIT_ARCHIVE);
     updateCoverage(manifest, 'audit', audit ? 'complete' : 'absent', audit ? [audit.path] : []);
     const crypto = files.filter(file => cryptoRelative(file.path) !== null).map(file => file.path);
@@ -611,6 +875,10 @@ export class MobileBackupService {
       const paths = files.filter(file => file.path.startsWith(`assets/${root}/`)).map(file => file.path);
       // The workspace asset tree has its own catalog entry; no executable trust is implied.
       updateCoverage(manifest, `asset-root:${root}`, paths.length ? 'complete' : 'empty', paths);
+    }
+    for (const [domain, prefix] of ISOLATED_DOMAINS) {
+      const paths = files.filter(file => file.path.startsWith(`${prefix}/`)).map(file => file.path);
+      if (paths.length) updateCoverage(manifest, domain, 'complete', paths);
     }
     const assets = files.filter(file => file.path.startsWith('assets/')).map(file => {
       const original = file.path.slice('assets/'.length);
@@ -636,107 +904,66 @@ export class MobileBackupService {
     return manifest;
   }
 
-  private async listFiles(root: string): Promise<WalkEntry[]> {
-    const exists = await this.files.exists(root);
-    if (!exists) return [];
-    const entries: WalkEntry[] = [];
-    try {
-      for await (const entry of this.files.walk(root, { includeDirectories: false })) {
-        if (entry.kind === 'file') entries.push(entry);
-      }
-    } catch (error) {
-      if (isFileNotFound(error)) return [];
-      throw error;
-    }
-    return entries.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
-  }
-
-  private vfsBlobReferences(path: string, check?: CheckBackup): BlobReference[] {
+  private snapshotAssetReferences(name: 'vfs' | 'chat_v2' | 'mistakes', path: string, check?: CheckBackup): DatabaseAssetReference[] {
     const database = this.runtime.open(path);
-    const references = new Set<string>();
-    const collect = (value: unknown) => {
-      if (typeof value === 'string' && value !== '') references.add(value.toLowerCase());
-    };
     try {
-      database.exec('PRAGMA trusted_schema = OFF; PRAGMA query_only = ON');
-      const fields = new Set<string>();
-      readRows(database, 'PRAGMA table_info(files)', 2, row => { fields.add(String(row[1])); });
-      // Counts include references managed outside files. Explicit file refs also cover older or
-      // out-of-sync counts, deleted files in the trash, and broken foreign keys in imported DBs.
-      readRows(database, 'SELECT blob_hash FROM files WHERE blob_hash IS NOT NULL', 1, row => collect(row[0]));
-      if (fields.has('compressed_blob_hash')) {
-        readRows(database, 'SELECT compressed_blob_hash FROM files WHERE compressed_blob_hash IS NOT NULL', 1, row => collect(row[0]));
-      }
-      if (fields.has('preview_json')) {
-        readRows(database, "SELECT preview_json FROM files WHERE preview_json IS NOT NULL AND trim(preview_json) <> ''", 1, ([raw]) => {
-          check?.();
-          let preview: { pages?: Array<{ blobHash?: unknown; compressedBlobHash?: unknown } | null> } | null;
-          try { preview = JSON.parse(String(raw)); }
-          catch { throw new CommandError('备份 VFS 数据库包含无法读取的附件预览'); }
-          if (Array.isArray(preview?.pages)) for (const page of preview.pages) {
-            collect(page?.blobHash); collect(page?.compressedBlobHash);
-          }
-        });
-      }
-      const result: BlobReference[] = [];
-      readRows(database, 'SELECT hash, relative_path, size, ref_count FROM blobs', 4, ([rawHash, relative, size, refCount]) => {
-        check?.();
-        const hash = String(rawHash).toLowerCase();
-        if (!references.delete(hash) && Number(refCount) <= 0) return;
-        if (!/^[a-f0-9]{64}$/.test(hash) || typeof relative !== 'string' || !Number.isSafeInteger(Number(size)) || Number(size) < 0) {
-          throw new CommandError(`备份 VFS 附件元数据无效: ${hash}`);
-        }
-        result.push({ path: `vfs_blobs/${safeArchivePath(relative)}`, sha256: hash, size: Number(size) });
-      });
-      if (references.size) throw new CommandError(`备份 VFS 数据库缺少附件元数据: ${references.values().next().value}`);
-      return result;
+      database.exec('PRAGMA locking_mode = EXCLUSIVE; PRAGMA trusted_schema = OFF; PRAGMA query_only = ON');
+      return databaseAssetReferences(name, (sql, columns, visit) => readRows(database, sql, columns, visit), check);
     } finally { database.close(); }
   }
 
-  private async vfsBlobReferencesFromBytes(bytes: Uint8Array, check?: CheckBackup): Promise<BlobReference[]> {
-    if (bytes.byteLength > MAX_DATABASE_BYTES) throw new CommandError('备份 VFS 数据库过大');
-    assertSqliteDatabase(bytes, 'vfs.db');
-    if (!this.runtime.importDb) throw new CommandError('当前运行时不支持验证备份数据库');
+  /** SHA-256 protects against changed bytes, but an archive can faithfully include a
+   * corrupt or newer SQLite database. Validate inside an isolated pool file before cutover. */
+  private async inspectSnapshot(
+    bytes: Uint8Array, archive: string, ownedWorkspaces: Set<string>, check?: CheckBackup, full = true,
+  ): Promise<DatabaseAssetReference[]> {
     const scratch = `${this.storage.locations.baseDir}/backup-validation-${this.ctx.crypto.randomUUID()}.db`;
+    if (this.runtime.exists(scratch)) throw new CommandError('备份校验临时数据库已占用');
     try {
-      await this.runtime.importDb(scratch, bytes);
+      await this.importChecked(scratch, bytes, archive);
       check?.();
-      return this.vfsBlobReferences(scratch, check);
+      const db = this.runtime.open(scratch);
+      try {
+        db.exec('PRAGMA locking_mode = EXCLUSIVE; PRAGMA trusted_schema = OFF; PRAGMA query_only = ON');
+        let ok = false;
+        readRows(db, 'PRAGMA quick_check(1)', 1, ([value]) => { ok = value === 'ok'; });
+        if (!ok) throw new CommandError(`备份数据库完整性校验失败：${archive}`);
+        const name = databaseForArchive(archive);
+        if (full && isWorkspaceDatabase(archive) &&
+            workspaceDatabaseMatches(archive, (sql, columns, visit) => readRows(db, sql, columns, visit))) {
+          ownedWorkspaces.add(archive);
+        }
+        if (name && name !== 'audit') assertSupportedSchema(name, snapshotSchemaVersion(db));
+        return full && (name === 'vfs' || name === 'chat_v2' || name === 'mistakes')
+          ? databaseAssetReferences(name, (sql, columns, visit) => readRows(db, sql, columns, visit), check)
+          : [];
+      } finally { db.close(); }
     } finally { this.runtime.unlink(scratch); }
   }
 
-  private async stagedBlobReferences(stage: string, check?: CheckBackup): Promise<BlobReference[]> {
-    const path = `${stage}/vfs.db`;
-    if ((await this.files.stat(path)).size > MAX_DATABASE_BYTES) throw new CommandError('备份 VFS 数据库过大');
-    return this.vfsBlobReferencesFromBytes(await this.files.readBytes(path), check);
+  private async inspectStagedDatabases(
+    stage: string, manifest: BackupManifest, evidence: readonly BackupFile[], check?: CheckBackup,
+  ): Promise<void> {
+    const ownedWorkspaces = new Set<string>();
+    let attachments: DatabaseAssetReference[] = [];
+    for (const file of manifest.files) {
+      check?.();
+      const db = databaseForArchive(file.path);
+      if (!db && !isWorkspaceDatabase(file.path)) continue;
+      if (file.size > MAX_DATABASE_BYTES) throw new CommandError(`备份数据库过大：${file.path}`);
+      const bytes = await this.files.readBytes(`${stage}/${stagedArchiveTarget(file.path)}`, { maxBytes: MAX_DATABASE_BYTES });
+      const references = await this.inspectSnapshot(bytes, file.path, ownedWorkspaces, check);
+      if (references.length) attachments = attachments.concat(references);
+    }
+    assertDatabaseAssetEvidence(attachments, evidence, path => ownedWorkspaces.has(path), check);
   }
 
-  private assertBlobEvidence(references: readonly BlobReference[], evidence: readonly BackupFile[], check?: CheckBackup): void {
-    const attachments = new Map<string, BackupFile>();
-    for (const entry of evidence) {
-      const path = assetRelative(entry.path);
-      if (path?.startsWith('vfs_blobs/')) attachments.set(path, entry);
-    }
-    for (const reference of references) {
-      check?.();
-      const entry = attachments.get(reference.path);
-      if (!entry) throw new CommandError(`备份缺少 VFS 附件: ${reference.path}`);
-      if (reference.size !== entry.size || reference.sha256 !== entry.sha256.toLowerCase()) {
-        throw new CommandError(`备份 VFS 附件内容损坏: ${reference.path}`);
-      }
-    }
-  }
-
-  private async verifyStagedBlobs(stage: string, check?: CheckBackup): Promise<void> {
-    for (const reference of await this.stagedBlobReferences(stage, check)) {
-      check?.();
-      const file = `${stage}/live/${reference.path}`;
-      const entry = await this.files.exists(file) ? await this.files.stat(file) : null;
-      if (entry?.kind !== 'file') throw new CommandError(`备份缺少 VFS 附件: ${reference.path}`);
-      if (entry.size !== reference.size) throw new CommandError(`备份 VFS 附件内容损坏: ${reference.path}`);
-      const hash = this.ctx.crypto.createHasher('SHA-256');
-      for await (const chunk of readChunks(await this.files.openRead(file))) { check?.(); hash.update(chunk); }
-      if (hash.digestHex() !== reference.sha256) throw new CommandError(`备份 VFS 附件内容损坏: ${reference.path}`);
+  private async importChecked(path: string, bytes: Uint8Array, label: string): Promise<void> {
+    if (!this.runtime.importDb) throw new CommandError('当前运行时无法导入 SQLite 数据库');
+    if (bytes.byteLength > MAX_DATABASE_BYTES) throw new CommandError(`恢复暂存数据库过大：${label}`);
+    assertSqliteDatabase(bytes, label);
+    if (await this.runtime.importDb(path, bytes) !== bytes.byteLength) {
+      throw new CommandError(`恢复数据库写入不完整：${label}`);
     }
   }
 
@@ -744,7 +971,7 @@ export class MobileBackupService {
     const file = await this.files.openFile(path, { mode: 'read' });
     try {
       const reader = await ZipReader.open({ size: file.size, read: (position, length) => file.read(position, length) }, {
-        maxEntries: MAX_ARCHIVE_ENTRIES,
+        maxEntries: MAX_ARCHIVE_FILES,
       });
       return { reader, close: () => file.close() };
     } catch (error) {
@@ -764,11 +991,12 @@ export class MobileBackupService {
     } finally { await file.close(); }
   }
 
-  private async manifestOf(reader: ZipReader): Promise<BackupManifest> {
+  private async manifestOf(reader: ZipReader, purpose: 'list' | 'use' = 'use'): Promise<BackupManifest> {
     const entry = reader.entries.find(item => item.name === MANIFEST_ENTRY);
     if (!entry || entry.size > MAX_MANIFEST_BYTES) throw new CommandError('ZIP 备份缺少有效的 manifest.json');
     const manifest = parseManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await reader.readEntry(entry))));
     validateUntrusted(manifest);
+    if (purpose === 'list' && manifest.is_incremental) return manifest;
     checkManifestCompatibility(manifest);
     return manifest;
   }
@@ -777,13 +1005,17 @@ export class MobileBackupService {
     return `${this.storage.locations.baseDir}/tmp/backups/${this.ctx.crypto.randomUUID()}.${extension}`;
   }
 
-  private async cipherFile(input: ReadableStream<Uint8Array>, destination: string, password: string, encrypt: boolean): Promise<void> {
-    const file = await this.files.openFile(destination, { mode: 'truncate', createParents: true });
+  private async cipherFile(input: ReadableStream<Uint8Array>, destination: string, password: string, encrypt: boolean, check?: CheckBackup): Promise<void> {
+    const file = await this.files.openFile(destination, { mode: 'truncate', createParents: true }).catch(async error => {
+      await input.cancel().catch(() => undefined);
+      throw error;
+    });
     let position = 0;
     try {
       await sealBackupSecrets(this.ctx.crypto, password, input, new WritableStream({
         write: async (bytes: Uint8Array) => {
-          if (position + bytes.byteLength > MAX_SECRET_PAYLOAD) throw new CommandError('加密备份载荷过大');
+          check?.();
+          if (position + bytes.byteLength > Number(MAX_ARCHIVE_UNCOMPRESSED_BYTES)) throw new CommandError('加密备份载荷过大');
           await file.write(bytes, position);
           position += bytes.byteLength;
         },
@@ -792,27 +1024,13 @@ export class MobileBackupService {
     } finally { await file.close(); }
   }
 
-  async scanAssets(requested?: string[]) {
-    const by_type: Record<string, { file_count: number; total_size: number }> = {};
-    let total_files = 0;
-    let total_size = 0;
-    for (const root of ASSET_ROOTS) {
-      if (requested?.length && !requested.includes(root)) continue;
-      const entries = await this.listFiles(`${this.storage.locations.activeDir}/${root}`);
-      let size = 0;
-      for (const entry of entries) size += (await this.files.stat(entry.path)).size;
-      by_type[root] = { file_count: entries.length, total_size: size };
-      total_files += entries.length;
-      total_size += size;
-    }
-    return { by_type, total_files, total_size };
-  }
-
   async verifyBackup(id: string) {
     this.stageDirectory(id); // validate before constructing any paths
     const local = await this.existingZip(id);
-    if (!local) throw new CommandError(`备份不存在：${id}`);
-    return this.verifyBackupPath(local);
+    if (local) return this.verifyBackupPath(local);
+    const temp = await this.zipFromImport(id);
+    try { return await this.verifyBackupPath(temp); }
+    finally { await this.files.rm(temp, { force: true }).catch(() => undefined); }
   }
 
   private async verifyBackupPath(local: string, check?: CheckBackup) {
@@ -824,15 +1042,27 @@ export class MobileBackupService {
     try {
       const manifest = await this.manifestOf(zip.reader);
       if (manifest.snapshot_kind === 'full') validateForSlotRestore(manifest);
-      const entries = new Map(zip.reader.entries.filter(entry => !entry.isDirectory).map(entry => [entry.name, entry]));
+      const paths = declaredArchiveFiles(manifest);
+      const entries = new Map<string, ZipEntry>();
+      for (const item of validateSecretsArchive(archiveEntries(zip.reader), { allowFullArchive: true })) {
+        if (item.name === MANIFEST_ENTRY || item.name === 'checksums.sha256') continue;
+        if (!paths.has(item.name)) throw new CommandError(`ZIP 包含清单未声明的文件: ${item.name}`);
+        entries.set(item.name, item.entry);
+      }
       const verified: BackupFile[] = [];
-      let vfs: ZipEntry | undefined;
+      const ownedWorkspaces = new Set<string>();
+      let attachments: DatabaseAssetReference[] = [];
       const verify = async (path: string, evidence: BackupFile, sqlite: boolean) => {
         const entry = entries.get(path);
         if (!entry) throw new Error(`备份缺少文件: ${path}`);
-        await this.verifyEntry(zip.reader, entry, evidence, undefined, sqlite, check);
-        verified.push(evidence);
-        if (databaseForArchive(path) === 'vfs') vfs = entry;
+        if (sqlite || isWorkspaceDatabase(path)) {
+          if (entry.size > MAX_DATABASE_BYTES || entry.size !== evidence.size) throw new CommandError(`备份数据库大小无效: ${path}`);
+          const bytes = await zip.reader.readEntry(entry);
+          if (await this.ctx.crypto.sha256Hex(bytes) !== evidence.sha256.toLowerCase()) throw new CommandError(`备份 SHA-256 校验失败: ${path}`);
+          const references = await this.inspectSnapshot(bytes, path, ownedWorkspaces, check, manifest.snapshot_kind === 'full');
+          if (references.length) attachments = attachments.concat(references);
+        } else await this.verifyEntry(zip.reader, entry, evidence, undefined, false, check);
+        verified.push(restoredEvidence(paths.get(path)!));
       };
       for (const file of manifest.files) {
         const db = databaseForArchive(file.path);
@@ -851,8 +1081,8 @@ export class MobileBackupService {
         }
       }
       if (manifest.snapshot_kind === 'full') {
-        if (!vfs || vfs.size > MAX_DATABASE_BYTES) throw new CommandError('备份 VFS 数据库缺失或过大');
-        this.assertBlobEvidence(await this.vfsBlobReferencesFromBytes(await zip.reader.readEntry(vfs), check), verified, check);
+        if (!databases.get('vfs')?.is_valid) throw new CommandError('备份 VFS 数据库缺失或无效');
+        assertDatabaseAssetEvidence(attachments, verified, path => ownedWorkspaces.has(path), check);
       }
     } catch (error) { databaseErrors.push(failureMessage(error)); }
     finally { await zip.close(); }
@@ -863,42 +1093,89 @@ export class MobileBackupService {
     };
   }
 
-  /** Export a desktop-compatible portable ZIP; only an authenticated sealed ZIP contains keys or audit. */
-  async exportPortable(localPath: string, destination: string, password?: string, compressionLevel = 0, check?: CheckBackup): Promise<number> {
+  /** Sanitize a disposable database, leaving the authenticated recovery point untouched. */
+  private async portableDatabaseSnapshot(
+    bytes: Uint8Array, name: DatabaseName, excludeTrash: boolean, live: PortableReferences, check?: CheckBackup,
+  ) {
+    const scratch = `${this.storage.locations.baseDir}/backup-portable-${this.ctx.crypto.randomUUID()}.db`;
+    const archive = archiveForDatabase(name);
+    try {
+      await this.importChecked(scratch, bytes, archive);
+      const db = this.storage.openFile(scratch, { label: `${name}#portable`, mustExist: true });
+      let excluded: Set<string>;
+      try {
+        db.exec('PRAGMA trusted_schema = OFF');
+        if (name === 'mistakes') purgePortablePrivateSettings(db);
+        check?.();
+        excluded = excludeTrash ? purgePortableTrash(db, live) : new Set<string>();
+        // Mobile connections always start in WAL. Detach only this disposable copy
+        // before exporting so readers using sqlite3_deserialize need no sidecar files.
+        db.exec('PRAGMA journal_mode = DELETE');
+      } finally { this.storage.close(db); }
+      const result = this.runtime.exportFile(scratch).slice();
+      assertSqliteDatabase(result, archive);
+      return { bytes: result, excluded };
+    } finally { this.runtime.unlink(scratch); }
+  }
+
+  /** A password seals the original ZIP, including study databases, filenames, attachments and secrets. */
+  async exportPortable(localPath: string, destination: string, password?: string, compressionLevel = 0, check?: CheckBackup, excludeTrash = true) {
     const validation = await this.verifyBackupPath(localPath, check);
     check?.();
     if (!validation.base.is_valid) throw new CommandError(`无法导出无效备份：${validation.base.errors[0]}`);
     const zip = await this.openZip(localPath);
-    const innerPath = this.temp('zip');
     const sealedPath = this.temp('dsbk');
     const compression = compressionLevel > 0 ? 'deflated' : 'stored';
     try {
       const manifest = await this.manifestOf(zip.reader);
-      const portable = structuredClone(manifest);
-      portable.files = portable.files.filter(file => !isPortableExcludedRelativePath(file.path));
-      updateCoverage(portable, 'crypto', 'excluded', []);
-      updateCoverage(portable, 'user-skills', 'excluded', []);
-      updateCoverage(portable, 'audit', 'excluded', []);
-      portable.key_policy = password ? 'included_encrypted' : 'excluded_portable';
-      markPartial(portable);
-
+      const portable = portableManifestObject(manifest, Boolean(password));
+      const included = declaredArchiveFiles(portable);
       if (password) {
-        await this.createZip(innerPath, async writer => {
-          for (const entry of zip.reader.entries) {
-            check?.();
-            if (entry.isDirectory || (entry.name !== MANIFEST_ENTRY && !isPortableExcludedRelativePath(entry.name))) continue;
-            await writer.addStream(entry.name, readChunks(await zip.reader.openEntry(entry)), { compression: 'stored', sizeHint: entry.size, onData: check });
-          }
-        });
+        portable.key_policy = 'included_encrypted';
         check?.();
-        await this.cipherFile(await this.files.openRead(innerPath), sealedPath, password, true);
+        await this.cipherFile(await this.files.openRead(localPath), sealedPath, password, true, check);
       }
       const portablePath = this.temp('zip');
       try {
         const result = await this.createZip(portablePath, async writer => {
-          for (const entry of zip.reader.entries) {
+          // The input ZIP may place attachment bytes before their database. Decide which
+          // files to keep from the cleaned databases before writing any asset to the ZIP.
+          const live = portableReferences();
+          const trashed = new Set<string>();
+          const order = (name: string) => {
+            const database = databaseForArchive(name);
+            return database === 'chat_v2' ? 0 : database ? 1 : 2;
+          };
+          const entries = password ? [] : [...zip.reader.entries].sort((a, b) => order(a.name) - order(b.name));
+          for (const entry of entries) {
             check?.();
-            if (entry.isDirectory || entry.name === MANIFEST_ENTRY || isPortableExcludedRelativePath(entry.name)) continue;
+            const database = databaseForArchive(entry.name);
+            // The same image can also belong to an exercise or a legacy chat
+            // in another database. Wait until we have seen all its owners.
+            if (!database && trashed.size) {
+              for (const path of excludePortableTrashAssets(portable, trashed, live.assets)) included.delete(path);
+              trashed.clear();
+            }
+            const evidence = included.get(entry.name);
+            if (entry.isDirectory || !evidence) continue;
+            const webview = entry.name === 'persistent/webview_settings.json';
+            if (webview || (database && (excludeTrash || database === 'mistakes'))) {
+              if (webview && entry.size > MAX_MANIFEST_BYTES) throw new CommandError('WebView 设置文件过大');
+              const original = await zip.reader.readEntry(entry);
+              let clean: Uint8Array;
+              if (database) {
+                const snapshot = await this.portableDatabaseSnapshot(original, database, excludeTrash, live, check);
+                for (const path of snapshot.excluded) trashed.add(path);
+                clean = snapshot.bytes;
+              } else {
+                clean = new TextEncoder().encode(sanitizeWebviewSettings(new TextDecoder().decode(original), true));
+              }
+              evidence.size = clean.byteLength;
+              evidence.sha256 = await this.ctx.crypto.sha256Hex(clean);
+              if (portable.coverage) updateCoverage(portable, webview ? 'webview-settings' : `database:${database}`, 'complete', [entry.name]);
+              await writer.addBytes(entry.name, clean, { compression: 'stored' });
+              continue;
+            }
             // Leave easily compressible data stored, so our output also satisfies the import ZIP ratio policy.
             const method = entry.size > 1024 ? 'stored' : compression;
             await writer.addStream(entry.name, readChunks(await zip.reader.openEntry(entry)), { compression: method, level: compressionLevel, sizeHint: entry.size, onData: check });
@@ -917,18 +1194,20 @@ export class MobileBackupService {
         });
         check?.();
         await this.files.rename(portablePath, destination, { overwrite: false, createParents: true });
-        return result;
+        return { compressedSize: result, restorable: Boolean(password) && manifest.snapshot_kind === 'full' };
       } finally {
         await this.files.rm(portablePath, { force: true }).catch(() => undefined);
       }
     } finally {
       await zip.close().catch(() => undefined);
-      for (const path of [innerPath, sealedPath]) await this.files.rm(path, { force: true }).catch(() => undefined);
+      if (password) await this.files.rm(sealedPath, { force: true }).catch(() => undefined);
     }
   }
 
-  async importArchive(zipPath: string, requestedId?: string | null, password?: string, local = false, check?: CheckBackup, publish?: () => void): Promise<{
+  async importArchive(zipPath: string, requestedId?: string | null, password?: string | (() => Promise<string | undefined>), local = false, check?: CheckBackup, publish?: () => void): Promise<{
     backupId: string; databaseCount: number; blobCount: number; stageDir: string; restorable: boolean;
+    legacyPartialEncryption?: boolean;
+    legacyAnkiMediaMissing?: boolean;
   }> {
     const tempZip = await this.resolveZip(zipPath);
     const innerPath = this.temp('zip');
@@ -940,18 +1219,23 @@ export class MobileBackupService {
       outer = await this.openZip(tempZip.path);
       const outerManifest = await this.manifestOf(outer.reader);
       const entryList = archiveEntries(outer.reader);
-      validateImportArchive(local ? entryList.filter(item => !isPortableExcludedRelativePath(item.name)) : entryList);
+      if (local) validateSecretsArchive(entryList, { allowFullArchive: true });
+      else validateImportArchive(entryList);
       let manifest = outerManifest;
       const sealed = outer.reader.entries.find(entry => entry.name === ENCRYPTED_SECRETS_ENTRY);
       const entries = new Map(entryList.filter(item => !item.isDirectory).map(item => [item.name, { reader: outer!.reader, entry: item.entry }]));
       if (Boolean(sealed) !== (outerManifest.key_policy === 'included_encrypted')) throw new CommandError('备份清单与密码载荷不一致');
       if (sealed) {
-        if (!password) throw new CommandError(`[${SEALED_BACKUP_PASSWORD_REQUIRED_CODE}] 这是加密备份，请输入导出时设置的备份密码`);
-        if (sealed.size > MAX_SECRET_PAYLOAD) throw new CommandError('加密备份载荷过大');
+        const resolvedPassword = typeof password === 'function' ? await password() : password;
+        if (!resolvedPassword) throw new CommandError(`[${SEALED_BACKUP_PASSWORD_REQUIRED_CODE}] 这是加密备份，请输入导出时设置的备份密码`);
+        const fullEnvelope = outerManifest.files.length === 1 && outerManifest.files[0]?.path === ENCRYPTED_SECRETS_ENTRY;
+        if (fullEnvelope && [...entries.keys()].some(name => ![MANIFEST_ENTRY, ENCRYPTED_SECRETS_ENTRY, 'checksums.sha256'].includes(name))) {
+          throw new CommandError('全量加密备份包含额外的明文文件');
+        }
         const evidence = outerManifest.files.find(file => file.path === ENCRYPTED_SECRETS_ENTRY);
         await this.verifyEntry(outer.reader, sealed, evidence, undefined, false, check);
         try {
-          await this.cipherFile(await outer.reader.openEntry(sealed), innerPath, password, false);
+          await this.cipherFile(await outer.reader.openEntry(sealed), innerPath, resolvedPassword, false, check);
         } catch (error) {
           throw new CommandError(`[${SEALED_BACKUP_DECRYPT_FAILED_CODE}] 无法解封备份：${failureMessage(error)}`);
         }
@@ -959,14 +1243,16 @@ export class MobileBackupService {
         manifest = await this.manifestOf(inner.reader);
         if (manifest.key_policy !== 'included_local' && manifest.key_policy !== 'not_present') throw new CommandError('密封载荷缺少原始完整清单');
         if (manifest.backup_id !== outerManifest.backup_id) throw new CommandError('密封载荷与 ZIP 的备份 ID 不一致');
-        const privateEntries = validateSecretsArchive(archiveEntries(inner.reader));
+        const privateEntries = validateSecretsArchive(archiveEntries(inner.reader), { allowFullArchive: fullEnvelope, decryptedManifest: manifest });
         for (const item of privateEntries) if (item.name !== MANIFEST_ENTRY) entries.set(item.name, { reader: inner.reader, entry: item.entry });
         entries.delete(ENCRYPTED_SECRETS_ENTRY);
-      } else if (password) {
+      } else if (typeof password === 'string' && password) {
         throw new CommandError('此 ZIP 没有密码保护，请清空备份密码后重试');
       }
 
-      const id = sanitizeBackupId(requestedId ?? null) ?? backupId('import');
+      if (requestedId != null && sanitizeBackupId(requestedId) !== requestedId) throw new CommandError('备份 ID 无效');
+      const id = requestedId ?? backupId('import');
+      if (!local && await this.existingZip(id)) throw new CommandError(`该 ID 已有本地备份：${id}`);
       stageDir = `${this.backupRoot}/imports/${id}`;
       const stage = stageDir;
       // A failed or interrupted import never leaves an activatable stage. Do not overwrite a completed one.
@@ -992,10 +1278,10 @@ export class MobileBackupService {
         if (!evidence) throw new CommandError(`ZIP 包含清单未声明的文件: ${archive}`);
         declared.delete(archive);
         const db = databaseForArchive(archive);
-        const candidate = assetRelative(archive);
-        const workspaceDb = /^workspaces\/ws_[A-Za-z0-9_-]+\.db$/.test(archive) ? archive : null;
+        const candidate = assetRelative(evidence.destination ?? archive);
+        const workspaceDb = isWorkspaceDatabase(archive) ? archive : null;
         const asset = candidate?.startsWith('workspaces/agents/') ? null : candidate;
-        const target = stagedArchiveTarget(archive);
+        const target = stagedArchiveTarget(archive, evidence.destination);
         if (target !== null) {
           if (targets.has(target)) throw new CommandError(`ZIP 包含重复恢复目标: ${target}`);
           targets.add(target);
@@ -1003,22 +1289,38 @@ export class MobileBackupService {
             if (entry.size > MAX_DATABASE_BYTES) throw new CommandError(`备份数据库过大: ${archive}`);
             if (db) databases.add(db);
           }
-          if (asset) blobCount += 1;
+          if (asset && !workspaceDb) blobCount += 1;
         }
         await this.verifyEntry(reader, entry, evidence, target === null ? undefined : `${stage}/${target}`, db !== null || workspaceDb !== null, check);
-        verified.push(evidence);
+        verified.push(restoredEvidence(evidence));
       }
       if (declared.size > 0) throw new CommandError(`ZIP 缺少清单声明的文件: ${[...declared.keys()][0]}`);
       const required = CORE_DATABASES.filter(name => !databases.has(name));
-      const restorable = (local || Boolean(sealed)) && manifest.snapshot_kind === 'full' && required.length === 0;
+      let legacyAnkiMediaMissing = false;
       if (manifest.snapshot_kind === 'full') {
         validateForSlotRestore(manifest);
-        this.assertBlobEvidence(await this.stagedBlobReferences(stage, check), verified, check);
+        try { await this.inspectStagedDatabases(stage, manifest, verified, check); }
+        catch (error) {
+          if (!retainLegacyAnkiArchive(manifest, error)) throw error;
+          legacyAnkiMediaMissing = true;
+        }
+        await this.verifyStagedKeys(stage);
       }
+      const restorable = (local || Boolean(sealed)) && manifest.snapshot_kind === 'full' && required.length === 0;
       check?.();
       publish?.();
       await this.files.writeAtomic(`${stage}/${MANIFEST_ENTRY}`, JSON.stringify({ ...manifest, mobile_restorable: restorable }));
-      return { backupId: id, databaseCount: databases.size, blobCount, stageDir: stage, restorable };
+      // An external import is now a user-visible record. A local extraction is
+      // still only a cache of its intact ZIP and can be rebuilt on the next try.
+      if (!local) stageDir = undefined;
+      if (!await this.hasStagedFiles(stage, declaredArchiveFiles(manifest).values())) {
+        throw new CommandError(`导入后的备份 ${id} 文件缺失或大小不符。请重新选择原 ZIP 或从云端重新取回。`);
+      }
+      return {
+        backupId: id, databaseCount: databases.size, blobCount, stageDir: stage, restorable,
+        ...(sealed && hasUnsealedDatabase(entryList) ? { legacyPartialEncryption: true } : {}),
+        ...(legacyAnkiMediaMissing ? { legacyAnkiMediaMissing: true } : {}),
+      };
     } catch (error) {
       if (stageDir) await this.files.rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
       throw error;
@@ -1039,10 +1341,14 @@ export class MobileBackupService {
     try {
       for await (const bytes of readChunks(await reader.openEntry(entry))) {
         check?.();
-        if (sqlite && position < header.length) header.set(bytes.subarray(0, header.length - position), position);
+        if (position < header.length) header.set(bytes.subarray(0, header.length - position), position);
         hasher.update(bytes);
         await file?.write(bytes, position);
         position += bytes.byteLength;
+      }
+      // The shared decoder streams v2. V1 must fit in one in-memory allocation.
+      if (entry.name === ENCRYPTED_SECRETS_ENTRY && entry.size > MAX_LEGACY_SECRET_PAYLOAD && header[4] !== 2) {
+        throw new CommandError('旧版加密备份载荷过大');
       }
       if (sqlite && (bytesHeader(header) !== SQLITE_HEADER || position < 512 || position % 512 !== 0)) throw new CommandError(`SQLite 文件大小无效: ${entry.name}`);
       if (!/^[a-fA-F0-9]{64}$/.test(evidence.sha256) || hasher.digestHex().toLowerCase() !== evidence.sha256.toLowerCase()) {
@@ -1061,44 +1367,133 @@ export class MobileBackupService {
     return `${this.backupRoot}/imports/${id}`;
   }
 
-  private async verifyStage(id: string): Promise<string> {
+  private async readStage(id: string, purpose: 'list' | 'use' = 'use') {
     const stage = this.stageDirectory(id);
     const marker = `${stage}/${MANIFEST_ENTRY}`;
     if (!await this.files.exists(marker)) throw new CommandError('备份导入未完成，不能恢复数据');
     let staged: { mobile_restorable?: boolean } | null;
     try { staged = JSON.parse(await this.files.readText(marker, { maxBytes: MAX_MANIFEST_BYTES })); }
     catch { throw new CommandError('恢复暂存清单无法读取或格式无效'); }
-    if (staged?.mobile_restorable !== true) throw new CommandError('便携或部分归档不能替换当前数据槽');
-    return stage;
+    const manifest = parseManifest(staged);
+    if (manifest.is_incremental) {
+      validateUntrusted(manifest);
+      if (purpose === 'list') return { stage, manifest, restorable: false };
+      checkManifestCompatibility(manifest);
+    }
+    const restorable = staged?.mobile_restorable === true && manifest.snapshot_kind === 'full';
+    if (restorable) validateForSlotRestore(manifest);
+    return { stage, manifest, restorable };
   }
 
   private replacements(stage: string) {
     const live = this.storage.locations.activeDir;
     const base = this.storage.locations.baseDir;
     return [
-      ...ASSET_ROOTS.map(name => ({ destination: `${live}/${name}`, source: `${stage}/live/${name}`, directory: true, preserveIfAbsent: false })),
+      ...[...ASSET_ROOTS, ISOLATED_ROOT].map(name => ({ destination: `${live}/${name}`, source: `${stage}/live/${name}`, directory: true, preserveIfAbsent: false })),
       ...PERSISTENT_FILES.map(name => ({ destination: `${live}/${name}`, source: `${stage}/live/${name}`, directory: false, preserveIfAbsent: false })),
       { destination: `${base}/${SECURE_ROOT}`, source: `${stage}/root/${SECURE_ROOT}`, directory: true, preserveIfAbsent: true },
       { destination: `${base}/${ROOT_CRYPTO}`, source: `${stage}/root/${ROOT_CRYPTO}`, directory: false, preserveIfAbsent: true },
     ];
   }
 
-  private async restoreFile(source: string, destination: string, directory: boolean, hasSource: boolean): Promise<void> {
+  private async assertCloudCredentialsSettled(): Promise<void> {
+    const path = `${this.storage.locations.baseDir}/${SECURE_ROOT}/${CLOUD_CREDENTIAL_KEYS[1]}.enc`;
+    if (await this.files.exists(path)) throw new CommandError('本机云凭据尚未完成保存，请先完成或取消云配置修改再恢复');
+  }
+
+  /** Keep the recipient's cloud account bound to its own seed. Rewrap only other service
+   * credentials from the backup before any live data changes, including on interrupted replay. */
+  private async prepareDestinationCloud(stage: string, settings: Context['settings'] | undefined): Promise<string | undefined> {
+    await this.assertCloudCredentialsSettled();
+    // Storage boots before settings, and recovery-only workers do not load account services.
+    const secrets = this.ctx.get('secrets') as Context['secrets'] | undefined;
+    if (!settings || !secrets) return;
+    const binding = await localCloudBindingForRestore({
+      settings, secrets, app: this.ctx.app, logger: this.ctx.logger.bind(this.ctx),
+    }, ANDROID_CAPABILITIES);
+    if (!binding) return;
+    if (!await this.files.exists(`${stage}/root/${SECURE_ROOT}`)) return binding.config;
+    const target = `${stage}/destination-cloud`;
+    const origin = `${this.storage.locations.baseDir}/${SECURE_ROOT}`;
+    const [active, pending, generation] = CLOUD_CREDENTIAL_KEYS;
+    try {
+      // A process may have stopped before publishing the activation intent.
+      if (await this.files.exists(target)) await this.files.rm(target, { recursive: true });
+      for (const name of ['.key_seed', `${active}.enc`, `${generation}.enc`]) {
+        if (name === `${generation}.enc` && !binding.generation && !await this.files.exists(`${origin}/${name}`)) continue;
+        await this.copyFile(`${origin}/${name}`, `${target}/${SECURE_ROOT}/${name}`);
+      }
+      // This scratch path can be reused after a failed attempt. Never reuse a cached seed.
+      const staging = createMobileSecrets(this.files, this.ctx.crypto, target);
+      const local = staging.openFallbackStore();
+      if (await this.files.exists(`${origin}/${pending}.enc`) || !await local.getCloudCredentials()
+        || await local.cloudCredentialsActiveGeneration() !== binding.generation) {
+        throw new CommandError('本机云配置已变化，请重试恢复');
+      }
+      const imported = staging.openStore(`${stage}/root`);
+      for (const key of await imported.listSensitiveKeys()) {
+        if (isCloudCredentialFile(`${key}.enc`)) continue;
+        const value = await imported.getSecret(key);
+        if (value === null) throw new CommandError('无法读取备份中的服务凭据');
+        await local.saveSecret(key, value);
+      }
+      return binding.config;
+    } catch (error) {
+      await this.files.rm(target, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** The account copy is derived locally and is outside the source ZIP manifest.
+   * Reject a torn or stale rewrap before replay writes even the first database. */
+  private async verifyDestinationCloud(stage: string): Promise<void> {
+    const source = `${stage}/root`;
+    if (!await this.files.exists(`${source}/${SECURE_ROOT}`)) return;
+    const target = `${stage}/destination-cloud`;
+    const dir = `${target}/${SECURE_ROOT}`;
+    const invalid = () => new CommandError('本机云凭据恢复暂存不完整或无效，请改用完整备份恢复');
+    if (!await this.files.exists(`${dir}/.key_seed`)) throw invalid();
+    const staging = createMobileSecrets(this.files, this.ctx.crypto, target);
+    const local = staging.openFallbackStore();
+    const imported = staging.openStore(source);
+    const [active, , generation] = CLOUD_CREDENTIAL_KEYS;
+    const allowed = new Set(['.key_seed', `${active}.enc`, `${generation}.enc`]);
+    if (!await local.getCloudCredentials()) throw invalid();
+    for (const key of await imported.listSensitiveKeys()) {
+      if (isCloudCredentialFile(`${key}.enc`)) continue;
+      allowed.add(`${key}.enc`);
+      if (await local.getSecret(key) !== await imported.getSecret(key)) throw invalid();
+    }
+    for (const entry of await this.files.readDir(dir)) {
+      if (entry.kind !== 'file' || !allowed.has(entry.name)) throw invalid();
+    }
+  }
+
+  private async restoreFile(source: string, destination: string, directory: boolean, hasSource: boolean, accountStage?: string): Promise<void> {
+    if (hasSource && destination === `${this.storage.locations.activeDir}/webview_settings.json`) {
+      const json = await this.files.readText(source, { maxBytes: MAX_MANIFEST_BYTES });
+      await this.files.writeAtomic(destination, sanitizeWebviewSettings(json), { createParents: true });
+      return;
+    }
     await this.files.rm(destination, { recursive: directory, force: true });
     if (!hasSource) return;
-    if (directory) await this.copyBlobTree(source, destination);
+    if (destination === `${this.storage.locations.baseDir}/${SECURE_ROOT}`) {
+      if (accountStage) await this.copyBlobTree(`${accountStage}/destination-cloud/${SECURE_ROOT}`, destination);
+      else await this.copyBlobTree(source, destination, true);
+    } else if (directory) await this.copyBlobTree(source, destination);
     else await this.copyFile(source, destination);
   }
 
   private async readRestoreIntent(): Promise<MobileRestoreIntent> {
     let raw: unknown;
-    try { raw = JSON.parse(await this.files.readText(this.restoreIntent, { maxBytes: 1024 })); }
+    try { raw = JSON.parse(await this.files.readText(this.restoreIntent, { maxBytes: 64 * 1024 })); }
     catch { throw new CommandError('无法读取上次数据恢复的意图文件'); }
     if (raw === null || typeof raw !== 'object' || !('id' in raw) || typeof raw.id !== 'string' || sanitizeBackupId(raw.id) !== raw.id) {
       throw new CommandError('待恢复数据的意图文件无效');
     }
     const previous = 'previousBackupId' in raw && typeof raw.previousBackupId === 'string' ? raw.previousBackupId : null;
-    return { id: raw.id, ...(previous && sanitizeBackupId(previous) === previous ? { previousBackupId: previous } : {}) };
+    const destinationCloud = 'destinationCloud' in raw && typeof raw.destinationCloud === 'string' ? raw.destinationCloud : undefined;
+    return { id: raw.id, destinationCloud, ...(previous && sanitizeBackupId(previous) === previous ? { previousBackupId: previous } : {}) };
   }
 
   /** Replay an interrupted activation before any migrations or business connections can open a database. */
@@ -1106,7 +1501,7 @@ export class MobileBackupService {
     let intent: MobileRestoreIntent | undefined;
     try {
       intent = await this.readRestoreIntent();
-      await this.activatePendingStage(await this.validatePendingStage(intent.id));
+      await this.activatePendingStage(await this.validatePendingStage(intent.id), intent.destinationCloud);
       return { id: intent.id, reason: null, previousBackupId: null, previousBackupBytes: 0 };
     } catch (error) {
       const previous = intent?.previousBackupId;
@@ -1142,19 +1537,15 @@ export class MobileBackupService {
 
   private async validatePendingStage(id: string, check?: CheckBackup) {
     if (!this.runtime.importDb) throw new CommandError('当前运行时无法导入 SQLite 数据库');
-    const stage = await this.verifyStage(id);
-    const manifestPath = `${stage}/${MANIFEST_ENTRY}`;
-    let manifest: BackupManifest;
-    try { manifest = parseManifest(JSON.parse(await this.files.readText(manifestPath, { maxBytes: MAX_MANIFEST_BYTES }))); }
-    catch { throw new CommandError('恢复暂存清单无法读取或格式无效'); }
-    validateUntrusted(manifest);
-    validateForSlotRestore(manifest);
+    const { stage, manifest, restorable } = await this.readStage(id);
+    if (!restorable) throw new CommandError('便携或部分归档不能替换当前数据槽');
+    checkManifestCompatibility(manifest);
     const evidence = [...declaredArchiveFiles(manifest).values()];
     const targets = new Set<string>();
     const databases = new Set<DatabaseName>();
     for (const file of evidence) {
       check?.();
-      const target = stagedArchiveTarget(file.path);
+      const target = stagedArchiveTarget(file.path, file.destination);
       if (target === null) continue;
       if (targets.has(target)) throw new CommandError('恢复暂存清单包含重复目标');
       targets.add(target);
@@ -1185,29 +1576,42 @@ export class MobileBackupService {
         if (entry.kind === 'file' && !targets.has(`${kind}/${entry.relativePath}`)) throw new CommandError('恢复暂存包含未声明的数据文件');
       }
     }
-    this.assertBlobEvidence(await this.stagedBlobReferences(stage, check), evidence, check);
+    await this.inspectStagedDatabases(stage, manifest, evidence.map(restoredEvidence), check);
     await this.verifyStagedKeys(stage);
-    return { stage, present };
+    const isolatedDomains = ISOLATED_DOMAINS.map(([domain]) => domain)
+      .filter(domain => [...targets].some(target => target.startsWith(`live/${ISOLATED_ROOT}/${domain}/`)));
+    const isolatedCount = [...targets].filter(target => target.startsWith(`live/${ISOLATED_ROOT}/`)).length;
+    const hasCloud = evidence.some(file => file.path.startsWith('crypto/.secure/') && isCloudCredentialFile(file.path));
+    return { stage, present, isolatedDomains, isolatedCount, hasCloud };
   }
 
-  private async activatePendingStage({ stage, present }: Awaited<ReturnType<MobileBackupService['validatePendingStage']>>): Promise<void> {
-    const importDb = this.runtime.importDb;
-    if (!importDb) throw new CommandError('当前运行时无法导入 SQLite 数据库');
+  private async activatePendingStage({ stage, present }: Awaited<ReturnType<MobileBackupService['validatePendingStage']>>, destinationCloud?: string): Promise<void> {
+    await this.assertCloudCredentialsSettled();
+    if (destinationCloud) await this.verifyDestinationCloud(stage);
     for (const db of present) {
       const bytes = await this.files.readBytes(`${stage}/${archiveForDatabase(db)}`, { maxBytes: MAX_DATABASE_BYTES });
-      if (await importDb.call(this.runtime, this.storage.pathOf(db), bytes) !== bytes.byteLength) throw new CommandError(`恢复数据库写入不完整：${db}`);
+      await this.importChecked(this.storage.pathOf(db), bytes, db);
     }
     for (const { source, destination, directory, preserveIfAbsent } of this.replacements(stage)) {
       const hasSource = await this.files.exists(source);
       if (!hasSource && preserveIfAbsent) continue;
-      await this.restoreFile(source, destination, directory, hasSource);
+      await this.restoreFile(source, destination, directory, hasSource, destinationCloud ? stage : undefined);
     }
-    await this.files.rm(this.restoreIntent, { force: true });
+    await this.commitRestore();
+    await this.files.rm(`${stage}/destination-cloud`, { recursive: true, force: true }).catch(() => undefined);
     await this.files.rm(`${stage}/rollback`, { recursive: true, force: true }).catch(() => undefined);
     this.ctx.logger('storage').info('Recovered interrupted mobile backup activation');
   }
 
+  private async commitRestore(): Promise<void> {
+    await this.files.rename(this.restoreIntent, mobileRestoreActivationPath(this.storage.locations.baseDir), { overwrite: true });
+  }
+
   private async verifyStagedKeys(stageDir: string): Promise<void> {
+    const secure = `${stageDir}/root/${SECURE_ROOT}`;
+    if (await this.files.exists(secure) && !await this.files.exists(`${secure}/.key_seed`)) {
+      throw new CommandError('备份包含安全存储数据但缺少 .key_seed');
+    }
     for (const name of [ROOT_CRYPTO, `${SECURE_ROOT}/.key_seed`]) {
       const path = `${stageDir}/root/${name}`;
       if (!await this.files.exists(path)) continue;
@@ -1219,34 +1623,23 @@ export class MobileBackupService {
   }
 
   /** Close active connections and replace the validated snapshot, leaving an intent before the first write. */
-  async restoreArchive(id: string): Promise<{ databaseCount: number; blobCount: number; preRestoreZip: string | null }> {
-    const stageDir = await this.verifyStage(id);
+  async restoreArchive(id: string) {
     if (await this.files.exists(this.restoreIntent)) throw new CommandError('已有未完成的备份恢复，请重启应用');
-    await this.verifyStagedBlobs(stageDir);
-    await this.verifyStagedKeys(stageDir);
-    const present: DatabaseName[] = [];
-    for (const database of ['vfs', 'llm_usage', 'chat_v2', 'mistakes', 'audit'] as DatabaseName[]) {
-      const archive = archiveForDatabase(database);
-      if (await this.files.exists(`${stageDir}/${archive}`).catch(() => false)) present.push(database);
-    }
-    if (!CORE_DATABASES.every(name => present.includes(name))) {
-      throw new CommandError('导入暂存备份不完整，拒绝覆盖活动数据槽');
-    }
+    const { stage: stageDir, present, isolatedDomains, isolatedCount, hasCloud } = await this.validatePendingStage(id);
+    const settings = this.ctx.get('settings') as Context['settings'] | undefined;
+    const destinationSync = deviceSyncSettingsForRestore(key => settings?.get(key) ?? null);
+    const destinationCloud = await this.prepareDestinationCloud(stageDir, settings);
 
-    // 关闭全部连接并拒绝新连接：sahpool 对已打开的文件导入结果未定义，后台任务也不能在
-    // `importDb` 覆盖库文件时重新打开旧连接。成功后由调用方重载页面，屏障无需释放。
-    const importDb = this.runtime.importDb;
-    if (typeof importDb !== 'function') {
-      throw new CommandError('当前运行时不支持数据库导入（importDb 缺失）');
-    }
+    // Keep readers out until every replaced file is durable or fully rolled back.
     let lease: MaintenanceLease;
     try {
       lease = await this.storage.enterMaintenance([...CORE_DATABASES, 'audit']);
     } catch (error) {
+      await this.files.rm(`${stageDir}/destination-cloud`, { recursive: true, force: true }).catch(() => undefined);
       throw new CommandError(`无法进入维护模式，已取消恢复: ${failureMessage(error)}`);
     }
     let assetCount = 0;
-    let previous: { zipPath: string; backupId: string };
+    let previous: Awaited<ReturnType<MobileBackupService['exportBackup']>>;
     let intentWritten = false;
     let keepMaintenance = false;
     const snapshots = new Map<DatabaseName, Uint8Array | null>();
@@ -1272,24 +1665,25 @@ export class MobileBackupService {
       } catch (error) {
         if (!isFileNotFound(error)) throw error;
       }
-      const intent: MobileRestoreIntent = { id, previousBackupId: previous.backupId };
+      // A partial copy is useful for manual extraction only. Never offer it as a rollback target.
+      await this.assertCloudCredentialsSettled();
+      const intent: MobileRestoreIntent = { id, destinationCloud, destinationSync, ...(previous.restorable ? { previousBackupId: previous.backupId } : {}) };
       await this.files.writeAtomic(this.restoreIntent, JSON.stringify(intent), { createParents: true });
       intentWritten = true;
       for (const database of present) {
         const archive = archiveForDatabase(database);
-        const bytes = await this.files.readBytes(`${stageDir}/${archive}`);
-        assertSqliteDatabase(bytes, archive);
+        const bytes = await this.files.readBytes(`${stageDir}/${archive}`, { maxBytes: MAX_DATABASE_BYTES });
         overwritten.push(database);
-        await importDb.call(this.runtime, this.storage.pathOf(database), bytes);
+        await this.importChecked(this.storage.pathOf(database), bytes, database);
       }
       for (const [index, { source, destination, directory, preserveIfAbsent }] of this.replacements(stageDir).entries()) {
         const hasReplacement = await this.files.exists(source);
         if (!hasReplacement && preserveIfAbsent) continue;
         const backup = await this.stageActiveFiles(destination, `${stageDir}/rollback/${index}`, directory);
         replaced.push({ destination, backup, directory });
-        await this.restoreFile(source, destination, directory, hasReplacement);
+        await this.restoreFile(source, destination, directory, hasReplacement, destinationCloud ? stageDir : undefined);
       }
-      await this.files.rm(this.restoreIntent, { force: true });
+      await this.commitRestore();
       keepMaintenance = true;
     } catch (error) {
       const rollbackErrors: unknown[] = [];
@@ -1310,7 +1704,7 @@ export class MobileBackupService {
           if (bytes === null) {
             if (this.runtime.exists(target)) this.runtime.unlink(target);
           } else {
-            await importDb.call(this.runtime, target, bytes);
+            await this.importChecked(target, bytes, database);
           }
         } catch (rollbackError) { rollbackErrors.push(rollbackError); }
       }
@@ -1329,13 +1723,20 @@ export class MobileBackupService {
       throw error;
     } finally {
       if (!keepMaintenance) lease.release();
+      if (!keepMaintenance || !await this.files.exists(this.restoreIntent).catch(() => true)) {
+        await this.files.rm(`${stageDir}/destination-cloud`, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
     for (const { backup, directory } of replaced) {
       if (backup) await this.files.rm(backup, { recursive: directory, force: true }).catch((error) => {
         this.ctx.logger('storage').warn(`恢复成功后清理暂存失败: ${failureMessage(error)}`);
       });
     }
-    return { databaseCount: present.length, blobCount: assetCount, preRestoreZip: previous.zipPath };
+    return {
+      databaseCount: present.length, blobCount: assetCount, preRestoreZip: previous.zipPath,
+      preRestoreBackupId: previous.backupId, preRestoreRestorable: previous.restorable,
+      isolatedDomains, isolatedCount, cloudSetupRequired: hasCloud && !destinationCloud, localCloudPreserved: Boolean(destinationCloud),
+    };
   }
 
   /** Save the old value before the destination is touched, since OPFS cannot atomically rename directories. */
@@ -1356,10 +1757,11 @@ export class MobileBackupService {
   }
 
   /** 逐文件复制目录树；中途失败时清掉半成品目标目录（源目录保持原样）。 */
-  private async copyBlobTree(sourceRoot: string, destinationRoot: string): Promise<void> {
+  private async copyBlobTree(sourceRoot: string, destinationRoot: string, excludeCloudCredentials = false): Promise<void> {
     try {
       for await (const entry of this.files.walk(sourceRoot, { includeDirectories: false })) {
         if (entry.kind !== 'file') continue;
+        if (excludeCloudCredentials && isCloudCredentialFile(entry.relativePath)) continue;
         await this.copyFile(entry.path, `${destinationRoot}/${entry.relativePath}`);
       }
     } catch (error) {
@@ -1371,9 +1773,10 @@ export class MobileBackupService {
   private async copyFile(sourcePath: string, destination: string): Promise<void> {
     const stream = await this.files.openRead(sourcePath);
     const source = stream.getReader();
-    const sink = await this.files.openFile(destination, { mode: 'truncate', createParents: true });
+    let sink: Awaited<ReturnType<FilesService['openFile']>> | undefined;
     let position = 0;
     try {
+      sink = await this.files.openFile(destination, { mode: 'truncate', createParents: true });
       for (;;) {
         const next = await source.read();
         if (next.done) break;
@@ -1384,7 +1787,7 @@ export class MobileBackupService {
     } finally {
       await source.cancel().catch(() => undefined);
       source.releaseLock();
-      await sink.close().catch(() => undefined);
+      await sink?.close();
     }
   }
 

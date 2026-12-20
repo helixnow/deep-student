@@ -6,6 +6,25 @@ import { isJsonObject, parseJsonLossless, stringifyJsonLossless } from '../../..
 
 export type ChangeOperation = 'Insert' | 'Update' | 'Delete';
 
+export function removed(row: EngineChange): boolean {
+  return row.operation === 'Delete' || (isJsonObject(row.data) && row.data.deleted_at != null);
+}
+
+/** A generic Delete on a tombstone-capable table means move to trash.
+ * Only an explicit hard_delete authorizes removing the retained body. */
+export function recordDeletionState(row: EngineChange) {
+  if (row.operation === 'Delete' && row.hard_delete === true) return 'purged';
+  if (removed(row) || (row.table_name === 'chat_v2_sessions'
+      && isJsonObject(row.data) && row.data.persist_status === 'deleted')) return 'trash';
+  return 'active';
+}
+
+export function reviewOwner(row: EngineChange): string | undefined {
+  return (row.table_name === 'fsrs_card_states' || row.table_name === 'fsrs_review_logs')
+    && isJsonObject(row.data) && typeof row.data.anki_card_id === 'string'
+    ? row.data.anki_card_id : undefined;
+}
+
 export interface EngineChange {
   table_name: string;
   record_id: string;

@@ -15,7 +15,7 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import { dstu, folderApi, type DstuNode } from '@/dstu';
-import { sessionManager } from '@/features/chat';
+import { sessionManager } from '@/features/chat/core/session';
 import { dispatchTypedEvent } from '@/events';
 import type { ActiveSpaceSelection, WorkbenchLayoutPreset } from '@/shared/study-space/types';
 import type { DisplayMode, WorkbenchWindow } from './types';

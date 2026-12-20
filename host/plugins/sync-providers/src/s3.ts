@@ -20,14 +20,13 @@
  * verification after every upload.
  */
 
-import { sha256Hasher } from './hashing.ts';
+import { sha256Hasher, sha256Hex } from './hashing.ts';
 import {
   AbortMultipartUploadCommand,
   CompleteMultipartUploadCommand,
   CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
-  HeadBucketCommand,
   HeadObjectCommand,
   ListMultipartUploadsCommand,
   ListObjectsV2Command,
@@ -41,10 +40,9 @@ import { createS3RequestHandler } from './s3_http.ts';
 import type { FileInfo, DownloadProgressCallback, UploadProgressCallback, S3Config } from '../api.ts';
 import { concatBytes } from './bytes.ts';
 import { CloudStorageError, ioError } from './errors.ts';
-import { openFile, randomTempName, renameOver, statFile, type OpenFile } from './fsutil.ts';
+import { canReuseCompleteDownload, openFile, randomTempName, renameOver, statFile, type OpenFile } from './fsutil.ts';
 import { fs } from './local-fs.ts';
 import { defaultLogSink, type LogSink } from './logging.ts';
-import { calculateFileHash } from './resume.ts';
 import {
   BoundedMemoryBody,
   CHUNK_SIZE,
@@ -156,7 +154,7 @@ interface AwsErrorShape {
   message?: string;
   code?: string;
   Code?: string;
-  $metadata?: { httpStatusCode?: number };
+  $metadata?: { httpStatusCode?: number; attempts?: number };
 }
 
 function awsErrorShape(error: unknown): AwsErrorShape {
@@ -285,11 +283,9 @@ export class S3Storage extends CloudStorageBase {
   }
 
   override async checkConnection(): Promise<void> {
-    try {
-      await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }), { abortSignal: syncCancelSignal() });
-    } catch (error) {
-      throw new CloudStorageError('Network', `S3 连接检测失败: ${s3ErrorDetail(error)}`);
-    }
+    // A bucket HEAD can succeed through a login gateway or with no list
+    // permission on the selected prefix. Probe a single bounded page instead.
+    await this.listObjects('', true);
   }
 
   override async putFile(key: string, localPath: string, progress?: UploadProgressCallback | null): Promise<string> {
@@ -301,10 +297,13 @@ export class S3Storage extends CloudStorageBase {
     progress?.(0, fileSize);
 
     if (fileSize < MIN_MULTIPART_SIZE) {
-      const checksum = await calculateFileHash(localPath);
       let body: Uint8Array;
       try { body = await fs.readFile(localPath); }
       catch (error) { throw new CloudStorageError('FileSystem', `读取文件失败: ${ioError(error)}`); }
+      if (body.byteLength !== fileSize) {
+        throw new CloudStorageError('Validation', '本地文件大小在 S3 上传期间已变化，请重试');
+      }
+      const checksum = sha256Hex(body);
       assertSyncNotCancelled();
       try {
         await this.client.send(new PutObjectCommand({
@@ -373,6 +372,9 @@ export class S3Storage extends CloudStorageBase {
       } finally { await handle.close(); }
 
       assertSyncNotCancelled();
+      if (uploaded !== fileSize) {
+        throw new CloudStorageError('Validation', '本地文件大小在 S3 分块上传期间已变化，请重试');
+      }
       try {
         await this.client.send(new CompleteMultipartUploadCommand({
           Bucket: this.bucket,
@@ -531,11 +533,9 @@ export class S3Storage extends CloudStorageBase {
     const info = await this.stat(key);
     if (info === null) throw new CloudStorageError('NotFound', '云端文件不存在');
     const totalSize = info.size;
-    if (resumeFrom > totalSize) {
-      throw new CloudStorageError('Validation', `本地断点（${resumeFrom} 字节）大于云端对象（${totalSize} 字节），断点无效，请删除断点文件后整包重新下载`);
-    }
+    const complete = await canReuseCompleteDownload(dest, resumeFrom, totalSize);
     progress?.(resumeFrom, totalSize);
-    if (resumeFrom === totalSize) return resumeFrom;
+    if (complete) return resumeFrom;
 
     let body: ObjectBody;
     let contentRange: string | null;
@@ -569,6 +569,7 @@ export class S3Storage extends CloudStorageBase {
       }
     }
     let written = actualStart;
+    const interrupted = () => new CloudStorageError('Network', `S3 下载在 ${written}/${totalSize} 字节处中断（已写入的断点保留，可重试续传）`);
     try {
       for await (const chunk of readChunks(body, MEMORY_GET_STALL_SECS * 1000, 'S3 续传下载停滞超过 90 秒，连接可能已断开（已写入的断点保留，可重试续传）')) {
         if (written + chunk.byteLength > totalSize) {
@@ -579,11 +580,12 @@ export class S3Storage extends CloudStorageBase {
         progress?.(written, totalSize);
       }
       await handle.sync();
+    } catch (error) {
+      if (error instanceof CloudStorageError || syncCancelSignal()?.aborted) throw error;
+      throw interrupted();
     } finally { await handle.close(); }
 
-    if (written !== totalSize) {
-      throw new CloudStorageError('Network', `S3 下载在 ${written}/${totalSize} 字节处中断（已写入的断点保留，可重试续传）`);
-    }
+    if (written !== totalSize) throw interrupted();
     return actualStart;
   }
 
@@ -628,14 +630,37 @@ export class S3Storage extends CloudStorageBase {
   }
 
   override async put(key: string, data: Uint8Array): Promise<void> {
+    await this.putObject(key, data);
+  }
+
+  // S3-compatible services vary. Keep the global unconditional capability
+  // default. Verified manifest publication probes the requested precondition
+  // on a staging key before using these methods on a live index.
+  override putIfAbsent(key: string, data: Uint8Array): Promise<boolean> {
+    return this.putObject(key, data, { IfNoneMatch: '*' });
+  }
+
+  putIfMatch(key: string, data: Uint8Array, etag: string): Promise<boolean> {
+    return this.putObject(key, data, { IfMatch: etag });
+  }
+
+  private async putObject(
+    key: string, data: Uint8Array, condition?: { IfMatch: string } | { IfNoneMatch: '*' },
+  ): Promise<boolean> {
     try {
       await this.client.send(new PutObjectCommand({
         Bucket: this.bucket,
         Key: this.fullKey(key),
         Body: data,
         ContentLength: data.byteLength,
+        ...condition,
       }), { abortSignal: syncCancelSignal() });
+      return true;
     } catch (error) {
+      const metadata = awsErrorShape(error).$metadata;
+      // A retried conditional request can return 412 after the first attempt
+      // actually committed and only its response was lost. Keep that ambiguous.
+      if (condition && metadata?.httpStatusCode === 412 && metadata.attempts === 1) return false;
       throw new CloudStorageError('Network', `S3 上传失败: ${s3ErrorDetail(error)}`);
     }
   }
@@ -712,8 +737,13 @@ export class S3Storage extends CloudStorageBase {
   }
 
   override async list(prefix: string): Promise<FileInfo[]> {
+    return this.listObjects(prefix, false);
+  }
+
+  private async listObjects(prefix: string, probe: boolean): Promise<FileInfo[]> {
     const fullPrefix = this.fullKey(prefix);
     const files: FileInfo[] = [];
+    const seenTokens = new Set<string>();
     let continuationToken: string | null = null;
     for (;;) {
       let output;
@@ -721,16 +751,36 @@ export class S3Storage extends CloudStorageBase {
         output = await this.client.send(new ListObjectsV2Command({
           Bucket: this.bucket,
           Prefix: fullPrefix,
+          ...(probe ? { MaxKeys: 1 } : {}),
           ...(continuationToken === null ? {} : { ContinuationToken: continuationToken }),
         }), { abortSignal: syncCancelSignal() });
       } catch (error) {
         throw new CloudStorageError('Network', `S3 列出文件失败: ${s3ErrorDetail(error)}`);
       }
 
-      for (const object of output.Contents ?? []) {
-        const key = object.Key ?? '';
+      // Some gateways return a login page with HTTP 200. The SDK can decode
+      // that into an object with no list fields. It is not an empty root.
+      const objects = output.Contents ?? [];
+      const compactEmpty = output.Name === this.bucket && output.KeyCount === 0
+        && !objects.length && !output.NextContinuationToken;
+      if ((typeof output.IsTruncated !== 'boolean' && !compactEmpty)
+          || (output.Name !== undefined && output.Name !== this.bucket)
+          || (output.Prefix !== undefined && output.Prefix !== fullPrefix)
+          || (output.KeyCount !== undefined && output.KeyCount !== objects.length)
+          || (output.IsTruncated === false && output.NextContinuationToken)
+          || output.CommonPrefixes?.length) {
+        throw new CloudStorageError('Network', 'S3 未返回有效的对象列表，请检查服务地址和登录状态');
+      }
+      for (const object of objects) {
+        const key = object.Key;
+        if (!key || !key.startsWith(fullPrefix)) {
+          throw new CloudStorageError('Network', 'S3 列表包含无效路径或超出请求目录的对象，无法确认列表完整性');
+        }
         if (key.endsWith('/')) continue;
-        const size = object.Size ?? 0;
+        const size = object.Size;
+        if (size === undefined || !Number.isSafeInteger(size) || size < 0) {
+          throw new CloudStorageError('Network', 'S3 列表缺少有效的对象大小，无法确认列表完整性');
+        }
         const lastModified = object.LastModified;
         let epochMs = 0;
         if (lastModified === undefined || Number.isNaN(lastModified.getTime())) {
@@ -747,10 +797,15 @@ export class S3Storage extends CloudStorageBase {
       }
 
       if (output.IsTruncated === true) {
-        if (output.NextContinuationToken === undefined) {
+        if (!output.NextContinuationToken) {
           throw new CloudStorageError('Network', 'S3 列表被截断但未返回 continuation token，无法安全继续分页');
         }
+        if (probe) break;
         continuationToken = output.NextContinuationToken;
+        if (seenTokens.has(continuationToken)) {
+          throw new CloudStorageError('Network', 'S3 服务重复返回同一个分页标记，无法确认列表完整性');
+        }
+        seenTokens.add(continuationToken);
       } else break;
     }
     files.sort((a, b) => Date.parse(b.lastModified) - Date.parse(a.lastModified));

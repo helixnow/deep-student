@@ -106,24 +106,54 @@ vi.mock('@/features/mindmap/MindMapContentView', () => ({
   MindMapContentView: (props: { resourceId?: string }) => <div data-testid={`mindmap-editor-${String(props.resourceId)}`} />,
 }));
 
-const TARGETS: Record<string, { name: string; expand?: string[] }> = {
+const TARGETS: Record<string, { name: string; expand?: string[]; createSubmenu?: boolean }> = {
   'vfs-folder': { name: '课程' },
   'nested-vfs-folder': { name: '第一章', expand: ['课程'] },
   'path-folder': { name: '归档' },
-  note: { name: '课堂笔记', expand: ['课程'] },
-  'favorite-note': { name: '收藏笔记' },
-  mindmap: { name: '章节导图', expand: ['课程', '第一章'] },
+  note: { name: '课堂笔记', expand: ['课程'], createSubmenu: true },
+  'favorite-note': { name: '收藏笔记', createSubmenu: true },
+  mindmap: { name: '章节导图', expand: ['课程', '第一章'], createSubmenu: true },
 };
 
 type Row = { label: string; danger: boolean; disabled: boolean } | '—';
 
 const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
 const menu = () => document.querySelector('.nwt-context-menu[role=menu]');
-const readRows = (): Row[] => Array.from(menu()?.querySelectorAll('[role=menuitem], [role=separator]') ?? []).map((row) => {
-  if (row.getAttribute('role') === 'separator') return '—';
-  const button = row as HTMLButtonElement;
-  return { label: text(button), danger: button.classList.contains('is-danger'), disabled: button.disabled };
-});
+const items = (root: Element | null) => Array.from(root?.querySelectorAll<HTMLElement>('[role=menuitem], [role=separator]') ?? []);
+const readRow = (row: HTMLElement): Row => row.getAttribute('role') === 'separator' ? '—' : {
+  label: text(row), danger: row.classList.contains('is-danger'), disabled: row.matches(':disabled, [aria-disabled=true]'),
+};
+
+async function openCreateSubmenu(trigger: HTMLElement, keyboard = false) {
+  expect(text(trigger)).toBe('新建');
+  expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
+  expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  if (keyboard) {
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: 'ArrowRight' });
+  } else {
+    fireEvent.click(trigger);
+  }
+  expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  const children = items(document.querySelector('[data-notes-tree-submenu][role=menu][data-state=open]'));
+  expect(children.map(text)).toEqual(['新建笔记', '新建文件夹', '新建导图', '新建学习笔记']);
+  if (keyboard) await waitFor(() => expect(children[0]).toHaveFocus());
+  return children;
+}
+
+// Preserve the leaf-action golden while recording the real path to replay on each fresh mount.
+async function readRows(hasSubmenu: boolean, keyboard = false) {
+  const roots = items(menu());
+  const triggers = roots.filter(row => row.getAttribute('aria-haspopup') === 'menu');
+  expect(triggers).toHaveLength(hasSubmenu ? 1 : 0);
+  const rows = roots.map((row, root) => ({ row: readRow(row), root, child: -1 }));
+  if (hasSubmenu) {
+    const root = roots.indexOf(triggers[0]!);
+    const children = await openCreateSubmenu(triggers[0]!, keyboard);
+    rows.splice(root, 1, ...children.map((row, child) => ({ row: readRow(row), root, child })));
+  }
+  return rows;
+}
 const treeItem = (name: string) => Array.from(document.querySelectorAll('[role=treeitem]'))
   .find((row) => (row.getAttribute('aria-label') ?? text(row.querySelector('.nwt-row-label') ?? row)).includes(name)) as HTMLElement | undefined;
 const tabsByPane = () => ({
@@ -244,27 +274,32 @@ describe('FE-B9 evidence: notes explorer tree context menu', () => {
   it.each(Object.entries(TARGETS))('keeps the rows and what each row does for %s', async (targetName, target) => {
     let view = await mountApp();
     const row = await openMenuOn(target);
-    const rows = readRows();
+    const paths = await readRows(!!target.createSubmenu);
+    const rows = paths.map(path => path.row);
     fireEvent.keyDown(window, { key: 'Escape' });
     await settle(50);
     row.focus();
     fireEvent.keyDown(row, { key: 'F10', shiftKey: true });
     await settle(50);
-    const keyboardRows = readRows();
+    const keyboardPaths = await readRows(!!target.createSubmenu, true);
+    const keyboardRows = keyboardPaths.map(path => path.row);
+    expect(keyboardPaths).toEqual(paths);
     view.unmount();
     cleanup();
     document.querySelectorAll('[data-wb-titlebar-slot]').forEach((element) => element.remove());
 
     const actions: Record<string, unknown> = {};
-    for (const [index, menuRow] of rows.entries()) {
+    for (const [index, { row: menuRow, root, child }] of paths.entries()) {
       if (menuRow === '—' || menuRow.disabled) continue;
       view = await mountApp();
       await openMenuOn(target);
-      const button = Array.from(menu()?.querySelectorAll('[role=menuitem], [role=separator]') ?? [])[index] as HTMLButtonElement | undefined;
+      const parent = items(menu())[root]!;
+      const button = child < 0 ? parent : (await openCreateSubmenu(parent))[child];
       if (!button || text(button) !== menuRow.label) throw new Error(`${targetName}: row ${menuRow.label} moved`);
       const tabsBefore = JSON.stringify(tabsByPane());
       calls.length = 0;
       events = [];
+      if (child >= 0) fireEvent.pointerDown(button);
       fireEvent.click(button);
       const surfaceAtClick = openedSurface();
       await settle(600);

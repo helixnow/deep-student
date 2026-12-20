@@ -188,6 +188,31 @@ describe('BatchPracticeWorkspace mobile header integration', () => {
     });
   });
 
+  it('keeps actions inside a mistake redo dialog even with a page header behind it', async () => {
+    function RedoHost() {
+      const { activeSubviewChrome, subviewChromeHost } = useMobileSubviewChromeHost();
+      return (
+        <MobileSubviewChromeProvider value={subviewChromeHost}>
+          <div data-testid="outside-chrome">{activeSubviewChrome?.rightActions}</div>
+          <div role="dialog" aria-modal="true">
+            <BatchPracticeWorkspace practiceId="draft-mobile-1" onBack={vi.fn()} hideBackButton />
+          </div>
+        </MobileSubviewChromeProvider>
+      );
+    }
+    render(<RedoHost />);
+    await screen.findByText('What is 1 + 1?');
+    expect(screen.getByTestId('outside-chrome')).toBeEmptyDOMElement();
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toContainElement(screen.getByRole('button', { name: '交卷' }));
+    const sheet = screen.getByRole('button', { name: '答题卡' });
+    expect(dialog).toContainElement(sheet);
+    fireEvent.click(sheet);
+    expect(screen.getByTestId('batch-answer-sheet-drawer')).toBeInTheDocument();
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByTestId('batch-answer-sheet-drawer')).toBeNull();
+  });
+
   it('resets active mobile header config to default when a direct writer unmounts (clearConfig defense-in-depth)', () => {
     function DirectWriter() {
       useMobileHeader('learning-hub', { title: 'Stale Title', subtitle: '01:23' }, [], true);
@@ -344,6 +369,8 @@ describe('BatchPracticeWorkspace mobile header integration', () => {
     const wrongOption = await screen.findByRole('menuitem', { name: '错题' });
     fireEvent.click(wrongOption);
     expect(filterTrigger).toHaveAttribute('data-value', 'wrong');
+    expect(screen.getByText('1 / 1')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '查看全部题目' })).toBeEnabled();
 
     await waitFor(() => {
       expect(externalNavigate).not.toBeNull();

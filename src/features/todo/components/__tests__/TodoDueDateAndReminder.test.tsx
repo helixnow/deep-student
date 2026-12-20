@@ -41,10 +41,8 @@ vi.mock('@/app/navigation/androidBackCoordinator', () => ({
   registerBackHandler: () => () => {},
   BACK_PRIORITY: { overlay: 10, view: 5 },
 }));
-vi.mock('@/features/pomodoro', () => ({
-  usePomodoroStore: { getState: () => ({ start: vi.fn() }) },
-}));
-vi.mock('@/features/pomodoro/api', () => ({
+vi.mock('@/features/pomodoro', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/pomodoro')>(),
   listPomodorosByTodo: vi.fn(async () => []),
 }));
 vi.mock('@/components/UnifiedNotification', () => ({

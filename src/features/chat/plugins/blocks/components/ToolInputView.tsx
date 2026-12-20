@@ -100,19 +100,21 @@ export const ToolInputView: React.FC<ToolInputViewProps> = ({
 }) => {
   const { t } = useTranslation('chatV2');
   const [isExpanded, setIsExpanded] = useState(!collapsed);
+  const [showFullJson, setShowFullJson] = useState(false);
 
   const toggleExpanded = useCallback(() => {
     setIsExpanded((prev) => !prev);
+    setShowFullJson(false);
   }, []);
 
   const formattedJson = useMemo(() => {
-    if (!isExpanded) return '';
+    if (!showFullJson) return '';
     try {
       return JSON.stringify(input, null, 2) ?? String(input);
     } catch {
       return String(input);
     }
-  }, [input, isExpanded]);
+  }, [input, showFullJson]);
 
   const paramKeys = useMemo(() => Object.keys(input), [input]);
 
@@ -138,26 +140,26 @@ export const ToolInputView: React.FC<ToolInputViewProps> = ({
       {isExpanded && (
         <div className="mt-1.5 space-y-1 border-l border-border/35 pl-3">
           {paramKeys.map((key) => (
-            <div key={key} className="flex min-w-0 gap-2 text-xs">
-              <span className="shrink-0 font-medium text-warning">
+            <div key={key} className="flex min-w-0 flex-wrap gap-x-2 text-xs [overflow-wrap:anywhere]">
+              <span className="min-w-0 font-medium text-warning">
                 {key}:
               </span>
-              <span className="min-w-0 break-words">
+              <span className="min-w-0 whitespace-pre-wrap">
                 <ValueRenderer value={input[key]} />
               </span>
             </div>
           ))}
 
-          {paramKeys.length > 3 && (
-            <details className="mt-2">
-              <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">
-                {t('blocks.mcpTool.showFullJson')}
-              </summary>
-              <pre className="mt-1.5 overflow-x-auto rounded-lg bg-muted/25 px-2.5 py-2 font-mono text-xs whitespace-pre-wrap break-words text-muted-foreground">
+          <details className="mt-2" onToggle={(event) => setShowFullJson(event.currentTarget.open)}>
+            <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">
+              {t('blocks.mcpTool.showFullJson')}
+            </summary>
+            {showFullJson && (
+              <pre className="mt-1.5 whitespace-pre-wrap font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
                 {formattedJson}
               </pre>
-            </details>
-          )}
+            )}
+          </details>
         </div>
       )}
     </div>

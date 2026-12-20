@@ -15,6 +15,7 @@ import { resolveOutlineCaretOffsetFromPoint } from '../../../utils/outlineCaret'
 import { flattenOutlineTree } from '../../../utils/searchFilter';
 import {
   computeOutlineProjectedLevel,
+  getOutlineDropPosition,
   resolveOutlineDropTarget,
 } from '../outlineStructureActions';
 import { MAX_VISUAL_OUTLINE_LEVEL } from '../outlineShared';
@@ -562,4 +563,124 @@ describe('Outline View: Dual-Mode Switching Continuity Zero-Race Hardening', () 
 
     nowSpy.mockRestore();
   });
+});
+
+describe('outline drop positions', () => {
+  it('updates before/inside/after within one row and maps horizontal displacement to the destination', () => {
+    const { root } = makeRichHierarchyDoc();
+    const flatNodes = flattenOutlineTree(root);
+    const ctx = {
+      flatNodes, flatNodeById: new Map(flatNodes.map(row => [row.id, row])),
+      flatNodeIndexById: new Map(flatNodes.map((row, i) => [row.id, i])),
+    };
+    const drop = (y: number, offsetX: number) => resolveOutlineDropTarget({
+      docRoot: root, scopeRootId: root.id, sourceId: 'ch_1', targetId: 'ch_3',
+      pos: getOutlineDropPosition(y, 100, 40), offsetX, ctx,
+    });
+    expect(drop(104, 0)).toEqual({ parentId: 'root', index: 2 });
+    expect(drop(120, 0)).toEqual({ parentId: 'ch_3', index: 0 });
+    expect(drop(139, 0)).toEqual({ parentId: 'root', index: 3 });
+    expect(drop(139, 28)).toEqual({ parentId: 'ch_3', index: 0 });
+    expect(resolveOutlineDropTarget({
+      docRoot: root, scopeRootId: 'root', sourceId: 'ch_1', targetId: 'sec_1_1',
+      pos: 'inside', offsetX: 0, ctx,
+    })).toBeNull();
+  });
+
+  it('opens the destination path and moves a branch as one reversible operation', () => {
+    const doc = makeRichHierarchyDoc();
+    doc.root.children[0].collapsed = true;
+    doc.root.children[0].children[0].collapsed = true;
+    const store = mountStore(doc);
+    expect(store.getState().moveNodes(['ch_3'], 'sec_1_1', 0)).toBe(true);
+    expect(flattenOutlineTree(store.getState().document.root).map(row => row.id)).toContain('ch_3');
+    expect(store.getState().document.root.children[0].children[0].children[0].id).toBe('ch_3');
+    store.getState().undo();
+    expect(store.getState().document).toEqual(doc);
+  });
+});
+
+describe('outline pointer drag', () => {
+  it('moves the indicator within a row, cancels a hover expansion and commits the projected depth on release', async () => {
+    const doc = makeRichHierarchyDoc();
+    doc.root.children[1].collapsed = true;
+    const store = mountStore(doc);
+    const { container } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+          <OutlineView keymap="deep-student" descriptionPreview="full" />
+        </MindMapActiveContext.Provider>
+      </MindMapStoreContext.Provider>,
+    );
+    const row = (id: string) => container.querySelector<HTMLElement>(`[data-node-id="${id}"]`)!;
+    const handle = row('ch_3').querySelector<HTMLButtonElement>('.outline-drag-handle')!;
+    for (const [index, element] of [...container.querySelectorAll<HTMLElement>('.outline-node-row')].entries()) {
+      const top = 40 * index;
+      vi.spyOn(element, 'getBoundingClientRect').mockReturnValue({
+        left: 0, right: 600, width: 600, top, bottom: top + 40, height: 40, x: 0, y: top, toJSON: () => ({}),
+      });
+    }
+    const targetY = row('ch_2').getBoundingClientRect().top;
+    const fromY = row('ch_3').getBoundingClientRect().top + 20;
+    const move = (x: number, y: number) => fireEvent.mouseMove(document, { clientX: x, clientY: y, buttons: 1 });
+    const start = () => {
+      fireEvent.mouseDown(handle, { button: 0, clientX: 20, clientY: fromY });
+      move(20, fromY - 12);
+      move(20, targetY + 3);
+    };
+    start();
+    expect(row('ch_2').querySelector('.drop-indicator')).toBeTruthy();
+    expect(row('ch_2').classList.contains('drop-inside')).toBe(false);
+    move(20, targetY + 20);
+    expect(row('ch_2').classList.contains('drop-inside')).toBe(true);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 650)); });
+    expect(row('sec_2_1')).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' });
+    expect(row('sec_2_1')).toBeNull();
+    expect(store.getState().history.past).toHaveLength(0);
+
+    start();
+    move(48, targetY + 37);
+    expect(row('ch_2').querySelector('.drop-indicator-level')?.textContent).toContain('2');
+    fireEvent.mouseUp(document, { clientX: 48, clientY: targetY + 37 });
+    // dnd-kit 在释放后保留 document 点击拦截 50ms，隔离后续用例的首个点击。
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+    expect(store.getState().document.root.children[1].children[0].id).toBe('ch_3');
+    expect(store.getState().selection).toEqual(['ch_3']);
+    expect(store.getState().focusedNodeId).toBe('ch_3');
+    expect(store.getState().history.past).toHaveLength(1);
+  });
+});
+
+it('separates mobile fold and task controls and keeps one drag target on each non-task row', () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query === '(pointer: coarse)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }));
+  try {
+    const doc = makeRichHierarchyDoc();
+    doc.root.children[0].collapsed = true;
+    doc.root.children[1].completed = false;
+    const store = mountStore(doc);
+    const { container } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+          <OutlineView keymap="deep-student" descriptionPreview="full" />
+        </MindMapActiveContext.Provider>
+      </MindMapStoreContext.Provider>,
+    );
+    const row = (id: string) => container.querySelector<HTMLElement>(`[data-node-id="${id}"]`)!;
+    expect(container.querySelector('.outline-drag-handle')).toBeNull();
+    expect(row('ch_1').querySelector('.node-bullet-container')).toBeNull();
+    const arrow = row('ch_1').querySelector('button.collapse-toggle')!;
+    expect(arrow.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(arrow);
+    expect(row('sec_1_1')).toBeTruthy();
+    expect(row('sec_2_1').querySelector('.node-bullet-container')).toBeTruthy();
+    expect(row('ch_2').querySelector('button.collapse-toggle')).toBeTruthy();
+    fireEvent.click(row('ch_2').querySelector('input[type="checkbox"]')!);
+    expect(store.getState().document.root.children[1].completed).toBe(true);
+    expect(row('sec_2_1')).toBeTruthy();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

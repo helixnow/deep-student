@@ -23,6 +23,7 @@ import { readAppShellSource } from '@/app/__tests__/appShellSources';
 // performAutoSyncOnce 动态 import 这两个模块；整体 mock 掉以隔离 Tauri 链。
 // 未配置（config=null）→ 单轮结果为 skipped_unconfigured（fail-close 不误跑）。
 vi.mock('@/utils/cloudStorageApi', () => ({
+  getDeviceId: vi.fn(async () => 'current-device'),
   loadStoredCloudStorageConfigWithCredentials: vi.fn(async () => null),
   getCredentialStatus: vi.fn(),
 }));

@@ -13,6 +13,7 @@
     opacity: 0;
     transform: translateY(6px);
   }
+
   to {
     opacity: 1;
     transform: none;
@@ -31,6 +32,7 @@
   100% {
     transform: scaleY(0.35);
   }
+
   50% {
     transform: scaleY(1);
   }
@@ -66,7 +68,16 @@
   container-name: pomodoro-panel;
 }
 
+.pomodoro-phase-actions button {
+  min-inline-size: var(--touch-target-size);
+}
+
 @container pomodoro-panel (max-width: 380px) {
+  /* 窄屏快速录入时，仅收起相邻暂停面板的次要操作，保留计时、继续和更多。 */
+  :has([data-todo-quick-add]:focus) + .pomodoro-panel-root [data-collapse-on-quick-add] {
+    display: none;
+  }
+
   .pomodoro-panel-bar,
   .pomodoro-panel-footer,
   .pomodoro-panel-inner {

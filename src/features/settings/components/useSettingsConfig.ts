@@ -4,6 +4,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { normalizeMcpToolList } from './mcpUtils';
+import { mcpPolicySettings } from './mcp-editor/utils';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { normalizeConfigFromWire } from '@/utils/configApi';
 import { getSetting, saveSetting, saveSettings } from '@/utils/settingsApi';
@@ -391,13 +392,7 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
           'mcp.transport.command': String(config.mcpCommand),
           'mcp.transport.args': String(config.mcpArgs),
           'mcp.transport.url': String(String(config.mcpUrl || '')),
-          'mcp.tools.advertise_all_tools': String(config.mcpAdvertiseAll.toString()),
-          'mcp.tools.whitelist': String(config.mcpWhitelist),
-          'mcp.tools.blacklist': String(config.mcpBlacklist),
-          'mcp.performance.timeout_ms': String(String(config.mcpTimeoutMs ?? 15000)),
-          'mcp.performance.rate_limit_per_second': String(String(config.mcpRateLimit ?? 10)),
-          'mcp.performance.cache_max_size': String(String(config.mcpCacheMax ?? 500)),
-          'mcp.performance.cache_ttl_ms': String(String(config.mcpCacheTtlMs ?? 300000)),
+          ...mcpPolicySettings(config).values,
           'mcp.tools.list': String(JSON.stringify((config.mcpTools || []).filter(s => s.id !== BUILTIN_SERVER_ID))),
           'mcp.mode': String('frontend'),
           'web_search.engine': String(config.webSearchEngine ?? ''),

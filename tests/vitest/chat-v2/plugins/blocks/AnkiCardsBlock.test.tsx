@@ -11,8 +11,10 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import React from 'react';
+import { addTypedEventListener } from '@/events';
 import type { Block } from '@/features/chat/core/types';
 import type { AnkiCardsBlockData } from '@/features/chat/plugins/blocks/ankiCardsBlock';
+import { formatChatAnkiError } from '@/features/chat/utils/chatAnkiError';
 import { blockRegistry } from '@/features/chat/registry';
 
 // Mock i18n（仅覆盖本组件使用的 key）
@@ -21,6 +23,9 @@ vi.mock('react-i18next', () => ({
     t: (key: string, options?: { defaultValue?: string }) => {
       const dict: Record<string, string> = {
         'blocks.ankiCards.edit': 'Edit',
+        'blocks.ankiCards.errors.startFailed': 'Card generation failed to start.',
+        'blocks.ankiCards.progress.messages.generating': 'Still generating cards',
+        'blocks.ankiCards.warnings.generationRecovered': 'Recovered {{count}} cards',
         'blocks.ankiCards.save': 'Save',
         'blocks.ankiCards.addToLibrary': 'Add to card library',
         'blocks.ankiCards.addedToLibrary': 'Added to card library',
@@ -34,6 +39,7 @@ vi.mock('react-i18next', () => ({
         'blocks.ankiCards.progress.ankiConnect.refresh': 'Refresh AnkiConnect status',
         'blocks.ankiCards.progress.ankiConnect.checking': 'checking',
         'blocks.ankiCards.progress.ankiConnect.notConnected': 'not connected',
+        'blocks.ankiCards.summaryCount': '{{count}} cards',
         'blocks.ankiCards.progress.metrics.cardsValue': 'Cards: {{count}}',
         'blocks.ankiCards.progress.metrics.segmentsValue': 'Segments: {{completed}}/{{total}}',
       };
@@ -51,12 +57,26 @@ vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: () => undefined },
 }));
 
+const mockNotify = vi.hoisted(() => vi.fn());
+vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: mockNotify }));
+
 const mockSaveCardsToLibrary = vi.fn(async (..._args: unknown[]): Promise<any> => undefined);
-const mockExportCardsAsApkg = vi.fn(async () => undefined);
+const mockExportCardsAsApkg = vi.fn(async (): Promise<unknown> => undefined);
 const mockImportCardsViaAnkiConnect = vi.fn(async () => undefined);
 const mockLogChatAnkiEvent = vi.fn();
 const mockInvoke = vi.fn(async (..._args: unknown[]): Promise<unknown> => undefined);
 const mockWorkbenchActivate = vi.fn(async () => ({ delivered: true, result: { handled: true } }));
+const mobileReview = vi.hoisted(() => ({
+  isMobile: vi.fn(() => false),
+  startBatchSession: vi.fn(async () => true),
+}));
+vi.mock('@/utils/platform', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/utils/platform')>()),
+  isMobilePlatform: mobileReview.isMobile,
+}));
+vi.mock('@/features/flashcards', () => ({
+  useFsrsReviewStore: { getState: () => ({ startBatchSession: mobileReview.startBatchSession }) },
+}));
 
 vi.mock('@/features/chat/anki', () => ({
   saveCardsToLibrary: (...args: unknown[]) => mockSaveCardsToLibrary(...args),
@@ -273,7 +293,9 @@ describe('AnkiCardsBlock', () => {
     const preview = screen.getByTestId('anki-preview');
     expect(preview).toHaveAttribute('data-status', 'error');
 
-    expect(screen.getByRole('button', { name: 'Review now' })).toBeEnabled();
+    const review = screen.getByRole('button', { name: 'Review now' });
+    expect(preview).toAppearBefore(review);
+    expect(review).toBeEnabled();
     openCardActions();
     expect(screen.getByRole('menuitem', { name: 'Edit' })).toBeEnabled();
     expect(screen.getByRole('menuitem', { name: 'Add to card library' })).toBeEnabled();
@@ -307,11 +329,42 @@ describe('AnkiCardsBlock', () => {
 
       const reviewButton = screen.getByRole('button', { name: 'Review now' });
       fireEvent.click(reviewButton);
-      expect(mockSaveCardsToLibrary).toHaveBeenCalledWith(expect.objectContaining({ cards: data.cards }));
+      expect(mockSaveCardsToLibrary).toHaveBeenCalledWith(expect.objectContaining({ cards: [data.cards[1]] }));
       await waitFor(() => expect(reviewButton).toBeEnabled());
       expect(mockWorkbenchActivate).not.toHaveBeenCalled();
     },
   );
+
+  it('opens this exact batch in the mobile review page without a desktop workbench', async () => {
+    mobileReview.isMobile.mockReturnValue(true);
+    const onNavigate = vi.fn();
+    const unsubscribe = addTypedEventListener('NAVIGATE_TO_VIEW', onNavigate);
+    try {
+      const data = createData({
+        cards: [
+          { id: 'card-miss', front: '漏检率', back: '8/40' } as any,
+          { id: 'card-hit', front: '命中率', back: '32/80' } as any,
+        ],
+      });
+      render(<AnkiCardsBlock block={{ ...createBlock({ status: 'success' }), toolOutput: data }} />);
+      const review = screen.getByRole('button', { name: 'Review now' });
+      expect(review).toAppearBefore(screen.getByTestId('anki-preview'));
+      fireEvent.click(review);
+      await waitFor(() => expect(onNavigate).toHaveBeenCalledTimes(1));
+      expect(onNavigate.mock.calls[0][0]).toEqual({ view: 'flashcards' });
+      expect(mobileReview.startBatchSession).toHaveBeenCalledWith(
+        ['card-miss', 'card-hit'],
+        [
+          expect.objectContaining({ ankiCardId: 'card-miss', front: '漏检率' }),
+          expect.objectContaining({ ankiCardId: 'card-hit', back: '32/80' }),
+        ],
+      );
+      expect(mockWorkbenchActivate).not.toHaveBeenCalled();
+    } finally {
+      mobileReview.isMobile.mockReturnValue(false);
+      unsubscribe();
+    }
+  });
 
   it('should activate batch review only with the cards real ids', () => {
     const block = createBlock({ status: 'success' });
@@ -356,6 +409,114 @@ describe('AnkiCardsBlock', () => {
       }),
     );
     expect(JSON.stringify(mockWorkbenchActivate.mock.calls[0])).not.toContain('chat-batch-');
+  });
+
+  it('maps selection indices back to message order and reports partial saves', async () => {
+    const block = createBlock({ status: 'success', toolOutput: createData({
+      cards: [...createData().cards, { id: 'card-3', front: 'Q3', back: 'A3' } as any],
+    }) });
+    const updateBlock = vi.fn();
+    const store = { getState: () => ({ blocks: new Map([[block.id, block]]), updateBlock }) } as any;
+    mockSaveCardsToLibrary.mockResolvedValue({
+      success: true, savedCount: 1,
+      cardIdMappings: [{ inputIndex: 0, inputId: null, persistedId: 'second-in-library' }],
+      warning: { code: 'anki_save_partial', details: { saved: 1, duplicated: 0, skipped: 1, failed: 0 } },
+    });
+    render(<AnkiCardsBlock block={block} store={store} />);
+    fireEvent.click(screen.getByTestId('anki-preview'));
+    fireEvent.click(screen.getAllByRole('checkbox')[2]);
+    fireEvent.click(screen.getAllByRole('checkbox')[3]);
+    expect(screen.queryByRole('button', { name: 'Review now' })).toBeNull();
+    fireEvent.click(screen.getByText('blocks.ankiCards.saveSelected'));
+    await waitFor(() => expect(updateBlock).toHaveBeenCalledTimes(1));
+    expect(updateBlock.mock.calls[0][1].toolOutput.cards.map((card: { id: string }) => card.id))
+      .toEqual(['card-1', 'second-in-library', 'card-3']);
+    expect(mockNotify).toHaveBeenCalledWith('warning', 'blocks.ankiCards.action.savePartialTitle', expect.any(String));
+  });
+
+  it('warns on missing APKG media and clears selection without changing the cards', async () => {
+    mockExportCardsAsApkg.mockResolvedValueOnce({ success: true, filePath: 'deck.apkg', missingMedia: ['pic.jpg'] });
+    render(<AnkiCardsBlock block={createBlock({ status: 'success', toolOutput: createData() })} />);
+    fireEvent.click(screen.getByTestId('anki-preview'));
+    fireEvent.click(screen.getAllByRole('checkbox')[2]);
+    fireEvent.click(screen.getByText('blocks.ankiCards.exportSelected'));
+    await waitFor(() => expect(mockNotify).toHaveBeenCalledWith(
+      'warning', 'blocks.ankiCards.action.exportIncomplete',
+    ));
+    fireEvent.click(screen.getByRole('button', { name: 'blocks.ankiCards.clearSelection' }));
+    expect(screen.queryByTestId('chatanki-batch-bar')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Review now' })).toBeInTheDocument();
+  });
+
+  it('keeps library edits intact and reviews each new cloze sibling, including after reopening', async () => {
+    const original = { id: 'edited-in-library', front: 'Question', back: 'Old answer', tags: [], images: [] };
+    const diagnostic = { ...original, id: 'chat-batch-error', is_error_card: true };
+    const note = { ...original, id: 'anki_synthetic_note', front: '{{c1::A}} and {{c3::B}}', back: '' };
+    const data = createData({ cards: [original, diagnostic, note] });
+    const block = createBlock({ status: 'success', toolOutput: data });
+    // Another card arrived before the save returned. Keep it in the chat, outside this review.
+    let current = { ...block, toolOutput: { ...data, cards: [{ ...original, id: 'later' }, ...data.cards] } };
+    const updateBlock = vi.fn((_id, patch) => { current = { ...current, ...patch }; });
+    const store = { getState: () => ({ blocks: new Map([[block.id, current]]), updateBlock }) } as any;
+    mockSaveCardsToLibrary.mockResolvedValue({
+      success: true, savedCount: 2,
+      cardIdMappings: [
+        { inputIndex: 0, inputId: note.id, persistedId: 'first' },
+        { inputIndex: 0, inputId: null, persistedId: 'third' },
+      ],
+    });
+    mockInvoke.mockImplementation(async (command, args) => {
+      if (command !== 'get_anki_library_card_content') return;
+      const id = (args as { cardId: string }).cardId;
+      const front = id === 'first' ? '{{c1::A}} and B' : 'A and {{c3::B}}';
+      return { ...note, id, front, text: front, extra_fields: {
+        Text: note.front, AnkiCardOrd: id === 'first' ? '0' : '2', _note_key: 'shared',
+      } };
+    });
+    const view = render(<AnkiCardsBlock block={block} store={store} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Review now' }));
+    await waitFor(() => expect(mockWorkbenchActivate).toHaveBeenCalledTimes(1));
+    expect(mockSaveCardsToLibrary).toHaveBeenCalledWith(expect.objectContaining({ cards: [note] }));
+    expect(mockWorkbenchActivate).toHaveBeenCalledWith(expect.objectContaining({
+      payload: expect.objectContaining({
+        cardIds: [original.id, 'first', 'third'],
+        cards: [
+          expect.objectContaining({ id: original.id }),
+          expect.objectContaining({ id: 'first', front: '{{c1::A}} and B', extraFields: expect.objectContaining({ AnkiCardOrd: '0' }) }),
+          expect.objectContaining({ id: 'third', front: 'A and {{c3::B}}', extraFields: expect.objectContaining({ AnkiCardOrd: '2' }) }),
+        ],
+      }),
+    }));
+    expect(current.toolOutput.cards.map((card) => card.id)).toEqual(['later', original.id, diagnostic.id, 'first', 'third']);
+    const write = mockInvoke.mock.calls.find(([command]) => command === 'chat_v2_update_block_tool_output');
+    const persisted = JSON.parse((write?.[1] as { toolOutputJson: string }).toolOutputJson);
+    expect(persisted.cards.slice(-2).map((card: any) => card.fields.AnkiCardOrd)).toEqual(['0', '2']);
+    view.unmount();
+    render(<AnkiCardsBlock block={{ ...block, toolOutput: persisted }} store={store} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Review now' }));
+    expect(mockSaveCardsToLibrary).toHaveBeenCalledTimes(1);
+    expect(mockWorkbenchActivate).toHaveBeenLastCalledWith(expect.objectContaining({
+      payload: expect.objectContaining({ cardIds: ['later', original.id, 'first', 'third'] }),
+    }));
+  });
+
+  it('does not start an incomplete review when a sibling cannot be loaded', async () => {
+    const note = { id: 'anki_synthetic_note', front: '{{c1::A}} and {{c2::B}}', back: '', tags: [], images: [] };
+    const block = createBlock({ status: 'success', toolOutput: createData({ cards: [note] }) });
+    mockSaveCardsToLibrary.mockResolvedValue({
+      success: true, savedCount: 2,
+      cardIdMappings: [
+        { inputIndex: 0, inputId: note.id, persistedId: 'one' },
+        { inputIndex: 0, inputId: null, persistedId: 'two' },
+      ],
+    });
+    mockInvoke.mockResolvedValueOnce({ ...note, id: 'one' }).mockResolvedValueOnce(null);
+    render(<AnkiCardsBlock block={block} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Review now' }));
+    await waitFor(() => expect(mockNotify).toHaveBeenCalledWith(
+      'error', 'blocks.ankiCards.action.saveFailedWithHint', expect.any(String),
+    ));
+    expect(mockWorkbenchActivate).not.toHaveBeenCalled();
   });
 
   it('persists durable ids after save and reviews the updated batch', async () => {
@@ -552,6 +713,48 @@ describe('AnkiCardsBlock', () => {
     view.rerender(<AnkiCardsBlock block={{ ...block, toolOutput: visionData }} />);
 
     expect(screen.getByTestId('chatanki-progress-step-importing')).toBeInTheDocument();
+  });
+
+  it('replaces stale generation text with an error, then shows the delivered preview after add_cards', () => {
+    const block = createBlock({ status: 'error', error: 'blocks.ankiCards.errors.startFailed' });
+    const failed = createData({
+      cards: [], documentId: 'doc-recovered', deliveryStatus: 'empty', finalStatus: 'error',
+      progress: { stage: 'generating', messageKey: 'blocks.ankiCards.progress.messages.generating' },
+    });
+    const view = render(<AnkiCardsBlock block={{ ...block, toolOutput: failed }} />);
+    expect(screen.getByTestId('chatanki-progress-error')).toHaveTextContent('Card generation failed to start.');
+    expect(screen.queryByText('Still generating cards')).toBeNull();
+    expect(screen.getByTestId('anki-preview')).toHaveAttribute('data-status', 'error');
+    const delivered = { ...failed, cards: createData().cards };
+    view.rerender(<AnkiCardsBlock block={{ ...block, toolOutput: delivered }} />);
+    expect(screen.getByTestId('anki-preview')).toHaveAttribute('data-status', 'ready');
+    expect(screen.getByTestId('anki-preview')).toHaveAttribute('data-count', '2');
+    expect(screen.getByText('Recovered 2 cards')).toBeInTheDocument();
+    expect(screen.queryByTestId('chatanki-progress-error')).toBeNull();
+    expect(screen.queryByText('Still generating cards')).toBeNull();
+    view.rerender(<AnkiCardsBlock block={{ ...block, toolOutput: { ...delivered, deliveryStatus: 'ready',
+      syncStatus: 'error', syncError: 'Cannot connect to Anki' } }} />);
+    expect(screen.getByText('Cannot connect to Anki')).toBeInTheDocument();
+  });
+
+  it.each([
+    { id: 'anki_synthetic_1' },
+    { id: 'card-err', is_error_card: true },
+    { id: 'card-err', isErrorCard: true },
+  ])('keeps a real failure visible with only placeholder/error cards %j', (card) => {
+    const data = createData({ documentId: 'doc-error', finalStatus: 'error', cards: [card as any] });
+    render(<AnkiCardsBlock block={createBlock({ status: 'error', error: 'Card failed', toolOutput: data })} />);
+    expect(screen.getByTestId('anki-preview')).toHaveAttribute('data-status', 'error');
+    expect(screen.getByText('Card failed')).toBeInTheDocument();
+  });
+
+  it('translates only the ChatAnki key prefix and keeps native error details intact', () => {
+    const key = 'blocks.ankiCards.errors.startFailed';
+    const translate = vi.fn(() => 'Failed to start');
+    expect(formatChatAnkiError(key, translate)).toBe('Failed to start');
+    expect(formatChatAnkiError(key + ': HTTP 400: template', translate)).toBe('Failed to start: HTTP 400: template');
+    expect(formatChatAnkiError('native error: 403', translate)).toBe('native error: 403');
+    expect(translate).toHaveBeenCalledTimes(2);
   });
 
   it('does not mark or render unreached phases after an early failure', () => {

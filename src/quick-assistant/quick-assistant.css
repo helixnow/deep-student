@@ -731,8 +731,20 @@ input {
 }
 
 @media (width <= 440px) {
-  .qa-row-hint {
+  .qa-row:not(.qa-result) .qa-row-hint {
     display: none;
+  }
+
+  /* 同名命中靠摘要区分。在窄窗先换行，再截断每行。 */
+  .qa-result .qa-row-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+    padding-block: 5px;
+  }
+
+  .qa-result .qa-row-label {
+    max-width: 100%;
   }
 }
 

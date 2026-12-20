@@ -9,6 +9,7 @@ import {
   AppMenuItem,
   AppMenuSub,
   AppMenuSubContent,
+  AppMenuSubLevelProvider,
   AppMenuSubTrigger,
   AppMenuTrigger,
 } from './AppMenu';
@@ -172,6 +173,87 @@ describe('AppMenu submenu keyboard contract', () => {
     expect(trigger).toHaveFocus();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(screen.getAllByRole('menu')).toHaveLength(1);
+  });
+
+  it('lets a second Escape reach the root after leaving a submenu', async () => {
+    const onOpenChange = vi.fn();
+    render(
+      <AppMenu open onOpenChange={onOpenChange}>
+        <AppMenuContent>
+          <AppMenuSub>
+            <AppMenuSubTrigger>Group</AppMenuSubTrigger>
+            <AppMenuSubContent><AppMenuItem>Action</AppMenuItem></AppMenuSubContent>
+          </AppMenuSub>
+        </AppMenuContent>
+      </AppMenu>,
+    );
+    const trigger = screen.getByRole('menuitem', { name: 'Group' });
+    fireEvent.keyDown(trigger, { key: 'ArrowRight' });
+    const action = await screen.findByRole('menuitem', { name: 'Action' });
+    await waitFor(() => expect(action).toHaveFocus());
+    fireEvent.keyDown(action, { key: 'Escape' });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(trigger).toHaveFocus();
+    fireEvent.keyDown(trigger, { key: 'Escape' });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('preserves caret navigation and focus between fields inside a positioned submenu', async () => {
+    render(
+      <AppMenuSubLevelProvider>
+        <AppMenuSub>
+          <AppMenuSubTrigger>Link</AppMenuSubTrigger>
+          <AppMenuSubContent style={{ width: 240 }}>
+            <input aria-label="Text" />
+            <input aria-label="Address" />
+          </AppMenuSubContent>
+        </AppMenuSub>
+      </AppMenuSubLevelProvider>,
+    );
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Link' }));
+    expect(screen.getByRole('menu')).toHaveStyle({ position: 'fixed', width: '240px' });
+    const text = screen.getByRole('textbox', { name: 'Text' });
+    const address = screen.getByRole('textbox', { name: 'Address' });
+    text.focus();
+    for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End']) {
+      expect(fireEvent.keyDown(text, { key })).toBe(true);
+    }
+    address.focus();
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 150)); });
+    expect(address).toHaveFocus();
+    fireEvent.keyDown(address, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('skips briefly crossed submenus and switches siblings immediately on click', () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <AppMenuSubLevelProvider hoverDelay={220}>
+          {['Convert', 'Layout'].map((name) => (
+            <AppMenuSub key={name}>
+              <AppMenuSubTrigger>{name}</AppMenuSubTrigger>
+              <AppMenuSubContent><AppMenuItem>{name} action</AppMenuItem></AppMenuSubContent>
+            </AppMenuSub>
+          ))}
+        </AppMenuSubLevelProvider>,
+      );
+      const convert = screen.getByRole('menuitem', { name: 'Convert' });
+      const layout = screen.getByRole('menuitem', { name: 'Layout' });
+      fireEvent.mouseEnter(convert);
+      act(() => { vi.advanceTimersByTime(100); });
+      fireEvent.mouseLeave(convert);
+      act(() => { vi.advanceTimersByTime(300); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      fireEvent.mouseEnter(convert);
+      act(() => { vi.advanceTimersByTime(220); });
+      expect(convert).toHaveAttribute('aria-expanded', 'true');
+      fireEvent.click(layout);
+      expect(convert).toHaveAttribute('aria-expanded', 'false');
+      expect(layout).toHaveAttribute('aria-expanded', 'true');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps keyboard entry available for click-open submenus', async () => {

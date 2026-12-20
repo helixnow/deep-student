@@ -15,6 +15,7 @@ export interface UnifiedModalProps {
   closeOnOverlayClick?: boolean;
   /** 可选标题，用于语义化 */
   title?: string;
+  'aria-labelledby'?: string;
 }
 
 /**
@@ -28,10 +29,14 @@ export const UnifiedModal: React.FC<UnifiedModalProps> = ({
   children,
   contentClassName,
   closeOnOverlayClick = true,
+  title,
+  'aria-labelledby': labelledBy,
 }) => {
   return (
     <DsDialog
       open={isOpen}
+      aria-label={labelledBy ? undefined : title}
+      aria-labelledby={labelledBy}
       onOpenChange={(next) => {
         if (!next && onClose) {
           onClose();

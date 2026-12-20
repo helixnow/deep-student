@@ -403,6 +403,14 @@ describe('S3-02 Custom rubric quick entry, score rounding consistency, and IELTS
     // Initially fresh IELTS result: no stale banner or stale ScoreCard badge
     expect(screen.queryByTestId('essay-stale-rubric-banner')).toBeNull();
     expect(screen.queryByTestId('score-card-stale-rubric-badge')).toBeNull();
+    const breakdown = screen.getByRole('button', { name: zhEssay.score.dimensions });
+    expect(breakdown).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByText('7.5')).toBeVisible();
+    // The rubric summary names each dimension even before the score details open.
+    expect(screen.queryByText('Addresses all parts of the task.')).toBeNull();
+    fireEvent.click(breakdown);
+    expect(breakdown).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('Addresses all parts of the task.')).toBeVisible();
     expect(screen.getAllByText('7.5').length).toBeGreaterThanOrEqual(2);
 
     // Open "+ 自定义标准" from summary header and create a 25-point custom rubric

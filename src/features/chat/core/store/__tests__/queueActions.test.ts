@@ -37,6 +37,58 @@ function harness(initial?: Partial<ChatStoreState>) {
 }
 
 describe('enqueueMessage', () => {
+  it('moves one-turn context and its live preview into the queue and back on recall', () => {
+    const file = {
+      id: 'a', name: 'same.txt', resourceId: 'a', previewUrl: 'blob:a',
+      type: 'document' as const, status: 'ready' as const, size: 1, mimeType: 'text/plain',
+    };
+    const attached = { resourceId: 'a', hash: 'a', typeId: 'file' };
+    const quote = { resourceId: 'selection', hash: 'b', typeId: 'selection' };
+    const sticky = { resourceId: 'sticky', hash: 'c', typeId: 'file', isSticky: true };
+    const { actions, getState } = harness({ attachments: [file], pendingContextRefs: [attached, quote, sticky] });
+    actions.enqueueMessage('A', [file], [attached, quote]);
+    expect(getState().attachments).toEqual([]);
+    expect(getState().pendingContextRefs).toEqual([sticky]);
+    actions.enqueueMessage('B', [], []);
+    const [a, b] = getState().queuedMessages;
+    expect(a.contextRefs).toEqual([attached, quote]);
+    expect(b.contextRefs).toEqual([]);
+    actions.recallToDraft(a.id);
+    expect(getState().attachments).toEqual([file]);
+    expect(getState().pendingContextRefs).toEqual([sticky, attached, quote]);
+  });
+
+  it('keeps previews across failure and releases them on delivery, removal, clearing or disposal', async () => {
+    const revoke = vi.fn();
+    vi.useFakeTimers();
+    vi.stubGlobal('URL', class extends URL { static revokeObjectURL = revoke; });
+    try {
+      const { actions, getState } = harness({ sessionStatus: 'idle' });
+      for (const id of ['failed', 'remove', 'clear']) {
+        actions.enqueueMessage(id, [{
+          id, name: 'same.png', previewUrl: 'blob:' + id,
+          type: 'image', status: 'ready', size: 1, mimeType: 'image/png',
+        }], []);
+      }
+      Object.assign(getState(), { sendMessage: vi.fn().mockRejectedValueOnce(new Error('offline')) });
+      await actions.maybeDequeue();
+      const [failed, remove] = getState().queuedMessages;
+      expect(failed.status).toBe('failed');
+      expect(revoke).not.toHaveBeenCalled();
+      actions.retryFailed(failed.id);
+      await vi.advanceTimersByTimeAsync(300);
+      await actions.maybeDequeue();
+      actions.removeQueued(remove.id);
+      actions.clearQueue();
+      actions.enqueueMessage('dispose', [{ ...failed.attachments[0], previewUrl: 'blob:dispose' }], []);
+      actions.cancelDequeueBreather();
+      expect(revoke.mock.calls.map(([url]) => url)).toEqual(['blob:failed', 'blob:remove', 'blob:clear', 'blob:dispose']);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('appends item with pending status and a q_-prefixed unique id', () => {
     const { actions, getState } = harness();
     actions.enqueueMessage('hello', [], []);
@@ -240,6 +292,27 @@ describe('maybeDequeue', () => {
     // After breather, dequeuing flips back
     vi.advanceTimersByTime(300);
     expect(getState().dequeuing).toBe(false);
+  });
+
+  it('keeps the queue reserved when preparation outlasts the visual gap', async () => {
+    const { actions, getState } = harness({
+      sessionStatus: 'idle',
+      queuedMessages: [makeItem({ id: 'a', content: 'slow' }), makeItem({ id: 'b', content: 'later' })],
+    });
+    let finish!: () => void;
+    const sendMessage = vi.fn().mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    Object.assign(getState(), { sendMessage, maybeDequeue: actions.maybeDequeue });
+
+    const first = actions.maybeDequeue();
+    await vi.advanceTimersByTimeAsync(445);
+    await actions.maybeDequeue();
+    expect(sendMessage.mock.calls.map(([text]) => text)).toEqual(['slow']);
+    expect(getState().dequeuing).toBe(true);
+    finish();
+    await first;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(sendMessage.mock.calls.map(([text]) => text)).toEqual(['slow', 'later']);
+    actions.cancelDequeueBreather();
   });
 
   it('is a no-op when sessionStatus !== idle', async () => {

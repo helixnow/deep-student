@@ -54,6 +54,7 @@ export interface MergeWithPreviousResult {
 export interface MindMapHistoryUiSnapshot {
   focusedNodeId: string | null;
   selection: string[];
+  selectionAnchorId?: string | null;
   viewRootId: string | null;
 }
 
@@ -217,12 +218,10 @@ export interface MindMapStoreState {
   // 背诵模式
   reciteMode: boolean;
   revealedBlanks: Record<string, Record<number, boolean>>;
-  /**
-   * 本会话背诵事件日志（粘性，只置位）：翻开 = miss、遮盖态呈现、显示全部。
-   * 退出背诵时据此提交统计——只有实际呈现/作答的空才进入历史，
-   * 重新遮盖不会抹掉已发生的 miss（记录的是会话事件，不是退出瞬间的 UI 状态）。
-   */
+  /** 只提交显式评分，同一个空以本轮最后一次选择为准。 */
   reciteSessionLog: ReciteSessionLog;
+  reciteTarget: { nodeId: string; rangeIndex: number } | null;
+  gradeReciteBlank: (missed: boolean) => void;
   setReciteMode: (enabled: boolean) => void;
   revealBlank: (nodeId: string, rangeIndex: number) => void;
   /** 遮盖态挖空实际渲染进视口时上报（BlankedText 的 IntersectionObserver 驻留信号） */

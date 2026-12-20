@@ -11,6 +11,8 @@
  */
 
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import { onLearningSync } from '@/events/learningSync';
+import { useReviewDeadline } from '@/hooks/useReviewDeadline';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { Progress } from '@/components/ui/shad/Progress';
@@ -37,11 +39,12 @@ import { ReviewStatTile } from '@/components/review/ReviewStatTile';
 import { useTranslation } from 'react-i18next';
 import {
   useReviewPlanStore,
+  useReviewViewStore,
+  type ReviewSessionQuestion,
   type ReviewPlan,
   type ReviewItemWithQuestion,
 } from '@/stores/reviewPlanStore';
 import { useShallow } from 'zustand/react/shallow';
-import { useQuestionBankStore, type Question } from '../stores/questionBankStore';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { registerDomainListener } from '@/features/workbench/agent/domainEvents';
 import { CardMathText } from '@/features/flashcards/cardMathPreview';
@@ -114,11 +117,8 @@ const staggerStyle = (index: number): React.CSSProperties => ({
 });
 
 interface ReviewPlanViewProps {
-  /**
-   * 本视图所属题目集。传入后视图数据与会话操作以该题目集为准（多窗口隔离）：
-   * 其他窗口把全局 dueReviews 刷成别的题目集时，本视图仍只展示自己的计划。
-   */
   examId?: string;
+  questionMap: ReadonlyMap<string, ReviewSessionQuestion>;
   className?: string;
   onStartReview?: (items: ReviewItemWithQuestion[]) => void;
   onViewCalendar?: () => void;
@@ -131,7 +131,7 @@ interface ReviewPlanViewProps {
 
 interface ReviewQueueItemProps {
   plan: ReviewPlan;
-  question?: Question;
+  question?: ReviewSessionQuestion;
   isOverdue: boolean;
   /** 逾期天数（isOverdue 时 > 0），用于"逾期 N 天"高亮标签 */
   overdueDays?: number;
@@ -314,6 +314,7 @@ const AllDoneState: React.FC<{
 
 export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
   examId,
+  questionMap,
   className,
   onStartReview,
   onViewCalendar,
@@ -321,29 +322,27 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
 }) => {
   const { t } = useTranslation(['review', 'common']);
 
-  // Store
+  const { startSession, session } = useReviewPlanStore(
+    useShallow(state => ({ startSession: state.startSession, session: state.session }))
+  );
   const {
     dueReviews: rawDueReviews,
     stats: rawStats,
     isLoading,
+    error,
     isProcessing,
     loadDueReviews,
     loadStats,
     refreshStats,
-    startSession,
-    session,
     suspendPlan,
     createPlansForExam,
-  } = useReviewPlanStore();
+  } = useReviewViewStore(examId);
 
-  // ★ 多窗口隔离：dueReviews 是全局单槽位，另一窗口按别的题目集刷新后，
-  // 本视图若不过滤会把别人的计划当成自己的队列（开始复习会跨题目集打分）。
   const dueReviews = useMemo(
     () => (examId ? rawDueReviews.filter((p) => p.exam_id === examId) : rawDueReviews),
     [rawDueReviews, examId]
   );
 
-  // stats 同为全局单槽位：属于别的题目集时按"未加载"处理，等本视图的 loadStats 回写
   const stats =
     examId && rawStats?.exam_id && rawStats.exam_id !== examId ? null : rawStats;
 
@@ -356,38 +355,24 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
     session.examId !== examId &&
     session.currentIndex < session.queue.length;
 
-  const { questions, loadQuestions } = useQuestionBankStore(
-    useShallow((state) => ({
-      questions: state.questions,
-      loadQuestions: state.loadQuestions,
-    }))
-  );
+  const loadPlan = useCallback(() => {
+    void loadDueReviews(examId);
+    void loadStats(examId);
+  }, [examId, loadDueReviews, loadStats]);
+  useEffect(loadPlan, [loadPlan]);
+  useReviewDeadline(stats, loadPlan);
 
-  // 本地状态
-  const [isRefreshing, setIsRefreshing] = useState(false);
-
-  // 加载数据
-  useEffect(() => {
-    loadDueReviews(examId);
-    loadStats(examId);
-    if (examId) {
-      loadQuestions(examId);
-    }
-  }, [examId, loadDueReviews, loadStats, loadQuestions]);
-
-  useEffect(() => {
-    return registerDomainListener('review://changed', () => {
-      void Promise.all([
-        loadDueReviews(examId),
-        refreshStats(examId),
-      ]);
-    });
+  const refreshPlan = useCallback(() => {
+    void Promise.all([
+      loadDueReviews(examId, undefined, { refresh: true }),
+      refreshStats(examId),
+    ]);
   }, [examId, loadDueReviews, refreshStats]);
-
-  // 刷新数据
+  useEffect(() => registerDomainListener('review://changed', refreshPlan), [refreshPlan]);
+  useEffect(() => onLearningSync(refreshPlan), [refreshPlan]);
 
   // 计算统计数据
-  const today = useMemo(() => formatLocalDate(new Date()), []);
+  const today = formatLocalDate(new Date());
 
   const overdueCount = useMemo(
     () => dueReviews.filter((p) => p.next_review_date < today).length,
@@ -410,34 +395,21 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
     return Math.round((stats.graduated_count / stats.total_plans) * 100);
   }, [stats]);
 
-  // 预计用时（每题约 30 秒，向上取整到分钟，最低 1 分钟）
-  const estimatedMinutes = useMemo(
-    () => Math.max(1, Math.ceil(dueReviews.length * 0.5)),
-    [dueReviews.length]
-  );
-
-  // 获取题目内容的映射
-  const questionMap = useMemo(() => {
-    const map = new Map<string, Question>();
-    questions.forEach((q, id) => map.set(id, q));
-    return map;
-  }, [questions]);
-
   const createReviewItem = useCallback((plan: ReviewPlan): ReviewItemWithQuestion | null => {
     const question = questionMap.get(plan.question_id);
     if (!question) return null;
-    // questionBankStore.Question 是 ReviewSessionQuestion 的结构超集，直接赋值即可
     return { plan, question };
   }, [questionMap]);
 
-  // 开始复习
-  const handleStartReview = useCallback(() => {
-    const items = dueReviews.flatMap((plan) => {
-      const item = createReviewItem(plan);
-      return item ? [item] : [];
-    });
+  // 题目尚未载入或已被移除时，按可进入本次复习的队列估时。
+  const reviewItems = useMemo(
+    () => dueReviews.map(createReviewItem).filter((item): item is ReviewItemWithQuestion => item !== null),
+    [dueReviews, createReviewItem],
+  );
+  const estimatedMinutes = Math.ceil(reviewItems.length * 0.5);
 
-    if (items.length === 0) {
+  const handleStartReview = useCallback(() => {
+    if (reviewItems.length === 0) {
       showGlobalNotification(
         'warning',
         t('review:queue.questionUnavailable'),
@@ -446,11 +418,11 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
     }
 
     if (onStartReview) {
-      onStartReview(items);
+      onStartReview(reviewItems);
     } else {
-      startSession(items, examId);
+      startSession(reviewItems, examId);
     }
-  }, [createReviewItem, dueReviews, examId, onStartReview, startSession, t]);
+  }, [reviewItems, examId, onStartReview, startSession, t]);
 
   // 暂停单个计划（暂停可随时恢复，直接执行 + 通知，无需确认）
   const handleSuspendPlan = useCallback(async (planId: string) => {
@@ -476,7 +448,7 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
         'success',
         t('review:toast.createSuccess', { count: result.created }),
       );
-      await loadDueReviews(examId);
+      await loadDueReviews(examId, undefined, { refresh: true });
     } catch (err: unknown) {
       showGlobalNotification(
         'error',
@@ -514,7 +486,15 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
   }, [createReviewItem, examId, onReviewItemClick, startSession, t]);
 
   // 加载状态：骨架模拟真实布局（统计卡 / 今日卡 / 队列行），避免整屏转圈闪切
-  if (isLoading && !stats) {
+  if (error) {
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 p-4 text-sm">
+        {t('review:loadFailed')}
+        <DsButton size="sm" variant="outline" onClick={loadPlan}>{t('common:retry')}</DsButton>
+      </div>
+    );
+  }
+  if (!stats || (isLoading && dueReviews.length === 0)) {
     return (
       <div className={cn('space-y-5 p-4', className)} role="status" aria-busy>
         <div className="flex items-center justify-between">
@@ -648,10 +628,19 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
                     {dueReviews.length}
                   </span>
                   {t('review:todayReview.itemsUnit')}
-                  <span className="mx-1.5 text-border">·</span>
-                  <span className="font-mono tabular-nums">
-                    {t('review:todayReview.estimatedTime', { count: estimatedMinutes })}
-                  </span>
+                  {reviewItems.length !== dueReviews.length && (
+                    <span className="ml-1.5 tabular-nums">
+                      {t('review:todayReview.available', { count: reviewItems.length })}
+                    </span>
+                  )}
+                  {estimatedMinutes > 0 && (
+                    <>
+                      <span className="mx-1.5 text-border">·</span>
+                      <span className="font-mono tabular-nums">
+                        {t('review:todayReview.estimatedTime', { count: estimatedMinutes })}
+                      </span>
+                    </>
+                  )}
                 </p>
               ) : (
                 <p className="text-xs text-muted-foreground">
@@ -665,6 +654,8 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
             <DsButton
               variant="primary"
               size="sm"
+              disabled={isLoading || isProcessing}
+              aria-busy={isLoading || isProcessing}
               onClick={handleStartReview}
               className="gap-1.5 px-3.5"
             >
@@ -765,7 +756,7 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
                     question={questionMap.get(plan.question_id)}
                     isOverdue={isOverdue}
                     overdueDays={overdueDaysOf(plan)}
-                    onClick={() => handleReviewItemClick(plan)}
+                    onClick={isLoading || isProcessing ? undefined : () => handleReviewItemClick(plan)}
                     onSuspend={() => void handleSuspendPlan(plan.id)}
                     suspendDisabled={isProcessing}
                     index={index}

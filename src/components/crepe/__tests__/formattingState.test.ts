@@ -9,6 +9,7 @@ const schema = new Schema({
     paragraph: { content: 'text*', group: 'block' },
     heading: { content: 'text*', group: 'block', attrs: { level: { default: 1 } } },
     bullet_list: { content: 'list_item+', group: 'block' },
+    ordered_list: { content: 'list_item+', group: 'block' },
     list_item: { content: 'paragraph block*', attrs: { checked: { default: null } } },
     text: {},
   },
@@ -33,6 +34,13 @@ it('reads selected formatting even when the selection begins outside the mark', 
 });
 
 describe('block context', () => {
+  it('uses the nearest list type for a numbered child of a checked task', () => {
+    const child = schema.node('ordered_list', null, schema.node('list_item', null, paragraph()));
+    const doc = schema.node('doc', null, schema.node('bullet_list', null,
+      schema.node('list_item', { checked: true }, [paragraph(), child])));
+    const state = EditorState.create({ schema, doc, selection: TextSelection.atEnd(doc) });
+    expect(readFormattingState(state)).toMatchObject({ ordered: true, bullet: false, task: false });
+  });
   it.each([false, true])('recognizes checked=%s tasks without highlighting ordinary bullets', (checked) => {
     const doc = schema.node('doc', null, schema.node('bullet_list', null,
       schema.node('list_item', { checked }, paragraph())));

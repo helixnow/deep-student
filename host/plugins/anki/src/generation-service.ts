@@ -26,7 +26,6 @@ import {
   planRouting,
   resolveQuirks,
 } from '../../llm/api.ts';
-import type { NativeRegex } from '../../../platform/native/api.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
@@ -43,6 +42,7 @@ import {
   type OutputProtocol,
 } from './anki-protocol.ts';
 import type { AnkiLogger } from './logger.ts';
+import { checkTemplateValidation } from './streaming-anki-fields.ts';
 import {
   CANCELLED_BY_USER_MSG,
   QA_FLAGS_FIELD,
@@ -97,7 +97,6 @@ export interface AnkiGenerationServiceDeps {
   db: DatabaseHandle;
   llm: Pick<LLMManager, 'getApiConfigs' | 'getModelAssignments' | 'decryptApiKey' | 'getModel2Config'>;
   streaming: LlmStreamingService;
-  regex: Pick<NativeRegex, 'compile' | 'isMatch'>;
   logger: AnkiLogger;
   /** L02 `llmAnkiRouting`；缺失时保持旧单模型路径。 */
   routing?: LlmAnkiRouting | null;
@@ -269,6 +268,7 @@ export class AnkiGenerationService {
     this.logger.info(
       `开始生成 Anki 卡片: 科目=${subjectName}, 文档长度=${utf8ByteLength(documentContent)}`,
     );
+    checkTemplateValidation(options, this.stream.regex);
     const config = await this.getAnkiModelConfig();
     const quirks = resolveQuirks(config);
     const subjectPrompt = ANKI_GENERATION_FALLBACK_PROMPT;
@@ -395,6 +395,7 @@ export class AnkiGenerationService {
 
     let promptPayload: PromptPayload;
     try {
+      checkTemplateValidation(options, this.stream.regex);
       promptPayload = buildPrompt(task.content_segment, options, protocol);
     } catch (error) {
       await this.handleTaskError(processor, taskId, error, window, task.segment_index, task.document_id);
@@ -517,6 +518,9 @@ export class AnkiGenerationService {
     };
     const responseFormat = buildResponseFormat(input.protocol, input.options);
     if (responseFormat !== null) body.response_format = responseFormat;
+    // Use the same adapter settings as non-streamed cards. Assemble the task first
+    // so profile extras cannot replace its messages, streaming mode or schema.
+    applyReasoningConfig(body as never, input.apiConfig, null);
 
     let apiKey: string;
     try {

@@ -47,14 +47,13 @@ import {
   releaseApplySavepoint,
   rollbackAndReleaseApplySavepoint,
   setDefaultNoteHistory,
-  suppressEchoChangeLog,
 } from './apply-shared.ts';
-import { applySingleChange } from './apply-record.ts';
+import { applySingleChange, suppressDownloadedEcho } from './apply-record.ts';
 import { isIncompleteUpsert, orderedChangesForApply } from './apply-order.ts';
 import { ensureQuarantineTable, isTransientApplyError, quarantineChange } from './apply-quarantine.ts';
 import { buildForeignKeyChildMap, collectForeignKeyViolationSet, fkBatchCheckTables, validateNoNewFkViolations } from './apply-fk.ts';
-import { changeLogMaxId, recomputeDerivedRefCountsIfRelevant } from './apply-refcounts.ts';
-import { buildDownloadIdAliases, persistIdAliases, remapChangeWithAliases } from './apply-id-aliases.ts';
+import { changeLogMaxId, recomputeDerivedRefCountsIfRelevant, withBlobDeleteGuard } from './apply-refcounts.ts';
+import { persistIdAliases, prepareDownloadAliases, prepareIndependentFileSplit, remapChangeWithAliases } from './apply-id-aliases.ts';
 
 export function collectPendingLocalChangeKeys(db: SqlExecutor): Set<string> {
   if (!tableExists(db, '__change_log')) return new Set();
@@ -115,14 +114,15 @@ export function applyDownloadedChanges(
       transactionStarted = true;
       ensureQuarantineTable(tx);
       ensureConflictTable(tx);
-      const idAliases = buildDownloadIdAliases(tx, changes);
+      const { candidates, purgeParents, fileOwners, aliases: idAliases } = prepareDownloadAliases(tx, changes);
       const shadowedIncomplete = incompleteUpsertsShadowedByDelete(changes);
       const childMap = buildForeignKeyChildMap(tx);
       const fkTables = fkBatchCheckTables(changes, childMap);
       const fkBaseline = collectForeignKeyViolationSet(tx, fkTables);
       const pendingLocalKeys = collectPendingLocalChangeKeys(tx);
 
-      const ordered = orderedChangesForApply(changes);
+      const ordered = orderedChangesForApply(candidates, purgeParents, idAliases);
+      const batchContext = withBlobDeleteGuard(tx, ordered, context);
       ordered.forEach((change, index) => {
         if (isIncompleteUpsert(change) && shadowedIncomplete.has(keyOf(change.table_name, change.record_id))) {
           context.logger?.warn(`[sync] 跳过同批 DELETE 覆盖的缺数据 UPSERT: ${change.table_name}.${change.record_id}`);
@@ -133,16 +133,19 @@ export function applyDownloadedChanges(
         const idColumn = context.idColumnMap?.get(change.table_name) ?? 'id';
         const savepoint = beginApplySavepoint(tx, index);
         try {
-          const remapped = remapChangeWithAliases(tx, change, idColumn, idAliases);
+          const split = prepareIndependentFileSplit(tx, change, idAliases, purgeParents.get(change));
+          const remapped = remapChangeWithAliases(tx, change, idColumn, split?.aliases ?? idAliases, fileOwners);
           const suppress = remapped.suppress_change_log === true;
           const preLogMax = suppress ? changeLogMaxId(tx) : null;
           const allowFieldMerge = pendingLocalKeyMatches(pendingLocalKeys, remapped.table_name, remapped.record_id);
-          const applied = applySingleChange(tx, remapped, idColumn, false, allowFieldMerge, context);
+          const applied = applySingleChange(tx, remapped, idColumn, false, allowFieldMerge, batchContext);
+          if (applied) split?.finish();
           if (preLogMax !== null) {
-            suppressEchoChangeLog(tx, Math.floor(Date.now() / 1000), preLogMax);
+            suppressDownloadedEcho(tx, preLogMax, remapped, context.deviceId);
           }
           validateNoNewFkViolations(tx, fkBaseline, fkTables);
           releaseApplySavepoint(tx, savepoint);
+          split?.afterRelease();
           if (applied) {
             result.success_count += 1;
             // Rust 在 remap 之后才登记 applied_keys（mod.rs:7140）。

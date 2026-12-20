@@ -4,7 +4,7 @@
  * 只在 L02 传输边界（`llm` / `llmStreaming`）使用替身；prompt、协议、brace-depth
  * 切卡、入库、事件、统计、cancellation 与 critic 均走真实实现。
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DocumentTask } from '../../../../contracts/ipc/generated/_shared.ts';
 import type { AnkiGenerationOptions, FieldExtractionRule__De } from '../../../../contracts/ipc/generated/L16-anki.ts';
 import type { ApiConfig, LlmAnkiRouting, LLMManager, LlmRawPrompt, LlmStreamingService } from '../../llm/api.ts';
@@ -184,7 +184,6 @@ function service(routing: LlmAnkiRouting | null = null, routedRawPrompt: LlmRawP
       db: env.storage.database('mistakes'),
       llm,
       streaming,
-      regex: nativeRegex,
       logger,
       routing,
       rawPrompt: routedRawPrompt,
@@ -203,7 +202,82 @@ function eventsNamed(name: string): Array<Record<string, unknown>> {
     .map((event) => event.payload as Record<string, unknown>);
 }
 
+describe('Anki on hosts without nativeRegex', () => {
+  let mobile: AnkiTestEnv;
+  beforeAll(async () => {
+    mobile = await createAnkiTestEnv({ provide: { nativeRegex: undefined, llm, llmStreaming: streaming } });
+  });
+  afterAll(async () => { await mobile.dispose(); });
+
+  async function run(id: string, opts: AnkiGenerationOptions) {
+    const result = await mobile.host.ctx.anki.pipeline.startDocumentProcessingWithId({
+      document_content: '漏检率的分母是全部问题书。', options: opts,
+    }, id, windowPort());
+    expect(result).toBe(id);
+    await vi.waitFor(() => {
+      expect(eventsNamed('anki_generation_event')).toContainEqual({ DocumentProcessingCompleted: { document_id: id } });
+    });
+    return listTasksForDocument(mobile.storage.database('mistakes'), id)[0]!;
+  }
+
+  it('starts a normal document, processes the stream and stores a card without a regex service', async () => {
+    const card = { front: '漏检率的分母是什么？', back: '全部问题书', tags: ['概率'] };
+    control.handler = async (_body, _label, _opts, onDelta) => {
+      const content = JSON.stringify(card);
+      onDelta?.(content);
+      return { content, aborted: false, interrupted: null };
+    };
+    const opts = options();
+    opts.field_extraction_rules!.front!.validation_pattern = '  ';
+    const task = await run('mobile-plain', opts);
+    expect(task.status).toBe('Completed');
+    expect(control.calls).toHaveLength(1);
+    const cards = listCardsForTask(mobile.storage.database('mistakes'), task.id).map(decodeAnkiCardRow);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject(card);
+  });
+
+  it('rejects active single and multi-template patterns before sending any model request', async () => {
+    const rules = { front: { ...makeRule(true, 'Text', 'front'), validation_pattern: '^问题' } };
+    const single = options({ field_extraction_rules: rules });
+    const multi = options({ field_extraction_rules_by_id: { basic: options().field_extraction_rules!, custom: rules } });
+    for (const [id, opts] of [['single', single], ['multi', multi]] as const) {
+      const task = await run('mobile-' + id, opts);
+      expect(task).toMatchObject({ status: 'Failed', error_message: expect.stringContaining('正则校验') });
+      expect(listCardsForTask(mobile.storage.database('mistakes'), task.id)).toHaveLength(0);
+    }
+    const service = createGenerationService(mobile.host.ctx, mobile.storage.database('mistakes'))!;
+    await expect(service.generateAnkiCardsFromDocument('漏检率', '概率', single))
+      .rejects.toMatchObject({ error_type: 'Configuration', message: expect.stringContaining('正则校验') });
+    expect(control.calls).toEqual([]);
+  });
+});
+
 describe('AnkiGenerationService::process_task_and_generate_cards_stream', () => {
+  it('honors model options on streamed cards without replacing the task payload', async () => {
+    const profile: ApiConfig = {
+      ...config(), modelAdapter: 'general', providerType: 'general',
+      extraBody: { chat_template_kwargs: { enable_thinking: false }, stream: false, messages: [] },
+    };
+    const getConfigs = vi.spyOn(llm, 'getApiConfigs').mockResolvedValue([profile]);
+    try {
+      const task = seedTask('doc-options', 'task-options');
+      control.handler = async (_body, _label, _opts, onDelta) => {
+        const content = JSON.stringify({ front: '还原力', back: 'NADPH', tags: [] });
+        onDelta?.(content);
+        return { content, aborted: false, interrupted: null };
+      };
+      await service().processTaskAndGenerateCardsStream(task, windowPort());
+      expect(control.calls[0]?.body).toMatchObject({
+        stream: true,
+        chat_template_kwargs: { enable_thinking: false },
+        messages: expect.arrayContaining([expect.objectContaining({ role: 'user' })]),
+      });
+    } finally {
+      getConfigs.mockRestore();
+    }
+  });
+
   it('cuts cards across chunk boundaries, saves and emits stats/completed', async () => {
     const db = env.storage.database('mistakes');
     const task = seedTask('doc-stream', 'task-stream');

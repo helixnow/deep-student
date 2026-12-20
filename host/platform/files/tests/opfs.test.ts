@@ -281,6 +281,53 @@ describe('OPFS failure paths', () => {
   });
 });
 
+it('WebView copy fallback never truncates a live destination or leaves a failed new copy', async () => {
+  const root = createFakeOpfs(), folder = await root.getDirectoryHandle('deep-student', { create: true });
+  vi.spyOn(root, 'getDirectoryHandle').mockResolvedValue(folder);
+  const files = createOpfsFiles({ root, roots: mobileRoots(DATA) });
+  const source = DATA + '/incoming', existing = DATA + '/original', fresh = DATA + '/new';
+  await files.writeText(source, 'incoming payload');
+  await files.writeText(existing, 'original bytes');
+  const handle = folder.getFileHandle.bind(folder);
+  const aborted = vi.fn(async () => undefined);
+  let stage: 'missing' | 'denied' | 'full' | 'ready' = 'missing';
+  vi.spyOn(folder, 'getFileHandle').mockImplementation(async (name, opts) => {
+    const file = await handle(name, opts);
+    file.move = async () => { throw new DOMException('move unavailable', 'NotAllowedError'); };
+    if (stage !== 'missing') file.createWritable = async options => {
+      expect(options?.mode).toBe('exclusive');
+      if (stage === 'denied') throw new DOMException('permission denied', 'NotAllowedError');
+      let staged = new Uint8Array();
+      return {
+        async write(bytes) {
+          staged = bytes.slice();
+          if (stage === 'full') throw new DOMException('no space', 'QuotaExceededError');
+        },
+        async close() { await files.writeBytes(DATA + '/' + name, staged); },
+        abort: aborted,
+      };
+    };
+    return file;
+  });
+  for (stage of ['missing', 'denied', 'full'] as const) {
+    for (const target of [existing, fresh]) {
+      await expect(files.rename(source, target)).rejects.toBeInstanceOf(FileError);
+      expect(await files.readText(existing)).toBe('original bytes');
+      expect(await files.readText(source)).toBe('incoming payload');
+      expect(await files.exists(fresh)).toBe(false);
+    }
+  }
+  expect(aborted).toHaveBeenCalledTimes(2);
+  stage = 'ready';
+  const webViewCopy = { begin: vi.fn(), placeholder: vi.fn(), committed: vi.fn() };
+  await files.rename(source, existing, { webViewCopy });
+  expect(webViewCopy.begin).toHaveBeenCalledWith(true);
+  expect(webViewCopy.placeholder).not.toHaveBeenCalled();
+  expect(webViewCopy.committed).toHaveBeenCalledWith((await files.stat(existing)).modifiedMs);
+  expect(await files.readText(existing)).toBe('incoming payload');
+  expect(await files.exists(source)).toBe(false);
+});
+
 describe('dstu.platform.files (mobile entry)', () => {
   afterEach(() => {
     vi.unstubAllGlobals();

@@ -87,6 +87,20 @@ describe('ReviewSession — FSRS interval previews, keyboard shortcuts & state f
     expect(screen.getByTestId('review-interval-easy').textContent).toBe('4天');
   });
 
+  it('leaves Enter and Space to each focused rating button', () => {
+    startWith();
+    render(<ReviewSession examId="e1" />);
+    fireEvent.keyDown(window, { key: 'Enter' });
+    for (const name of ['again', 'hard', 'good', 'easy']) {
+      const button = screen.getByTestId(`review-interval-${name}`).closest('button')!;
+      button.focus();
+      for (const key of ['Enter', ' ']) {
+        expect(fireEvent.keyDown(button, { key })).toBe(true);
+      }
+    }
+    expect(submitReview).not.toHaveBeenCalled();
+  });
+
   it('supports Space to reveal answer and 1/2/3/4 to submit FSRS ratings (Again/Hard/Good/Easy)', async () => {
     const cases: Array<[string, number]> = [
       ['1', 0],
@@ -119,6 +133,43 @@ describe('ReviewSession — FSRS interval previews, keyboard shortcuts & state f
       });
       expect(submitReview).toHaveBeenCalledWith(expectedQuality, undefined);
       view.unmount();
+    }
+  });
+
+  it('keeps the old answer visible but disables scoring until the learner reloads the new prompt', async () => {
+    startWith();
+    const originalReload = useReviewPlanStore.getState().reloadCurrentReview;
+    const reload = vi.fn().mockRejectedValueOnce(new Error('offline')).mockImplementationOnce(async () => {
+      const { session } = useReviewPlanStore.getState();
+      useReviewPlanStore.setState({
+        session: { ...session, queue: [{ plan: buildPlan(), question: { ...shortQuestion, content: '新题目' } }] },
+      });
+      return true;
+    });
+    useReviewPlanStore.setState({ reloadCurrentReview: reload });
+    try {
+      submitReview.mockRejectedValueOnce('REVIEW_CONFLICT: stale question');
+      render(<ReviewSession examId="e1" />);
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: '保留我的作答' } });
+      fireEvent.keyDown(window, { key: ' ', code: 'Space' });
+      await act(async () => { fireEvent.keyDown(window, { key: '4' }); });
+      expect(screen.getByRole('alert')).toHaveTextContent(/changedWhileOpen|本次评分未保存|not saved/);
+      expect(screen.queryByTestId('review-rating-again')).toBeNull();
+      expect(screen.getByText('保留我的作答')).toBeInTheDocument();
+      fireEvent.keyDown(window, { key: '3' });
+      fireEvent.keyDown(window, { key: 'Enter' });
+      expect(submitReview).toHaveBeenCalledTimes(1);
+      const reloadButton = screen.getByRole('button', { name: /reloadCurrent|重新查看|Reload question/ });
+      await act(async () => { fireEvent.click(reloadButton); });
+      expect(screen.getByRole('alert')).toHaveTextContent(/reloadFailed|作答已保留|still here/);
+      expect(screen.getByText('保留我的作答')).toBeInTheDocument();
+      await act(async () => { fireEvent.click(reloadButton); });
+      expect(screen.getByText('新题目')).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.getByRole('textbox')).toHaveValue('');
+      expect(screen.queryByText(shortQuestion.answer!)).toBeNull();
+    } finally {
+      useReviewPlanStore.setState({ reloadCurrentReview: originalReload });
     }
   });
 
@@ -185,6 +236,16 @@ describe('ReviewSession — FSRS interval previews, keyboard shortcuts & state f
       window.dispatchEvent(new KeyboardEvent('keydown', { key: '3', metaKey: true }));
       window.dispatchEvent(new KeyboardEvent('keydown', { key: '4', altKey: true }));
     });
+    expect(submitReview).not.toHaveBeenCalled();
+  });
+
+  it('never claims a score or new schedule after skipping every question', () => {
+    startWith();
+    render(<ReviewSession examId="e1" />);
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(screen.getByRole('heading')).toHaveTextContent(/noneRated|本轮没有评分|No ratings/);
+    expect(screen.queryByTestId('review-complete-schedule-note')).toBeNull();
+    expect(screen.queryByText('0 / 0')).toBeNull();
     expect(submitReview).not.toHaveBeenCalled();
   });
 

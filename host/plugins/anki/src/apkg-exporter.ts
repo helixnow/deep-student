@@ -139,10 +139,11 @@ export function convertCardsToAnkiRecordsWithFields(
   logger?: Pick<AnkiLogger, 'warn'>,
   cardDeckIds?: readonly number[],
   cardNoteKeys?: readonly (string | null)[],
+  source?: { guids: ReadonlyMap<AnkiCard, string>; used: Set<string>; reversible?: boolean },
 ): AnkiNoteRecord[] {
   const records: AnkiNoteRecord[] = [];
   const isClozeModel = modelName.toLowerCase() === 'cloze';
-  const usedGuids = new Set<string>();
+  const usedGuids = source?.used ?? new Set<string>();
   const importedNotes = new Map<string, number>();
   const localClozeNotes = new Map<string, number>();
 
@@ -150,7 +151,8 @@ export function convertCardsToAnkiRecordsWithFields(
     const card = cards[cardIndex]!;
     const cardDeckId = cardDeckIds?.[cardIndex];
     const noteId = nextApkgNoteId();
-    const instance = isClozeModel && isImportedClozeInstance(card);
+    const reversed = source?.reversible && card.extra_fields.AnkiCardOrd === '1';
+    const instance = !!source?.reversible || (isClozeModel && isImportedClozeInstance(card));
     const sourceKey = instance ? importedSourceKey(card) : null;
     const rawLocalNoteKey = !instance && isClozeModel
       ? (cardNoteKeys?.[cardIndex]?.trim() || card.extra_fields._note_key?.trim() || null)
@@ -158,16 +160,25 @@ export function convertCardsToAnkiRecordsWithFields(
     const localOrd = rawLocalNoteKey !== null ? parseNonNegativeOrd(card.extra_fields.AnkiCardOrd) : null;
     const isLocalClozeSibling = rawLocalNoteKey !== null && localOrd !== null;
 
-    // Local split Cloze siblings store focused single-ordinal text in `front`/`text`
-    // and retain the full multi-cloze note body in `extra_fields.Text`.
-    let effectiveCard = card;
-    if (isLocalClozeSibling) {
+    // Edited imported cards, like local split siblings, store the focused
+    // ordinal in front/text and retain the full note in extra_fields.Text.
+    let effectiveCard = reversed ? { ...card, front: card.back, back: card.front } : card;
+    if (isLocalClozeSibling || (instance && isClozeModel)) {
       const fullClozeText = card.extra_fields.Text?.trim() || card.extra_fields.text?.trim() || '';
       if (fullClozeText !== '' && containsClozeMarker(fullClozeText)) {
         effectiveCard = {
           ...card,
           front: fullClozeText,
           text: fullClozeText,
+        };
+      }
+      // Earlier editors wrote Extra even when the original model only used
+      // Back Extra. Keep genuinely separate fields intact on custom models.
+      if (instance && templateFields?.includes('Back Extra') && !templateFields.includes('Extra')
+          && card.extra_fields.Extra !== undefined && card.extra_fields.Extra === card.back) {
+        effectiveCard = {
+          ...effectiveCard,
+          extra_fields: { ...effectiveCard.extra_fields, 'Back Extra': card.back },
         };
       }
     }
@@ -211,7 +222,7 @@ export function convertCardsToAnkiRecordsWithFields(
         cardOrds = allOrds;
       }
     } else {
-      cardOrds = [0];
+      cardOrds = [reversed ? 1 : 0];
     }
 
     const schedule = cardSchedRestore(card);
@@ -222,7 +233,7 @@ export function convertCardsToAnkiRecordsWithFields(
       if (existingIndex !== undefined) {
         const record = records[existingIndex]!;
         if (record[2] !== fields || record[5] !== tags) {
-          throw new Error(`同源挖空卡片 ${card.id} 的字段或标签已分别修改，请统一内容后导出`);
+          throw new Error('同一笔记的字段或标签不同。请统一后导出，或只选一张。');
         }
         const ord = cardOrds[0]!;
         const position = record[6].indexOf(ord);
@@ -260,12 +271,18 @@ export function convertCardsToAnkiRecordsWithFields(
     }
 
     let guid: string;
+    const originalGuid = source?.guids.get(card);
     if (sourceKey !== null) {
+      importedNotes.set(`${sourceKey[0]}\u0000${sourceKey[1]}\u0000${sourceKey[2]}`, records.length);
+    }
+    if (originalGuid && !usedGuids.has(originalGuid)) {
+      guid = originalGuid;
+      usedGuids.add(guid);
+    } else if (sourceKey !== null) {
       const identityCard: AnkiCard = structuredClone(card);
       identityCard.id = `apkg:${utf8ByteLength(sourceKey[0])}:${sourceKey[0]}`
         + `:${utf8ByteLength(sourceKey[1])}:${sourceKey[1]}`
         + `:${utf8ByteLength(sourceKey[2])}:${sourceKey[2]}`;
-      importedNotes.set(`${sourceKey[0]}\u0000${sourceKey[1]}\u0000${sourceKey[2]}`, records.length);
       guid = uniqueNoteGuid(identityCard, usedGuids);
     } else if (matchesLocalClozeOrd && rawLocalNoteKey !== null) {
       const localKey = `${card.task_id}\u0000${rawLocalNoteKey}`;
@@ -353,7 +370,7 @@ export function insertAnkiCardRows(
         mod: nowSeconds,
         type: fsrs.cardType,
         queue: fsrs.queue,
-        due: schedule.due,
+        due: fsrs.cardType === 0 ? nextDue.value++ : schedule.due,
         ivl: schedule.ivl,
         factor: schedule.factor,
         reps: schedule.reps,
@@ -696,6 +713,55 @@ export function exportCardsToApkgWithFullTemplateReport(
   return writeExport(runtime, cloneCards(cards), deckName, noteType, outputPath, templateConfig, fullTemplate);
 }
 
+interface ImportedGroup {
+  id: number;
+  name: string;
+  fields: string[];
+  cloze: boolean;
+  reversible: boolean;
+  cards: AnkiCard[];
+}
+
+/** 只恢复可确认的字段布局，不执行外部卡片模板中的脚本。 */
+function importedLayout(card: AnkiCard): Omit<ImportedGroup, 'cards'> | null {
+  const extra = card.extra_fields;
+  const id = Number(extra.AnkiModelId);
+  if (card.template_id || !extra._anki_guid || !extra._anki_fields || !extra.AnkiModelName ||
+      !Number.isSafeInteger(id) || id <= 0 || id === APKG_MODEL_ID_BASE || id === APKG_MODEL_ID_BASE - 1) return null;
+  let fields: unknown;
+  try { fields = JSON.parse(extra._anki_fields); }
+  catch { return null; }
+  if (!Array.isArray(fields) || fields.length < 2 || fields.length > 512 ||
+      !fields.every((name): name is string => typeof name === 'string' && name.trim() !== '' &&
+        !isInternalProtocolField(name) && !/[{}:\r\n]/.test(name)) ||
+      new Set(fields).size !== fields.length) return null;
+  const cloze = card.text !== null;
+  if (cloze ? !fields.includes('Text') : !fields.includes('Front') || !fields.includes('Back')) return null;
+  return { id, name: extra.AnkiModelName, fields, cloze, reversible: extra._anki_reversed === '1' };
+}
+
+function importedModel(group: ImportedGroup, deckId: number, now: number) {
+  const { id, name, fields, cloze, reversible } = group;
+  const model = cloze ? createClozeModel(now) : createBasicModel(now);
+  const extras = fields.filter(field => cloze ? field !== 'Text' : field !== 'Front' && field !== 'Back');
+  const answer = cloze ? '{{cloze:Text}}' : '{{FrontSide}}<hr id=answer>{{Back}}';
+  const result = createTemplateModel(String(id), name, fields, cloze ? '{{cloze:Text}}' : '{{Front}}',
+    answer + extras.map(field => `{{#${field}}}<br>{{${field}}}{{/${field}}}`).join(''),
+    model.css, cloze ? 1 : 0, now);
+  result.did = deckId;
+  // 回传时让原集合保留自己的模板样式和排版，仅更新笔记内容。
+  result.mod = 0;
+  result.tmpls[0]!.name = model.tmpls[0]!.name;
+  result.req = [[0, cloze ? 'all' : 'any', [fields.indexOf(cloze ? 'Text' : 'Front')]]];
+  if (reversible) {
+    result.tmpls.push({
+      ...result.tmpls[0]!, name: 'Card 2', ord: 1, qfmt: '{{Back}}', afmt: '{{FrontSide}}<hr id=answer>{{Front}}',
+    });
+    result.req.push([1, 'any', [fields.indexOf('Back')]]);
+  }
+  return result;
+}
+
 /** `export_multi_template_apkg_report`（`apkg_exporter_service.rs:2101-2385`）。 */
 export function exportMultiTemplateApkgReport(
   runtime: ApkgExportRuntime,
@@ -718,6 +784,37 @@ export function exportMultiTemplateApkgReport(
     const noteKey = card.extra_fields._note_key?.trim();
     if (noteKey) noteKeyByCard.set(card, noteKey);
   });
+  const imported = new Map<number, ImportedGroup>();
+  const importedCards = new Set<AnkiCard>();
+  const guids = new Map<AnkiCard, string>();
+  const used = new Set<string>();
+  const templateIds = new Set(normalized.flatMap(card => card.template_id ? [stableModelIdForTemplate(card.template_id)] : []));
+  const forwards = new Map<string, AnkiCard>();
+  for (const card of normalized) {
+    const { _anki_guid: guid, AnkiCardOrd: ord } = card.extra_fields;
+    if (guid && ord === '0') forwards.set(guid, card);
+  }
+  for (const card of normalized) {
+    const guid = card.extra_fields._anki_guid;
+    // 单独选择反向卡、或两个方向已经分别改写：按眼前问答独立导出，避免覆写原笔记。
+    if (card.extra_fields._anki_reversed === '1') {
+      const forward = guid && forwards.get(guid);
+      if (!forward || forward.task_id !== card.task_id || forward.front !== card.back || forward.back !== card.front ||
+          forward.extra_fields.AnkiModelId !== card.extra_fields.AnkiModelId ||
+          forward.extra_fields.AnkiNoteId !== card.extra_fields.AnkiNoteId ||
+          JSON.stringify([...forward.tags].sort()) !== JSON.stringify([...card.tags].sort())) continue;
+    }
+    if (!guid || !/^[!-~]{1,128}$/.test(guid)) continue;
+    guids.set(card, guid);
+    const layout = importedLayout(card);
+    if (!layout || templateIds.has(layout.id)) continue;
+    const group = imported.get(layout.id) ?? { ...layout, cards: [] as AnkiCard[] };
+    if (group.cloze !== layout.cloze || group.fields.join('\u001f') !== layout.fields.join('\u001f')) continue;
+    group.reversible ||= layout.reversible;
+    group.cards.push(card);
+    imported.set(layout.id, group);
+    importedCards.add(card);
+  }
   normalizeCardsForExport(normalized);
   const cardsForMedia = cloneCards(normalized);
   const tempDir = createTempDir(runtime);
@@ -735,6 +832,7 @@ export function exportMultiTemplateApkgReport(
       const noTemplateCards: AnkiCard[] = [];
       const noTemplateClozeCards: AnkiCard[] = [];
       for (const card of normalized) {
+        if (importedCards.has(card)) continue;
         const templateId = card.template_id?.trim();
         if (templateId !== undefined && templateId !== '') {
           const group = groups.get(templateId);
@@ -748,6 +846,9 @@ export function exportMultiTemplateApkgReport(
       }
 
       const models: Record<string, unknown> = {};
+      for (const group of imported.values()) {
+        models[String(group.id)] = importedModel(group, deckId, nowSeconds);
+      }
       const modelIds = new Map<string, number>();
       const modelFields = new Map<string, string[]>();
       for (const [templateId, groupCards] of groups) {
@@ -787,6 +888,9 @@ export function exportMultiTemplateApkgReport(
       const fallbackModelId = APKG_MODEL_ID_BASE;
       const fallbackClozeModelId = APKG_MODEL_ID_BASE - 1;
       const fallbackClozeFields = ['Text', 'Extra', 'Front', 'Back'];
+      const fallbackBasicFields = ['Front', 'Back'];
+      appendExtraFieldKeys(fallbackBasicFields, noTemplateCards);
+      appendExtraFieldKeys(fallbackClozeFields, noTemplateClozeCards);
       if (noTemplateClozeCards.length > 0) {
         const model = createTemplateModel(
           String(fallbackClozeModelId),
@@ -802,8 +906,9 @@ export function exportMultiTemplateApkgReport(
         models[String(fallbackClozeModelId)] = model;
       }
       if (noTemplateCards.length > 0) {
-        const basic = createBasicModel(nowSeconds) as unknown as Record<string, unknown>;
-        basic.id = fallbackModelId;
+        const base = createBasicModel(nowSeconds);
+        const basic = createTemplateModel(String(fallbackModelId), base.name, fallbackBasicFields,
+          base.tmpls[0]!.qfmt, base.tmpls[0]!.afmt, base.css, 0, nowSeconds);
         basic.did = deckId;
         models[String(fallbackModelId)] = basic;
       }
@@ -818,6 +923,13 @@ export function exportMultiTemplateApkgReport(
       db.exec('BEGIN IMMEDIATE');
       try {
         const nextDue = { value: 1 };
+        for (const group of imported.values()) {
+          const records = convertCardsToAnkiRecordsWithFields(
+            group.cards, group.cloze ? 'Cloze' : 'Basic', group.fields, runtime.logger,
+            deckIdsFor(group.cards), noteKeysFor(group.cards), { guids, used, reversible: group.reversible },
+          );
+          insertAnkiNoteRecords(db, records, group.id, deckId, nowSeconds, nextDue);
+        }
         for (const [templateId, groupCards] of groups) {
           const modelId = modelIds.get(templateId) ?? fallbackModelId;
           const fields = modelFields.get(templateId) ?? ['Front', 'Back'];
@@ -829,16 +941,16 @@ export function exportMultiTemplateApkgReport(
             fields,
             runtime.logger,
             deckIdsFor(groupCards),
-            noteKeysFor(groupCards),
+            noteKeysFor(groupCards), { guids, used },
           );
           insertAnkiNoteRecords(db, records, modelId, deckId, nowSeconds, nextDue);
         }
         const basicRecords = convertCardsToAnkiRecordsWithFields(
           noTemplateCards,
           'Basic',
-          ['Front', 'Back'],
+          fallbackBasicFields,
           runtime.logger,
-          deckIdsFor(noTemplateCards),
+          deckIdsFor(noTemplateCards), undefined, { guids, used },
         );
         insertAnkiNoteRecords(db, basicRecords, fallbackModelId, deckId, nowSeconds, nextDue);
         const clozeRecords = convertCardsToAnkiRecordsWithFields(
@@ -847,7 +959,7 @@ export function exportMultiTemplateApkgReport(
           fallbackClozeFields,
           runtime.logger,
           deckIdsFor(noTemplateClozeCards),
-          noteKeysFor(noTemplateClozeCards),
+          noteKeysFor(noTemplateClozeCards), { guids, used },
         );
         insertAnkiNoteRecords(db, clozeRecords, fallbackClozeModelId, deckId, nowSeconds, nextDue);
         db.exec('COMMIT');

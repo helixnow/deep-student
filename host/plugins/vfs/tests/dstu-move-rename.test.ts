@@ -143,6 +143,10 @@ describe('dstu_move and dstu_rename', { timeout: 30_000 }, () => {
     conn.run('UPDATE folder_items SET cached_path = ?1 WHERE item_id = ?2', ['/缓存', note.id]);
 
     const renamed = await rename(`/fld_x/notes/${note.id}`, '新名');
+    await expect(invoke('dstu_rename', {
+      path: `/fld_x/notes/${note.id}`, newName: '旧名', expectedName: '另一个标题',
+    })).rejects.toContain('conflict');
+    expect(conn.pluck('SELECT title FROM notes WHERE id=?1', [note.id])).toBe('新名');
     expect(renamed).toMatchObject({
       id: note.id, name: '新名', type: 'note', previewType: 'markdown',
       metadata: { isFavorite: false, tags: [], props: {} },

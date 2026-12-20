@@ -67,6 +67,19 @@ describe('Sprint writeback with real QBank and VFS repositories', () => {
         byKind: { mistakes: 1, fsrsCards: 0 } });
       expect(qbank.getQuestion(question.id)?.attempt_count).toBe(2);
 
+      // A visible sprint already has per-day time in the study tracker. Its
+      // wall-clock elapsed also includes time spent in the background.
+      const trackedId = 'presence-tracked';
+      qbank.submitAnswer(question.id, '', true, `sprint:${trackedId}:${inline.sprintItemId}`);
+      const before = db.all('SELECT * FROM study_time_daily');
+      const tracked: SettleSprintSessionRequest = {
+        ...request, planSessionId: trackedId, totalElapsedSeconds: 3720, studyTimeSource: 'presence', completedItems: [inline],
+      };
+      const result = sprint.settleSprintSession(tracked);
+      expect(result).toMatchObject({ totalCompleted: 1, totalElapsedSeconds: 3720, studyTimeRecordedSeconds: 0 });
+      expect(new DailySprintService(host.ctx).settleSprintSession(tracked)).toEqual(result);
+      expect(db.all('SELECT * FROM study_time_daily')).toEqual(before);
+
       const unconfirmed = sprint.settleSprintSession({ ...request, planSessionId: 'different-session',
         completedItems: [inline, noCard] });
       expect(unconfirmed).toMatchObject({ totalCompleted: 0, passedCount: 0, unconfirmedCount: 2,

@@ -237,7 +237,7 @@ export function restoreSessionAction(db: DatabaseHandle, sessionId: string): Cha
       updatedAt: now(),
       metadata,
     };
-    updateSession(tx, restored);
+    updateSession(tx, restored, undefined, existing.persistStatus === 'deleted');
     // restore_session_in_db discards the rebuild result (`let _ = rebuild_…`).
     try { rebuildSessionSkillStateFromHistory(tx, sessionId); } catch { return restored; }
     return restored;

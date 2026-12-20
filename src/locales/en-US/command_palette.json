@@ -29,7 +29,7 @@
   "ask_ai": "Ask in AI Chat",
   "browse_all_commands": "Browse all commands",
   "no_results_hint": "Try another keyword, clear search, or jump straight to AI Chat",
-  "session_search_min_chars": "Type at least 2 characters to search session history",
+  "session_search_min_chars": "Type to search conversation history",
   "result_count": "{{count}} matches",
   "result_count_one": "{{count}} match",
   "mode_recent": "Recent",

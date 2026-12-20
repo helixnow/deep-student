@@ -7,7 +7,7 @@ export interface SettingsSectionProps {
   models: ComponentProps<typeof import('@/features/settings/components/ModelsTab').ModelsTab>;
   plugins: ComponentProps<typeof import('@/features/settings/components/plugins/PluginsTab').PluginsTab>;
   mcp: ComponentProps<typeof import('@/features/settings/components/McpToolsSection').McpToolsSection>;
-  statistics: ComponentProps<typeof import('@/components/DataImportExport').DataImportExport>;
+  statistics: ComponentProps<typeof import('@/app/components/dashboard/DataImportExport').DataImportExport>;
   automation: ComponentProps<typeof import('@/features/settings/components/AutomationSettingsSection').AutomationSettingsSection>;
   'data-governance': ComponentProps<typeof import('@/features/settings/components/DataGovernanceDashboard').DataGovernanceDashboard>;
   general: ComponentProps<typeof import('@/features/settings/components/GeneralTab').GeneralTab>;

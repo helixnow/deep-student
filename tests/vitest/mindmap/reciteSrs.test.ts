@@ -60,14 +60,14 @@ describe('smoothedErrorRate', () => {
 describe('commitReciteSession', () => {
   const doc = createDoc();
 
-  it('increments attempts for every blank in scope and misses only for revealed', () => {
+  it('increments attempts for graded blanks and counts explicit misses', () => {
     const next = commitReciteSession({}, doc.root, {
       n_hard: { 0: { presented: true, missed: true } },
-      n_easy: { 0: { presented: true } },
-      n_deep: { 0: { presented: true } },
+      n_easy: { 0: { presented: true, missed: false } },
+      n_deep: { 0: { presented: true, missed: false } },
     }, 1000);
     expect(next.n_hard[0]).toEqual({ attempts: 1, misses: 1, lastReviewedAt: 1000 });
-    // 会话内保持遮盖 = 背出来了：attempts+1，misses 不变
+    // 明确自评记住了：attempts+1，misses 不变
     expect(next.n_easy[0]).toEqual({ attempts: 1, misses: 0, lastReviewedAt: 1000 });
     expect(next.n_deep[0]).toEqual({ attempts: 1, misses: 0, lastReviewedAt: 1000 });
     // 无挖空节点不产生统计
@@ -146,12 +146,15 @@ describe('store integration', () => {
     });
   });
 
-  it('exiting recite mode commits revealed blanks into persisted stats', () => {
+  it('exiting recite mode commits self-assessments into persisted stats', () => {
     const store = useMindMapStore.getState();
     store.setReciteMode(true);
-    // 新语义：只统计实际呈现/作答的空。n_easy 呈现且背出，n_hard 翻开=miss。
+    // 仅明确自评的空进入历史。
     useMindMapStore.getState().markBlanksPresented('n_easy', [0]);
+    useMindMapStore.getState().revealBlank('n_easy', 0);
+    useMindMapStore.getState().gradeReciteBlank(false);
     useMindMapStore.getState().revealBlank('n_hard', 0);
+    useMindMapStore.getState().gradeReciteBlank(true);
     useMindMapStore.getState().setReciteMode(false);
 
     const stats = loadReciteStats('mm_store_test');
@@ -163,8 +166,9 @@ describe('store integration', () => {
     expect(state.reciteReviewQueue).toBeNull();
   });
 
-  it('exiting without reveals does not pollute stats', () => {
+  it('exiting without grading a revealed blank does not pollute stats', () => {
     useMindMapStore.getState().setReciteMode(true);
+    useMindMapStore.getState().revealBlank('n_hard', 0);
     useMindMapStore.getState().setReciteMode(false);
     expect(loadReciteStats('mm_store_test')).toEqual({});
   });

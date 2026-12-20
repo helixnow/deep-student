@@ -1,5 +1,6 @@
 import { CommandError, type Context } from '../../kernel/api.ts';
 import { SecureStoreError } from './errors.ts';
+import type { CloudConfigExpectation } from '../../../contracts/ipc/generated/F4-security.ts';
 import type { CloudStorageCredentials } from './api.ts';
 
 
@@ -36,23 +37,38 @@ export function cloudCommandAccess(ctx: Context) {
 }
 
 export function registerCloudCredentialCommands(ctx: Context, { store, mapped, serial } = cloudCommandAccess(ctx)) {
-  ctx.commands.register('secure_save_cloud_credentials', (args) => serial(() => mapped('save_cloud_credentials', async () => {
+  // The desktop secrets plugin loads before cloudConfig, and may run on its own.
+  // Resolve at execution time, inside serial, so a queued write sees a new restore.
+  const mutate = <T>(operation: string, run: () => Promise<T>, expected?: CloudConfigExpectation) => serial(() => {
+    const cloudConfig = ctx.reflect.get('cloudConfig', false) as Context['cloudConfig'] | undefined;
+    const write = () => mapped(operation, run);
+    return cloudConfig ? cloudConfig.mutateCredentials(write, expected) : write();
+  });
+  ctx.commands.register('secure_save_cloud_credentials', (args) => mutate('save_cloud_credentials', async () => {
     const input = args.credentials as Record<string, string | null>;
     const credentials: CloudStorageCredentials = {};
     for (const key of ['webdavPassword', 's3SecretAccessKey', 'ftpPassword', 'encryptionPassword'] as const) if (input[key] != null) credentials[key] = input[key];
     const result = await store.updateCloudCredentials(credentials, args.encryptionPasswordIsPreexisting === true);
     await purgeLegacyCloudCredentialsMirror(ctx);
     return result;
-  })));
-  ctx.commands.register('secure_get_cloud_credentials', () => serial(() => mapped('get_cloud_credentials', () => store.cloudCredentialStatus())));
-  ctx.commands.register('secure_delete_cloud_credentials', () => serial(() => mapped('delete_cloud_credentials', async () => {
+  }));
+  ctx.commands.register<{ includeGeneration?: boolean }>('secure_get_cloud_credentials', ({ includeGeneration }) => serial(() => {
+    const cloudConfig = ctx.reflect.get('cloudConfig', false) as Context['cloudConfig'] | undefined;
+    const read = () => mapped('get_cloud_credentials', async () => {
+      const status = await store.cloudCredentialStatus();
+      return includeGeneration ? { ...status, generation: Number(await store.cloudCredentialsActiveGeneration()) } : status;
+    });
+    return cloudConfig ? cloudConfig.readPublished(read) : read();
+  }));
+  ctx.commands.register('secure_delete_cloud_credentials', () => mutate('delete_cloud_credentials', async () => {
     const result = await store.deleteCloudCredentials();
     await purgeLegacyCloudCredentialsMirror(ctx);
     return result;
-  })));
-  ctx.commands.register('secure_clear_cloud_encryption_password', () => serial(() => mapped('clear_cloud_encryption_password', async () => {
-    const result = await store.clearCloudEncryptionPassword();
-    await purgeLegacyCloudCredentialsMirror(ctx);
-    return result;
-  })));
+  }));
+  ctx.commands.register<{ expected?: CloudConfigExpectation }>('secure_clear_cloud_encryption_password', ({ expected }) =>
+    mutate('clear_cloud_encryption_password', async () => {
+      const result = await store.clearCloudEncryptionPassword();
+      await purgeLegacyCloudCredentialsMirror(ctx);
+      return expected ? { ...result, generation: Number(await store.cloudCredentialsActiveGeneration()) } : result;
+    }, expected));
 }

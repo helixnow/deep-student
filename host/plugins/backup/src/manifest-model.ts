@@ -190,7 +190,8 @@ export function persistentDomainRegistry(): PersistentDomainSpec[] {
 }
 
 export function pathIsAtOrBelow(path: string, root: string): boolean {
-  return path === root || path.startsWith(`${root}/`);
+  const normalized = path.replace(/\\/g, '/');
+  return normalized === root || normalized.startsWith(`${root}/`);
 }
 
 export function domainOwnsArchivePath(spec: PersistentDomainSpec, path: string): boolean {
@@ -199,28 +200,35 @@ export function domainOwnsArchivePath(spec: PersistentDomainSpec, path: string):
   return spec.id === 'agents' && pathIsAtOrBelow(path, 'workspaces/agents');
 }
 
+const EXECUTABLE_DOMAINS = persistentDomainRegistry().filter(spec => spec.restore_trust === 'untrusted_executable');
 export function archivePathRequiresExplicitTrust(path: string): boolean {
-  return persistentDomainRegistry().some(spec =>
-    spec.restore_trust === 'untrusted_executable' && domainOwnsArchivePath(spec, path));
+  const normalized = path.toLowerCase();
+  return EXECUTABLE_DOMAINS.some(spec => domainOwnsArchivePath(spec, normalized));
+}
+
+/** A full archive can have 100,000 files. Resolve each coverage path by exact key. */
+export function indexManifestFiles(manifest: BackupManifest): Map<string, DomainRestoreFile> {
+  const files = new Map<string, DomainRestoreFile>();
+  for (const { path, size, sha256 } of manifest.files) files.set(path, { path, size, sha256 });
+  for (const asset of manifest.assets?.files ?? []) {
+    if (asset.is_directory) continue;
+    const path = asset.relative_path;
+    files.set(path, { path, size: asset.size, sha256: asset.checksum ?? null });
+  }
+  return files;
 }
 
 /** `BackupManifest::domain_restore_plan`（backup/mod.rs:1682）。 */
-export function domainRestorePlan(manifest: BackupManifest, domainId: string): DomainRestorePlan | null {
+export function domainRestorePlan(
+  manifest: BackupManifest, domainId: string, byPath = indexManifestFiles(manifest),
+): DomainRestorePlan | null {
   const spec = persistentDomainRegistry().find(domain => domain.id === domainId);
   const coverage = manifest.coverage?.domains[domainId];
   if (!spec || !coverage) return null;
   const files: DomainRestoreFile[] = [];
   for (const path of coverage.paths) {
-    const file = manifest.files.find(candidate => candidate.path === path);
-    if (file) {
-      files.push({ path, size: file.size, sha256: file.sha256 });
-      continue;
-    }
-    const asset = manifest.assets?.files.find(candidate =>
-      candidate.relative_path === path && !candidate.is_directory);
-    if (asset) {
-      files.push({ path, size: asset.size, sha256: asset.checksum ?? null });
-    }
+    const file = byPath.get(path);
+    if (file) files.push(file);
   }
   return {
     domain_id: domainId,
@@ -284,7 +292,9 @@ export function validateSafeRelativePath(path: string): void {
   if (path === '' || utf8ByteLength(path) > MAX_MANIFEST_PATH_BYTES) {
     throw new Error('备份清单包含空路径或超长路径');
   }
-  if (isAbsolute(path)) throw new Error(`备份清单包含不安全路径: ${path}`);
+  if (isAbsolute(path) || /^[A-Za-z]:/.test(path) || /[\0\r\n]/.test(path)) {
+    throw new Error(`备份清单包含不安全路径: ${path}`);
+  }
   for (const component of path.split(/[\\/]/)) {
     if (component === '' || component === '.' || component === '..') {
       throw new Error(`备份清单包含不安全路径: ${path}`);
@@ -306,12 +316,27 @@ function manifestedPathSizes(manifest: BackupManifest): Map<string, number> {
   return paths;
 }
 
+/** Initial v3 backups predate the dedicated Anki media domain. */
+export function predatesAnkiMediaCoverage(manifest: BackupManifest): boolean {
+  const media = 'asset-root:anki_media';
+  return !!manifest.coverage && !manifest.coverage.domains[media]
+    && !manifest.required_components.includes(media) && !manifest.included_components.includes(media);
+}
+
+/** A partial safety copy can have the same gap as an imported early v3 ZIP.
+ * Do not infer that media is missing just because an old ledger lacks the domain. */
+export function ankiMediaWarning(manifest: BackupManifest): { anki_media_missing?: true } {
+  return manifest.coverage?.domains['asset-root:anki_media']?.status === 'failed'
+    ? { anki_media_missing: true } : {};
+}
+
 function validateCoverageLedger(manifest: BackupManifest, requireFull: boolean): void {
   const coverage = manifest.coverage;
   if (!coverage) throw new Error('manifest v3 缺少 coverage ledger');
   if (coverage.version !== 1) throw new Error(`不支持的 coverage ledger 版本: ${coverage.version}`);
   const manifested = manifestedPathSizes(manifest);
-  const registry = persistentDomainRegistry();
+  const legacy = predatesAnkiMediaCoverage(manifest);
+  const registry = persistentDomainRegistry().filter(spec => !legacy || spec.id !== 'asset-root:anki_media');
   const registryIds = new Set(registry.map(spec => spec.id));
   const keys = Object.keys(coverage.domains);
   if (keys.length !== registryIds.size || keys.some(key => !registryIds.has(key))) {
@@ -321,6 +346,9 @@ function validateCoverageLedger(manifest: BackupManifest, requireFull: boolean):
   for (const spec of registry) {
     const evidence = coverage.domains[spec.id];
     if (!evidence) throw new Error(`覆盖账本缺少持久域: ${spec.id}`);
+    if (!['complete', 'empty', 'absent', 'excluded', 'failed'].includes(evidence.status)) {
+      throw new Error(`未知持久域覆盖状态: ${spec.id} (${evidence.status})`);
+    }
     // Older archives used the same audit file and trust policy with the application_data scope.
     const legacyAuditScope = spec.id === 'audit' && evidence.restore_scope === 'application_data';
     if (evidence.executable !== spec.executable || evidence.optional !== spec.optional
@@ -356,10 +384,21 @@ function validateCoverageLedger(manifest: BackupManifest, requireFull: boolean):
     }
   }
   if (requireFull) {
+    const agents = registry.find(spec => spec.id === 'agents')!;
+    const isolatedAgents = new Set(coverage.domains.agents!.paths);
     for (const path of manifested.keys()) {
       if (!covered.has(path)) throw new Error(`完整快照包含未归属持久域的文件: ${path}`);
+      if (domainOwnsArchivePath(agents, path) && !isolatedAgents.has(path)) {
+        throw new Error(`完整快照缺少工作区代理的隔离恢复记录: ${path}`);
+      }
     }
   }
+}
+
+/** Only incremental exports declare a base. A missing or contradictory
+ * boolean must not turn a dependent snapshot into a standalone restore. */
+export function isIncrementalBackup(manifest: BackupManifest): boolean {
+  return manifest.is_incremental || Boolean(manifest.incremental_base?.trim());
 }
 
 /**
@@ -375,7 +414,7 @@ export function validateLegacyCandidateForUpgrade(manifest: BackupManifest): voi
     || manifest.key_policy !== 'legacy_unknown') {
     throw new Error('仅规范化后的 v1/v2 LegacyCandidate 可进入升级验证');
   }
-  if (manifest.is_incremental) throw new Error(INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE);
+  if (isIncrementalBackup(manifest)) throw new Error(INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE);
 
   // 任一条目被信任之前先拒绝跨两个历史文件列表的重复路径。
   manifestPathSizes(manifest);
@@ -456,6 +495,12 @@ export function validateUntrusted(manifest: BackupManifest): void {
   if (major >= 3 && !manifest.coverage) {
     throw new Error('manifest v3 缺少 coverage ledger，不能降级为 legacy');
   }
+  if (!['full', 'partial_overlay', 'legacy_candidate'].includes(manifest.snapshot_kind)) {
+    throw new Error(`不支持的备份快照类型: ${manifest.snapshot_kind}`);
+  }
+  if (!['included_local', 'included_encrypted', 'not_present', 'excluded_portable', 'legacy_unknown'].includes(manifest.key_policy)) {
+    throw new Error(`不支持的备份密钥策略: ${manifest.key_policy}`);
+  }
   const id = manifest.backup_id;
   if (id === '' || id.length > 128 || id.startsWith('.') || id.includes('..') || !/^[A-Za-z0-9._-]+$/.test(id)) {
     throw new Error('备份清单包含非法 backup_id');
@@ -483,17 +528,35 @@ export function validateUntrusted(manifest: BackupManifest): void {
   if (major >= 3) validateCoverageLedger(manifest, manifest.snapshot_kind === 'full');
 }
 
+export function assertSupportedSchema(dbName: string, version: number): void {
+  if (!(DATABASE_IDS as readonly string[]).includes(dbName)) {
+    throw new Error(
+      `备份中包含当前应用未知的数据库 "${dbName}"。为避免数据丢失，当前版本不会忽略该数据库。请升级应用到与备份兼容的版本后重试恢复。`,
+    );
+  }
+  const maxKnownVersion = latestVersion(dbName as typeof DATABASE_IDS[number]);
+  if (!Number.isSafeInteger(version) || version < 0) throw new Error(`备份中数据库 ${dbName} 的 schema 版本无效`);
+  if (version > maxKnownVersion) {
+    throw new Error(
+      `备份中数据库 ${dbName} 的 schema 版本 (v${version}) 高于当前应用支持的最新版本 (v${maxKnownVersion})。请升级应用到与备份兼容的版本后重试。`,
+    );
+  }
+}
+
+/** Only flat workspace database files are managed by the SQLite snapshot path. */
+export function isWorkspaceDatabase(path: string): boolean {
+  return /^workspaces\/ws_[^/]*\.db$/.test(path);
+}
+
+export function isWorkspaceDatabaseOrSidecar(path: string): boolean {
+  return isWorkspaceDatabase(path.replace(/\\/g, '/').replace(/-(?:wal|shm|journal)$/, ''));
+}
+
 /** `BackupManager::check_manifest_compatibility`（backup/mod.rs:4822）。 */
 export function checkManifestCompatibility(manifest: BackupManifest): void {
   parseManifestMajor(manifest.version);
-  if (manifest.is_incremental) throw new Error(INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE);
-  for (const dbName of Object.keys(manifest.schema_versions)) {
-    if (!(DATABASE_IDS as readonly string[]).includes(dbName)) {
-      throw new Error(
-        `备份中包含当前应用未知的数据库 "${dbName}"。为避免数据丢失，当前版本不会忽略该数据库。请升级应用到与备份兼容的版本后重试恢复。`,
-      );
-    }
-  }
+  if (isIncrementalBackup(manifest)) throw new Error(INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE);
+  for (const [name, version] of Object.entries(manifest.schema_versions)) assertSupportedSchema(name, version);
   for (const file of manifest.files) {
     if (!file.path.endsWith('.db')) continue;
     const dbId = file.database_id;
@@ -504,21 +567,13 @@ export function checkManifestCompatibility(manifest: BackupManifest): void {
       );
     }
   }
-  for (const [dbName, backupSchemaVersion] of Object.entries(manifest.schema_versions)) {
-    const maxKnownVersion = latestVersion(dbName as typeof DATABASE_IDS[number]);
-    if (backupSchemaVersion > maxKnownVersion) {
-      throw new Error(
-        `备份中数据库 ${dbName} 的 schema 版本 (v${backupSchemaVersion}) 高于当前应用支持的最新版本 (v${maxKnownVersion})。请升级应用到与备份兼容的版本后重试。`,
-      );
-    }
-  }
 }
 
 export function validateForSlotRestore(manifest: BackupManifest): void {
   validateUntrusted(manifest);
   // Rust `check_manifest_compatibility` 在版本兼容检查中优先拒绝增量备份，
   // 旧版增量包也必须得到同一个诚实拒绝，而不是被降级为 legacy 错误。
-  if (manifest.is_incremental) throw new Error(INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE);
+  if (isIncrementalBackup(manifest)) throw new Error(INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE);
   const major = parseManifestMajor(manifest.version);
   if (major < 3 || !manifest.coverage) {
     throw new Error('旧版备份缺少可证明空域的 coverage ledger，仅可作为 LegacyCandidate 检查');
@@ -544,6 +599,7 @@ export function validateForSlotRestore(manifest: BackupManifest): void {
   }
 
   const paths = new Set<string>();
+  const destinations = new Set<string>();
   const databaseIds = new Set<string>();
   for (const file of manifest.files) {
     if (paths.has(file.path)) throw new Error(`备份清单包含重复路径: ${file.path}`);
@@ -561,34 +617,49 @@ export function validateForSlotRestore(manifest: BackupManifest): void {
     } else if (file.path.startsWith('crypto/') || file.path.startsWith('persistent/')) {
       // persistent-domain plans own these files
     } else if (file.path.endsWith('.db')) {
-      if (file.path !== 'databases/audit.db') {
-        const name = file.path.startsWith('workspaces/') ? file.path.slice('workspaces/'.length) : undefined;
-        if (name === undefined || name.includes('/') || !name.startsWith('ws_') || !name.endsWith('.db')) {
-          throw new Error(`未分类数据库文件禁止恢复: ${file.path}`);
-        }
+      if (file.path !== 'databases/audit.db' && !isWorkspaceDatabase(file.path)) {
+        throw new Error(`未分类数据库文件禁止恢复: ${file.path}`);
       }
     } else {
       const root = file.path.split('/')[0] ?? '';
       const knownRoot = catalog.some(([id]) => id === root)
         || root === 'lance' || root === 'assets' || root === 'crypto' || root === 'persistent';
       if (!knownRoot) throw new Error(`完整快照包含未分类文件: ${file.path}`);
+      const destination = file.path.replace(/^assets\//, '').replace(/\\/g, '/');
+      if (destinations.has(destination)) throw new Error(`完整快照包含重复的恢复目标: ${destination}`);
+      destinations.add(destination);
     }
   }
   for (const id of DATABASE_IDS_ORDERED) {
     if (!databaseIds.has(id)) throw new Error(`完整快照缺少核心数据库: ${id}`);
   }
+  let assetCount = 0;
+  let assetBytes = 0;
   for (const asset of manifest.assets?.files ?? []) {
     const root = asset.asset_type;
-    if (!asset.relative_path.startsWith(`assets/${root}/`) || !asset.original_path.startsWith(`${root}/`)) {
+    if (!catalog.some(([id]) => id === root) || !asset.relative_path.startsWith(`assets/${root}/`) || !asset.original_path.startsWith(`${root}/`)) {
       throw new Error(`资产路径未绑定到声明类型 ${asset.asset_type}: source=${asset.relative_path}, destination=${asset.original_path}`);
     }
-    if (asset.asset_type === 'workspaces'
-      && (asset.original_path.endsWith('.db') || asset.original_path.endsWith('-wal') || asset.original_path.endsWith('-shm'))) {
+    if (asset.asset_type === 'workspaces' && isWorkspaceDatabaseOrSidecar(asset.original_path)) {
       throw new Error(`工作区 SQLite 文件只能通过一致性快照恢复: ${asset.original_path}`);
+    }
+    if (asset.asset_type === 'workspaces'
+      && pathIsAtOrBelow(asset.relative_path, 'assets/workspaces/agents') !== pathIsAtOrBelow(asset.original_path, 'workspaces/agents')) {
+      throw new Error(`资产不能跨越工作区代理的隔离恢复范围: ${asset.relative_path}`);
     }
     if (!asset.is_directory && !/^[0-9a-fA-F]{64}$/.test(asset.checksum ?? '')) {
       throw new Error(`完整快照资产缺少有效 SHA-256: ${asset.relative_path}`);
     }
+    if (asset.is_directory) continue;
+    const destination = asset.original_path.replace(/\\/g, '/');
+    if (destinations.has(destination)) throw new Error(`完整快照包含重复的恢复目标: ${destination}`);
+    destinations.add(destination);
+    assetCount++;
+    assetBytes += asset.size;
+  }
+  if (manifest.assets && (assetCount !== manifest.assets.total_files || assetBytes !== manifest.assets.total_size
+    || manifest.assets.skipped_files !== 0 || manifest.assets.incomplete_asset_types.length > 0)) {
+    throw new Error('完整快照资产统计与逐文件证据不一致，或存在未备份的资产');
   }
 }
 
@@ -601,7 +672,7 @@ function asString(value: unknown, what: string): string {
   return value;
 }
 function asNumber(value: unknown, what: string): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`解析清单失败: ${what} 必须是数字`);
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error(`解析清单失败: ${what} 必须是非负安全整数`);
   return value;
 }
 function asBool(value: unknown, what: string): boolean {
@@ -714,6 +785,7 @@ export function parseManifest(value: unknown): BackupManifest {
     included_components: asArray(obj.included_components ?? [], 'included_components').map(item => asString(item, 'included_components[]')),
     key_policy: (obj.key_policy == null ? 'legacy_unknown' : asString(obj.key_policy, 'key_policy')) as BackupKeyPolicy,
   };
+  manifest.is_incremental = isIncrementalBackup(manifest);
   if (obj.assets != null) manifest.assets = parseAssets(obj.assets);
   if (obj.coverage != null) manifest.coverage = parseCoverage(obj.coverage);
 
@@ -730,7 +802,11 @@ export function parseManifest(value: unknown): BackupManifest {
 }
 
 export function classifyRecoveryKind(manifest: BackupManifest): { kind: 'disaster_recovery' | 'partial_archive'; restorable: boolean } {
-  try { validateForSlotRestore(manifest); return { kind: 'disaster_recovery', restorable: true }; }
+  try {
+    checkManifestCompatibility(manifest);
+    validateForSlotRestore(manifest);
+    return { kind: 'disaster_recovery', restorable: true };
+  }
   catch { return { kind: 'partial_archive', restorable: false }; }
 }
 

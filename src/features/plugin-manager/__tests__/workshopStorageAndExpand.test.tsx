@@ -19,6 +19,54 @@ describe('PluginDataSection Host storage integration (GAP-5)', () => {
     window.localStorage.clear();
   });
 
+  it('keeps host read failures distinct from empty data until a successful retry', async () => {
+    const storedData = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ keys: ['recovered'], bytes: 42 });
+    const revoke = registerPluginManagerWorkshop({ onCreate: vi.fn(), onModify: vi.fn(), creations: null, storedData });
+    try {
+      render(<PluginDataSection pluginId="workshop.alpha" name="Alpha Tool" />);
+      expect(screen.getByRole('status')).toBeInTheDocument();
+      await screen.findByRole('alert');
+      expect(screen.queryByTestId('plugin-detail-data-clear')).toBeNull();
+      await userEvent.setup().click(screen.getByRole('button'));
+      expect(await screen.findByTestId('plugin-detail-data-keys')).toHaveTextContent('recovered');
+    } finally {
+      revoke();
+    }
+  });
+
+  it('offers only a read retry after clearing succeeds but refreshing fails', async () => {
+    const storedData = vi.fn()
+      .mockResolvedValueOnce({ keys: ['one'], bytes: 12 })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ keys: ['fresh'], bytes: 32 });
+    const clearStoredData = vi.fn(async () => 1);
+    const revoke = registerPluginManagerWorkshop({
+      onCreate: vi.fn(), onModify: vi.fn(), creations: null, storedData, clearStoredData,
+    });
+    try {
+      const user = userEvent.setup();
+      render(<PluginDataSection pluginId="workshop.alpha" name="Alpha Tool" />);
+      await user.click(await screen.findByTestId('plugin-detail-data-clear'));
+      const confirm = screen.getByTestId('plugin-detail-data-clear-confirm');
+      const cancel = document.activeElement;
+      expect(cancel).not.toBe(confirm);
+      expect(cancel).toHaveAttribute('aria-describedby', confirm.getAttribute('aria-describedby'));
+      await user.keyboard('{Escape}');
+      expect(screen.getByTestId('plugin-detail-data-clear')).toHaveFocus();
+      expect(clearStoredData).not.toHaveBeenCalled();
+      await user.keyboard('{Enter}');
+      await user.click(screen.getByTestId('plugin-detail-data-clear-confirm'));
+      await screen.findByRole('alert');
+      expect(screen.queryByTestId('plugin-detail-data-keys')).toBeNull();
+      expect(screen.queryByTestId('plugin-detail-data-clear')).toBeNull();
+      await user.click(screen.getByRole('button'));
+      expect(await screen.findByTestId('plugin-detail-data-keys')).toHaveTextContent('fresh');
+      expect(clearStoredData).toHaveBeenCalledTimes(1);
+    } finally {
+      revoke();
+    }
+  });
+
   it('merges Host storedData with localStorage entries and clears both on confirmation', async () => {
     window.localStorage.setItem(`${pluginStoragePrefix('workshop.alpha')}localKey`, 'abc');
 

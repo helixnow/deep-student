@@ -142,9 +142,14 @@ export function mountAgentMeshPlugin(ctx: Context): void {
       run: (message) => {
         const preferred = pickPreferredExternalHandle();
         const excerpt = (message.content ?? '').trim();
-        const prompt = excerpt ? `${preferred} ${excerpt}` : `${preferred} `;
+        if (!message.sessionId) return;
         dispatchAppEvent(APP_EVENTS.CHAT_V2_SET_INPUT, {
-          content: prompt,
+          content: excerpt,
+          handoff: {
+            sessionId: message.sessionId,
+            messageId: message.messageId,
+            agentHandle: preferred.replace(/^@/, ''),
+          },
         });
       },
     },

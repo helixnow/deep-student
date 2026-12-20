@@ -1,6 +1,6 @@
 # 06 · Backups, Cloud Sync, Mobile & WebUI / PWA
 
-> Your study library lives locally on your device first — and when you want safety snapshots, multi-device sync, phone review, or browser access from any computer, everything stays encrypted, reversible, and ergonomic even on a 360px phone screen.
+> Keep an independent backup before migrating or upgrading. Sync propagates edits and deletions. A backup preserves the data available at a particular time.
 
 ![Local backups and data governance overview](../images/en/data-sync-desktop-light.webp)
 
@@ -8,25 +8,39 @@
 
 ## 1. Local Backups & Automatic `pre_restore` Safety Snapshots
 
-**What you want to do**: Keep reliable offline copies of your study library — and restore an older backup without worrying about accidentally overwriting today's notes.
+Before replacing a device, include every data tier and all attachments, enter a backup password, and check that the result supports a full restore.
 
 1. **Choose a backup tier & backup password**: Open **Settings → Data & Sync** and pick how much to include when running a backup or clicking **Export Backup** (ZIP):
    - **Core Data (Essential)** — chat history, study file catalog, flashcards, mistakes, and settings.
    - **Important Data (Recommended)** — Core Data plus AI usage statistics and note attachments.
    - **Rebuildable Data (Optional)** — adds local knowledge-search indexes (these can always be regenerated).
    - **Large Assets (Media Files)** — full archive including PDFs, images, audio, and video files.
-   - **Portable vs. full-slot restore**: Running local **Export Backup** **without a backup password** strips local secrets and produces a **portable archive** that **cannot full-slot-restore** onto a new device. To migrate an entire device, set a **backup password** at export time — it seals sensitive credentials (API keys, tokens, and secrets) so entering the same password on import enables full-slot restore. *(Note: this backup password seals sensitive credentials rather than encrypting general archive content such as notes or chats, so do not share local backup ZIPs through untrusted channels.)*
-2. **Restore with an automatic safety net**: Select any snapshot in your backup list (or import a ZIP archive) and confirm restore.
-3. **Undo a restore if needed**: Before overwriting your active data, DeepStudent **automatically creates a `[Pre-restore safety snapshot]`** (suffixed with `_pre_restore`), validates complete domains, updates your sync audit history cleanly after cutover, and **keeps the safety snapshot visible in your backup list** after the restore finishes and the app reloads. If you realize you restored the wrong date, just select that `[Pre-restore safety snapshot]` and roll right back.
+   - **Password-protected exports** encrypt the databases, notes, files and credentials inside the ZIP. The outer manifest and checksums are readable. Keep the password separately. Some older exports protected only credentials.
+   - **Password-free exports** omit local secrets. Notes, chats and attachments remain readable, and the portable archive cannot restore a device.
+   - **Scheduled backups** on desktop and WebUI retain recoverable snapshots in app storage and separate unencrypted portable ZIPs in the configured folder. Retention applies separately to these two groups. Keep a password-protected backup off the device as well. Native mobile supports manual exports.
+2. **Restore a backup** by checking its source device, date, scope and validation result. Save unsynced work, pause automatic sync and confirm the restore. Restart to activate the restored data. If the automatic restart fails, close and reopen the app.
+3. **Undo a restore** by selecting the pre-restore safety snapshot from the correct time. Missing attachments can leave a partial copy that cannot restore the full device. Native mobile requires a safety copy before replacing the current data. Automatic sync pauses after restore. The recovery process preserves the destination device’s cloud account when available. Reconnect it if prompted. Check the cloud server and folder before enabling it again. The next sync can reapply remote changes and deletions. On desktop, check the scheduled backup folder and switch as well.
 4. **Export a redacted diagnostic bundle for troubleshooting**: Under **Settings → General → Diagnostics and feedback** (or press `⌘/Ctrl+K` and run **Export diagnostic bundle**), DeepStudent collects current and legacy logs plus a frontend diagnostics snapshot into a redacted ZIP — automatically stripping credentials and local paths and never including databases or user documents. *(Desktop saves the ZIP locally; self-hosted WebUI triggers a direct browser ZIP download; the **Android native app** supports exporting and invoking the system share sheet (**Share ZIP**); only **iOS** does not yet support share export.)*
 
-**What you get**: Truly reversible restores and privacy-safe diagnostic exports — you can recover from mistakes or report issues without ever risking your study data or secrets.
+A browser connected to a self-hosted WebUI operates on server data. Backups created there belong to the server.
 
 ---
 
+**Check the archive before sharing.** Excluding trash from a portable ZIP skips identifiable deleted chats, notes, files and their exclusive attachments. Shared images, separately saved copies and older data without migration links can remain. A full encrypted backup retains trash. Keep damaged backups, correct storage issues, and verify again or choose another verified full copy.
+
+After a restore, open **Sync → Record snapshots and restore history → View records** to read or copy the original device’s conflicts, quarantined changes, and prior actions. These records are read-only. Compare any restored local edits with the current cloud version before resolving a conflict.
+
+If a backup is missing card media, create a new backup on a device where the images and audio still work. If two devices use the same filename for different files and ownership is unclear, sync pauses. Back up both devices before correcting the references.
+
+If a question or schedule changes while you review, the old rating is not saved. **Reload question** clears your answer and loads the latest version. A submitted paper keeps the grade for the question you saw. It does not apply that grade to a changed question in the bank.
+
 ## 2. Cloud Sync: WebDAV, S3, End-to-End Encryption & Weak-Network Recovery
 
-**What you want to do**: Keep notes, flashcards, review progress, and study materials in sync across your laptop, phone, and browser using your own cloud storage.
+Notes, cards, FSRS7 review state, exercises, answers, chats, tasks and focus sessions sync as records. Attachments and Anki media transfer separately. Agent workspace databases sync between desktop and self-hosted WebUI installations. The native mobile app can receive the workspace index without its database. Make the full encrypted backup on the computer that has the original. A phone that restored a complete workspace can carry the database into another full backup. Restore that backup on a computer to continue editing. Check pending files before retiring a device. Daily study-time totals, media positions and subtitles, mind-map history and custom card templates travel with backups. Adding per-device daily totals could double-count shared history.
+
+**Question review schedules and totals sync across devices.** The question review calendar and streak use this device’s individual review entries. For example, two reviews on a laptop and one on a phone may appear as three in the plan, while each calendar still shows the reviews done on that device. Flashcard rating logs sync separately. Use a full encrypted backup to transfer a question review calendar. Restoring replaces the destination data, so save any existing work first.
+
+If a database shows **Unknown**, refresh the status before retiring a device. Even two apps with the same version label can have different database versions. Keep independent full backups, update and restart the older device and sync again. If some databases are newer on one side and others are newer on the other, update both devices to compatible versions.
 
 ### Supported Cloud Protocols by Platform
 
@@ -42,7 +56,8 @@
 ### Configure Cloud Storage Safely (Credential Masking, Plaintext Guard & E2EE)
 
 1. Open **Settings → Data & Sync → Sync → Cloud Storage** and enter your **WebDAV** details (**App-specific password** recommended) or **S3** details (**Endpoint URL**, **Bucket**, **Access Key ID**, **Secret Access Key**, and **Use Path Style** for self-hosted services like MinIO).
-   - **Credential masking & leave-blank-to-keep**: Once saved, passwords and secret keys are **never echoed back in plain text**. If you later edit your endpoint URL or bucket name, simply leave the password field blank to keep your saved password unchanged.
+   - **Saved login credentials** stay hidden. Leave the password field blank only when the app offers to reuse it for the same service and account. A new server, username, S3 bucket, region, access key ID, addressing mode, FTP port or TLS setting can require a fresh password or secret key. Test the connection before saving.
+   - **The encryption password is separate.** If the app offers to keep it for another account, first check which password protects the destination. If an older installation has a saved password without a linked account, keep the old password safe. Enter the intended encryption password or explicitly confirm disabling encryption before saving. Existing encrypted backups still need their original password.
    - **HTTPS/FTPS by default (explicit plaintext opt-in)**: Use `https://` or `ftps://` whenever possible. Non-loopback plaintext **HTTP** WebDAV / S3 (such as a LAN S3 server) and plaintext **FTP** are blocked by default unless you explicitly confirm and persist the plaintext opt-in (**Use Plaintext Anyway**).
    - **Unsaved-draft sync guard**: If you edit the cloud storage form (for example, changing the server URL or encryption password) without saving, DeepStudent displays an **Unsaved cloud storage changes** warning and prompts you to click **Save Configuration** before syncing so a sync never runs with outdated settings.
 2. **Enable End-to-End Encryption (E2EE)**: Set one encryption password and use that exact same password on every device linked to the same cloud folder. Your study data is encrypted on your device before upload — the cloud provider never sees readable notes or cards.
@@ -54,20 +69,39 @@
    - If two offline devices edit the same item, resolve each item in **Record Conflicts** using **Keep Local**, **Use Cloud**, **Keep Both** (applies the cloud version to the original item and saves your local edits as a localized dated conflict copy so nothing is lost), or **Manual Merge**. **Whole-database overwrite has been retired** to prevent accidental data loss.
    - **Persistent global conflict badge**: Unresolved sync conflicts surface a persistent global conflict badge in the Desktop top status bar (**Conflicts N**) and Mobile top header (**N conflict(s)**) that stays visible until every conflict is resolved.
 
-### Protected Against Weak Wi-Fi & Mid-Sync Drops
+Opening Settings and refreshing history only read the cloud folder. A dash in the version count means history is unavailable. Check the account, path, network and permissions before choosing **Test connection**. WebDAV and FTP may create a missing folder during this test. If another window changes the account or folder, reopen sync settings and verify the destination.
 
-- While syncing, DeepStudent holds a temporary cloud sync lock and refreshes its heartbeat automatically.
-- **No blind writes on dropped connections**: If your Wi-Fi or cellular signal drops mid-sync and the heartbeat stops (or the active sync lock expires), DeepStudent halts remote transfers immediately and verifies cloud file versions before writing so stale connections never overwrite newer cloud data.
-- **Keep-Local isolation & automatic lock recovery**: Keep-Local conflict resolution isolates linked-note writes so sibling content is never overwritten. On your next sync, your device cleanly reclaims its own leftover lock (or if a lock is still active from another device or a recent abrupt close, DeepStudent explains the exact auto-clear time rather than letting two devices overwrite each other).
+### First sync and missing records
 
-### Unlocking an `.encryption-marker` Password Mismatch
+- **Joining an existing folder**. Back up any work unique to this device, check the server and path, then sync. Open a recent note and an attachment. Daily study totals, playback positions and previous mind map versions travel in backups. They do not automatically add up across devices.
+- **Starting a new folder**. On the device with the complete collection, check the destination and choose **Initialize from this device**. This publishes eligible active records. Keep an independent full backup for data outside the sync scope.
+- **After restoring an older backup**. Check the destination device's cloud settings before enabling auto sync. The next two-way sync can bring back remote edits and deletions. Resolve pending changes, conflicts and quarantined items. If another device still lacks older records, choose **Check for missing records**, check the folder and count, then **Add missing records**. When the history is incomplete, the app cannot safely tell a missing record from an intentional deletion. Keep the original folder and use a new, empty one for a separate migration.
+- **After a dropped connection**. Let one device finish before syncing another. Some writes may already have reached the server. Wait for a previous lock to expire if needed and leave its files in place.
+- **Checking a backup**. In version history, select **Import only** to inspect a copy in your backup list without replacing current data or restarting. Keep any unlisted files found by a repository check. A missing manifest entry can hide the only copy. A portable archive cannot restore a device. Treat a partially encrypted legacy ZIP as readable study material.
 
-When E2EE is enabled, DeepStudent writes an `.encryption-marker` file at the cloud sync root to block accidental plaintext uploads or wrong-password devices. If an older marker without a verifier was upgraded by a device with the wrong password, uploads from your correct-password device will report a password mismatch while downloads and restores remain unaffected. Unlock it in 4 steps from the device that holds the **correct password**:
+- **Changing accounts or folders**. Send pending edits and deletions to the original folder first. If it is unavailable or an upgrade left several possible destinations, verify a full encrypted backup with attachments. Restore it into a separate data space, check your work and initialize a new empty folder. Keep the original data space.
+- **Deleted on one device and edited on another**. If upload stops, use two-way sync and resolve the conflict. Upgrade older devices before reconnecting them.
+- **Recovering an unlisted file**. Choose **Recover and import only** after checking the folder and file name. The app checks the size and checksum against the backup manifest when available. Without that information it accepts only an encrypted backup that the saved password can verify. The cloud copy and current records stay in place. Verify the imported copy before considering a restore.
 
-1. **Verify your password first**: Restore any historical cloud backup on this device to confirm your password decrypts existing cloud data cleanly.
-2. **Delete only `.encryption-marker`**: Open your cloud storage web console and delete **only** the single `.encryption-marker` file inside your sync root directory (default `deep-student-sync`) — do **not** touch `backups/`, `manifests/`, or any other backup directory.
-3. **Re-register with the correct password**: Return to this device and click **Backup to Cloud Now** to write a fresh verified marker.
-4. **Fix the misconfigured device**: Update the encryption password on the other device so every device uses the exact same password.
+If another window changes the cloud account or folder between import and restore, the app stops before replacing current data. The imported backup stays in the local list. Check the account, folder and backup ID before you decide whether to restore that local copy.
+
+Cloud transfers use temporary ZIPs. Normal completion releases those copies. Keep personal exports, local backups and files needed to resume an unfinished import. An unexpected exit may leave temporary files on the device.
+
+### When learning records disagree
+
+- **Two devices answered the same question.** Review both totals, the combined count and the latest answer. If the question and its history support a merge, confirm it to count each shared submission once. Choosing one side keeps its progress. Keeping both creates two questions. If a device reset progress, check which version you want to keep.
+- **The same answer received different grades.** Compare both grades and any later attempts. A grade decision also updates the submission, question totals and related mastery entry. Check again if the records changed while you were deciding.
+- **One device deleted a parent item.** Check related cards and ratings, tasks or messages before deciding. Selecting the deleted version may also remove those items. Sync again and open the retained records on both devices.
+- **A task is in the trash on one device and permanently deleted on another.** Keeping it in the trash lets you restore it later. Restoring a parent brings back only the subtasks trashed with it. Permanent deletion removes all its subtasks, including ones trashed earlier, and keeps the list.
+- **Two copies of a file show different pages.** Check the bookmarks and reading position for each entry. If an older version lacks enough history to distinguish the entries, make a separate full backup on each device before proceeding.
+
+### Checking a cloud password mismatch
+
+The `.encryption-marker` file records the folder's encryption status. Older markers may lack password verification. A device using a different password may have registered first. Damage or a different cloud path can also prevent verification.
+
+1. Pause sync and uploads on all devices. Preserve the entire original folder, including the marker, `backups/` and `manifests/`. Save a separate local copy of any readable data.
+2. Check the account, server, path and original password. Use **Import only** on a known encrypted version to check whether it decrypts and passes validation. Keep any error message. Avoid restoring over your current data to test a password.
+3. Correct mismatched settings on other devices. If verification still fails and one device has the complete collection, make an independent encrypted backup and initialize a new, empty folder. Confirm another device can read it before reconnecting the rest.
 
 <details>
 <summary>Optional security note: End-to-end encryption details</summary>
@@ -86,7 +120,7 @@ When E2EE is enabled, DeepStudent derives encryption keys locally on your device
 
 1. Open **Settings → Data & Sync → Sync → QR Sync & Cross-Device One-Tap Pairing** and stay on **Generate QR on this device**.
 2. Check what you want to transfer: **Cloud sync config & secrets**, **AI vendor configs & API keys**, and **Skill / plugin sync preferences**. *(If cloud storage hasn't been saved yet, DeepStudent warns you clearly so you don't generate an incomplete pairing code.)*
-3. Enter a 6-digit PIN — or click **Quick Random PIN & QR** — then click **Generate Sync QR Code** (or **Generate & Push Latest Snapshot** to upload fresh data at the same time). Your secrets stay encrypted with that 6-digit PIN.
+3. Enter a 6-digit PIN or click **Quick Random PIN & QR**. The QR code and pairing text contain the selected settings. Transfer study data separately by syncing or restoring. **Sync before pairing** checks the destination first. A two-way sync can receive deletions. An empty folder requires confirmation before publishing local records. Keep the PIN separate from the pairing code.
    - **15-minute pairing TTL**: Every pairing code is valid for **15 minutes** (the exact expiration time is shown beside the code). Once expired, the new device rejects it and you simply generate a fresh code on the source device.
    - **Non-blocking endpoint notices**: If your saved cloud endpoint points to a **loopback** address (`localhost` / `127.0.0.1`), a **private LAN** IP (requiring both devices on the same Wi-Fi/LAN), or **plaintext HTTP under an HTTPS WebUI** (where browsers may block mixed content), DeepStudent displays a non-blocking warning so you can spot reachability issues before scanning.
 

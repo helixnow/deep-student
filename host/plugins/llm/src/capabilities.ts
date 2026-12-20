@@ -143,7 +143,27 @@ export function inferCapabilityOverridesFromBuiltinCatalog(
   return null;
 }
 
+/** 兼容中转保留 Mistral 的模型名。仅借用通用注册表的窗口，不跨供应商继承其他能力。 */
+function relayContextWindow(modelId: string, providerScope: string | null | undefined): number | null {
+  const scope = normalizeProviderScope(providerScope);
+  if (scope !== 'openai' && scope !== 'custom' && scope !== 'general') return null;
+  if (normalizeModelId(modelId) !== 'deepseek-v4-1-flash-1017') return null;
+  return MODEL_CAPABILITY_REGISTRY.find(record =>
+    record.model_id === 'deepseek-v4.1-flash' && record.provider_scope == null,
+  )?.capabilities.max_context_tokens ?? null;
+}
+
 export function resolveCapabilityOverrides(
+  modelId: string,
+  providerScope: string | null | undefined,
+): CapabilityOverrides {
+  const capabilities = resolveRegisteredCapabilities(modelId, providerScope);
+  capabilities.contextWindow ??= relayContextWindow(modelId, providerScope);
+  return capabilities;
+}
+
+/** 去除命名空间后的候选名只查注册表和内置目录，中转兼容规则仅适用于原始模型名。 */
+export function resolveRegisteredCapabilities(
   modelId: string,
   providerScope: string | null | undefined,
 ): CapabilityOverrides {

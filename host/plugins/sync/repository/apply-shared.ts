@@ -20,6 +20,8 @@ export function databaseError(detail: string): never {
 /** 可选 VFS 笔记历史钩子（L10/VFS lane 提供）。 */
 export interface NoteHistoryHooks {
   validateBatchFormats?(db: SqlExecutor, changes: readonly EngineChange[]): void;
+  validateBodyFormat?(id: string, body: string, data: DbJson): void;
+  matchesInferredFormat?(id: string, body: string, data: DbJson): boolean;
   validateIncoming?(db: SqlExecutor, table: string, recordId: string, data: DbJson): void;
   affectedNotes?(db: SqlExecutor, table: string, recordId: string): string[];
   snapshotNotes?(db: SqlExecutor, noteIds: readonly string[], source: string): void;
@@ -42,6 +44,8 @@ export function getDefaultNoteHistory(): NoteHistoryHooks | null {
 
 export interface ApplyContext {
   deviceId: string;
+  /** Transaction-local lookup for shared, content-addressed attachments. */
+  blobInUse?: (hash: string) => boolean;
   idColumnMap?: ReadonlyMap<string, string> | null;
   profileMerger?: LearnerProfileMerger | null;
   noteHistory?: NoteHistoryHooks | null;
@@ -82,6 +86,17 @@ export function keyOf(table: string, recordId: string): string {
   return `${table}\u001f${recordId}`;
 }
 
+/**
+ * Only resources is a RowSync table in two databases. Keep legacy keys for
+ * VFS note dependencies, and qualify the chat table at multi-DB boundaries.
+ * Accept both table names and keys already encoded by keyOf().
+ */
+export function qualifySyncKey(database: string | null | undefined, tableOrKey: string): string {
+  return database === 'chat_v2' && (tableOrKey === 'resources' || tableOrKey.startsWith('resources\u001f'))
+    ? 'chat_v2.' + tableOrKey
+    : tableOrKey;
+}
+
 /** Rust `begin_apply_savepoint`（mod.rs:6971）。 */
 export function beginApplySavepoint(tx: SqlExecutor, index: number): string {
   const name = `sp_sync_apply_${index}`;
@@ -114,30 +129,25 @@ export function rollbackAndReleaseApplySavepoint(tx: SqlExecutor, name: string):
 /**
  * 回放/回滚期间的 change_log 回声抑制。
  *
- * Rust 对应位置是 `let _ = conn.execute("UPDATE __change_log ...")`，失败只忽略，
- * 不能反过来让已经应用成功的变更失败。
+ * 没有单一来源的本地重建保留原有的尽力抑制方式。远端写入必须在
+ * 同一事务内保留来源时钟，否则同步清理会把触发器时间当成本机删除。
  */
 export function suppressEchoChangeLog(
   tx: SqlExecutor,
   syncVersion: number,
   preLogMax: bigint,
-  tableName?: string,
+  target?: string | { changedAt: string },
   recordId?: string,
 ): void {
+  if (typeof target === 'object') {
+    tx.run(`UPDATE __change_log SET sync_version=?1, changed_at=?2 WHERE id>?3 AND sync_version=0`,
+      [syncVersion, target.changedAt, preLogMax]);
+    return;
+  }
   try {
-    if (tableName === undefined) {
-      tx.run(
-        'UPDATE __change_log SET sync_version = ?1 WHERE id > ?2 AND sync_version = 0',
-        [syncVersion, preLogMax],
-      );
-    } else {
-      tx.run(
-        `UPDATE __change_log SET sync_version = ?1
-         WHERE id > ?2 AND sync_version = 0
-           AND table_name = ?3 AND record_id = ?4`,
-        [syncVersion, preLogMax, tableName, recordId ?? ''],
-      );
-    }
+    const sql = 'UPDATE __change_log SET sync_version = ?1 WHERE id > ?2 AND sync_version = 0';
+    if (target === undefined) tx.run(sql, [syncVersion, preLogMax]);
+    else tx.run(sql + ' AND table_name=?3 AND record_id=?4', [syncVersion, preLogMax, target, recordId ?? '']);
   } catch { // boundary-allow empty-catch: Rust 对回声抑制 UPDATE 用 `let _ = conn.execute(...)`，失败不阻断已应用变更。
   }
 }

@@ -1,6 +1,6 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import enLlmUsage from '@/locales/en-US/llm_usage.json';
 
 const mockGetSummary = vi.hoisted(() => vi.fn());
@@ -18,6 +18,7 @@ vi.mock('@/api/llmUsageApi', () => ({
 }));
 
 const stableChatStats = {
+  error: null as string | null,
   loading: false,
   totalSessions: 4,
   activeSessions: 3,
@@ -47,7 +48,9 @@ vi.mock('recharts', () => ({
   ResponsiveContainer: ({ children }: { children: React.ReactNode }) => (
     <div data-testid="mock-recharts-container">{children}</div>
   ),
-  AreaChart: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  AreaChart: ({ children, data }: { children: React.ReactNode; data: unknown }) => (
+    <div data-testid="trend-points" data-points={JSON.stringify(data)}>{children}</div>
+  ),
   Area: () => null,
   XAxis: () => null,
   YAxis: () => null,
@@ -82,6 +85,7 @@ import { DataChartsPanel } from '@/components/stats/DataChartsPanel';
 describe('DataChartsPanel Stage 5 regressions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    stableChatStats.error = null;
     mockGetSummary.mockResolvedValue({
       totalRequests: 4,
       successRequests: 4,
@@ -90,7 +94,7 @@ describe('DataChartsPanel Stage 5 regressions', () => {
       avgDurationMs: 250,
     });
     mockGetTrends.mockResolvedValue([
-      { timeLabel: '2026-11-24', totalTokens: 1200, requestCount: 4 },
+      { timeLabel: new Date().toISOString(), totalTokens: 1200, requestCount: 4 },
     ]);
     mockGetByModel.mockResolvedValue([
       { modelId: 'gpt-4o-mini', displayName: 'GPT-4o mini', requestCount: 4, totalTokens: 1200 },
@@ -103,6 +107,83 @@ describe('DataChartsPanel Stage 5 regressions', () => {
         totalTokens: 1200,
       },
     ]);
+  });
+
+  it('includes today exactly once in every usage range across the new year', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date(2027, 0, 2, 0, 5));
+      render(<DataChartsPanel />);
+      await screen.findByText('4 / 4');
+      for (const [days, start] of [[30, '2026-12-04'], [7, '2026-12-27'], [90, '2026-10-05']] as const) {
+        if (days !== 30) fireEvent.click(screen.getAllByText(`data:charts_panel.range_${days}d`)[0]);
+        await screen.findByText('4 / 4');
+        for (const call of [mockGetSummary, mockGetByModel, mockGetByCaller]) {
+          expect(call).toHaveBeenLastCalledWith(start, '2027-01-02');
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aligns sessions and tokens by local day when usage is sparse or absent', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const previous = stableChatStats.dailyActivity;
+    try {
+      vi.setSystemTime(new Date(2027, 0, 2, 0, 5));
+      stableChatStats.dailyActivity = ['2026-12-31', '2027-01-01', '2027-01-02'].map(
+        date => ({ date, sessions: 1, messages: 0 }),
+      );
+      mockGetTrends.mockResolvedValueOnce([]).mockResolvedValueOnce([
+        { timeLabel: '2026-12-26', totalTokens: 900 },
+        { timeLabel: '2026-12-31', totalTokens: 100 },
+        { timeLabel: '2027-01-02', totalTokens: 200 },
+      ]);
+      render(<DataChartsPanel />);
+      const points = () => JSON.parse(screen.getByTestId('trend-points').getAttribute('data-points')!);
+      await waitFor(() => expect(points()).toHaveLength(30));
+      expect(points().slice(-3).map((p: { totalTokens: number }) => p.totalTokens)).toEqual([0, 0, 0]);
+      fireEvent.click(screen.getAllByText('data:charts_panel.range_7d')[1]);
+      await waitFor(() => expect(points()).toHaveLength(7));
+      expect(points()[0].timeLabel).toBe('12-27');
+      expect(points().slice(-3)).toEqual([
+        { timeLabel: '12-31', totalTokens: 100, sessions: 1 },
+        { timeLabel: '01-01', totalTokens: 0, sessions: 1 },
+        { timeLabel: '01-02', totalTokens: 200, sessions: 1 },
+      ]);
+    } finally {
+      stableChatStats.dailyActivity = previous;
+      vi.useRealTimers();
+    }
+  });
+
+  it('hides the last successful range on failure and retries only model usage', async () => {
+    render(<DataChartsPanel />);
+    await screen.findByText('4 / 4');
+    mockGetSummary.mockRejectedValueOnce(new Error('offline'));
+    fireEvent.click(screen.getAllByText('data:charts_panel.range_7d')[0]);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('data:charts_panel.usage_failed');
+    expect(screen.queryByText('4 / 4')).toBeNull();
+    expect(screen.getByText('data:charts_panel.sessions_group')).toBeTruthy();
+    fireEvent.click(alert.querySelector('button')!);
+    await screen.findByText('4 / 4');
+    expect(mockGetTrends).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps model usage available when the trend and session sources fail', async () => {
+    stableChatStats.error = 'offline';
+    mockGetTrends.mockRejectedValueOnce(new Error('offline'));
+    render(<DataChartsPanel />);
+    await screen.findByText('4 / 4');
+    const sessions = await screen.findByText('data:charts_panel.sessions_failed');
+    fireEvent.click(sessions.parentElement!.querySelector('button')!);
+    expect(stableChatStats.refresh).toHaveBeenCalledOnce();
+    const trend = await screen.findByText('data:charts_panel.trend_failed');
+    fireEvent.click(trend.parentElement!.querySelector('button')!);
+    await waitFor(() => expect(screen.queryByText('data:charts_panel.trend_failed')).toBeNull());
+    expect(mockGetSummary).toHaveBeenCalledTimes(1);
   });
 
   it('localizes caller display names in en-US instead of leaking Chinese 文本嵌入 and keeps whitespace between value and percent', async () => {

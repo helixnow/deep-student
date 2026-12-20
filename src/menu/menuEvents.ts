@@ -13,3 +13,18 @@
  * （关闭 workbench 焦点窗口），未被接管则回落关闭原生主窗（历史行为）。
  */
 export const MENU_CLOSE_WINDOW_EVENT = 'menu://close-window';
+
+export const MENU_COMMAND_PALETTE_EVENT = 'menu://command-palette';
+
+/** 转换按键录制器的内部名称。null 表示解除原生 accelerator，菜单点击仍可用。 */
+export function menuAccelerator(shortcut?: string): string | null {
+  if (!shortcut) return null;
+  const names: Record<string, string> = {
+    mod: 'CmdOrCtrl', meta: 'Cmd', cmd: 'Cmd', command: 'Cmd', ctrl: 'Ctrl', control: 'Ctrl',
+    alt: 'Alt', option: 'Alt', shift: 'Shift', arrowup: 'Up', arrowdown: 'Down', arrowleft: 'Left',
+    arrowright: 'Right', comma: ',', period: '.', pageup: 'PageUp', pagedown: 'PageDown',
+  };
+  const parts = shortcut.toLowerCase().split('+').map((key) => key.trim());
+  if (parts.some((key) => !key)) return null;
+  return parts.map((key) => names[key] ?? key[0].toUpperCase() + key.slice(1)).join('+');
+}

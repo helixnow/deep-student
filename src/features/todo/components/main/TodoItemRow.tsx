@@ -13,12 +13,14 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useReminderBlock } from '../../reminderAvailability';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
   Bell,
+  BellSlash,
   Brain,
   Calendar,
   CalendarPlus,
@@ -46,7 +48,7 @@ import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { haptics } from '@/hooks/mobile';
-import { usePomodoroStore } from '@/features/pomodoro';
+import { usePomodoroStore, usePomodoroTaskSwitch } from '@/features/pomodoro';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useTodoStore } from '../../stores/useTodoStore';
 import type { TodoItem, TodoPriority } from '../../types';
@@ -617,6 +619,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
   dragHandle,
   trailingSlot,
 }) => {
+  const reminderBlocked = useReminderBlock() && item.status === 'pending';
   const { t, i18n } = useTranslation(['todo', 'common']);
   const overdue = isDisplayOverdue(item);
   const dueToday = isDueToday(item);
@@ -626,6 +629,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
   const repeatRule = parseRepeatRule(item.repeatJson);
   const isTouchPrimary = useMediaQuery('(pointer: coarse)');
   // 番茄钟正在专注这一项：行尾按钮常显并换成强调色，否则看不出哪条待办在计时
+  const { chooseTask, taskDialog } = usePomodoroTaskSwitch();
   const isFocusing = usePomodoroStore((s) => s.mode === 'work' && s.currentTaskId === item.id);
 
   const [isEditing, setIsEditing] = useState(false);
@@ -984,7 +988,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
         data-checked={isChecked || undefined}
         data-agent-entity={`todo:${item.id}`}
         className={cn(
-          'group relative flex min-w-0 cursor-pointer items-center gap-2 px-3 py-2.5 @[460px]/todo-row:gap-3 @[460px]/todo-row:px-4 @[600px]/todo-row:px-6 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:py-3',
+          'group relative flex min-w-0 cursor-pointer items-center gap-2 px-3 py-2.5 @[460px]/todo-row:gap-3 @[460px]/todo-row:px-4 @[600px]/todo-row:px-6 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:py-2',
           dragging
             ? 'transition-none'
             : 'transition-[background-color,opacity,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
@@ -1043,7 +1047,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
         data-testid={`todo-row-toggle-${item.id}`}
         onClick={handleToggleClick}
         // 触屏与窄屏：扩大命中区但不向右侵入标题热区；按压微缩放提供弹性触感
-        className="relative z-[1] flex-shrink-0 rounded-full transition-transform duration-150 ease-out active:scale-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[color:hsl(var(--primary))] focus-visible:ring-offset-1 motion-reduce:transition-none motion-reduce:active:scale-100 max-md:p-2 max-md:-ml-1.5 max-md:-my-2 max-md:mr-0 [@media(pointer:coarse)]:p-2 [@media(pointer:coarse)]:-ml-1.5 [@media(pointer:coarse)]:-my-2 [@media(pointer:coarse)]:mr-0"
+        className="relative z-[1] flex-shrink-0 rounded-full transition-transform duration-150 ease-out active:scale-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[color:hsl(var(--primary))] focus-visible:ring-offset-1 motion-reduce:transition-none motion-reduce:active:scale-100 max-md:p-2 max-md:-ml-1.5 max-md:-my-2 max-md:mr-0 [@media(pointer:coarse)]:p-3 [@media(pointer:coarse)]:ml-0 [@media(pointer:coarse)]:-my-2 [@media(pointer:coarse)]:-mr-2"
         aria-label={isCompleted ? t('todo:actions.markPending') : t('todo:actions.markCompleted')}
       >
         {showCheckFilled ? (
@@ -1088,11 +1092,11 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             onCancel={() => setIsEditing(false)}
           />
         ) : (
-          <div className="flex min-w-0 items-baseline justify-between gap-2">
+          <div className="flex min-w-0 flex-col items-start gap-1 @[500px]/todo-row:flex-row @[500px]/todo-row:items-baseline @[500px]/todo-row:justify-between @[500px]/todo-row:gap-2">
             <button
               type="button"
               data-testid={`todo-row-title-${item.id}`}
-              className="min-w-0 max-w-full cursor-pointer truncate bg-transparent p-0 text-left text-sm focus:outline-none focus-visible:underline [@media(pointer:coarse)]:-my-3 [@media(pointer:coarse)]:py-3"
+              className="min-w-0 max-w-full cursor-pointer bg-transparent p-0 text-left text-sm [@media(pointer:coarse)]:text-base focus:outline-none focus-visible:underline [@media(pointer:coarse)]:-my-3 [@media(pointer:coarse)]:py-3"
               title={onRename && !isCompleted ? t('todo:actions.editTitleHint') : item.title}
               onClick={(e) => {
                 e.stopPropagation();
@@ -1107,10 +1111,10 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             >
               <span
                 className={cn(
-                  'relative inline-block max-w-full truncate align-bottom transition-[color,opacity] duration-200 ease-out motion-reduce:transition-none',
+                  'relative line-clamp-2 max-w-full break-words text-left align-bottom transition-[color,opacity] @[500px]/todo-row:line-clamp-1 duration-200 ease-out motion-reduce:transition-none',
                   "after:pointer-events-none after:absolute after:left-0 after:right-0 after:top-1/2 after:h-[1.5px] after:-translate-y-1/2 after:origin-left after:rounded-full after:bg-muted-foreground/55 after:transition-transform after:duration-200 after:ease-out motion-reduce:after:transition-none",
                   isCompleted || completing
-                    ? 'text-muted-foreground/70 line-through decoration-transparent after:scale-x-100'
+                    ? 'text-muted-foreground/70 line-through @[500px]/todo-row:decoration-transparent @[500px]/todo-row:after:scale-x-100 after:scale-x-0'
                     : 'font-medium text-foreground after:scale-x-0',
                 )}
               >
@@ -1147,13 +1151,30 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
           subtaskProgress) && (
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
             {links.length > 0 && (
-              <span
-                className="inline-flex items-center gap-1 font-mono text-xs tabular-nums text-muted-foreground"
-                title={t('todo:links.count', { count: links.length })}
-              >
-                <Paperclip size={12} aria-hidden="true" />
-                {links.length}
-              </span>
+              <>
+                <span
+                  className="inline-flex items-center gap-1 font-mono text-xs tabular-nums text-muted-foreground @[440px]/todo-row:hidden"
+                  title={t('todo:links.count', { count: links.length })}
+                >
+                  <Paperclip size={12} aria-hidden="true" />
+                  {links.length}
+                </span>
+                {/* 复用附件数量作为入口，避免可选的行尾按钮挤动截止时间。 */}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleOpenLinks();
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  title={t('todo:links.openFromRow', { count: links.length })}
+                  aria-label={t('todo:links.openFromRow', { count: links.length })}
+                  className="hidden items-center gap-1 rounded font-mono text-xs tabular-nums text-muted-foreground hover:text-primary focus-visible:outline-primary @[440px]/todo-row:inline-flex [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
+                >
+                  <Paperclip size={12} aria-hidden="true" />
+                  {links.length}
+                </button>
+              </>
             )}
             {subtaskProgress && (
               <span
@@ -1226,18 +1247,20 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
 
             {item.reminder && (
               <span
-                className="inline-flex items-center gap-1 font-mono text-xs tabular-nums text-muted-foreground"
+                className="inline-flex max-w-full flex-wrap items-center gap-1 font-mono text-xs tabular-nums text-muted-foreground"
                 title={item.reminder.replace('T', ' ')}
               >
-                <Bell size={12} />
+                {reminderBlocked ? <BellSlash size={12} /> : <Bell size={12} />}
+                {item.reminder.slice(0, 10) !== item.dueDate && item.reminder.slice(0, 10) + ' '}
                 {item.reminder.slice(11, 16) || item.reminder}
+                {reminderBlocked && <span className="font-sans">{t('todo:reminder.off')}</span>}
               </span>
             )}
 
             {tags.length > 0 && (
-              <div className="flex gap-1.5 text-xs text-muted-foreground/80">
+              <div className="flex min-w-0 max-w-full flex-wrap gap-1.5 text-xs text-muted-foreground/80">
                 {tags.slice(0, 3).map((tag) => (
-                  <span key={tag} className="rounded bg-foreground/[0.04] px-1.5 py-px text-2xs">
+                  <span key={tag} title={tag} className="max-w-full truncate rounded bg-foreground/[0.04] px-1.5 py-px text-2xs">
                     {tag}
                   </span>
                 ))}
@@ -1269,23 +1292,6 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
           <span className="hidden flex-shrink-0 @[500px]/todo-row:inline-flex [@media(pointer:coarse)]:hidden">
             <RescheduleMenu item={item} />
           </span>
-        )}
-
-        {links.length > 0 && (
-          <DsButton
-            variant="utility"
-            size="icon"
-            iconOnly
-            onClick={(e) => {
-              e.stopPropagation();
-              handleOpenLinks();
-            }}
-            title={t('todo:links.openFromRow', { count: links.length })}
-            aria-label={t('todo:links.openFromRow', { count: links.length })}
-            className="hidden @[440px]/todo-row:inline-flex flex-shrink-0 opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-70 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
-          >
-            <Paperclip size={16} />
-          </DsButton>
         )}
 
         {trailingSlot}
@@ -1338,7 +1344,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             data-testid={`todo-row-focus-${item.id}`}
             onClick={(e) => {
               e.stopPropagation();
-              usePomodoroStore.getState().start(item.id, item.title);
+              chooseTask(item.id, item.title, 'start');
             }}
             title={isFocusing ? t('todo:actions.focusing') : t('todo:actions.startFocusSession')}
             aria-label={isFocusing ? t('todo:actions.focusing') : t('todo:actions.startFocusSession')}
@@ -1401,6 +1407,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
       </div>
       </div>
 
+      {taskDialog}
       {/* 行下方内联改期展开条（滑动「改期」动作 / 触屏路径） */}
       {rescheduleOpen && (
         <InlineRescheduleBar item={item} onClose={() => setRescheduleOpen(false)} />

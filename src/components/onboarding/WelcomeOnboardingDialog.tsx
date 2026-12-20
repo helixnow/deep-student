@@ -19,11 +19,14 @@ import { invoke } from '@tauri-apps/api/core';
 import { Books, ChatCircleText, Cards, CaretDown, Check, CheckCircle } from '@phosphor-icons/react';
 
 import { cn } from '@/utils/cn';
+import { isMobilePlatform } from '@/utils/platform';
+import './startup-sheet.css';
 import { DsButton } from '@/components/ui/DsButton';
-import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Z_INDEX } from '@/config/zIndex';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import './WelcomeOnboardingDialog.css';
+import { getTabbableElements } from '@/hooks/useFocusTrap';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
@@ -376,11 +379,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
               }
               if (event.key !== 'Tab' || !panelRef.current) return;
 
-              const focusables = Array.from(
-                panelRef.current.querySelectorAll<HTMLElement>(
-                  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-                ),
-              ).filter((el) => el.offsetParent !== null);
+              const focusables = getTabbableElements(panelRef.current);
               if (focusables.length === 0) {
                 event.preventDefault();
                 return;
@@ -413,7 +412,20 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
 
   const currentLanguage = i18n.language === 'zh-CN' ? 'zh-CN' : 'en-US';
   const isZh = (i18n.language || i18n.resolvedLanguage || 'zh-CN').toLowerCase().startsWith('zh');
+  const legalLink = (tab: OnboardingLegalTab, label: string) => (
+    <DsButton
+      type="button"
+      variant="ghost"
+      size="sm"
+      data-testid={`onboarding-${tab}-link`}
+      onClick={() => setActiveLegalDoc(tab)}
+      className="!h-auto [@media(pointer:fine)]:min-h-[24px] max-w-full !whitespace-normal border-0 bg-transparent !px-[2px] !text-xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
+    >
+      {isZh ? `《${label}》` : label}
+    </DsButton>
+  );
 
+  const mobile = isMobilePlatform();
   const features: FeatureRow[] = [
     {
       id: 'hub',
@@ -421,8 +433,8 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
       icon: <Books size={18} weight="duotone" className="text-foreground/75" />,
       titleZh: '1. 导入学习资料',
       titleEn: '1. Import your study materials',
-      descZh: '拖入 PDF、教材或课堂笔记，整理到你本地私密的学习空间。',
-      descEn: 'Add PDFs, textbooks, or class notes to your private local workspace.',
+      descZh: mobile ? '打开资料库，从手机选择 PDF 或课堂笔记。' : '拖入 PDF、教材或课堂笔记，整理到你本地私密的学习空间。',
+      descEn: mobile ? 'Choose a PDF or notes from your phone in Library.' : 'Add PDFs, textbooks, or class notes to your private local workspace.',
     },
     {
       id: 'chat',
@@ -463,6 +475,40 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
     onSkip();
   }, [onSkip, selectedFeature]);
 
+  const modelSetup = isAiReady ? (
+    <div
+      data-testid="welcome-ai-ready-card"
+      className="flex items-start gap-3 rounded-lg border border-success/25 bg-success/[0.06] px-3.5 py-2.5"
+    >
+      <CheckCircle size={18} weight="duotone" className="mt-0.5 flex-shrink-0 text-success" />
+      <div className="min-w-0">
+        <p className="text-ui font-medium text-foreground/90 leading-snug">
+          {t('settings:vendor_panel.welcome_ai_ready_title', {
+            defaultValue: 'AI service is ready',
+          })}
+        </p>
+        <p className="mt-0.5 text-xs text-foreground/60 leading-relaxed">
+          {readyModelLabel
+            ? t('settings:vendor_panel.welcome_ai_ready_desc', {
+                model: readyModelLabel,
+                defaultValue: `A configured model (${readyModelLabel}) is ready to use. You can start right away or manage providers anytime in Settings.`,
+              })
+            : t('settings:vendor_panel.welcome_ai_ready_desc_generic', {
+                defaultValue:
+                  'A configured AI service is ready to use. You can start right away or manage providers anytime in Settings.',
+              })}
+        </p>
+      </div>
+    </div>
+  ) : (
+    <QuickByokProvisionerCard
+      mode="onboarding"
+      hideFooterNavigationActions
+      onReadyStateChange={setByokReady}
+      onCompleted={handleCompleteOnboarding}
+    />
+  );
+
   const dialog = (
     <div
       aria-hidden={activeLegalDoc !== null ? 'true' : undefined}
@@ -496,7 +542,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
         tabIndex={-1}
         className={cn(
           'outline-none',
-          'relative flex flex-col overflow-hidden',
+          'startup-sheet relative flex flex-col overflow-hidden',
           'w-full max-w-[520px]',
           'max-h-[calc(100dvh_-_1rem_-_var(--mobile-safe-area-top,0px)_-_var(--mobile-safe-area-bottom,0px))]',
           'sm:max-h-[min(85dvh,calc(100dvh_-_1.5rem_-_var(--mobile-safe-area-top,0px)_-_var(--mobile-safe-area-bottom,0px)))]',
@@ -543,57 +589,25 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
         </div>
 
         {/* 内容区 */}
-        <div className="relative flex min-h-0 flex-1 flex-col">
+        <div className="startup-sheet-content relative flex min-h-0 flex-1 flex-col">
         <div
           ref={bodyScrollRef}
           onScroll={updateScrollCue}
           data-testid="welcome-onboarding-scroll-body"
           className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3 pb-4 scroll-pb-4 scroll-area--native sm:px-5 sm:py-3.5 space-y-3"
         >
-          {/* 已预配置模型时展示简洁的「AI 服务已就绪」卡片；否则展示 10 秒单 Key 自动配置面板 */}
-          {isAiReady ? (
-            <div
-              data-testid="welcome-ai-ready-card"
-              className="flex items-start gap-3 rounded-lg border border-success/25 bg-success/[0.06] px-3.5 py-2.5"
-            >
-              <CheckCircle size={18} weight="duotone" className="mt-0.5 flex-shrink-0 text-success" />
-              <div className="min-w-0">
-                <p className="text-ui font-medium text-foreground/90 leading-snug">
-                  {t('settings:vendor_panel.welcome_ai_ready_title', {
-                    defaultValue: 'AI service is ready',
-                  })}
-                </p>
-                <p className="mt-0.5 text-xs text-foreground/60 leading-relaxed">
-                  {readyModelLabel
-                    ? t('settings:vendor_panel.welcome_ai_ready_desc', {
-                        model: readyModelLabel,
-                        defaultValue: `A configured model (${readyModelLabel}) is ready to use. You can start right away or manage providers anytime in Settings.`,
-                      })
-                    : t('settings:vendor_panel.welcome_ai_ready_desc_generic', {
-                        defaultValue:
-                          'A configured AI service is ready to use. You can start right away or manage providers anytime in Settings.',
-                      })}
-                </p>
-              </div>
-            </div>
-          ) : (
-            <QuickByokProvisionerCard
-              mode="onboarding"
-              hideFooterNavigationActions
-              onReadyStateChange={setByokReady}
-              onCompleted={handleCompleteOnboarding}
-            />
-          )}
-
+          {!mobile && modelSetup}
           {/* 三步学习指引（桌面端紧凑 3 列选择条，实现首屏零滚动） */}
-          <div className="space-y-2 border-t border-border/35 pt-3">
+          <div className={cn('space-y-2', !mobile && 'border-t border-border/35 pt-3')}>
             <p
               data-testid="welcome-steps-heading"
               className="px-0.5 text-xs font-medium text-foreground/65"
             >
-              {isZh ? '三步开始高效学习（点击选择起点）' : 'Get started in 3 simple steps (pick where to begin)'}
+              {mobile
+                ? (isZh ? '先选一项，AI 模型可以稍后配置' : 'Choose where to start. You can set up AI later.')
+                : (isZh ? '三步开始高效学习（点击选择起点）' : 'Get started in 3 simple steps (pick where to begin)')}
             </p>
-            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3 sm:gap-2">
+            <div className="welcome-steps grid grid-cols-1 gap-1.5 sm:[@media(min-height:30rem)]:grid-cols-3 sm:[@media(min-height:30rem)]:gap-2">
               {features.map((f) => {
                 const isSelected = selectedFeature === f.id;
                 return (
@@ -606,14 +620,14 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                     aria-pressed={isSelected}
                     onClick={() => handleSelectFeature(f.id)}
                     className={cn(
-                      '!h-auto lg:!h-auto w-full min-w-0 overflow-hidden items-start justify-start gap-2.5 rounded-lg border px-2.5 py-2 text-left !whitespace-normal transition-colors sm:flex-col sm:gap-1.5 sm:p-2.5',
+                      'welcome-step !h-auto lg:!h-auto w-full min-w-0 overflow-hidden items-start justify-start gap-2.5 rounded-lg border px-2.5 py-2 text-left !whitespace-normal transition-colors sm:[@media(min-height:30rem)]:flex-col sm:[@media(min-height:30rem)]:gap-1.5 sm:[@media(min-height:30rem)]:p-2.5',
                       '[&_span[data-step-check]_svg]:!h-[11px] [&_span[data-step-check]_svg]:!w-[11px]',
                       isSelected
                         ? 'border-primary/40 bg-primary/[0.06] ring-1 ring-primary/20 hover:bg-primary/[0.08]'
                         : 'border-border/35 bg-transparent hover:border-border/65 hover:bg-foreground/[0.03]',
                     )}
                   >
-                    <div className="flex shrink-0 items-center justify-between gap-1.5 sm:w-full">
+                    <div className="welcome-step-icons flex shrink-0 items-center justify-between gap-1.5 sm:[@media(min-height:30rem)]:w-full">
                       <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-md bg-foreground/[0.05]">
                         {f.icon}
                       </span>
@@ -621,7 +635,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                         <span
                           aria-hidden="true"
                           data-step-check="true"
-                          className="hidden h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary sm:flex"
+                          className="hidden h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary sm:[@media(min-height:30rem)]:flex"
                         >
                           <Check size={11} weight="bold" className="!h-[11px] !w-[11px]" />
                         </span>
@@ -639,7 +653,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                       <span
                         aria-hidden="true"
                         data-step-check="true"
-                        className="mt-0.5 flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary sm:hidden"
+                        className="mt-0.5 flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary sm:[@media(min-height:30rem)]:hidden"
                       >
                         <Check size={11} weight="bold" className="!h-[11px] !w-[11px]" />
                       </span>
@@ -649,6 +663,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
               })}
             </div>
           </div>
+          {mobile && modelSetup}
         </div>
         {hasMoreBelow && (
           <div
@@ -662,12 +677,12 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
         </div>
 
         {/* 底部操作栏 + 非阻塞条款声明 */}
-        <div className="flex-shrink-0 border-t border-border/35 px-4 py-2.5 sm:px-5 sm:py-3">
-          <div className="flex items-center justify-between gap-2">
+        <div className="flex-shrink-0 border-t border-border/35 px-[min(1rem,16px)] py-[min(0.625rem,10px)] sm:px-5 sm:py-3">
+          <div className="grid grid-cols-2 items-stretch gap-1 sm:flex sm:items-center sm:justify-between sm:gap-2">
             <DsButton
               variant="ghost"
               size="md"
-              className="lg:h-9 text-ui"
+              className="text-ui max-sm:min-w-0 max-sm:!h-auto max-sm:!whitespace-normal max-sm:!px-1 max-sm:py-2 max-sm:!leading-snug lg:h-9"
               onClick={onConfigure}
             >
               {effectiveAiReady
@@ -678,7 +693,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
               variant="ghost"
               size="md"
               className={cn(
-                'lg:h-9 text-ui',
+                'text-ui max-sm:min-w-0 max-sm:!h-auto max-sm:!whitespace-normal max-sm:!px-1 max-sm:py-2 max-sm:!leading-snug lg:h-9',
                 (effectiveAiReady || userPickedStarter)
                   && 'border-[color:var(--button-primary-border)] bg-[color:var(--button-primary-surface)] font-medium text-[color:var(--button-primary-foreground)] hover:bg-[color:var(--button-primary-hover)]',
               )}
@@ -694,119 +709,32 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
           <p
             data-testid="onboarding-legal-notice"
             data-agreed={legalConsent ? 'true' : 'false'}
-            className="mt-1.5 sm:mt-2 text-center text-2xs leading-relaxed text-foreground/50"
+            className={cn(
+              'mt-1.5 sm:mt-2 text-balance text-center text-2xs leading-relaxed text-foreground/65',
+              legalConsent && 'flex flex-wrap items-center justify-center gap-x-[6px]',
+            )}
           >
             {legalConsent ? (
               <span
                 data-testid="onboarding-legal-agreed-badge"
-                className="mr-1 inline-flex items-center gap-0.5 font-medium text-success"
+                className="inline-flex items-center gap-0.5 font-medium text-success"
               >
                 <Check size={11} weight="bold" aria-hidden="true" />
                 <span>{t('legal.userAgreement.agreedBadge')}</span>
               </span>
-            ) : null}
-            {isZh ? (
-              <>
-                {legalConsent ? null : '继续使用即表示同意'}
-                <DsButton
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="onboarding-terms-link"
-                  onClick={() => setActiveLegalDoc('terms')}
-                  className={cn(
-                    coarseHitClassFor24,
-                    'mx-0.5 inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
-                  )}
-                >
-                  {`《${t('legal.userAgreement.agreementTitle', { defaultValue: '用户协议' })}》`}
-                </DsButton>
-                {legalConsent ? '' : '与'}
-                <DsButton
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="onboarding-privacy-link"
-                  onClick={() => setActiveLegalDoc('privacy')}
-                  className={cn(
-                    coarseHitClassFor24,
-                    'mx-0.5 inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
-                  )}
-                >
-                  {`《${t('legal.privacyPolicy.title', { defaultValue: '隐私政策' })}》`}
-                </DsButton>
-                {legalConsent ? (
-                  <>
-                    {'与'}
-                    <DsButton
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      data-testid="onboarding-safety-link"
-                      onClick={() => setActiveLegalDoc('safety')}
-                      className={cn(
-                        coarseHitClassFor24,
-                        'mx-0.5 inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
-                      )}
-                    >
-                      {`《${t('legal.userAgreement.contentSafetyTitle', { defaultValue: '内容使用规范' })}》`}
-                    </DsButton>
-                  </>
-                ) : null}
-              </>
-            ) : (
-              <>
-                {legalConsent ? ' ' : 'By continuing, you agree to the '}
-                <DsButton
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="onboarding-terms-link"
-                  onClick={() => setActiveLegalDoc('terms')}
-                  className={cn(
-                    coarseHitClassFor24,
-                    'inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
-                  )}
-                >
-                  {t('legal.userAgreement.agreementTitle', { defaultValue: 'User Agreement' })}
-                </DsButton>
-                {legalConsent ? ', ' : ' and '}
-                <DsButton
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="onboarding-privacy-link"
-                  onClick={() => setActiveLegalDoc('privacy')}
-                  className={cn(
-                    coarseHitClassFor24,
-                    'inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
-                  )}
-                >
-                  {t('legal.privacyPolicy.title', { defaultValue: 'Privacy Policy' })}
-                </DsButton>
-                {legalConsent ? (
-                  <>
-                    {', and '}
-                    <DsButton
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      data-testid="onboarding-safety-link"
-                      onClick={() => setActiveLegalDoc('safety')}
-                      className={cn(
-                        coarseHitClassFor24,
-                        'inline h-auto min-h-0 min-w-0 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground',
-                      )}
-                    >
-                      {t('legal.userAgreement.contentSafetyTitle', {
-                        defaultValue: 'Content Usage Guidelines',
-                      })}
-                    </DsButton>
-                  </>
-                ) : null}
-                {'.'}
-              </>
-            )}
+            ) : isZh ? '继续使用即表示同意' : 'By continuing, you agree to the '}
+            {legalLink('terms', t('legal.userAgreement.agreementTitle', {
+              defaultValue: isZh ? '用户协议' : 'User Agreement',
+            }))}
+            {!legalConsent && (isZh ? '与' : ' and ')}
+            {legalLink('privacy', t('legal.privacyPolicy.title', {
+              defaultValue: isZh ? '隐私政策' : 'Privacy Policy',
+            }))}
+            {legalConsent
+              ? legalLink('safety', t('legal.userAgreement.contentSafetyTitle', {
+                  defaultValue: isZh ? '内容使用规范' : 'Content Usage Guidelines',
+                }))
+              : !isZh && '.'}
           </p>
         </div>
       </div>

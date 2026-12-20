@@ -49,6 +49,8 @@ interface ProcessArgs {
   quality: number;
   userAnswer?: string | null;
   timeSpentSeconds?: number | null;
+  expectedUpdatedAt?: string | null;
+  expectedQuestionUpdatedAt?: string | null;
 }
 interface DueArgs { examId?: string | null; untilDate?: string | null }
 interface FilterArgs { filter: DueReviewsFilter }
@@ -58,16 +60,19 @@ interface QuestionArgs { questionId: string }
 interface HistoryArgs { planId: string; limit?: number | null }
 interface BatchArgs { questionIds: string[]; examId: string }
 interface ListArgs { examId: string; limit?: number | null; offset?: number | null }
-interface CalendarArgs { startDate?: string | null; endDate?: string | null; examId?: string | null }
+interface CalendarArgs { startDate?: string | null; endDate?: string | null; examId?: string | null; timezone?: string }
 
 export function registerReviewPlanCommands(ctx: Context): void {
   ctx.commands.register<CreateArgs>('review_plan_create', ({ questionId, examId }) =>
     wrap(() => service(ctx).createReviewPlan(questionId, examId)));
 
-  ctx.commands.register<ProcessArgs>('review_plan_process', ({ planId, quality, userAnswer, timeSpentSeconds }) => {
+  ctx.commands.register<ProcessArgs>('review_plan_process', ({
+    planId, quality, userAnswer, timeSpentSeconds, expectedUpdatedAt, expectedQuestionUpdatedAt,
+  }) => {
     if (quality > 5) throw new CommandError('Quality must be between 0 and 5');
-    return wrap(() => service(ctx).processReview(
+    return wrap(() => service(ctx).processReviewWithExpected(
       planId, quality, userAnswer ?? null, timeSpentSeconds ?? null,
+      expectedUpdatedAt ?? null, expectedQuestionUpdatedAt,
     ));
   });
 
@@ -113,6 +118,6 @@ export function registerReviewPlanCommands(ctx: Context): void {
   ctx.commands.register<CreateArgs>('review_plan_get_or_create', ({ questionId, examId }) =>
     wrap(() => { const svc = service(ctx); return svc.attachPlanPreviews(svc.getOrCreatePlan(questionId, examId)); }));
 
-  ctx.commands.register<CalendarArgs>('review_plan_get_calendar_data', ({ startDate, endDate, examId }) =>
-    wrap(() => service(ctx).getCalendarData(startDate ?? null, endDate ?? null, examId ?? null)));
+  ctx.commands.register<CalendarArgs>('review_plan_get_calendar_data', ({ startDate, endDate, examId, timezone }) =>
+    wrap(() => service(ctx).getCalendarData(startDate ?? null, endDate ?? null, examId ?? null, timezone)));
 }

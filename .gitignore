@@ -46,6 +46,7 @@ app_data/
 .#*
 #*#
 /tmp/
+/kubai-tasks/
 .tmp/
 temp_*/
 *_temp/

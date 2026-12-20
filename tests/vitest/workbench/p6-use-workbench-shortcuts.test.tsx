@@ -172,6 +172,13 @@ describe('窗口管理快捷键', () => {
 
 describe('输入框 guard', () => {
   it.each([
+    ['modal button', () => {
+      const dialog = document.createElement('div');
+      dialog.setAttribute('role', 'dialog');
+      dialog.setAttribute('aria-modal', 'true');
+      dialog.appendChild(document.createElement('button'));
+      return dialog;
+    }],
     ['input', () => document.createElement('input')],
     ['textarea', () => document.createElement('textarea')],
     ['contenteditable', () => {
@@ -186,7 +193,7 @@ describe('输入框 guard', () => {
     const hook = renderHook(() => useWorkbenchShortcuts());
 
     act(() => {
-      keydown({ key: 'ArrowLeft', ctrlKey: true, altKey: true }, el);
+      keydown({ key: 'ArrowLeft', ctrlKey: true, altKey: true }, el.querySelector('button') ?? el);
       keydown({ key: 'Tab', ctrlKey: true }, el);
       keydown({ code: 'KeyE', key: 'e', ctrlKey: true, altKey: true }, el);
     });

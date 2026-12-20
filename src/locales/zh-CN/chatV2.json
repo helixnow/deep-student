@@ -1,4 +1,21 @@
 {
+  "searchTarget": {
+    "missing": "找不到这条消息，可在会话内继续搜索“{{query}}”",
+    "unavailable": "消息暂时无法定位，搜索词为“{{query}}”"
+  },
+  "handoffReturn": {
+    "views": {
+      "flashcards": "闪卡复习",
+      "media": "音视频学习",
+      "taskDashboard": "制卡任务台"
+    },
+    "buttonWithView": "返回{{view}}",
+    "button": "返回刚才的学习"
+  },
+  "sidebar": {
+    "pinned": "已置顶当前对话",
+    "unpinned": "已取消置顶"
+  },
   "desktop": {
     "title": "电脑操作",
     "consent": "仅本次任务。所选窗口的截图和控件文字会发送给 {{model}}。请先隐藏敏感信息。",
@@ -47,12 +64,19 @@
     "pausedHint": "截图、预览和输入已暂停。操作完后交还，AI 会重新查看共享窗口。",
     "instruction": "补充要求（可选）",
     "draft": "复习卡草稿",
-    "draftIntro": "共享已结束，核对后再保存到本地卡片库。",
+    "draftIntro": "共享已结束。核对原句和答案后，保存选中的卡片。",
+    "candidates": "待核对 {{count}} 张",
+    "selectCandidate": "选中第 {{index}} 张卡片",
+    "matchShort": "摘录匹配",
+    "unverifiedShort": "待核实摘录",
+    "suggestedLocation": "AI 标注 {{location}}",
+    "aiAnswer": "AI 生成的答案",
+    "editedAnswer": "编辑后的答案",
     "front": "问题",
     "back": "答案",
     "source": "对照原文",
-    "matched": "在窗口中找到了这段摘录",
-    "unmatched": "未能从窗口文字核对摘录，请查看原文",
+    "matched": "摘录与窗口文字一致",
+    "unmatched": "未匹配到窗口文字，默认不勾选。请先核实摘录。",
     "include": "选中此卡",
     "deck": "牌组",
     "saveCards": "保存 {{count}} 张",
@@ -291,6 +315,10 @@
     "scrollToBottom": "回到底部",
     "waiting": "正在思考...",
     "waitingLabel": "正在思考",
+    "srStopped": "已停止回答",
+    "srComplete": "回答完成",
+    "srFailed": "回答失败",
+    "srHistory": "新加载 {{count}} 条历史消息，当前共 {{total}} 条",
     "srNewMessages": "收到新消息，共 {{count}} 条",
     "search": {
       "open": "搜索聊天",
@@ -304,6 +332,13 @@
     }
   },
   "messageItem": {
+    "contributedActions": {
+      "dstu": {
+        "agent-mesh": {
+          "dispatch-external-cli": "派发给外部编程 CLI"
+        }
+      }
+    },
     "actions": {
       "notePageRef": "第 {{page}} 页",
       "noteSourceBacklink": "原文溯源：{{link}}",
@@ -331,6 +366,7 @@
       "resendFailed": "重新发送失败",
       "continueFailed": "继续执行失败",
       "contentUnchanged": "内容未修改",
+      "retryRangeChanged": "后续消息已变化，未执行重试。请回到原消息重新确认。",
       "retryDeleteConfirm": "重试将删除后续 {{count}} 条消息，是否继续？",
       "retryDeletingSubsequent": "因重试已移除后续 {{count}} 条消息",
       "retryConfirmAction": "继续重试",
@@ -348,6 +384,8 @@
       "branch": "从此处分支",
       "branchSuccess": "已创建分支会话",
       "branchFailed": "分支失败",
+      "makeCards": "存为闪卡",
+      "createTodo": "创建待办",
       "createTodoSuccess": "已添加到待办",
       "openTodo": "查看待办",
       "createTodoFailed": "创建待办失败"
@@ -385,7 +423,7 @@
     },
     "truncation": {
       "banner": "回复可能因长度限制未完整输出",
-      "stoppedBanner": "已暂停生成，可继续补充后续内容",
+      "stoppedBanner": "已手动停止",
       "interruptedBanner": "连接中途中断，回复尚未完整生成",
       "continue": "继续生成",
       "continuing": "正在继续…"
@@ -503,6 +541,8 @@
     "voiceInput": {
       "button": "语音输入",
       "start": "开始语音输入",
+      "awaitingMicrophone": "正在等待麦克风权限",
+      "cancel": "取消录音",
       "stop": "停止录音",
       "transcribing": "转写中...",
       "permissionDeniedTitle": "需要麦克风权限",
@@ -530,6 +570,8 @@
       "providerUnavailableTitle": "语音输入提供方不可用",
       "providerUnavailableMessage": "当前选择的语音输入提供方暂不可用。",
       "noTargetTitle": "请先选择输入框",
+      "targetChangedTitle": "输入位置已改变",
+      "targetChangedMessage": "转写已完成，未自动插入。可复制文字后粘贴到需要的位置。",
       "noTargetMessage": "请先聚焦一个支持的文本输入框，再插入转写内容。",
       "recordingUnavailableTitle": "当前环境无法录音",
       "recordingUnavailableMessage": "当前环境不支持麦克风录音。",
@@ -599,6 +641,7 @@
     "sendMessage": "发送消息",
     "stopping": "正在停止...",
     "sendGuard": {
+      "draftChanged": "发送前草稿已变化，请确认内容后重新发送。",
       "streaming": "正在回复中，请等待完成或点击停止",
       "notReady": "当前会话暂时无法发送，请稍后再试"
     },
@@ -645,6 +688,11 @@
     }
   },
   "queue": {
+    "inProgress": "正在生成回复",
+    "waiting": "{{count}} 条排队中",
+    "viewPending": "查看未发送 ({{count}})",
+    "add": "加入队列",
+    "interrupt": "打断并发送",
     "settings": {
       "modeTitle": "排队模式",
       "modeLabel": "选择排队模式",
@@ -655,12 +703,21 @@
     "bubble": {
       "steer": "引导",
       "delete": "删除",
+      "recall": "取回排队消息",
+      "unsent": "未发送 · 点按取回草稿",
+      "saveFailed": "当前无法保存排队内容，刷新后可能丢失。",
+      "draftOccupied": "请先发送或清空当前草稿，再取回消息。队列未改变。",
+      "steering": "正在提交引导…",
+      "textOnlySteer": "引导仅支持纯文字，材料将随排队消息一起发送。",
       "iconLabel": "排队消息",
       "attachmentsOnly": "仅附件",
       "empty": "空消息"
     },
     "steeredBadge": "已引导对话",
     "error": {
+      "guidanceNotSent": "引导未送达，已暂停排队。",
+      "retryGuidance": "重试引导",
+      "queueNormally": "作为普通消息排队",
       "retry": "重试",
       "skip": "跳过",
       "clearAll": "全部清空",
@@ -994,6 +1051,7 @@
       "showMore": "加载更多（剩余 {{remaining}} 张）",
       "showAll": "显示全部（{{total}} 张）",
       "showMoreBig": "再加载 {{count}} 张",
+      "clearSelection": "取消选择",
       "selectCard": "选择第 {{index}} 张卡片",
       "selectAll": "全选卡片",
       "invertSelection": "反选",
@@ -1145,9 +1203,9 @@
         "savedCount": "已保存 {{count}} 张卡片",
         "savedCount_one": "已保存 {{count}} 张卡片",
         "savedCount_other": "已保存 {{count}} 张卡片",
-        "savedCountWithHint": "已保存 {{count}} 张卡片。下一步：打开面板复核或导出。",
-        "savedCountWithHint_one": "已保存 {{count}} 张卡片。下一步：打开面板复核或导出。",
-        "savedCountWithHint_other": "已保存 {{count}} 张卡片。下一步：打开面板复核或导出。",
+        "savedCountWithHint": "已保存 {{count}} 张到闪卡库",
+        "savedCountWithHint_one": "已保存 {{count}} 张到闪卡库",
+        "savedCountWithHint_other": "已保存 {{count}} 张到闪卡库",
         "savePartialTitle": "部分保存完成",
         "savePartialDetail": "新增 {{saved}} 张，已存在更新 {{duplicated}} 张，跳过 {{skipped}} 张，失败 {{failed}} 张。",
         "saveAllSkippedTitle": "卡片均已存在",
@@ -1158,10 +1216,12 @@
         "saveFailedWithHint": "保存失败。请重试，或改用面板导出。",
         "saveFailedDetail": "保存失败：{{detail}}",
         "exportFailed": "导出失败",
+        "exportIncomplete": "已导出 {{exported}} 张，跳过 {{skipped}} 张，缺少 {{missing}} 个媒体文件。",
+        "noExportableCards": "没有可导出的卡片。请检查卡片内容。",
         "exportFailedNoPath": "导出失败：未返回文件路径",
         "apkgExported": "APKG 已导出",
         "apkgExportedWithHint": "APKG 已导出。下一步：在 Anki 中打开文件导入。",
-        "exportFailedWithHint": "导出失败。请检查磁盘权限或稍后重试。",
+        "exportFailedWithHint": "导出失败",
         "syncFailed": "同步失败",
         "syncFailedDetail": "同步未完成。请确认 Anki 已打开并启用了 AnkiConnect 插件，然后重试。",
         "syncPartialTitle": "部分同步到 Anki",
@@ -1193,7 +1253,7 @@
         "retrySegmentsStarted": "已重新提交 {{count}} 个失败分段",
         "retrySegmentsPartial": "共 {{total}} 个分段，其中 {{failed}} 个重试提交失败",
         "retrySegmentsFailed": "{{failed}} 个失败分段均未能重新提交",
-        "exportNewCardsNote": "导出的卡片导入 Anki 后将作为新卡（复习进度不随包携带）。"
+        "exportNewCardsNote": "在 Anki 勾选「导入所有学习进度信息」。已有卡保留原进度。"
       }
     },
     "insightRecall": {
@@ -1434,7 +1494,6 @@
   },
   "page": {
     "sessions": "会话列表",
-    "archivedSessionsEntry": "已归档会话",
     "newSession": "新建会话",
     "newSessionInGroup": "在 {{groupName}} 中新建会话",
     "noSessions": "暂无会话",
@@ -1553,8 +1612,12 @@
     "openInLearningHub": "在学习中心打开",
     "readAlong": "边读边问",
     "backToChatLayout": "恢复对话布局",
+    "resizeCanvasLayout": "调整画布与对话的宽度",
     "resizeReadingLayout": "调整文件与对话的宽度",
     "collapseSandboxWorkbench": "收起沙箱工作台",
+    "backToLibrary": "返回资料库",
+    "showRightSidebar": "展开右侧栏",
+    "hideRightSidebar": "收起右侧栏",
     "expandSandboxWorkbench": "展开沙箱工作台",
     "emptyPage": {
       "subtitle": "开始新对话，探索学习资料、整理笔记、随时提问",
@@ -1740,6 +1803,7 @@
     "stepDetailExpand": "展开步骤详情",
     "stepDetailCollapse": "收起步骤详情",
     "dagTopologyView": "DAG 拓扑视图",
+    "insertReadyTask": "填入输入框",
     "dagTaskDispatched": "已将就绪任务填入输入框",
     "currentSessionPlan": "当前会话执行计划",
     "turnDiffReview": "差异审阅"
@@ -1749,6 +1813,7 @@
     "fileCount": "{{count}} 个文件",
     "fileCount_one": "{{count}} 个文件",
     "fileCount_other": "{{count}} 个文件",
+    "partialRevert": "保留 {{active}} 项 · 已回滚 {{reverted}} 项",
     "revertedBadge": "已回滚 (Reverted)",
     "redoAll": "恢复本轮全部修改 (Redo)",
     "revertAll": "一键回滚本轮修改",
@@ -1821,14 +1886,29 @@
       "web": "网络搜索"
     },
     "tool": {
-      "preparing": "正在准备...",
+      "request": "处理请求",
+      "started": "已启动",
+      "createCards": "制作闪卡",
+      "waitForCards": "制卡结果",
+      "cardProgress": "制卡进度",
+      "cardsAvailable": "{{count}} 张可用",
+      "cardsSavedPreviewFailed": "已保存，预览未更新",
+      "cardConflictDetail": "有卡片已被更新，本次操作保留了这些卡片的最新版本。",
+      "cardPreviewNotUpdated": "预览同步失败。已保存的更改无需重复操作。",
+      "cardWarning": "有警告",
+      "cardWaitTimeout": "等待超时",
+      "cardPaused": "已暂停",
+      "cardCancelled": "已取消",
+      "addCards": "补充闪卡",
+      "cardTemplates": "查看卡片模板",
+      "preparing": "准备中",
       "pending": "等待执行",
-      "running": "执行中...",
+      "running": "进行中",
       "waitingUser": "等待你操作",
       "groupSummary": "已调用 {{count}} 个工具",
-      "success": "执行完成",
+      "success": "已完成",
       "completed": "执行完成",
-      "failed": "执行失败",
+      "failed": "失败",
       "input": "输入参数",
       "output": "输出结果",
       "noOutput": "无输出",
@@ -1840,6 +1920,13 @@
       "emptyResult": "无结果",
       "itemsResult": "返回 {{count}} 条结果",
       "moreItems": "...还有 {{count}} 条",
+      "studyTools": "学习工具",
+      "skillsReady": "已就绪",
+      "skillsPartial": "部分可用",
+      "skillsMissing": "未找到",
+      "skillsRejected": "未获准使用",
+      "technicalDetails": "技术详情",
+      "unknownSkill": "未识别的技能",
       "loadedSkills": "已加载技能",
       "loadedTools": "已加载工具"
     },
@@ -2039,6 +2126,9 @@
     "appendToNoteSearchPlaceholder": "搜索笔记标题或内容",
     "appendToNoteRecent": "最近编辑",
     "appendToNoteEmpty": "没有找到笔记",
+    "appendToNoteNoMatch": "没有可追加的笔记与“{{query}}”匹配",
+    "appendToNoteUnavailable": "这篇笔记已移入记忆或系统目录，未追加内容。请选择其他笔记。",
+    "appendToNoteConfigError": "无法读取记忆目录配置，暂时无法确认哪些笔记可以追加。",
     "appendToNoteConfirm": "追加",
     "appendToNoteBackToCreate": "改为新建笔记",
     "appendToNoteSuccess": "已追加到「{{title}}」",
@@ -2077,12 +2167,14 @@
     "openBrowser": "打开浏览视图",
     "exportSession": "导出会话",
     "exportSuccess": "已导出 {{messageCount}} 条消息到 {{path}}",
+    "importSuccess": "已导入 {{messageCount}} 条消息",
     "exportFailed": "导出失败：{{error}}",
     "allSessions": "所有对话",
     "noResults": "未找到匹配的会话",
     "tryDifferentKeyword": "尝试其他搜索关键词",
     "updatedAt": "更新时间",
     "createdAt": "创建时间",
+    "time": "时间",
     "groupByTime": "按时间分组",
     "groupByGroup": "按分组浏览",
     "groupByWorkspace": "按工作区浏览",
@@ -2102,6 +2194,8 @@
   },
   "search": {
     "titleMode": "标题",
+    "metadataSearchFailed": "会话信息搜索失败",
+    "messageUnavailable": "已打开会话，未能定位到这条消息",
     "contentMode": "内容",
     "contentPlaceholder": "搜索对话内容...",
     "searching": "正在搜索...",
@@ -2167,6 +2261,7 @@
     "askBlocked": "当前为问一问模式，写操作已被拒绝",
     "planGate": {
       "title": "确认执行计划",
+      "exactOnce": "本次确认仅授权这一次操作。",
       "fallbackSummary": "模型准备执行写操作",
       "tool": "工具",
       "countdown": "{{seconds}} 秒后自动拒绝",
@@ -2236,6 +2331,12 @@
       "responseFailedTitle": "审批响应发送失败",
       "responseFailedDetail": "请检查连接后重试"
     },
+    "deleteFile": "删除文件",
+    "confirmDelete": "确认删除",
+    "moveToTrash": "移入回收站",
+    "permanentlyDelete": "永久删除",
+    "showParams": "查看参数",
+    "hideParams": "收起参数",
     "expandArgs": "展开完整参数",
     "collapseArgs": "收起参数",
     "scopeExpand": "详情",
@@ -2275,13 +2376,51 @@
         "drag": "在窗口 {{target}} 从 ({{x}}, {{y}}) 拖动到 ({{toX}}, {{toY}})"
       },
       "shell": "将执行命令：{{command}}",
+      "shellPreflight": "将检查命令的风险，不会执行 {{command}}",
+      "externalCommand": "外部工具「{{tool}}」请求运行命令 {{command}}",
+      "noteCreate": "将新建笔记「{{title}}」",
+      "noteRead": "将读取笔记「{{noteId}}」",
+      "noteReadCurrent": "将读取当前笔记",
+      "noteAppend": "将向笔记「{{noteId}}」添加内容",
+      "noteAppendCurrent": "将向当前笔记添加内容",
+      "noteReplaceAll": "将替换笔记「{{noteId}}」中所有匹配的内容",
+      "noteDelete": "要把笔记「{{noteId}}」移入回收站吗？",
+      "fileRead": "将读取文件「{{path}}」",
+      "fileCreate": "将新建文件「{{path}}」",
+      "fileOverwrite": "将覆盖文件「{{path}}」的全部内容",
+      "fileEdit": "将编辑文件「{{path}}」",
+      "fileAppend": "将在文件「{{path}}」末尾添加内容",
+      "fileMove": "将把文件「{{source}}」移至「{{destination}}」",
+      "fileRevert": "将撤销对文件「{{path}}」的更改",
+      "filesRevert": "将撤销 {{count}} 项文件更改",
+      "resourceMove": "将把「{{source}}」移至「{{destination}}」",
+      "resourceRename": "将把「{{path}}」重命名为「{{name}}」",
+      "resourceTrash": "要把「{{path}}」移入回收站吗？",
+      "resourceRestore": "将从回收站还原「{{path}}」",
+      "resourcePurge": "要永久删除「{{path}}」吗？删除后无法恢复。",
+      "mindmapEdit": "将修改思维导图「{{id}}」中的节点",
+      "mindmapDelete": "要删除思维导图「{{id}}」及关联资源吗？",
+      "deleteTodoList": "要把清单「{{id}}」和其中的待办全部移入回收站吗？",
+      "deleteTodoItem": "要把待办「{{id}}」移入回收站吗？",
+      "deleteReview": "要删除复习计划「{{id}}」吗？",
+      "deleteQuestions": "要从题库删除 {{count}} 道题吗？",
+      "deleteAutomation": "要删除自动化任务「{{id}}」吗？",
+      "updateCard": "将修改闪卡「{{id}}」",
+      "backupCreate": "将创建一份数据备份",
+      "syncUpload": "将把本地数据同步到云端",
+      "syncDownload": "将把云端数据同步到本机",
+      "syncBoth": "将双向同步本地和云端数据",
+      "closeWindow": "将关闭工作台窗口「{{id}}」",
+      "workbenchUndo": "将撤销指定的工作台操作",
+      "skillInstall": "将安装技能「{{skillId}}」",
+      "skillWorkshopApply": "将把已审阅的修改应用到技能「{{skillId}}」",
       "noteSet": "将完全替换笔记 {{noteId}} 的内容",
-      "noteReplace": "将替换笔记中匹配“{{search}}”的内容",
+      "noteReplace": "将替换笔记「{{noteId}}」中的一处内容",
       "fileWrite": "将写入文件：{{path}}",
       "artifactWrite": "将写入会话产物文件：{{path}}",
       "fileManagerCommit": "将在 {{root}} 中执行已预览的文件批处理计划 {{plan}}",
       "fileManagerRestore": "将从工作区回收区恢复文件：{{path}}",
-      "fileDelete": "将删除文件：{{path}}",
+      "fileDelete": "要删除文件「{{path}}」吗？",
       "browserOpen": "将在内置浏览器中打开：{{url}}",
       "browserNavigate": "将导航至：{{url}}",
       "browserClick": "将点击网页元素：{{element}}（ref={{ref}}）",
@@ -2339,7 +2478,8 @@
       "runtimeRootRequestWithPath": "授权读取本地资料文件夹：{{path}}",
       "runtimeRootRequestWrite": "授权读写本地资料文件夹",
       "runtimeRootRequestWriteWithPath": "授权读写本地资料文件夹：{{path}}",
-      "generic": "将执行操作：{{tool}}"
+      "genericNoArgs": "要允许执行「{{tool}}」吗？",
+      "generic": "请求使用「{{tool}}」，请核对参数后再决定。"
     }
   },
   "skillInstall": {
@@ -2877,9 +3017,39 @@
     "sandboxContinueEditing": "继续修改",
     "sandboxConfirmAnswer": "确认回答"
   },
+  "studyScope": {
+    "title": "发送范围",
+    "unresolved": "发送时确定",
+    "source": "本次引用",
+    "excerpt": "选文",
+    "pageText": "附上页码和已提取的文字。助手还可能通过工具读取其他页。",
+    "target": "处理方",
+    "tools": "内置工具",
+    "ask": "禁止写入",
+    "plan": "确认计划后才能写入",
+    "webOn": "联网搜索已开",
+    "webOff": "联网搜索已关",
+    "ragOn": "知识库检索已开",
+    "ragOff": "知识库检索已关",
+    "noFiles": "普通附件不会随选文自动交给 CLI。",
+    "routes": {
+      "cli": "外部 CLI",
+      "coordinator": "协作",
+      "broadcast": "广播",
+      "queued": "排队或引导"
+    },
+    "hints": {
+      "model": "问题和引用可能随对话历史发送到模型服务。关闭联网搜索不会阻止其他工具联网。",
+      "cli": "问题和引用交给外部 CLI，可能转发到其模型服务。文件、网络和工具权限由 CLI 自身配置决定。",
+      "coordinator": "问题和引用先交给对话模型。协作时可能再发送给所选助手，外部助手使用自身权限。",
+      "broadcast": "广播会把消息发送给团队成员。请单独确认各助手能否读取引用内容。",
+      "queued": "引导会交给正在运行的助手。排队消息按执行时的设置处理，引用范围和工具权限可能变化。"
+    }
+  },
   "pageRef": {
     "clearAll": "清空页码引用",
     "singlePage": "第{{page}}页",
+    "selectedCount": "共 {{count}} 页",
     "pageRanges": "{{pages}}页"
   },
   "qbankCitation": {
@@ -3080,6 +3250,7 @@
       "freeform_desktop": "保持当前自由布局"
     },
     "mounts": {
+      "loadFailed": "暂时无法读取目录",
       "title": "跨空间零拷贝挂载",
       "empty": "暂无跨空间挂载资料，可在资料库右键任意文件挂载至本空间",
       "add": "添加挂载资料",

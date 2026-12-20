@@ -334,6 +334,15 @@ export interface InterruptExternalTurnRequest {
   chatSessionId?: string;
 }
 
+export type ApprovalReceipt = { delivered: boolean; threadId?: string | null } | { ok?: boolean } | void;
+
+// Older bridges acknowledge with ok. A transport-level success alone says nothing about delivery.
+export function approvalDelivered(receipt: unknown, threadId: string): boolean {
+  if (!receipt || typeof receipt !== 'object') return false;
+  if ('threadId' in receipt && receipt.threadId !== threadId) return false;
+  return 'delivered' in receipt ? receipt.delivered === true : 'ok' in receipt && receipt.ok === true;
+}
+
 export interface RespondApprovalRequest {
   threadId: string;
   requestId: string;
@@ -425,7 +434,7 @@ export interface AgentMeshHostBridge {
   startTurn?: (input: StartExternalTurnRequest) => Promise<MeshThreadState | { threadId: string; thread?: Partial<MeshThreadState> } | null>;
   steerTurn?: (input: SteerExternalTurnRequest) => Promise<{ ok?: boolean } | void>;
   interruptTurn?: (input: InterruptExternalTurnRequest) => Promise<{ ok?: boolean } | void>;
-  respondApproval?: (input: RespondApprovalRequest) => Promise<{ ok?: boolean } | void>;
+  respondApproval?: (input: RespondApprovalRequest) => Promise<ApprovalReceipt>;
   setHumanControlled?: (input: SetHumanControlledRequest) => Promise<{ ok?: boolean } | void>;
   getSessionSnapshot?: (chatSessionId: string) => Promise<AgentMeshSessionSnapshot | null>;
   getCheckpointDiff?: (input: GetCheckpointDiffRequest) => Promise<MeshDiffSummary | null>;

@@ -39,14 +39,9 @@
   flex-direction: column;
   background: var(--mm-bg-elevated);
   border-top: 1px solid var(--mm-border);
-  box-shadow: 0 -4px 16px hsl(var(--shadow-base) / 10%);
+  box-shadow: 0 -2px 8px hsl(var(--shadow-base) / 5%);
   animation: mm-toolbar-slide-up var(--mm-dur-enter, 150ms) ease-out both;
   padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px));
-}
-
-.dark .mm-mobile-node-toolbar,
-:root.dark .mm-mobile-node-toolbar {
-  box-shadow: 0 -4px 18px hsl(var(--shadow-base) / 40%);
 }
 
 [data-state='closed'] .mm-mobile-node-toolbar {
@@ -55,10 +50,14 @@
 
 .mm-mobile-toolbar-row {
   display: flex;
+  flex-shrink: 0;
   align-items: stretch;
   justify-content: space-around;
   gap: 2px;
   padding: 4px 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
 }
 
 .mm-mobile-toolbar-btn {
@@ -73,7 +72,7 @@
   gap: 3px;
   border-radius: var(--mm-radius-control, 5px);
   color: var(--mm-text-secondary);
-  font-size: 11px;
+  font-size: max(11px, 0.7rem);
   line-height: 1.1;
   overflow: hidden;
   transition:
@@ -109,13 +108,75 @@
 
 .mm-mobile-toolbar-panel {
   max-height: min(288px, 45vh);
+  max-height: min(288px, 45dvh);
   border-bottom: 1px solid var(--mm-border);
+}
+
+/* 触屏面板只保留一条分隔线，图标与操作文字同列对齐。 */
+.mm-mobile-toolbar-panel .mm-mobile-panel-row {
+  height: auto;
+  justify-content: flex-start;
+  padding-block: 6px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.mm-mobile-toolbar-panel .mm-mobile-panel-row svg {
+  flex-shrink: 0;
+  color: var(--mm-text-secondary);
+}
+
+.mm-mobile-toolbar-panel .mm-mobile-panel-row:is(.is-active, .destructive) svg {
+  color: currentcolor;
 }
 
 .mm-mobile-toolbar-panel-viewport,
 .mm-version-history-list-viewport {
   max-height: inherit;
   overscroll-behavior: contain;
+}
+
+/* 样式面板与工具条共用画布下半区，窄屏保留滚动空间以便预览选中节点。 */
+.mm-mobile-node-toolbar:has(.mm-mobile-format-btn) {
+  max-height: max(168px, calc(50% - 28px));
+}
+
+/* 字形与调色盘各八项，按完整分组换行。352px 能放下八个 44px 的点击区。 */
+.mm-mobile-toolbar-panel:has(.mm-mobile-format-btn) {
+  padding-inline: 0;
+}
+
+.mm-mobile-toolbar-panel-viewport div:has(> :is(.mm-mobile-format-btn, [data-mm-menuitem])) {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(44px, 1fr));
+  gap: 0;
+  justify-items: center;
+  padding: 2px 0;
+}
+
+@container mm-root (width >= 352px) {
+  .mm-mobile-toolbar-panel-viewport div:has(> :is(.mm-mobile-format-btn, [data-mm-menuitem])) {
+    grid-template-columns: repeat(8, minmax(44px, 1fr));
+  }
+}
+
+.mm-mobile-toolbar-panel-viewport div:has(> .mm-mobile-format-btn) > .w-px {
+  display: none;
+}
+
+/* 色块视觉尺寸小于点按区域，在窄屏仍保留清除按钮。 */
+.mm-mobile-toolbar-panel-viewport [data-mm-menuitem][aria-pressed] {
+  border: 8px solid transparent;
+  border-block-width: 10px;
+  border-radius: 50%;
+  background-clip: padding-box;
+}
+
+.mm-mobile-toolbar-panel-viewport [data-mm-menuitem][aria-pressed='true'] {
+  outline: 2px solid var(--mm-primary);
+  outline-offset: -5px;
+  box-shadow: none;
 }
 
 .mm-mobile-panel-row {

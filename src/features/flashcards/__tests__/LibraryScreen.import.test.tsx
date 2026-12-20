@@ -5,6 +5,7 @@ import type { AnkiLibraryListResponse, ListAnkiCardsParams } from '@/types';
 
 const mocks = vi.hoisted(() => ({
   mobile: false,
+  mobileChrome: false,
   notify: vi.fn(),
   listAnkiLibraryCards: vi.fn<(params: ListAnkiCardsParams) => Promise<AnkiLibraryListResponse>>(),
   saveAnkiCards: vi.fn(),
@@ -45,7 +46,7 @@ vi.mock('@/hooks/useBreakpoint', () => ({
   useBreakpoint: () => ({ isSmallScreen: mocks.mobile }),
 }));
 vi.mock('@/hooks/useEventRegistry', () => ({ useEventRegistry: vi.fn() }));
-vi.mock('../useFlashcardsMobileChrome', () => ({ useFlashcardsMobileChrome: () => false }));
+vi.mock('../useFlashcardsMobileChrome', () => ({ useFlashcardsMobileChrome: () => mocks.mobileChrome }));
 vi.mock('@/components/custom-scroll-area', () => ({
   CustomScrollArea: ({ children, className }: { children: React.ReactNode; className?: string }) => (
     <div className={className}>{children}</div>
@@ -77,6 +78,7 @@ describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
   beforeEach(() => {
     cleanup();
     mocks.mobile = false;
+    mocks.mobileChrome = false;
     mocks.notify.mockReset();
     mocks.listAnkiLibraryCards.mockReset();
     mocks.saveAnkiCards.mockReset();
@@ -106,6 +108,62 @@ describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
         { name: 'Biology', all: 5, due: 1, new: 2, learning: 1, review: 1, suspended: 0, not_enqueued: 0 },
       ],
     });
+  });
+
+  it('keeps a multi-line draft on a failed save and ignores IME shortcut confirmation', async () => {
+    const create = vi.spyOn(useFlashcardsLibraryStore.getState(), 'createCard').mockResolvedValue(false);
+    try {
+      render(<LibraryScreen />);
+      fireEvent.click(screen.getByRole('button', { name: 'library.create.new' }));
+      const front = screen.getByTestId('fc-lib-create-front');
+      const back = screen.getByTestId('fc-lib-create-back');
+      expect(front).toHaveFocus();
+      expect(screen.getByTestId('fc-lib-create-template')).toBeInTheDocument();
+      fireEvent.change(front, { target: { value: '定义\n条件' } });
+      fireEvent.change(back, { target: { value: '回答\n补充' } });
+      fireEvent.keyDown(back, { key: 'Enter', ctrlKey: true, isComposing: true });
+      expect(create).not.toHaveBeenCalled();
+      fireEvent.keyDown(back, { key: 'Enter', ctrlKey: true });
+      await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        front: '定义\n条件', back: '回答\n补充',
+      })));
+      expect(front).toHaveValue('定义\n条件');
+      fireEvent.keyDown(front, { key: 'Escape' });
+      expect(screen.queryByTestId('fc-lib-composer')).toBeNull();
+    } finally {
+      create.mockRestore();
+    }
+  });
+
+  it('keeps mobile save errors above the scrolling form without remounting the draft', async () => {
+    mocks.mobile = true;
+    mocks.mobileChrome = true;
+    render(<LibraryScreen autoOpenComposer />);
+    const front = await screen.findByTestId('fc-lib-create-front');
+    fireEvent.change(front, { target: { value: '草稿' } });
+    act(() => useFlashcardsLibraryStore.setState({ actionError: '保存失败' }));
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('保存失败');
+    expect(screen.getByTestId('fc-lib-composer')).not.toContainElement(alert);
+    expect(front).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'library.dismiss' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByTestId('fc-lib-create-front')).toHaveValue('草稿');
+  });
+
+  it('retires a CSV confirmation if rows were already saved before enqueue failed', async () => {
+    mocks.saveAnkiCards.mockResolvedValue({ savedIds: ['card_1'] });
+    mocks.invoke.mockRejectedValue(new Error('queue busy'));
+    render(<LibraryScreen />);
+    fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+    fireEvent.click(screen.getByTestId('fc-lib-import-csv'));
+    fireEvent.change(screen.getByTestId('fc-lib-csv-file-input'), {
+      target: { files: [{ name: 'biology.csv', text: async () => 'front,back\nCell,Unit of life\n' }] },
+    });
+    fireEvent.click(await screen.findByTestId('fc-lib-csv-confirm-btn'));
+    await waitFor(() => expect(screen.queryByTestId('fc-lib-csv-confirm-btn')).toBeNull());
+    expect(mocks.saveAnkiCards).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('alert')).toBeInTheDocument();
   });
 
   it('opens inline .apkg import dropzone with visible file input when clicking import .apkg', () => {
@@ -193,6 +251,46 @@ describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
     }
   });
 
+  it('merges Anki file tags with row tags once in both preview and saved cards', async () => {
+    mocks.saveAnkiCards.mockResolvedValue({ savedIds: ['one', 'two'], failed: [] });
+    render(<LibraryScreen />);
+    fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+    fireEvent.click(screen.getByTestId('fc-lib-import-csv'));
+    fireEvent.change(screen.getByTestId('fc-lib-csv-file-input'), {
+      target: { files: [{
+        name: 'tags.csv',
+        text: async () => '#separator:comma\n#tags:大一 核心\n#columns:Deck,Tags,Front,Back\n文史,核心 必修,出师表,诸葛亮\n文史,,赤壁赋,苏轼',
+      }] },
+    });
+    expect(await screen.findByTestId('fc-lib-csv-confirm-banner')).toHaveTextContent('大一 · 核心 · 必修');
+    fireEvent.click(screen.getByTestId('fc-lib-csv-confirm-btn'));
+    await waitFor(() => expect(mocks.saveAnkiCards).toHaveBeenCalledWith(expect.objectContaining({
+      cards: [
+        expect.objectContaining({ tags: ['大一', '核心', '必修'] }),
+        expect.objectContaining({ tags: ['大一', '核心'] }),
+      ],
+    })));
+  });
+
+  it('ignores a previous CSV read after closing and reopening the import panel', async () => {
+    let complete!: (value: string) => void;
+    const pending = new Promise<string>(resolve => { complete = resolve; });
+    render(<LibraryScreen />);
+    const open = () => {
+      fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+      fireEvent.click(screen.getByTestId('fc-lib-import-csv'));
+    };
+    open();
+    fireEvent.change(screen.getByTestId('fc-lib-csv-file-input'), {
+      target: { files: [{ name: 'old.csv', text: () => pending }] },
+    });
+    fireEvent.click(screen.getByTestId('fc-lib-import-panel-close'));
+    open();
+    await act(async () => complete('front,back\nOld,Discarded'));
+    expect(screen.queryByTestId('fc-lib-csv-confirm-btn')).toBeNull();
+    expect(mocks.saveAnkiCards).not.toHaveBeenCalled();
+  });
+
   it('shows explicit CSV target deck summary, previews card count & deck before saving, and saves into targetDeck on confirm', async () => {
     mocks.saveAnkiCards.mockResolvedValue({
       savedIds: ['c-csv-1'],
@@ -246,6 +344,55 @@ describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
         }),
       );
     });
+  });
+
+  it('previews the generated card count and saves a deck-first cloze TSV in that deck', async () => {
+    mocks.saveAnkiCards.mockResolvedValue({ savedIds: ['c1', 'c2'], failed: [] });
+    render(<LibraryScreen />);
+    fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+    fireEvent.click(screen.getByTestId('fc-lib-import-csv'));
+    const front = '{{c1::Paris}} is in {{c2::France}}';
+    fireEvent.change(screen.getByTestId('fc-lib-csv-file-input'), {
+      target: { files: [{
+        name: 'places.tsv', text: async () => `#separator:Tab\n#deck column:1\nGeography\t${front}\tWorld`,
+      }] },
+    });
+    const preview = await screen.findByTestId('fc-lib-csv-confirm-banner');
+    expect(preview).toHaveTextContent('Geography (2)');
+    expect(preview).toHaveTextContent(front);
+    expect(preview).toHaveTextContent('World');
+    expect(mocks.saveAnkiCards).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('fc-lib-csv-confirm-btn'));
+    await waitFor(() => expect(mocks.saveAnkiCards).toHaveBeenCalledWith(expect.objectContaining({
+      cards: [expect.objectContaining({ front, back: 'World', tags: [] })],
+      options: expect.objectContaining({ deck_name: 'Geography' }),
+    })));
+  });
+
+  it('rejects unclosed quotes and imports exactly the previewed headerless rows after switching headers', async () => {
+    mocks.saveAnkiCards.mockResolvedValue({ savedIds: ['first', 'second'], failed: [] });
+    render(<LibraryScreen />);
+    fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+    fireEvent.click(screen.getByTestId('fc-lib-import-csv'));
+    const choose = (name: string, data: string) => fireEvent.change(screen.getByTestId('fc-lib-csv-file-input'), {
+      target: { files: [{ name, text: async () => data }] },
+    });
+    choose('bad.csv', 'Front,Back\nword,"单词\napple,苹果');
+    expect(await screen.findByTestId('fc-lib-csv-confirm-btn')).toBeDisabled();
+    choose('new.csv', 'word,单词\napple,"苹\n果"');
+    const header = await screen.findByTestId('fc-lib-csv-header');
+    const preview = screen.getByTestId('fc-lib-csv-confirm-banner');
+    expect(preview).toHaveTextContent('单词');
+    fireEvent.click(header);
+    expect(preview).toHaveTextContent('apple');
+    fireEvent.click(header);
+    fireEvent.click(screen.getByTestId('fc-lib-csv-confirm-btn'));
+    await waitFor(() => expect(mocks.saveAnkiCards).toHaveBeenCalledWith(expect.objectContaining({
+      cards: [
+        expect.objectContaining({ front: 'word', back: '单词' }),
+        expect.objectContaining({ front: 'apple', back: '苹\n果' }),
+      ],
+    })));
   });
 
   it('allows cancelling pending CSV import preview without saving cards', async () => {

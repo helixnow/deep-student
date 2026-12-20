@@ -7,7 +7,7 @@ import {
   normalizeDashboardStatistics,
   resetFallbackDashboardStatisticsForTest,
 } from '../coreStats';
-import { TodayCommandCenter } from '../TodayCommandCenter';
+import { TodayCommandCenter } from '@/app/components/dashboard/TodayCommandCenter';
 import { WeeklyReportActions, buildTomorrowTodosFromReport } from '../WeeklyReportActions';
 import { buildWeeklyReportMarkdown, type WeeklyReportData } from '@/features/learning-today/weeklyReport';
 

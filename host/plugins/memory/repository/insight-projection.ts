@@ -10,7 +10,7 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { nowIso } from './insight-cards.ts';
 import type { AnkiService } from '../../anki/api.ts';
 
-export type InsightProjectionOwner = Pick<AnkiService, 'tombstoneInsightProjectionCardWithConn'
+export type InsightProjectionOwner = Pick<AnkiService, 'canProjectInsightWithConn' | 'tombstoneInsightProjectionCardWithConn'
   | 'upsertInsightProjectionTaskWithConn' | 'writeInsightProjectionCardWithConn'>;
 
 export interface InsightProjectionCard {
@@ -28,7 +28,7 @@ export interface InsightProjectionCard {
 
 /** Rust `execute_srs_projection`: materialize one card, regenerating content in place. */
 export function projectInsightCard(mistakes: SqlExecutor, card: InsightProjectionCard | null,
-  insightId: string, getOwner: () => InsightProjectionOwner): void {
+  insightId: string, getOwner: () => InsightProjectionOwner, allowCreate: boolean): void {
   const taskId = `task_insight_${insightId}`;
   const cardId = `ac_insight_${insightId}`;
   const now = nowIso();
@@ -52,6 +52,7 @@ export function projectInsightCard(mistakes: SqlExecutor, card: InsightProjectio
   }
 
   const owner = getOwner();
+  if (!owner.canProjectInsightWithConn(mistakes, insightId, allowCreate)) return;
   owner.upsertInsightProjectionTaskWithConn(mistakes, {
     taskId, documentId: `insight:${insightId}`, originalDocumentName: card.title,
     contentSegment: revision.rule, now,

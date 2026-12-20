@@ -49,6 +49,21 @@ describe('edit and resend context refs IPC', () => {
     }));
   });
 
+  it('sends the locked scope even if the optimistic edit already removed visible replies', async () => {
+    const host = createHost();
+    const initial = host.getCurrentState();
+    host.getCurrentState = () => ({
+      ...initial,
+      messageOrder: ['msg_user'],
+      messageOperationLock: { operation: 'edit', messageId: 'msg_user', expectedFollowingIds: ['a', 'u2'] },
+    });
+    await executeEditAndResend(host, 'msg_user', 'edited content');
+    expect(invoke).toHaveBeenCalledWith('chat_v2_edit_and_resend', expect.objectContaining({
+      expectedFollowingIds: ['a', 'u2'],
+      newContextRefs: undefined,
+    }));
+  });
+
   it('preserves the original snapshot when the caller does not supply a replacement', async () => {
     await executeEditAndResend(createHost(), 'msg_user', 'edited content');
 

@@ -45,6 +45,119 @@ function createProvider(result: { text: string }): VoiceInputProvider {
 }
 
 describe('voice input controller', () => {
+  it.each(['permission', 'recording', 'stop'])(
+    'keeps the original ASR settings if the assignment changes during %s',
+    async phase => {
+      const target = createTarget();
+      const first = createProvider({ text: 'first' });
+      const next = createProvider({ text: 'next' });
+      const switchDuring = (step: string) => {
+        if (phase !== step) return;
+        controller.setConfig({
+          ...defaultConfig,
+          assignedModel: { status: 'ready', providerId: 'other', model: 'new', configId: 'other-asr' },
+          language: 'en',
+          prompt: 'second',
+        });
+      };
+      const controller = createVoiceInputController({
+        config: { ...defaultConfig, language: 'zh', prompt: 'first' },
+        getActiveTarget: () => target,
+        getProvider: id => id === 'siliconflow' ? first : next,
+        createRecorderSession: async () => {
+          switchDuring('permission');
+          return {
+            cancel: vi.fn(),
+            stop: async () => {
+              switchDuring('stop');
+              return { blob: new Blob(['audio']), mimeType: 'audio/webm', durationMs: 800 };
+            },
+          };
+        },
+      });
+      await controller.startHoldRecording();
+      switchDuring('recording');
+      await controller.stopHoldRecording();
+      expect(first.transcribeOnce).toHaveBeenCalledWith(expect.objectContaining({
+        providerId: 'siliconflow', configId: 'voice-asr', model: 'TeleAI/TeleSpeechASR',
+        language: 'zh', prompt: 'first',
+      }));
+      expect(next.transcribeOnce).not.toHaveBeenCalled();
+      await controller.startHoldRecording();
+      await controller.stopHoldRecording();
+      expect(next.transcribeOnce).toHaveBeenCalledWith(expect.objectContaining({
+        providerId: 'other', configId: 'other-asr', model: 'new', language: 'en', prompt: 'second',
+      }));
+    }
+  );
+
+  it('lets Escape cancel microphone access and ignores stale results after starting again', async () => {
+    let rejectFirst!: (reason: Error) => void;
+    const first = new Promise<never>((_, reject) => { rejectFirst = reject; });
+    const cancel = vi.fn();
+    const notifications = { show: vi.fn() };
+    const controller = createVoiceInputController({
+      config: defaultConfig,
+      notifications,
+      getProvider: () => createProvider({ text: 'ok' }),
+      createRecorderSession: vi.fn().mockReturnValueOnce(first).mockResolvedValue({ stop: vi.fn(), cancel }),
+    });
+    const pending = controller.startHoldRecording();
+    expect(controller.getSnapshot().awaitingMicrophone).toBe(true);
+    controller.handleHotkeyKeyDown(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(controller.getSnapshot().awaitingMicrophone).toBe(false);
+    await controller.startHoldRecording();
+    rejectFirst(new Error('permission denied'));
+    await pending;
+    expect(controller.getSnapshot().phase).toBe('recording');
+    expect(notifications.show).not.toHaveBeenCalled();
+    await controller.cancelRecording();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['permission', 'recording', 'stop', 'transcription'])(
+    'keeps the transcript available without writing into another target after switching during %s',
+    async phase => {
+      const first = createTarget();
+      const next = createTarget(); // even a remount with the same target ID is a new owner
+      let active = first;
+      const notifications = { show: vi.fn() };
+      const switchDuring = (step: string) => {
+        if (phase === step) active = next;
+      };
+      const controller = createVoiceInputController({
+        config: defaultConfig,
+        notifications,
+        getActiveTarget: () => active,
+        getProvider: () => ({
+          id: 'siliconflow',
+          transcribeOnce: async () => {
+            switchDuring('transcription');
+            return { text: '出发地', providerId: 'siliconflow', model: 'asr' };
+          },
+        }),
+        createRecorderSession: async () => {
+          switchDuring('permission');
+          return {
+            cancel: vi.fn(),
+            stop: async () => {
+              switchDuring('stop');
+              return { blob: new Blob(['audio']), mimeType: 'audio/webm', durationMs: 400 };
+            },
+          };
+        },
+      });
+      await controller.startHoldRecording();
+      switchDuring('recording');
+      await controller.stopHoldRecording();
+      expect(first.insertTranscript).not.toHaveBeenCalled();
+      expect(next.insertTranscript).not.toHaveBeenCalled();
+      expect(notifications.show).toHaveBeenCalledWith('info', 'target-changed', { transcript: '出发地' });
+      expect(appendVoiceInputHistoryEntryMock).toHaveBeenCalledWith(expect.objectContaining({ text: '出发地' }));
+      expect(controller.getSnapshot().phase).toBe('idle');
+    }
+  );
+
   it('inserts transcription into the active target without auto-send', async () => {
     const target = createTarget();
     const provider = createProvider({ text: '你好，世界' });
@@ -169,6 +282,20 @@ describe('voice input controller', () => {
 
     expect(notifications.show).toHaveBeenCalledWith('error', 'model-assignment-required');
     expect(target.insertTranscript).not.toHaveBeenCalled();
+  });
+
+  it.each(['Shift', 'Control', ' '])('stops hold recording on the first released key %s', async (key) => {
+    const stop = vi.fn().mockResolvedValue(null);
+    const controller = createVoiceInputController({
+      config: defaultConfig, notifications: { show: vi.fn() },
+      getActiveTarget: () => null, getProvider: () => createProvider({ text: '' }),
+      createRecorderSession: vi.fn().mockResolvedValue({ stop, cancel: vi.fn() }),
+    });
+    controller.handleHotkeyKeyDown(new KeyboardEvent('keydown', { key: ' ', ctrlKey: true, shiftKey: true }));
+    await vi.waitFor(() => expect(controller.getSnapshot().phase).toBe('recording'));
+    controller.handleHotkeyKeyUp(new KeyboardEvent('keyup', { key }));
+    controller.handleHotkeyKeyUp(new KeyboardEvent('keyup', { key: ' ' }));
+    expect(stop).toHaveBeenCalledTimes(1);
   });
 
   it('does not let the hold hotkey hijack an existing toggle recording session', async () => {

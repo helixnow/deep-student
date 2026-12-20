@@ -4,6 +4,7 @@ import {
   AssetError, assetKeyFromRelativePath, listNoteAssets, normalizeSubject, resolveAssetPath,
   saveNoteAsset, scanOrphanAssets,
 } from '../repository/assets.ts';
+import { filterNotesRetainedAssets } from '../repository/asset-retention.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { Commands } from '../../../../contracts/ipc/generated/L10-notes.ts';
 import { notesLocalRuntime } from './local-runtime.ts';
@@ -80,8 +81,21 @@ export function removeAsset(baseDir: string, relativePath: string): Commands['no
 export function removeAssets(
   baseDir: string,
   paths: readonly string[],
+  conn: SqlExecutor,
 ): Commands['notes_assets_bulk_delete']['result'] {
   try {
+    // Reject the entire selection before a preceding orphan is removed.
+    // The deletion journal still rechecks each file inside its transaction.
+    const candidates = paths.map(path => {
+      const key = assetKeyFromRelativePath(path);
+      if (key === null) throw new AssetError('validation', `资产路径无效: ${path}`);
+      try { return notesLocalRuntime().assetLocalPathFromKey(key); }
+      catch (error) { throw new AssetError('validation', errorMessage(error)); }
+    });
+    const retained = filterNotesRetainedAssets(conn, candidates);
+    if (retained.size) {
+      throw new AssetError('validation', `已取消批量删除，仍有 ${retained.size} 个附件被笔记、回收站或历史版本引用。`);
+    }
     let deleted = 0;
     for (const path of paths) {
       if (deleteJournaled(baseDir, path, 'bulk')) deleted += 1;

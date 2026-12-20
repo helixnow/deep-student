@@ -1,12 +1,13 @@
 import { statSync } from 'node:fs';
-import { resolve, join } from 'node:path';
+import { join } from 'node:path';
 import * as lance from '@lancedb/lancedb';
 import { Bool, DataType, Field, FixedSizeList, Float32, Float64, Int32, Int64, Schema, Utf8 } from 'apache-arrow';
-import type { VectorColumn, VectorConnection, VectorRow, VectorService, VectorTable, VectorValue } from './api.ts';
+import type { VectorColumn, VectorConnection, VectorRow, VectorTable, VectorValue } from './api.ts';
 
 function schema(columns: readonly VectorColumn[]): Schema {
   return new Schema(columns.map(column => {
-    const type = column.type === 'vector' ? new FixedSizeList(column.dimension!, new Field('item', new Float32(), false))
+    // Lance persists the list child as nullable. Match it on reopen without changing the column's nullability.
+    const type = column.type === 'vector' ? new FixedSizeList(column.dimension!, new Field('item', new Float32(), true))
       : ({ utf8: new Utf8(), float32: new Float32(), float64: new Float64(), int32: new Int32(), int64: new Int64(), bool: new Bool() })[column.type];
     return new Field(column.name, type, column.nullable);
   }));
@@ -87,34 +88,21 @@ function tableAdapter(table: lance.Table): VectorTable {
   };
 }
 
-export function createVectorService(): VectorService & { dispose(): void } {
-  const connections = new Map<string, Promise<VectorConnection>>();
-  const live = new Set<lance.Connection>();
+export async function openConnection(location: string, onClose: () => void): Promise<VectorConnection> {
+  const connection = await lance.connect(location);
   return {
-    async connect(path) {
-      const location = resolve(path);
-      let pending = connections.get(location);
-      if (pending === undefined) {
-        pending = lance.connect(location).then(connection => {
-          live.add(connection);
-          return {
-            tableNames: () => connection.tableNames(),
-            openTable: async name => tableAdapter(await connection.openTable(name)),
-            createTableWithSchema: async (name: string, columns: readonly VectorColumn[]) => tableAdapter(await connection.createEmptyTable(name, schema(columns), {
-              storageOptions: { new_table_data_storage_version: '2.0' },
-            })),
-            dropTable: name => connection.dropTable(name),
-            hasTableDirectory(name) {
-              try { return statSync(join(location, `${name}.lance`)).isDirectory(); }
-              catch (error) { return false; } // Rust Path::is_dir returns false on IO errors.
-            },
-            close() { connection.close(); live.delete(connection); connections.delete(location); },
-          } satisfies VectorConnection;
-        }).catch((error: unknown) => { connections.delete(location); throw error; });
-        connections.set(location, pending);
-      }
-      return pending;
+    tableNames: () => connection.tableNames(),
+    openTable: async name => tableAdapter(await connection.openTable(name)),
+    createTableWithSchema: async (name: string, columns: readonly VectorColumn[]) => tableAdapter(await connection.createEmptyTable(name, schema(columns), {
+      // Concurrent first imports can all observe a missing table. Reuse only a matching schema.
+      existOk: true,
+      storageOptions: { new_table_data_storage_version: '2.0' },
+    })),
+    dropTable: name => connection.dropTable(name),
+    hasTableDirectory(name) {
+      try { return statSync(join(location, `${name}.lance`)).isDirectory(); }
+      catch (error) { return false; } // Rust Path::is_dir returns false on IO errors.
     },
-    dispose() { for (const connection of live) connection.close(); live.clear(); connections.clear(); },
+    close() { connection.close(); onClose(); },
   };
 }

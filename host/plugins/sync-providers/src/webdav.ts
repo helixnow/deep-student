@@ -8,7 +8,7 @@
 import { sha256Hasher, sha256Hex } from './hashing.ts';
 import { decodeUtf8Lossy } from '../../../platform/util/portable.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
-import { createDirAll, openFile, randomTempName, renameOver, statFile } from './fsutil.ts';
+import { canReuseCompleteDownload, createDirAll, openFile, randomTempName, renameOver, statFile } from './fsutil.ts';
 import type { FileInfo, ListOutcome, UploadProgressCallback, DownloadProgressCallback, WebDavConfig } from '../api.ts';
 import { concatBytes, utf8Encode } from './bytes.ts';
 import { CloudStorageError, ioError } from './errors.ts';
@@ -16,10 +16,9 @@ import { fs } from './local-fs.ts';
 import { defaultLogSink } from './logging.ts';
 import { chronoAutoSiZ } from './time.ts';
 import { BODY_STALL_TIMEOUT_MS, CONTROL_PLANE_HEADER_TIMEOUT_MS, HEADER_TIMEOUT_MS, send, type HttpResponse } from './http.ts';
-import { calculateFileHash } from './resume.ts';
 import { BoundedMemoryBody, CloudStorageBase, MEMORY_GET_DEFAULT_BUDGET_BYTES, MEMORY_GET_STALL_SECS, assertSyncNotCancelled, cancellableSleep, ensureDeclaredLenWithinBudget, ensureMemoryGetMatchesDeclaredLen, reportStatus, syncCancelSignal } from './traits.ts';
-import { documentDescendants } from './xml.ts';
-import { CLOUD_RATE_LIMITED_CODE, isCloudRateLimited } from './mod.ts';
+import { documentDescendants, type XmlElement } from './xml.ts';
+import { CLOUD_RATE_LIMITED_CODE } from './mod.ts';
 import {
   MAX_RETRY_WAIT_MS, WEBDAV_CONSECUTIVE_503_TRIP_THRESHOLD, WEBDAV_CONTROL_PLANE_MAX_BODY_BYTES, WEBDAV_MAX_503_PER_SYNC,
   WEBDAV_RETRY_BUDGET_MS, backoffDelayMs, canonicalReasonOf, cappedRetryAfter, decodePath, findHref, findLastModified, findNumber,
@@ -37,19 +36,81 @@ export const MAX_ERROR_BODY_BYTES = 16 * 1024;
 export const ERROR_BODY_READ_TIMEOUT_MS = 3_000;
 export const RATE_WINDOW_MS = 30 * 60_000;
 const MAX_RETRIES = 3;
-const PROPFIND_BODY = '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>';
+const PROPFIND_BODY = '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getlastmodified/><d:getcontentlength/><d:getetag/></d:prop></d:propfind>';
 
 const providerRequestWindows = new Map<string, number[]>();
 
+function davResponses(xml: string): XmlElement[] {
+  const responses = [...documentDescendants(parseDocument(xml))]
+    .filter(node => node.isElement('response', 'DAV:'));
+  if (!responses.length) {
+    throw new CloudStorageError('Network', 'WebDAV PROPFIND 响应缺少 DAV:response，无法确认列表完整性');
+  }
+  return responses;
+}
+
+function davStatus(element: XmlElement): number | null {
+  for (const child of element.children) {
+    if (child.kind !== 'element' || !child.isElement('status', 'DAV:')) continue;
+    const match = /^HTTP\/\d+(?:\.\d+)?\s+([1-5]\d\d)(?:\s|$)/i.exec(child.text()?.trim() ?? '');
+    if (!match) throw new CloudStorageError('Network', 'WebDAV PROPFIND 响应中的资源状态无效');
+    return Number(match[1]);
+  }
+  return null;
+}
+
+/** Only a single strong tag can identify a revision. WsgiDAV returns an
+ * unquoted DAV:getetag property even though its HTTP ETag is quoted. */
+function strongDavEtag(value: string | null): string | undefined {
+  const tag = value?.trim();
+  if (!tag || /^w\//i.test(tag)) return undefined;
+  if (/^"[\x21\x23-\x7e]*"$/.test(tag)) return tag;
+  return /^[a-zA-Z0-9._+:/=-]+$/.test(tag) ? `"${tag}"` : undefined;
+}
+
+function findStrongDavEtag(response: XmlElement): string | undefined {
+  for (const propstat of response.children) {
+    if (propstat.kind !== 'element' || !propstat.isElement('propstat', 'DAV:')) continue;
+    const status = davStatus(propstat);
+    if (status === null || status < 200 || status >= 300) continue;
+    for (const property of propstat.descendants()) {
+      if (property.isElement('getetag', 'DAV:')) return strongDavEtag(property.text());
+    }
+  }
+  return undefined;
+}
+
+/** A 207 envelope can contain a denied resource. A missing optional property
+ * (for example a collection's content length) can coexist with readable ones. */
+function resourceExists(response: XmlElement): boolean {
+  const status = davStatus(response);
+  if (status === 404) return false;
+  if (status !== null && (status < 200 || status >= 300)) {
+    throw new CloudStorageError('Network', `WebDAV PROPFIND 资源不可读（HTTP ${status}）`);
+  }
+  let propertyStatus: number | null = null;
+  for (const child of response.children) {
+    if (child.kind !== 'element' || !child.isElement('propstat', 'DAV:')) continue;
+    const code = davStatus(child);
+    if (code !== null && code >= 200 && code < 300) return true;
+    propertyStatus ??= code;
+  }
+  if (propertyStatus !== null) {
+    throw new CloudStorageError('Network', `WebDAV PROPFIND 未返回可读属性（HTTP ${propertyStatus}）`);
+  }
+  if (status === null) throw new CloudStorageError('Network', 'WebDAV PROPFIND 缺少可确认的资源状态');
+  return true;
+}
+
 /** Opened on the first read, so an attempt that never connects leaves no descriptor behind. */
-function fileUploadStream(localPath: string, onChunk: (length: number) => void): ReadableStream<Uint8Array> {
+function fileUploadStream(localPath: string, onChunk: (chunk: Uint8Array) => void): ReadableStream<Uint8Array> {
   let source: AsyncIterator<Uint8Array> | null = null;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       source ??= fs.readChunks(localPath, 64 * 1024)[Symbol.asyncIterator]();
       const next = await source.next();
       if (next.done) { controller.close(); return; }
-      onChunk(next.value.byteLength);
+      onChunk(next.value);
       controller.enqueue(next.value);
     },
     async cancel() { await source?.return?.(); },
@@ -344,6 +405,12 @@ export class WebDavStorage extends CloudStorageBase {
         res.discard();
         continue;
       }
+      if (res.status === 412 && attempt > 0 && method === 'PUT' && (headers['if-match'] || headers['if-none-match'])) {
+        // The original request may have committed before its response was
+        // lost. A precondition failure on retry cannot prove it never landed.
+        res.discard();
+        throw new CloudStorageError('Network', 'WebDAV 条件写入重试返回 412，首次写入结果不确定，请刷新备份历史核实');
+      }
       this.recordHealthyResponse(res.status);
       return res;
     }
@@ -479,8 +546,9 @@ export class WebDavStorage extends CloudStorageBase {
     return new CloudStorageError('Network', `WebDAV 同步目录不存在且无法创建：MKCOL 返回 ${mkcolStatus} ${canonicalReasonOf(mkcolStatus)}，PROPFIND 返回 404`);
   }
 
-  /** webdav.rs:910. */
-  extractRelativeKey(href: string, prefix: string): string {
+  /** The requested root itself has an empty relative path. A response for
+   * another root must remain distinguishable from that valid empty path. */
+  private relativeHref(href: string): string | null {
     let rawPath: string;
     try { rawPath = new URL(href).pathname; }
     catch { rawPath = href.split(/[?#]/)[0] ?? href; }
@@ -495,9 +563,14 @@ export class WebDavStorage extends CloudStorageBase {
     else if (hrefPath === rootPath || hrefPath === `${rootPath}/`) relative = '';
     else {
       const prefixWithSlash = `${rootPath}/`;
-      relative = hrefPath.startsWith(prefixWithSlash) ? hrefPath.slice(prefixWithSlash.length) : '';
+      if (!hrefPath.startsWith(prefixWithSlash)) return null;
+      relative = hrefPath.slice(prefixWithSlash.length);
     }
+    return relative;
+  }
 
+  extractRelativeKey(href: string, prefix: string): string {
+    const relative = this.relativeHref(href);
     if (!relative) return '';
     if (!prefix) return relative;
     const normalized = prefix.replace(/^\/+|\/+$/g, '');
@@ -507,36 +580,14 @@ export class WebDavStorage extends CloudStorageBase {
 
   /** webdav.rs:832: flat listing used by `stat`. */
   parsePropfindResponse(xml: string, prefix: string): FileInfo[] {
-    const root = parseDocument(xml);
-    const responses = [...documentDescendants(root)].filter(node => node.isElement('response', 'DAV:'));
-    if (!responses.length) {
-      throw new CloudStorageError('Network', 'WebDAV PROPFIND 响应缺少 DAV:response，无法确认列表完整性');
-    }
-    const files: FileInfo[] = [];
-    for (const response of responses) {
-      const href = findHref(response);
-      if (href === null) throw new CloudStorageError('Network', 'WebDAV PROPFIND 的 DAV:response 缺少有效 href');
-      const isCollection = [...response.descendants()].some(node => node.isElement('collection', 'DAV:'));
-      if (isCollection || href.endsWith('/')) continue;
-      const key = this.extractRelativeKey(href, prefix);
-      if (!key) continue;
-      files.push({
-        key,
-        size: findNumber(response, 'getcontentlength'),
-        lastModified: chronoAutoSiZ(findLastModified(response)),
-      });
-    }
+    const { files } = this.parsePropfindEntries(xml, prefix, '');
     files.sort((a, b) => Date.parse(b.lastModified) - Date.parse(a.lastModified));
     return files;
   }
 
   /** webdav.rs:968. */
   parsePropfindEntries(xml: string, prefix: string, requestDir: string): { files: FileInfo[]; subdirs: string[]; responseCount: number } {
-    const root = parseDocument(xml);
-    const responses = [...documentDescendants(root)].filter(node => node.isElement('response', 'DAV:'));
-    if (!responses.length) {
-      throw new CloudStorageError('Network', 'WebDAV PROPFIND 响应缺少 DAV:response，无法确认列表完整性');
-    }
+    const responses = davResponses(xml);
     const files: FileInfo[] = [];
     const subdirs: string[] = [];
     const requestDirNormalized = requestDir.replace(/^\/+|\/+$/g, '');
@@ -545,57 +596,55 @@ export class WebDavStorage extends CloudStorageBase {
     for (const response of responses) {
       const href = findHref(response);
       if (href === null) throw new CloudStorageError('Network', 'WebDAV PROPFIND 的 DAV:response 缺少有效 href');
+      const relative = this.relativeHref(href);
+      if (relative === null || (requestDirNormalized && relative !== requestDirNormalized
+          && !relative.startsWith(`${requestDirNormalized}/`))) {
+        throw new CloudStorageError('Network', 'WebDAV PROPFIND 返回了请求目录以外的路径，无法确认列表完整性');
+      }
+      if (!resourceExists(response)) continue;
+      if (prefixNormalized && relative !== prefixNormalized && !relative.startsWith(`${prefixNormalized}/`)) continue;
       const isCollection = [...response.descendants()].some(node => node.isElement('collection', 'DAV:'));
       if (isCollection || href.endsWith('/')) {
-        const dirPath = this.extractRelativeKey(href, '').replace(/^\/+|\/+$/g, '');
+        const dirPath = relative.replace(/^\/+|\/+$/g, '');
         if (dirPath === requestDirNormalized || !dirPath) continue;
-        if (prefixNormalized && !dirPath.startsWith(prefixNormalized)) continue;
         subdirs.push(dirPath);
         continue;
       }
-      const key = this.extractRelativeKey(href, prefix);
-      if (!key) continue;
+      if (!relative) continue;
+      const etag = findStrongDavEtag(response);
       files.push({
-        key,
+        key: relative,
         size: findNumber(response, 'getcontentlength'),
         lastModified: chronoAutoSiZ(findLastModified(response)),
+        ...(etag === undefined ? {} : { etag }),
       });
     }
     return { files, subdirs, responseCount: responses.length };
   }
 
-  async checkConnection(): Promise<void> {
-    const mkcolFailure = await this.ensureDirectoryTracked(this.root);
+  async checkConnection(mode?: 'read-only'): Promise<void> {
+    const mkcolFailure = mode === 'read-only' ? null : await this.ensureDirectoryTracked(this.root);
     if (mkcolFailure === 502 || mkcolFailure === 503 || mkcolFailure === 504) {
       throw new CloudStorageError('Network', `WebDAV 服务暂不可用（HTTP ${mkcolFailure} ${canonicalReasonOf(mkcolFailure)}），请稍后重试`);
     }
     const rootPath = this.root ? `${this.root}/` : '';
     const url = this.buildPathUrl(rootPath);
-    try {
-      const xml = await this.propfindWithRetry(url, '0', 'check_connection');
-      if (xml !== null) return;
-      if (mkcolFailure === null) return;
-      throw WebDavStorage.rootUnavailableError(mkcolFailure);
-    } catch (error) {
-      if (syncCancelSignal()?.aborted) throw error;
-      if (error instanceof CloudStorageError && isCloudRateLimited(error.message)) throw error;
-      if (
-        error instanceof CloudStorageError
-        && /(?:HTTP\s*(?:401|403|500|502|503|504)\b|已重试\s*\d+\s*次)/i.test(error.message)
-      ) {
-        throw error;
+    // A successful GET can be a login page. Sync requires an actual WebDAV
+    // collection, so the probe must confirm its path and resource status.
+    const xml = await this.propfindWithRetry(url, '0', 'check_connection');
+    if (xml !== null) {
+      const root = davResponses(xml).find(response => {
+        const href = findHref(response);
+        return href !== null && this.relativeHref(href) === '';
+      });
+      if (!root) throw new CloudStorageError('Network', 'WebDAV 未返回所选同步目录，请检查服务地址和目录');
+      if (resourceExists(root)) {
+        if (findHref(root)?.endsWith('/') || [...root.descendants()].some(node => node.isElement('collection', 'DAV:'))) return;
+        throw new CloudStorageError('Network', '所选 WebDAV 路径不是目录');
       }
-      // Rare partial implementations reject PROPFIND; fall back to GET on the root.
-      const res = await this.request('GET', '', null);
-      try {
-        if (res.status >= 200 && res.status < 300) return;
-        if (res.status === 404) {
-          if (mkcolFailure === null) return;
-          throw WebDavStorage.rootUnavailableError(mkcolFailure);
-        }
-        throw error;
-      } finally { res.discard(); }
     }
+    if (mkcolFailure !== null) throw WebDavStorage.rootUnavailableError(mkcolFailure);
+    if (mode === 'read-only') throw new CloudStorageError('NotFound', 'WebDAV 同步目录不存在或无法读取');
   }
 
   override async putFile(key: string, localPath: string, progress?: UploadProgressCallback | null): Promise<string> {
@@ -616,7 +665,6 @@ export class WebDavStorage extends CloudStorageBase {
     try { fileSize = (await statFile(localPath)).size; }
     catch (error) { throw new CloudStorageError('FileSystem', `读取文件元信息失败: ${ioError(error)}`); }
     progress?.(0, fileSize);
-    const checksum = await calculateFileHash(localPath);
 
     const url = this.buildUrl(key);
     const operation = `WebDAV 上传 ${key}`;
@@ -640,6 +688,9 @@ export class WebDavStorage extends CloudStorageBase {
 
       this.assertCircuitHealthy(operation);
       let uploaded = 0;
+      // Each attempt reopens the file. The manifest must describe the bytes
+      // from the successful attempt even when a local export was replaced.
+      const hasher = sha256Hasher();
       await this.acquireRequestSlot();
       const attemptStartedAt = performance.now();
       let res: HttpResponse;
@@ -648,8 +699,9 @@ export class WebDavStorage extends CloudStorageBase {
           method: 'PUT',
           url,
           headers: { authorization: this.authHeader(), 'content-length': String(fileSize) },
-          bodyFactory: () => fileUploadStream(localPath, (length) => {
-            uploaded += length;
+          bodyFactory: () => fileUploadStream(localPath, (chunk) => {
+            hasher.update(chunk);
+            uploaded += chunk.byteLength;
             if (uploaded > reportedMax) { reportedMax = uploaded; progress?.(uploaded, fileSize); }
           }),
           bodyLength: fileSize,
@@ -670,9 +722,12 @@ export class WebDavStorage extends CloudStorageBase {
       if (res.status >= 200 && res.status < 300) {
         this.recordHealthyResponse(res.status);
         res.discard();
+        if (uploaded !== fileSize) {
+          throw new CloudStorageError('Validation', 'WebDAV 上传字节数与原文件大小不一致，请重试');
+        }
         progress?.(fileSize, fileSize);
         await this.verifyRemoteObjectSize(key, fileSize);
-        return checksum;
+        return hasher.digestHex();
       }
 
       const errorBody = res.status === 429 || res.status === 503 ? await WebDavStorage.readErrorBody(res) : '';
@@ -746,11 +801,9 @@ export class WebDavStorage extends CloudStorageBase {
     const info = await this.stat(key);
     if (info === null) throw new CloudStorageError('NotFound', '云端文件不存在');
     const totalSize = info.size;
-    if (resumeFrom > totalSize) {
-      throw new CloudStorageError('Validation', `本地断点（${resumeFrom} 字节）大于云端对象（${totalSize} 字节），断点无效，请删除断点文件后整包重新下载`);
-    }
+    const complete = await canReuseCompleteDownload(dest, resumeFrom, totalSize);
     progress?.(resumeFrom, totalSize);
-    if (resumeFrom === totalSize) return resumeFrom;
+    if (complete) return resumeFrom;
 
     const url = this.buildUrl(key);
     this.assertCircuitHealthy(`WebDAV 续传下载 ${key}`);
@@ -865,15 +918,32 @@ export class WebDavStorage extends CloudStorageBase {
   }
 
   async put(key: string, data: Uint8Array): Promise<void> {
+    await this.putObject(key, data);
+  }
+
+  // Some proxies ignore these headers. Leave supportsConditionalPut() false:
+  // verifiedPublish probes each header on its own staging object first.
+  override putIfAbsent(key: string, data: Uint8Array): Promise<boolean> {
+    return this.putObject(key, data, { 'if-none-match': '*' });
+  }
+
+  async putIfMatch(key: string, data: Uint8Array, etag: string): Promise<boolean> {
+    const revision = strongDavEtag(etag);
+    if (!revision) throw new CloudStorageError('Validation', 'WebDAV 条件写入需要有效的强 ETag');
+    return this.putObject(key, data, { 'if-match': revision });
+  }
+
+  private async putObject(key: string, data: Uint8Array, condition?: Record<string, string>): Promise<boolean> {
     await this.ensureDirectory(this.root);
     const slash = key.lastIndexOf('/');
     if (slash >= 0) {
       const parentPath = key.slice(0, slash);
       if (parentPath) await this.ensureDirectory(this.remotePath(parentPath));
     }
-    const res = await this.request('PUT', key, data);
+    const res = await this.requestWithPath('PUT', this.remotePath(key), data, condition);
     try {
-      if (res.status >= 200 && res.status < 300) return;
+      if (res.status >= 200 && res.status < 300) return true;
+      if (condition && res.status === 412) return false;
       throw new CloudStorageError('Network', `WebDAV 上传失败: ${res.status} ${res.statusText}`);
     } finally { res.discard(); }
   }
@@ -981,6 +1051,10 @@ export class WebDavStorage extends CloudStorageBase {
     const url = this.buildUrl(key);
     const xml = await this.propfindWithRetry(url, '0', key);
     if (xml === null) return null;
-    return this.parsePropfindResponse(xml, '')[0] ?? null;
+    const files = this.parsePropfindResponse(xml, '');
+    if (files.some(file => file.key !== key.replace(/^\/+/, ''))) {
+      throw new CloudStorageError('Network', 'WebDAV PROPFIND 返回的文件路径与请求不一致，请检查同步目录');
+    }
+    return files[0] ?? null;
   }
 }

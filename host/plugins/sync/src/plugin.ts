@@ -19,7 +19,7 @@ import { Hlc } from './hlc.ts';
 import { countRecordConflicts, discardAll, discardOne } from './local-commands.ts';
 import { getPendingBreakdown, getSyncStatus } from './status.ts';
 import { sqliteTableExists } from '../repository/conflicts.ts';
-import { listSyncSnapshotBatches, purgeResolvedConflicts } from './history-commands.ts';
+import { listRestoredSyncRecords, listSyncSnapshotBatches, purgeResolvedConflicts } from './history-commands.ts';
 import { listQuarantine, listRecordConflicts, resolveConflicts } from './list-commands.ts';
 import { getRecordConflictLocalData } from './sync/conflict-coordinator.ts';
 import { cancelActiveSync, runUntilCallerOrPluginStops, runUntilPluginStops } from './cancellation.ts';
@@ -30,7 +30,7 @@ import type { SyncContext } from './dependencies.ts';
 import { createNoteHistoryHooks } from '../repository/note-history.ts';
 import { setDefaultNoteHistory } from '../repository/apply.ts';
 import { setDefaultProfileMerger } from './field-merge.ts';
-import { mergeProfileJsonForSync } from '../../memory/api.ts';
+import { isAutomaticProfileHistory, mergeProfileJsonForSync } from '../../memory/api.ts';
 import {
   applyDownloadedChanges,
   applyDownloadedChangesForceExactWithHooks,
@@ -67,6 +67,7 @@ import { detectChangeLogGaps } from './change-availability.ts';
 import { detectSyncConflicts } from './detect-conflicts.ts';
 import { createLocalPurgeReset } from './purge-reset.ts';
 import { assertNotInMaintenance } from './cloud-runtime.ts';
+import { previewMissingRecords } from './missing-records.ts';
 import { LAST_SYNC_AT_SETTING_KEY, runSync, runSyncWithProgress } from './run-sync.ts';
 import { markBlobDeletedCommand, markAssetDeletedCommand } from './tombstone-commands.ts';
 import { listUnsyncedItemsCommand } from './unsynced-command.ts';
@@ -97,10 +98,20 @@ function sanitizePairingCloudCredentials(raw: unknown): CloudStorageCredentials 
   };
 }
 
-async function readPairingCloudCredentialsJson(ctx: SyncContext): Promise<string | null> {
+function pairingCredentialsForProvider(raw: unknown, provider: unknown): CloudStorageCredentials {
+  const { webdavPassword, ftpPassword, s3SecretAccessKey, encryptionPassword } = sanitizePairingCloudCredentials(raw);
+  return {
+    ...(provider === 'webdav' && webdavPassword ? { webdavPassword } : {}),
+    ...(provider === 's3' && s3SecretAccessKey ? { s3SecretAccessKey } : {}),
+    ...(provider === 'ftp' && ftpPassword ? { ftpPassword } : {}),
+    ...(encryptionPassword ? { encryptionPassword } : {}),
+  };
+}
+
+async function readPairingCloudCredentialsJson(ctx: SyncContext, provider?: string): Promise<string | null> {
   const creds = await ctx.secrets.openStore(ctx.app.dataDir).getCloudCredentials();
   if (!creds) return null;
-  const sanitized = sanitizePairingCloudCredentials(creds);
+  const sanitized = provider === undefined ? sanitizePairingCloudCredentials(creds) : pairingCredentialsForProvider(creds, provider);
   return Object.keys(sanitized).length > 0 ? JSON.stringify(sanitized) : null;
 }
 
@@ -108,7 +119,7 @@ async function savePairingCloudCredentials(ctx: SyncContext, raw: unknown): Prom
   const sanitized = sanitizePairingCloudCredentials(raw);
   const store = ctx.secrets.openStore(ctx.app.dataDir);
   if (Object.keys(sanitized).length > 0) {
-    await store.saveCloudCredentials(sanitized);
+    await store.saveCloudCredentials(sanitized, { advanceGeneration: true });
   } else {
     await store.deleteCloudCredentials();
   }
@@ -270,6 +281,7 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       'data_governance_discard_all_quarantine',
       'data_governance_get_sync_status',
       'data_governance_get_pending_breakdown',
+      'data_governance_list_restored_sync_records',
       'data_governance_list_sync_snapshot_batches',
       'data_governance_purge_resolved_conflicts',
       'data_governance_list_quarantine',
@@ -291,6 +303,7 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       'data_governance_mark_blob_deleted',
       'data_governance_mark_asset_deleted',
       'data_governance_list_unsynced_items',
+      'data_governance_preview_missing_records',
       'data_governance_create_pairing_code',
       'data_governance_apply_pairing_code',
       'data_governance_pairing_get_cloud_credentials',
@@ -303,37 +316,32 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
     : ['storage', 'paths', 'notes', 'backup', 'syncProvider', 'secrets', 'vfsDatabase', 'syncSupport', 'nativeCompression', 'vfsRepo', 'mastery'],
   apply(context) {
     const ctx = context as SyncContext;
+    const cloudService = () => ctx.reflect.get('cloudConfig', false) as Context['cloudConfig'] | undefined;
     const pairingSettings = (): PairingSettings => {
       const settings = ctx.reflect.get('settings') as SettingsStore | undefined;
       if (!settings) throw new Error('Settings service unavailable');
       return {
         get: key => settings.get(key),
-        save: async (key, value) => {
-          if (key === 'cloud_storage.config.safe_v1') {
-            const cloudConfig = ctx.reflect.get('cloudConfig', false) as
-              | { save?: (config: unknown) => Promise<unknown> }
-              | undefined;
-            if (typeof cloudConfig?.save === 'function') {
-              await cloudConfig.save(JSON.parse(value));
-              return;
-            }
-          }
-          settings.save(key, value);
+        save: (key, value) => settings.save(key, value),
+        publishCloud: async (raw, credentials) => {
+          const cloud = cloudService();
+          if (!cloud?.publish) throw new Error('云配置服务不可用，无法导入配对配置');
+          const config = JSON.parse(raw);
+          await cloud.publish({
+            config,
+            credentials: pairingCredentialsForProvider(credentials, config?.provider),
+            encryptionPasswordIsPreexisting: true,
+          }, 'pairing');
         },
         listByPrefix: prefix => settings.listByPrefix(prefix),
         getSecret: async key => {
           if (key === 'cloud_storage_credentials') {
-            return readPairingCloudCredentialsJson(ctx);
+            const raw = settings.get('cloud_storage.config.safe_v1');
+            return raw ? readPairingCloudCredentialsJson(ctx, JSON.parse(raw)?.provider ?? '') : null;
           }
           return settings.getSecret(key);
         },
-        saveSecret: async (key, value) => {
-          if (key === 'cloud_storage_credentials') {
-            await savePairingCloudCredentials(ctx, value);
-            return;
-          }
-          return settings.saveSecret(key, value);
-        },
+        saveSecret: (key, value) => settings.saveSecret(key, value),
       };
     };
     setLocalRuntime(options.localRuntime?.(ctx) ?? null);
@@ -346,7 +354,7 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
     ));
     // hooks.rs SYNC_FIELD_MERGER: the app root installs memory's learner-profile merger.
     ctx.effect(() => {
-      setDefaultProfileMerger({ mergeProfileJsonForSync });
+      setDefaultProfileMerger({ mergeProfileJsonForSync, isAutomaticProfileHistory });
       return () => setDefaultProfileMerger(null);
     });
     // Effects are disposed after the kernel stops waiting for in-flight commands; cancel any sync still running then.
@@ -357,15 +365,23 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       workspaceCoordinator: (ctx.reflect.get('agentWorkspace') as LocalSyncCommandPorts['workspaceCoordinator'] | undefined) ?? null,
     });
     const service: SyncService = {
-      createPairingCode: args => createPairingCode(pairingSettings(), args),
+      createPairingCode: args => {
+        const cloud = args.includeCloudConfig === false ? undefined : cloudService();
+        const create = () => createPairingCode(pairingSettings(), args);
+        return cloud?.readPublished ? cloud.readPublished(create) : create();
+      },
       applyPairingCode: args => applyPairingCode(pairingSettings(), args),
       runSync: (direction, config, strategy, signal) => runUntilCallerOrPluginStops(signal, disposed.signal,
         run => runSync(ctx, localSyncPorts(), direction, config ?? null, strategy ?? null, run, options.platforms?.includes('mobile'))),
-      runSyncWithProgress: (direction, config, strategy, signal) => runUntilCallerOrPluginStops(signal, disposed.signal,
-        run => runSyncWithProgress(ctx, localSyncPorts(), direction, config ?? null, strategy ?? null, run, options.platforms?.includes('mobile'))),
+      runSyncWithProgress: (direction, config, strategy, signal, previewId) => runUntilCallerOrPluginStops(signal, disposed.signal,
+        run => runSyncWithProgress(ctx, localSyncPorts(), direction, config ?? null, strategy ?? null, run, options.platforms?.includes('mobile'), previewId)),
       markBlobDeleted: (config, hash, path, size) => markBlobDeletedCommand(ctx, syncGovernance(ctx).syncCommandPorts().limiter, ctx.syncSupport.tombstones, config, hash, path, size),
       markAssetDeleted: (config, key, size) => markAssetDeletedCommand(ctx, syncGovernance(ctx).syncCommandPorts().limiter, ctx.syncSupport.tombstones, config, key, size),
-      listUnsyncedItems: config => listUnsyncedItemsCommand(ctx, ctx.syncSupport.tombstones, config),
+      listUnsyncedItems: config => {
+        const mobile = options.platforms?.includes('mobile') ?? false;
+        const { tombstones, workspaceCoordinator } = localSyncPorts();
+        return listUnsyncedItemsCommand(ctx, tombstones, config, mobile, mobile && !workspaceCoordinator ? undefined : tombstones);
+      },
       resetDefaultAfterLocalPurge: () => purgeReset.resetDefaultAfterLocalPurge(),
       importSyncData: (path, strategy) => importSyncDataCommand(ctx, path, strategy ?? null),
       resolveRecordConflict: args => resolveRecordConflictCommand(ctx, args),
@@ -374,6 +390,7 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
         ctx.storage, changes, strategy, await ctx.paths.deviceId(), {
           recomputeAllStatesWithConn: db => ctx.mastery.recomputeAllStatesWithConn(db),
           syncAllLearnerProfiles: () => ctx.mastery.syncAllLearnerProfiles(),
+          refreshMissingSubjects: () => ctx.mastery.refreshMissingSubjects?.() ?? 0,
         }, ctx.logger('sync'), applyOptions,
       ),
       prepareDeleteVersionsForCleanup,
@@ -425,8 +442,8 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
         ctx.logger('sync').info(`[data_governance] 开始解决冲突，策略: ${strategy}`);
         assertNotInMaintenance(ctx);
       }),
-      retryQuarantine: (databaseName, quarantineId) => retryQuarantine(ctx.storage, ctx.paths, databaseName, quarantineId),
-      retryAllQuarantine: () => retryAllQuarantine(ctx.storage, ctx.paths),
+      retryQuarantine: (databaseName, quarantineId) => retryQuarantine(ctx.storage, ctx.paths, databaseName, quarantineId, ctx.mastery),
+      retryAllQuarantine: () => retryAllQuarantine(ctx.storage, ctx.paths, ctx.mastery),
       exportSyncData: outputPath => exportSyncData(ctx.storage, ctx.paths, outputPath, ctx.logger('sync')),
       cancelSync: () => {
         const cancelled = cancelActiveSync();
@@ -478,8 +495,13 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
     type RunArgs = { direction: string; cloudConfig?: CloudStorageConfig | null; strategy?: string | null };
     ctx.commands.register<RunArgs>('data_governance_run_sync', ({ direction, cloudConfig, strategy }, call) =>
       runUntilPluginStops(call.signal, disposed.signal, signal => service.runSync(direction, cloudConfig, strategy, signal)));
-    ctx.commands.register<RunArgs>('data_governance_run_sync_with_progress', ({ direction, cloudConfig, strategy }, call) =>
-      runUntilPluginStops(call.signal, disposed.signal, signal => service.runSyncWithProgress(direction, cloudConfig, strategy, signal)));
+    ctx.commands.register<RunArgs & { previewId?: string | null }>('data_governance_run_sync_with_progress',
+      ({ direction, cloudConfig, strategy, previewId }, call) =>
+        runUntilPluginStops(call.signal, disposed.signal, signal =>
+          service.runSyncWithProgress(direction, cloudConfig, strategy, signal, previewId)));
+    ctx.commands.register<{ cloudConfig: CloudStorageConfig }>('data_governance_preview_missing_records',
+      ({ cloudConfig }, call) => runUntilPluginStops(call.signal, disposed.signal, signal =>
+        previewMissingRecords(ctx, cloudConfig, signal)));
     ctx.commands.register<{ cloudConfig: CloudStorageConfig; hash: string; relativePath?: string | null; size?: number | null }>(
       'data_governance_mark_blob_deleted', ({ cloudConfig, hash, relativePath, size }) => service.markBlobDeleted(cloudConfig, hash, relativePath ?? null, size == null ? null : BigInt(size)));
     ctx.commands.register<{ cloudConfig: CloudStorageConfig; key: string; size?: number | null }>(
@@ -547,7 +569,9 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
     });
     ctx.commands.register<Record<string, never>, string | null>('data_governance_pairing_get_cloud_credentials', async () => {
       try {
-        return await readPairingCloudCredentialsJson(ctx);
+        const read = () => readPairingCloudCredentialsJson(ctx);
+        const cloud = cloudService();
+        return await (cloud?.readPublished ? cloud.readPublished(read) : read());
       } catch (error) {
         throw new CommandError(error instanceof Error ? error.message : String(error));
       }
@@ -556,10 +580,12 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       'data_governance_pairing_save_cloud_credentials',
       async ({ credentials }) => {
         try {
-          await savePairingCloudCredentials(ctx, credentials ?? null);
+          const write = () => savePairingCloudCredentials(ctx, credentials ?? null);
+          const cloud = cloudService();
+          await (cloud?.mutateCredentials ? cloud.mutateCredentials(write) : write());
           return true;
         } catch (error) {
-          throw new CommandError(error instanceof Error ? error.message : String(error));
+          throw toPairingCommandError(error);
         }
       },
     );
@@ -567,6 +593,8 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       'data_governance_get_conflict_previews',
       ({ limit, offset }) => getConflictPreviews(ctx, limit, offset),
     );
+    ctx.commands.register<import('../api.ts').DataGovernanceListRestoredSyncRecordsCommandArgs, import('../api.ts').RestoredSyncRecord[]>(
+      'data_governance_list_restored_sync_records', args => listRestoredSyncRecords(ctx.storage, args));
     ctx.commands.register<{ limit?: number | null }, SyncSnapshotBatchRow[]>('data_governance_list_sync_snapshot_batches',
       ({ limit }) => service.listSyncSnapshotBatches(limit));
     ctx.commands.register<{ olderThanDays?: number | null }, number>('data_governance_purge_resolved_conflicts',
@@ -575,7 +603,7 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       ({ limit, offset }) => service.listQuarantine(limit, offset));
     ctx.commands.register<{ limit?: number | null; offset?: number | null }, RecordConflictRow[]>('data_governance_list_record_conflicts',
       ({ limit, offset }) => service.listRecordConflicts(limit, offset));
-    ctx.commands.register<{ databaseName: string; tableName: string; recordId: string }, { data_json: string | null }>(
+    ctx.commands.register<{ databaseName: string; tableName: string; recordId: string }, ReturnType<typeof getRecordConflictLocalData>>(
       'data_governance_get_record_conflict_local_data',
       ({ databaseName, tableName, recordId }) => getRecordConflictLocalData(ctx.storage, databaseName, tableName, recordId),
     );

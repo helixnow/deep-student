@@ -13,6 +13,7 @@
  *    when deleting the sole body row, deleting a full table, or encountering 0-column tables.
  */
 
+import i18next from 'i18next';
 import type { Node as ProseNode, Schema } from '@milkdown/prose/model';
 import {
   NodeSelection,
@@ -34,7 +35,34 @@ import './tableEnhancements.css';
 
 export { escapeTableMathLatex, escapeUnescapedPipesInTableMath };
 
-export const TABLE_ENHANCEMENTS_PLUGIN_KEY = new PluginKey('DS_TABLE_ENHANCEMENTS');
+// A table block may be drawn by a Milkdown NodeView which reuses <table> even
+// for a whole-document paste. Keep the document's own ID when present. In
+// legacy notes map the first interior position through edits, never saving
+// a synthetic identifier or changing the Markdown.
+interface TableBlock {
+  pos: number;
+  blockId: string | null;
+  owner: object;
+}
+
+function readTableBlocks(doc: ProseNode, previous: TableBlock[] = [], tr?: Transaction): TableBlock[] {
+  const surviving = new Map<number, object>();
+  if (tr) {
+    for (const block of previous) {
+      const mapped = tr.mapping.mapResult(block.pos + 1, -1);
+      if (!mapped.deletedAcross) surviving.set(mapped.pos - 1, block.owner);
+    }
+  }
+  const tables: TableBlock[] = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name !== 'table') return !node.isTextblock;
+    tables.push({ pos, blockId: node.attrs.dsBlockId ?? null, owner: surviving.get(pos) ?? {} });
+    return false;
+  });
+  return tables;
+}
+
+export const TABLE_ENHANCEMENTS_PLUGIN_KEY = new PluginKey<TableBlock[]>('DS_TABLE_ENHANCEMENTS');
 
 const STORAGE_KEY_DEFAULT = 'ds:crepe:table-col-widths:v1';
 const MAX_CACHED_TABLES = 80;
@@ -73,6 +101,7 @@ export interface TableEnhancementsOptions {
 
 export interface TableEnhancementsHostOptions extends TableEnhancementsOptions {
   isEditable?: () => boolean;
+  getTableBlocks?: () => TableBlock[] | undefined;
   withDomObserverMuted?: (fn: () => void) => void;
   onCommitColWidths?: (tableIndex: number, widths: ColumnWidthList) => void;
   onSafeDeleteSoleBodyRow?: (tableEl: HTMLTableElement) => boolean;
@@ -172,7 +201,7 @@ export function computeTableSignature(
   const cells = firstRow ? Array.from(firstRow.children) : [];
   const colCount = cells.length;
   const headerFingerprint = cells
-    .map((cell) => (cell.textContent ?? '').trim().replace(/\s+/g, ' ').slice(0, 24))
+    .map((cell) => (cell.textContent ?? '').trim().replace(/\s+/g, ' ').replace(/[\\|]/g, '\\$&'))
     .join('|');
   const nonEmptyHeaders = headerFingerprint.replace(/\|/g, '').length > 0;
   const keyBody = nonEmptyHeaders ? `${colCount}:${headerFingerprint}` : `${colCount}:idx-${tableIndex}`;
@@ -362,10 +391,10 @@ function measureCurrentColumnWidths(
   fallbackPx: number,
 ): number[] {
   return cells.map((cell, idx) => {
+    const rectWidth = cell.offsetWidth || cell.getBoundingClientRect().width;
+    if (rectWidth > 0) return Math.round(rectWidth);
     const cachedVal = cached?.[idx];
     if (typeof cachedVal === 'number' && cachedVal > 0) return cachedVal;
-    const rectWidth = cell.getBoundingClientRect().width || cell.offsetWidth;
-    if (rectWidth > 0) return Math.round(rectWidth);
     return fallbackPx;
   });
 }
@@ -408,6 +437,7 @@ function syncColgroupAndCssVars(
     if (colgroup) colgroup.remove();
     delete tableEl.dataset.dsHasColWidths;
     tableEl.style.removeProperty('--ds-table-total-width');
+    tableEl.style.removeProperty('--ds-table-min-width');
     for (let i = 0; i < Math.max(colCount, 12); i += 1) {
       tableEl.style.removeProperty(`--ds-table-col-${i}-width`);
     }
@@ -445,6 +475,8 @@ function syncColgroupAndCssVars(
 
   tableEl.dataset.dsHasColWidths = 'true';
   tableEl.style.setProperty('--ds-table-total-width', `${totalPx}px`);
+  // Only automatic columns should absorb extra space in a wide editor.
+  tableEl.style.setProperty('--ds-table-min-width', widths.every(w => w != null) ? '0' : '100%');
 }
 
 const railToTableMap = new WeakMap<HTMLElement, HTMLTableElement>();
@@ -472,6 +504,8 @@ function syncResizeRailHandles(
   cells: readonly HTMLElement[],
   measuredWidths: readonly number[],
   editable: boolean,
+  minPx = DEFAULT_MIN_COL_WIDTH,
+  maxPx = DEFAULT_MAX_COL_WIDTH,
 ): HTMLElement | null {
   const shell = resolveRailContainer(tableEl, hostRoot);
   let rail = tableToRailMap.get(tableEl) ?? null;
@@ -506,7 +540,7 @@ function syncResizeRailHandles(
     grip.className = COL_RESIZER_CLASS;
     grip.setAttribute('role', 'separator');
     grip.setAttribute('aria-orientation', 'vertical');
-    grip.setAttribute('tabindex', '-1');
+    grip.tabIndex = 0;
     rail.appendChild(grip);
   }
 
@@ -516,9 +550,20 @@ function syncResizeRailHandles(
   for (let i = 0; i < cells.length; i += 1) {
     const grip = rail.children[i] as HTMLDivElement;
     grip.dataset.colIndex = String(i);
-    grip.setAttribute('aria-label', `Column ${i + 1} width handle`);
-
     const cellRect = cells[i]!.getBoundingClientRect();
+    const width = clampWidth(measuredWidths[i] ?? cellRect.width, minPx, maxPx);
+    const column = i + 1;
+    grip.setAttribute('aria-label', i18next.t('notes:editor.table.column_width', {
+      column, defaultValue: '第 {{column}} 列宽度',
+    }) || `第 ${column} 列宽度`);
+    grip.setAttribute('aria-valuemin', String(minPx));
+    grip.setAttribute('aria-valuemax', String(maxPx));
+    grip.setAttribute('aria-valuenow', String(width));
+    grip.setAttribute('aria-valuetext', i18next.t('notes:editor.table.width_pixels', {
+      width, defaultValue: '{{width}} 像素',
+    }) || `${width} 像素`);
+    grip.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
+
     let edgeLeft: number;
     if (cellRect.width > 0 && shellRect.width > 0) {
       edgeLeft = cellRect.right - shellRect.left + shell.scrollLeft;
@@ -554,6 +599,9 @@ export function attachTableEnhancementsHost(
   let activePointerDrag = false;
   let suppressCompatMouseUntil = 0;
   const trackedTables = new Set<HTMLTableElement>();
+  const tableKeys = new WeakMap<HTMLTableElement, string | null>();
+  const tableBlocks = new WeakMap<HTMLTableElement, TableBlock>();
+  const localWidths = new WeakMap<HTMLTableElement, ColumnWidthList | null>();
 
   const withObserverMuted = (fn: () => void): void => {
     if (isSyncing) return;
@@ -572,10 +620,15 @@ export function attachTableEnhancementsHost(
 
   const lookupCachedWidths = (
     tableEl: HTMLTableElement,
-    tableIndex: number,
+    _tableIndex: number,
     cells: readonly HTMLElement[],
   ): ColumnWidthList | null => {
-    const sig = computeTableSignature(tableEl, tableIndex, scopeId);
+    const sig = tableKeys.get(tableEl);
+    if (!sig) {
+      const widths = localWidths.get(tableEl);
+      if (widths !== undefined) return widths && sanitizeWidthList(widths, cells.length, minPx, maxPx);
+      return readWidthsFromDomOrAttrs(cells, minPx, maxPx);
+    }
     const inMem = memoryWidthCache.get(sig);
     if (inMem) {
       return sanitizeWidthList(inMem, cells.length, minPx, maxPx);
@@ -589,7 +642,21 @@ export function attachTableEnhancementsHost(
     return readWidthsFromDomOrAttrs(cells, minPx, maxPx);
   };
 
+  // Container changes can move column edges without a document transaction.
+  // Update only the overlay here, never reapply cached widths during a drag.
+  const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(entries => {
+    withObserverMuted(() => {
+      for (const { target } of entries) {
+        if (!(target instanceof HTMLTableElement) || !trackedTables.has(target)) continue;
+        const cells = readHeaderCells(target);
+        const measured = measureCurrentColumnWidths(cells, localWidths.get(target) ?? null, fallbackPx);
+        syncResizeRailHandles(target, hostRoot, cells, measured, isEditable(), minPx, maxPx);
+      }
+    });
+  });
+
   const syncTableAt = (tableEl: HTMLTableElement, tableIndex: number): void => {
+    if (!trackedTables.has(tableEl)) resizeObserver?.observe(tableEl);
     trackedTables.add(tableEl);
     const cells = readHeaderCells(tableEl);
     if (cells.length === 0) {
@@ -599,15 +666,68 @@ export function attachTableEnhancementsHost(
     }
 
     const widths = lookupCachedWidths(tableEl, tableIndex, cells);
+    if (widths && tableKeys.get(tableEl)) localWidths.set(tableEl, widths);
     syncColgroupAndCssVars(tableEl, cells.length, widths, fallbackPx);
     const measured = measureCurrentColumnWidths(cells, widths, fallbackPx);
-    syncResizeRailHandles(tableEl, hostRoot, cells, measured, isEditable());
+    syncResizeRailHandles(tableEl, hostRoot, cells, measured, isEditable(), minPx, maxPx);
   };
 
   const syncNow = (): void => {
     withObserverMuted(() => {
       const tables = collectContentTables(hostRoot);
+      // Never infer identity from document order. If two tables share a fallback
+      // key, keep each width on its DOM node even after one table is removed.
+      const counts = new Map<string, number>();
+      const blocks = options.getTableBlocks?.();
+      const owners = new Set(blocks?.map(block => block.owner));
+      const keys = tables.map((table, index) => {
+        const blockId = blocks?.[index]?.blockId ?? table.dataset.dsBlockId;
+        const key = blockId ? `${scopeId}::block:${blockId}` : computeTableSignature(table, 0, scopeId);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        return key;
+      });
+      // Once the last matching table leaves a live document, its headers no
+      // longer identify a table. Closing the editor still preserves widths.
+      for (const previous of trackedTables) {
+        const block = tableBlocks.get(previous);
+        const replaced = block ? !owners.has(block.owner) : !hostRoot.contains(previous);
+        if (!replaced && hostRoot.contains(previous)) continue;
+        trackedTables.delete(previous);
+        resizeObserver?.unobserve(previous);
+        if (!hostRoot.contains(previous)) {
+          tableToRailMap.get(previous)?.remove();
+          tableToRailMap.delete(previous);
+        }
+        const key = tableKeys.get(previous);
+        if (key && !block?.blockId && !previous.dataset.dsBlockId && (replaced || !counts.has(key))
+          && (memoryWidthCache.has(key) || readPersistedCacheMap(storageKey)[key])) {
+          writePersistedCacheMap(storageKey, key, null);
+        }
+        tableKeys.delete(previous);
+        tableBlocks.delete(previous);
+        localWidths.delete(previous);
+      }
+      // 一旦同一键指向多张表，旧宽度即失去归属。仅保留节点自己的列宽，
+      // 否则移走原表并重开笔记后，剩下的表会再次匹配旧缓存。
       tables.forEach((tableEl, idx) => {
+        const key = keys[idx]!;
+        const unique = counts.get(key) === 1;
+        const previous = tableKeys.get(tableEl);
+        const block = blocks?.[idx];
+        if (block) tableBlocks.set(tableEl, block);
+        // Renaming a header in place does not replace the table. Transfer the
+        // width only while both old and new unlabelled keys are unambiguous.
+        if (previous && previous !== key && !block?.blockId && !tableEl.dataset.dsBlockId) {
+          const widths = localWidths.get(tableEl);
+          if (widths && !counts.has(previous)) {
+            writePersistedCacheMap(storageKey, previous, null);
+            if (unique) writePersistedCacheMap(storageKey, key, widths);
+          }
+        }
+        if (!unique && previous !== null && (memoryWidthCache.has(key) || readPersistedCacheMap(storageKey)[key])) {
+          writePersistedCacheMap(storageKey, key, null);
+        }
+        tableKeys.set(tableEl, unique && previous !== null ? key : null);
         syncTableAt(tableEl, idx);
       });
     });
@@ -622,13 +742,14 @@ export function attachTableEnhancementsHost(
     const normalized = nextWidths
       ? sanitizeWidthList(nextWidths, cells.length, minPx, maxPx)
       : null;
-    const sig = computeTableSignature(tableEl, tableIndex, scopeId);
-    writePersistedCacheMap(storageKey, sig, normalized);
+    const sig = tableKeys.get(tableEl);
+    localWidths.set(tableEl, normalized);
+    if (sig) writePersistedCacheMap(storageKey, sig, normalized);
 
     withObserverMuted(() => {
       syncColgroupAndCssVars(tableEl, cells.length, normalized, fallbackPx);
       const measured = measureCurrentColumnWidths(cells, normalized, fallbackPx);
-      syncResizeRailHandles(tableEl, hostRoot, cells, measured, isEditable());
+      syncResizeRailHandles(tableEl, hostRoot, cells, measured, isEditable(), minPx, maxPx);
     });
 
     options.onCommitColWidths?.(
@@ -694,7 +815,7 @@ export function attachTableEnhancementsHost(
       withObserverMuted(() => {
         syncColgroupAndCssVars(tableEl, cells.length, workingWidths, fallbackPx);
         const liveMeasured = measureCurrentColumnWidths(cells, workingWidths, fallbackPx);
-        syncResizeRailHandles(tableEl, hostRoot, cells, liveMeasured, true);
+        syncResizeRailHandles(tableEl, hostRoot, cells, liveMeasured, true, minPx, maxPx);
       });
     };
 
@@ -911,9 +1032,15 @@ export function attachTableEnhancementsHost(
 
   const onKeyDownCapture = (event: KeyboardEvent): void => {
     if (!isEditable() || isComposingKeyEvent(event)) return;
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     if (!(event.target instanceof HTMLElement)) return;
     if (!event.target.classList.contains(COL_RESIZER_CLASS)) return;
+    // Keep browser Tab navigation on the grips without invoking the editor's
+    // indentation or table-cell navigation commands.
+    if (event.key === 'Tab') {
+      event.stopPropagation();
+      return;
+    }
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
 
     const rail = event.target.closest<HTMLElement>(`.${RESIZE_RAIL_CLASS}`);
     const tableEl = (rail && railToTableMap.get(rail)) ?? findDirectTableInShell(event.target.closest(`.${SCROLL_SHELL_CLASS}`));
@@ -934,8 +1061,10 @@ export function attachTableEnhancementsHost(
       ? [...existing]
       : Array.from({ length: cells.length }, () => null);
     const delta = event.key === 'ArrowRight' ? KEYBOARD_RESIZE_STEP_PX : -KEYBOARD_RESIZE_STEP_PX;
-    next[colIndex] = clampWidth((measured[colIndex] ?? fallbackPx) + delta, minPx, maxPx);
+    next[colIndex] = event.key === 'Home' ? minPx : event.key === 'End' ? maxPx
+      : clampWidth((measured[colIndex] ?? fallbackPx) + delta, minPx, maxPx);
     commitColumnWidths(tableEl, tableIndex, cells, next);
+    event.target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   };
 
   observer = new MutationObserver((mutations) => {
@@ -964,6 +1093,7 @@ export function attachTableEnhancementsHost(
   hostRoot.addEventListener('mousedown', onMouseDownCapture, true);
   hostRoot.addEventListener('dblclick', onDblClickCapture, true);
   hostRoot.addEventListener('keydown', onKeyDownCapture, true);
+  i18next.on?.('languageChanged', syncNow);
 
   syncNow();
 
@@ -976,10 +1106,12 @@ export function attachTableEnhancementsHost(
     destroy: (cleanupDom = true) => {
       activeDragCleanup?.();
       observer?.disconnect();
+      resizeObserver?.disconnect();
       hostRoot.removeEventListener('pointerdown', onPointerDownCapture, true);
       hostRoot.removeEventListener('mousedown', onMouseDownCapture, true);
       hostRoot.removeEventListener('dblclick', onDblClickCapture, true);
       hostRoot.removeEventListener('keydown', onKeyDownCapture, true);
+      i18next.off?.('languageChanged', syncNow);
       if (cleanupDom) {
         trackedTables.forEach((tableEl) => {
           findDirectColgroup(tableEl)?.remove();
@@ -1068,8 +1200,12 @@ export function createTableEnhancementsProsePlugin(
   const protectMathPipes = options.protectMathPipesInCells ?? true;
   const syncColwidthAttr = options.syncProseColwidthAttr ?? true;
 
-  return new Plugin({
+  return new Plugin<TableBlock[]>({
     key: TABLE_ENHANCEMENTS_PLUGIN_KEY,
+    state: {
+      init: (_, state) => readTableBlocks(state.doc),
+      apply: (tr, tables) => tr.docChanged ? readTableBlocks(tr.doc, tables, tr) : tables,
+    },
     props: {
       handleKeyDown(view, event) {
         return handleSafeTableDeleteKey(view, event);
@@ -1147,6 +1283,7 @@ export function createTableEnhancementsProsePlugin(
       const controller = attachTableEnhancementsHost(hostRoot, {
         ...options,
         isEditable: () => editorView.editable,
+        getTableBlocks: () => TABLE_ENHANCEMENTS_PLUGIN_KEY.getState(editorView.state),
         withDomObserverMuted: (fn) => {
           proseDomObserver?.stop?.();
           try {

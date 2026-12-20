@@ -20,6 +20,8 @@ export type {
   NoteHistoryPage, NoteRevision, NoteRevisionSummary, StableBlock,
 };
 
+export { documentAssetRefs, extractAssetRefs, type NoteAssetRef } from './src/asset-references.ts';
+
 /** Read-side note props diagnostics shared with L13's VFS API. */
 export { isOperatorSearchableKey, malformedPropsTotal, parsePropsCell, snippet };
 
@@ -52,7 +54,7 @@ export interface NoteRepository {
   getNoteWithContent(id: string, conn?: SqlExecutor): [VfsNote, string] | null;
   createNote(params: CreateNoteParams, conn?: SqlExecutor): VfsNote;
   createNoteInFolder(params: CreateNoteParams, folderId: string | null, conn?: SqlExecutor, noteId?: string): VfsNote;
-  updateNote(id: string, params: UpdateNoteParams, conn?: SqlExecutor): VfsNote;
+  updateNote(id: string, params: UpdateNoteParams, conn?: SqlExecutor, source?: 'mastery'): VfsNote;
   updateNoteMetadata(id: string, params: NoteMetadataUpdate, conn?: SqlExecutor): VfsNote;
   listNotes(search: string | null, limit: number, offset: number, conn?: SqlExecutor): VfsNote[];
   listNotesByFolder(folderId: string | null, limit: number, offset: number, conn?: SqlExecutor): VfsNote[];
@@ -103,6 +105,8 @@ export type ExactNoteHistoryPage = Omit<NoteHistoryPage, 'next_cursor'> & {
 };
 
 export interface NoteRevisionRepository {
+  /** Relative notes_assets/... paths still used by documents, history or transfer undo. */
+  retainedAssetPaths(conn: SqlExecutor): ReadonlySet<string>;
   snapshot(conn: SqlExecutor, id: string, source: string): string;
   get(conn: SqlExecutor, id: string, versionId: string): NoteRevision;
   list(conn: SqlExecutor, id: string, cursor: NoteHistorySequence | null, limit: number): ExactNoteHistoryPage;

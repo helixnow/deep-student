@@ -58,6 +58,19 @@ export interface CloudStorageCredentialStatus {
   encryptionPasswordConfigured: boolean;
 }
 
+/** Only the public configuration participates in deciding how to resume an interrupted publication. */
+export interface CloudPublication {
+  previousConfig: string | null;
+  /** null is a confirmed removal of both the public address and stored credentials. */
+  nextConfig: string | null;
+}
+
+export interface StagedCloudCredentials {
+  generation: bigint;
+  credentials: CloudStorageCredentials;
+  publication?: CloudPublication;
+}
+
 // ------------------------------------------------------------------ SecureStore
 
 export interface SecureStore {
@@ -80,7 +93,7 @@ export interface SecureStore {
   setKeystoreProtection(enabled: boolean): Promise<void>;
 
   // 云存储凭据（active / staged / generation pointer 三条记录）
-  saveCloudCredentials(credentials: CloudStorageCredentials): Promise<void>;
+  saveCloudCredentials(credentials: CloudStorageCredentials, options?: { advanceGeneration: boolean }): Promise<void>;
   getCloudCredentials(): Promise<CloudStorageCredentials | null>;
   /** 合并非空字段；`encryptionPasswordIsPreexisting` 缺省 false（新设口令走长度/弱口令门）。 */
   updateCloudCredentials(
@@ -92,7 +105,9 @@ export interface SecureStore {
   deleteCloudCredentials(): Promise<void>;
   /** u64；缺 pointer = 0n。 */
   cloudCredentialsActiveGeneration(): Promise<bigint>;
-  writeStagedCloudCredentials(update: CloudStorageCredentials, encryptionPasswordIsPreexisting: boolean): Promise<bigint>;
+  getStagedCloudCredentialsRecord(): Promise<StagedCloudCredentials | null>;
+  writeStagedCloudCredentials(update: CloudStorageCredentials, encryptionPasswordIsPreexisting: boolean,
+    options?: { replace?: boolean; publication?: CloudPublication }): Promise<bigint>;
   commitStagedCloudCredentials(expectedGeneration: bigint): Promise<void>;
   abortStagedCloudCredentials(expectedGeneration: bigint): Promise<void>;
   deleteCloudCredentialsTransactional(): Promise<void>;

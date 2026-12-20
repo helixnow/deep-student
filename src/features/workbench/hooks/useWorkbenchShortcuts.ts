@@ -68,6 +68,7 @@ import {
   WORKBENCH_TOGGLE_APPS_PANEL_EVENT,
   type GlobalPaletteHandledKeyboardEvent,
 } from '@/command-palette';
+import { isPaletteShortcutBlocked } from '@/command-palette/registry/shortcutUtils';
 
 export interface UseWorkbenchShortcutsOptions {
   /** workbench 桌面是否激活；false 时不监听任何按键 */
@@ -484,11 +485,14 @@ export function useWorkbenchShortcuts(options?: UseWorkbenchShortcutsOptions): v
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (shortcutManager.isRecording()) {
+        cancelHold();
+        return;
+      }
       const paletteEvent = e as GlobalPaletteHandledKeyboardEvent;
       if (
         !e.defaultPrevented &&
         !paletteEvent.__dsCommandPaletteHandled &&
-        !shortcutManager.isRecording() &&
         (e.metaKey || e.ctrlKey) &&
         !e.altKey &&
         !e.shiftKey &&
@@ -501,7 +505,7 @@ export function useWorkbenchShortcuts(options?: UseWorkbenchShortcutsOptions): v
           Boolean(
             target.closest('.milkdown, .ProseMirror, .crepe-editor-wrapper, [data-rich-editor]'),
           );
-        if (!isInRichEditor) {
+        if (!isInRichEditor && !isPaletteShortcutBlocked(e)) {
           cancelHold();
           paletteEvent.__dsCommandPaletteHandled = true;
           e.preventDefault();

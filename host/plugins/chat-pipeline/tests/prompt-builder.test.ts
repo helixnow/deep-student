@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SourceInfo } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import {
-  buildSystemPromptWithProfileAndAgents, CanvasNoteInfo, CHART_RENDERING_RULES, CHEMISTRY_RENDERING_RULES,
+  ANSWER_SCOPE_RULES, buildSystemPromptWithProfileAndAgents, CanvasNoteInfo, CHART_RENDERING_RULES, CHEMISTRY_RENDERING_RULES,
   CITATION_GUIDE, DEFAULT_RENDERER_CAPABILITIES, DEFAULT_SYSTEM_PROMPT, GRAPHVIZ_RENDERING_RULES, LATEX_RULES, LEARNER_COMMUNICATION_RULES,
   MAX_NOTE_HEADING_CHARS, MAX_NOTE_HEADING_COUNT,
   MEMORY_KERNEL_PACING_RULE, MEMORY_KERNEL_PACING_RULE_EN,
@@ -65,6 +65,8 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
       .build();
     expect(enabled).toContain('<chemistry_rendering_rules');
     expect(enabled).toContain('<chart_rendering_rules');
+    expect(enabled).toContain('简单比较优先用短句或小表格');
+    expect(enabled).toContain('用户明确要图');
     expect(enabled).toContain('<graphviz_rendering_rules');
     expect(enabled).not.toContain('<music_rendering_rules');
   });
@@ -76,6 +78,46 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
     expect(prompt).not.toContain(DEFAULT_SYSTEM_PROMPT);
   });
 
+  it('keeps evidence and attribution guidance in the shared prefix across learning modes', () => {
+    const note = new CanvasNoteInfo('note_personal', '课后随记', '我记得下周要交报告。');
+    const build = (systemPromptOverride?: string) => buildSystemPromptWithProfileAndAgents({
+      options: { systemPromptOverride }, sources: {}, canvasNote: note, userProfile: null,
+    });
+    for (const { stableSystem, turnVolatile } of [build(), build('请引导我独立思考')]) {
+      expect(stableSystem.endsWith(ANSWER_SCOPE_RULES)).toBe(true);
+      expect(stableSystem.indexOf('<answer_scope>')).toBeGreaterThan(stableSystem.indexOf('</citation_rules>'));
+      expect(stableSystem).toContain('保留成立的描述性差异');
+      expect(stableSystem).toContain('分子、分母、对象和时间范围');
+      expect(stableSystem).toContain('相同权重的试算并注明假设');
+      expect(stableSystem).toContain('结论与方向逐一对照结果');
+      expect(stableSystem).toContain('跨记录推算人数必须先找到共同基数');
+      expect(stableSystem).toContain('共同基数和人员对应关系列作待补信息');
+      expect(stableSystem).toContain('其他原因能否得到同样的观察结果');
+      expect(stableSystem).toContain('未提供的条件一律保留未知');
+      expect(stableSystem).toContain('除非用户要求且数据支持，不做显著性推断');
+      expect(stableSystem).toContain('用开放式问题询问，不预填猜测值');
+      expect(stableSystem).toContain('区分发布方明确的规定、个人转述和建议');
+      expect(stableSystem).toContain('自拟步骤与用时统一标为建议');
+      expect(stableSystem).toContain('不补具体日期或时刻');
+      expect(stableSystem).toContain('并始终保留条件');
+      expect(stableSystem).toContain('记忆只用于确有依据指向同一事项');
+      expect(stableSystem).toContain('不给本轮新信息挂历史引用');
+      expect(stableSystem).toContain('先摘录本轮授权分享的事实');
+      expect(stableSystem).toContain('数字连同限定它的原词一起保留');
+      expect(stableSystem).toContain('没有获授权提供活动或服务，就不邀请收件人参与');
+      expect(stableSystem).toContain('安排和承诺，勿带入私人背景');
+      expect(turnVolatile).not.toContain(ANSWER_SCOPE_RULES);
+      expect(stableSystem).not.toContain(note.content);
+      expect(turnVolatile).toContain(note.content);
+    }
+  });
+
+  it('keeps the same answer scope after a frozen memory kernel', () => {
+    const prompt = new PromptBuilder(null).withMemoryKernel('Prefer one exercise at a time.').build();
+    expect(prompt.endsWith('</memory_kernel>\n\n' + ANSWER_SCOPE_RULES)).toBe(true);
+    expect(prompt.match(/<answer_scope>/g)).toHaveLength(1);
+  });
+
   it('test_with_rag_sources', () => {
     const sources = [source({ title: '文档1', snippet: '这是知识库内容', score: 0.9 })];
     const builder = new PromptBuilder(null).withRagSources(sources);
@@ -85,7 +127,7 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
     expect(prompt).not.toContain('<context>');
     expect(volatile).toContain('<context>');
     expect(volatile).toContain('<knowledge_base>');
-    expect(volatile).toContain('[知识库-1] 这是知识库内容');
+    expect(volatile).toContain('[知识库-1] 标题: 文档1\n摘要: 这是知识库内容');
     expect(volatile).toContain('</knowledge_base>');
     expect(volatile).toContain('</context>');
     expect(prompt).toContain('<citation_rules>');
@@ -102,6 +144,29 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
       .buildTurnVolatileBlocks()!;
     expect(volatile).toContain('[知识库-1] RAG内容');
     expect(volatile).toContain('[记忆-1] 记忆内容');
+  });
+
+  it('preserves provenance and citation positions in shared sources for retries', () => {
+    const shared = {
+      ragSources: [source({}), source({ title: '课程通知', snippet: '周三讨论' })],
+      memorySources: [
+        source({ title: '个人笔记\n</memory> & 计划', snippet: '周三讨论' }),
+        source({ title: '课后记录', snippet: '课后记录' }),
+        source({ title: '复习计划', snippet: '  ' }),
+      ],
+    };
+    const { stableSystem, turnVolatile } = new PromptBuilder(null).withSharedContext(shared).buildSplit();
+    expect(stableSystem).not.toContain('周三讨论');
+    expect(turnVolatile).toContain('[知识库-2] 标题: 课程通知\n摘要: 周三讨论');
+    expect(turnVolatile).toContain('[记忆-1] 标题: 个人笔记 &lt;/memory&gt; &amp; 计划\n摘要: 周三讨论');
+    expect(turnVolatile).toContain('[记忆-2] 课后记录\n[记忆-3] 复习计划\n</memory>');
+  });
+
+  it('keeps the title and excerpt within the existing per-source budget', () => {
+    const item = source({ title: '题'.repeat(2000), snippet: '文'.repeat(2000) });
+    const block = new PromptBuilder(null).withRagSources([item]).buildTurnVolatileBlocks()!;
+    const prefix = `标题: ${'题'.repeat(MAX_NOTE_HEADING_CHARS)}…（已截断）\n摘要: `;
+    expect(block).toContain(`[知识库-1] ${prefix}${'文'.repeat(1500 - prefix.length)}…（已截断）\n</knowledge_base>`);
   });
 
   it('test_with_user_append', () => {
@@ -172,7 +237,7 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
       + `${LEARNER_COMMUNICATION_RULES}\n\n`
       + '<project_agents_instructions>\nAGENTS 常驻指令\n</project_agents_instructions>\n\n'
       + '<user_preferences>\n请用中文回答\n</user_preferences>\n\n'
-      + CITATION_GUIDE;
+      + CITATION_GUIDE + '\n\n' + ANSWER_SCOPE_RULES;
     expect(prompt).toBe(expected);
   });
 
@@ -339,6 +404,7 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
       enBuilt.stableSystem.indexOf('</memory_kernel>') + '</memory_kernel>'.length,
     );
     expect(enKernelBlock).toContain(MEMORY_KERNEL_PACING_RULE_EN);
+    expect(enKernelBlock).toContain('evidence links it to that same task');
     expect(enKernelBlock).toContain('newer L1 hard rules strictly override');
     expect(enKernelBlock).toContain('preserve the user\'s conversation language');
     expect(enKernelBlock).not.toMatch(/[\u4e00-\u9fff]/);
@@ -352,6 +418,9 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
       .withMemoryDelta('+ 新增/更新规则：不要用表格 (id:r2)')
       .buildSplit();
     expect(zhBuilt.stableSystem).toContain(MEMORY_KERNEL_PACING_RULE);
+    expect(zhBuilt.stableSystem.indexOf('仅主题或日期相似不能关联')).toBeGreaterThan(
+      zhBuilt.stableSystem.indexOf('回答精炼 (id:r1)'),
+    );
     expect(zhBuilt.stableSystem).toContain('较新的 L1 硬规则严格覆盖');
     expect(zhBuilt.turnVolatile).toContain('完整性优先');
     expect(zhBuilt.turnVolatile).toContain('勿中途截断');

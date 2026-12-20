@@ -24,7 +24,7 @@ import {
   createNotesEditActionHandlers,
   type NotesEditActionLabels,
 } from '../handlers/notesEditActionHandlers';
-import { getNoteAIEditControl } from '@/features/notes/aiEditControlRegistry';
+import { getNoteAIEditControl } from '@/shared/notes/aiEditControlRegistry';
 import { extractNoteEditPayload } from '../utils/extractNoteEditPayload';
 import {
   COPY_INTENT_ACTION_ID,

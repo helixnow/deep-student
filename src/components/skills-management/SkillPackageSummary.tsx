@@ -36,6 +36,8 @@ interface SkillPackageSummaryProps {
   className?: string;
   /** 信任状态变更后回调（例如触发 reloadSkills） */
   onTrustChanged?: () => void;
+  /** 管理列表先展示来源与权限，详情中再由用户显式授信。 */
+  onReview?: () => void;
 }
 
 function sourceLabel(source: SkillPackageSource | undefined, t: (key: string) => string): string {
@@ -114,6 +116,7 @@ export const SkillPackageSummary: React.FC<SkillPackageSummaryProps> = ({
   variant = 'card',
   className,
   onTrustChanged,
+  onReview,
 }) => {
   const { t } = useTranslation(['skills']);
   const [, setTrustTick] = useState(0);
@@ -182,7 +185,7 @@ export const SkillPackageSummary: React.FC<SkillPackageSummaryProps> = ({
 
   if (variant === 'card') {
     return (
-      <div className={cn('flex min-w-0 flex-wrap items-center gap-1', className)}>
+      <div className={cn('flex min-w-0 flex-wrap items-center gap-x-1', className)}>
         {trust === 'untrusted' ? (
           <>
             <Chip
@@ -201,12 +204,13 @@ export const SkillPackageSummary: React.FC<SkillPackageSummaryProps> = ({
                 data-testid={`skill-card-trust-${skill.id}`}
                 onClick={(event) => {
                   event.stopPropagation();
-                  void handleTrustToggle();
+                  if (onReview) onReview();
+                  else void handleTrustToggle();
                 }}
-                title={t('skills:package.trust_effect_trusted')}
-                className={cn('!h-auto !min-h-0 !rounded-full border-primary/40 bg-primary/10 !px-2 !py-0.5 text-2xs font-medium text-primary hover:bg-primary/20', coarseHitClassFor24)}
+                title={onReview ? t('skills:management.filters.review') : t('skills:package.trust_effect_trusted')}
+                className="!border-transparent !bg-transparent !px-1 text-xs font-medium text-primary hover:underline"
               >
-                {t('skills:package.trust_enable')}
+                {onReview ? t('skills:management.filters.review') : t('skills:package.trust_enable')}
               </DsButton>
             )}
           </>

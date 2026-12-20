@@ -113,11 +113,12 @@ export async function getFolder(folderId: string): Promise<Result<VfsFolder>> {
 /**
  * 重命名文件夹
  */
-export async function renameFolder(folderId: string, title: string): Promise<Result<void>> {
+export async function renameFolder(folderId: string, title: string, expectedName?: string): Promise<Result<void>> {
   try {
     await invoke<void>('dstu_folder_rename', {
       folderId,
       title,
+      ...(expectedName !== undefined && { expectedName }),
     });
     // [CACHE-005] 添加缓存失效
     invalidateCacheWithLogging(folderId, 'renameFolder[post]');
@@ -153,6 +154,8 @@ export async function deleteFolder(folderId: string): Promise<Result<void>> {
  * 移动文件夹选项
  */
 export interface MoveFolderOptions {
+  /** 撤销时核对当前父目录。null 表示根目录。 */
+  expectedFolderId?: string | null;
   /** 跳过缓存刷新（批量操作时使用） */
   skipCacheRefresh?: boolean;
 }
@@ -165,6 +168,7 @@ export async function moveFolder(folderId: string, newParentId?: string, options
     await invoke<void>('dstu_folder_move', {
       folderId,
       newParentId: newParentId ?? null,
+      ...(options?.expectedFolderId !== undefined && { expectedLocation: { folderId: options.expectedFolderId } }),
     });
 
     // [CACHE-005] 添加资源缓存失效
@@ -258,10 +262,7 @@ export async function removeItem(itemType: FolderItemType, itemId: string): Prom
 /**
  * 移动内容项选项
  */
-export interface MoveItemOptions {
-  /** 跳过缓存刷新（批量操作时使用） */
-  skipCacheRefresh?: boolean;
-}
+export type MoveItemOptions = MoveFolderOptions;
 
 /**
  * 移动内容到另一文件夹
@@ -277,6 +278,7 @@ export async function moveItem(
       itemType,
       itemId,
       newFolderId: newFolderId ?? null,
+      ...(options?.expectedFolderId !== undefined && { expectedLocation: { folderId: options.expectedFolderId } }),
     });
 
     // [CACHE-005] 添加资源缓存失效（对移动的 item 本身）

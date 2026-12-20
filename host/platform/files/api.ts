@@ -221,6 +221,13 @@ export interface RenameOptions {
   /** 默认 true；false 时目标已存在抛 `AlreadyExists`（先检查后改名，非原子）。 */
   readonly overwrite?: boolean;
   readonly createParents?: boolean;
+  /** The OPFS WebView copy fallback changes the file's physical time.
+   * A new handle can exist before its first atomic write commits. */
+  readonly webViewCopy?: {
+    begin(existing: boolean): void;
+    placeholder(modifiedMs: number): void;
+    committed(modifiedMs: number): void;
+  };
 }
 
 export interface CopyOptions {

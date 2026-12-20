@@ -9,6 +9,7 @@
  * - 重复触发在前端即被拦截，无需等后端报错。
  */
 import { create } from 'zustand';
+import { notifyLearningSync } from '@/events/learningSync';
 import {
   persist,
   type PersistStorage,
@@ -356,8 +357,11 @@ export function ensureSyncProgressListener(): Promise<void> {
   if (!progressListenerPromise) {
     progressListenerPromise = (async () => {
       const { listen } = await import('@tauri-apps/api/event');
-      await listen<SyncProgress>(SYNC_PROGRESS_EVENT, (event) => {
+      await listen<SyncProgress & { outcome?: string }>(SYNC_PROGRESS_EVENT, (event) => {
         useGlobalSyncStore.getState().applyProgress(event.payload);
+        // Another tab may own the operation. Its committed rows are visible
+        // here too, including on a partial transfer or a media warning.
+        if (event.payload.phase === 'completed' || event.payload.outcome === 'partial') notifyLearningSync();
       });
       void useGlobalSyncStore.getState().refreshUnresolvedConflictCount();
     })().catch((error: unknown) => {
@@ -618,7 +622,27 @@ export function createAutoSyncScheduler(
  * 也让测试可以整体 mock 掉这两个模块。
  */
 export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
+  // Capture the switch before any await. Turning it off during a slow
+  // preflight must prevent the pending write, even on a cold start.
+  const auto = useAutoSyncStore.getState();
+  const shouldSkip = () => (auto.enabled && !useAutoSyncStore.getState().enabled)
+    || useGlobalSyncStore.getState().hasUnsavedCloudDraft;
+  if (shouldSkip()) return 'skipped_unconfigured';
   const cloudApi = await import('@/utils/cloudStorageApi');
+
+  // A WebUI client may have been offline while another client restored the
+  // server. Its old local toggle cannot authorize the restored cloud target.
+  if (auto.enabled) {
+    let device: string;
+    try { device = await cloudApi.getDeviceId(); }
+    catch { return 'skipped_unconfigured'; }
+    if (!device || shouldSkip()) return 'skipped_unconfigured';
+    if (auto.enabledForDevice && auto.enabledForDevice !== device) {
+      pauseAutoSyncAfterRestore();
+      return 'skipped_unconfigured';
+    }
+    if (!auto.enabledForDevice) useAutoSyncStore.setState({ enabledForDevice: device });
+  }
 
   const config = await cloudApi.loadStoredCloudStorageConfigWithCredentials();
   if (!config) return 'skipped_unconfigured';
@@ -635,6 +659,7 @@ export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
   } catch {
     return 'skipped_unconfigured';
   }
+  if (shouldSkip()) return 'skipped_unconfigured';
 
   // 与手动入口互斥：占不到全局锁说明有同步在跑，本轮跳过
   if (!useGlobalSyncStore.getState().beginSync('auto-sync')) {
@@ -645,10 +670,13 @@ export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
     // 双向同步含下载路径，同步断层预检必须 fail-close
     const gap = await api.DataGovernanceApi.detectPruneGap(config);
     if (gap.has_gap) return 'failure';
+    // The scheduler can run before the settings page has ever mounted.
+    await useGlobalSyncStore.getState().hydrateSyncStrategy();
+    if (shouldSkip()) return 'skipped_unconfigured';
     const result = await api.runSyncWithProgress(
       'bidirectional',
       config,
-      'keep_latest',
+      useGlobalSyncStore.getState().syncStrategy,
     );
     // 同步结束后刷新持久化冲突计数，确保自动同步产生的冲突不会静默消失
     let refreshedFromBackend = false;
@@ -686,6 +714,7 @@ export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
 interface AutoSyncState {
   /** 自动同步开关（默认关闭；持久化） */
   enabled: boolean;
+  enabledForDevice?: string;
   /** 定时档位（默认 15 分钟；持久化） */
   intervalPreset: AutoSyncIntervalPreset;
   /**
@@ -703,7 +732,7 @@ interface AutoSyncState {
 /** persist 切片：v1 只有 enabled；缺字段必须补默认值，禁止把 Partial 当完整快照。 */
 type AutoSyncPersisted = Pick<
   AutoSyncState,
-  'enabled' | 'intervalPreset' | 'lastOutcome' | 'lastRunAtMs'
+  'enabled' | 'enabledForDevice' | 'intervalPreset' | 'lastOutcome' | 'lastRunAtMs'
 >;
 
 const AUTO_SYNC_OUTCOMES = new Set<AutoSyncOutcome>([
@@ -730,6 +759,8 @@ function migrateAutoSyncPersisted(persisted: unknown): AutoSyncPersisted {
       : null;
   return {
     enabled: p.enabled === true,
+    enabledForDevice: p.enabled === true && typeof p.enabledForDevice === 'string'
+      ? p.enabledForDevice : undefined,
     intervalPreset,
     lastOutcome,
     lastRunAtMs:
@@ -806,7 +837,7 @@ export const useAutoSyncStore = create<AutoSyncState>()(
       lastRunAtMs: null,
       consecutiveFailures: 0,
       setEnabled: (enabled) => {
-        set({ enabled });
+        set(enabled ? { enabled } : { enabled, enabledForDevice: undefined });
         if (enabled) {
           getAutoSyncScheduler().start();
         } else {
@@ -825,6 +856,7 @@ export const useAutoSyncStore = create<AutoSyncState>()(
       storage: createAutoSyncPersistStorage(),
       partialize: (state): AutoSyncPersisted => ({
         enabled: state.enabled,
+        enabledForDevice: state.enabledForDevice,
         intervalPreset: state.intervalPreset,
         lastOutcome: state.lastOutcome,
         lastRunAtMs: state.lastRunAtMs,
@@ -840,6 +872,12 @@ export const useAutoSyncStore = create<AutoSyncState>()(
 
 let schedulerSingleton: AutoSyncScheduler | null = null;
 
+/** Called only once the restore has succeeded and a restart is required. */
+export function pauseAutoSyncAfterRestore(): void {
+  useAutoSyncStore.getState().setEnabled(false);
+  useAutoSyncStore.setState({ lastOutcome: null, lastRunAtMs: null, consecutiveFailures: 0 });
+}
+
 function getAutoSyncScheduler(): AutoSyncScheduler {
   if (!schedulerSingleton) {
     schedulerSingleton = createAutoSyncScheduler({
@@ -850,6 +888,7 @@ function getAutoSyncScheduler(): AutoSyncScheduler {
         ?? AUTO_SYNC_INTERVAL_MS,
       runAutoSync: performAutoSyncOnce,
       onOutcome: (outcome, consecutiveFailures) => {
+        if (!useAutoSyncStore.getState().enabled) return;
         useAutoSyncStore.setState({
           lastOutcome: outcome,
           lastRunAtMs: Date.now(),

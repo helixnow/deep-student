@@ -106,7 +106,7 @@ export function registerFilesAndMediaHandlers(
       getById: id => repos.attachments.getById(conn(), id, { resolveAlias: true }),
       resolveFileId: id => repos.attachments.resolveFileId(conn(), id),
       getContent: id => repos.attachments.getContent(conn(), database.blobsDir(), id),
-      getContentBounded: (id, limit) => repos.attachments.getContentBounded(conn(), database.blobsDir(), id, limit),
+      getContentBounded: (id, limit, hash) => repos.attachments.getContentBounded(conn(), database.blobsDir(), id, limit, hash),
       deleteAttachment: id => repos.attachments.deleteAttachment(conn(), id),
     },
   };
@@ -124,13 +124,14 @@ export function registerFilesAndMediaHandlers(
   ctx.commands.register('vfs_get_or_create_attachment_root_folder', () => attachments.getOrCreateRootFolder(attachmentDeps));
   ctx.commands.register<{ attachmentId: string }>('vfs_get_attachment', ({ attachmentId }) =>
     attachments.get(attachmentDeps, attachmentId));
-  ctx.commands.register<{ attachmentId: string; maxBytes?: number | null }>('vfs_get_attachment_content', async ({ attachmentId, maxBytes }) => {
+  ctx.commands.register<{ attachmentId: string; maxBytes?: number | null; expectedImageHash?: string | null }>(
+    'vfs_get_attachment_content', async ({ attachmentId, maxBytes, expectedImageHash }) => {
     // Question images use the async blob service directly. Other attachment reads use the local view.
     if (!attachmentId.startsWith('img_')) {
       const ready = repos.attachments.readyForRead?.();
       if (ready) await ready;
     }
-    return attachments.content(attachmentDeps, attachmentId, maxBytes ?? null);
+    return attachments.content(attachmentDeps, attachmentId, maxBytes ?? null, expectedImageHash);
   });
   ctx.commands.register<{ attachmentId: string }>('vfs_delete_attachment', (args) => {
     const rec = assertObjectRecord(args, 'args');

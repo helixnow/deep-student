@@ -6,6 +6,7 @@
  * 复习卡面的「▶ mm:ss」跳转按钮使用；复习卡面渲染前再把锚点原文去掉。
  */
 import { dispatchTypedEvent } from '@/events/registry';
+import { parsePdfRefHref } from '@/components/crepe/plugins/pdfRef/protocol';
 import {
   isSemanticAnchorUri,
   parseSemanticAnchor,
@@ -185,9 +186,16 @@ function unwrapSemanticAnchorMarkdownLinks(text: string): string {
   });
 }
 
+/** Library previews and speech use the label, never the encoded PDF quote. */
+export function readablePdfReferences(text: string): string {
+  if (!text.includes('pdfref://')) return text;
+  return text.replace(/\[((?:\\.|[^\]])+)\]\((pdfref:\/\/[^\s)]+)\)/g,
+    (original, label: string, uri: string) => parsePdfRefHref(uri) ? label : original);
+}
+
 /** 去掉文本里的媒体出处锚点，以及它留下的空段落与末尾空行 / <br> */
 export function stripCardMediaSourceRefs(text: string): string {
-  const unwrapped = unwrapSemanticAnchorMarkdownLinks(text);
+  const unwrapped = unwrapSemanticAnchorMarkdownLinks(readablePdfReferences(text));
   if (!HAS_MEDIA_REF_HINT_RE.test(unwrapped)) return unwrapped;
   return unwrapped
     .replace(LABELED_MEDIA_REF_RE, '$1')
@@ -198,10 +206,19 @@ export function stripCardMediaSourceRefs(text: string): string {
 
 /** 复习卡面用：各文本字段去掉媒体出处并将语义反链收拢为干净标签（跳转入口由卡面浮层按钮承载） */
 export function withoutCardMediaSourceRefs(card: ReviewCard): ReviewCard {
+  // Quick cards append the same Source field for export. It has its own
+  // page button on the reverse, so leave just the answer on the card face.
+  const fields = card.extraFields;
+  const footer = fields?._origin_kind === 'pdf-quick-local' && fields._source_anchor && fields.Source
+    ? fields.Source : null;
+  const answer = (value: string) => stripCardMediaSourceRefs(
+    footer && (value === footer || value.endsWith('\n\n' + footer))
+      ? value.slice(0, -footer.length).trimEnd() : value,
+  );
   return {
     ...card,
     front: stripCardMediaSourceRefs(card.front ?? ''),
-    back: stripCardMediaSourceRefs(card.back ?? ''),
+    back: answer(card.back ?? ''),
     text: typeof card.text === 'string' ? stripCardMediaSourceRefs(card.text) : card.text,
     extraFields: card.extraFields
       ? Object.fromEntries(Object.entries(card.extraFields).map(([key, value]) => [
@@ -209,7 +226,7 @@ export function withoutCardMediaSourceRefs(card: ReviewCard): ReviewCard {
         key.startsWith('_') || key === 'AnchorsJson'
           ? value
           : typeof value === 'string'
-            ? stripCardMediaSourceRefs(value)
+            ? (key === 'Back' || key === 'Extra' ? answer(value) : stripCardMediaSourceRefs(value))
             : value,
       ]))
       : card.extraFields,

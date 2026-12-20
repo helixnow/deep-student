@@ -47,6 +47,7 @@ export interface VfsInjectParams {
   sourceType: VfsResourceType;
   /** 资源名称（用于显示） */
   name: string;
+  fileCue?: string;
   /** 元数据 */
   metadata?: Record<string, unknown>;
   /** 资源 hash（可选，如果已知） */
@@ -225,7 +226,9 @@ export function useVfsContextInject(): UseVfsContextInjectReturn {
           isCurrentChatModelMultimodal(),
           fetchLibraryAttachmentProcessing({ mimeType: realMimeType, name, sourceId }),
         ]);
-        const injectModes = buildDefaultInjectModes(mediaType, { multimodal: isMultimodal });
+        const injectModes = buildDefaultInjectModes(mediaType, {
+          multimodal: isMultimodal, readyModes: processingPatch?.processingStatus?.readyModes,
+        });
         const previewUrl = typeof metadata?.previewUrl === 'string' ? metadata.previewUrl : undefined;
 
         const contextRef: ContextRef = {
@@ -236,11 +239,18 @@ export function useVfsContextInject(): UseVfsContextInjectReturn {
           ...(injectModes ? { injectModes } : {}),
         };
 
+        // A note's content revision changes its resourceId. Re-attaching from the
+        // editor should replace this source's pending reference, never a namesake.
+        const previous = sourceType === 'note'
+          ? store.getState().attachments.filter(item => item.sourceId === sourceId && item.resourceId !== contextRef.resourceId)
+          : [];
+        for (const item of previous) store.getState().removeAttachment(item.id);
         store.getState().addContextRef(contextRef);
 
         const attachmentMeta: AttachmentMeta = {
           id: `vfs-${sourceId}-${Date.now()}`,
           name,
+          ...(params.fileCue ? { fileCue: params.fileCue } : {}),
           type: mediaType === 'image' || sourceType === 'image' ? 'image' : 'document',
           mimeType: realMimeType,
           size: typeof metadata?.size === 'number' ? metadata.size : 0,
@@ -250,11 +260,15 @@ export function useVfsContextInject(): UseVfsContextInjectReturn {
           ...(previewUrl ? { previewUrl } : {}),
           ...(injectModes ? { injectModes } : {}),
           ...(processingPatch ?? {}),
+          ...(mediaType === 'pdf' && processingPatch?.status === 'processing'
+            ? { autoSelectPdfMode: true } : {}),
         };
         store.getState().addAttachment(attachmentMeta);
 
         // 新建/复用上下文引用是内部细节，对学习者只说结果
-        showGlobalNotification('success', t('notes:reference.to_chat_success'));
+        showGlobalNotification('success', previous.length
+          ? t('notes:host.replaced_reference')
+          : t('notes:reference.to_chat_success'));
 
         // ★ Bug2 修复：通知 InputBar 打开附件面板，让用户看到已添加的资源
         // 注意：批量注入时由调用方统一派发一次，避免 N 次事件

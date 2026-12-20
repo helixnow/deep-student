@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupMemoryHost, type MemoryHost } from './support.ts';
+import { createNote } from '../repository/vfs.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
 import type { MemoryInspectionView, MemoryProvider } from '../api.ts';
 import { MemoryToolExecutor } from '../src/memory-tool-executor.ts';
@@ -261,7 +262,7 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     service.write('偏好', '自测偏好', '以后每次回答结束后都给我 1 道自测题', 'create');
 
     const snap = providerOf(host).buildSessionSnapshot({ sessionId: 'sess_u13', memoryEnabled: true });
-    expect(snap.renderedKernel).toContain('## 用户已记录的核心记忆与互动偏好（请从第 1 轮起主动结合并严格遵循其中的互动要求）');
+    expect(snap.renderedKernel).toContain('## 历史记录\n尊重用户的长期互动偏好。');
     expect(snap.renderedKernel).toContain('以后每次回答结束后都给我 1 道自测题');
   });
 
@@ -334,6 +335,9 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     }) as { event: string; noteId: string };
     expect(quizWrite.event).toBe('ADD');
 
+    // Archive facts stay available to the user without becoming standing instructions.
+    const pastEvent = service.write('课程', '物理答疑安排', '上次答疑在周四下午举行', 'create');
+
     // Stale and archived notes must stay excluded from the bridge.
     const staleNote = service.write('学习习惯', '旧习惯', '每次都要画三视图', 'create');
     current!.db.run(`UPDATE notes SET tags = '["_stale"]' WHERE id = ?`, [staleNote.noteId]);
@@ -343,7 +347,11 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     const snap = provider.buildSessionSnapshot({ sessionId: 'sess_blank_turn1', memoryEnabled: true });
     expect(snap.renderedKernel).toContain('## 学习者长期画像');
     expect(snap.renderedKernel).toContain('正在复习线性代数期中考试');
-    expect(snap.renderedKernel).toContain('## 用户已记录的核心记忆与互动偏好（请从第 1 轮起主动结合并严格遵循其中的互动要求）');
+    expect(snap.renderedKernel).toContain('核对本轮问题与记录是否指向同一对象、同一事项');
+    expect(snap.renderedKernel).toContain('两项都确认后才使用，否则省略，不据此猜测或给出备选项');
+    expect(snap.renderedKernel).not.toContain('上次答疑在周四下午举行');
+    expect(snap.includedLegacyNoteIds).not.toContain(pastEvent.noteId);
+    expect(service.read(pastEvent.noteId)?.content).toBe('上次答疑在周四下午举行');
     expect(snap.renderedKernel).toContain('我是大二工科生，理解抽象概念时最喜欢生活中的工程类比');
     expect(snap.renderedKernel).toContain('每次讲完概念后请固定给我留 1 道自测小思考题');
     expect(snap.renderedKernel).not.toContain('每次都要画三视图');
@@ -352,6 +360,52 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     expect(snap.includedLegacyNoteIds).toContain(quizWrite.noteId);
     expect(snap.includedLegacyNoteIds).not.toContain(staleNote.noteId);
     expect(snap.includedLegacyNoteIds).not.toContain(archivedNote.noteId);
+  });
+
+  it('keeps deadlines and ordinary study materials out of fresh kernels even without L1/L2', async () => {
+    const event = { folder: '经历/时间节点', title: 'Quiz 截止日期', content: '我的 Quiz 截止周五中午 12:00' };
+    current = await setupMemoryHost({
+      memoryDecision: () => JSON.stringify({ facts: [event], activities: [] }),
+    });
+    const { host } = current;
+    const service = serviceOf(host);
+    const origin = { sessionId: 'earlier', messageId: 'msg_deadline' };
+    expect(await service.extractAndStoreMemory(event.content, '请按时提交。', null, origin)).toBe(1);
+    const [saved] = service.list(event.folder, 1, 0);
+    expect(saved).toMatchObject({ memoryType: 'fact', memoryPurpose: 'memorized', isImportant: false });
+    const chat = service.scoped({ ...origin, spaceId: null, memoryScope: 'global_only' });
+    chat.write('通用', '项目目标', '这次活动的目标是完成报名', 'create');
+    service.write('通用', 'Quiz', '周三下午', 'create');
+    service.writeExplicit('通用', '笔记', '例题里的偏好设置', 'note', 'memorized');
+    service.writeExplicit('课程', '资料', '工程类比练习', 'study', 'supplementary');
+    const provider = providerOf(host);
+    const first = provider.buildSessionSnapshot({ sessionId: 'other', queryHint: '周五前交报告，帮我写句给助教的确认消息。' });
+    expect(first.renderedKernel).toBe('');
+    expect(first.includedLegacyNoteIds).toEqual([]);
+    expect(service.read(saved!.id)?.content).toBe(event.content);
+
+    const pref = chat.write('偏好/个人背景', '专业', '环境工程专业', 'create');
+    const marked = service.writeExplicit('课程', '学习方式', '结合实物演示', 'note', 'internalized');
+    const important = createNote(current.deps, current.db,
+      { title: '阅读', content: '使用大字版教材', tags: ['_important'] }, service.getOrCreateRootFolder());
+    const next = provider.buildSessionSnapshot({ sessionId: 'new' });
+    expect(new Set(next.includedLegacyNoteIds)).toEqual(new Set([pref.noteId, marked.noteId, important.id]));
+    expect(next.renderedKernel).not.toContain(event.content);
+  });
+
+  it('seeds old databases from preference summaries without replaying mixed archives', async () => {
+    const { host, deps, db } = await setup();
+    const root = serviceOf(host).getOrCreateRootFolder();
+    const provider = providerOf(host);
+    createNote(deps, db, { title: '__user_profile__', content: '上次竞赛报名截止周五', tags: ['_system'] }, root);
+    createNote(deps, db, { title: '__cat_经历__', content: '上次答疑在周四', tags: ['_system', '_member:past'] }, root);
+    expect(provider.buildSessionSnapshot({ sessionId: 'legacy' }).renderedKernel).toBe('');
+
+    createNote(deps, db, { title: '__cat_学习偏好__', content: '使用图示', tags: ['_system', '_member:pref'] }, root);
+    const snapshot = provider.buildSessionSnapshot({ sessionId: 'legacy-preferences' });
+    expect(snapshot.renderedKernel).toContain('使用图示');
+    expect(snapshot.renderedKernel).not.toContain('周四');
+    expect(snapshot.includedLegacyNoteIds).toEqual(['pref']);
   });
 
   it('keeps 10 learner profile history versions (including mastery reflux) and supports IPC rollback', async () => {
@@ -552,7 +606,8 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     expect(snap.renderedKernel).toContain('[REQUIRED]');
     expect(snap.renderedKernel).toContain('[subject:biochemistry]');
     expect(snap.renderedKernel).toContain('## Long-Term Learner Profile');
-    expect(snap.renderedKernel).toContain('## Recorded Core Memories & Interaction Preferences');
+    expect(snap.renderedKernel).toContain('## History\nHonor lasting preferences.');
+    expect(snap.renderedKernel).toContain('Reuse facts only if both the subject and the specific issue match this task.');
     expect(snap.renderedKernel).toContain('Precedence:');
     // Zero Chinese leakage inside rendered English kernel or prompt wrapper
     expect(snap.renderedKernel).not.toMatch(/[\u4e00-\u9fff]/);

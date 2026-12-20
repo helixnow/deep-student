@@ -184,6 +184,7 @@ describe('Stage 5 R3-E UI Regressions', () => {
     mockListSnapshots.mockResolvedValue([]);
     mockListQuarantine.mockResolvedValue([]);
     mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'data_governance_list_unsynced_items') return { recordRootState: 'empty', items: [] };
       if (cmd === 'data_governance_get_pending_breakdown') {
         return {
           total_pending_changes: 3,
@@ -349,23 +350,23 @@ describe('Stage 5 R3-E UI Regressions', () => {
     });
     const onRunSync = vi.fn(async () => true);
 
+    mockCloudApi.resolveCloudStorageConfig.mockResolvedValue({ provider: 'webdav', root: 'notes', webdav: { endpoint: 'https://dav.test/root', username: 'u' } } as never);
     render(<DevicePairingSection onRunSync={onRunSync} cloudConfigured={true} />);
-    await waitFor(() => expect(screen.getByRole('button', { name: /生成并立即推送本机最新快照/ })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /先同步再生成配对码/ })).toBeInTheDocument());
 
     const pinInput = screen.getByLabelText('生成 PIN（6 位数字）');
     fireEvent.change(pinInput, { target: { value: '123456' } });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /生成并立即推送本机最新快照/ }));
+      fireEvent.click(screen.getByRole('button', { name: /先同步再生成配对码/ }));
     });
 
+    fireEvent.click(await screen.findByRole('button', { name: '确认同步并生成' }));
     await waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith('save_setting', {
-        key: 'data_governance.pending_full_snapshot_push',
-        value: expect.stringMatching(/^\d+(?:-[a-z0-9-]+)?$/i),
-      });
-      expect(onRunSync).toHaveBeenCalledWith('upload');
-      expect(screen.getByText(/已生成配对码并推送最新快照/)).toBeInTheDocument();
+      expect(mockInvoke).not.toHaveBeenCalledWith('save_setting',
+        expect.objectContaining({ key: 'data_governance.pending_full_snapshot_push' }));
+      expect(onRunSync).toHaveBeenCalledWith('initialize_empty', expect.objectContaining({ root: 'notes' }));
+      expect(screen.getByText(/同步已完成，已生成配对码/)).toBeInTheDocument();
     });
 
     // Switch to B-side receive tab and click apply + pull

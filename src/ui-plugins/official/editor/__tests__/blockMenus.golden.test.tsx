@@ -1,5 +1,6 @@
 /**
- * FE-B9 evidence before `editor.blockMenu` exists: the two block menus as they are today.
+ * FE-B9 baseline for menu structure, row effects and dismissal. Focus is checked against enabled rows:
+ * the pre-W09 snapshot allowed disabled commands and, on mobile, focus left on document.body.
  * - desktop: the block handle menu of the real `CrepeEditor` host (`CrepeEditor.tsx` BLOCK_MENU_ACTIONS and its portal),
  *   for a nested list item and a top-level paragraph: DOM, keyboard, what each row does to the document, how it closes;
  * - mobile: `openCrepeBlockCommandMenu` on a real ProseMirror view with the real pinned SlashProvider, as the slash
@@ -128,7 +129,8 @@ const describeFocus = () => {
 
 const desktopMenu = () => document.querySelector<HTMLElement>('[role="menu"].crepe-block-menu');
 const highlights = () => document.querySelectorAll('[data-block-menu-target-pos]').length;
-const activeCommand = () => desktopMenu()?.querySelector<HTMLElement>('[data-active="true"]')?.dataset.blockCommand ?? null;
+const activeCommand = () => desktopMenu()?.querySelector<HTMLElement>('[data-active="true"]') ?? null;
+const desktopSubmenu = () => document.querySelector<HTMLElement>('.crepe-block-menu[data-app-menu-sub-content][data-state="open"]')!;
 
 async function mountHost() {
   const ref = createRef<CrepeEditorApi>();
@@ -150,10 +152,20 @@ async function mountHost() {
 function desktopDom() {
   const menu = desktopMenu();
   if (!menu) return null;
+  // Compare every real command, in slot order, with the original flat contract.
+  const expanded = Array.from(menu.children).flatMap((item) => {
+    const trigger = item.querySelector<HTMLElement>('[data-block-group]');
+    if (!trigger) return [item];
+    fireEvent.click(trigger);
+    const children = Array.from(desktopSubmenu().querySelectorAll('.crepe-block-menu__label, button[data-block-command]'));
+    expect(children.length).toBeGreaterThan(1);
+    fireEvent.keyDown(desktopSubmenu(), { key: 'ArrowLeft' });
+    return children;
+  });
   return {
     ariaLabel: menu.getAttribute('aria-label'),
     style: menu.getAttribute('style'),
-    children: Array.from(menu.children, (el) => {
+    children: expanded.map((el) => {
       if (el.classList.contains('crepe-block-menu__separator')) return { separator: true };
       if (el.classList.contains('crepe-block-menu__label')) return { label: el.textContent };
       const button = el as HTMLButtonElement;
@@ -166,21 +178,50 @@ function desktopDom() {
   };
 }
 
+/** The DOM (including disabled states) is pinned by the golden. Traverse every enabled command in
+ * both directions and verify actual focus, not only the highlighted command's ID. */
+function expectKeyboardNavigation(menu: HTMLElement, view: ProseView, desktop: boolean) {
+  const enabled = Array.from(menu.querySelectorAll<HTMLElement>(
+    desktop ? '[role="menuitem"]:not(:disabled):not([aria-disabled="true"])' : 'button:enabled',
+  ));
+  expect(enabled.length).toBeGreaterThan(1);
+  const initialSelection = view.state.selection;
+  const move = (key: string, expected: HTMLElement) => {
+    fireEvent.keyDown(document.activeElement!, { key });
+    expect(expected).toHaveFocus();
+    if (desktop) expect(activeCommand()).toBe(expected);
+  };
+  if (desktop) {
+    expect(menu).toHaveFocus();
+    expect(activeCommand()).toBeNull();
+    move('ArrowDown', enabled[0]);
+  } else {
+    expect(enabled[0]).toHaveFocus();
+  }
+  for (const row of enabled.slice(1)) move('ArrowDown', row);
+  move('ArrowDown', enabled[0]);
+  for (const row of [...enabled].reverse()) move('ArrowUp', row);
+  move('End', enabled.at(-1)!);
+  move('Home', enabled[0]);
+  move('ArrowUp', enabled.at(-1)!);
+  if (desktop) {
+    move('d', enabled.at(-1)!);
+    move('x', enabled.at(-1)!);
+  }
+  expect(view.state.selection).toBe(initialSelection);
+  expect(view.state.doc).toBe(original);
+}
+
 async function desktopTarget(at: string) {
   handleAt = at;
   const host = await mountHost();
   host.open();
   const dom = desktopDom()!;
-  const keyboard: Array<{ key: string; active: string | null; open: boolean }> = [];
   cleanup();
   handleAt = at;
   const keyed = await mountHost();
   keyed.open(true);
-  keyboard.push({ key: 'open with Enter on the handle', active: activeCommand(), open: Boolean(desktopMenu()) });
-  for (const key of ['ArrowDown', 'ArrowDown', 'ArrowUp', 'End', 'Home', 'ArrowUp', 'd', 'x']) {
-    fireEvent.keyDown(window, { key });
-    keyboard.push({ key, active: activeCommand(), open: Boolean(desktopMenu()) });
-  }
+  expectKeyboardNavigation(desktopMenu()!, keyed.view, true);
   cleanup();
 
   const rows: Record<string, unknown> = {};
@@ -192,25 +233,37 @@ async function desktopTarget(at: string) {
       selection: TextSelection.create(original, textPos(original, 'target')) })));
     notify.mockClear();
     openRow();
-    fireEvent.click(desktopMenu()!.querySelector(`[data-block-command="${row.command}"]`)!);
+    const selector = `[data-block-command="${row.command}"]`;
+    let button = desktopMenu()!.querySelector(selector);
+    for (const trigger of desktopMenu()!.querySelectorAll('[data-block-group]')) {
+      if (button) break;
+      fireEvent.click(trigger);
+      button = desktopSubmenu().querySelector(selector);
+    }
+    fireEvent.click(button!);
     const closedAtOnce = !desktopMenu();
     await flush();
     rows[row.command!] = { closedAtOnce, highlights: highlights(), doc: shape(rowView.state.doc), notifications: notifications() };
   }
   cleanup();
 
-  const enter: Record<string, unknown> = {};
   {
     handleAt = at;
     const { view, open } = await mountHost();
     open(true);
-    fireEvent.keyDown(window, { key: 'ArrowDown' });
-    fireEvent.keyDown(window, { key: 'Enter' });
+    const first = desktopMenu()!.querySelector<HTMLButtonElement>('button:enabled')!;
+    fireEvent.keyDown(desktopMenu()!, { key: 'ArrowDown' });
+    expect(document.activeElement).toHaveAttribute('data-block-group', 'block:turn-into');
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: 'Enter' });
     await flush();
-    Object.assign(enter, { open: Boolean(desktopMenu()), doc: shape(view.state.doc) });
+    expect(desktopMenu()).toBeNull();
+    // Keyboard activation must produce the same (golden-checked) document as a click.
+    expect(rows[first.dataset.blockCommand!]).toMatchObject({ doc: shape(view.state.doc) });
     cleanup();
   }
-  return { dom, keyboard, rows, enter };
+  return { dom, rows };
 }
 
 async function desktopDismissal() {
@@ -229,7 +282,7 @@ async function desktopDismissal() {
   await run('Escape', () => { fireEvent.keyDown(window, { key: 'Escape' }); });
   await run('Tab', () => { fireEvent.keyDown(window, { key: 'Tab' }); });
   await run('pointerdown outside', () => { fireEvent.pointerDown(document.body); });
-  await run('pointerdown inside the menu', () => { fireEvent.pointerDown(desktopMenu()!.querySelector('.crepe-block-menu__label')!); });
+  await run('pointerdown inside the menu', () => { fireEvent.pointerDown(desktopMenu()!.querySelector('[data-block-group]')!); });
   await run('window resize', () => { fireEvent(window, new Event('resize')); });
   await run('beforeinput in the editor', (view) => { fireEvent(view.dom, new Event('beforeinput', { bubbles: true })); });
   await run('Android back', () => { steps['Android back consumed'] = handleAndroidBack(); });
@@ -279,23 +332,29 @@ async function mobileSurface(actions: boolean, at = 'target', withRows = true) {
   const view = mobileView(at);
   const opened = await showMobile(view, actions);
   const menu = mobileMenu()!;
+  expectKeyboardNavigation(menu, view, false);
+  // Visit every group in order, retaining the original command and transaction snapshots.
+  const groups = new Map<string, string>();
+  const commands = Array.from(menu.querySelectorAll('button')).flatMap(button => {
+    const group = button.dataset.group;
+    if (!group) return [button];
+    fireEvent.click(button);
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[data-command]'));
+    for (const item of items) groups.set(item.dataset.command!, group);
+    fireEvent.click(menu.querySelector('[data-back]')!);
+    return items;
+  });
   const dom = {
     opened, role: menu.getAttribute('role'), ariaLabel: menu.getAttribute('aria-label'), hidden: menu.hidden,
-    focus: describeFocus(),
-    buttons: Array.from(menu.querySelectorAll<HTMLButtonElement>('button'), (button) => ({
+    buttons: commands.map(button => ({
       command: button.dataset.command, text: button.textContent, disabled: button.disabled,
       destructive: button.dataset.destructive === 'true', role: button.getAttribute('role'),
     })),
   };
-  const keyboard: Array<{ key: string; focus: string }> = [];
-  for (const key of ['ArrowDown', 'ArrowDown', 'ArrowUp', 'End', 'Home', 'ArrowUp']) {
-    fireEvent.keyDown(document.activeElement ?? document, { key });
-    keyboard.push({ key, focus: describeFocus() });
-  }
   closeMobile();
   view.destroy();
   document.body.replaceChildren();
-  if (!withRows) return { dom, keyboard };
+  if (!withRows) return { dom };
 
   const rows: Record<string, unknown> = {};
   for (const button of dom.buttons) {
@@ -303,6 +362,8 @@ async function mobileSurface(actions: boolean, at = 'target', withRows = true) {
     notify.mockClear();
     const rowView = mobileView();
     await showMobile(rowView, actions);
+    const group = groups.get(button.command!);
+    if (group) fireEvent.click(mobileMenu()!.querySelector(`[data-group="${group}"]`)!);
     fireEvent.click(mobileMenu()!.querySelector(`[data-command="${button.command}"]`)!);
     const closedAtOnce = !mobileMenu();
     await flush();
@@ -310,7 +371,7 @@ async function mobileSurface(actions: boolean, at = 'target', withRows = true) {
     rowView.destroy();
     document.body.replaceChildren();
   }
-  return { dom, keyboard, rows };
+  return { dom, rows };
 }
 
 async function mobileDismissal() {
@@ -320,7 +381,8 @@ async function mobileDismissal() {
     await showMobile(view, true);
     act(() => act_(view));
     await flush();
-    steps[name] = { open: Boolean(mobileMenu()), focus: describeFocus(), doc: shape(view.state.doc) === shape(original) ? 'unchanged' : shape(view.state.doc) };
+    const focus = mobileMenu()?.querySelector<HTMLElement>('button:focus')?.dataset.group ?? describeFocus();
+    steps[name] = { open: Boolean(mobileMenu()), focus, doc: shape(view.state.doc) === shape(original) ? 'unchanged' : shape(view.state.doc) };
     closeMobile();
     view.destroy();
     document.body.replaceChildren();
@@ -363,14 +425,14 @@ const matchGolden = (key: string, result: unknown) => {
   if (golden) expect(result).toEqual(golden[key]);
 };
 
-describe('block menus before editor.blockMenu', () => {
+describe('editor.blockMenu host behavior', () => {
   it('golden document', () => { if (golden) expect(golden.document).toBe(shape(original)); });
   it('desktop handle menu on a nested list item', async () => { matchGolden('desktop.nestedListItem', await desktopTarget('target')); });
   it('desktop handle menu on a top-level paragraph', async () => { matchGolden('desktop.topLevelParagraph', await desktopTarget('outside')); });
   it('desktop handle menu: how it closes', async () => { matchGolden('desktop.dismissal', await desktopDismissal()); });
   it('mobile menu as the slash stand-in', async () => { matchGolden('mobile.slashStandIn', await mobileSurface(false)); });
   it('mobile block menu', async () => { matchGolden('mobile.blockMenu', await mobileSurface(true)); });
-  // The first row (paragraph) is disabled on a paragraph, so nothing in the menu takes focus and the arrow keys do nothing.
+  // A paragraph disables the first row. Focus starts on the first available conversion.
   it('mobile block menu on a top-level paragraph', async () => { matchGolden('mobile.blockMenuOnParagraph', await mobileSurface(true, 'outside', false)); });
   it('mobile menu: how it closes', async () => { matchGolden('mobile.dismissal', await mobileDismissal()); });
 });

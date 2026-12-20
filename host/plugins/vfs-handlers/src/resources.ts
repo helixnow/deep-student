@@ -145,7 +145,11 @@ export function createOrReuse(deps: ResourceDeps, params: CreateResourceInput): 
 /** L11 keeps the Rust Display spelling in its union; the wire value is serde lowercase. */
 function wireResource(resource: NonNullable<ReturnType<ResourceRepository['getResource']>>): VfsResource {
   const type = (resource.type as string) === 'insight_card' ? 'insightcard' : resource.type as VfsResource['type'];
-  return { ...resource, type };
+  if (!resource.metadata) return { ...resource, type };
+  // Older selection snapshots stored locator and selectionKind here as well as in
+  // data.source. Return the declared metadata shape even when reusing those rows.
+  const { name, title, mimeType, size, source, extra } = resource.metadata;
+  return { ...resource, type, metadata: { name, title, mimeType, size, source, extra } };
 }
 
 export function getResource(deps: ResourceDeps, resourceId: string): VfsResource | null {

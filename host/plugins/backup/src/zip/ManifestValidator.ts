@@ -2,12 +2,11 @@ import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { ZipFormatError } from '../../../../platform/zip/index.ts';
-import { verifyAssets } from '../assets.ts';
 import { verifyDirectoryWithAssets } from '../backup-manager.ts';
 import { ioMessage } from '../io.ts';
 import {
   loadManifest,
-  markPartial,
+  saveManifest,
   sha256FileFullAsync,
   validateForSlotRestore,
   validateLegacyCandidateForUpgrade,
@@ -16,48 +15,20 @@ import {
   type BackupKeyPolicy,
   type BackupManifest,
 } from '../manifest.ts';
-import { ArchiveReader, type ArchiveIo } from '../zip-io.ts';
+import { retainLegacyAnkiArchive } from '../vfs-attachments.ts';
+import { ArchiveReader, ArchiveWriter, type ArchiveIo } from '../zip-io.ts';
 import {
   MAX_ARCHIVE_FILES,
   archiveEntries,
-  isPortableExcludedRelativePath,
+  portableManifestObject,
+  shouldStoreZipEntry,
   tooManyEntries,
   validateImportArchive,
+  validateSecretsArchive,
 } from '../zip-policy.ts';
-import { pathExists, walkActualFiles, zipError } from './shared.ts';
+import { pathExists, removeTempFile, walkActualFiles, zipError } from './shared.ts';
 
-export function portableManifestObject(manifest: BackupManifest, sealFullArchive = false): BackupManifest {
-  const copy = structuredClone(manifest);
-  copy.files = sealFullArchive
-    ? []
-    : copy.files.filter(file => !isPortableExcludedRelativePath(file.path));
-  if (copy.coverage) {
-    for (const domain of Object.values(copy.coverage.domains)) {
-      if (sealFullArchive || domain.encrypted || domain.restore_target === 'databases/audit.db') {
-        domain.status = 'excluded';
-        domain.paths = [];
-        domain.file_count = 0;
-        domain.total_size = 0;
-        domain.detail = sealFullArchive
-          ? 'sealed into password-encrypted full archive'
-          : 'excluded from unencrypted portable archive';
-      }
-    }
-  }
-  if (copy.assets) {
-    copy.assets.files = sealFullArchive
-      ? []
-      : copy.assets.files.filter(asset =>
-          !isPortableExcludedRelativePath(asset.relative_path)
-          && !isPortableExcludedRelativePath(asset.original_path));
-    copy.assets.total_files = copy.assets.files.length;
-    copy.assets.total_size = copy.assets.files.reduce((sum, asset) => sum + asset.size, 0);
-  }
-  copy.key_policy = 'excluded_portable';
-  markPartial(copy);
-  validateUntrusted(copy);
-  return copy;
-}
+export { portableManifestObject } from '../zip-policy.ts';
 
 export function portableManifestBytes(
   manifest: BackupManifest,
@@ -89,12 +60,40 @@ export async function openArchive(io: ArchiveIo, path: string): Promise<ArchiveR
   }
 }
 
-export async function validateArchivePath(io: ArchiveIo, path: string): Promise<void> {
-  const reader = await openArchive(io, path);
-  try {
-    validateImportArchive(archiveEntries(reader));
-  } finally {
-    await reader.close();
+/**
+ * Deflated study material can exceed the importer's compression-ratio limit. For that
+ * case only, rebuild the private ZIP with the affected entries stored verbatim. Check
+ * the final central directory against the same rules as an importer before publishing.
+ */
+export async function writeImportableArchive(
+  ctx: Context, io: ArchiveIo, path: string,
+  fill: (writer: ArchiveWriter, stored: ReadonlySet<string>) => Promise<void>,
+  inner?: { allowFullArchive: boolean },
+): Promise<void> {
+  const stored = new Set<string>();
+  for (;;) {
+    const writer = await ArchiveWriter.create(io, path);
+    try {
+      await fill(writer, stored);
+      await writer.finish({ sync: true });
+    } catch (error) {
+      await writer.abort();
+      throw error;
+    }
+    const reader = await openArchive(io, path);
+    let entries;
+    try { entries = archiveEntries(reader); }
+    finally { await reader.close(); }
+    if (!stored.size) {
+      for (const entry of entries) if (shouldStoreZipEntry(entry)) stored.add(entry.name);
+      if (stored.size) {
+        await removeTempFile(ctx, path);
+        continue;
+      }
+    }
+    if (inner) validateSecretsArchive(entries, inner);
+    else validateImportArchive(entries);
+    return;
   }
 }
 
@@ -102,7 +101,7 @@ export async function validateImportedBackupDir(
   ctx: Context,
   targetDir: string,
   unsealed: boolean,
-): Promise<void> {
+): Promise<{ legacyAnkiMediaMissing: boolean }> {
   const manifest = loadManifest(join(targetDir, 'manifest.json'));
   const legacyPortable = manifest.snapshot_kind === 'legacy_candidate' && manifest.key_policy === 'legacy_unknown';
   if (legacyPortable) {
@@ -122,17 +121,14 @@ export async function validateImportedBackupDir(
   if (manifest.snapshot_kind === 'full') validateForSlotRestore(manifest);
 
   const verification = await verifyDirectoryWithAssets(ctx, targetDir, manifest);
-  if (!verification.isValid) {
+  const legacyAnkiMediaMissing = unsealed && !verification.isValid
+    && verification.databaseErrors.length === 1 && verification.assetErrors.length === 0
+    && retainLegacyAnkiArchive(manifest, verification.attachmentIssues?.[0]);
+  if (!verification.isValid && !legacyAnkiMediaMissing) {
     throw new Error([
       ...verification.databaseErrors,
       ...verification.assetErrors.map(error => `${error.path}: ${error.message}`),
     ].join('; '));
-  }
-  if (manifest.assets) {
-    const errors = await verifyAssets(targetDir, manifest.assets.files);
-    if (errors.length > 0) {
-      throw new Error(`ZIP 资产校验失败: ${errors.map(error => `${error.path}: ${error.message}`).join('; ')}`);
-    }
   }
 
   const allowed = new Set<string>(['manifest.json', 'checksums.sha256']);
@@ -146,6 +142,14 @@ export async function validateImportedBackupDir(
     if (relative !== 'checksums.sha256') actual.add(relative);
   }
 
+  await verifyExtractedChecksums(targetDir, actual);
+  // Unsealing has already removed the outer ZIP's checksums. Save only after
+  // verifying the original extraction, never in the user's source archive.
+  if (legacyAnkiMediaMissing) saveManifest(join(targetDir, 'manifest.json'), manifest, ctx.logger('backup'));
+  return { legacyAnkiMediaMissing };
+}
+
+async function verifyExtractedChecksums(targetDir: string, actual: Set<string>): Promise<void> {
   const checksumsPath = join(targetDir, 'checksums.sha256');
   if (!await pathExists(checksumsPath)) return;
   const metadata = await lstat(checksumsPath);

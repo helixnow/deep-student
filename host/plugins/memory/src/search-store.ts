@@ -3,6 +3,7 @@
  * search_with_rerank, search_unified_for_purpose, apply_time_decay,
  * trigger_immediate_index}`.
  */
+import { isInternalMemoryVfsNode } from '../../../../contracts/memory-vfs.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { MemoryOperationScope, MemorySearchResult } from '../api.ts';
@@ -151,19 +152,28 @@ export class MemorySearchStore {
       ns.allMemoryFolderIds.size !== ns.globalPoolFolderIds.size
       || listFoldersByParent(this.host.db, ns.globalRootId).some(f => f.title === SPACES_CONTAINER_TITLE)
     );
-    const usePreconstrainedEntityFilter = ns.mode !== 'unscoped' || hasSpacesPartition;
+    // 用户检索必须先过滤系统笔记和归档项。若等返回 topK 后再过滤，
+    // 内部记录会占满候选，令仍有可见命中的查询看起来为空。
+    const usePreconstrainedEntityFilter = purpose === 'user_retrieval'
+      || ns.mode !== 'unscoped' || hasSpacesPartition;
 
     let requestFolderIds: string[] | null = null;
     let requestResourceIds: string[] | null = null;
     let eligibleNotes: Map<string, { note: import('../repository/vfs.ts').VfsNote; folderId: string; namespaceRootId: string }> | null = null;
 
     if (usePreconstrainedEntityFilter) {
-      eligibleNotes = collectEligibleSearchNotes(
-        this.host.db,
-        ns,
-        purpose,
-        effectiveScope?.targetPool,
-      );
+      try {
+        eligibleNotes = collectEligibleSearchNotes(
+          this.host.db,
+          ns,
+          purpose,
+          effectiveScope?.targetPool,
+        );
+      } catch (error) {
+        // 与未分区路径的 listNotesByResourceId 可选读取保持一致，绝不放宽范围重查。
+        if (ns.mode === 'unscoped' && !hasSpacesPartition) return [];
+        throw error;
+      }
       if (eligibleNotes.size === 0) return [];
       requestResourceIds = [
         ...new Set([...eligibleNotes.values()].map(entry => entry.note.resourceId)),
@@ -228,6 +238,9 @@ export class MemorySearchStore {
           getNoteLocation(this.host.db, note.id)?.folderPath ?? '',
           rootPathOf(ownerRootId),
         );
+        // Folders may have been moved or renamed since the index was built.
+        // Resolve live membership before this hit can take a visible result slot.
+        if (purpose === 'user_retrieval' && isInternalMemoryVfsNode({ name: note.title, path: folderPath })) continue;
         const retrievalScore = Number.isFinite(fused.rrfScore) && Number.isFinite(bestRrf)
           && bestRrf > 0 ? Math.min(1, Math.max(0, fused.rrfScore / bestRrf)) : 0;
         results.push({

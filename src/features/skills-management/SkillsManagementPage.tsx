@@ -198,13 +198,13 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
         onValueChange={setActiveCategory}
         size="compact"
         className="flex w-full items-center gap-1 overflow-x-auto scrollbar-none sm:w-auto [&_.study-shell-segmented-thumb]:border-transparent"
-        itemClassName="!h-auto !min-h-9 flex-1 justify-center !px-2.5 !py-1.5 text-xs font-medium whitespace-nowrap sm:!min-h-0 sm:flex-initial sm:!px-2.5 sm:!py-1"
+        itemClassName="!h-auto !min-h-9 flex-1 justify-center !px-2.5 max-[350px]:!px-1.5 !py-1.5 text-xs font-medium whitespace-nowrap sm:!min-h-0 sm:flex-initial sm:!px-2.5 sm:!py-1"
         options={[
           {
             value: 'learning',
             label: (
               <>
-                <BookOpen size={13} className="opacity-80" />
+                <BookOpen size={13} className="opacity-80 max-[350px]:hidden" />
                 <span>{t('skills:management.categories.learning')}</span>
                 <span
                   data-testid="skills-count-learning"
@@ -222,7 +222,7 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
             value: 'all',
             label: (
               <>
-                <SquaresFour size={13} className="opacity-80" />
+                <SquaresFour size={13} className="opacity-80 max-[350px]:hidden" />
                 <span>{t('skills:management.categories.all')}</span>
                 <span
                   data-testid="skills-count-all"
@@ -240,7 +240,7 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
             value: 'system',
             label: (
               <>
-                <Wrench size={13} className="opacity-80" />
+                <Wrench size={13} className="opacity-80 max-[350px]:hidden" />
                 <span>{t('skills:management.categories.system')}</span>
                 <span
                   data-testid="skills-count-system"

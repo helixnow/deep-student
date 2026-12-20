@@ -1,5 +1,6 @@
 {
   "title": "复习计划",
+  "loadFailed": "无法加载复习计划",
   "subtitle": "FSRS 智能间隔重复 · 在快要遗忘时精准巩固",
   "unknownQuestion": "未知题目",
   "interval": "间隔",
@@ -34,8 +35,9 @@
   "todayReview": {
     "title": "今日复习",
     "hasDue": "你有 {{count}} 个题目需要复习",
-    "noDue": "太棒了！今天没有需要复习的内容",
+    "noDue": "现在没有待复习的题目",
     "itemsUnit": "个题目待复习",
+    "available": "本次可复习 {{count}} 题",
     "estimatedTime": "预计约 {{count}} 分钟"
   },
 
@@ -61,8 +63,8 @@
   },
 
   "empty": {
-    "title": "全部完成！",
-    "description": "今天的到期题目已全部巩固完毕，FSRS 已为你排好后续复习节奏，明天见！",
+    "title": "当前没有到期题目",
+    "description": "今天稍后还可能有题目到期。可在复习日历中查看安排。",
     "masteredChip": "已掌握 {{count}} 题",
     "viewCalendar": "查看复习记录"
   },
@@ -79,6 +81,11 @@
   "session": {
     "noItems": "今天待复习的题目已全部清零",
     "noItemsHint": "FSRS 智能排期会在你快要遗忘前再次提醒；平时练习答错的题目也会自动加入复习队列。",
+    "changedWhileOpen": "题目或复习计划已变更，本次评分未保存。重新查看会清空本题的作答。",
+    "reloadFailed": "暂时无法读取最新题目和计划，作答已保留。请重试或跳过本题。",
+    "noLongerAvailable": "题目或复习计划已移除或暂停，请跳过本题。",
+    "skipChanged": "跳过本题",
+    "reloadCurrent": "重新查看",
     "submitFailed": "保存复习记录失败，请重试",
     "submitFailedTitle": "无法保存复习记录",
     "exitTitle": "结束复习会话？",
@@ -143,6 +150,8 @@
   },
 
   "complete": {
+    "noneRated": "本轮没有评分",
+    "allSkipped": "你跳过了所有题目。本轮没有写入复习记录，也没有调整复习间隔。",
     "excellent": "太棒了！",
     "excellentMsg": "回忆准确度很高！FSRS 已拉长这些题目的复习间隔，帮你省下重复刷题的时间。",
     "good": "做得不错！",
@@ -162,14 +171,14 @@
 
   "calendar": {
     "title": "复习日历",
-    "subtitle": "追踪你的复习记录",
+    "subtitle": "日历按本机复习记录统计。换机时请用完整备份迁移。",
     "today": "今天",
     "totalReviews": "复习总数",
     "passed": "通过",
     "accuracy": "正确率",
-    "history": "复习记录",
-    "noData": "当日无复习记录",
-    "emptyHint": "完成复习后，这里会点亮你的学习足迹",
+    "history": "本机复习记录",
+    "noData": "本机没有这一天的复习记录",
+    "emptyHint": "复习计划会同步。日历和每日明细随完整备份迁移。",
     "less": "少",
     "more": "多",
     "currentStreak": "当前连续",

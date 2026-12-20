@@ -98,8 +98,8 @@ export function composeAppendSection(content: string, origin?: NoteOrigin, title
  * 返回 false = 仍有未落盘修改（冲刷失败 / 无保存挂点），调用方应放弃追加。
  */
 async function flushOpenNoteEditor(noteId: string): Promise<boolean> {
-  // 动态 import：shared 层不静态依赖 features/workbench（与 saveTextAsNote 的 noteOrigin 同理）
-  const registry = await import('@/features/workbench/apps/content/contentDirtyRegistry');
+  // 直接读取共享注册表，避免经由工作台的转导出把编辑器依赖带入启动入口。
+  const registry = await import('@/shared/content/contentDirtyRegistry');
   if (!registry.isContentDirty('note', noteId)) return true;
   const saved = await registry.saveContentNow('note', noteId);
   return saved && !registry.isContentDirty('note', noteId);
@@ -149,9 +149,16 @@ export async function appendTextToNote(input: AppendTextToNoteInput): Promise<Ap
 
       const updated = await dstu.update(path, joinAppendedNoteContent(existing, section), 'note', {
         expectedUpdatedAtMs: node.updatedAt,
+        appendToNote: true,
       });
       if (updated.ok) {
         return { ok: true, noteId: input.noteId, title: updated.value.name || node.name };
+      }
+      if (updated.error.message?.includes('notes.append_target_unavailable')) {
+        return {
+          ok: false,
+          error: i18n.t('chatV2:selectionToolbar.appendToNoteUnavailable', '这篇笔记已移入记忆或系统目录，未追加内容。请选择其他笔记。'),
+        };
       }
       if (updated.error.code === VfsErrorCode.CONFLICT && attempt < MAX_CONFLICT_RETRIES) {
         continue;

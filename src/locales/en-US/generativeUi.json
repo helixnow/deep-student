@@ -162,6 +162,7 @@
     "edit_suggestion_markdown_title": "Suggestion notes",
     "edit_dispatch_no_panel": "No suggestion panel is available in this environment",
     "edit_dispatch_invalid": "The note edit suggestion is invalid or its content is too large",
+    "edit_undo_unavailable": "Unable to undo from this card. Open the original note to review its suggestions and history.",
     "edit_dispatch_unclaimed": "No matching note editor claimed the suggestion"
   },
   "exam": {

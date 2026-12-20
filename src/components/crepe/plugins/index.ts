@@ -276,7 +276,9 @@ export function createSafeAutomdShouldSyncNode(prevCfg: InlineSyncConfig): Shoul
     const { prevNode, nextNode, tr, text } = context;
     if (tr?.selection instanceof NodeSelection) return false;
     if (!text || nextNode.content.size === 0 || !nextNode.textContent) return false;
-    if (placeholders.some((p) => text.includes(p) && !nextNode.textContent.includes(p))) {
+    // The original text can already contain mathematical symbols used by
+    // automd for cursor tracking. Never let it replace the user's own symbol.
+    if (placeholders.some((p) => prevNode.textContent.includes(p) || (text.includes(p) && !nextNode.textContent.includes(p)))) {
       return false;
     }
     if (

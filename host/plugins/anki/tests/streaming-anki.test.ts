@@ -723,6 +723,36 @@ describe('crates/dstu-anki/src/streaming_anki_service.rs::tests', () => {
     expect(system).toContain('模板生成说明');
   });
 
+  it('keeps linked reasoning on one self-contained card and carries the Footnote field budgets into the request', () => {
+    const templates = JSON.parse(fs.readFileSync(
+      new URL('../data/builtin-templates.json', import.meta.url), 'utf8',
+    )) as Array<{ id: string; fields_json: string; field_extraction_rules_json: string; generation_prompt: string }>;
+    const template = templates.find(item => item.id === 'design-footnote')!;
+    const options: AnkiGenerationOptions = {
+      ...minimalOptions(),
+      template_id: template.id,
+      template_fields: JSON.parse(template.fields_json),
+      field_extraction_rules: JSON.parse(template.field_extraction_rules_json),
+      custom_anki_prompt: template.generation_prompt,
+      custom_requirements: '每张都要先判断分母，再计算对应比率。',
+      max_cards_per_mistake: 2,
+    };
+    const content = '40 份未署名作业中有 32 份被标记，系统另误标了 48 份。';
+    for (const protocol of ['delimiter', 'json_object', 'json_schema'] as const) {
+      const { system, user } = buildPrompt(content, options, protocol);
+      expect(system).toContain(options.custom_requirements);
+      expect(system).toContain('问答卡正面只提一个具体问题');
+      expect(system).toContain('相连步骤按原顺序写成同一项任务');
+      expect(system).toContain('按各自考点精简题干');
+      expect(system).toContain('核对文字中选用和排除的对象与算式一致');
+      expect(user).toContain(content);
+      for (const [field, rule] of Object.entries(options.field_extraction_rules!)) {
+        expect(user).toContain(field);
+        expect(user).toContain(`≤${rule.max_length}字`);
+      }
+    }
+  });
+
   it('build_prompt_injects_latex_rules_before_base_prompt', () => {
     const options = { ...minimalOptions(), custom_anki_prompt: '模板字段说明' };
     const payload = buildPrompt('内容', options, 'delimiter');

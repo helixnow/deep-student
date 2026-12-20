@@ -2,6 +2,7 @@
  * Golden path ②: a model pointed at the local fake LLM; a streamed reply rendered in the chat window,
  * a mid-stream stop from the UI, and an Agent turn whose `attempt_completion` ends the tool loop.
  */
+import { focusChat } from '../support/renderer.ts';
 import { expect, test, type Locator } from '@playwright/test';
 import { join } from 'node:path';
 import { launchApp, type LaunchedApp } from '../support/app.ts';
@@ -32,7 +33,7 @@ test.describe.serial('② LLM config and streaming chat', () => {
     await app.call('plugin:host|status', {}, 90_000);
     await passFirstRun(app.page);
     await configureFakeModel(app, llm.baseUrl);
-    await app.page.getByTestId('wb-dock-item-chat').click();
+    await focusChat(app.page);
     input = app.page.getByTestId('input-bar-v2-textarea').first();
     await expect(input).toBeVisible();
   });
@@ -173,8 +174,8 @@ test.describe.serial('② LLM config and streaming chat', () => {
     await app.mark('chat-relaunch');
     const skip = page.getByTestId('wb-empty-tour-skip');
     if (await skip.isVisible({ timeout: 5_000 }).catch(() => false)) await skip.click();
-    await page.getByTestId('wb-dock-item-chat').click();
-    await page.getByText(SMOKE_METADATA.title).first().click();
+    await focusChat(page);
+    await page.getByRole('button', { name: SMOKE_METADATA.title, exact: true }).click();
     await expect(page.getByText(REPLY_TEXT)).toBeVisible();
     await expect(page.getByText('会话加载失败')).toHaveCount(0);
     const loads = app.wire().filter((r) => r.phase === 'chat-relaunch' && r.kind === 'renderer-invoke' && r.message?.cmd === 'chat_v2_load_session');

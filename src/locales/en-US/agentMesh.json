@@ -1,4 +1,10 @@
 {
+  "handoff": {
+    "busy": "Finish the current draft or wait for the turn to end before handing off a message.",
+    "noCli": "No external CLI is available. Connect an assistant in Settings first.",
+    "ready": "Draft ready for {{agent}} with {{count}} selection(s). Review it before sending.",
+    "missing": "Nothing was sent. Select the missing text again or remove its reference."
+  },
   "picker": {
     "localCodingCli": "Local Coding CLI",
     "cloudModels": "Cloud Chat Models",
@@ -64,10 +70,16 @@
     "noPatch": "No patch details available"
   },
   "approvalBar": {
+    "notDelivered": "Your response was not delivered. Check the current request and try again.",
     "title": "{{agent}} requests {{tool}}",
     "toolOnlyTitle": "Approve {{tool}}",
     "target": "Target: {{target}}",
-    "command": "Command: {{command}}",
+    "readFile": "Read the file “{{target}}”",
+    "writeFile": "Write to the file “{{target}}”",
+    "editFile": "Edit the file “{{target}}”",
+    "fileChange": "These changes affect “{{target}}”",
+    "deleteFile": "Delete the file “{{target}}”?",
+    "command": "Run the command {{command}}",
     "reason": "Reason: {{reason}}",
     "allowOnce": "Allow Once",
     "allowSession": "Allow in Session",

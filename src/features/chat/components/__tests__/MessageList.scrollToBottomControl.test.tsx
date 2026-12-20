@@ -13,9 +13,10 @@ let resizeObserverCallbacks: ResizeObserverCallback[] = [];
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (_key: string, options?: { defaultValue?: string; count?: number }) => {
+    t: (_key: string, options?: { defaultValue?: string; count?: number; total?: number }) => {
       // 断言依赖的可见文案（真实文案在 i18n 资源里，这里给出稳定桩值）
       if (_key === 'messageList.scrollToBottom') return 'Scroll to bottom';
+      if (_key === 'messageList.srHistory') return `${_key} +${options?.count} / ${options?.total}`;
       return options?.defaultValue ?? _key;
     },
   }),
@@ -108,8 +109,13 @@ vi.mock('@/features/chat/debug/sessionSwitchPerf', () => ({
 
 vi.mock('@/features/chat/components/MessageItem', () => ({
   MessageItem: ({ messageId }: { messageId: string }) => (
-    <div data-testid={`message-${messageId}`}>{messageId}</div>
+    <div data-testid={`message-${messageId}`}><mark data-chat-search-match="true">{messageId}</mark></div>
   ),
+}));
+
+vi.mock('@/features/chat/hooks/useMessageSearch', () => ({
+  useMessageSearch: (_store: unknown, open: boolean, query: string) =>
+    open && query ? [{ messageId: 'message-1', occurrenceIndex: 0 }] : [],
 }));
 
 vi.mock('@/features/chat/components/ui/ThreadEmptyStateShell', () => ({
@@ -117,14 +123,18 @@ vi.mock('@/features/chat/components/ui/ThreadEmptyStateShell', () => ({
 }));
 
 import { MessageList } from '@/features/chat/components/MessageList';
+import { getChatMessageListScrollHandle, whenChatMessageListReady } from '../messageListScrollRegistry';
 
-function renderMessageList() {
+function renderMessageList(overrides: Partial<ChatStore> = {}) {
   const store = {
     getState: () => ({
+      sessionId: 'session-scroll',
+      messageOrder: mockMessageOrder,
       getMessage: (messageId: string) => ({
         id: messageId,
         role: 'assistant',
       }),
+      ...overrides,
     }),
     subscribe: vi.fn(() => vi.fn()),
     setState: vi.fn(),
@@ -231,6 +241,54 @@ describe('MessageList scroll-to-bottom control', () => {
     vi.restoreAllMocks();
   });
 
+  it('serves a pending navigation only after the message viewport mounts', async () => {
+    const located = vi.fn();
+    const cancel = whenChatMessageListReady('session-scroll', async (handle) => {
+      located(await handle.scrollToMessage('message-1'));
+    });
+    renderMessageList();
+    await waitFor(() => expect(located).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'scrolled',
+      element: requireViewport().querySelector('[data-chat-message-id="message-1"]'),
+    })));
+    cancel();
+  });
+
+  it('waits for a pending history page and distinguishes no progress from exhausted history', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const loadEarlierMessages = vi.fn((options?: { waitForPending?: boolean }) =>
+      options?.waitForPending ? pending : Promise.resolve());
+    const history = { hasMoreHistory: true, isLoadingEarlier: true, loadEarlierMessages };
+    renderMessageList(history);
+    const handle = getChatMessageListScrollHandle('session-scroll')!;
+    const located = vi.fn();
+    const lookup = handle.scrollToMessage('older').then(located);
+    await Promise.resolve();
+    expect(loadEarlierMessages).toHaveBeenCalledWith({ waitForPending: true });
+    expect(located).not.toHaveBeenCalled();
+    release();
+    await lookup;
+    expect(located).toHaveBeenCalledWith({ status: 'view_not_ready' });
+    history.hasMoreHistory = false;
+    history.isLoadingEarlier = false;
+    expect(await handle.scrollToMessage('older')).toEqual({ status: 'message_not_found' });
+    expect(loadEarlierMessages).toHaveBeenCalledTimes(1);
+  });
+
+  it('selects a second hit even if the conversation and store are unchanged', async () => {
+    mockMessageOrder = ['message-1', 'message-2'];
+    const { store, rerender, container } = renderMessageList();
+    const select = (messageId: string) => rerender(
+      <MessageList store={store} searchTarget={{ messageId, query: 'nadph' }} />,
+    );
+    const selected = () => container.querySelector('[data-search-active="true"]');
+    select('message-2');
+    await waitFor(() => expect(selected()).toHaveAttribute('data-chat-message-id', 'message-2'));
+    select('message-1');
+    await waitFor(() => expect(selected()).toHaveAttribute('data-chat-message-id', 'message-1'));
+  });
+
   it('does not reserve space for the removed bottom fade', () => {
     renderMessageList();
 
@@ -251,6 +309,38 @@ describe('MessageList scroll-to-bottom control', () => {
 
     expect(hiddenButton).toHaveClass('pointer-events-auto', 'cursor-pointer');
     expect(hiddenButton).not.toHaveClass('pointer-events-none');
+  });
+
+  it('places a match below the floating search panel and restores the jump button after leaving search', async () => {
+    renderMessageList();
+    const viewport = requireViewport();
+    const metrics = configureViewportMetrics(viewport, { clientHeight: 100, scrollTop: 200 });
+    fireEvent.scroll(viewport);
+    const jump = await screen.findByRole('button', { name: 'Scroll to bottom' });
+    const mark = viewport.querySelector('mark')!;
+    const bounds = (top: number, height: number) => ({ top, height, bottom: top + height }) as DOMRect;
+    vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue(bounds(56, 100));
+    vi.spyOn(mark.closest('[data-chat-message-id]')!, 'getBoundingClientRect').mockReturnValue(bounds(56, 240));
+    vi.spyOn(mark, 'getBoundingClientRect').mockImplementation(() => bounds(460 - metrics.getScrollTop(), 19));
+    vi.spyOn(jump.closest('[data-slot="thread-content-shell"]')!, 'getBoundingClientRect').mockReturnValue(bounds(60, 80));
+    fireEvent.keyDown(window, { ctrlKey: true, key: 'f' });
+    const search = await screen.findByRole('search');
+    vi.spyOn(search, 'getBoundingClientRect').mockReturnValue(bounds(16, 96));
+    fireEvent.change(search.querySelector('input')!, { target: { value: 'message' } });
+    await waitFor(() => expect(mark).toHaveAttribute('data-search-active', 'true'));
+    expect(viewport.closest('[data-slot="message-list"]')).toHaveAttribute('data-active-chat-search', 'true');
+    expect(mark.getBoundingClientRect().top).toBeGreaterThanOrEqual(112);
+    expect(mark.getBoundingClientRect().bottom).toBeLessThanOrEqual(156);
+    expect(jump).toHaveAttribute('tabindex', '-1');
+    expect(jump).toHaveClass('pointer-events-none');
+    expect(viewport.closest('[data-slot="message-list"]')).not.toHaveAttribute('data-chat-jump-visible');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(viewport.closest('[data-slot="message-list"]')).not.toHaveAttribute('data-active-chat-search');
+    expect(viewport.closest('[data-slot="message-list"]')).toHaveAttribute('data-chat-jump-visible');
+    expect(jump).toHaveAttribute('tabindex', '0');
+    expect(jump).toHaveClass('pointer-events-auto');
+    fireEvent.click(jump);
+    expect(viewport.closest('[data-slot="message-list"]')).not.toHaveAttribute('data-chat-jump-visible');
   });
 
   it('shows an icon-only scroll-to-bottom control whenever the thread is away from the bottom', async () => {
@@ -460,6 +550,37 @@ describe('MessageList scroll-to-bottom control', () => {
     mockMessageOrder = ['old', 'a', 'b', 'c', 'd', 'e'];
     rerender(<MessageList store={store} className="appended" />);
     expect(container.querySelectorAll('.chat-msg-enter')).toHaveLength(1);
+  });
+
+  it('announces failed regeneration even after the previous answer was restored', () => {
+    const { rerender, store, container } = renderMessageList();
+    mockSessionStatus = 'streaming';
+    rerender(<MessageList store={store} className="regenerating" />);
+    const previous = store.getState();
+    store.getState = () => ({ ...previous, lastStreamOutcome: 'error' });
+    mockSessionStatus = 'idle';
+    rerender(<MessageList store={store} className="rolled-back" />);
+    expect(container.querySelector('[role="status"].sr-only')).toHaveTextContent('messageList.srFailed');
+  });
+
+  it('announces history and stream transitions without reading live tokens', () => {
+    const { rerender, store, container } = renderMessageList();
+    const status = container.querySelector('[role="status"].sr-only');
+    expect(status).toHaveTextContent('');
+    mockMessageOrder = ['older', ...mockMessageOrder];
+    rerender(<MessageList store={store} className="history-updated" />);
+    expect(status).toHaveTextContent('messageList.srHistory +1 / 2');
+    mockMessageOrder = ['earlier', ...mockMessageOrder];
+    rerender(<MessageList store={store} className="next-history-page" />);
+    expect(status).toHaveTextContent('messageList.srHistory +1 / 3');
+    mockSessionStatus = 'streaming';
+    rerender(<MessageList store={store} className="starting" />);
+    expect(screen.getByRole('log')).toHaveAttribute('aria-live', 'off');
+    expect(screen.getByRole('log')).toHaveAttribute('aria-busy', 'true');
+    expect(status).toHaveTextContent('messageList.waitingLabel');
+    mockSessionStatus = 'idle';
+    rerender(<MessageList store={store} className="complete" />);
+    expect(status).toHaveTextContent('messageList.srComplete');
   });
 
   it('keys virtualized measurements by message ID across head insertion', () => {

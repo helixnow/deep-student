@@ -10,6 +10,8 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, act } from '@testing-library/react';
+import * as shellPlatform from '@/ui-kernel/services/shell-platform';
+import * as platform from '@/utils/platform';
 
 // ============================================================================
 // Mocks
@@ -34,6 +36,8 @@ const mockDataGovernanceApi = vi.hoisted(() => ({
   listBackupJobs: vi.fn(),
   listResumableJobs: vi.fn(),
   getMaintenanceStatus: vi.fn(),
+  getAutoBackupStatus: vi.fn(),
+  listenBackupProgress: vi.fn(),
   getSyncStatus: vi.fn(),
   getAuditLogs: vi.fn(),
   runBackup: vi.fn(),
@@ -161,6 +165,8 @@ const sampleBackupList = [
 // vi.clearAllMocks 只清调用记录，不会清除这里设置的实现。
 beforeEach(() => {
   mockDataGovernanceApi.listBackupJobs.mockResolvedValue([]);
+  mockDataGovernanceApi.getAutoBackupStatus.mockResolvedValue({});
+  mockDataGovernanceApi.listenBackupProgress.mockResolvedValue(() => undefined);
   mockDataGovernanceApi.getMaintenanceStatus.mockResolvedValue({
     is_in_maintenance_mode: false,
     operation: null,
@@ -200,6 +206,27 @@ describe('DataGovernanceDashboard tiered backup selector', () => {
     mockDataGovernanceApi.getAuditLogs.mockResolvedValue({ logs: [], total: 0 });
     mockDataGovernanceApi.checkDiskSpaceForRestore.mockResolvedValue({ has_enough_space: true, available_bytes: 10737418240, required_bytes: 2147483648, backup_size: 1536000 });
     mockSaveDialog.mockResolvedValue('/tmp/deep-student-backup.zip');
+  });
+
+  it.each([false, true])('hands mobile ZIP export to the correct picker when WebUI=%s', async (web) => {
+    const shell = vi.spyOn(shellPlatform, 'readShellPlatform').mockReturnValue({
+      kind: 'mobile',
+    } as ReturnType<typeof shellPlatform.readShellPlatform>);
+    const isWeb = vi.spyOn(platform, 'isWebUiShell').mockReturnValue(web);
+    try {
+      mockDataGovernanceApi.backupAndExportZip.mockResolvedValue({ job_id: 'mobile-export' });
+      render(<DataGovernanceDashboard embedded />);
+      await navigateToBackupTab();
+      fireEvent.click(screen.getByRole('button', { name: exportBackupButtonName }));
+      await waitFor(() => expect(mockDataGovernanceApi.backupAndExportZip).toHaveBeenCalledTimes(1));
+      expect(mockSaveDialog).toHaveBeenCalledTimes(web ? 1 : 0);
+      expect(mockDataGovernanceApi.backupAndExportZip.mock.calls[0][0]).toBe(
+        web ? '/tmp/deep-student-backup.zip' : ''
+      );
+    } finally {
+      shell.mockRestore();
+      isWeb.mockRestore();
+    }
   });
 
   it('renders tiered backup options after enabling tiered export', async () => {
@@ -382,25 +409,59 @@ describe('DataGovernanceDashboard tiered backup selector', () => {
     expect(screen.getByText(/data:governance\.tiered_backup_honest_note/i)).toBeInTheDocument();
   });
 
-  it('shows an explicit not-restorable/vfs_blobs warning when only core tier is selected', async () => {
+  it('uses the actual asset selection to determine vfs_blobs coverage independently of database tiers', async () => {
     render(<DataGovernanceDashboard embedded />);
     await navigateToBackupTab();
-
-    fireEvent.click(screen.getByRole('checkbox', {
-      name: /data:governance\.use_tiered_backup/i,
-    }));
-
-    // 取消 important 层，只剩 core → 不再覆盖 vfs_blobs
-    const importantTier = screen.getByText(
-      /settings:data_governance\.backup_tiers\.important_label/i,
-    );
-    fireEvent.click(importantTier.closest('[class*="cursor-pointer"]')!);
-
-    expect(screen.getByText(vfsBlobsWarningPattern)).toBeInTheDocument();
-
-    // 重新勾选 important → 警告消失
-    fireEvent.click(importantTier.closest('[class*="cursor-pointer"]')!);
+    fireEvent.click(screen.getByRole('checkbox', { name: /data:governance\.use_tiered_backup/i }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /important_label/ }));
     expect(screen.queryByText(vfsBlobsWarningPattern)).not.toBeInTheDocument();
+    const originalFiles = screen.getByRole('checkbox', { name: /asset_types.vfs_blobs/ });
+    expect(originalFiles).toBeChecked();
+    fireEvent.click(originalFiles);
+    expect(screen.getByText(vfsBlobsWarningPattern)).toBeInTheDocument();
+    fireEvent.click(originalFiles);
+    expect(screen.queryByText(vfsBlobsWarningPattern)).not.toBeInTheDocument();
+  });
+
+  it('distinguishes fixed snapshot contents, ZIP exclusions and disabled assets', async () => {
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    fireEvent.click(screen.getByRole('checkbox', { name: /use_tiered_backup/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /core_label/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /important_label/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /rebuildable_label/ }));
+    fireEvent.click(screen.getByRole('switch', { name: /include_assets/ }));
+    expect(screen.getByText(/tiered_backup_assets_disabled_warning/)).toBeInTheDocument();
+    expect(screen.queryByText(/tiered_backup_select_originals/)).not.toBeInTheDocument();
+    expect(screen.getByText(/tiered_backup_fixed_items/)).toBeInTheDocument();
+    expect(screen.getByText(/tiered_backup_local_only/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox', { name: /add_to_backup_list/ }));
+    expect(screen.queryByText(/tiered_backup_local_only/)).not.toBeInTheDocument();
+  });
+
+  it('does not convert an empty asset selection into all assets on export', async () => {
+    mockDataGovernanceApi.backupAndExportZip.mockResolvedValue({ job_id: 'db-only', kind: 'export', status: 'queued' });
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    fireEvent.click(screen.getByRole('checkbox', { name: /use_tiered_backup/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /all_asset_types/ }));
+    fireEvent.click(screen.getByRole('button', { name: exportBackupButtonName }));
+    await waitFor(() => expect(mockDataGovernanceApi.backupAndExportZip).toHaveBeenCalled());
+    expect(mockDataGovernanceApi.backupAndExportZip.mock.calls[0][5]).toBe(false);
+  });
+
+  it('rolls back an unsaved schedule and lets the user retry the same change', async () => {
+    mockSetBackupConfig.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(undefined);
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    const toggle = await screen.findByRole('switch', { name: /governance.auto_backup$/ });
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+    await screen.findByText(/backup_config_reverted/);
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: /common:actions.retry/ }));
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(mockSetBackupConfig.mock.calls[1][0]).toEqual(mockSetBackupConfig.mock.calls[0][0]);
   });
 
   it('shows the vfs_blobs warning when include-assets is switched off', async () => {

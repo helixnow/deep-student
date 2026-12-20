@@ -1,4 +1,5 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef, useDeferredValue } from 'react';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useTranslation } from 'react-i18next';
 import {
   EssayGradingAPI,
@@ -1756,6 +1757,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   // ★ 标签页保活：非活跃实例不注册，避免多个作文标签页同时响应同一按键
   const handleGradeShortcut = useCallback((e: Event) => {
     const ke = e as KeyboardEvent;
+    if (ke.defaultPrevented || ke.repeat || isComposingKeyEvent(ke) || showPromptEditor) return;
     if ((ke.ctrlKey || ke.metaKey) && ke.key === 'Enter') {
       ke.preventDefault();
       ke.stopPropagation();
@@ -1763,7 +1765,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
         handleGradeRef.current();
       }
     }
-  }, []);
+  }, [showPromptEditor]);
 
   useEventRegistry(
     isActive === false

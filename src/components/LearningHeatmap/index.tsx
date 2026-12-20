@@ -125,9 +125,8 @@ interface GridModel {
   today: Date;
 }
 
-function buildGrid(months: number): GridModel {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+function buildGrid(months: number, todayKey: string): GridModel {
+  const today = new Date(`${todayKey}T00:00:00`);
 
   const start = new Date(today);
   start.setMonth(start.getMonth() - months);
@@ -339,8 +338,8 @@ export function LearningHeatmap({
   const gap = isCoarse ? GAP_COARSE : GAP;
   const step = cell + gap;
 
-  const grid = useMemo(() => buildGrid(months), [months]);
-  const todayKey = toDateKey(grid.today);
+  const todayKey = toDateKey(new Date());
+  const grid = useMemo(() => buildGrid(months, todayKey), [months, todayKey]);
   const orderedDateKeys = useMemo(
     () =>
       grid.weeks.flatMap((week) =>

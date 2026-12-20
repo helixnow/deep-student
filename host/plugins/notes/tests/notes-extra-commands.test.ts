@@ -212,6 +212,27 @@ describe('notes extra commands', () => {
       .rejects.toEqual({ error_type: 'Validation', message: '拒绝访问：路径包含上级目录跳转', details: null });
   });
 
+  it('rejects an entire asset selection when even one image is retained by an earlier revision', async () => {
+    const note = await create('历史附件', '');
+    const save = () => host.invoke<{ relative_path: string; absolute_path: string }>('notes_save_asset', {
+      noteId: note.id, base64Data: Buffer.from('original-image').toString('base64'), defaultExt: 'png',
+    });
+    const orphan = await save();
+    const saved = await save();
+    await host.invoke('notes_update', { note: { id: note.id, content_md: `![图](${saved.relative_path})` } });
+    const db = storage.database('vfs');
+    const versionId = db.pluck<string>("SELECT version_id FROM note_document_revisions WHERE note_id=? AND content_md LIKE '%notes_assets%'", [note.id])!;
+    await host.invoke('notes_history_set_pinned', { noteId: note.id, versionId, pinned: true });
+    await host.invoke('notes_update', { note: { id: note.id, content_md: '正文不再引用图片' } });
+    db.run("UPDATE note_document_revisions SET asset_refs_json='[]' WHERE version_id=?", [versionId]);
+    await expect(host.invoke('notes_assets_bulk_delete', { paths: [orphan.relative_path, saved.relative_path] }))
+      .rejects.toMatchObject({ error_type: 'Validation', message: expect.stringContaining('历史版本引用') });
+    await expect(host.invoke('notes_delete_asset', { relativePath: saved.relative_path }))
+      .rejects.toMatchObject({ message: expect.stringContaining('历史版本引用') });
+    expect(existsSync(orphan.absolute_path)).toBe(true);
+    expect(existsSync(saved.absolute_path)).toBe(true);
+  });
+
   it('purge WithConn joins the caller transaction and rolls back with it', async () => {
     const note = await create('Tx purge', 'x');
     await host.invoke('notes_delete', { id: note.id });

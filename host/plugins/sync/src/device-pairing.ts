@@ -4,6 +4,8 @@ import type { SettingsStore } from '../../../platform/settings/api.ts';
 export type PairingSettings = {
   [K in 'get' | 'save' | 'listByPrefix' | 'getSecret' | 'saveSecret']:
     (...args: Parameters<SettingsStore[K]>) => ReturnType<SettingsStore[K]> | Promise<Awaited<ReturnType<SettingsStore[K]>>>;
+} & {
+  publishCloud?: (config: string, credentials?: string) => Promise<void>;
 };
 
 export const DEFAULT_PAIRING_TTL_MS = 15 * 60 * 1000;
@@ -18,7 +20,7 @@ export interface CreatePairingArgs {
   now?: number;
 }
 export interface ApplyPairingArgs { pairingCode: string; pin: string; now?: number }
-const CLOUD = ['cloud_storage.config.safe_v1', 'cloud_storage_credentials'];
+const CLOUD = ['cloud_storage.config.safe_v1', 'cloud_storage_credentials'] as const;
 const LLM = ['llm_providers', 'api_configs', 'vendor_configs', 'model_profiles', 'model_assignments', 'siliconflow.api_key'];
 const PREFS = ['sync.include_skills', 'sync.include_plugins'];
 type Payload = { version: 1; createdAt?: number; expiresAt?: number; settings: Record<string, string> };
@@ -105,8 +107,20 @@ export async function applyPairingCode(settings: PairingSettings, args: ApplyPai
   }
   for (const [name, value] of Object.entries(payload.settings)) if (!allowed(name) || typeof value !== 'string') throw new Error('配对配置包含不支持的设置');
   const restored = summary(payload);
-  // Secrets first: never publish usable-looking SSOT before its credentials exist.
-  for (const [name, value] of Object.entries(payload.settings)) if (name !== CLOUD[0]) await settings.saveSecret(name, value);
-  if (payload.settings[CLOUD[0]!] !== undefined) await settings.save(CLOUD[0]!, payload.settings[CLOUD[0]!]!);
+  const config = payload.settings[CLOUD[0]];
+  const credentials = payload.settings[CLOUD[1]];
+  if (credentials !== undefined && config === undefined) throw new Error('配对码中的云凭据缺少对应的云配置');
+  // Validate and publish the cloud pair before changing other settings. Direct
+  // settings adapters used by older clients have no publication service.
+  if (config !== undefined) {
+    if (settings.publishCloud) await settings.publishCloud(config, credentials);
+    else {
+      if (credentials !== undefined) await settings.saveSecret(CLOUD[1], credentials);
+      await settings.save(CLOUD[0], config);
+    }
+  }
+  for (const [name, value] of Object.entries(payload.settings)) {
+    if (name !== CLOUD[0] && name !== CLOUD[1]) await settings.saveSecret(name, value);
+  }
   return { summary: restored, expiresAt: payload.expiresAt };
 }

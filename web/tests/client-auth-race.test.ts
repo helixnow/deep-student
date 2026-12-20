@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from 'vitest';
+import { answerDeviceProbe } from './device-probe-fixture.ts';
 
 vi.mock('../../electron/preload/bridge.ts', () => ({ installTauriBridge: vi.fn() }));
 import { bootstrapWebClient } from '../client/bootstrap.ts';
@@ -10,7 +11,7 @@ class FakeSocket extends EventTarget {
   static instances: FakeSocket[] = [];
   readyState = 0;
   constructor(_url: string) { super(); FakeSocket.instances.push(this); }
-  send() {}
+  send(data: unknown) { answerDeviceProbe(this, data); }
   open() { this.readyState = 1; this.dispatchEvent(new Event('open')); }
 }
 

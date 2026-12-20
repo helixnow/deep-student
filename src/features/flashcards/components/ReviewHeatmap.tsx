@@ -4,7 +4,9 @@
  */
 import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { DsButton } from '@/components/ui/DsButton';
 import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import { formatLogicalDateKey } from '../store/localDate';
 import { addDays, localDayKey } from '../hooks/useReviewActivity';
 
 const WEEKS = 53;
@@ -20,11 +22,11 @@ interface HeatDay {
 
 export interface ReviewHeatmapProps {
   dayCounts: Map<string, number>;
+  logicalTodayKey?: string;
 }
 
-function buildWeeks(dayCounts: Map<string, number>): { weeks: HeatDay[][]; max: number } {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+function buildWeeks(dayCounts: Map<string, number>, logicalTodayKey: string): { weeks: HeatDay[][]; max: number } {
+  const today = new Date(`${logicalTodayKey}T00:00:00`);
   // 周一为每列首行；末列为本周
   const mondayOffset = (today.getDay() + 6) % 7;
   const lastMonday = addDays(today, -mondayOffset);
@@ -56,10 +58,10 @@ function buildWeeks(dayCounts: Map<string, number>): { weeks: HeatDay[][]; max: 
   return { weeks, max };
 }
 
-export const ReviewHeatmap: React.FC<ReviewHeatmapProps> = ({ dayCounts }) => {
+export const ReviewHeatmap: React.FC<ReviewHeatmapProps> = ({ dayCounts, logicalTodayKey = formatLogicalDateKey() }) => {
   const { t, i18n } = useTranslation('flashcards');
   const [scrollViewport, setScrollViewport] = useState<HTMLDivElement | null>(null);
-  const { weeks } = useMemo(() => buildWeeks(dayCounts), [dayCounts]);
+  const { weeks } = useMemo(() => buildWeeks(dayCounts, logicalTodayKey), [dayCounts, logicalTodayKey]);
 
   const monthFormat = useMemo(
     () => new Intl.DateTimeFormat(i18n.language, { month: 'short' }),
@@ -84,79 +86,83 @@ export const ReviewHeatmap: React.FC<ReviewHeatmapProps> = ({ dayCounts }) => {
 
   const monthLabels = useMemo(() => {
     const labels: Array<{ week: number; label: string }> = [];
-    let previousMonth = -1;
     weeks.forEach((week, index) => {
-      const month = week[0].date.getMonth();
-      if (month !== previousMonth) {
-        // 跳过第一列的残月标签，避免与第二列新月标签挤在一起
-        if (index > 0 || week[0].date.getDate() <= 7) {
-          labels.push({ week: index, label: monthFormat.format(week[0].date) });
-        }
-        previousMonth = month;
-      }
+      const start = week.find((day) => day.inRange && day.date.getDate() === 1);
+      if (start) labels.push({ week: index, label: monthFormat.format(start.date) });
     });
     return labels;
   }, [weeks, monthFormat]);
 
+  const days = useMemo(() => weeks.flat().filter((day) => day.inRange), [weeks]);
+  const [selected, setSelected] = useState<string>();
+  const [hovered, setHovered] = useState<string>();
+  const active = days.find((day) => day.key === selected) ?? days[days.length - 1];
+  const detail = days.find((day) => day.key === hovered) ?? active;
+  const label = (day: HeatDay) => t('stats.heatmap.cell', { date: dateFormat.format(day.date), count: day.count });
+  const handleKeys = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const delta: Record<string, number> = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 };
+    const offset = delta[event.key];
+    if (!offset) return;
+    event.preventDefault();
+    const next = Math.max(0, Math.min(days.length - 1, days.indexOf(active) + offset));
+    event.currentTarget.querySelector<HTMLButtonElement>(`[data-date="${days[next].key}"]`)?.focus();
+  };
+
   return (
     <div className="wb-fcx-heatmap-shell">
-      <ScrollArea
-        applyDefaultViewportClassName={false}
-        className="wb-fcx-heatmap"
-        viewportRef={setScrollViewport}
-        orientation="horizontal"
-      >
-        <div className="wb-fcx-heat-body">
-          <div className="wb-fcx-heat-weekdays" aria-hidden="true">
-            {weekdayLabels.map((label, idx) => (
-              <span key={idx} className="wb-fcx-heat-weekday">
-                {label}
-              </span>
-            ))}
-          </div>
+      <div className="wb-fcx-heat-body">
+        <div className="wb-fcx-heat-weekdays" aria-hidden="true">
+          {weekdayLabels.map((text, idx) => (
+            <span key={idx} className="wb-fcx-heat-weekday">{text}</span>
+          ))}
+        </div>
+        <ScrollArea
+          applyDefaultViewportClassName={false}
+          className="wb-fcx-heatmap"
+          viewportRef={setScrollViewport}
+          orientation="horizontal"
+        >
           <div className="wb-fcx-heatmap-inner">
             <div className="wb-fcx-heat-months" aria-hidden="true">
               {monthLabels.map((item) => (
-                <span
-                  key={`${item.week}-${item.label}`}
-                  className="wb-fcx-heat-month"
-                  style={{ gridColumnStart: item.week + 1 }}
-                >
+                <span key={item.week} className="wb-fcx-heat-month" style={{ gridColumnStart: item.week + 1 }}>
                   {item.label}
                 </span>
               ))}
             </div>
-            <div className="wb-fcx-heat-grid">
+            <div className="wb-fcx-heat-grid" onKeyDown={handleKeys} onPointerLeave={() => setHovered(undefined)}>
               {weeks.map((week) => (
                 <div key={week[0].key} className="wb-fcx-heat-week">
-                  {week.map((day) => (
-                    <div
+                  {week.map((day) => day.inRange ? (
+                    <DsButton
+                      type="button"
                       key={day.key}
                       className="wb-fcx-heat-cell"
                       data-level={day.level}
-                      data-future={day.inRange ? undefined : 'true'}
-                      title={
-                        day.inRange
-                          ? t('stats.heatmap.cell', {
-                              date: dateFormat.format(day.date),
-                              count: day.count,
-                            })
-                          : undefined
-                      }
+                      data-date={day.key}
+                      tabIndex={day === active ? 0 : -1}
+                      aria-label={label(day)}
+                      aria-pressed={day.key === selected}
+                      onPointerEnter={(event) => { if (event.pointerType === 'mouse') setHovered(day.key); }}
+                      onFocus={() => { setHovered(undefined); setSelected(day.key); }}
+                      onClick={() => setSelected(day.key)}
                     />
-                  ))}
+                  ) : <span key={day.key} className="wb-fcx-heat-cell" data-future="true" />)}
                 </div>
               ))}
             </div>
           </div>
+        </ScrollArea>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <span className="text-xs tabular-nums text-muted-foreground">{label(detail)}</span>
+        <div className="wb-fcx-heat-legend" aria-hidden="true">
+          <span>{t('stats.heatmap.legendLess')}</span>
+          {[0, 1, 2, 3, 4].map((level) => (
+            <span key={level} className="wb-fcx-heat-cell" data-level={level} />
+          ))}
+          <span>{t('stats.heatmap.legendMore')}</span>
         </div>
-      </ScrollArea>
-      <div className="wb-fcx-heat-legend" aria-hidden="true">
-        <span>{t('stats.heatmap.legendLess')}</span>
-        {[0, 1, 2, 3, 4].map((level) => (
-          <span key={level} className="wb-fcx-heat-cell" data-level={level} />
-        ))}
-        <span>{t('stats.heatmap.legendMore')}</span>
       </div>
     </div>
   );

@@ -70,3 +70,31 @@
     outline: 2px solid Highlight;
   }
 }
+
+.sandbox-chat-toolbar {
+  container-type: inline-size;
+}
+
+/* Reserve room for the preview title when the user scales up the interface. */
+@container (max-width: 21rem) {
+  .sandbox-chat-save > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+/* A compact workbench window leaves a short row between its two menus. */
+@container (max-width: 150px) {
+  [data-chat-right-controls] .sandbox-chat-toolbar > :first-child {
+    overflow: hidden;
+    padding-left: 0;
+  }
+}
+
+/* Preserve the draggable titlebar between controls when the canvas is docked. */
+[data-chat-right-controls] .sandbox-chat-toolbar :is(button, [role="group"]) {
+  pointer-events: auto;
+}

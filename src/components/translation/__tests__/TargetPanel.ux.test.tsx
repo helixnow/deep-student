@@ -1,7 +1,12 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { TargetPanel } from '../TargetPanel';
+
+const card = vi.hoisted(() => ({ save: vi.fn(), queue: vi.fn(), notify: vi.fn() }));
+vi.mock('@/services/ankiApiAdapter', () => ({ ankiApiAdapter: { saveAnkiCards: card.save } }));
+vi.mock('@/components/anki/utils/queueSavedFlashcard', () => ({ queueSavedFlashcard: card.queue }));
+vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: card.notify }));
 
 vi.mock('@/components/shared/CommonTooltip', () => ({
   CommonTooltip: ({ children }: { children: React.ReactNode }) => <>{children}</>,
@@ -83,6 +88,7 @@ describe('TargetPanel 学习者交互体验', () => {
 
   it('流式翻译态依次展示准备中与实时生成字数胶囊', () => {
     const { rerender } = renderTargetPanel({ isTranslating: true, translatedText: '' });
+    expect(screen.getByTestId('translation-target-header')).toContainElement(screen.getByTestId('translation-streaming-pill'));
     expect(screen.getByTestId('translation-streaming-pill').textContent).toContain(
       'translation:target_section.streaming_preparing',
     );
@@ -124,6 +130,31 @@ describe('TargetPanel 学习者交互体验', () => {
     fireEvent.click(copyBtn);
     expect(onCopyResult).toHaveBeenCalledTimes(1);
     expect(copyBtn.textContent).toContain('translation:target_section.copied_short');
+  });
+
+  it('生词卡已保存但尚未确认入队时，不显示成功勾选或覆盖重试提示', async () => {
+    card.save.mockResolvedValueOnce({ cardIdMappings: [{ persistedId: 'stored-word' }] });
+    card.queue.mockResolvedValueOnce(false);
+    renderTargetPanel({ sourceText: 'ephemeral', translatedText: '短暂的' });
+    const save = screen.getByTestId('translation-save-flashcard-btn');
+    fireEvent.click(save);
+    await waitFor(() => expect(card.queue).toHaveBeenCalledWith('stored-word', expect.any(Function)));
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(card.notify).not.toHaveBeenCalled();
+    expect(save).not.toHaveTextContent('translation:target_section.saved_as_flashcard_short');
+    expect(card.save).toHaveBeenCalledOnce();
+    expect(save).toHaveAccessibleName('translation:target_section.retry_flashcard_queue');
+    const retry = card.queue.mock.calls[0][1];
+    card.queue.mockResolvedValueOnce(true);
+    fireEvent.click(save);
+    await waitFor(() => expect(save).toHaveAccessibleName('translation:target_section.saved_as_flashcard_short'));
+    expect(save).toBeDisabled();
+    await retry();
+    expect(card.save).toHaveBeenCalledOnce();
+    expect(card.queue.mock.calls.map(([id]) => id)).toEqual(['stored-word', 'stored-word']);
+    expect(card.notify).toHaveBeenCalledWith('success', expect.any(String), undefined, {
+      replaceKey: 'flashcard-queue:stored-word',
+    });
   });
 
   it('翻译结果区提供「存为生词闪卡」快捷按钮并触发回调与成功态反馈', async () => {

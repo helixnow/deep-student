@@ -145,7 +145,10 @@ export class VariantPipeline {
       const manager = this.deps.createManager(controller);
       const contexts: [VariantExecution, string][] = [];
       for (const [model, configId] of resolved) {
-        const variantId = `var_${globalThis.crypto.randomUUID()}`;
+        // Retry pre-allocates one version on the original answer. Match its id
+        // on the first stream so client and persisted variants stay aligned.
+        const variantId = (contexts.length === 0 ? options.targetVariantId : null)
+          ?? `var_${globalThis.crypto.randomUUID()}`;
         const ctx = manager.createVariant(variantId, model, assistantMessageId, shared, emitter);
         ctx.setConfigId(configId);
         const variantOptions = structuredClone(options);
@@ -170,8 +173,10 @@ export class VariantPipeline {
           multiVariantMode: true }, ...(runtime === null ? {} : { skillRuntimeBefore: runtime, skillRuntimeAfter: runtime }) },
         activeVariantId: skeletonVariants[0]?.id ?? null, variants: skeletonVariants, sharedContext: structuredClone(shared) };
       try {
-        owner.createMessageWithConn(this.deps.connection(), skeleton);
-        log.info(`[ChatV2::pipeline] Persisted skeleton assistant message: id=${assistantMessageId}, variants=${contexts.length}`);
+        if (!options.targetVariantId) {
+          owner.createMessageWithConn(this.deps.connection(), skeleton);
+          log.info(`[ChatV2::pipeline] Persisted skeleton assistant message: id=${assistantMessageId}, variants=${contexts.length}`);
+        }
       } catch (error) { log.warn(`[ChatV2::pipeline] Failed to persist skeleton assistant message (non-fatal): ${errorMessage(error)}`); }
       const contextRefs = structuredClone(request.userContextRefs ?? []);
       const baseline = this.deps.toolFace.load(sessionId);

@@ -47,8 +47,8 @@ function secondsMap(rows: readonly StudyDay[]): Map<string, number> {
 }
 
 export interface StudyTimeTrackerOptions {
-  /** Must atomically add all deltas and resolve only after commit. Failures are retried on the next flush. */
-  persist: (deltas: readonly StudyDay[]) => Promise<void>;
+  /** Resolve with the committed portion, or void when the full batch committed atomically. */
+  persist: (deltas: readonly StudyDay[]) => Promise<void | readonly StudyDay[]>;
   persistedDays?: readonly StudyDay[];
   idleThresholdMs?: number;
   now?: () => number;
@@ -135,8 +135,8 @@ export class StudyTimeTracker {
       // Snapshot inside the serialized operation, not when flush is requested.
       const deltas = [...this.pending].map(([date, seconds]) => ({ date, seconds }));
       if (!deltas.length) return;
-      await this.options.persist(deltas);
-      for (const { date, seconds } of deltas) {
+      const committed = await this.options.persist(deltas);
+      for (const { date, seconds } of committed || deltas) {
         this.persistedByDate.set(date, (this.persistedByDate.get(date) ?? 0) + seconds);
         const remaining = (this.pending.get(date) ?? 0) - seconds;
         if (remaining > 0) this.pending.set(date, remaining);

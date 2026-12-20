@@ -66,11 +66,11 @@
   min-height: 0;
   min-width: 0;
 
-  /* 回主视图：visibility 立即可见，transform/opacity 走过渡 */
+  /* 仅退场延迟隐藏。入场不把 visibility 列入过渡，避免全局减动时长
+     把 0s 改成 0.01ms，使主视图在还焦的那一帧仍不可见。 */
   transition:
     transform var(--wb-sys-pomo-view-ms) var(--wb-sys-pomo-view-ease),
-    opacity var(--wb-sys-pomo-view-ms) var(--wb-sys-pomo-view-ease),
-    visibility 0s;
+    opacity var(--wb-sys-pomo-view-ms) var(--wb-sys-pomo-view-ease);
 }
 
 .wb-sys-pomo:not([data-view='main']) .wb-sys-pomo-view-main {
@@ -468,27 +468,44 @@
   padding: 4px 10px 12px;
 }
 
-.wb-sys-pomo-controls-side {
-  flex: 1 0 auto;
+.wb-sys-pomo-tools,
+.wb-sys-pomo-extensions {
   display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 2px;
-  min-width: 0;
-}
-
-.wb-sys-pomo-controls-side.is-right {
-  justify-content: flex-end;
-}
-
-.wb-sys-pomo-controls-main {
-  display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-width: 0;
-  max-width: 100%;
+  gap: 4px;
+}
+
+.wb-sys-pomo-preview-note {
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+  text-align: center;
+}
+
+@container wb-pomo (max-width: 480px) {
+  .wb-sys-pomo-skip .wb-sys-pomo-btn-label,
+  .wb-sys-pomo-today-stats span,
+  .wb-sys-pomo-today-meta {
+    display: none;
+  }
+
+  .wb-sys-pomo-tools { gap: 0; }
+
+  .wb-sys-pomo-extensions,
+  .wb-sys-pomo-stop-confirm {
+    flex-basis: 100%;
+    justify-content: center;
+  }
+}
+
+@container wb-pomo (max-width: 369px) {
+  .wb-sys-pomo-today-streak { display: none; }
+
+  .wb-sys-pomo .wb-sys-pomo-play,
+  .wb-sys-pomo .wb-sys-pomo-controls-strict {
+    min-width: 76px;
+    padding-inline: 8px;
+  }
 }
 
 /* 主按钮定宽：开始专注/暂停/继续 切换时不挤压两侧图标 */
@@ -592,10 +609,6 @@
 /* ==== 迷你悬浮窗（如 260×300px）零滚动条自适应 ============================ */
 
 @container wb-pomo (max-height: 340px) {
-  .wb-sys-pomo-hero-scroll {
-    overflow: hidden;
-  }
-
   .wb-sys-pomo[data-wb-sys-app] .wb-sys-pomo-hero {
     gap: 6px;
     padding: 8px 10px;
@@ -627,8 +640,14 @@
   }
 
   .wb-sys-pomo-cycles,
-  .wb-sys-pomo-today {
+  .wb-sys-pomo-preview-note,
+  .wb-sys-pomo-today-info {
     display: none;
+  }
+
+  .wb-sys-pomo-today {
+    justify-content: center;
+    padding: 0;
   }
 
   .wb-sys-pomo-controls {
@@ -638,10 +657,8 @@
 }
 
 @container wb-pomo (max-width: 310px) {
-  .wb-sys-pomo .wb-sys-pomo-play {
-    min-width: 78px;
-    padding-inline: 10px;
-  }
+  .wb-sys-pomo-today-info { display: none; }
+  .wb-sys-pomo-today { justify-content: center; }
 
   .wb-sys-pomo .wb-sys-pomo-secondary-btn {
     padding-inline: 7px;

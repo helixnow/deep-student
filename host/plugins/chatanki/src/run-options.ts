@@ -135,24 +135,44 @@ function wrapped<T>(read: () => T): () => T {
   };
 }
 
+// A first chat can request a template directly, before either the template picker
+// or list_templates has populated a new library. Keep the usual ID lookup cheap.
+function withBuiltinTemplates(source: ChatAnkiTemplateSource, populate: () => void): ChatAnkiTemplateSource {
+  return {
+    ...source,
+    getById(id) {
+      const row = source.getById(id);
+      if (row !== null || source.listAll().length > 0) return row;
+      populate();
+      return source.getById(id);
+    },
+    listAll() {
+      const rows = source.listAll();
+      if (rows.length > 0) return rows;
+      populate();
+      return source.listAll();
+    },
+  };
+}
+
 export function chatAnkiTemplateSource(ctx: ToolExecutionContext): ChatAnkiTemplateSource | null {
   const db = ctx.mainDb ?? ctx.ankiDb ?? null;
   if (db !== null) {
     const settings = db.getSetting !== undefined ? db : ctx.settings ?? null;
-    return {
+    return withBuiltinTemplates({
       getById: (id) => db.getCustomTemplateById(id),
       listAll: () => db.getAllCustomTemplates(),
       defaultTemplateId: () => settings?.getSetting?.(DEFAULT_TEMPLATE_SETTING_KEY) ?? null,
-    };
+    }, () => db.importBuiltinTemplatesIfEmpty());
   }
   const templates = ctx.templates ?? null;
   if (templates === null) return null;
   const settings = ctx.settings ?? null;
-  return {
+  return withBuiltinTemplates({
     getById: (id) => wrapped(() => templates.get(id))(),
     listAll: () => wrapped(() => templates.list())(),
     defaultTemplateId: () => (settings === null ? null : settings.getSetting(DEFAULT_TEMPLATE_SETTING_KEY)),
-  };
+  }, wrapped(() => templates.importBuiltinTemplatesIfEmpty()));
 }
 
 /** `resolve_template_selection` (:10741–10868); errors are the tool failure text. */

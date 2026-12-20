@@ -508,6 +508,7 @@ export class ConcreteFileLeasePort implements FileLeasePort {
     threadId: string;
     ttlMs?: number;
     waitMs?: number;
+    onNewLease?: (release: () => boolean) => void;
   }): Promise<AcquireFileLeaseResult> {
     const res = await this.table.acquireLease({
       rootPath: input.rootPath,
@@ -516,6 +517,7 @@ export class ConcreteFileLeasePort implements FileLeasePort {
       threadId: input.threadId,
       ttlMs: input.ttlMs,
       waitMs: input.waitMs,
+      onNewLease: input.onNewLease,
     });
     if (res.granted) {
       return {

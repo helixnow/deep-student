@@ -5,9 +5,11 @@ import type { TodoItem, TodoList } from '../../types';
 
 const {
   createTodoItemApiMock,
+  deleteTodoItemApiMock,
   createTodoListApiMock,
   updateTodoItemApiMock,
   listTodoItemsApiMock,
+  reorderTodoItemsApiMock,
   listTodayItemsApiMock,
   listOverdueItemsApiMock,
   getTodoCountsSnapshotApiMock,
@@ -15,9 +17,11 @@ const {
   getActiveTodoSummaryApiMock,
 } = vi.hoisted(() => ({
   createTodoItemApiMock: vi.fn(),
+  deleteTodoItemApiMock: vi.fn(),
   createTodoListApiMock: vi.fn(),
   updateTodoItemApiMock: vi.fn(),
-  listTodoItemsApiMock: vi.fn(async () => []),
+  listTodoItemsApiMock: vi.fn(async (): Promise<TodoItem[]> => []),
+  reorderTodoItemsApiMock: vi.fn(),
   listTodayItemsApiMock: vi.fn(async () => []),
   listOverdueItemsApiMock: vi.fn(async () => []),
   getTodoCountsSnapshotApiMock: vi.fn(async () => null),
@@ -45,10 +49,8 @@ vi.mock('@/app/navigation/androidBackCoordinator', () => ({
   registerBackHandler: () => () => {},
   BACK_PRIORITY: { overlay: 10, view: 5 },
 }));
-vi.mock('@/features/pomodoro', () => ({
-  usePomodoroStore: { getState: () => ({ start: vi.fn() }) },
-}));
-vi.mock('@/features/pomodoro/api', () => ({
+vi.mock('@/features/pomodoro', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/pomodoro')>(),
   listPomodorosByTodo: vi.fn(async () => []),
 }));
 vi.mock('@/components/UnifiedNotification', () => ({
@@ -61,9 +63,11 @@ vi.mock('../../api', async (importOriginal) => {
     ...actual,
     listAllTags: vi.fn(async () => []),
     createTodoItem: createTodoItemApiMock,
+    deleteTodoItem: deleteTodoItemApiMock,
     createTodoList: createTodoListApiMock,
     updateTodoItem: updateTodoItemApiMock,
     listTodoItems: listTodoItemsApiMock,
+    reorderTodoItems: reorderTodoItemsApiMock,
     listTodayItems: listTodayItemsApiMock,
     listOverdueItems: listOverdueItemsApiMock,
     getTodoCountsSnapshot: getTodoCountsSnapshotApiMock,
@@ -73,6 +77,7 @@ vi.mock('../../api', async (importOriginal) => {
 });
 
 import { useTodoStore } from '../../stores/useTodoStore';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { TodoItemDetail } from '../main/TodoItemDetail';
 import { TodoQuickAdd } from '../main/TodoQuickAdd';
 import { SubtaskSection } from '../main/detail/SubtaskSection';
@@ -137,6 +142,7 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
       items: [],
       selectedItemId: null,
       quickAddPreset: null,
+      inputDrafts: {},
       isLoadingItems: false,
       isLoadingLists: false,
       itemsRequestVersion: 0,
@@ -246,6 +252,24 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
   });
 
   describe('useTodoStore rapid double-click / weak-network idempotency', () => {
+    it('keeps the exact reorder and a later creation in the same list in order', async () => {
+      const parent = makeItem({ id: 'P' });
+      const children = ['A', 'B'].map((id, i) => makeItem({ id, parentId: 'P', sortOrder: i + 1 }));
+      const current = [parent, ...children];
+      useTodoStore.setState({ items: current });
+      listTodoItemsApiMock.mockResolvedValueOnce(current);
+      const sorting = deferred<void>();
+      reorderTodoItemsApiMock.mockReturnValueOnce(sorting.promise);
+      createTodoItemApiMock.mockResolvedValueOnce(makeItem({ id: 'C', parentId: 'P' }));
+      const order = useTodoStore.getState().reorderSubtasks('P', ['B', 'A']);
+      await waitFor(() => expect(reorderTodoItemsApiMock).toHaveBeenCalledWith(INBOX.id, ['P', 'B', 'A']));
+      const add = useTodoStore.getState().createItem({ todoListId: INBOX.id, title: 'C', parentId: 'P' });
+      expect(createTodoItemApiMock).not.toHaveBeenCalled();
+      sorting.resolve();
+      await Promise.all([order, add]);
+      expect(createTodoItemApiMock).toHaveBeenCalledTimes(1);
+    });
+
     it('deduplicates concurrent identical createItem calls under weak network latency and releases lock in finally', async () => {
       const slowCreate = deferred<TodoItem>();
       createTodoItemApiMock.mockReturnValueOnce(slowCreate.promise);
@@ -305,6 +329,95 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
   });
 
   describe('TodoQuickAdd & SubtaskSection double-click guards', () => {
+    it('acknowledges the actual saved title and cross-midnight reminder, then undoes only that id without losing the next draft', async () => {
+      const slow = deferred<TodoItem>();
+      createTodoItemApiMock.mockResolvedValueOnce(makeItem({ id: 'first', title: '第一项' }))
+        .mockReturnValueOnce(slow.promise);
+      deleteTodoItemApiMock.mockResolvedValueOnce(undefined);
+      render(<TodoQuickAdd />);
+      const input = screen.getByPlaceholderText('todo:actions.quickAddPlaceholder');
+      fireEvent.change(input, { target: { value: '第一项' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await screen.findByText('第一项');
+      fireEvent.change(input, { target: { value: '第二项' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      fireEvent.change(input, { target: { value: '下一份报告 !高' } });
+      expect(screen.queryByText('英语作业')).toBeNull();
+      slow.resolve(makeItem({
+        id: 'saved-english', title: '英语作业', dueDate: '2030-05-11', dueTime: '00:10',
+        reminder: '2030-05-10T23:55',
+      }));
+      await screen.findByText('英语作业');
+      const receipt = screen.getByRole('status');
+      expect(receipt).toHaveTextContent('00:10');
+      expect(receipt).toHaveTextContent('23:55');
+      expect(receipt).toHaveTextContent('5月10日');
+      expect(receipt).toHaveTextContent('5月11日');
+      expect(receipt).not.toHaveTextContent('第一项');
+      fireEvent.click(screen.getByRole('button', { name: 'todo:notifications.undo' }));
+      await screen.findByText('todo:quickAdd.undone');
+      expect(deleteTodoItemApiMock).toHaveBeenCalledExactlyOnceWith('saved-english');
+      expect(showGlobalNotification).not.toHaveBeenCalled();
+      expect(input).toHaveValue('下一份报告 !高');
+      expect(input).toHaveFocus();
+    });
+
+    it('retains the saved receipt on a failed undo and never replaces a newer receipt when retry completes', async () => {
+      const slow = deferred<void>();
+      createTodoItemApiMock.mockResolvedValueOnce(makeItem({ id: 'first', title: '物理' }))
+        .mockResolvedValueOnce(makeItem({ id: 'second', title: '化学' }));
+      deleteTodoItemApiMock.mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(slow.promise);
+      render(<TodoQuickAdd />);
+      const input = screen.getByPlaceholderText('todo:actions.quickAddPlaceholder');
+      fireEvent.change(input, { target: { value: '物理' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      const undo = await screen.findByRole('button', { name: 'todo:notifications.undo' });
+      fireEvent.click(undo);
+      await waitFor(() => expect(undo).toBeEnabled());
+      expect(screen.getByRole('status')).toHaveTextContent('物理');
+      expect(showGlobalNotification).toHaveBeenCalledWith('error', 'offline', expect.anything(), undefined);
+      fireEvent.click(undo);
+      fireEvent.click(undo);
+      expect(undo).toBeDisabled();
+      expect(deleteTodoItemApiMock).toHaveBeenCalledTimes(2);
+      fireEvent.change(input, { target: { value: '化学' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await screen.findByText('化学');
+      await act(async () => slow.resolve());
+      expect(screen.getByRole('status')).toHaveTextContent('化学');
+      expect(screen.getByRole('button', { name: 'todo:notifications.undo' })).toBeEnabled();
+      expect(input).toHaveFocus();
+      act(() => useTodoStore.setState({ activeListId: 'other' }));
+      expect(screen.queryByRole('status')).toBeNull();
+    });
+
+    it('retains the next draft and a failed addition across view changes, isolated by list', async () => {
+      const slow = deferred<TodoItem>();
+      createTodoItemApiMock.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(makeItem({ title: 'A' }));
+      const { rerender } = render(<TodoQuickAdd />);
+      const input = () => document.querySelector('[data-todo-quick-add]') as HTMLInputElement;
+      fireEvent.change(input(), { target: { value: 'A' } });
+      fireEvent.keyDown(input(), { key: 'Enter' });
+      fireEvent.change(input(), { target: { value: 'B !p1' } });
+      rerender(<div />);
+      slow.reject(new Error('offline'));
+      await waitFor(() => expect(useTodoStore.getState().inputDrafts[`list:${INBOX.id}`]?.failed).toHaveLength(1));
+      useTodoStore.setState({ activeListId: 'other' });
+      rerender(<TodoQuickAdd />);
+      expect(input()).toHaveValue('');
+      expect(screen.queryByRole('button', { name: 'common:retry' })).toBeNull();
+      act(() => useTodoStore.setState({ activeListId: INBOX.id }));
+      expect(input()).toHaveValue('B !p1');
+      const retry = screen.getByRole('button', { name: 'common:retry' });
+      retry.focus();
+      fireEvent.click(retry);
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'common:retry' })).toBeNull());
+      expect(createTodoItemApiMock.mock.calls[1][0]).toMatchObject({ todoListId: INBOX.id, title: 'A' });
+      expect(input()).toHaveValue('B !p1');
+      expect(input()).toHaveFocus();
+      expect(screen.getByRole('status')).toHaveTextContent('A');
+    });
+
     it('prevents rapid double-clicking Add button or pressing Enter twice in TodoQuickAdd from creating 2 todos', async () => {
       const slowCreate = deferred<TodoItem>();
       createTodoItemApiMock.mockReturnValueOnce(slowCreate.promise);
@@ -338,6 +451,39 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
       await waitFor(() => {
         expect(screen.getByRole('button', { name: 'todo:actions.add' })).toBeEnabled();
       });
+    });
+
+    it('keeps new text and leaves focus alone while a slow add completes', async () => {
+      const slow = deferred<TodoItem>();
+      createTodoItemApiMock.mockReturnValueOnce(slow.promise);
+      render(<><TodoQuickAdd /><button>Elsewhere</button></>);
+      const input = document.querySelector('[data-todo-quick-add]') as HTMLInputElement;
+      fireEvent.change(input, { target: { value: 'A' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      fireEvent.change(input, { target: { value: 'B !p1' } });
+      const other = screen.getByText('Elsewhere');
+      other.focus();
+      slow.resolve(makeItem({ title: 'A' }));
+      await waitFor(() => expect(screen.getByRole('button', { name: 'todo:actions.add' })).toBeEnabled());
+      expect(input.value).toBe('B !p1');
+      expect(other).toHaveFocus();
+      expect(screen.queryByRole('status')).toBeNull();
+    });
+
+    it('retries a failed subtask separately from its successor', async () => {
+      const slow = deferred<TodoItem>();
+      createTodoItemApiMock.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(makeItem({ title: 'A' }));
+      const parent = makeItem({ id: 'parent' });
+      render(<SubtaskSection item={parent} subtasks={[]} />);
+      const input = screen.getByPlaceholderText('todo:subtasks.addPlaceholder');
+      fireEvent.change(input, { target: { value: 'A' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      fireEvent.change(input, { target: { value: 'B' } });
+      slow.reject(new Error('offline'));
+      fireEvent.click(await screen.findByRole('button', { name: 'common:retry' }));
+      await waitFor(() => expect(createTodoItemApiMock).toHaveBeenCalledTimes(2));
+      expect(createTodoItemApiMock.mock.calls[1][0]).toMatchObject({ title: 'A', parentId: 'parent' });
+      expect(input).toHaveValue('B');
     });
 
     it('prevents same-tick double click in SubtaskSection from firing duplicate createItem calls', async () => {

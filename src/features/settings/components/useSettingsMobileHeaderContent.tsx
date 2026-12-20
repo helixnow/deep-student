@@ -124,7 +124,7 @@ export function useSettingsMobileHeaderContent({
   ]);
 
   const SettingsBreadcrumb = useMemo(() => (
-    <h1 className="truncate text-lg font-semibold">
+    <h1 className="max-w-full truncate text-lg font-semibold" title={settingsBreadcrumbText}>
       {settingsBreadcrumbText}
     </h1>
   ), [settingsBreadcrumbText]);

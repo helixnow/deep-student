@@ -11,11 +11,17 @@ import type { ChatStoreState, GetState, SetState } from '../types';
 import { createRestoreActions } from '../restoreActions';
 
 const existsMock = vi.fn<(resourceId: string) => Promise<boolean>>();
+const getResource = vi.fn();
+const fetchProcessing = vi.fn();
+
+vi.mock('../../../components/input-bar/libraryAttachmentProcessing', () => ({
+  fetchLibraryAttachmentProcessing: (attachment: unknown) => fetchProcessing(attachment),
+}));
 
 vi.mock('../../../resources', () => ({
   resourceStoreApi: {
     exists: (resourceId: string) => existsMock(resourceId),
-    get: vi.fn(),
+    get: (resourceId: string) => getResource(resourceId),
     createOrReuse: vi.fn(),
   },
 }));
@@ -73,7 +79,7 @@ function createHarness(live: Partial<ChatStoreState> = {}) {
     state = { ...state, ...patch } as ChatStoreState;
   };
   const actions = createRestoreActions(set, () => state as ReturnType<GetState>);
-  return { actions, getState: () => state };
+  return { actions, getState: () => state, set };
 }
 
 /** 冲刷微任务与 setTimeout(0) 级别的宏任务 */
@@ -86,6 +92,10 @@ async function flushAsync(rounds = 6): Promise<void> {
 beforeEach(() => {
   existsMock.mockReset();
   existsMock.mockResolvedValue(true);
+  getResource.mockReset().mockResolvedValue({
+    sourceId: 'att_saved', metadata: { mimeType: 'text/plain', size: 17 },
+  });
+  fetchProcessing.mockReset().mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -93,6 +103,67 @@ afterEach(() => {
 });
 
 describe('restoreFromBackend — 保留加载前加入的未保存引用', () => {
+  it('恢复待发文件，不合并同名文件，不把固定、自动或选区引用变成附件', async () => {
+    const { actions, getState } = createHarness();
+    const a = { ...ref('res_aaaaa00001'), displayName: 'same.txt' };
+    const b = { ...ref('res_bbbbb00002'), displayName: 'same.txt' };
+    actions.restoreFromBackend(buildResponse([
+      a, b, { ...a, resourceId: 'res_ccccc00003', isSticky: true },
+      { ...b, resourceId: 'res_ddddd00004', autoLoaded: true },
+      { ...a, resourceId: 'res_eeeee00005', typeId: 'selection' },
+    ]));
+    expect(getState().attachments.map((a) => a.resourceId)).toEqual([a.resourceId, b.resourceId]);
+    await vi.waitFor(() => expect(getState().attachments[0]).toMatchObject({
+      status: 'ready', sourceId: 'att_saved', size: 17, mimeType: 'text/plain',
+    }));
+    expect(getState().pendingContextRefs).toHaveLength(5);
+    expect(getResource).toHaveBeenCalledTimes(2);
+  });
+
+  it('不覆盖真实上传项，PDF 沿用原注入模式和资源库进度', async () => {
+    const live = {
+      id: 'active-1', resourceId: 'res_aaaaa00001', name: 'live.txt', status: 'ready' as const,
+      type: 'document' as const, mimeType: 'text/plain', size: 345,
+    };
+    const { actions, getState } = createHarness({ sessionId: 'sess_parallel', attachments: [live] });
+    const pdf = { ...ref('res_bbbbb00002'), displayName: 'course.pdf', injectModes: { pdf: ['text'] } };
+    const progress = { stage: 'completed', percent: 100, readyModes: ['text'], mediaType: 'pdf' };
+    getResource.mockResolvedValue({ sourceId: 'file_pdf', metadata: { mimeType: 'application/pdf' } });
+    fetchProcessing.mockResolvedValue({ status: 'ready', processingStatus: progress });
+    actions.restoreFromBackend(buildResponse([{ ...ref(live.resourceId), displayName: live.name }, pdf]));
+    await vi.waitFor(() => expect(getState().attachments[1]?.processingStatus).toEqual(progress));
+    expect(getState().attachments[0]).toBe(live);
+    expect(getState().attachments).toHaveLength(2);
+    expect(getState().attachments[1].injectModes).toEqual(pdf.injectModes);
+    expect(getResource).toHaveBeenCalledTimes(1);
+  });
+
+  it('异步补全期间移除的文件不复活，确认缺失的资源同时移除引用与附件', async () => {
+    let release!: (value: unknown) => void;
+    getResource.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }))
+      .mockResolvedValueOnce(null);
+    const { actions, getState, set } = createHarness();
+    actions.restoreFromBackend(buildResponse([
+      { ...ref('res_aaaaa00001'), displayName: 'a.txt' },
+      { ...ref('res_bbbbb00002'), displayName: 'missing.txt' },
+    ]));
+    await vi.waitFor(() => expect(getResource).toHaveBeenCalledTimes(2));
+    set({ attachments: getState().attachments.slice(1), pendingContextRefs: getState().pendingContextRefs.slice(1) });
+    release({ sourceId: 'att_delayed' });
+    await vi.waitFor(() => expect(getState().pendingContextRefs).toHaveLength(0));
+    expect(getState().attachments).toHaveLength(0);
+  });
+
+  it('已加载会话清空附件后，旧服务器快照不能重新挂上已移除文件', () => {
+    const { actions, getState } = createHarness({
+      sessionId: 'sess_parallel', isDataLoaded: true, pendingContextRefsDirty: true,
+    });
+    actions.restoreFromBackend(buildResponse([{ ...ref('res_aaaaa00001'), displayName: 'removed.txt' }]));
+    expect(getState().pendingContextRefs).toEqual([]);
+    expect(getState().attachments).toEqual([]);
+    expect(getState().pendingContextRefsDirty).toBe(true);
+  });
+
   it('与快照按 resourceId 合并，并保持 dirty 让其落盘', async () => {
     const { actions, getState } = createHarness({
       sessionId: 'sess_parallel',

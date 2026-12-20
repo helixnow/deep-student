@@ -20,8 +20,10 @@ import {
   SortAscending,
   SortDescending,
   SquaresFour,
+  X,
 } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useImeSafeControlledValue } from '@/components/ui/shad/useImeSafeControlledValue';
 import {
   classifyWbSysWidth,
@@ -43,6 +45,7 @@ interface FinderToolbarProps {
   sortBy?: SortBy;
   sortOrder?: SortOrder;
   onSortChange?: (sortBy: SortBy, sortOrder: SortOrder) => void;
+  searchExpandSeq?: number;
   searchQuery?: string;
   onSearchChange?: (value: string) => void;
   /** View-honest placeholder (recent/trash/favorites/smart folder) */
@@ -263,6 +266,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
   sortBy = 'updatedAt',
   sortOrder = 'desc',
   onSortChange,
+  searchExpandSeq,
   searchQuery = '',
   onSearchChange,
   searchPlaceholder,
@@ -469,6 +473,19 @@ export const FinderToolbar = React.memo(function FinderToolbar({
   });
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [searchExpanded, setSearchExpanded] = useState(false);
+  const previousSearchSeq = useRef(searchExpandSeq);
+  const canExpandSearch = Boolean(onSearchChange) && !searchDisabled;
+  useLayoutEffect(() => {
+    if (searchExpandSeq === previousSearchSeq.current) return;
+    previousSearchSeq.current = searchExpandSeq;
+    if (!canExpandSearch) return;
+    setSearchExpanded(true);
+    const frame = requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [searchExpandSeq, canExpandSearch]);
   const isSearchOpen = !titlebarMode || searchExpanded || Boolean(searchQuery);
 
   const searchField = onSearchChange ? (
@@ -488,23 +505,47 @@ export const FinderToolbar = React.memo(function FinderToolbar({
           placeholder={resolvedSearchPlaceholder}
           aria-label={resolvedSearchPlaceholder}
           onKeyDown={(event) => {
-            if (event.key === 'Escape' && titlebarMode && !searchQuery) {
-              event.preventDefault();
+            if (event.key !== 'Escape' || isComposingKeyEvent(event)) return;
+            if (!searchQuery && !titlebarMode) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (searchQuery) {
+              onSearchChange('');
+            } else {
               setSearchExpanded(false);
               event.currentTarget.blur();
             }
           }}
-          onBlur={() => {
-            if (titlebarMode && !searchQuery) {
+          onBlur={(event) => {
+            searchInputProps.onBlur(event);
+            if (titlebarMode && !event.currentTarget.value) {
               setSearchExpanded(false);
             }
           }}
           className={cn(
             'h-7 w-full appearance-none rounded-lg border border-border/45 bg-background/60 pl-8 pr-2.5 text-ui [@media(pointer:coarse)]:!text-base text-foreground outline-none placeholder:text-foreground/45 focus:border-[color:var(--border)] focus:bg-background [&::-webkit-search-cancel-button]:hidden',
+            searchQuery && '!pr-8 [@media(pointer:coarse)]:!pr-11',
             // 标题栏模式受 38px 窗口 chrome 约束，触屏保持 40px；内嵌顶栏无高度约束，触屏升至 44px 命中区
             titlebarMode ? '[@media(pointer:coarse)]:!h-10' : '[@media(pointer:coarse)]:!h-11'
           )}
         />
+        {searchQuery && !searchDisabled && (
+          <DsButton
+            variant="ghost"
+            size="sm"
+            iconOnly
+            aria-label={t('finder.empty.clearSearch')}
+            title={t('finder.empty.clearSearch')}
+            className="absolute right-0 top-1/2 !h-7 !w-7 -translate-y-1/2 text-muted-foreground"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              onSearchChange('');
+              searchInputRef.current?.focus();
+            }}
+          >
+            <X size={13} aria-hidden="true" />
+          </DsButton>
+        )}
       </div>
     ) : (
       <DsButton

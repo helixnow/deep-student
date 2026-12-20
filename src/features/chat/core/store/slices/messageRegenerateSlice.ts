@@ -1,8 +1,6 @@
 import i18n from 'i18next';
 import type { Message, VariantStatus } from '../../types/message';
 import type { Block } from '../../types/block';
-import type { ContextRef } from '../../../resources/types';
-import type { EditMessageResult, RetryMessageResult } from '../../../adapters/types';
 import type { ChatStore } from '../../types';
 import type { ChatStoreState, GetState, SetState } from '../types';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -26,6 +24,33 @@ export function createMessageRegenerateSlice(
   set: SetState,
   getState: GetState,
 ) {
+  function removeDeletedMessages(deletedIds: string[]) {
+    set((s) => {
+      const newMessageMap = new Map(s.messageMap);
+      const newBlocks = new Map(s.blocks);
+      const deletedSet = new Set(deletedIds);
+
+      for (const deletedId of deletedIds) {
+        const msg = newMessageMap.get(deletedId);
+        if (msg) {
+          msg.blockIds.forEach((blockId) => newBlocks.delete(blockId));
+          if (msg.variants) {
+            msg.variants.forEach((v) => {
+              v.blockIds?.forEach((blockId) => newBlocks.delete(blockId));
+            });
+          }
+          newMessageMap.delete(deletedId);
+        }
+      }
+
+      return {
+        messageMap: newMessageMap,
+        messageOrder: s.messageOrder.filter((id) => !deletedSet.has(id)),
+        blocks: newBlocks,
+      };
+    });
+  }
+
   return {
     editAndResend: async (
       messageId: string,
@@ -77,15 +102,11 @@ export function createMessageRegenerateSlice(
         modePlugin.onSendMessage(state, newContent);
       }
 
-      set({ messageOperationLock: { messageId, operation: 'edit' } });
+      const index = state.messageOrder.indexOf(messageId);
+      const messagesToDelete = index < 0 ? [] : state.messageOrder.slice(index + 1);
+      set({ messageOperationLock: { messageId, operation: 'edit', expectedFollowingIds: messagesToDelete } });
 
-      const editAndResendCallback = (getState() as ChatStoreState & ChatStore & {
-        _editAndResendCallback?: ((
-          messageId: string,
-          newContent: string,
-          newContextRefs?: ContextRef[],
-        ) => Promise<EditMessageResult>) | null;
-      })._editAndResendCallback;
+      const editAndResendCallback = getState()._editAndResendCallback;
 
       if (!editAndResendCallback) {
         logChatV2('message', 'store', 'editAndResend_callback_missing', {
@@ -116,11 +137,6 @@ export function createMessageRegenerateSlice(
         snapshotBlocks.set(contentBlockId, originalContentBlock);
       }
 
-      const messageIndex = currentState.messageOrder.indexOf(messageId);
-      const messagesToDelete = messageIndex >= 0
-        ? currentState.messageOrder.slice(messageIndex + 1)
-        : [];
-
       if (contentBlockId) {
         set((s) => {
           const block = s.blocks.get(contentBlockId);
@@ -139,23 +155,7 @@ export function createMessageRegenerateSlice(
           messagesToDelete,
           count: messagesToDelete.length,
         }, 'info', { messageId });
-        console.log('[ChatStore] editAndResend: Deleting subsequent messages:', messagesToDelete);
-        set((s) => {
-          const newMessageMap = new Map(s.messageMap);
-          const newBlocks = new Map(s.blocks);
-          for (const msgId of messagesToDelete) {
-            const msg = newMessageMap.get(msgId);
-            if (msg) {
-              msg.blockIds.forEach((blockId) => newBlocks.delete(blockId));
-              newMessageMap.delete(msgId);
-            }
-          }
-          return {
-            messageMap: newMessageMap,
-            messageOrder: s.messageOrder.filter((id) => !messagesToDelete.includes(id)),
-            blocks: newBlocks,
-          };
-        });
+        removeDeletedMessages(messagesToDelete);
       }
 
       set({ sessionStatus: 'streaming' });
@@ -168,13 +168,8 @@ export function createMessageRegenerateSlice(
       console.log('[ChatStore] editAndResend:', messageId, 'new content length:', newContent.length);
 
       try {
-        const pendingRefs = currentState.pendingContextRefs;
-        const pendingRefsDirty = currentState.pendingContextRefsDirty === true;
-        const newContextRefs: ContextRef[] | undefined = pendingRefsDirty
-          ? [...pendingRefs]
-          : undefined;
-
-        const result = await editAndResendCallback(messageId, newContent, newContextRefs);
+        // 内联编辑器只编辑正文。undefined 让宿主复用原消息的引用快照。
+        const result = await editAndResendCallback(messageId, newContent, undefined);
         const newMessageId = result.newMessageId;
 
         if (result.deletedMessageIds && result.deletedMessageIds.length > 0) {
@@ -185,36 +180,17 @@ export function createMessageRegenerateSlice(
             count: deletedIds.length,
           }, 'info', { messageId });
 
-          set((s) => {
-            const newMessageMap = new Map(s.messageMap);
-            const newBlocks = new Map(s.blocks);
-            const deletedSet = new Set(deletedIds);
-
-            for (const deletedId of deletedIds) {
-              const msg = newMessageMap.get(deletedId);
-              if (msg) {
-                msg.blockIds.forEach((blockId) => newBlocks.delete(blockId));
-                if (msg.variants) {
-                  msg.variants.forEach((v) => {
-                    v.blockIds?.forEach((blockId) => newBlocks.delete(blockId));
-                  });
-                }
-                newMessageMap.delete(deletedId);
-              }
-            }
-
-            return {
-              messageMap: newMessageMap,
-              messageOrder: s.messageOrder.filter((id) => !deletedSet.has(id)),
-              blocks: newBlocks,
-            };
-          });
+          removeDeletedMessages(deletedIds);
 
           console.log('[ChatStore] editAndResend: Synced deleted messages from backend:', deletedIds);
         }
 
-        if (newMessageId) {
-          const currentChatParams = getState().chatParams;
+        // The host starts the pipeline before replying to the edit IPC. A
+        // stream event can already have created or completed this answer.
+        const afterEdit = getState();
+        if (newMessageId && !afterEdit.messageMap.has(newMessageId) &&
+            afterEdit.sessionStatus === 'streaming' && !afterEdit.currentStreamingMessageId) {
+          const currentChatParams = afterEdit.chatParams;
           const newAssistantMessage = {
             id: newMessageId,
             role: 'assistant' as const,
@@ -238,11 +214,6 @@ export function createMessageRegenerateSlice(
           console.log('[ChatStore] editAndResend: Created assistant message:', newMessageId);
         }
 
-        set((s) => ({
-          pendingContextRefs: s.pendingContextRefs.filter((ref) => ref.isSticky === true),
-          pendingContextRefsDirty: false,
-        }));
-
         logChatV2('message', 'store', 'editAndResend_completed', {
           messageId,
           newMessageId,
@@ -263,6 +234,7 @@ export function createMessageRegenerateSlice(
 
         set({
           sessionStatus: 'idle',
+          lastStreamOutcome: 'error',
           currentStreamingMessageId: null,
           messageMap: snapshotMessageMap,
           messageOrder: snapshotMessageOrder,
@@ -333,9 +305,7 @@ export function createMessageRegenerateSlice(
         modePlugin.onSendMessage(state, userContent);
       }
 
-      const retryCallback = (getState() as ChatStoreState & ChatStore & {
-        _retryCallback?: ((messageId: string, modelOverride?: string) => Promise<RetryMessageResult>) | null;
-      })._retryCallback;
+      const retryCallback = getState()._retryCallback;
 
       if (!retryCallback) {
         logChatV2('message', 'store', 'retryMessage_callback_missing', {
@@ -347,7 +317,9 @@ export function createMessageRegenerateSlice(
         return;
       }
 
-      set({ messageOperationLock: { messageId, operation: 'retry' } });
+      const index = state.messageOrder.indexOf(messageId);
+      const expectedFollowingIds = index < 0 ? [] : state.messageOrder.slice(index + 1);
+      set({ messageOperationLock: { messageId, operation: 'retry', expectedFollowingIds } });
 
       const preRetrySessionStatus = state.sessionStatus;
       const preRetryCurrentStreamingMessageId = state.currentStreamingMessageId;
@@ -396,23 +368,17 @@ export function createMessageRegenerateSlice(
         };
         snapshot.messageMap.set(messageId, deepCloneForSnapshot(message));
 
-        const isParallelRetry = (currentState.pendingParallelModelIds?.length ?? 0) >= 2;
-        const preserveVersion = message.role === 'assistant' && !isParallelRetry;
         const hadExistingVariants = Boolean(message.variants && message.variants.length > 0);
-        const optimisticPendingVariantId = preserveVersion
-          ? `var_pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-          : null;
+        const optimisticPendingVariantId = `var_pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
         logChatV2('message', 'store', 'retryMessage_clearing_blocks', {
           messageId,
           originalBlockIds,
           count: originalBlockIds.length,
-          preserveVersion,
         }, 'info', { messageId });
 
         set((s) => {
           const newMessageMap = new Map(s.messageMap);
-          const newBlocks = new Map(s.blocks);
           const newStreamingVariantIds = new Set(s.streamingVariantIds);
 
           const originalMessage = newMessageMap.get(messageId);
@@ -423,72 +389,61 @@ export function createMessageRegenerateSlice(
             nextMeta.modelDisplayName = resolvedModelDisplayName;
             nextMeta.chatParams = { ...currentState.chatParams };
 
-            if (preserveVersion && optimisticPendingVariantId) {
-              const baseVariants = originalMessage.variants && originalMessage.variants.length > 0
-                ? originalMessage.variants.map((v) => ({
-                    ...v,
-                    meta: { ...v.meta, versioned: true },
-                  }))
-                : [
-                    {
-                      id: `var_v1_${messageId}`,
-                      modelId: originalMessage._meta?.modelId || resolvedModelDisplayName || resolvedModelId || 'default',
-                      blockIds: [...originalMessage.blockIds],
-                      status: (originalMessage._meta?.stoppedByUser ? 'cancelled' : 'success') as VariantStatus,
-                      ...(originalMessage._meta?.usage ? { usage: originalMessage._meta.usage } : {}),
-                      createdAt: originalMessage.timestamp,
-                      meta: {
-                        ...(originalMessage._meta?.executionSnapshot ? { executionSnapshot: originalMessage._meta.executionSnapshot } : {}),
-                        ...(originalMessage._meta?.skillSnapshotBefore ? { skillSnapshotBefore: originalMessage._meta.skillSnapshotBefore } : {}),
-                        ...(originalMessage._meta?.skillSnapshotAfter ? { skillSnapshotAfter: originalMessage._meta.skillSnapshotAfter } : {}),
-                        ...(originalMessage._meta?.skillRuntimeBefore ? { skillRuntimeBefore: originalMessage._meta.skillRuntimeBefore } : {}),
-                        ...(originalMessage._meta?.skillRuntimeAfter ? { skillRuntimeAfter: originalMessage._meta.skillRuntimeAfter } : {}),
-                        versioned: true,
-                      },
+            const baseVariants = originalMessage.variants && originalMessage.variants.length > 0
+              ? originalMessage.variants.map((v) => ({
+                  ...v,
+                  meta: { ...v.meta, versioned: true },
+                }))
+              : [
+                  {
+                    id: `var_v1_${messageId}`,
+                    modelId: originalMessage._meta?.modelId || resolvedModelDisplayName || resolvedModelId || 'default',
+                    blockIds: [...originalMessage.blockIds],
+                    status: (originalMessage._meta?.stoppedByUser ? 'cancelled' : 'success') as VariantStatus,
+                    ...(originalMessage._meta?.usage ? { usage: originalMessage._meta.usage } : {}),
+                    createdAt: originalMessage.timestamp,
+                    meta: {
+                      ...(originalMessage._meta?.executionSnapshot ? { executionSnapshot: originalMessage._meta.executionSnapshot } : {}),
+                      ...(originalMessage._meta?.skillSnapshotBefore ? { skillSnapshotBefore: originalMessage._meta.skillSnapshotBefore } : {}),
+                      ...(originalMessage._meta?.skillSnapshotAfter ? { skillSnapshotAfter: originalMessage._meta.skillSnapshotAfter } : {}),
+                      ...(originalMessage._meta?.skillRuntimeBefore ? { skillRuntimeBefore: originalMessage._meta.skillRuntimeBefore } : {}),
+                      ...(originalMessage._meta?.skillRuntimeAfter ? { skillRuntimeAfter: originalMessage._meta.skillRuntimeAfter } : {}),
+                      versioned: true,
                     },
-                  ];
-              const nextVariant = {
-                id: optimisticPendingVariantId,
-                modelId: resolvedModelDisplayName || resolvedModelId || 'default',
-                blockIds: [],
-                status: 'streaming' as VariantStatus,
-                createdAt: Date.now(),
-                meta: { versioned: true },
-              };
-              newStreamingVariantIds.add(optimisticPendingVariantId);
-              newMessageMap.set(messageId, {
-                ...originalMessage,
-                blockIds: [],
-                variants: [...baseVariants, nextVariant],
-                activeVariantId: optimisticPendingVariantId,
-                _meta: nextMeta,
-              });
-            } else {
-              newMessageMap.set(messageId, {
-                ...originalMessage,
-                blockIds: [],
-                _meta: nextMeta,
-              });
-              for (const blockId of originalBlockIds) {
-                newBlocks.delete(blockId);
-              }
-            }
+                  },
+                ];
+            const nextVariant = {
+              id: optimisticPendingVariantId,
+              modelId: resolvedModelDisplayName || resolvedModelId || 'default',
+              blockIds: [],
+              status: 'streaming' as VariantStatus,
+              createdAt: Date.now(),
+              // Parallel blocks are assigned by variant_start, not the single-stream router.
+              meta: { versioned: (currentState.pendingParallelModelIds?.length ?? 0) < 2 },
+            };
+            newStreamingVariantIds.add(optimisticPendingVariantId);
+            newMessageMap.set(messageId, {
+              ...originalMessage,
+              blockIds: [],
+              variants: [...baseVariants, nextVariant],
+              activeVariantId: optimisticPendingVariantId,
+              _meta: nextMeta,
+            });
           }
 
           return {
             messageMap: newMessageMap,
-            blocks: newBlocks,
             streamingVariantIds: newStreamingVariantIds,
             currentStreamingMessageId: messageId,
           };
         });
 
-        console.log('[ChatStore] retryMessage: Prepared message for regeneration:', messageId, { preserveVersion });
+        console.log('[ChatStore] retryMessage: Prepared message for regeneration:', messageId);
 
         const result = await retryCallback(messageId, modelOverride);
         const returnedMessageId = result.messageId;
 
-        if (preserveVersion && optimisticPendingVariantId) {
+        {
           let deferredSwitchVariantId: string | undefined;
           set((s) => {
             const msg = s.messageMap.get(messageId);
@@ -499,18 +454,20 @@ export function createMessageRegenerateSlice(
             newStreamingVariantIds.delete(optimisticPendingVariantId);
 
             if (result.newVariantId) {
-              const pendingVariant = msg.variants.find((v) => v.id === optimisticPendingVariantId);
+              const started = msg.variants.find((v) => v.id === result.newVariantId);
+              const pendingVariant = started ?? msg.variants.find((v) => v.id === optimisticPendingVariantId);
               const isStillStreaming =
                 s.sessionStatus === 'streaming'
                 && (!pendingVariant || pendingVariant.status === 'streaming' || pendingVariant.status === 'pending');
               if (isStillStreaming) {
                 newStreamingVariantIds.add(result.newVariantId);
               }
-              const swappedVariants = msg.variants.map((v) =>
-                v.id === optimisticPendingVariantId
+              // The first variant_start can precede the retry IPC acknowledgement.
+              const swappedVariants = started
+                ? msg.variants.filter((v) => v.id !== optimisticPendingVariantId)
+                : msg.variants.map((v) => v.id === optimisticPendingVariantId
                   ? { ...v, id: result.newVariantId! }
-                  : v,
-              );
+                  : v);
               const nextActiveVariantId =
                 msg.activeVariantId === optimisticPendingVariantId
                   ? result.newVariantId
@@ -573,6 +530,11 @@ export function createMessageRegenerateSlice(
           );
         }
 
+        if (result.deletedMessageIds?.length) {
+          // Parallel retries recreate the target using the same id. The host
+          // includes its old row in deleted_message_ids alongside the suffix.
+          removeDeletedMessages(result.deletedMessageIds.filter((id) => id !== messageId));
+        }
         if (result.deletedVariantIds && result.deletedVariantIds.length > 0) {
           const deletedVariantIds = result.deletedVariantIds;
           logChatV2('message', 'store', 'retryMessage_sync_deleted_variants', {
@@ -638,6 +600,7 @@ export function createMessageRegenerateSlice(
         if (snapshot) {
           set({
             sessionStatus: snapshot.sessionStatus,
+            lastStreamOutcome: 'error',
             currentStreamingMessageId: snapshot.currentStreamingMessageId,
             messageMap: snapshot.messageMap,
             messageOrder: snapshot.messageOrder,
@@ -750,6 +713,7 @@ export function createMessageRegenerateSlice(
 
         return {
           sessionStatus: 'idle',
+          lastStreamOutcome: 'cancelled',
           currentStreamingMessageId: null,
           activeBlockIds: new Set(),
           streamingVariantIds: new Set(),
@@ -790,6 +754,7 @@ export function createMessageRegenerateSlice(
 
         return {
           sessionStatus: 'idle',
+          lastStreamOutcome: 'cancelled',
           currentStreamingMessageId: null,
           activeBlockIds: new Set(),
           blocks: newBlocks,
@@ -799,6 +764,7 @@ export function createMessageRegenerateSlice(
           pendingApprovalRequest: null,
           pendingParallelModelIds: null,
           modelRetryTarget: null,
+          modelRetryFollowingIds: undefined,
         };
       });
     },

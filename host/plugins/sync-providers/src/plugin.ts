@@ -35,6 +35,8 @@ export const COMMANDS = [
   'cloud_sync_get_device_id',
   'cloud_sync_get_status',
   'cloud_sync_list_versions',
+  'cloud_sync_recover_object',
+  'cloud_sync_release_transfer',
   'cloud_sync_upload',
 ] as const;
 

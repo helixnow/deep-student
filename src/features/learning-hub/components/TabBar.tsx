@@ -1,3 +1,4 @@
+import { preferredScrollBehavior } from '@/styles/motion-springs';
 /**
  * TabBar - 学习资源标签页栏（简洁风格）
  *
@@ -281,7 +282,7 @@ const TabItem: React.FC<TabItemProps> = React.memo(({
         className={cn(
           // Tahoe Finder tab strip: one continuous row with a single active capsule.
           // 触屏 pr-[76px]：为常显的「更多（36px） + 关闭」两个入口留出充足空间，互不重叠
-          'group/tab relative flex items-center gap-1.5 pl-2.5 pr-1.5 hover:pr-7 h-[30px] [@media(pointer:coarse)]:h-[38px] [@media(pointer:coarse)]:pr-[76px] rounded-lg cursor-default select-none my-[3px]',
+          'group/tab relative flex items-center gap-1.5 pl-2.5 pr-7 h-[30px] [@media(pointer:coarse)]:h-[38px] [@media(pointer:coarse)]:pr-[76px] rounded-lg cursor-default select-none my-[3px]',
           // 触屏热区补足 44px：上下各伸出 3px（吃掉 my-[3px]）；用上下两条伪元素而非整面
           // after:-inset-y；「更多/关闭」按钮以 z-[1] 在各自列内压过这两条切换热区
           '[@media(pointer:coarse)]:before:absolute [@media(pointer:coarse)]:before:inset-x-0 [@media(pointer:coarse)]:before:bottom-full [@media(pointer:coarse)]:before:h-[3px] [@media(pointer:coarse)]:before:content-[""]',
@@ -457,7 +458,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   const scroll = useCallback((dir: 'left' | 'right') => {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollBy({ left: dir === 'left' ? -160 : 160, behavior: 'smooth' });
+    el.scrollBy({ left: dir === 'left' ? -160 : 160, behavior: preferredScrollBehavior() });
   }, []);
 
   // 标签页重排
@@ -502,9 +503,9 @@ export const TabBar: React.FC<TabBarProps> = ({
     const containerRect = container.getBoundingClientRect();
     const elRect = activeEl.getBoundingClientRect();
     if (elRect.left < containerRect.left) {
-      container.scrollBy({ left: elRect.left - containerRect.left - 8, behavior: 'smooth' });
+      container.scrollBy({ left: elRect.left - containerRect.left - 8, behavior: preferredScrollBehavior() });
     } else if (elRect.right > containerRect.right) {
-      container.scrollBy({ left: elRect.right - containerRect.right + 8, behavior: 'smooth' });
+      container.scrollBy({ left: elRect.right - containerRect.right + 8, behavior: preferredScrollBehavior() });
     }
   }, [activeTabId]);
 

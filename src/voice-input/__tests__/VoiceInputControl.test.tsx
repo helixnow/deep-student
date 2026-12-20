@@ -39,6 +39,83 @@ function renderControl(overrides: Partial<React.ComponentProps<typeof VoiceInput
 }
 
 describe('VoiceInputControl', () => {
+  it('keeps the pressed button mounted and stops on release of the same pointer outside it', () => {
+    vi.useFakeTimers();
+    try {
+      const actions = {
+        onToggleRecording: vi.fn(),
+        onStartHoldRecording: vi.fn(),
+        onStopHoldRecording: vi.fn(),
+        onCancelRecording: vi.fn(),
+      };
+      const { rerender } = renderControl(actions);
+      const button = screen.getByRole('button', { name: /voice input/i });
+      const pointer = (type: string, id: number) =>
+        Object.assign(new Event(type, { bubbles: true }), { pointerId: id, pointerType: 'touch' });
+      fireEvent(button, pointer('pointerdown', 7));
+      vi.advanceTimersByTime(250);
+      rerender(
+        <VoiceInputControl
+          {...actions}
+          state={{ phase: 'recording', elapsedMs: 1000, hotkey: 'mod+shift+space', level: 0, errorCode: null }}
+        />
+      );
+      expect(screen.getByRole('button', { name: /voice input/i })).toBe(button);
+      fireEvent(document.body, pointer('pointerup', 9));
+      expect(actions.onStopHoldRecording).not.toHaveBeenCalled();
+      fireEvent(document.body, pointer('pointerup', 7));
+      fireEvent(button, pointer('lostpointercapture', 7));
+      expect(fireEvent.touchEnd(button)).toBe(false);
+      expect(actions.onStopHoldRecording).toHaveBeenCalledTimes(1);
+      expect(actions.onCancelRecording).not.toHaveBeenCalled();
+
+      // 移出后没有合成 click，下一次真实点击仍须生效。
+      fireEvent(button, pointer('pointerdown', 8));
+      fireEvent(button, pointer('pointerup', 8));
+      expect(fireEvent.touchEnd(button)).toBe(true);
+      fireEvent.click(button, { detail: 1 });
+      expect(actions.onToggleRecording).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('discards interrupted holds, including a press unmounted before its timer fires', () => {
+    vi.useFakeTimers();
+    try {
+      const onStartHoldRecording = vi.fn();
+      const onStopHoldRecording = vi.fn();
+      const onCancelRecording = vi.fn();
+      const { unmount } = renderControl({ onStartHoldRecording, onStopHoldRecording, onCancelRecording });
+      const button = screen.getByRole('button', { name: /voice input/i });
+      fireEvent.pointerDown(button);
+      vi.advanceTimersByTime(250);
+      fireEvent.pointerCancel(button);
+      fireEvent.pointerUp(button);
+      expect(onCancelRecording).toHaveBeenCalledTimes(1);
+      expect(onStopHoldRecording).not.toHaveBeenCalled();
+
+      fireEvent.pointerDown(button);
+      unmount();
+      vi.advanceTimersByTime(250);
+      expect(onStartHoldRecording).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('offers cancellation while waiting for microphone access', () => {
+    const onCancelRecording = vi.fn();
+    renderControl({
+      state: { phase: 'idle', awaitingMicrophone: true, elapsedMs: 0, hotkey: 'mod+shift+space', level: 0, errorCode: null },
+      onCancelRecording,
+    });
+    expect(screen.getByRole('button', { name: /voice input/i })).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getByTestId('voice-input-cancel-btn')).toBeEnabled();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onCancelRecording).toHaveBeenCalledTimes(1);
+  });
+
   it('renders idle, recording, transcribing, disabled, and error states', () => {
     const { rerender } = renderControl();
     expect(screen.getByRole('button', { name: /voice input/i })).toHaveAttribute('data-phase', 'idle');

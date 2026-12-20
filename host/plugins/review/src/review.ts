@@ -9,6 +9,8 @@
  * - 统计与记忆曲线：`review-statistics.ts`
  * - 进度重置与记忆状态重算：`review-memory.ts`
  */
+import { CommandError } from '../../../kernel/api.ts';
+import { AppError } from '../../../platform/errors/api.ts';
 import type { DatabaseHandle, SqlExecutor, SyncTransaction } from '../../../platform/storage/api.ts';
 import { scheduleFsrs7, fsrs7Curve, fsrs7Recall } from './fsrs7.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
@@ -27,7 +29,7 @@ import {
   type FsrsReviewStatistics, type FsrsSchedulerConfig, type FsrsSchedulerConfigUpdate,
   type FsrsStats, type FsrsSuspendResult, type FsrsUndoableReview, type FsrsUndoResult,
 } from './fsrs-types.ts';
-import { rfcNanosAfter, utcNow } from './clock.ts';
+import { nextReviewStamp, utcNow } from './clock.ts';
 import {
   applyMasteryBiasToOutcome, applyMasteryBiasToOutcomes, diagnosticError, interleaveNewCards, scheduleAllRatings, type RatingScheduler,
 } from './review-scheduling.ts';
@@ -47,6 +49,12 @@ import { ReviewRuntime } from './review-runtime.ts';
 import { f32Json, type FsrsTrainer } from './fsrs-trainer.ts';
 import { f64Json, readConfigObjectExact, swapRemove } from './config-json.ts';
 import * as repo from '../repository/fsrs.ts';
+
+function reviewStateChanged(cardStateId: string, lastReviewMs: number | null): CommandError {
+  return new CommandError(AppError.with_details('Conflict', 'card was rated elsewhere; refresh and retry', {
+    errorCode: 'fsrs_review_state_changed', cardStateId, lastReviewMs,
+  }));
+}
 
 export {
   applyMasteryBiasToOutcome, applyMasteryBiasToOutcomes, scheduleReviewOutcome,
@@ -290,7 +298,7 @@ export class FsrsReviewService {
       if (isErrorCard) throw diagnosticError(before.ankiCardId);
       if (before.suspended) throw appError('Validation', 'card is suspended');
       if (enforceExpectedLastReview && before.lastReviewMs !== expectedLastReviewMs) {
-        throw appError('Conflict', 'card was rated elsewhere; refresh and retry');
+        throw reviewStateChanged(cardStateId, before.lastReviewMs);
       }
 
       const config = repo.loadSchedulerConfig(tx, before.deckId ?? DEFAULT_DECK_ID, this.warn);
@@ -315,7 +323,7 @@ export class FsrsReviewService {
         && (outcome.lapses - threshold) % halfThreshold === 0;
       const leechFlag = before.leech || leechTriggered;
       const autoSuspend = leechTriggered && config.leechAction === 'suspend';
-      const rateRfc = now.rfc === before.updatedAt ? rfcNanosAfter(now, 1n) : now.rfc;
+      const rateRfc = nextReviewStamp(now, before.updatedAt);
 
       const updated = repo.updateStateAfterRate(
         tx, cardStateId, outcome, nowMs, rateRfc, config.desiredRetention,
@@ -324,7 +332,8 @@ export class FsrsReviewService {
       );
       if (updated !== 1) {
         if (enforceExpectedLastReview) {
-          throw appError('Conflict', 'card was rated elsewhere; refresh and retry');
+          const current = repo.loadStateById(tx, cardStateId);
+          if (current !== null) throw reviewStateChanged(cardStateId, current.lastReviewMs);
         }
         throw appError('NotFound', `fsrs card state not found: ${cardStateId}`);
       }
@@ -386,7 +395,7 @@ export class FsrsReviewService {
       const currentlyBuried = before.buriedUntilMs !== null && before.buriedUntilMs > nowMs;
       if (currentlyBuried === buried) return { state: before, changed: false };
       const until = buried ? logicalDayBoundsMs(nowMs, config.dayRolloverHour)[1] : null;
-      repo.updateBuried(tx, cardStateId, until, now.rfc);
+      repo.updateBuried(tx, cardStateId, until, nextReviewStamp(now, before.updatedAt));
       const state = repo.loadStateById(tx, cardStateId);
       if (state === null) throw appError('Database', 'state missing after bury update');
       return { state, changed: true };
@@ -403,12 +412,12 @@ export class FsrsReviewService {
 
   private setSuspended(cardStateId: string, suspended: boolean): FsrsSuspendResult {
     if (rustTrim(cardStateId).length === 0) throw appError('Validation', 'cardStateId is required');
-    const now = utcNow().rfc;
+    const now = utcNow();
     return this.tx('immediate', tx => {
       const before = repo.loadStateById(tx, cardStateId);
       if (before === null) throw appError('NotFound', `fsrs card state not found: ${cardStateId}`);
       if (before.suspended === suspended) return { state: before, changed: false };
-      const updated = repo.updateSuspended(tx, cardStateId, suspended, before.suspended, now);
+      const updated = repo.updateSuspended(tx, cardStateId, suspended, before.suspended, nextReviewStamp(now, before.updatedAt));
       if (updated !== 1) throw appError('Conflict', 'card state changed while updating suspension');
       const state = repo.loadStateById(tx, cardStateId);
       if (state === null) throw appError('Database', 'state missing after suspension update');
@@ -454,7 +463,7 @@ export class FsrsReviewService {
         throw appError('Validation', 'review log contains a damaged FSRS snapshot');
       }
       const expectedUpdatedAt = current.updatedAt;
-      const now = nowInstant.rfc === expectedUpdatedAt ? rfcNanosAfter(nowInstant, 1n) : nowInstant.rfc;
+      const now = nextReviewStamp(nowInstant, expectedUpdatedAt);
       const restored = repo.restoreStateFromSnapshot(
         tx, cardStateId, snapshot, log.reviewMs, expectedUpdatedAt, now,
       );
@@ -554,8 +563,7 @@ export class FsrsReviewService {
         return { status: 'updated', state: current, changed: false };
       }
       const now = utcNow();
-      let stamp = now.rfc;
-      if (stamp === record.state.updatedAt) stamp = rfcNanosAfter(now, 1n);
+      const stamp = nextReviewStamp(now, record.state.updatedAt);
       const updated = repo.updateAgentSuspended(
         tx, record.state.id, cardId, version,
         record.state.suspended, suspended, stamp,
@@ -633,8 +641,7 @@ export class FsrsReviewService {
         return { status: 'blocked', reason: 'undo_snapshot_invalid', current };
       }
       const now = utcNow();
-      let stamp = now.rfc;
-      if (stamp === record.state.updatedAt) stamp = rfcNanosAfter(now, 1n);
+      const stamp = nextReviewStamp(now, record.state.updatedAt);
       const restored = repo.restoreAgentState(
         tx, record.state.id, cardId, version, snapshot,
         latest.reviewMs, record.state.updatedAt, stamp,

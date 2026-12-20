@@ -31,8 +31,10 @@ import { GroupTitle } from "../settingsTabPrimitives";
 import {
   resolveCloudStorageConfig,
   toRuntimeCloudStorageConfig,
+  toSafeCloudStorageConfig,
+  type SafeCloudStorageConfig,
 } from "@/utils/cloudStorageApi";
-import { formatBytes, getDatabaseDisplayName } from "@/types/dataGovernance";
+import { formatBytes, getDatabaseDisplayName, getSyncTableDisplayName } from "@/types/dataGovernance";
 import { getErrorMessage } from "@/utils/errorUtils";
 import { UnsyncedPendingUploadsContext } from "./unsyncedPendingUploadsContext";
 
@@ -68,7 +70,7 @@ export type UnsyncedItemKind =
 
 export interface UnsyncedItem {
   kind: UnsyncedItemKind;
-  scope: "blob" | "asset";
+  scope: "blob" | "asset" | "workspace";
   key: string;
   counterpart?: string | null;
   size?: number | null;
@@ -76,6 +78,7 @@ export interface UnsyncedItem {
 }
 
 export interface UnsyncedItemsReport {
+  recordRootState?: "empty" | "populated" | "unknown";
   items: UnsyncedItem[];
   itemsTruncated: boolean;
   totalUnsynced: number;
@@ -83,6 +86,11 @@ export interface UnsyncedItemsReport {
   assetEntriesTotal: number;
   encryptionEnabled: boolean;
   generatedAt: string;
+}
+
+export interface VerifiedRecordRoot {
+  state: "empty" | "populated";
+  target: SafeCloudStorageConfig;
 }
 
 /** 类别展示顺序（可重试的排最前，需要用户改名的排后） */
@@ -119,19 +127,21 @@ const KIND_SUGGESTION_KEYS = {
   invalidKey: "sync:unsynced.kind.invalidKey.suggestion",
 } as const;
 
-async function fetchUnsyncedItems(): Promise<UnsyncedItemsReport | null> {
+async function fetchUnsyncedItems() {
   const config = await resolveCloudStorageConfig();
   if (!config) return null;
-  return invoke<UnsyncedItemsReport>("data_governance_list_unsynced_items", {
+  const report = await invoke<UnsyncedItemsReport>("data_governance_list_unsynced_items", {
     cloudConfig: toRuntimeCloudStorageConfig(config),
   });
+  return { report, config };
 }
 
 export const UnsyncedItemsPanel: React.FC<{
   refreshSignal?: string | number;
   onRunSync?: () => void | boolean | Promise<void | boolean>;
+  onRecordRootChange?: (root: VerifiedRecordRoot | null) => void;
   showPendingUploads?: boolean;
-}> = ({ refreshSignal, onRunSync, showPendingUploads }) => {
+}> = ({ refreshSignal, onRunSync, onRecordRootChange, showPendingUploads }) => {
   const { t } = useTranslation(["sync", "common", "data"]);
   const contextShowPendingUploads = React.useContext(UnsyncedPendingUploadsContext);
   const enablePendingUploads = showPendingUploads ?? contextShowPendingUploads;
@@ -154,6 +164,7 @@ export const UnsyncedItemsPanel: React.FC<{
 
   const refresh = useCallback(async () => {
     const seq = ++requestSeq.current;
+    onRecordRootChange?.(null);
     setLoading(true);
     setError(null);
     const localBreakdownPromise = enablePendingUploads
@@ -173,7 +184,11 @@ export const UnsyncedItemsPanel: React.FC<{
         setReport(null);
       } else {
         setConfigMissing(false);
-        setReport(result);
+        setReport(result.report);
+        const state = result.report?.recordRootState;
+        if (state === "empty" || state === "populated") {
+          onRecordRootChange?.({ state, target: toSafeCloudStorageConfig(result.config) });
+        }
       }
     } catch (e: unknown) {
       if (seq !== requestSeq.current) return;
@@ -184,7 +199,7 @@ export const UnsyncedItemsPanel: React.FC<{
     } finally {
       if (seq === requestSeq.current) setLoading(false);
     }
-  }, [enablePendingUploads]);
+  }, [enablePendingUploads, onRecordRootChange]);
 
   useRefreshOnReturn(refresh);
 
@@ -267,6 +282,7 @@ export const UnsyncedItemsPanel: React.FC<{
                           </span>
                           <span className="tabular-nums">{db.pending_changes}</span>
                           {db.tables.map((tbl) => {
+                            const tableLabel = getSyncTableDisplayName(tbl.table_name, t);
                             const isExpanded = Boolean(
                               expandedTables[`${db.id}::${tbl.table_name}`],
                             );
@@ -281,10 +297,11 @@ export const UnsyncedItemsPanel: React.FC<{
                                 onClick={() =>
                                   toggleTableExpanded(db.id, tbl.table_name)
                                 }
-                                className="!h-auto cursor-pointer gap-1 rounded border border-border/50 bg-muted !px-1.5 !py-0.5 font-mono text-xs font-normal text-foreground transition-colors hover:border-primary/40 hover:bg-primary/10"
+                                className="!h-auto max-w-full cursor-pointer gap-1 rounded border border-border/50 bg-muted !px-1.5 !py-0.5 text-xs font-normal text-foreground transition-colors hover:border-primary/40 hover:bg-primary/10"
                               >
-                                <span>
-                                  {tbl.table_name} ({tbl.count})
+                                <span className="min-w-0 whitespace-normal text-left">
+                                  {tableLabel !== tbl.table_name && <span>{tableLabel} · </span>}
+                                  <span className="break-all font-mono text-muted-foreground">{tbl.table_name} ({tbl.count})</span>
                                 </span>
                                 {isExpanded ? (
                                   <CaretDown size={10} aria-hidden="true" />
@@ -311,7 +328,7 @@ export const UnsyncedItemsPanel: React.FC<{
                             >
                               <div className="font-medium text-foreground">
                                 {t("sync:unsynced.tablePendingSummary", {
-                                  table: tbl.table_name,
+                                  table: getSyncTableDisplayName(tbl.table_name, t),
                                   database: dbDisplayName,
                                   count: tbl.count,
                                 })}
@@ -453,7 +470,9 @@ export const UnsyncedItemsPanel: React.FC<{
                       {t(
                         item.scope === "blob"
                           ? "sync:unsynced.scopeBlob"
-                          : "sync:unsynced.scopeAsset",
+                          : item.scope === "workspace"
+                            ? "sync:unsynced.scopeWorkspace"
+                            : "sync:unsynced.scopeAsset",
                       )}
                     </span>
                     <span className="mx-1 text-muted-foreground">·</span>

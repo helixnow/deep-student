@@ -139,7 +139,15 @@ export const SYNCED_ASSET_DIRS: ReadonlyMap<string, readonly string[]> = new Map
   ['app_data', ['pdf_ocr_sessions', 'skills', 'plugins', 'dstu-workshop']],
 ]);
 // RUST-FIX(RF-W32-asset-top-allowlist): Rust only scans these directories but maps any cloud key's top directory to a local path (mod.rs:12315), so a remote entry can overwrite or delete databases/ in the active slot.
+/** Private staging names used by file-transfer and the resumable transports. */
+export function isSyncTemporaryFile(name: string): boolean {
+  return /^\..+\.(?:[a-f0-9]{8,16}|unknown)\.ds-dl\.part$/iu.test(name)
+    || /^\.dsbk-pt-[0-9a-f-]{36}\.tmp$/iu.test(name)
+    || /^(?:\.download-|ftp-download-)[a-f0-9]{16}$/iu.test(name);
+}
+
 export function isSyncedAssetKey(key: string): boolean {
+  if (isSyncTemporaryFile(key.slice(key.lastIndexOf('/') + 1))) return false;
   const first = key.indexOf('/'), second = key.indexOf('/', first + 1);
   if (first < 0 || second < 0) return false;
   return SYNCED_ASSET_DIRS.get(key.slice(0, first))?.includes(key.slice(first + 1, second)) ?? false;

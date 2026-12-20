@@ -929,6 +929,29 @@
         }
       },
       {
+        "name": "plugin:notification|open_settings",
+        "args": [],
+        "result": {
+          "type": "null"
+        }
+      },
+      {
+        "name": "plugin:notification|dismiss_todo",
+        "args": [
+          {
+            "key": "target",
+            "optional": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^todo:"
+            }
+          }
+        ],
+        "result": {
+          "type": "null"
+        }
+      },
+      {
         "name": "plugin:notification|set_policy",
         "args": [
           {

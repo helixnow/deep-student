@@ -79,7 +79,9 @@ function normalizeStatus(raw: BackendStatusShape | null | undefined): PdfProcess
   }
 
   const progress = raw.progress || {};
-  const stage = (progress.stage || raw.stage || 'pending') as PdfProcessingStatusResponse['stage'];
+  // A freshly updated row can still have a default 'pending' progress payload.
+  // In particular it must not hide a terminal stage or its failure message.
+  const stage = (raw.stage || progress.stage || 'pending') as PdfProcessingStatusResponse['stage'];
 
   return {
     stage,

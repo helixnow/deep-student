@@ -81,6 +81,7 @@ import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBack
 import { MobileBreadcrumb } from './components/MobileBreadcrumb';
 import { LEARNING_HUB_MOBILE_RESET_EVENT } from '@/dev/DevMobileRecoveryFab';
 import { exportResourceById } from './utils/exportResource';
+import { duplicateFileCues } from './utils/duplicateFileCues';
 import { useVfsContextInject, useLearningHubEvents } from './hooks';
 import type {
   OpenExamEventDetail,
@@ -101,6 +102,7 @@ import { type OpenTab, type SplitViewState, MAX_TABS, createTab } from './types/
 import { TabBar } from './components/TabBar';
 import { TabPanelContainer } from './apps/TabPanelContainer';
 import { COMMAND_EVENTS, useCommandEvents } from '@/command-palette/hooks/useCommandEvents';
+import { hasContentSaveHandler, saveContentNow } from '@/shared/content/contentDirtyRegistry';
 import { confirmTabClose, isTabDirty, requestCloseTabs } from './closeTabGate';
 import { getCreatableFolderId } from './viewGuards';
 import { getMindMapStoreForResource } from '@/features/mindmap';
@@ -858,6 +860,19 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   // ========== 三屏滑动布局状态（移动端） ==========
   // A-8 归一：手势/动画/返回键统一由 MobileSlidingLayout 承载，本页只管理屏幕位置状态
   const [screenPosition, setScreenPosition] = useState<ScreenPosition>('center');
+  // 只有从复习打开的那一份材料需要直返。离开资料库或手动返回即消费本次来源。
+  const reviewSourcePath = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isLearningHubViewActive || !isSmallScreen) reviewSourcePath.current = null;
+  }, [isLearningHubViewActive, isSmallScreen]);
+  const changeMobileScreen = useCallback((next: ScreenPosition) => {
+    const resumeReview = screenPosition === 'right' && next === 'center'
+      && reviewSourcePath.current && reviewSourcePath.current === activeTab?.dstuPath;
+    reviewSourcePath.current = null;
+    setScreenPosition(next);
+    if (resumeReview) dispatchTypedEvent('NAVIGATE_TO_VIEW', { view: 'flashcards' });
+  }, [screenPosition, activeTab?.dstuPath]);
+
   const [activeAppType, setActiveAppType] = useState<string>('all');
   const [tabReloadKeys, setTabReloadKeys] = useState<Record<string, number>>({});
   const [isFinderRefreshing, setIsFinderRefreshing] = useState(false);
@@ -1227,7 +1242,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
     onMenuClick: subviewChrome
       ? subviewChrome.onBack
       : screenPosition === 'right'
-        ? () => setScreenPosition('center')
+        ? () => changeMobileScreen('center')
         : screenPosition === 'center' && isInSubfolder
           ? () => finderGoUp()
           : screenPosition === 'left'
@@ -1235,7 +1250,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
             : () => setScreenPosition('left'),
     showBackArrow: !!subviewChrome || screenPosition === 'right' || (screenPosition === 'center' && isInSubfolder),
     rightActions: subviewChrome ? subviewChrome.rightActions : mobileHeaderRightActions,
-  }, [screenPosition, activeTab, t, isInSubfolder, finderBreadcrumbs, finderGoUp, rootTitle, centerViewTitle, handleBreadcrumbNavigate, mobileHeaderRightActions, subviewChrome]);
+  }, [screenPosition, activeTab, t, isInSubfolder, finderBreadcrumbs, finderGoUp, rootTitle, centerViewTitle, handleBreadcrumbNavigate, mobileHeaderRightActions, subviewChrome, changeMobileScreen]);
 
   // 📱 Android 返回键接入目录层级后退（契约第 4 条）：
   // 中间屏且在子文件夹时，返回键先执行 goUp（与顶栏返回箭头同语义），
@@ -1361,6 +1376,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   const handleOpenNoteEvent = useCallback((detail: OpenNoteEventDetail) => {
     const { noteId } = detail;
     if (!noteId) return;
+    reviewSourcePath.current = isSmallScreen && detail.source === 'flashcards-review' ? `/${noteId}` : null;
 
     openTab({
       type: 'note',
@@ -1377,6 +1393,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   const handleOpenResourceEvent = useCallback(async (detail: OpenResourceEventDetail) => {
     const { dstuPath } = detail;
     if (!dstuPath) return;
+    reviewSourcePath.current = isSmallScreen && detail.returnTo === 'flashcards' ? dstuPath : null;
 
     debugLog.log('[LearningHubPage] learningHubOpenResource:', dstuPath);
 
@@ -1392,7 +1409,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       debugLog.error('[LearningHubPage] Open resource error:', err);
       showGlobalNotification('error', t('learningHub:errors.openResourceFailed'));
     }
-  }, [t]);
+  }, [t, isSmallScreen]);
 
   const handleNavigateToKnowledgeEvent = useCallback(async (detail: NavigateToKnowledgeEventDetail) => {
     const { preferTab, locator } = detail;
@@ -1528,18 +1545,6 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
     }
   }, [finderCurrentPath, finderRefresh, finderViewCapabilities.canCreate, isSmallScreen, t, openTab]);
 
-  // ========== 统一注册所有 window 事件监听器 ==========
-  useLearningHubEvents({
-    onOpenExam: handleOpenExamEvent,
-    onOpenTranslation: handleOpenTranslationEvent,
-    onOpenEssay: handleOpenEssayEvent,
-    onOpenNote: handleOpenNoteEvent,
-    onOpenResource: handleOpenResourceEvent,
-    onCommandOpenTranslate: () => handleCreateAndOpen('translation'),
-    onCommandOpenEssayGrading: () => handleCreateAndOpen('essay'),
-    onNavigateToKnowledge: handleNavigateToKnowledgeEvent,
-  });
-
   // ========== 笔记命令兼容层（NotesHome 已下线） ==========
   useCommandEvents(
     {
@@ -1605,13 +1610,30 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       return;
     }
     
+    let title = activeTab.title;
+    if (sourceType === 'note') {
+      const id = activeTab.resourceId;
+      if (hasContentSaveHandler('note', id) && !(await saveContentNow('note', id))) {
+        showGlobalNotification('error', t('notes:host.save_before_attach'));
+        return;
+      }
+      const saved = await dstu.get('/' + id);
+      if (!saved.ok) {
+        showGlobalNotification('error', saved.error.toUserMessage());
+        return;
+      }
+      title = saved.value.name;
+    }
+
+    const fileCue = sourceType === 'file' || sourceType === 'textbook'
+      ? duplicateFileCues(useHostFinderStore.getState().items).get(activeTab.resourceId)
+      : undefined;
     const result = await injectToChat({
       sourceId: activeTab.resourceId,
+      fileCue,
       sourceType,
-      name: activeTab.title || t('common:untitled'),
-      metadata: {
-        title: activeTab.title,
-      },
+      name: title || t('common:untitled'),
+      metadata: { title },
     });
     if (result.success && (activeTab.type === 'note' || activeTab.type === 'mindmap')) {
       const scope = getActiveChatScope();
@@ -1635,14 +1657,14 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
           },
           {
             spaceId: scope.spaceId,
-            title: activeTab.title || undefined,
+            title: title || undefined,
             surfaceId: `classic-tab:${activeTab.tabId}`,
             allowSinglePaneDetached: isSmallScreen,
           },
         );
       }
     }
-  }, [activeTab, injectToChat, isSmallScreen, t]);
+  }, [activeTab, injectToChat, isSmallScreen, t, useHostFinderStore]);
 
   const canInjectCurrentResource = useCallback(() => {
     if (!activeTab) return false;
@@ -1699,9 +1721,21 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
     }
   }, [tabs.length, isSmallScreen, expandAppPanel]);
 
+  // 注册时会同步重放挂起的打开请求。放在空标签页初始化之后，避免移动端又被切回资料库。
+  useLearningHubEvents({
+    onOpenExam: handleOpenExamEvent,
+    onOpenTranslation: handleOpenTranslationEvent,
+    onOpenEssay: handleOpenEssayEvent,
+    onOpenNote: handleOpenNoteEvent,
+    onOpenResource: handleOpenResourceEvent,
+    onCommandOpenTranslate: () => handleCreateAndOpen('translation'),
+    onCommandOpenEssayGrading: () => handleCreateAndOpen('essay'),
+    onNavigateToKnowledge: handleNavigateToKnowledgeEvent,
+  });
+
   // ========== 移动端：三屏滑动布局 ==========
   // A-8 归一：复用 MobileSlidingLayout，统一获得轴向锁定、横向滚动/选区让行（C-9）、
   // Android 返回键收回（A-5）与抽屉底部应用导航
 
-  return { activeAppType, activeSubviewChrome, activeTab, activeTabId, activeTabIdRef, appPanelCollapsed, appPanelRef, backNavStateRef, canInject, canInjectCurrentResource, canInjectCurrentResourceRef, centerViewTitle, closeOtherTabs, closeSplitView, closeTab, closeTabWithSplit, closeTabsToRight, commitCloseTabs, desktopShellHeaderTarget, desktopShellSidebarTarget, expandAppPanel, finderBreadcrumbs, finderCurrentPath, finderEnterFolder, finderGoUp, finderJumpToBreadcrumb, finderQuickAccessNavigate, finderQuickAccessType, finderRefresh, finderSearchQuery, finderSetSearchQuery, finderViewCapabilities, globalLeftPanelCollapsed, handleAppPanelCollapse, handleAppPanelDragging, handleAppPanelExpand, handleAppPanelResize, handleBreadcrumbNavigate, handleCloseApp, handleCloseAppRef, handleCreateAndOpen, handleInjectToChat, handleInjectToChatRef, handleNavigateToKnowledgeEvent, handleOpenApp, handleOpenEssayEvent, handleOpenExamEvent, handleOpenNoteEvent, handleOpenResourceEvent, handleOpenTranslationEvent, handleSidebarCollapsedChange, hasOpenApp, injectToChat, isAppPanelVisible, isFinderRefreshing, isInSubfolder, isInjecting, isLearningHubViewActive, isSmallScreen, localSidebarCollapsed, mobileGestureIgnoreSelector, mobileHeaderMenuOpen, mobileHeaderRightActions, navigateToMemory, notesChromeSlot, openActiveTabSettings, openSplitView, openTab, pendingCloseGateRef, pickNextActiveTab, prevHadTabsRef, refreshFinder, requestCloseTab, requestCloseTabsBatch, resourceMenuContext, resourceMenuHost, restoredValidationDone, rootTitle, screenPosition, setActiveAppType, setActiveTabId, setIsFinderRefreshing, setLocalSidebarCollapsed, setMobileHeaderMenuOpen, setNotesChromeSlot, setResourceMenuHost, setScreenPosition, setSplitView, setTabReloadKeys, setTabs, sidebarCollapsed, sidebarPanelRef, splitView, splitViewRef, subviewChrome, subviewChromeHost, switchTab, t, tabReloadKeys, tabs, tabsRef, togglePinTab, updateTabTitle, useHostFinderStore };
+  return { activeAppType, activeSubviewChrome, activeTab, activeTabId, activeTabIdRef, appPanelCollapsed, appPanelRef, backNavStateRef, canInject, canInjectCurrentResource, canInjectCurrentResourceRef, centerViewTitle, closeOtherTabs, closeSplitView, closeTab, closeTabWithSplit, closeTabsToRight, commitCloseTabs, desktopShellHeaderTarget, desktopShellSidebarTarget, expandAppPanel, finderBreadcrumbs, finderCurrentPath, finderEnterFolder, finderGoUp, finderJumpToBreadcrumb, finderQuickAccessNavigate, finderQuickAccessType, finderRefresh, finderSearchQuery, finderSetSearchQuery, finderViewCapabilities, globalLeftPanelCollapsed, handleAppPanelCollapse, handleAppPanelDragging, handleAppPanelExpand, handleAppPanelResize, handleBreadcrumbNavigate, handleCloseApp, handleCloseAppRef, handleCreateAndOpen, handleInjectToChat, handleInjectToChatRef, handleNavigateToKnowledgeEvent, handleOpenApp, handleOpenEssayEvent, handleOpenExamEvent, handleOpenNoteEvent, handleOpenResourceEvent, handleOpenTranslationEvent, handleSidebarCollapsedChange, hasOpenApp, injectToChat, isAppPanelVisible, isFinderRefreshing, isInSubfolder, isInjecting, isLearningHubViewActive, isSmallScreen, localSidebarCollapsed, mobileGestureIgnoreSelector, mobileHeaderMenuOpen, mobileHeaderRightActions, navigateToMemory, notesChromeSlot, openActiveTabSettings, openSplitView, openTab, pendingCloseGateRef, pickNextActiveTab, prevHadTabsRef, refreshFinder, requestCloseTab, requestCloseTabsBatch, resourceMenuContext, resourceMenuHost, restoredValidationDone, rootTitle, screenPosition, setActiveAppType, setActiveTabId, setIsFinderRefreshing, setLocalSidebarCollapsed, setMobileHeaderMenuOpen, setNotesChromeSlot, setResourceMenuHost, setScreenPosition: changeMobileScreen, setSplitView, setTabReloadKeys, setTabs, sidebarCollapsed, sidebarPanelRef, splitView, splitViewRef, subviewChrome, subviewChromeHost, switchTab, t, tabReloadKeys, tabs, tabsRef, togglePinTab, updateTabTitle, useHostFinderStore };
 }

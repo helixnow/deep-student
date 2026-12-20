@@ -53,6 +53,21 @@ describe('TranscriptPanel', () => {
     expect(onSeek).toHaveBeenCalledWith(expect.objectContaining({ idx: 4, startMs: 65000 }));
   });
 
+  it('copies only matching finished segments and protects the clipboard for no results', () => {
+    renderPanel();
+    const input = screen.getByRole('searchbox');
+    fireEvent.change(input, { target: { value: '学习率' } });
+    fireEvent.click(screen.getByRole('button', { name: '复制匹配段落（1）' }));
+    expect(copyMock).toHaveBeenCalledWith('[00:04] 学习率太大会震荡');
+    fireEvent.change(input, { target: { value: '不存在' } });
+    const empty = screen.getByRole('button', { name: '复制匹配段落（0）' });
+    expect(empty).toBeDisabled();
+    fireEvent.click(empty);
+    expect(copyMock).toHaveBeenCalledTimes(1);
+    fireEvent.change(input, { target: { value: '' } });
+    expect(screen.getByRole('button', { name: '复制全文' })).toBeEnabled();
+  });
+
   it('filters by search query with highlight and shows the empty state', () => {
     renderPanel();
     const input = screen.getByRole('searchbox');
@@ -63,6 +78,93 @@ describe('TranscriptPanel', () => {
     fireEvent.change(input, { target: { value: '不存在' } });
     expect(screen.queryByRole('list')).toBeNull();
     expect(screen.getByText('没有匹配的字幕')).toBeInTheDocument();
+  });
+
+  it('keeps cross-filter selections but reveals them before passing them to another tool', async () => {
+    const onQuoteSelection = vi.fn();
+    renderPanel({ onQuoteSelection, onMakeCardsFromSelection: vi.fn() });
+    fireEvent.click(screen.getByRole('button', { name: '选择字幕段' }));
+    fireEvent.click(screen.getByText('动量法加速收敛'));
+    const input = screen.getByRole('searchbox');
+    fireEvent.change(input, { target: { value: '学习率' } });
+    fireEvent.click(screen.getByText('学习率'));
+    expect(screen.queryByRole('button', { name: /引用到对话/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /制卡/ })).toBeNull();
+    expect(within(screen.getByRole('toolbar')).getAllByRole('button')).toHaveLength(1);
+    expect(screen.getByText('已选 2 段，其中 1 段被筛选隐藏')).toBeInTheDocument();
+    expect(onQuoteSelection).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '清除筛选并查看' }));
+    expect(input).toHaveValue('');
+    const quote = screen.getByRole('button', { name: /引用到对话/ });
+    expect(quote).toBeEnabled();
+    fireEvent.click(quote);
+    expect(onQuoteSelection).toHaveBeenCalledWith([segments[1], segments[4]]);
+  });
+
+  it.each([
+    { startMs: 125000, endMs: 130000, text: '动量法加速收敛全新' },
+    { startMs: 66000 },
+    { endMs: 71000 },
+    { text: '只改文字' },
+  ])('requires a new selection when a cue at the same index changes %o', (change) => {
+    const quote = vi.fn();
+    const panel = (items: TranscriptSegment[]) => (
+      <TranscriptPanel segments={items} activeSegmentIdx={-1} onSeek={vi.fn()} status="completed"
+        progress={null} layout="side" onQuoteSelection={quote} />
+    );
+    const view = render(panel(segments));
+    fireEvent.click(screen.getByRole('button', { name: '选择字幕段' }));
+    fireEvent.click(screen.getByText('动量法加速收敛'));
+    const replacement = segments.map((seg) => seg.idx === 4 ? { ...seg, ...change } : { ...seg });
+    view.rerender(panel(replacement));
+    expect(screen.getByText(replacement[4].text).closest('[aria-pressed]')).toHaveAttribute('aria-pressed', 'false');
+    const action = screen.getByRole('button', { name: /引用到对话/ });
+    expect(action).toBeDisabled();
+    fireEvent.click(action);
+    expect(quote).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('梯度下降的直觉'), { shiftKey: true });
+    view.rerender(panel(segments));
+    fireEvent.click(action);
+    expect(quote).toHaveBeenCalledWith([segments[0]]);
+  });
+
+  it('cycles matches by cue id and respects composition, selection and empty results', () => {
+    const { onSeek } = renderPanel({ onQuoteSelection: vi.fn() });
+    const input = screen.getByRole('searchbox');
+    fireEvent.change(input, { target: { value: '度' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    expect(onSeek).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSeek).toHaveBeenCalledWith(segments[0]);
+    fireEvent.change(input, { target: { value: '法' } });
+    fireEvent.click(screen.getByRole('button', { name: '下一条匹配' }));
+    expect(onSeek).toHaveBeenLastCalledWith(segments[4]);
+    fireEvent.change(input, { target: { value: '无匹配' } });
+    expect(screen.getByRole('button', { name: '复制匹配段落（0）' })).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.change(input, { target: { value: '度' } });
+    fireEvent.click(screen.getByRole('button', { name: '选择字幕段' }));
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSeek).toHaveBeenCalledTimes(2);
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(input).toHaveValue('');
+  });
+
+  it('wraps in both directions and continues from a clicked search result', () => {
+    const { onSeek } = renderPanel({
+      segments: segments.map((seg) => ({ ...seg, text: '例 ' + seg.text })),
+    });
+    const input = screen.getByRole('searchbox');
+    fireEvent.change(input, { target: { value: '例' } });
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+    expect(onSeek).toHaveBeenLastCalledWith(expect.objectContaining({ idx: 4 }));
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSeek).toHaveBeenLastCalledWith(expect.objectContaining({ idx: 0 }));
+    fireEvent.click(screen.getByRole('button', { name: /学习率太大/ }));
+    fireEvent.click(screen.getByRole('button', { name: '下一条匹配' }));
+    expect(onSeek).toHaveBeenLastCalledWith(expect.objectContaining({ idx: 4 }));
+    expect(screen.getByText('3 / 3')).toBeInTheDocument();
   });
 
   it('copies all done lines with timestamps', async () => {

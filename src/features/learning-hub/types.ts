@@ -132,6 +132,8 @@ export interface LearningHubSidebarProps {
   onOpenPreview?: (item: ResourceListItem) => void;
   /** 关闭回调（Canvas 模式） */
   onClose?: () => void;
+  /** 桌面聊天共享标题栏的工具挂载点，侧栏开关由聊天窗口提供 */
+  toolbarHost?: HTMLElement | null;
   /** 打开应用回调（在右侧面板打开资源） */
   onOpenApp?: (item: ResourceListItem) => void;
   /** 自定义样式 */

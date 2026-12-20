@@ -5,9 +5,9 @@ import {
   DndContext,
   useDndContext,
   closestCenter,
+  pointerWithin,
   DragStartEvent,
   DragEndEvent,
-  DragOverEvent,
   DragMoveEvent,
   DragOverlay,
   MeasuringStrategy,
@@ -26,7 +26,7 @@ import { cn } from '@/utils/cn';
 import { ListBullets } from '@phosphor-icons/react';
 import type { MindMapNode } from '../types';
 import { MindMapResourcePicker } from '../components/mindmap/MindMapResourcePicker';
-import { findNodeById, findParentNode, isDescendantOf } from '../utils/node/find';
+import { findNodeById, findParentNode } from '../utils/node/find';
 import {
   createOutlineCaretController,
   isOutlineCompositionActive,
@@ -45,7 +45,7 @@ import {
   resolveSearchPathIds,
 } from '../utils/searchFilter';
 import { resolveVisibleFocusId } from '../utils/hideCompleted';
-import { writeMindMapClipboard } from '../utils/clipboardCodec';
+import { copyNodesWithSystemClipboard } from '../hooks/mindMapClipboardActions';
 import { useMindMapIsActive } from '../MindMapActiveContext';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import '../styles/outline-enhancements.css';
@@ -84,6 +84,7 @@ import {
   canOutdentOutlineNode,
   computeOutlineProjectedLevel,
   filterOutdentableNodeIds,
+  getOutlineDropPosition,
   resolveOutlineDropTarget,
   toggleOutlineSelection,
 } from './outline/outlineStructureActions';
@@ -192,6 +193,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
 
   const [activeId, setActiveId] = useState<UniqueIdentifier | null>(null);
   const [dragGroupIds, setDragGroupIds] = useState<string[]>([]);
+  const [previewExpanded, setPreviewExpanded] = useState<ReadonlySet<string> | null>(null);
   const [overId, setOverId] = useState<UniqueIdentifier | null>(null);
   const [dropPosition, setDropPosition] = useState<DropPosition>('inside');
   const [projectedLevel, setProjectedLevel] = useState<number | null>(null);
@@ -261,13 +263,23 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     });
   }, [searchFilterMode, searchQuery, searchResults, displayRoot]);
 
+  // 悬停展开只影响预览。取消时无需回写折叠状态，也不会污染保存和撤销记录。
+  const previewRoot = useMemo(() => {
+    if (!previewExpanded) return displayRoot;
+    const expand = (node: MindMapNode): MindMapNode => {
+      if (!previewExpanded.has(node.id)) return node;
+      return { ...node, collapsed: false, children: node.children.map(expand) };
+    };
+    return expand(displayRoot);
+  }, [displayRoot, previewExpanded]);
+
   const allFlatNodes = useMemo(
     () =>
-      flattenOutlineTree(displayRoot, {
+      flattenOutlineTree(previewRoot, {
         hideCompleted,
         pathIds: searchPathIds,
       }),
-    [displayRoot, hideCompleted, searchPathIds]
+    [previewRoot, hideCompleted, searchPathIds]
   );
   const allFlatNodeById = useMemo(
     () => new Map(allFlatNodes.map((node) => [node.id, node])),
@@ -350,6 +362,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       if (gid !== String(activeId)) ids.add(gid);
       collect(node);
     }
+    ids.delete(String(activeId));
     return ids;
   }, [activeId, dragGroupIds, allFlatNodeById]);
 
@@ -884,6 +897,16 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
         return;
       }
 
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (key === 'z' || key === 'y')) {
+        e.preventDefault();
+        e.stopPropagation();
+        const state = storeApi.getState();
+        if (key === 'y' || e.shiftKey) state.redo();
+        else state.undo();
+        return;
+      }
+
       const altLevel = parseOutlineAltCollapseLevel(e);
       if (altLevel !== null) {
         e.preventDefault();
@@ -1239,12 +1262,8 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       excludeRoot: true,
     });
     if (ids.length === 0) return;
-    state.copyNodes(ids);
-    const nodes = ids
-      .map((id) => findNodeById(state.document.root, id))
-      .filter((n): n is MindMapNode => !!n);
-    if (nodes.length > 0) void writeMindMapClipboard(nodes);
-  }, [storeApi]);
+    copyNodesWithSystemClipboard(storeApi, ids, t);
+  }, [storeApi, t]);
 
   const handleClearSelection = useCallback(() => {
     setTouchSelectMode(false);
@@ -1323,7 +1342,12 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     const list = flatNodesRef.current;
     const index = flatNodeIndexByIdRef.current.get(nodeId) ?? -1;
     if (index < 0) return;
-    const focus = storeApi.getState().setFocusedNodeId;
+    const focus = (id: string) => {
+      const isRoot = id === list[0]?.id;
+      storeApi.setState({
+        focusedNodeId: id, selection: isRoot ? [] : [id], selectionAnchorId: isRoot ? null : id,
+      });
+    };
 
     if (direction === 'up' || direction === 'down') {
       const targetIndex = direction === 'up' ? index - 1 : index + 1;
@@ -1431,57 +1455,47 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     return allFlatNodeById.get(String(activeId))?.node ?? null;
   }, [activeId, allFlatNodeById]);
 
-  const activeIdRef = useRef<UniqueIdentifier | null>(null);
-  activeIdRef.current = activeId;
-  const overIdRef = useRef<UniqueIdentifier | null>(null);
-  overIdRef.current = overId;
-  const dropPositionRef = useRef<DropPosition>('inside');
-  dropPositionRef.current = dropPosition;
-  const offsetLeftRef = useRef(0);
-
-  const calculateDropPosition = useCallback((event: DragOverEvent): DropPosition => {
-    if (!event.over) return 'inside';
-
-    const overRect = event.over.rect;
-    const overTop = overRect?.top ?? 0;
-    const overHeight = overRect?.height ?? 0;
-
-    const activeRect = event.active.rect.current;
-    const translated = activeRect?.translated;
-    const pointerY = translated?.top ?? 0;
-    const pointerMiddleY = pointerY + ((translated?.height ?? 0) / 2);
-
-    const relativeY = pointerMiddleY - overTop;
-
-    if (relativeY < overHeight * 0.5) return 'before';
-    return 'after';
+  const pointerYRef = useRef<number | null>(null);
+  const detectOutlineTarget = useCallback<typeof closestCenter>((args) => {
+    pointerYRef.current = args.pointerCoordinates?.y ?? null;
+    if (!args.pointerCoordinates) return closestCenter(args);
+    const hits = pointerWithin(args);
+    if (hits.length) return hits;
+    // 末行下方留白也是列表末尾的有效落点；拖出滚动区域则取消。
+    const last = flatNodesRef.current.at(-1);
+    const lastRect = last && args.droppableRects.get(last.id);
+    const { x, y } = args.pointerCoordinates;
+    if (lastRect && last && y >= lastRect.bottom && x >= lastRect.left && x <= lastRect.right &&
+        y <= (scrollViewportRef.current?.getBoundingClientRect().bottom ?? lastRect.bottom)) {
+      return [{ id: last.id }];
+    }
+    return [];
   }, []);
+  // 投影到父级或同级时，插入线应位于整棵可见分支的末尾，而非父行和第一个孩子之间。
+  const indicatorRowId = useMemo(() => {
+    if (!overId || dropPosition !== 'after' || projectedLevel === null) return overId;
+    let index = flatNodeIndexById.get(String(overId));
+    if (index === undefined) return null;
+    while (index + 1 < flatNodes.length && flatNodes[index + 1].level > projectedLevel) index++;
+    return flatNodes[index].id;
+  }, [overId, dropPosition, projectedLevel, flatNodes, flatNodeIndexById]);
+  const previewDrop = useRef<{ targetId: string; pos: DropPosition; offsetX: number } | null>(null);
 
   const getActiveIndentStep = useCallback((): number => {
     const w = containerRef.current?.clientWidth ?? 0;
     return w > 0 && w <= 560 ? NARROW_LEVEL_INDENT : LEVEL_INDENT;
   }, []);
 
-  const computeProjectedLevel = useCallback(
-    (
-      srcId: UniqueIdentifier | null,
-      tgtId: UniqueIdentifier | null,
-      pos: DropPosition,
-      offsetX: number,
-    ): number | null =>
-      computeOutlineProjectedLevel(srcId, tgtId, pos, offsetX, {
-        flatNodes: flatNodesRef.current,
-        flatNodeById: flatNodeByIdRef.current,
-        flatNodeIndexById: flatNodeIndexByIdRef.current,
-        indentStep: getActiveIndentStep(),
-      }),
-    [getActiveIndentStep],
-  );
+  const getDropContext = useCallback(() => ({
+    flatNodes: flatNodesRef.current,
+    flatNodeById: flatNodeByIdRef.current,
+    flatNodeIndexById: flatNodeIndexByIdRef.current,
+    indentStep: getActiveIndentStep(),
+  }), [getActiveIndentStep]);
 
   const handleDragStart = useCallback((event: DragStartEvent) => {
     const id = String(event.active.id);
-    activeIdRef.current = event.active.id;
-    offsetLeftRef.current = 0;
+    previewDrop.current = null;
     setActiveId(event.active.id);
     setProjectedLevel(null);
     const state = storeApi.getState();
@@ -1500,17 +1514,6 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     }
   }, [storeApi]);
 
-  const handleDragMove = useCallback((event: DragMoveEvent) => {
-    offsetLeftRef.current = event.delta.x;
-    const nextProjected = computeProjectedLevel(
-      activeIdRef.current,
-      overIdRef.current,
-      dropPositionRef.current,
-      event.delta.x,
-    );
-    setProjectedLevel((prev) => (prev === nextProjected ? prev : nextProjected));
-  }, [computeProjectedLevel]);
-
   const dragExpandRef = useRef<{ nodeId: string; timer: number } | null>(null);
   const clearDragExpandTimer = useCallback(() => {
     if (dragExpandRef.current) {
@@ -1519,105 +1522,76 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     }
   }, []);
 
-  const handleDragOver = useCallback((event: DragOverEvent) => {
-    const { over } = event;
-    const nextOverId = over?.id ?? null;
-    const nextPos = over ? calculateDropPosition(event) : dropPositionRef.current;
+  // 同一行内滑动也要刷新落点。键盘传感器没有指针，按移动方向插入。
+  const handleDragMove = useCallback((event: DragMoveEvent) => {
+    const { active, over, delta } = event;
+    const targetId = over ? String(over.id) : null;
+    const valid = targetId && !dragGroupIds.includes(targetId) && targetId !== String(active.id);
+    const y = pointerYRef.current;
+    const pos = over && y !== null
+      ? getOutlineDropPosition(y, over.rect.top, over.rect.height)
+      : delta.y < 0 ? 'before' : 'after';
+    const level = valid
+      ? computeOutlineProjectedLevel(active.id, targetId, pos, delta.x, getDropContext())
+      : null;
 
-    overIdRef.current = nextOverId;
-    dropPositionRef.current = nextPos;
+    previewDrop.current = level !== null && targetId ? { targetId, pos, offsetX: delta.x } : null;
+    setOverId(previewDrop.current?.targetId ?? null);
+    setDropPosition(pos);
+    setProjectedLevel(level);
 
-    setOverId((prev) => (prev === nextOverId ? prev : nextOverId));
-    if (over) {
-      setDropPosition((prev) => (prev === nextPos ? prev : nextPos));
-    }
-    const nextProjected = computeProjectedLevel(
-      event.active.id,
-      nextOverId,
-      nextPos,
-      offsetLeftRef.current,
-    );
-    setProjectedLevel((prev) => (prev === nextProjected ? prev : nextProjected));
-
-    const overNodeId = over ? String(over.id) : null;
-    if (dragExpandRef.current?.nodeId === overNodeId) return;
+    const expandId = pos === 'inside' ? previewDrop.current?.targetId : null;
+    if (dragExpandRef.current?.nodeId === expandId) return;
     clearDragExpandTimer();
-    if (!overNodeId || overNodeId === String(event.active.id)) return;
-    const overNode = allFlatNodeByIdRef.current.get(overNodeId)?.node;
-    if (!overNode?.collapsed || (overNode.children?.length ?? 0) === 0) return;
+    if (!expandId) return;
+    const target = flatNodeByIdRef.current.get(expandId)?.node;
+    if (!target?.collapsed || !target.children.length) return;
     dragExpandRef.current = {
-      nodeId: overNodeId,
+      nodeId: expandId,
       timer: window.setTimeout(() => {
         dragExpandRef.current = null;
-        const live = storeApi.getState();
-        const liveNode = findNodeById(live.document.root, overNodeId);
-        if (liveNode?.collapsed) {
-          live.toggleCollapse(overNodeId, { skipHistory: true });
-        }
+        setPreviewExpanded(prev => {
+          const expanded = new Set(prev);
+          let row = flatNodeByIdRef.current.get(expandId);
+          while (row) {
+            expanded.add(row.id);
+            row = row.parentId ? flatNodeByIdRef.current.get(row.parentId) : undefined;
+          }
+          return expanded;
+        });
       }, 600),
     };
-  }, [calculateDropPosition, clearDragExpandTimer, computeProjectedLevel, storeApi]);
-
-  const resolveDropTarget = useCallback(
-    (sourceId: string, targetId: string): { parentId: string; index: number } | null =>
-      resolveOutlineDropTarget({
-        docRoot: storeApi.getState().document.root,
-        scopeRootId: displayRoot.id,
-        sourceId,
-        targetId,
-        pos: dropPositionRef.current,
-        offsetX: offsetLeftRef.current,
-        ctx: {
-          flatNodes: flatNodesRef.current,
-          flatNodeById: flatNodeByIdRef.current,
-          flatNodeIndexById: flatNodeIndexByIdRef.current,
-          indentStep: getActiveIndentStep(),
-        },
-      }),
-    [displayRoot.id, getActiveIndentStep, storeApi],
-  );
-
-  const handleDragEnd = useCallback((event: DragEndEvent) => {
-    const { active, over } = event;
-    const groupIds = dragGroupIds.length > 0 ? dragGroupIds : [String(active.id)];
-
-    clearDragExpandTimer();
-    activeIdRef.current = null;
-    overIdRef.current = null;
-    offsetLeftRef.current = 0;
-    setActiveId(null);
-    setOverId(null);
-    setProjectedLevel(null);
-    setDragGroupIds([]);
-
-    if (!over || active.id === over.id) return;
-
-    const sourceId = String(active.id);
-    const targetId = String(over.id);
-    const drop = resolveDropTarget(sourceId, targetId);
-    if (!drop) return;
-
-    const rootId = storeApi.getState().document.root.id;
-    const movingIds = groupIds.filter((id) => id !== rootId && id !== displayRoot.id);
-    if (movingIds.length === 0) return;
-
-    if (movingIds.includes(targetId)) return;
-
-    if (moveNodes(movingIds, drop.parentId, drop.index)) {
-      setSelection(movingIds);
-    }
-  }, [dragGroupIds, resolveDropTarget, storeApi, displayRoot.id, moveNodes, setSelection, clearDragExpandTimer]);
+  }, [clearDragExpandTimer, dragGroupIds, getDropContext]);
 
   const handleDragCancel = useCallback(() => {
     clearDragExpandTimer();
-    activeIdRef.current = null;
-    overIdRef.current = null;
-    offsetLeftRef.current = 0;
+    previewDrop.current = null;
+    setPreviewExpanded(null);
     setActiveId(null);
     setOverId(null);
     setProjectedLevel(null);
     setDragGroupIds([]);
   }, [clearDragExpandTimer]);
+
+  const handleDragEnd = useCallback(({ active, over }: DragEndEvent) => {
+    const preview = previewDrop.current;
+    handleDragCancel();
+    if (!over || !preview || preview.targetId !== String(over.id)) return;
+
+    const sourceId = String(active.id);
+    const movingIds = (dragGroupIds.length ? dragGroupIds : [sourceId]).filter(id => id !== displayRoot.id);
+    if (!movingIds.length) return;
+    const drop = resolveOutlineDropTarget({
+      docRoot: storeApi.getState().document.root,
+      scopeRootId: displayRoot.id,
+      sourceId,
+      ...preview,
+      ctx: getDropContext(),
+    });
+    if (!drop || !moveNodes(movingIds, drop.parentId, drop.index)) return;
+    const focus = movingIds.includes(sourceId) ? sourceId : movingIds[0];
+    storeApi.setState({ selection: movingIds, selectionAnchorId: focus, focusedNodeId: focus });
+  }, [dragGroupIds, displayRoot.id, getDropContext, handleDragCancel, moveNodes, storeApi]);
 
   useEffect(() => () => clearDragExpandTimer(), [clearDragExpandTimer]);
 
@@ -1786,10 +1760,10 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
         <DndContext
           sensors={sensors}
           autoScroll={outlineAutoScroll}
-          collisionDetection={closestCenter}
+          collisionDetection={detectOutlineTarget}
           onDragStart={handleDragStart}
           onDragMove={handleDragMove}
-          onDragOver={handleDragOver}
+          onDragOver={handleDragMove}
           onDragEnd={handleDragEnd}
           onDragCancel={handleDragCancel}
           measuring={{ droppable: { strategy: MeasuringStrategy.WhileDragging } }}
@@ -1824,10 +1798,10 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
                           key={flatNode.id}
                           flatNode={flatNode}
                           isRoot={flatNode.level === 0}
-                          isDropTarget={overId === flatNode.id}
+                          isDropTarget={indicatorRowId === flatNode.id}
                           dropPosition={dropPosition}
                           isBeingDragged={activeId === flatNode.id}
-                          projectedLevel={overId === flatNode.id ? projectedLevel : null}
+                          projectedLevel={indicatorRowId === flatNode.id ? projectedLevel : null}
                           isEntering={enteringNodeIds.has(flatNode.id)}
                           isExiting={agentExitingIds.has(flatNode.id)}
                           isUpdated={agentUpdatedIds.has(flatNode.id)}
@@ -1914,7 +1888,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
               {activeNode && (
                 <OutlineDragOverlayContent
                   node={activeNode}
-                  dragCount={dragGroupIds.length > 1 ? dragGroupIds.length : 1}
+                  dragCount={dragHiddenIds.size + 1}
                 />
               )}
             </DragOverlay>,

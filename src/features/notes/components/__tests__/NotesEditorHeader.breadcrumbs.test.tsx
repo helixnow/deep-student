@@ -153,6 +153,8 @@ describe('NotesEditorHeader — DSTU breadcrumbs, Smiley affordance, title & tag
       const currentNote = within(nav).getByText('Dynamic Programming Notes').closest('[aria-current="page"]');
       expect(currentNote).not.toBeNull();
       expect(currentNote).toHaveAttribute('title', 'Dynamic Programming Notes');
+      expect(currentNote).toHaveClass('sr-only');
+      expect(nav.querySelectorAll('.notes-breadcrumb-sep')).toHaveLength(1);
       expect(within(nav).queryByRole('button', { name: 'Dynamic Programming Notes' })).toBeNull();
 
       fireEvent.click(csButton);

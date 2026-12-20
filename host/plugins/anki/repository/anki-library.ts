@@ -168,6 +168,10 @@ export function updateAnkiCardIfVersionForLibrary(
 
 // ------------------------------------------------------------ 卡片库读取
 
+/** 按 ID 回看出处与卡库分页共用任务来源，兼容没有有效生成选项的旧任务。 */
+const TASK_SOURCE_REF = `CASE WHEN json_valid(dt.anki_generation_options_json)
+  THEN json_extract(dt.anki_generation_options_json, '$.source_ref') END`;
+
 /**
  * `load_anki_library_card_record`（`database/mod.rs:331-362`）：
  * 卡片 + 任务定位 + 可选的 FSRS 状态快照（同库 LEFT JOIN）。
@@ -194,7 +198,8 @@ export function getLibraryCardRecord(
           AND fs.due_ms <= ?2
          THEN 1 ELSE 0
        END AS is_due,
-       dt.document_id AS document_id, dt.source_session_id AS source_session_id
+       dt.document_id AS document_id, dt.source_session_id AS source_session_id,
+       ${TASK_SOURCE_REF} AS source_ref_json
      FROM anki_cards ac
      INNER JOIN document_tasks dt ON dt.id = ac.task_id
      LEFT JOIN fsrs_card_states fs
@@ -353,8 +358,7 @@ export function listAnkiLibraryCardsFiltered(
         THEN 1 ELSE 0
       END AS is_due,
       dt.source_session_id AS source_session_id,
-      CASE WHEN json_valid(dt.anki_generation_options_json)
-        THEN json_extract(dt.anki_generation_options_json, '$.source_ref') END AS source_ref_json
+      ${TASK_SOURCE_REF} AS source_ref_json
     FROM anki_cards ac
     INNER JOIN document_tasks dt ON dt.id = ac.task_id
     LEFT JOIN fsrs_card_states fs

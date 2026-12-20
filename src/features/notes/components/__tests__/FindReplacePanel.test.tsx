@@ -70,6 +70,48 @@ afterEach(() => {
 });
 
 describe('FindReplacePanel accessibility', () => {
+  it('withdraws the replacement undo action when the document acquires newer edits', async () => {
+    const { api, view } = createEditor();
+    const dom = document.createElement('div');
+    Object.assign(view, { dom });
+    render(<FindReplacePanel editorApi={api} initialQuery="cat" onClose={vi.fn()} />);
+    await act(async () => { await vi.runAllTimersAsync(); });
+    fireEvent.click(screen.getByRole('button', { name: '展开替换' }));
+    fireEvent.change(screen.getByLabelText('替换为'), { target: { value: 'dog' } });
+    await act(async () => { fireEvent.click(screen.getByText('notes:findReplace.replaceAll')); });
+    expect(view.state.doc.textContent).toBe('dog dog');
+    expect(screen.getByText('notes:findReplace.undoReplace')).toBeVisible();
+    act(() => {
+      view.dispatch(view.state.tr.insertText('New ', 1));
+      dom.dispatchEvent(new CustomEvent('notes-search-document-changed'));
+    });
+    expect(screen.queryByText('notes:findReplace.undoReplace')).toBeNull();
+    expect(view.state.doc.textContent).toBe('New dog dog');
+  });
+
+  it('leaves undo and redo in the find field to the browser', () => {
+    const { api } = createEditor();
+    render(<FindReplacePanel editorApi={api} onClose={vi.fn()} />);
+    const field = screen.getByLabelText('查找');
+    field.focus();
+    fireEvent.change(field, { target: { value: 'abc' } });
+    expect(fireEvent.keyDown(field, { key: 'z', metaKey: true })).toBe(true);
+    expect(fireEvent.keyDown(field, { key: 'y', ctrlKey: true })).toBe(true);
+  });
+
+  it('resolves a preview by its context after an extra match was added in the draft', async () => {
+    const { api } = createEditor();
+    const { rerender } = render(<FindReplacePanel editorApi={api} initialQuery="cat" readFirst
+      initialMatch={{ index: 0, before: 'cat ', after: '' }} onClose={vi.fn()} />);
+    await act(async () => { await vi.runAllTimersAsync(); });
+    expect(screen.getByText('2/2')).toBeVisible();
+    expect(screen.getByRole('textbox', { name: '查找' })).not.toHaveFocus();
+    rerender(<FindReplacePanel editorApi={api} initialQuery="cat" readFirst
+      initialMatch={{ index: 0, before: '', after: ' cat' }} onClose={vi.fn()} />);
+    await act(async () => { await vi.runAllTimersAsync(); });
+    expect(screen.getByText('1/2')).toBeVisible();
+  });
+
   it('opens a library hit without stealing focus or losing the match on close', async () => {
     const { api, view } = createEditor();
     const parent = document.createElement('div');

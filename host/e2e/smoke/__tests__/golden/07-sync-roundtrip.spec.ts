@@ -11,7 +11,7 @@ import { callsFromWire, launchApp, type LaunchedApp } from '../support/app.ts';
 import { collectHealth, describeFailures } from '../support/diagnostics.ts';
 import { IMPLEMENTED_METHODS, startFakeWebDav, type FakeWebDav } from '../support/fake-webdav.ts';
 import { passFirstRun, waitForBridge } from '../support/onboarding.ts';
-import { navigateSettingsTab } from '../support/renderer.ts';
+import { clickDock, navigateSettingsTab } from '../support/renderer.ts';
 
 const SYNC_ROOT = 'smoke-sync';
 const E2EE_PASSWORD = 'Smoke-Sync-E2EE-2026!';
@@ -34,7 +34,7 @@ async function startDevice(label: string): Promise<LaunchedApp> {
 async function configureCloud(app: LaunchedApp, dav: FakeWebDav): Promise<void> {
   const { page } = app;
   await app.mark('sync-configure');
-  await page.getByTestId('wb-dock-item-settings').click();
+  await clickDock(page, 'wb-dock-item-settings');
   await expect(focused(page).locator('[data-wb-settings-active-tab]').first()).toBeVisible();
   const win = focused(page);
   const openEditor = win.getByRole('button', { name: /^(去配置云存储|打开云存储设置)$/ }).first();

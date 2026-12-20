@@ -28,6 +28,7 @@ import {
 import { Dock } from '../Dock';
 import { setDockPinned } from '../DockPinnedStore';
 import { useWorkbenchOverlay } from '../../core/shortcuts';
+import { shortcutManager } from '@/command-palette';
 import * as browserGates from '@/features/browser/gates';
 
 const NullApp: React.FC<AppWindowProps> = () => null;
@@ -243,6 +244,31 @@ describe('AppsPanel', () => {
     expect(isAppsPanelOpen()).toBe(false);
   });
 
+  it('视图按钮上的方向键不改变结果选择', () => {
+    render(<AppsPanel />);
+    act(() => openAppsPanel());
+    const button = screen.getByTestId('wb-apps-view-list');
+    act(() => button.focus());
+    const selected = screen.getByRole('option', { selected: true });
+    fireEvent.keyDown(button, { key: 'End' });
+    fireEvent.keyDown(button, { key: 'ArrowDown' });
+    expect(button).toHaveFocus();
+    expect(selected).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('方向键移动已聚焦的结果，指针停在旧结果时保持键盘选择', () => {
+    render(<AppsPanel />);
+    act(() => openAppsPanel());
+    fireEvent.click(screen.getByTestId('wb-apps-view-list'));
+    const [first, second] = screen.getAllByRole('option');
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: 'ArrowDown' });
+    fireEvent.mouseMove(first);
+    expect(second).toHaveFocus();
+    expect(second).toHaveAttribute('aria-selected', 'true');
+    expect(first).toHaveAttribute('aria-selected', 'false');
+  });
+
   it('↑↓ 移动选中项', () => {
     render(<AppsPanel />);
     act(() => {
@@ -264,6 +290,39 @@ describe('AppsPanel', () => {
       'data-wb-apps-index',
       '0',
     );
+  });
+
+  it('列表滚到静止指针下方时保持键盘选中项，移动指针后再切换', () => {
+    render(<AppsPanel />);
+    act(() => openAppsPanel());
+    fireEvent.click(screen.getByTestId('wb-apps-view-list'));
+    const search = screen.getByTestId('wb-apps-search');
+    act(() => search.focus());
+    const [first, second] = screen.getAllByRole('option');
+
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    fireEvent.mouseEnter(first);
+    expect(second).toHaveAttribute('aria-selected', 'true');
+    expect(search).toHaveFocus();
+    fireEvent.mouseMove(first);
+    expect(first).toHaveAttribute('aria-selected', 'true');
+    expect(search).toHaveFocus();
+  });
+
+  it('Tab 进入结果后方向键同步移动焦点，Enter 启动新选中的应用', async () => {
+    const user = userEvent.setup();
+    render(<AppsPanel />);
+    act(() => openAppsPanel());
+    fireEvent.click(screen.getByTestId('wb-apps-view-list'));
+    const [, second, third] = screen.getAllByRole('option');
+    act(() => second.focus());
+    expect(second).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{ArrowDown}');
+    expect(third).toHaveFocus();
+    expect(third).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{Enter}');
+    expect(windowsOf(third.dataset.testid!.replace('wb-apps-item-', ''))).toHaveLength(1);
   });
 
   it('网格视图 ←/→ 按 index ±1 移动选中项', () => {
@@ -501,6 +560,23 @@ describe('统一搜索（应用 + 命令）', () => {
     fireEvent.change(input, { target: { value: 'chat' } });
     expect(screen.queryByText('命令')).not.toBeInTheDocument();
     expect(screen.getByTestId('wb-apps-item-chat')).toBeInTheDocument();
+  });
+
+  it('命令搜索结果使用当前自定义快捷键，覆盖命令声明的默认值', async () => {
+    commandPaletteMock.current = {
+      searchCommands: () => [navCommand],
+      executeCommand: vi.fn(),
+    };
+    try {
+      expect(shortcutManager.setShortcut(navCommand.id, 'f8')).toBeNull();
+      render(<AppsPanel />);
+      act(() => openAppsPanel());
+      fireEvent.change(await screen.findByTestId('wb-apps-search'), { target: { value: '技能' } });
+      const row = screen.getByTestId('wb-apps-command-nav.goto.skills-management');
+      expect(row.querySelector('kbd')).toHaveTextContent('F8');
+    } finally {
+      shortcutManager.resetShortcut(navCommand.id);
+    }
   });
 
   it('搜索时同时命中应用与命令并分区展示；点击命令执行并关闭', async () => {

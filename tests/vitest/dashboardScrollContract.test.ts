@@ -17,7 +17,7 @@ import { resolve } from 'node:path';
  */
 
 const dashboardSource = readFileSync(
-  resolve(process.cwd(), 'src/components/SOTADashboardLite.tsx'),
+  resolve(process.cwd(), 'src/app/components/dashboard/SOTADashboardLite.tsx'),
   'utf-8',
 );
 const appCssSource = readFileSync(

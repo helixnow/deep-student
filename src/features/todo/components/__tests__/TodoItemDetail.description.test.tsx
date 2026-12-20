@@ -1,6 +1,7 @@
 import React from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { usePomodoroStore } from '@/features/pomodoro';
 import type { TodoItem } from '../../types';
 
 const { updateItemMock, toggleItemMock, deleteItemMock } = vi.hoisted(() => ({
@@ -23,10 +24,8 @@ vi.mock('@/app/navigation/androidBackCoordinator', () => ({
   registerBackHandler: () => () => {},
   BACK_PRIORITY: { overlay: 10 },
 }));
-vi.mock('@/features/pomodoro', () => ({
-  usePomodoroStore: { getState: () => ({ start: vi.fn() }) },
-}));
-vi.mock('@/features/pomodoro/api', () => ({
+vi.mock('@/features/pomodoro', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/pomodoro')>(),
   listPomodorosByTodo: vi.fn(async () => []),
 }));
 vi.mock('../../api', () => ({
@@ -36,6 +35,7 @@ vi.mock('../../stores/useTodoStore', () => ({
   useTodoStore: (selector: (s: Record<string, unknown>) => unknown) =>
     selector({
       items: [],
+      inputDrafts: {},
       updateItem: updateItemMock,
       toggleItem: toggleItemMock,
       deleteItem: deleteItemMock,
@@ -61,6 +61,51 @@ function makeItem(overrides: Partial<TodoItem> = {}): TodoItem {
     ...overrides,
   };
 }
+
+describe('TodoItemDetail focus controls', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    usePomodoroStore.getState().stop(false);
+    usePomodoroStore.getState().updateSettings({ workDuration: 1500, countUp: false, strictMode: false });
+  });
+
+  afterEach(() => {
+    act(() => {
+      usePomodoroStore.getState().stop(false);
+      usePomodoroStore.getState().updateSettings({ strictMode: false });
+    });
+    vi.useRealTimers();
+  });
+
+  it('shows the active timer, pauses and resumes without starting the task over', () => {
+    render(<TodoItemDetail item={makeItem()} onClose={vi.fn()} hideCloseButton />);
+    fireEvent.click(screen.getByRole('button', { name: 'todo:actions.startFocusSession' }));
+    const start = usePomodoroStore.getState().sessionStartTime;
+    act(() => {
+      vi.advanceTimersByTime(8000);
+      usePomodoroStore.getState().tick();
+    });
+    expect(screen.getByText('pomodoro.modes.focusing')).toBeInTheDocument();
+    expect(screen.getByRole('timer')).toHaveTextContent('24:52');
+    fireEvent.click(screen.getByRole('button', { name: 'todo:pomodoro.controls.pause' }));
+    expect(screen.getByText('pomodoro.modes.focusPaused')).toBeInTheDocument();
+    act(() => { vi.advanceTimersByTime(60_000); });
+    fireEvent.click(screen.getByRole('button', { name: 'todo:pomodoro.controls.resume' }));
+    expect(usePomodoroStore.getState()).toMatchObject({ sessionStartTime: start, status: 'running', timeLeft: 1492 });
+  });
+
+  it('reflects an already-running strict session only on its own task', () => {
+    const task = makeItem();
+    usePomodoroStore.getState().updateSettings({ strictMode: true });
+    usePomodoroStore.getState().start(task.id, task.title);
+    const { rerender } = render(<TodoItemDetail item={task} onClose={vi.fn()} />);
+    expect(screen.getByRole('timer')).toHaveTextContent('25:00');
+    expect(screen.getByRole('button', { name: 'todo:pomodoro.strictHint' })).toBeDisabled();
+    rerender(<TodoItemDetail key="other" item={makeItem({ id: 'other' })} onClose={vi.fn()} />);
+    expect(screen.queryByRole('timer')).toBeNull();
+    expect(screen.getByRole('button', { name: 'todo:actions.startFocusSession' })).toBeEnabled();
+  });
+});
 
 describe('TodoItemDetail description immediate blur persistence (S4-09)', () => {
   beforeEach(() => {

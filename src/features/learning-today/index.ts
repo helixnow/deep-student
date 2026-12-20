@@ -24,6 +24,7 @@ export {
   type TodayReviewHintAvailability,
   type TodayReviewHintProps,
 } from './TodayReviewHint';
+export { TodayLoadFailure, useTodayFailures } from './TodayLoadFailure';
 export {
   TodayStudySummaryCard,
   type TodayStudySummaryCardProps,

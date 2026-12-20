@@ -66,6 +66,8 @@ export function handleFinderKeyDown(
   }: FinderKeyDownContext,
   e: KeyboardEvent,
 ): void {
+  if (quickLookItem) return; // 预览层独占键盘，列表不处理选择、撤销或删除。
+
   // 检查焦点是否在 Learning Hub 容器内
   if (!containerRef.current?.contains(document.activeElement) && 
       !containerRef.current?.contains(e.target as Node)) {
@@ -153,7 +155,7 @@ export function handleFinderKeyDown(
   // 浮层打开期间的空格由浮层 capture 关闭，不会到达这里。
   if (
     e.key === ' ' && !cmdOrCtrl && !e.altKey &&
-    !e.defaultPrevented && !quickLookItem && selectedIds.size > 0
+    !e.defaultPrevented && selectedIds.size > 0
   ) {
     const anchorId = mode === 'canvas' ? canvasLastSelectedId : finderStore.getState().lastSelectedId;
     const anchor =
@@ -181,7 +183,6 @@ export function handleFinderKeyDown(
   // ★ Escape 优先级：Quick Look 关闭（浮层 capture 自行消费，不会到达此处）
   // > 清除选择 > 退出多选模式 > 清空搜索
   if (e.key === 'Escape') {
-    if (quickLookItem) return;
     if (selectedIds.size > 0) {
       e.preventDefault();
       handleClearSelection();

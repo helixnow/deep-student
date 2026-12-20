@@ -115,7 +115,7 @@ export function isClozeReviewCard(
 function resolvePrimaryFields(
   card: EditableReviewCard,
   template?: ReviewEditTemplate | null,
-): { front: string; back: string; cloze: boolean } {
+): { front: string; back: string; cloze: boolean; importedBasic?: boolean } {
   const templateFields = uniqueFieldNames(template?.fields ?? []);
   const extraFields = uniqueFieldNames(Object.keys(card.extraFields ?? {}));
   // A loaded template is authoritative. Legacy edits may have injected Front/Back into
@@ -125,9 +125,23 @@ function resolvePrimaryFields(
   if (cloze) {
     return {
       front: findFieldByAlias(fields, ['text']) ?? 'Text',
-      back: findFieldByAlias(fields, ['extra']) ?? 'Extra',
+      back: findFieldByAlias(fields, ['extra', 'backextra']) ?? 'Extra',
       cloze: true,
     };
+  }
+
+  // APKG 导入时 Front/Back 已按卡片方向写入核心列，附加的 Source、Author 等
+  // 是独立字段。拿它们作答案会在未改动就保存时也覆盖原答案。
+  const imported = card.extraFields?._anki_fields;
+  if (!card.templateId && !templateFields.length && imported) {
+    try {
+      const names: unknown = JSON.parse(imported);
+      if (Array.isArray(names) && names.includes('Front') && names.includes('Back')) {
+        return { front: 'Front', back: 'Back', cloze: false, importedBasic: true };
+      }
+    } catch {
+      // 旧卡字段表不可用时仍按已有字段解析。
+    }
   }
 
   const front = findFieldByAlias(fields, FRONT_FIELD_ALIASES)
@@ -163,6 +177,7 @@ export function getReviewCardEditValues(
   template?: ReviewEditTemplate | null,
 ): ReviewCardEditValues {
   const primary = resolvePrimaryFields(card, template);
+  if (primary.importedBasic) return { front: card.front, back: card.back };
   const primaryBackValue = definedExtraFieldValue(card.extraFields, primary.back);
   return {
     front: firstNonBlank(
@@ -194,6 +209,12 @@ export function applyReviewCardEdit(
 ): AppliedReviewCardEdit {
   const primary = resolvePrimaryFields(card, template);
   const extraFields = { ...(card.extraFields ?? {}) };
+  if (primary.importedBasic) {
+    // 不再创建与导入笔记方向可能相反的镜像。旧版写入的镜像也不应盖过新卡面。
+    delete extraFields.Front;
+    delete extraFields.Back;
+    return { ...values, ...(card.text !== undefined ? { text: card.text } : {}), extraFields };
+  }
   assignExtraField(extraFields, primary.front, values.front);
   assignExtraField(extraFields, primary.back, values.back);
 

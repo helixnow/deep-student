@@ -1,0 +1,268 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { emptyTrashBin, permanentlyDeleteTrashBatch, permanentlyDeleteTrashItem, restoreTrashItem, showSoftDeleteUndo } from '../trashActions';
+import { undoLastFinderOperation } from '../moveActions';
+import { finderUndoStack } from '../../utils/finderUndoStack';
+import type { SidebarT } from '../sidebarConstants';
+
+const host = vi.hoisted(() => ({
+  notify: vi.fn(), restoreItem: vi.fn(), restoreShortcuts: vi.fn(), getFolder: vi.fn(), renameFolder: vi.fn(), moveItem: vi.fn(),
+  permanentlyDelete: vi.fn(), emptyTrash: vi.fn(), getResourceLocation: vi.fn(),
+  pruneShortcutsForTargets: vi.fn((ids: string[]) => ids.map(resourceId => ({ target: { resourceId } }))),
+}));
+vi.mock('@/dstu', () => ({
+  dstu: {}, trashApi: {
+    restoreItem: host.restoreItem,
+    permanentlyDelete: host.permanentlyDelete,
+    emptyTrash: host.emptyTrash,
+  },
+  folderApi: { getFolder: host.getFolder, renameFolder: host.renameFolder, moveItem: host.moveItem },
+  pathApi: { getResourceLocation: host.getResourceLocation },
+}));
+vi.mock('@/features/chat/context/vfsRefApi', () => ({ updatePathCacheV2: async () => ({ ok: true }) }));
+vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: host.notify }));
+vi.mock('../../stores/desktopStore', () => ({
+  useDesktopStore: { getState: () => ({
+    pruneShortcutsForTargets: host.pruneShortcutsForTargets,
+    restoreShortcuts: host.restoreShortcuts,
+  }) },
+}));
+
+describe('finder undo entry points', () => {
+  const ctx = {
+    isMountedRef: { current: true }, softDeleteUndoGenRef: { current: 0 }, softDeleteUndoInFlightRef: { current: false },
+    handleRefresh: vi.fn(async () => {}), t: ((key: string) => key) as SidebarT,
+  };
+  const trashItems = (...ids: string[]) => ids.map(id => ({
+    id, name: id, path: `/${id}`, type: 'note' as const, createdAt: 0, updatedAt: 0,
+  }));
+  const rename = (id: string, oldName: string, newName: string) =>
+    finderUndoStack.push({ kind: 'rename', targetType: 'folder', id, path: null, oldName, newName });
+  const undoTwice = () => Promise.all([undoLastFinderOperation(ctx), undoLastFinderOperation(ctx)]);
+  beforeEach(() => {
+    finderUndoStack.clear();
+    vi.clearAllMocks();
+    host.restoreItem.mockResolvedValue({ ok: true });
+    host.permanentlyDelete.mockResolvedValue({ ok: true });
+    host.emptyTrash.mockResolvedValue({ ok: true, value: 1 });
+    host.getResourceLocation.mockResolvedValue({ folderId: 'C' });
+    host.getFolder.mockResolvedValue({ ok: true, value: { title: 'C' } });
+    host.renameFolder.mockResolvedValue({ ok: true });
+  });
+
+  it.each(['keyboard', 'notification'])('consumes each deletion only once when %s goes first', async (first) => {
+    showSoftDeleteUndo(ctx, [{ id: 'a', type: 'note', name: 'A' }]);
+    const viaToast = host.notify.mock.calls[0]![3].action.onClick;
+    const viaKey = () => undoLastFinderOperation(ctx);
+    await Promise.all(first === 'keyboard' ? [viaKey(), viaToast()] : [viaToast(), viaKey()]);
+    expect(host.restoreItem).toHaveBeenCalledTimes(1);
+    expect(host.restoreShortcuts).toHaveBeenCalledTimes(1);
+    expect(finderUndoStack.size()).toBe(0);
+  });
+
+  it('retries only the failed part of a batch and restores the corresponding shortcuts', async () => {
+    host.restoreItem.mockRejectedValueOnce(new Error('busy'));
+    showSoftDeleteUndo(ctx, ['a', 'b'].map(id => ({ id, type: 'note', name: id })));
+    await undoLastFinderOperation(ctx);
+    expect(host.restoreShortcuts).toHaveBeenCalledWith([{ target: { resourceId: 'b' } }]);
+    await undoLastFinderOperation(ctx);
+    expect(host.restoreItem.mock.calls.map(([id]) => id)).toEqual(['a', 'b', 'a']);
+    expect(host.restoreShortcuts).toHaveBeenLastCalledWith([{ target: { resourceId: 'a' } }]);
+  });
+
+  it('does not restore a tracked item twice when another window uses direct restore after the keyboard', async () => {
+    showSoftDeleteUndo(ctx, trashItems('a'));
+    await Promise.all([undoLastFinderOperation(ctx), restoreTrashItem(ctx, 'a', 'note')]);
+    expect(host.restoreItem).toHaveBeenCalledTimes(1);
+    expect(host.restoreShortcuts).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a partially failed deletion below a newer operation and lets its original notification retry', async () => {
+    host.restoreItem.mockRejectedValueOnce(new Error('busy'));
+    showSoftDeleteUndo(ctx, trashItems('a', 'b'));
+    const viaToast = host.notify.mock.calls[0]![3].action.onClick;
+    const restoring = undoLastFinderOperation(ctx);
+    rename('f', 'B', 'C');
+    await restoring;
+    await undoLastFinderOperation(ctx);
+    expect(host.renameFolder).toHaveBeenCalledWith('f', 'B', 'C');
+    await viaToast();
+    expect(host.restoreItem.mock.calls.map(([id]) => id)).toEqual(['a', 'b', 'a']);
+    expect(finderUndoStack.size()).toBe(0);
+  });
+
+  it.each([true, false])('finishes the whole permanent deletion batch before undo, last removal succeeds = %s', async (ok) => {
+    const items = trashItems('a', 'b');
+    showSoftDeleteUndo(ctx, items);
+    host.permanentlyDelete.mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ ok });
+    const removing = permanentlyDeleteTrashBatch({ ...ctx, items, clearSelection: vi.fn() }, new Set(['a', 'b']));
+    await Promise.all([removing, undoLastFinderOperation(ctx)]);
+    expect(host.permanentlyDelete).toHaveBeenCalledTimes(2);
+    expect(host.restoreItem.mock.calls).toEqual(ok ? [] : [['b', 'note']]);
+    if (!ok) {
+      expect(host.permanentlyDelete.mock.invocationCallOrder[1]).toBeLessThan(host.restoreItem.mock.invocationCallOrder[0]!);
+    }
+  });
+
+  it('excludes restored items and later deletions from a queued clear, even with a stale trash list', async () => {
+    const items = trashItems('a', 'b');
+    rename('a', 'B', 'C');
+    showSoftDeleteUndo(ctx, items);
+    let finishClear!: () => void;
+    let beganClear!: () => void;
+    const started = new Promise<void>(resolve => { beganClear = resolve; });
+    host.emptyTrash.mockImplementationOnce(() => new Promise(resolve => {
+      beganClear();
+      finishClear = () => resolve({ ok: true, value: 1 });
+    }));
+    const restoring = restoreTrashItem(ctx, 'a', 'note');
+    const clearing = emptyTrashBin({ ...ctx, isTrashView: true, items });
+    await started;
+    showSoftDeleteUndo(ctx, trashItems('c'));
+    finishClear();
+    await Promise.all([restoring, clearing]);
+    expect(host.pruneShortcutsForTargets).toHaveBeenLastCalledWith(['b']);
+    await undoTwice();
+    expect(host.restoreItem.mock.calls.map(([id]) => id)).toEqual(['a', 'c']);
+    expect(host.renameFolder).toHaveBeenCalledWith('a', 'B', 'C');
+    expect(finderUndoStack.size()).toBe(0);
+  });
+
+  it('consumes only the directly restored part of a batch and leaves older operations reachable', async () => {
+    finderUndoStack.push({ kind: 'rename', targetType: 'folder', id: 'f', path: null, oldName: 'B', newName: 'C' });
+    showSoftDeleteUndo(ctx, ['a', 'b'].map(id => ({ id, type: 'note', name: id })));
+    const viaToast = host.notify.mock.calls[0]![3].action.onClick;
+    await restoreTrashItem(ctx, 'a', 'note');
+    expect(host.restoreShortcuts).toHaveBeenCalledWith([{ target: { resourceId: 'a' } }]);
+    await viaToast();
+    expect(host.restoreShortcuts).toHaveBeenLastCalledWith([{ target: { resourceId: 'b' } }]);
+    await undoLastFinderOperation(ctx);
+    expect(host.restoreItem.mock.calls.map(([id]) => id)).toEqual(['a', 'b']);
+    expect(host.renameFolder).toHaveBeenCalledWith('f', 'B', 'C');
+    expect(finderUndoStack.size()).toBe(0);
+  });
+
+  it('discards permanently deleted targets without restoring their shortcuts', async () => {
+    finderUndoStack.push({ kind: 'rename', targetType: 'resource', id: 'a', path: null, oldName: 'A', newName: 'B' });
+    finderUndoStack.push({ kind: 'move', entries: [{ id: 'b', isFolder: false, itemType: 'note', fromFolderId: null }], toFolderId: 'folder' });
+    showSoftDeleteUndo(ctx, ['a', 'b'].map(id => ({ id, type: 'note', name: id })));
+    const viaToast = host.notify.mock.calls[0]![3].action.onClick;
+    await permanentlyDeleteTrashItem(ctx, 'a', 'note');
+    expect(finderUndoStack.size()).toBe(2);
+    await emptyTrashBin({ ...ctx, isTrashView: true, items: [] });
+    await viaToast();
+    expect(finderUndoStack.size()).toBe(0);
+    expect(host.restoreItem).not.toHaveBeenCalled();
+    expect(host.restoreShortcuts).not.toHaveBeenCalled();
+  });
+
+  it('keeps a later operation in a different window out of a queued undo', async () => {
+    const titles: Record<string, string> = { a: 'C', b: 'Y' };
+    let release!: () => void;
+    const writing = new Promise<void>(resolve => { release = resolve; });
+    host.getFolder.mockImplementation(async (id: string) => ({ ok: true, value: { title: titles[id] } }));
+    host.renameFolder.mockImplementation(async (id: string, name: string) => {
+      await writing;
+      titles[id] = name;
+      return { ok: true };
+    });
+    rename('a', 'A', 'B');
+    rename('a', 'B', 'C');
+    const pending = Promise.all([undoLastFinderOperation(ctx), undoLastFinderOperation(ctx)]);
+    rename('b', 'X', 'Y');
+    release();
+    await pending;
+    expect(titles).toEqual({ a: 'A', b: 'Y' });
+    await undoLastFinderOperation(ctx);
+    expect(titles.b).toBe('X');
+  });
+
+  it('does not put a permanently removed target back after a failed restore', async () => {
+    finderUndoStack.push({ kind: 'rename', targetType: 'folder', id: 'f', path: null, oldName: 'B', newName: 'C' });
+    showSoftDeleteUndo(ctx, [{ id: 'x', type: 'note', name: 'X' }]);
+    let fail!: (error: Error) => void;
+    host.restoreItem.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    const restoring = undoLastFinderOperation(ctx);
+    const removing = permanentlyDeleteTrashItem(ctx, 'x', 'note');
+    fail(new Error('restore failed'));
+    await Promise.all([restoring, removing]);
+    await undoLastFinderOperation(ctx);
+    expect(host.restoreItem).toHaveBeenCalledTimes(1);
+    expect(host.renameFolder).toHaveBeenCalledWith('f', 'B', 'C');
+  });
+
+  it('skips an undo reserved while a permanent removal was pending', async () => {
+    showSoftDeleteUndo(ctx, [{ id: 'x', type: 'note', name: 'X' }]);
+    await Promise.all([permanentlyDeleteTrashItem(ctx, 'x', 'note'), undoLastFinderOperation(ctx)]);
+    expect(host.restoreItem).not.toHaveBeenCalled();
+  });
+
+  it('serializes two undos of consecutive renames, checking each name after the previous write', async () => {
+    let title = 'C';
+    host.getFolder.mockImplementation(async () => ({ ok: true, value: { title } }));
+    host.renameFolder.mockImplementation(async (_, name) => {
+      await Promise.resolve();
+      title = name;
+      return { ok: true };
+    });
+    for (const [oldName, newName] of [['A', 'B'], ['B', 'C']]) {
+      finderUndoStack.push({ kind: 'rename', targetType: 'folder', id: 'f', path: null, oldName, newName });
+    }
+    await Promise.all([undoLastFinderOperation(ctx), undoLastFinderOperation(ctx)]);
+    expect(host.renameFolder.mock.calls).toEqual([['f', 'B', 'C'], ['f', 'A', 'B']]);
+    expect(title).toBe('A');
+    expect(finderUndoStack.size()).toBe(0);
+  });
+
+  it('keeps both renames retryable when the first of two queued undos fails', async () => {
+    rename('f', 'A', 'B');
+    rename('f', 'B', 'C');
+    host.getFolder.mockResolvedValueOnce({ ok: false, error: { toUserMessage: () => 'busy' } });
+    await undoTwice();
+    expect(finderUndoStack.size()).toBe(2);
+    host.getFolder.mockResolvedValueOnce({ ok: true, value: { title: 'C' } })
+      .mockResolvedValueOnce({ ok: true, value: { title: 'B' } });
+    await undoTwice();
+    expect(host.renameFolder.mock.calls).toEqual([['f', 'B', 'C'], ['f', 'A', 'B']]);
+    expect(finderUndoStack.size()).toBe(0);
+  });
+
+  it('retains the original order of two failed undos', async () => {
+    rename('a', 'A', 'C');
+    rename('b', 'B', 'C');
+    const busy = { ok: false, error: { toUserMessage: () => 'busy' } };
+    host.getFolder.mockResolvedValueOnce(busy).mockResolvedValueOnce(busy);
+    await undoTwice();
+    await undoTwice();
+    expect(host.renameFolder.mock.calls).toEqual([['b', 'B', 'C'], ['a', 'A', 'C']]);
+  });
+
+  it('defers only the affected part of an older move during a partial failure', async () => {
+    const dirs: Record<string, string> = { x: 'C', y: 'C' };
+    host.getResourceLocation.mockImplementation(async (id: string) => ({ folderId: dirs[id] }));
+    host.moveItem.mockResolvedValueOnce({ ok: false }).mockImplementation(async (_, id: string, folder: string) => {
+      dirs[id] = folder;
+      return { ok: true };
+    });
+    for (const [fromFolderId, toFolderId] of [['A', 'B'], ['B', 'C']]) {
+      finderUndoStack.push({
+        kind: 'move', toFolderId,
+        entries: ['x', 'y'].map(id => ({ id, isFolder: false, itemType: 'note', fromFolderId })),
+      });
+    }
+    await undoTwice();
+    expect(dirs).toEqual({ x: 'C', y: 'A' });
+    await undoTwice();
+    expect(dirs).toEqual({ x: 'A', y: 'A' });
+    expect(finderUndoStack.size()).toBe(0);
+  });
+
+  it('leaves a newer folder name and resource location untouched', async () => {
+    finderUndoStack.push({ kind: 'rename', targetType: 'folder', id: 'f', path: null, oldName: 'A', newName: 'B' });
+    await undoLastFinderOperation(ctx);
+    finderUndoStack.push({ kind: 'move', entries: [{ id: 'n', isFolder: false, itemType: 'note', fromFolderId: 'A' }], toFolderId: 'B' });
+    await undoLastFinderOperation(ctx);
+    expect(host.renameFolder).not.toHaveBeenCalled();
+    expect(host.moveItem).not.toHaveBeenCalled();
+    expect(host.notify).toHaveBeenCalledWith('warning', 'finder.undoConflict');
+  });
+});

@@ -169,6 +169,14 @@ const WindowSwitcherComponent: React.FC<WindowSwitcherProps> = ({ thumbnails = f
               if (e.code === 'KeyH' || keyLower === 'h') {
                 e.preventDefault();
                 e.stopPropagation();
+                // 先撤下待提交目标，避免 Ctrl 在最小化动画结束前松开又恢复此窗。
+                const { windows, transientPhases } = useWindowStore.getState();
+                const ids = overlay.switcherIds;
+                const nextId = [...ids.slice(overlay.switcherIndex + 1), ...ids.slice(0, overlay.switcherIndex)]
+                  .find((id) => windows[id] && !windows[id].minimized
+                    && transientPhases?.[id] !== 'minimizing' && transientPhases?.[id] !== 'closing');
+                if (nextId) overlay.setSwitcherIndex(ids.indexOf(nextId));
+                else overlay.closeSwitcher('cancel');
                 requestMinimizeAnimated(currentId);
                 return;
               }

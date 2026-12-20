@@ -51,7 +51,6 @@ import {
   Table,
   RowsPlusBottom,
   ColumnsPlusRight,
-  TrashSimple,
   DotsThreeOutline,
   MagnifyingGlass,
   SquaresFour,
@@ -169,6 +168,10 @@ export type MobileEditorToolbarActiveStates = {
   h3?: boolean;
   bullet?: boolean;
   task?: boolean;
+  ordered?: boolean;
+  quote?: boolean;
+  codeBlock?: boolean;
+  link?: boolean;
 };
 
 export type MobileEditorToolbarProps = {
@@ -227,6 +230,10 @@ const TOGGLEABLE_ACTIONS = new Set<string>([
   'h3',
   'bullet',
   'task',
+  'insert-task',
+  'ordered',
+  'quote',
+  'codeblock',
 ]);
 
 function readViewportShrink(): number {
@@ -277,6 +284,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
     [subscribeState],
   );
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
 
   const tr = useCallback(
     (key: string, defaultValue: string): string => {
@@ -370,11 +378,20 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
     };
   }, [visible, effectiveBottomOffset, insertOpen, expanded]);
 
-  if (!visible) return null;
-
   const resolvedSelectionActions = selectionActionsProp ?? commands.selectionActions;
-  const effectiveHasSelection = hasSelectionProp ?? commands.hasSelection?.() ?? false;
-  const effectiveInTable = inTableProp ?? commands.isInTable?.() ?? false;
+  const effectiveHasSelection = visible && (hasSelectionProp ?? commands.hasSelection?.() ?? false);
+  const effectiveInTable = visible && (inTableProp ?? commands.isInTable?.() ?? false);
+  const inList = activeStates?.bullet || activeStates?.task || activeStates?.ordered;
+  const context = effectiveHasSelection ? 'selection' : effectiveInTable ? 'table' : inList ? 'list' : 'text';
+
+  // 横滚过的旧工具条不能遮住新上下文的首组操作；同一列表中连续编辑则保持原位置。
+  useLayoutEffect(() => {
+    if (!visible || !scrollerRef.current) return;
+    scrollerRef.current.scrollLeft = 0;
+    scrollerRef.current.scrollTop = 0;
+  }, [visible, context, expanded, insertOpen]);
+
+  if (!visible) return null;
 
   const highlightHandler = resolvedSelectionActions?.onHighlight ?? commands.toggleHighlight;
   const clozeHandler = resolvedSelectionActions?.onCloze ?? commands.toggleCloze;
@@ -483,7 +500,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
                 id: 'table-del-row',
                 labelKey: 'notes:mobileToolbar.tableDeleteRow',
                 defaultLabel: '删除行',
-                icon: <TrashSimple size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                icon: <Rows size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
                 onAction: commands.deleteTableRow,
               },
             ]
@@ -494,7 +511,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
                 id: 'table-del-col',
                 labelKey: 'notes:mobileToolbar.tableDeleteColumn',
                 defaultLabel: '删除列',
-                icon: <TrashSimple size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+                icon: <Columns size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
                 onAction: commands.deleteTableColumn,
               },
             ]
@@ -502,6 +519,39 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       ]
     : [];
 
+  const indentGroup: ToolbarGroup = {
+    id: 'indent',
+    items: [
+      {
+        id: 'outdent',
+        labelKey: 'notes:mobileToolbar.outdent',
+        defaultLabel: '减少缩进',
+        icon: <TextOutdent size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+        onAction: commands.outdent,
+      },
+      {
+        id: 'indent',
+        labelKey: 'notes:mobileToolbar.indent',
+        defaultLabel: '增加缩进',
+        icon: <TextIndent size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+        onAction: commands.indent,
+      },
+      ...(commands.moveBlockUp ? [{
+        id: 'move-block-up',
+        labelKey: 'notes:mobileToolbar.moveBlockUp',
+        defaultLabel: '上移块',
+        icon: <ArrowUp size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+        onAction: commands.moveBlockUp,
+      }] : []),
+      ...(commands.moveBlockDown ? [{
+        id: 'move-block-down',
+        labelKey: 'notes:mobileToolbar.moveBlockDown',
+        defaultLabel: '下移块',
+        icon: <ArrowDown size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+        onAction: commands.moveBlockDown,
+      }] : []),
+    ],
+  };
   const groups: ToolbarGroup[] = [
     ...(selectionItems.length > 0 ? [{ id: 'selection', items: selectionItems }] : []),
     ...(tableContextItems.length > 0 ? [{ id: 'table-context', items: tableContextItems }] : []),
@@ -524,6 +574,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
         },
       ],
     },
+    ...(inList ? [indentGroup] : []),
     {
       id: 'inline',
       items: [
@@ -612,47 +663,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
         },
       ],
     },
-    {
-      id: 'indent',
-      items: [
-        {
-          id: 'outdent',
-          labelKey: 'notes:mobileToolbar.outdent',
-          defaultLabel: '减少缩进',
-          icon: <TextOutdent size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.outdent,
-        },
-        {
-          id: 'indent',
-          labelKey: 'notes:mobileToolbar.indent',
-          defaultLabel: '增加缩进',
-          icon: <TextIndent size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.indent,
-        },
-        ...(commands.moveBlockUp
-          ? [
-              {
-                id: 'move-block-up',
-                labelKey: 'notes:mobileToolbar.moveBlockUp',
-                defaultLabel: '上移块',
-                icon: <ArrowUp size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-                onAction: commands.moveBlockUp,
-              },
-            ]
-          : []),
-        ...(commands.moveBlockDown
-          ? [
-              {
-                id: 'move-block-down',
-                labelKey: 'notes:mobileToolbar.moveBlockDown',
-                defaultLabel: '下移块',
-                icon: <ArrowDown size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-                onAction: commands.moveBlockDown,
-              },
-            ]
-          : []),
-      ],
-    },
+    ...(!inList ? [indentGroup] : []),
     ...(commands.openFind || commands.openBlockActions || commands.generateCards
       ? [
           {
@@ -884,11 +895,13 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   ) => {
     const label = tr(item.labelKey, item.defaultLabel);
     const isToggleable = TOGGLEABLE_ACTIONS.has(item.id);
-    const activeFromProps = activeStates?.[item.id as keyof MobileEditorToolbarActiveStates];
+    const stateKey = item.id === 'insert-task' ? 'task' : item.id === 'codeblock' ? 'codeBlock' : item.id;
+    const activeFromProps = activeStates?.[stateKey as keyof MobileEditorToolbarActiveStates];
     const isActive = Boolean(
       isToggleable && (activeFromProps ?? commands.isActionActive?.(item.id)),
     );
-    const showLabel = expanded || Boolean(item.isSelectionAction);
+    const destructive = item.id === 'table-del-row' || item.id === 'table-del-col';
+    const showLabel = expanded || Boolean(item.isSelectionAction) || destructive;
     return (
       <DsButton
         key={item.id}
@@ -897,9 +910,11 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
         aria-label={label}
         aria-pressed={isToggleable ? isActive : undefined}
         data-action={item.id}
+        data-destructive={destructive || undefined}
         data-active={isActive ? 'true' : undefined}
         data-selection-action={item.isSelectionAction ? 'true' : undefined}
-        disabled={commands.canExecute ? !commands.canExecute(item.id) : undefined}
+        disabled={(item.id === 'strikethrough' && !commands.toggleStrikethrough)
+          || (commands.canExecute && !commands.canExecute(item.id))}
         // 避免点按钮抢走编辑器焦点（触屏走 pointer/touch，不触发 mousedown）
         onMouseDown={preventFocusSteal}
         onPointerDown={preventFocusSteal}
@@ -923,7 +938,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   if (typeof document === 'undefined') return null;
 
   const isKeyboardOpen = isKeyboardShown || effectiveBottomOffset > 0;
-  const isCollapsed = collapsed && effectiveBottomOffset === 0 && !isKeyboardShown;
+  const isCollapsed = collapsed && !isKeyboardOpen && !expanded && !effectiveHasSelection;
   const showDismissKeyboard = Boolean(commands.dismissKeyboard) || isKeyboardOpen;
 
   const handleDismissKeyboard = () => {
@@ -944,6 +959,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       role="toolbar"
       aria-label={toolbarLabel}
       data-testid="mobile-editor-toolbar"
+      data-context={context}
       data-collapsed={isCollapsed ? 'true' : undefined}
       data-keyboard-open={isKeyboardOpen ? 'true' : undefined}
       aria-hidden={isCollapsed || undefined}
@@ -995,6 +1011,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           <span>{insertLabel}</span>
         </DsButton>
         <div
+          ref={scrollerRef}
           className="mobile-editor-toolbar__scroller scrollbar-none min-w-0 flex-1 overflow-x-auto"
           data-testid="mobile-editor-toolbar-scroller"
         >

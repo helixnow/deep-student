@@ -141,7 +141,10 @@ export function useAppNavigation({
     }
 
     if (detail.openResource && targetView === 'learning-hub') {
-      requestLearningHubIntent(APP_EVENTS.LEARNING_HUB_OPEN_RESOURCE, { dstuPath: detail.openResource });
+      requestLearningHubIntent(APP_EVENTS.LEARNING_HUB_OPEN_RESOURCE, {
+        dstuPath: detail.openResource,
+        ...(detail.returnTo === 'flashcards' ? { returnTo: detail.returnTo } : {}),
+      });
     }
   }, [currentViewRef, setCurrentView, viewEntriesRef]);
 

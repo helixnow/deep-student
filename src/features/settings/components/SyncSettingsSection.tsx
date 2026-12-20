@@ -52,8 +52,11 @@ import { Switch } from '@/components/ui/shad/Switch';
 import {
   loadStoredCloudStorageConfigSafe,
   loadStoredCloudStorageConfigWithCredentials,
+  matchesCloudDestination,
+  type SafeCloudStorageConfig,
 } from '@/utils/cloudStorageApi';
 import { resolveLatestSyncTimestamp } from './data-governance/SyncTab';
+import { hasCompleteSyncStatus, hasKnownSyncCounts } from '@/types/dataGovernance';
 import { probeStoredCloudConfigured } from './QuickSyncNowButton';
 import {
   useGlobalSyncStore,
@@ -219,7 +222,10 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
 
   // 执行同步（带进度跟踪）
   const handleSync = useCallback(
-    async (direction: 'upload' | 'download' | 'bidirectional'): Promise<boolean> => {
+    async (
+      direction: 'upload' | 'download' | 'bidirectional' | 'initialize_empty',
+      confirmedTarget?: SafeCloudStorageConfig
+    ): Promise<boolean> => {
       const cloudConfig = await loadStoredCloudStorageConfigWithCredentials();
       if (!cloudConfig) {
         setCloudConfigured(false);
@@ -230,6 +236,13 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
         return false;
       }
       setCloudConfigured(true);
+      if ((direction === 'initialize_empty' || confirmedTarget) && (
+        !confirmedTarget || useGlobalSyncStore.getState().hasUnsavedCloudDraft ||
+        !matchesCloudDestination(cloudConfig, confirmedTarget)
+      )) {
+        showGlobalNotification('warning', t('data:governance.initialize_target_changed'));
+        return false;
+      }
 
       // 全局占用：任何入口已有同步进行中则直接拒绝本次触发
       if (!useGlobalSyncStore.getState().beginSync('sync-settings')) {
@@ -243,7 +256,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
       // beginSync 已把全局进度置为「准备中」并复位取消标记；后续进度由
       // 应用级监听写入，不在本组件注册（避免绑定到会被卸载的实例）
       try {
-        if (direction !== 'upload') {
+        if (direction === 'download' || direction === 'bidirectional') {
           const gap = await DataGovernanceApi.detectPruneGap(cloudConfig);
           if (gap.has_gap) {
             throw new Error(gap.gap_details ?? t('data:governance.sync_prune_gap_warning', {
@@ -256,7 +269,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
         const result = await runSyncWithProgress(direction, cloudConfig, syncStrategy);
 
         let quarantineCount = 0;
-        if (direction !== 'upload') {
+        if (direction === 'download' || direction === 'bidirectional') {
           try {
             const q = await DataGovernanceApi.listQuarantine(500, 0);
             quarantineCount = Array.isArray(q) ? q.length : 0;
@@ -295,7 +308,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
             );
           }
           await getSyncStatus().catch(console.error);
-          return true;
+          return effectiveConflictCount === 0;
         }
 
         const message = result.error_message ?? (
@@ -352,11 +365,12 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
     }
 
     const syncedDatabases = syncStatus.databases.filter(
-      (db) => db.has_change_log && db.pending_changes === 0
+      (db) => hasKnownSyncCounts(db) && db.pending_changes === 0
     ).length;
 
     return {
-      status: syncStatus.has_pending_changes ? ('pending' as const) : ('synced' as const),
+      status: !hasCompleteSyncStatus(syncStatus) ? ('unknown' as const)
+        : syncStatus.has_pending_changes ? ('pending' as const) : ('synced' as const),
       pendingChanges: syncStatus.total_pending_changes,
       syncedDatabases,
       totalDatabases: syncStatus.databases.length,
@@ -471,7 +485,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
                       <Database className="h-3 w-3 text-muted-foreground" />
                       <span className="font-medium">{db.id}</span>
                     </div>
-                    {db.has_change_log ? (
+                    {hasKnownSyncCounts(db) ? (
                       db.pending_changes > 0 ? (
                         <Badge variant="secondary" className="text-xs bg-warning/10 text-warning">
                         <ArrowCircleUp className="h-3 w-3 mr-1" />
@@ -867,7 +881,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
           void refreshCloudConfigured();
           void getSyncStatus().catch(console.error);
         }}
-        onRunSync={(direction) => handleSync(direction)}
+        onRunSync={handleSync}
       />
 
       {/* 冲突详情与记录级解决对话框（不再调用已停用的批量清单级覆盖接口） */}

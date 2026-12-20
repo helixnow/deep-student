@@ -504,6 +504,7 @@ export interface RetryMessageResult {
   newVariantId?: string;
   /** 后端删除的变体 ID 列表（前端需同步清理） */
   deletedVariantIds?: string[];
+  deletedMessageIds?: string[];
   /** 错误信息（success=false 时） */
   error?: string;
 }

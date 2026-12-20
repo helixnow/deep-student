@@ -284,7 +284,7 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
               const isSelected = selectedOptionKeys.includes(option.key);
               const isCorrectOption =
                 revealed && canonicalToken.length > 0 && canonicalToken.includes(normalizedOptionKey);
-              const isWrongSelection = revealed && isSelected && !isCorrectOption;
+              const isWrongSelection = revealed && isSelected && objectiveMatched === false && !isCorrectOption;
 
               return (
                 <DsButton
@@ -296,12 +296,12 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
                   aria-pressed={isSelected}
                   onClick={() => onSelectOptionKey(option.key)}
                   className={cn(
-                    '!h-auto flex min-h-[44px] w-full items-start justify-start gap-3 whitespace-normal rounded-lg border px-3.5 py-2.5 text-left text-sm font-normal transition-all duration-150 ease-standard active:scale-[0.985] active:opacity-90 disabled:cursor-default disabled:active:scale-100 motion-reduce:transition-none motion-reduce:active:scale-100',
+                    '!h-auto flex min-h-[44px] w-full items-start !justify-start gap-3 !whitespace-normal rounded-lg border px-3.5 py-2.5 text-left text-sm font-normal transition-all duration-150 ease-standard active:scale-[0.985] active:opacity-90 disabled:!cursor-default disabled:!opacity-100 disabled:active:scale-100 motion-reduce:transition-none motion-reduce:active:scale-100',
                     !revealed && !isSelected && 'border-border/35 bg-background/50 hover:bg-muted/50',
-                    !revealed && isSelected && 'border-primary/50 bg-primary/[0.08] text-foreground',
+                    isSelected && (!revealed || objectiveMatched === null) && 'border-primary/50 bg-primary/[0.08] text-foreground',
                     isCorrectOption && 'border-success/40 bg-success/10 text-foreground',
                     isWrongSelection && 'border-destructive/40 bg-destructive/10 text-foreground',
-                    revealed && !isCorrectOption && !isWrongSelection && 'border-border/35 opacity-75',
+                    revealed && !isCorrectOption && !isSelected && 'border-border/35',
                   )}
                 >
                   <span

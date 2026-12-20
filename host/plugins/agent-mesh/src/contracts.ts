@@ -299,6 +299,8 @@ export interface FileLeasePort {
     threadId: string;
     ttlMs?: number;
     waitMs?: number;
+    /** Roll back just this new grant, never a refreshed or previously owned lease. */
+    onNewLease?: (release: () => boolean) => void;
   }): Promise<AcquireFileLeaseResult>;
   releaseAgentLeases(
     holderAgentId: string,
@@ -834,6 +836,8 @@ export class DefaultInMemoryFileLeasePort implements FileLeasePort {
     threadId: string;
     ttlMs?: number;
     waitMs?: number;
+    /** Roll back just this new grant, never a refreshed or previously owned lease. */
+    onNewLease?: (release: () => boolean) => void;
   }): Promise<AcquireFileLeaseResult> {
     const ttlMs = Math.max(100, input.ttlMs ?? 300_000);
     const waitMs = Math.max(0, Math.min(15_000, input.waitMs ?? 0));
@@ -879,6 +883,12 @@ export class DefaultInMemoryFileLeasePort implements FileLeasePort {
               expiresAtMs,
             };
             this.leases.set(leaseId, created);
+            input.onNewLease?.(() => {
+              if (this.leases.get(leaseId) !== created) return false;
+              this.leases.delete(leaseId);
+              this.notifyWaiters();
+              return true;
+            });
             grantedLeases.push(created);
           }
         }

@@ -21,7 +21,10 @@ import {
 } from 'framer-motion';
 import {
   ArrowLineUp,
+  ArrowDown,
+  ArrowUp,
   CaretRight,
+  DotsThree,
   Check,
   CircleNotch,
   DotsSixVertical,
@@ -32,6 +35,8 @@ import {
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppMenu, AppMenuContent, AppMenuItem, AppMenuTrigger } from '@/components/ui/app-menu/AppMenu';
+import { useTodoSubmission } from '../useTodoSubmission';
 import { Input } from '@/components/ui/shad/Input';
 import { springSoft, tweenFast } from '@/styles/motion-springs';
 import { useTodoStore } from '../../../stores/useTodoStore';
@@ -40,6 +45,7 @@ import type { TodoItem } from '../../../types';
 import { InlineReveal } from './InlineReveal';
 import { ProgressRing } from './ProgressRing';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 
 /** 勾选弹性动效时长（todo-check-pop 为 260ms，留缓冲后复位状态） */
 const CHECK_POP_MS = 300;
@@ -57,11 +63,30 @@ const SubtaskRow: React.FC<{
   onOpen: (id: string) => void;
   onPromote: (id: string) => void;
   onDelete: (id: string) => void;
+  index: number;
+  count: number;
+  dropEdge?: 'top' | 'bottom';
+  onMove: (index: number, target: number) => void;
   onDragStart: () => void;
-  onDragEnd: () => void;
-}> = ({ sub, popId, reducedMotion, onToggle, onOpen, onPromote, onDelete, onDragStart, onDragEnd }) => {
+  onDragEnd: (event?: MouseEvent | TouchEvent | PointerEvent) => void;
+}> = ({ sub, popId, reducedMotion, onToggle, onOpen, onPromote, onDelete, index, count, onMove, dropEdge, onDragStart, onDragEnd }) => {
   const { t } = useTranslation(['todo']);
   const dragControls = useDragControls();
+  const [dragging, setDragging] = useState(false);
+  useEffect(() => {
+    if (!dragging) return;
+    const cancel = (event: Event) => {
+      if ((event as KeyboardEvent).key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      dragControls.cancel();
+      setDragging(false);
+      onDragEnd();
+    };
+    return registerEventEntries([
+      { target: 'window', type: 'keydown', listener: cancel, options: true },
+    ]);
+  }, [dragControls, dragging, onDragEnd]);
   const isCompleted = sub.status === 'completed';
 
   return (
@@ -70,24 +95,27 @@ const SubtaskRow: React.FC<{
       value={sub.id}
       dragListener={false}
       dragControls={dragControls}
-      onDragStart={onDragStart}
-      onDragEnd={onDragEnd}
+      onDragStart={() => { setDragging(true); onDragStart(); }}
+      onDragEnd={(event) => { setDragging(false); onDragEnd(event); }}
       layout={reducedMotion ? undefined : 'position'}
       initial={reducedMotion ? false : { opacity: 0, y: -4 }}
       animate={{ opacity: 1, y: 0 }}
       exit={reducedMotion ? undefined : { opacity: 0 }}
       transition={reducedMotion ? { duration: 0 } : { ...springSoft, opacity: tweenFast }}
       whileDrag={{
-        scale: reducedMotion ? 1 : 1.02,
-        boxShadow: '0 4px 16px rgba(0,0,0,0.14)',
+        scale: reducedMotion ? 1 : 0.92,
+        boxShadow: reducedMotion ? 'none' : '0 4px 16px rgba(0,0,0,0.14)',
         zIndex: 30,
       }}
       className="relative overflow-visible rounded-[var(--radius-shell-control)] bg-transparent"
     >
+      {dropEdge && (
+        <span aria-hidden className={cn('pointer-events-none absolute inset-x-1 h-px bg-foreground/30', dropEdge === 'top' ? 'top-0' : 'bottom-0')} />
+      )}
       <div
         data-testid={`subtask-row-${sub.id}`}
         data-completed={isCompleted ? 'true' : 'false'}
-        className="group/subtask flex items-center gap-2 rounded-[var(--radius-shell-control)] px-1.5 py-1.5 [@media(pointer:coarse)]:min-h-11 transition-colors duration-150 hover:bg-[color:var(--interactive-hover)]"
+        className="group/subtask flex items-center gap-2 [@media(pointer:coarse)]:gap-0 rounded-[var(--radius-shell-control)] px-1.5 py-1.5 [@media(pointer:coarse)]:min-h-11 transition-colors duration-150 hover:bg-[color:var(--interactive-hover)]"
       >
         {/* 拖拽把手：hover 常显、触屏淡显；不与勾选冲突 */}
         <span
@@ -98,8 +126,7 @@ const SubtaskRow: React.FC<{
           }}
           onClick={(e) => e.stopPropagation()}
           aria-hidden="true"
-          // 触屏：视觉 14×16 太小，实际盒撑到 44×44；负 margin 抵消宽度增量保持布局不变
-          className="flex h-4 w-3.5 flex-shrink-0 cursor-grab touch-none items-center justify-center text-muted-foreground/0 transition-colors duration-150 active:cursor-grabbing group-hover/subtask:text-muted-foreground/60 [@media(pointer:coarse)]:text-muted-foreground/40 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:-mx-[15px]"
+          className="flex h-4 w-3.5 flex-shrink-0 cursor-grab touch-none items-center justify-center text-muted-foreground/0 transition-colors duration-150 active:cursor-grabbing group-hover/subtask:text-muted-foreground/60 [@media(pointer:coarse)]:text-muted-foreground/40 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
         >
           <DotsSixVertical size={13} weight="bold" />
         </span>
@@ -115,20 +142,22 @@ const SubtaskRow: React.FC<{
             e.stopPropagation();
             onToggle(sub);
           }}
-          className={cn(
-            'relative flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-[4px] border-[1.5px] transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[color:hsl(var(--primary))] [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-3.5 [@media(pointer:coarse)]:after:content-[""]',
-            isCompleted
-              ? 'border-[color:hsl(var(--success))] bg-[color:hsl(var(--success))] text-[color:hsl(var(--success-foreground,0_0%_100%))]'
-              : 'border-muted-foreground/65 bg-background hover:border-[color:hsl(var(--primary))] hover:bg-[color:hsl(var(--primary))]/10',
-            popId === sub.id && 'todo-check-pop',
-          )}
+          className="flex shrink-0 items-center justify-center rounded focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:size-11"
           aria-label={
             isCompleted
               ? `${t('todo:actions.markPending')}: ${sub.title}`
               : `${t('todo:actions.markCompleted')}: ${sub.title}`
           }
         >
-          {isCompleted && <Check size={11} weight="bold" aria-hidden="true" />}
+          <span className={cn(
+            'flex h-4 w-4 items-center justify-center rounded-[4px] border-[1.5px] transition-colors duration-150',
+            isCompleted
+              ? 'border-[color:hsl(var(--success))] bg-[color:hsl(var(--success))] text-[color:hsl(var(--success-foreground,0_0%_100%))]'
+              : 'border-muted-foreground/65 bg-background hover:border-[color:hsl(var(--primary))] hover:bg-[color:hsl(var(--primary))]/10',
+            popId === sub.id && 'todo-check-pop',
+          )}>
+            {isCompleted && <Check size={11} weight="bold" aria-hidden="true" />}
+          </span>
         </button>
 
         {/* 点击子任务标题直接切换勾选状态，不跳离父任务详情；已完成项清晰呈现删除线 */}
@@ -153,43 +182,32 @@ const SubtaskRow: React.FC<{
           </span>
         </button>
 
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpen(sub.id);
-          }}
-          aria-label={t('todo:subtasks.openDetail')}
-          title={t('todo:subtasks.openDetail')}
-          className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-muted-foreground/60 opacity-0 transition-opacity hover:text-foreground group-hover/subtask:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-70 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:-my-3"
-        >
-          <CaretRight size={12} />
-        </button>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onPromote(sub.id);
-          }}
-          aria-label={t('todo:subtasks.promote')}
-          title={t('todo:subtasks.promote')}
-          className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/subtask:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-60 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:-my-3"
-        >
-          <ArrowLineUp size={12} />
-        </button>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onDelete(sub.id);
-          }}
-          aria-label={t('todo:actions.deleteItem')}
-          title={t('todo:actions.deleteItem')}
-          // 触屏无 hover：常显淡色并扩大命中（否则子任务删除不可发现/难点中）
-          className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:text-[color:hsl(var(--destructive))] group-hover/subtask:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-60 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:-my-3 [@media(pointer:coarse)]:-mr-3"
-        >
-          <X size={12} />
-        </button>
+        <AppMenu>
+          <AppMenuTrigger asChild>
+            <DsButton variant="ghost" size="sm" iconOnly
+              className="shrink-0 [@media(pointer:coarse)]:!size-11"
+              aria-label={t('todo:subtasks.actions', { title: sub.title })}>
+              <DotsThree size={16} weight="bold" />
+            </DsButton>
+          </AppMenuTrigger>
+          <AppMenuContent align="end">
+            <AppMenuItem icon={<CaretRight />} onClick={() => onOpen(sub.id)}>
+              {t('todo:subtasks.openDetail')}
+            </AppMenuItem>
+            <AppMenuItem icon={<ArrowUp />} onClick={() => onMove(index, index - 1)} disabled={index === 0}>
+              {t('todo:subtasks.up')}
+            </AppMenuItem>
+            <AppMenuItem icon={<ArrowDown />} onClick={() => onMove(index, index + 1)} disabled={index === count - 1}>
+              {t('todo:subtasks.down')}
+            </AppMenuItem>
+            <AppMenuItem icon={<ArrowLineUp />} onClick={() => onPromote(sub.id)}>
+              {t('todo:subtasks.promote')}
+            </AppMenuItem>
+            <AppMenuItem destructive icon={<X />} onClick={() => onDelete(sub.id)}>
+              {t('todo:actions.deleteItem')}
+            </AppMenuItem>
+          </AppMenuContent>
+        </AppMenu>
       </div>
     </Reorder.Item>
   );
@@ -206,19 +224,18 @@ export const SubtaskSection: React.FC<{
   const toggleItem = useTodoStore((s) => s.toggleItem);
   const deleteItem = useTodoStore((s) => s.deleteItem);
   const selectItem = useTodoStore((s) => s.selectItem);
-  const createItem = useTodoStore((s) => s.createItem);
+  const { draft: { title: draft }, patch, submit, isSubmitting, failures } = useTodoSubmission(`parent:${item.id}`);
   const updateItem = useTodoStore((s) => s.updateItem);
   const reorderSubtasks = useTodoStore((s) => s.reorderSubtasks);
   const reloadCurrentView = useTodoStore((s) => s.reloadCurrentView);
 
-  const [draft, setDraft] = useState('');
   const [aiBreaking, setAiBreaking] = useState(false);
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [popId, setPopId] = useState<string | null>(null);
   const popTimerRef = useRef<number | null>(null);
   const errorTimerRef = useRef<number | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const submittingSubtaskRef = useRef<string | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     return () => {
@@ -243,6 +260,7 @@ export const SubtaskSection: React.FC<{
   const orderIdsRef = useRef(orderIds);
   orderIdsRef.current = orderIds;
   // 拖拽进行中不采纳外部顺序（否则静默校准落地会让列表在指针下跳动）
+  const [draggedId, setDraggedId] = useState<string | null>(null);
   const draggingRef = useRef(false);
 
   // store 顺序是唯一权威（reorderSubtasks 乐观重排即时生效、失败回滚、
@@ -265,25 +283,41 @@ export const SubtaskSection: React.FC<{
   // 连续快速拖拽时串行提交，避免 store 内「拉全量 + 精确覆盖」两次在途交错
   const persistChainRef = useRef<Promise<void>>(Promise.resolve());
 
-  const handleDragStart = useCallback(() => {
-    draggingRef.current = true;
-  }, []);
-
-  const handleDragEnd = useCallback(() => {
-    draggingRef.current = false;
-    const next = orderIdsRef.current;
-    // 原地放下（顺序未变）不发起后端写
-    const current = useTodoStore
-      .getState()
-      .items.filter((i) => i.parentId === item.id)
-      .map((i) => i.id);
-    if (next.length === current.length && next.every((id, i) => id === current[i])) return;
-    persistChainRef.current = persistChainRef.current.then(() =>
-      // 失败回滚 + 错误通知由 store 处理；items 回滚经上面的 effect 还原本地顺序
-      reorderSubtasks(item.id, next).catch(() => undefined),
-    );
+  const persistOrder = useCallback((next: string[]) => {
+    persistChainRef.current = persistChainRef.current.then(async () => {
+      // 先等已排队的排序写完，再判断本次是否原地放下。
+      const current = useTodoStore.getState().items.filter((i) => i.parentId === item.id);
+      if (next.length === current.length && next.every((id, i) => id === current[i].id)) return;
+      // 失败回滚及提示由 store 处理，后续移动仍可继续。
+      await reorderSubtasks(item.id, next).catch(() => undefined);
+    });
   }, [item.id, reorderSubtasks]);
 
+  const changeOrder = (ids: string[]) => {
+    orderIdsRef.current = ids;
+    setOrderIds(ids);
+  };
+  const handleMove = (index: number, target: number) => {
+    if (target < 0 || target >= orderIds.length) return;
+    const next = orderIds.slice();
+    next.splice(target, 0, ...next.splice(index, 1));
+    changeOrder(next);
+    persistOrder(next);
+  };
+  const handleDragEnd = useCallback((event?: MouseEvent | TouchEvent | PointerEvent) => {
+    draggingRef.current = false;
+    setDraggedId(null);
+    const bounds = listRef.current?.getBoundingClientRect();
+    const point = event && ('changedTouches' in event ? event.changedTouches[0] : event);
+    if (!point || event?.type === 'pointercancel' || !bounds || point.clientX < bounds.left ||
+        point.clientX > bounds.right || point.clientY < bounds.top || point.clientY > bounds.bottom) {
+      setOrderIds(propIds);
+      return;
+    }
+    persistOrder(orderIdsRef.current);
+  }, [persistOrder, propIds]);
+  const origin = draggedId ? propIds.indexOf(draggedId) : -1;
+  const destination = draggedId ? orderIds.indexOf(draggedId) : -1;
   const doneCount = orderedSubtasks.filter((s) => s.status === 'completed').length;
   const totalCount = orderedSubtasks.length;
   const progressPercent = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
@@ -313,23 +347,13 @@ export const SubtaskSection: React.FC<{
     [toggleItem],
   );
 
-  const handleAdd = useCallback(async () => {
+  const handleAdd = () => {
     const trimmed = draft.trim();
-    if (!trimmed || submittingSubtaskRef.current === trimmed) return;
-    submittingSubtaskRef.current = trimmed;
-    setDraft('');
-    try {
-      await createItem({ todoListId: item.todoListId, title: trimmed, parentId: item.id });
-    } catch {
-      // 失败提示由 store 统一处理
-    } finally {
-      if (submittingSubtaskRef.current === trimmed) {
-        submittingSubtaskRef.current = null;
-      }
-    }
-    // Enter 连续添加：提交后焦点留在输入框
+    if (!trimmed || isSubmitting) return;
+    patch({ title: '' });
     inputRef.current?.focus();
-  }, [draft, createItem, item.todoListId, item.id]);
+    void submit({ input: { todoListId: item.todoListId, title: trimmed, parentId: item.id } });
+  };
 
   /** 转为独立任务：parentId 置空（后端 Some("") 语义 = 清空为 NULL） */
   const handlePromote = useCallback(
@@ -413,12 +437,13 @@ export const SubtaskSection: React.FC<{
       <Reorder.Group
         axis="y"
         values={orderIds}
-        onReorder={setOrderIds}
+        ref={listRef}
+        onReorder={changeOrder}
         as="div"
         className="relative"
       >
         <AnimatePresence initial={false}>
-          {orderedSubtasks.map((sub) => (
+          {orderedSubtasks.map((sub, index) => (
             <SubtaskRow
               key={sub.id}
               sub={sub}
@@ -428,12 +453,18 @@ export const SubtaskSection: React.FC<{
               onOpen={selectItem}
               onPromote={handlePromote}
               onDelete={(id) => void deleteItem(id)}
-              onDragStart={handleDragStart}
+              index={index}
+              count={totalCount}
+              onMove={handleMove}
+              dropEdge={destination > origin && index === destination - 1 ? 'bottom'
+                : destination < origin && index === destination + 1 ? 'top' : undefined}
+              onDragStart={() => { draggingRef.current = true; setDraggedId(sub.id); }}
               onDragEnd={handleDragEnd}
             />
           ))}
         </AnimatePresence>
       </Reorder.Group>
+      {failures}
 
       <div
         className="flex cursor-text items-center gap-2 px-1"
@@ -447,7 +478,7 @@ export const SubtaskSection: React.FC<{
         <Input
           ref={inputRef}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => patch({ title: e.target.value })}
           onKeyDown={(e) => {
             if (isComposingKeyEvent(e)) return;
             if (e.key === 'Backspace' || e.key === 'Delete') {
@@ -464,7 +495,7 @@ export const SubtaskSection: React.FC<{
               e.preventDefault();
               e.stopPropagation();
               if (draft) {
-                setDraft('');
+                patch({ title: '' });
               } else {
                 inputRef.current?.blur();
               }
@@ -478,7 +509,7 @@ export const SubtaskSection: React.FC<{
           variant="utility"
           size="sm"
           onClick={() => void handleAdd()}
-          disabled={!draft.trim()}
+          disabled={!draft.trim() || isSubmitting}
           aria-label={t('todo:subtasks.addButton', { defaultValue: '添加子任务' })}
           title={t('todo:subtasks.addButton', { defaultValue: '添加子任务' })}
           className="h-7 flex-shrink-0 px-2.5 text-xs [@media(pointer:coarse)]:!min-h-11"

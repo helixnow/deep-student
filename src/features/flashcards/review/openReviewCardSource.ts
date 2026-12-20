@@ -1,12 +1,6 @@
 import type { ReviewCard } from '../store/fsrsReviewStore';
 import { cardMediaSourceTexts, findLibraryCard, openCardSourceTarget, resolveCardSource } from '../cardSource';
 
-/** 卡片库 LIKE 搜索用的线索：题面首行（多行题面按空白合并会对不上原文）。 */
-function lookupHint(card: ReviewCard): string {
-  const raw = card.text?.trim() || card.front?.trim() || card.back?.trim() || '';
-  return raw.split('\n').find((line) => line.trim())?.trim() ?? '';
-}
-
 /**
  * 复习中点「查看出处」：若卡片自身已带 `_source_anchor` 语义锚点则直接跳转；
  * 否则按卡片 id 回查卡片库补齐，再按统一优先级打开。没有任何出处时返回 false，由界面提示。
@@ -18,15 +12,22 @@ export async function openReviewCardSource(card: ReviewCard): Promise<boolean> {
     return true;
   }
 
-  const libraryCard = card.ankiCardId
-    ? await findLibraryCard(card.ankiCardId, lookupHint(card)).catch(() => null)
-    : null;
   const reviewTexts = cardMediaSourceTexts({
     back: card.back,
     front: card.front,
     text: card.text,
     extra_fields: card.extraFields,
   });
+  let libraryCard;
+  try {
+    libraryCard = card.ankiCardId ? await findLibraryCard(card.ankiCardId) : null;
+  } catch (error) {
+    // 离线时仍可使用卡面中自带的页码或时间戳。缺少线索时交给界面显示读取失败。
+    const fallback = resolveCardSource({ extraFields: card.extraFields }, reviewTexts);
+    if (!fallback) throw error;
+    await openCardSourceTarget(fallback, 'flashcards-review');
+    return true;
+  }
   const texts = libraryCard ? [...cardMediaSourceTexts(libraryCard), ...reviewTexts] : reviewTexts;
   const target = resolveCardSource(
     libraryCard

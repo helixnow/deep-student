@@ -5,12 +5,11 @@ import type { AsyncTombstoneReader } from './tombstone-needs.ts';
 import type { FilePayloadCodec } from './payload.ts';
 import type { SyncLogger } from './log.ts';
 import { parseAssetManifest } from './file-manifest.ts';
-import type { AssetEntry, FileManifest } from './unsynced-classification.ts';
+import { mergeAssetManifests, type AssetEntry, type FileManifest } from './unsynced-classification.ts';
 import { stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
 import { putAndReread } from './manifest-upload.ts';
-import { compareFileText, timestampAfter } from './workspace-manifest.ts';
-import { localFileWins, validateRemoteObjectKey } from './workspace-sync.ts';
+import { validateRemoteObjectKey } from './workspace-sync.ts';
 import { SyncError } from './errors.ts';
 import { encodeUtf8 } from '../../../platform/util/portable.ts';
 import type { PortableAssetOptions } from './portable-assets.ts';
@@ -45,7 +44,10 @@ export async function publishAssetManifest(storage: CloudStorage, manifest: File
   } catch (error) { throw new SyncError(`Database error: 序列化资产清单失败: ${message(error)}`); }
   await putAndReread(storage, `${ASSET_MANIFEST_PREFIX}/${globalThis.crypto.randomUUID()}.json`, await options.codec.encode(bytes), '文件级资产清单');
 }
-export async function downloadAssetsManifest(storage: CloudStorage, options: AssetSyncOptions, filterTombstones = true): Promise<FileManifest<AssetEntry>> {
+export async function downloadAssetsManifest(
+  storage: CloudStorage, options: AssetSyncOptions, previous?: Map<string, AssetEntry>,
+  deletions?: Readonly<Record<string, { deleted_at: string }>>,
+): Promise<FileManifest<AssetEntry>> {
   const manifests: FileManifest<AssetEntry>[] = [];
   let bytes;
   try { bytes = await storage.get('data_governance/assets_manifest.json'); }
@@ -72,20 +74,6 @@ export async function downloadAssetsManifest(storage: CloudStorage, options: Ass
     try { manifests.push(parseAssetManifest(decoded)); }
     catch (error) { throw new SyncError(`Database error: 资产清单 ${file.key} 损坏: ${message(error)}`); }
   }
-  const merged: FileManifest<AssetEntry> = { entries: new Map(), updated_at: '' };
-  for (const manifest of manifests) {
-    if (compareFileText(manifest.updated_at, merged.updated_at) > 0) merged.updated_at = manifest.updated_at;
-    for (const [key, entry] of manifest.entries) {
-      const current = merged.entries.get(key);
-      if (!current || entry.revision > current.revision || (entry.revision === current.revision && localFileWins(entry.updated_at, current.updated_at, entry.sha256, current.sha256))) merged.entries.set(key, entry);
-    }
-  }
-  if (filterTombstones) {
-    const deleted = await options.tombstones.downloadAssetTombstones(adaptTombstoneStorage(storage), options.codec);
-    for (const [key, tombstone] of Object.entries(deleted.entries)) {
-      const entry = merged.entries.get(key);
-      if (entry && !timestampAfter(entry.updated_at, tombstone.deleted_at)) merged.entries.delete(key);
-    }
-  }
-  return merged;
+  const deleted = deletions ?? (await options.tombstones.downloadAssetTombstones(adaptTombstoneStorage(storage), options.codec)).entries;
+  return mergeAssetManifests(manifests, deleted, previous);
 }

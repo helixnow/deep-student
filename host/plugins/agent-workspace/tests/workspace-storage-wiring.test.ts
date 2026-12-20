@@ -1,5 +1,36 @@
 import { expect, it } from 'vitest';
+import { existsSync, renameSync } from 'node:fs';
+import { join } from 'node:path';
 import { createWorkspaceHost } from './host-support.ts';
+
+it('never creates a workspace on lookup or recreates a removed one after maintenance', async () => {
+  const { host, storage } = await createWorkspaceHost();
+  const coordinator = host.ctx.agentWorkspace;
+  const file = (id: string) => join(storage.locations.activeDir, 'workspaces', `ws_${id}.db`);
+  try {
+    expect((await storage.migrations.runAll()).success).toBe(true);
+    const kept = coordinator.createWorkspace('creator', 'retained');
+    const removed = coordinator.createWorkspace('creator', 'closed by sync');
+    await coordinator.enterMaintenanceMode();
+    renameSync(file(removed.id), file(removed.id) + '.preserved');
+    coordinator.exitMaintenanceMode();
+    expect(coordinator.getWorkspace(kept.id)?.name).toBe('retained');
+    for (const id of [removed.id, 'not_yet_downloaded']) {
+      expect.soft(existsSync(file(id))).toBe(false);
+      expect.soft(coordinator.getWorkspace(id)).toBeNull();
+      expect.soft(() => coordinator.listAgents(id)).toThrow('Workspace not found');
+      expect.soft(existsSync(file(id))).toBe(false);
+    }
+    await coordinator.enterMaintenanceMode();
+    renameSync(file(removed.id) + '.preserved', file(removed.id));
+    coordinator.exitMaintenanceMode();
+    expect(coordinator.getWorkspace(removed.id)?.name).toBe('closed by sync');
+  } finally {
+    await coordinator.enterMaintenanceMode();
+    storage.dispose();
+    await host.dispose();
+  }
+});
 
 it('liveExecutor preserves the real SQLite receiver across maintenance and reopen', async () => {
   const { host, storage } = await createWorkspaceHost();

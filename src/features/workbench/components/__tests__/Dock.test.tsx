@@ -99,6 +99,30 @@ describe('Dock 三分支点击', () => {
     expect(dock.style.getPropertyValue('--wb-dock-scale')).toBe('1.25');
   });
 
+  it('820px 桌面折叠多出的运行中应用，恢复宽度后还原', () => {
+    const ids = Array.from({ length: 17 }, (_, index) => 'narrow-dock-' + index);
+    ids.forEach((typeId) => {
+      appRegistry.register(makeApp(typeId));
+      openWin(typeId, 'a', typeId);
+    });
+    useWindowStore.setState({ desktopSize: { w: 820, h: 540 } });
+    render(<Dock />);
+    expect(screen.queryByTestId('wb-dock-item-narrow-dock-16')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('wb-dock-minimized-overflow'));
+    const list = screen.getByRole('menu');
+    fireEvent.keyDown(list, { key: 'End' });
+    expect(within(list).getByText('narrow-dock-16').closest('button')).toHaveFocus();
+    const appsButton = screen.getByTestId('wb-dock-apps-button');
+    act(() => appsButton.focus());
+    expect(appsButton).toHaveFocus();
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('wb-dock-minimized-overflow'));
+    fireEvent.click(within(screen.getByRole('menu')).getByText('narrow-dock-16'));
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    act(() => useWindowStore.setState({ desktopSize: { w: 1600, h: 900 } }));
+    expect(screen.getByTestId('wb-dock-item-narrow-dock-16')).toBeInTheDocument();
+  });
+
   it('无实例 → launch 新窗口', () => {
     setDockPinned(['chat']);
     render(<Dock />);
@@ -653,6 +677,25 @@ describe('autohide', () => {
     act(() => {
       vi.advanceTimersByTime(150);
     });
+    expect(dock).toHaveAttribute('data-hidden', 'true');
+  });
+
+  it('点击滑出时经过静止指针不会自行收回，主动移入再移出仍会收回', () => {
+    vi.useFakeTimers();
+    setDockPinned(['chat']);
+    render(<Dock autohide />);
+    const dock = screen.getByTestId('wb-dock');
+    fireEvent.click(screen.getByTestId('wb-dock-hotzone'));
+    fireEvent.pointerEnter(dock);
+    fireEvent.pointerLeave(dock);
+    fireEvent.animationEnd(dock, { animationName: 'wb-dock-reveal' });
+    act(() => vi.advanceTimersByTime(300));
+    expect(dock).not.toHaveAttribute('data-hidden');
+
+    fireEvent.pointerEnter(dock);
+    fireEvent.pointerMove(dock, { clientX: 64 });
+    fireEvent.pointerLeave(dock);
+    act(() => vi.advanceTimersByTime(150));
     expect(dock).toHaveAttribute('data-hidden', 'true');
   });
 

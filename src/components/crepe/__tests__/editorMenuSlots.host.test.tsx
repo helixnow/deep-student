@@ -281,13 +281,18 @@ it.each(['desktop', 'mobile'] as const)('RF-W18-block-menu-contributions B4: %s 
     } });
   } }));
   const { handle, view } = await mount();
-  if (surface === 'desktop') await openDesktopMenu(handle);
-  else await act(async () => { openCrepeBlockCommandMenu(view, false); await new Promise(resolve => setTimeout(resolve, 25)); });
-  const ids = Array.from(document.querySelectorAll<HTMLButtonElement>('.crepe-block-menu button'), b => b.dataset.command ?? b.dataset.blockCommand);
-  expect(ids.indexOf('at-15')).toBeLessThan(ids.indexOf('paragraph'));
-  expect(ids.indexOf('at-35')).toBeGreaterThan(ids.indexOf('toggle'));
-  const layout = ids.indexOf('unwrap-columns');
-  expect(layout).toBeGreaterThan(ids.indexOf('at-35'));
+  if (surface === 'desktop') {
+    const menu = await openDesktopMenu(handle);
+    const ids = Array.from(menu!.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+      (el) => el.dataset.command ?? el.dataset.blockGroup ?? el.dataset.blockCommand);
+    expect(ids).toEqual([
+      'at-15', 'block:turn-into', 'duplicate', 'delete', 'copy-block-link', 'move-to-note', 'at-35', 'block:layout',
+    ]);
+    return;
+  }
+  await act(async () => { openCrepeBlockCommandMenu(view, false); await new Promise(resolve => setTimeout(resolve, 25)); });
+  const ids = Array.from(document.querySelectorAll<HTMLButtonElement>('.crepe-block-menu button'), b => b.dataset.command ?? b.dataset.group);
+  expect(ids).toEqual(['insert', 'at-15', 'turn-into', 'at-35', 'layout']);
 });
 
 // ---- editor.selectionToolbar ----

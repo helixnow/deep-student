@@ -288,6 +288,23 @@ describe('ACR 非 Notes 应用 activation', () => {
     expect(rate).toMatchObject({ handled: false, code: 'UNKNOWN_ACTION' });
   });
 
+  it('从 Dock 返回时保留正在复习的第二张卡背面', async () => {
+    const queue = [
+      { id: 'card-1', front: 'front', back: 'first' },
+      { id: 'card-2', front: 'front', back: 'second' },
+    ];
+    useFsrsReviewStore.setState({ screen: 'session', queue, queueIndex: 1, flipped: true });
+
+    await expect(handleFlashcardsActivation({
+      windowId: 'fc-win',
+      instanceKey: null,
+      action: 'startReview',
+      payload: { screen: 'session', mode: 'due', resumeIfActive: true },
+    })).resolves.toEqual({ handled: true, acknowledged: true });
+    expect(useFsrsReviewStore.getState()).toMatchObject({ queue, queueIndex: 1, flipped: true });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it('flashcards due 加载失败时所有 Workbench 入口都不会进入空会话', async () => {
     invokeMock.mockRejectedValueOnce(new Error('due activation unavailable'));
 

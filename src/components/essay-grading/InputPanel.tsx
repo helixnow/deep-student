@@ -22,8 +22,6 @@ import {
   FileText,
   CaretDown,
   CaretUp,
-  ClipboardText,
-  UploadSimple,
   Plus,
 } from '@phosphor-icons/react';
 import UnifiedDragDropZone, { FILE_TYPES } from '../shared/UnifiedDragDropZone';
@@ -322,8 +320,9 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
       setTopicText(t('essay_grading:workbench.sample.topic'));
       setShowTopicSection(true);
     }
+    if (ref && typeof ref !== 'function') ref.current?.focus({ preventScroll: true });
     showGlobalNotification('success', t('essay_grading:workbench.sample.filled_toast'));
-  }, [isGrading, safeInputText, hasTopicContent, uploadedImageCount, setInputText, setTopicText, t]);
+  }, [isGrading, safeInputText, hasTopicContent, uploadedImageCount, setInputText, setTopicText, t, ref]);
 
   // ── UX#6：轮次圆点点击跳转。父级提供 onSelect 时直接跳转；
   // 否则回退为按差值经 prev/next 逐步推进（每次父级重渲染推进一步直至到达）。 ──
@@ -534,7 +533,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
             </Tooltip>
           )}
 
-          {/* 移动端：清空 + 批改按钮（字数统计移到输入区右下角悬浮条，避免顶栏拥挤截断） */}
+          {/* 移动端：清空与批改，字数统计留在正文下方 */}
           <div className="md:hidden flex min-w-0 items-center gap-1">
             {hasClearableContent && !isGrading && (
               mobileClearConfirm.armed ? (
@@ -707,57 +706,57 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
               'overflow-hidden min-h-0 transition-[visibility] motion-reduce:transition-none',
               showTopicSection ? 'visible' : 'invisible [transition-delay:200ms]'
             )}>
-              <div className="px-3 pb-3 pt-0.5">
-                <div className="rounded-lg border border-border/40 bg-muted/[0.18] p-3 space-y-2.5">
-                  <Textarea
-                    value={topicText ?? ''}
-                    onChange={(e) => {
-                      sampleTopicAppliedRef.current = false;
-                      setTopicText(e.target.value);
-                    }}
-                    placeholder={t('essay_grading:topic.placeholder')}
-                    className="w-full min-h-[72px] max-h-[144px] resize-y text-base sm:text-sm leading-relaxed !border-border/35 !bg-background/80 focus:!ring-1 focus:!ring-primary/20"
-                    disabled={isGrading}
-                  />
-                  {/* 题目参考图片 */}
-                  <div className="flex items-center gap-2 flex-wrap">
-                    {topicImages && topicImages.map((img) => (
-                      <div key={img.id} className="relative group/thumb shrink-0">
-                        <img
-                          src={img.dataUrl}
-                          alt={img.fileName}
-                          className="w-11 h-11 object-cover rounded-md border border-border/40 bg-background"
-                          title={img.fileName}
-                        />
-                        {!isGrading && onRemoveTopicImage && (
-                          <DsButton
-                            type="button"
-                            variant="destructive"
-                            size="icon"
-                            iconOnly
-                            onClick={() => onRemoveTopicImage(img.id)}
-                            className={cn(COARSE_HIT_BADGE, "!w-4 !h-4 !min-w-0 !min-h-0 !p-0 absolute -top-1 -right-1 rounded-full opacity-100 sm:opacity-0 sm:group-hover/thumb:opacity-100 focus-visible:!opacity-100 transition-opacity duration-150 motion-reduce:transition-none")}
-                            aria-label={t('common:delete')}
-                          >
-                            <X size={10} />
-                          </DsButton>
-                        )}
-                      </div>
-                    ))}
-                    {onTopicFilesDropped && !isGrading && (
-                      <DsButton
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        iconOnly
-                        onClick={() => topicFileInputRef.current?.click()}
-                        className="!w-11 !h-11 rounded-md border border-dashed border-border/60 bg-background/60 text-muted-foreground/55 hover:text-foreground hover:border-foreground/35 hover:bg-[var(--interactive-hover)] transition-colors duration-150"
-                        aria-label={t('essay_grading:topic.add_image')}
-                      >
-                        <Image size={16} />
-                      </DsButton>
-                    )}
-                  </div>
+              <div className="flex items-start gap-2 px-4 py-1.5">
+                <Textarea
+                  value={topicText ?? ''}
+                  onChange={(e) => {
+                    sampleTopicAppliedRef.current = false;
+                    setTopicText(e.target.value);
+                  }}
+                  aria-label={t('essay_grading:topic.toggle_label')}
+                  rows={2}
+                  placeholder={t('essay_grading:topic.placeholder')}
+                  className="min-w-0 flex-1 !min-h-[52px] max-h-[144px] resize-y text-base sm:text-sm leading-relaxed !border-0 !bg-transparent !shadow-none !px-1 !py-1 focus-visible:!ring-1 focus-visible:!ring-inset focus-visible:!ring-primary/35"
+                  disabled={isGrading}
+                />
+                {/* 题目参考图片 */}
+                <div className="flex max-w-[40%] shrink-0 items-center gap-3 overflow-x-auto p-1.5">
+                  {topicImages && topicImages.map((img) => (
+                    <div key={img.id} className="relative group/thumb shrink-0">
+                      <img
+                        src={img.dataUrl}
+                        alt={img.fileName}
+                        className="w-11 h-11 object-cover rounded-md border border-border/40 bg-background"
+                        title={img.fileName}
+                      />
+                      {!isGrading && onRemoveTopicImage && (
+                        <DsButton
+                          type="button"
+                          variant="destructive"
+                          size="icon"
+                          iconOnly
+                          onClick={() => onRemoveTopicImage(img.id)}
+                          className={cn(COARSE_HIT_BADGE, "!w-4 !h-4 !min-w-0 !min-h-0 !p-0 absolute -top-1 -right-1 rounded-full opacity-100 sm:opacity-0 sm:group-hover/thumb:opacity-100 focus-visible:!opacity-100 transition-opacity duration-150 motion-reduce:transition-none")}
+                          aria-label={t('common:delete')}
+                        >
+                          <X size={10} />
+                        </DsButton>
+                      )}
+                    </div>
+                  ))}
+                  {onTopicFilesDropped && !isGrading && (
+                    <DsButton
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      iconOnly
+                      onClick={() => topicFileInputRef.current?.click()}
+                      className="!w-11 !h-11 shrink-0 rounded-md text-muted-foreground/55 hover:text-foreground hover:border-foreground/35 hover:bg-[var(--interactive-hover)] transition-colors duration-150"
+                      aria-label={t('essay_grading:topic.add_image')}
+                    >
+                      <Image size={16} />
+                    </DsButton>
+                  )}
                 </div>
               </div>
             </div>
@@ -769,11 +768,10 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
       {isGrading && (
         <div
           className="flex flex-wrap items-center gap-2 border-b border-border/30 bg-primary/5 px-4 py-1.5 text-xs text-muted-foreground"
-          role="status"
           data-testid="essay-grading-lock-banner"
         >
           <CircleNotch size={12} className="shrink-0 animate-spin text-primary motion-reduce:animate-none" />
-          <span className="min-w-0 flex-1 truncate">{t('essay_grading:grading_lock.hint')}</span>
+          <span role="status" className="min-w-0 flex-1 truncate">{t('essay_grading:grading_lock.hint')}</span>
           {/* 阶段进度：当前阶段文案 + 五阶段进度点（分析 → 批注 → 评分 → 润色 → 范文） */}
           {gradingPhase && (
             <span className="flex shrink-0 items-center gap-1.5">
@@ -795,57 +793,37 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
           maxFileSize={50 * 1024 * 1024}
           className="flex-1 min-h-0 flex flex-col relative"
         >
-          {showEmptyState && (
-            <div className="ui-rise-in motion-reduce:animate-none absolute inset-0 z-10 flex flex-col items-center justify-center pointer-events-none px-6">
-              <div className="text-center space-y-3 max-w-sm">
-                <PenNib size={20} className="mx-auto text-muted-foreground/50" aria-hidden="true" />
-                <div>
-                  <h3 className="text-sm font-medium text-foreground/85 leading-normal">{t('essay_grading:empty_state.title')}</h3>
-                  <p className="text-xs text-muted-foreground/80 mt-1 max-w-[280px] mx-auto leading-relaxed">{t('essay_grading:empty_state.description')}</p>
-                </div>
-                {/* 交付物预期：告知学生将获得逐句批注、评分与范文 */}
-                <div className="inline-flex items-center rounded-pill border border-border/35 bg-muted/25 px-3 py-1 text-2xs text-muted-foreground/80">
-                  {t('essay_grading:empty_state.deliverables_hint')}
-                </div>
-                {/* 三途径提示：输入/粘贴 · 拖拽 · 上传 */}
-                <div className="flex items-center justify-center gap-2 text-2xs text-muted-foreground/65 flex-wrap">
-                  <span className="inline-flex items-center gap-1">
-                    <ClipboardText size={12} aria-hidden="true" />
-                    {t('essay_grading:empty_state.paste_hint')}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="inline-flex items-center gap-1">
-                    <UploadSimple size={12} aria-hidden="true" />
-                    {/* 移动端无拖拽交互，改用"导入/粘贴"文案 */}
-                    <span className="sm:hidden">{t('essay_grading:empty_state.drop_hint_mobile')}</span>
-                    <span className="hidden sm:inline">{t('essay_grading:empty_state.drop_hint')}</span>
-                  </span>
-                </div>
-                <div className="flex items-center justify-center gap-2 flex-wrap pt-0.5">
-                  <DsButton variant="ghost" size="sm" onClick={handleFillSample} className="pointer-events-auto text-xs text-primary hover:text-primary hover:bg-primary/10 border border-primary/30 transition-colors duration-150 motion-reduce:transition-none">
-                    <FileText size={14} />
-                    {t('essay_grading:workbench.sample.fill_button')}
-                  </DsButton>
-                </div>
-              </div>
-            </div>
-          )}
           <Textarea
             ref={ref}
             value={safeInputText}
             readOnly={isGrading}
             onChange={handleInputChange}
             onPaste={handlePaste}
-            placeholder={showEmptyState ? '' : t('essay_grading:input_section.placeholder')}
+            aria-label={t('essay_grading:input_section.title')}
+            placeholder={t('essay_grading:input_section.placeholder')}
             className={cn(
-              "flex-1 !min-h-0 w-full resize-none overflow-y-auto px-[max(1.25rem,calc((100%-52rem)/2))] pt-5 pb-2 text-base sm:text-sm md:text-base leading-[1.8] !border-0 !shadow-none !rounded-none !bg-transparent focus:!ring-0 focus:!ring-offset-0 focus-visible:!ring-0 focus-visible:!ring-offset-0 focus:!outline-none focus-visible:!outline-none selection:bg-primary/15 placeholder:text-muted-foreground/40 [scrollbar-color:var(--scrollbar-thumb)_var(--scrollbar-track)] transition-opacity duration-200 motion-reduce:transition-none",
+              "flex-1 !min-h-0 w-full !resize-none overflow-y-auto px-[max(1.25rem,calc((100%-52rem)/2))] pt-5 pb-2 text-base sm:text-sm md:text-base leading-[1.8] !border-0 !shadow-none !rounded-none !bg-transparent focus:!ring-0 focus:!ring-offset-0 focus-visible:!ring-0 focus-visible:!ring-offset-0 focus:!outline-none focus-visible:!outline-none selection:bg-primary/15 placeholder:text-muted-foreground/40 [scrollbar-color:var(--scrollbar-thumb)_var(--scrollbar-track)] transition-opacity duration-200 motion-reduce:transition-none",
               isGrading && "opacity-80 cursor-default"
             )}
           />
+          {showEmptyState && (
+            <div className="flex shrink-0 items-center justify-between gap-2 px-[max(1.25rem,calc((100%-52rem)/2))] py-2">
+              <span className="min-w-0 text-xs leading-relaxed text-muted-foreground">
+                {t('essay_grading:empty_state.deliverables_hint')}
+              </span>
+              <DsButton variant="ghost" size="sm" onClick={handleFillSample} className="shrink-0 text-xs text-primary">
+                <FileText size={14} />
+                {t('essay_grading:workbench.sample.fill_button')}
+              </DsButton>
+            </div>
+          )}
         </UnifiedDragDropZone>
 
         {/* 统一底部状态与操作区：合并字数统计、模型选择与批改操作，消除多层底栏夹击 */}
-        <div className="essay-input-footer shrink-0 flex flex-wrap items-center justify-between gap-2 min-w-0 px-4 py-2 border-t border-border/25 bg-background/80">
+        <div className={cn(
+          'essay-input-footer shrink-0 flex-wrap items-center justify-between gap-2 min-w-0 px-4 py-2 border-t border-border/25 bg-background/80',
+          showEmptyState ? 'hidden md:flex' : 'flex',
+        )}>
           {/* 左侧：桌面端模型选择 + 字数统计 */}
           <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
             {models.length > 0 && (
@@ -864,7 +842,8 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
             )}
             <div
               className={cn(
-                'flex flex-wrap min-w-0 items-center gap-2 transition-opacity duration-200 motion-reduce:transition-none',
+                'flex-wrap min-w-0 items-center gap-2 transition-opacity duration-200 motion-reduce:transition-none',
+                showEmptyState ? 'hidden' : 'flex',
                 charCount > 0 || hasClearableContent ? 'opacity-100' : 'opacity-55 group-hover/source:opacity-100',
               )}
               data-essay-word-stats

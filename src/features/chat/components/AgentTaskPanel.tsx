@@ -304,20 +304,15 @@ export const AgentTaskPanel: React.FC<Props> = ({
 
   const handleDispatchDagTodo = useCallback(
     (payload: TodoDispatchPayload) => {
-      if (chatStore) {
-        chatStore.getState().setInputValue?.(payload.prompt);
-      }
-      window.dispatchEvent(
-        new CustomEvent('CHAT_V2_SET_INPUT', {
-          detail: { content: payload.prompt, autoSend: false },
-        }),
-      );
+      const target = chatStore?.getState();
+      if (!target || target.sessionId !== sessionId) return;
+      target.setInputValue(target.inputValue ? target.inputValue + '\n\n' + payload.prompt : payload.prompt);
       showGlobalNotification(
         'info',
         tr('agentPanel.dagTaskDispatched', '已将就绪任务填入输入框'),
       );
     },
-    [chatStore, tr],
+    [chatStore, sessionId, tr],
   );
 
   const dagPlanData = useMemo(() => {
@@ -561,6 +556,8 @@ export const AgentTaskPanel: React.FC<Props> = ({
   const showWorkspaceResults = workspacePage !== null
     && (workspacePage.entries.length > 0 || workspacePage.truncated);
   const showBrowserDownloads = browserDownloads.length > 0;
+  const artifactsOnly = showArtifacts && !has && !title && !showSources && !showChanges
+    && !showRuntime && !showWorkspaceResults && !showBrowserDownloads;
   const showSections = showSources || showArtifacts || showChanges || showRuntime
     || showWorkspaceResults || showBrowserDownloads;
   const completionNarrative = completion?.result || message;
@@ -590,7 +587,7 @@ export const AgentTaskPanel: React.FC<Props> = ({
         {hasBuiltinPanelContent && !expanded && (
           <div
             className={cn(
-              'flex w-fit items-center gap-2 h-7 px-2.5',
+              'flex w-fit max-w-full items-center gap-2 h-7 px-2.5',
               'rounded-[var(--radius-shell-control)]',
               'transition-all duration-200 ease-out',
               'bg-transparent hover:bg-[color:var(--interactive-hover)]',
@@ -602,18 +599,18 @@ export const AgentTaskPanel: React.FC<Props> = ({
               onClick={() => setExpanded(true)}
               aria-expanded={false}
               className={cn(
-                '!h-auto !p-0.5 !gap-1.5 !text-xs !font-medium !text-[color:var(--text-secondary)] hover:!text-[color:var(--text-primary)] !border-none !bg-transparent !shadow-none',
+                '!h-auto !min-w-0 !p-0.5 !gap-1.5 !text-xs !font-medium !text-[color:var(--text-secondary)] hover:!text-[color:var(--text-primary)] !border-none !bg-transparent !shadow-none',
                 coarseHitClassFor28,
               )}
             >
-              <PillIcon size={12} className="text-[color:hsl(var(--primary))]" weight="fill" />
+              <PillIcon size={12} className="shrink-0 text-[color:hsl(var(--primary))]" weight="fill" />
               {running && (
                 <span className="flex-shrink-0 text-2xs font-normal text-[color:var(--text-muted)]">
                   {t('agentPanel.runningPrefix')}
                 </span>
               )}
-              <span className="truncate max-w-[180px]">{pillLabel}</span>
-              <CaretDown size={10} className="text-[color:var(--text-muted)]" />
+              <span className="min-w-0 truncate max-w-[180px]">{pillLabel}</span>
+              <CaretDown size={10} className="shrink-0 text-[color:var(--text-muted)]" />
             </DsButton>
 
             {has && (
@@ -645,6 +642,7 @@ export const AgentTaskPanel: React.FC<Props> = ({
         <AnimatePresence>
           {hasBuiltinPanelContent && expanded && (
             <motion.div
+              data-slot="agent-task-panel"
               initial={{ opacity: 0, y: -4, scale: 0.98 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -4, scale: 0.98 }}
@@ -722,7 +720,7 @@ export const AgentTaskPanel: React.FC<Props> = ({
                     isOpen={dagDrawerOpen}
                     onClose={() => setDagDrawerOpen(false)}
                     onToggleTodo={handleToggleDagTodo}
-                    onDispatchTodo={handleDispatchDagTodo}
+                    onDispatchTodo={chatStore ? handleDispatchDagTodo : undefined}
                     embedded
                   />
                 </div>
@@ -801,16 +799,23 @@ export const AgentTaskPanel: React.FC<Props> = ({
               {/* ── 区 5：产物（会话级产物架：列表点击展开/打开，替代原右侧产物面板） ── */}
               {showArtifacts && (
                 <>
-                  <SectionDivider />
-                  <SectionLabel>
-                    {t('agentPanel.artifacts')}
-                    <span className="ml-1.5 normal-case tracking-normal font-normal">{artifacts.length}</span>
-                  </SectionLabel>
-                  <div className="px-4 pb-2">
+                  {!artifactsOnly && (
+                    <>
+                      <SectionDivider />
+                      <SectionLabel>
+                        {t('agentPanel.artifacts')}
+                        <span className="ml-1.5 normal-case tracking-normal font-normal">{artifacts.length}</span>
+                      </SectionLabel>
+                    </>
+                  )}
+                  <div className="min-w-0 px-2 pb-2 [container-type:inline-size] md:px-4">
                     {artifacts.map((entry) => {
                       const ArtifactIcon = ARTIFACT_KIND_ICONS[entry.kind];
                       const expandable = entry.kind === 'generative-ui' || entry.kind === 'anki-cards';
                       const isOpen = openArtifactId === entry.artifactId;
+                      const kindLabel = entry.kind === 'anki-cards' && entry.cardCount !== undefined
+                        ? t('artifacts.fallbackTitle.ankiCards', { count: entry.cardCount })
+                        : t(`artifacts.kind.${ARTIFACT_KIND_LABEL_KEYS[entry.kind]}`);
                       return (
                         <div key={entry.artifactId}>
                           <DsButton
@@ -818,15 +823,16 @@ export const AgentTaskPanel: React.FC<Props> = ({
                             size="sm"
                             onClick={() => openArtifact(entry)}
                             aria-expanded={expandable ? isOpen : undefined}
-                            className="!flex !h-7 w-full min-w-0 !justify-start !gap-2 !rounded-[5px] !border-none !bg-transparent !px-2 text-left text-caption font-normal text-foreground hover:!bg-[color:var(--interactive-hover)]"
-                            title={entry.title}
+                            className="!flex !h-auto min-h-11 w-full !min-w-0 !justify-start !gap-2 !whitespace-normal !rounded-[5px] !border-none !bg-transparent !px-2 !py-1.5 text-left text-caption font-normal text-foreground hover:!bg-[color:var(--interactive-hover)] [@container_(min-width:420px)]:min-h-7 [@container_(min-width:420px)]:!py-1"
                           >
                             <ArtifactIcon size={12} className="shrink-0 text-[color:hsl(var(--primary))]" />
-                            <span className="min-w-0 flex-1 truncate">{entry.title}</span>
-                            <span className="shrink-0 text-2xs text-[color:var(--text-muted)]">
-                              {t(`artifacts.kind.${ARTIFACT_KIND_LABEL_KEYS[entry.kind]}`)}
-                              {' · '}
-                              {relativeTimeLabel(entry.createdAt, t)}
+                            {/* 窄栏先把类型和时间移到次行，保留区分不同课件和牌组的标题后缀。 */}
+                            <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-left [@container_(min-width:420px)]:flex-row [@container_(min-width:420px)]:items-baseline [@container_(min-width:420px)]:gap-2">
+                              <span className="min-w-0 [overflow-wrap:anywhere] [@container_(min-width:420px)]:flex-1">{entry.title}</span>
+                              <span className="flex flex-wrap items-baseline gap-x-1 text-2xs text-[color:var(--text-muted)]">
+                                {entry.title !== kindLabel && <span>{kindLabel} ·</span>}
+                                <span className="whitespace-nowrap">{relativeTimeLabel(entry.createdAt, t)}</span>
+                              </span>
                             </span>
                             {expandable && (
                               <CaretDown
@@ -839,7 +845,7 @@ export const AgentTaskPanel: React.FC<Props> = ({
                             )}
                           </DsButton>
                           {expandable && isOpen && (
-                            <div className="mb-2 mt-1 border-l-2 border-[color:var(--border-soft)] py-1 pl-2.5">
+                            <div className="mb-2 mt-1 min-w-0 py-1 [@container_(min-width:420px)]:border-l-2 [@container_(min-width:420px)]:border-[color:var(--border-soft)] [@container_(min-width:420px)]:pl-2.5">
                               {renderArtifactDetail(entry)}
                             </div>
                           )}

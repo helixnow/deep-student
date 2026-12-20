@@ -37,7 +37,7 @@ const EMPTY: TodayLearning = { cards: 0, mistakes: 0, notes: 0, dueNotes: [] };
 
 let snapshot: TodayLearning = EMPTY;
 let inflight: Promise<void> | null = null;
-let inflightFromStartAt = 0;
+let planTimer: ReturnType<typeof setTimeout> | undefined;
 let refreshAgain = false;
 let timer: ReturnType<typeof setInterval> | null = null;
 let disposeVisible: (() => void) | null = null;
@@ -51,22 +51,42 @@ export function getTodayLearningSnapshot(): TodayLearning {
   return snapshot;
 }
 
-export function refreshTodayLearning(): Promise<void> {
+/** A newly mounted view can join the shared first read without invalidating it. */
+export function ensureTodayLearning(): Promise<void> {
+  return inflight ?? refreshTodayLearning();
+}
+
+function schedulePlanRefresh(at?: number): void {
+  clearTimeout(planTimer);
+  if (!at || listeners.size === 0) return;
+  planTimer = setTimeout(() => {
+    if (typeof document === 'undefined' || !document.hidden) void refreshTodayLearning('mistakes');
+  }, Math.max(0, at - Date.now()));
+}
+
+export function refreshTodayLearning(retryOnly: boolean | 'mistakes' = false): Promise<void> {
   if (inflight) {
-    // 订阅启动与同帧 useEffect 触发的重复刷新直接复用在途请求，避免冷启动双次全库分页扫描笔记
-    if (inflightFromStartAt > 0 && Date.now() - inflightFromStartAt < 50) {
-      return inflight;
-    }
-    refreshAgain = true;
+    // A running read schedules its own deadline. A sync event must always
+    // invalidate that read, even if it arrived during the first render.
+    if (retryOnly !== 'mistakes') refreshAgain = true;
     return inflight;
   }
   inflight = (async () => {
     do {
       refreshAgain = false;
       try {
-        const next = await loadTodayLearning();
+        const next = await loadTodayLearning(new Date(), snapshot, retryOnly);
+        retryOnly = false;
+        schedulePlanRefresh(next.planRefreshAt);
         if (
           next.cards === snapshot.cards && next.mistakes === snapshot.mistakes && next.notes === snapshot.notes
+          && next.failed?.join() === snapshot.failed?.join()
+          && next.dueNotes.length === snapshot.dueNotes.length
+          && next.dueNotes.every((note, index) => {
+            const old = snapshot.dueNotes[index];
+            return note.id === old.id && note.name === old.name && note.reviewDate === old.reviewDate;
+          })
+          && next.planRefreshAt === snapshot.planRefreshAt
           && next.notesTotal === snapshot.notesTotal
           && next.cardsTotal === snapshot.cardsTotal && next.plansTotal === snapshot.plansTotal
         ) continue;
@@ -78,7 +98,6 @@ export function refreshTodayLearning(): Promise<void> {
     } while (refreshAgain);
   })().finally(() => {
     inflight = null;
-    inflightFromStartAt = 0;
   });
   return inflight;
 }
@@ -122,12 +141,12 @@ function start(): void {
       /* 非 Tauri / 测试环境 */
     }
   }
-  inflightFromStartAt = Date.now();
-  void refreshTodayLearning();
+  void ensureTodayLearning();
 }
 
 function stop(): void {
   watcherDisposed = true;
+  clearTimeout(planTimer);
   if (timer != null) clearInterval(timer);
   timer = null;
   disposeVisible?.();

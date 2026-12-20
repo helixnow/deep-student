@@ -682,6 +682,19 @@ export function removeItemFromFolderWithConn(conn: SqlExecutor, itemType: string
   });
 }
 
+export function isItemInFolderWithConn(
+  conn: SqlExecutor,
+  itemType: string,
+  itemId: string,
+  folderId: string | null,
+): boolean {
+  // IS also matches NULL, the root folder.
+  return database(() => Boolean(conn.get(
+    'SELECT 1 FROM folder_items WHERE item_id = ?1 AND item_type = ?2 AND folder_id IS ?3 AND deleted_at IS NULL',
+    [itemId, canonicalFolderItemType(itemType), folderId],
+  )));
+}
+
 export function moveItemToFolderWithConn(
   conn: SqlExecutor,
   itemType: string,

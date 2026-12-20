@@ -78,6 +78,7 @@ vi.mock('@/utils/pickWebViewFiles', () => ({
 
 vi.mock('@/utils/platform', () => ({
   isAndroidMobileShell: () => false,
+  isMobilePlatform: () => false,
   isWebUiShell: () => true,
 }));
 
