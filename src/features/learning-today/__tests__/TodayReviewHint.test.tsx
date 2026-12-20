@@ -40,11 +40,19 @@ import { TodayReviewHint } from '../TodayReviewHint';
 describe('TodayReviewHint', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    Object.assign(snapshot, { cards: 0, mistakes: 0, notes: 0, cardsTotal: undefined, plansTotal: undefined });
+    Object.assign(snapshot, { cards: 0, mistakes: 0, notes: 0, cardsTotal: undefined, plansTotal: undefined, failed: undefined });
     weakState.value = [];
     todoState.count = 0;
     sprintState.readiness = null;
     localStorage.removeItem('learningToday.starterDismissed');
+  });
+
+  it('keeps a failed source visible even when all other counts are zero', () => {
+    Object.assign(snapshot, { cardsTotal: 0, plansTotal: 0, failed: ['cards'] });
+    render(<TodayReviewHint />);
+    expect(screen.getByTestId('today-review-hint')).toBeInTheDocument();
+    expect(screen.queryByTestId('today-starter')).toBeNull();
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
   });
 
   it('walks a brand-new learner through the loop, and can be dismissed for good', () => {

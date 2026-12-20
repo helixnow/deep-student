@@ -30,6 +30,7 @@ export default definePlugin({
       db: () => ctx.storage.database('mistakes'),
       secureStore,
       secrets: ctx.secrets,
+      batchSecretLookup: true,
     });
     ctx.provide('settings', settings);
 

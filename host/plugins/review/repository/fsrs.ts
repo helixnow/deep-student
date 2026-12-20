@@ -372,6 +372,13 @@ function parseObjectStrict(raw: string): Record<string, string> {
 // 移动 SQLite 在冷启动时没有统计信息，会优先按 deleted_at 扫描整库再排序。
 // 下面三种查询分别沿用到期时间、复习时间和未同步记录的现有索引。
 const DUE_SELECT = `SELECT ${STATE_COLUMNS},
+  CASE WHEN json_valid(dt.anki_generation_options_json) THEN
+    CASE WHEN json_extract(dt.anki_generation_options_json, '$.source_ref.kind') = 'resource'
+          AND json_type(dt.anki_generation_options_json, '$.source_ref.id') = 'text'
+          AND trim(json_extract(dt.anki_generation_options_json, '$.source_ref.id')) <> ''
+          AND json_type(dt.anki_generation_options_json, '$.source_ref.page') = 'integer'
+      THEN json_extract(dt.anki_generation_options_json, '$.source_ref.page') END
+  END AS sourcePage,
   COALESCE(a.front, '') AS front, COALESCE(a.back, '') AS back, COALESCE(a.tags_json, '[]') AS tagsJson,
   a.text AS text, a.template_id AS templateId, COALESCE(a.extra_fields_json, '{}') AS extraFieldsJson,
   COALESCE(a.images_json, '[]') AS imagesJson, COALESCE(a.is_error_card, 0) AS isErrorCard, a.error_content AS errorContent
@@ -385,6 +392,8 @@ const DUE_FILTER = `s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted
 
 function mapDueRow(row: Row): FsrsDueCard {
   const card: FsrsDueCard = {
+    ...(typeof row.sourcePage === 'number' && Number.isSafeInteger(row.sourcePage) && row.sourcePage > 0
+      ? { sourcePage: row.sourcePage } : {}),
     ...mapStateRow(row),
     front: row.front === null ? '' : String(row.front),
     back: row.back === null ? '' : String(row.back),

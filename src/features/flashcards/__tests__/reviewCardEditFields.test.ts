@@ -26,6 +26,29 @@ function builtinTemplate(id: string): CustomAnkiTemplate {
 }
 
 describe('review card template-aware editing', () => {
+  it.each([
+    ['0', 'C3', '三碳化合物'],
+    ['1', '三碳化合物', 'C3'],
+  ])('keeps imported question direction and Source independent for card %s', (ord, front, back) => {
+    const extraFields = {
+      AnkiCardOrd: ord, _anki_fields: '["Front","Back","Source"]', Source: '植物生理 第 7 页',
+      ...(ord === '1' ? { _anki_reversed: '1' } : {}),
+    };
+    const card = { front, back, extraFields };
+    const values = getReviewCardEditValues(card);
+    expect(values).toEqual({ front, back });
+    expect(applyReviewCardEdit(card, values)).toEqual(card);
+
+    const legacy = { ...card, extraFields: { ...extraFields, Front: 'C3', Back: '三碳化合物' } };
+    expect(getReviewCardEditValues(legacy)).toEqual({ front, back });
+    const revised = { front: front + '（修订）', back: back + '（修订）' };
+    const edited = applyReviewCardEdit(legacy, revised);
+    expect(edited).toEqual({ ...revised, extraFields });
+    expect(getReviewCardEditValues(edited)).toEqual(revised);
+    expect(cardDisplayFront(edited)).toBe(revised.front);
+    expect(cardDisplayBack(edited)).toBe(revised.back);
+  });
+
   it('reads and writes design-lab Question/explanation while preserving other fields', () => {
     const template = builtinTemplate('design-lab');
     const card: EditableReviewCard = {
@@ -246,6 +269,21 @@ describe('review card template-aware editing', () => {
     };
     expect(cardDisplayFront(updatedCard)).toBe('新正面 […]');
     expect(cardDisplayBack(updatedCard)).toBe('新补充说明');
+  });
+
+  it('writes edits to the original Anki Back Extra field, including an intentional blank', () => {
+    const front = '光反应生成{{c1::ATP}}和{{c2::NADPH}}';
+    const card: EditableReviewCard = {
+      front, text: front, back: '产物',
+      extraFields: { 'Back Extra': '产物', AnkiCardOrd: '1', AnkiModelId: '100', _anki_fields: '["Text","Back Extra"]' },
+    };
+    const edited = applyReviewCardEdit(card, { front, back: '光反应的两种产物' });
+    expect(edited.extraFields).toMatchObject({ Text: front, 'Back Extra': '光反应的两种产物' });
+    expect(edited.extraFields.Extra).toBeUndefined();
+    expect(getReviewCardEditValues(edited)).toEqual({ front, back: '光反应的两种产物' });
+    const cleared = applyReviewCardEdit(edited, { front, back: '' });
+    expect(cleared.extraFields['Back Extra']).toBe('');
+    expect(getReviewCardEditValues(cleared)).toEqual({ front, back: '' });
   });
 
   it('re-focuses front/text by AnkiCardOrd when editing multi-ordinal Cloze siblings to prevent unique constraint collisions', () => {

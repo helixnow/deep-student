@@ -3,7 +3,10 @@ import { useTranslation } from 'react-i18next';
 import { motion } from 'framer-motion';
 import { Play, Pause, Square, X, Coffee, Brain, SpeakerHigh, SpeakerSlash, SkipForward, CheckCircle, Flame, LockSimple } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
+import { isAndroidMobileShell } from '@/utils/platform';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { useFocusTrap } from '@/hooks/useFocusTrap';
+import { formatPomodoroPhase, MIN_FOCUS_SECONDS_FOR_CREDIT } from '../utils/focusDuration';
 import { motionSafe } from '@/styles/motion-springs';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { usePomodoroStore } from '../stores/usePomodoroStore';
@@ -18,7 +21,7 @@ import { RollingTime } from './RollingTime';
  * 设计理念：
  * - 背景随主题（语义 token），保持纯净无干扰专注画布
  * - 大号圆形进度 + 数字倒计时居中，进度环颜色随阶段语义色
- * - 进入/退出由父级 AnimatePresence 驱动（根节点 motion.div 淡入淡出，
+ * - 进入/退出由父级 AnimatePresence 驱动（根节点 motion.dialog 淡入淡出，
  *   中央内容微缩放上浮入场）；prefers-reduced-motion 下全部退化
  * - 影院模式：鼠标静止 3s 后控制栏淡出，移动唤醒
  * - ESC / 右上角关闭回到正常界面；Space 暂停/恢复（严格模式专注中 no-op + shake）；不打开统计、不退出沉浸
@@ -58,6 +61,48 @@ const IMMERSIVE_MOTION_CSS = `
 .pomodoro-strict-shake { animation: pomodoro-kf-strict-shake 400ms var(--ease-standard, cubic-bezier(0.22, 1, 0.36, 1)) both; }
 .pomodoro-celebrate-ring { animation: pomodoro-kf-celebrate-ring 1200ms var(--ease-standard, cubic-bezier(0.22, 1, 0.36, 1)) both; }
 .pomodoro-celebrate-pop { animation: pomodoro-kf-celebrate-pop 1600ms var(--ease-standard, cubic-bezier(0.22, 1, 0.36, 1)) both; }
+/* 顶部操作和底部提示独占空间，极矮窗口仅滚动中间内容。 */
+.pomodoro-immersive {
+  --focus-top: var(--mobile-safe-area-top, 0px);
+  --focus-bottom: var(--mobile-safe-area-bottom, 0px);
+  --focus-dial: min(280px, 70vw, 46dvh);
+}
+.pomodoro-immersive::backdrop { background: transparent; }
+.pomodoro-focus-header { padding-top: calc(1rem + var(--focus-top)); }
+.pomodoro-focus-hint { padding-bottom: calc(1.5rem + var(--focus-bottom)); }
+.pomodoro-immersive [role=timer] { font-size: min(3.75rem, calc(var(--focus-dial) * .25)); }
+@media (max-height: 520px) and (orientation: landscape) {
+  .pomodoro-immersive {
+    --focus-dial: min(250px, 37vw, max(110px, calc(100dvh - var(--focus-top) - var(--focus-bottom) - 100px)));
+  }
+  .pomodoro-immersive .pomodoro-focus-header {
+    padding: calc(var(--focus-top) + 4px) 16px 4px;
+  }
+  .pomodoro-focus-header button, .pomodoro-focus-header input {
+    min-height: 44px;
+    height: 44px;
+    padding-block: 0;
+  }
+  .pomodoro-focus-header button { min-width: 44px; padding-inline: 8px; }
+  .pomodoro-focus-header input { width: min(20vw, 112px); }
+  .pomodoro-immersive .pomodoro-center-enter {
+    display: grid;
+    grid-template-columns: var(--focus-dial) minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    justify-items: center;
+    gap: 8px;
+    padding-inline: 16px;
+  }
+  .pomodoro-center-enter [role=progressbar] { grid-column: 1; grid-row: 1 / -1; }
+  .pomodoro-center-enter .pomodoro-focus-task { align-self: end; }
+  .pomodoro-focus-task + div { align-self: start; }
+  .pomodoro-focus-actions { gap: 8px; margin-top: 0; }
+  .pomodoro-focus-actions > button { min-width: 44px; height: 46px; max-width: 100%; }
+  .pomodoro-focus-actions > button:not(.inline-flex) { width: 46px; }
+  .pomodoro-focus-actions > button.inline-flex { padding-inline: 10px; }
+  .pomodoro-focus-actions + [aria-live]:empty { display: none; }
+  .pomodoro-focus-hint { padding-bottom: calc(4px + var(--focus-bottom)); }
+}
 @media (prefers-reduced-motion: reduce) {
   .pomodoro-center-enter, .pomodoro-strict-shake, .pomodoro-celebrate-ring { animation: none; }
   .pomodoro-celebrate-pop { animation: pomodoro-kf-fade-in 250ms var(--ease-standard, cubic-bezier(0.22, 1, 0.36, 1)) both; }
@@ -126,7 +171,9 @@ export const ImmersiveFocusMode: React.FC<{
     mode,
     status,
     timeLeft,
+    currentTaskId,
     currentTaskTitle,
+    sessionStartTime,
     settings,
     completedPomodorosToday,
     streakDays,
@@ -152,8 +199,9 @@ export const ImmersiveFocusMode: React.FC<{
   }, [todayKey, syncCalendarDay]);
 
   const prefersReducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
-  const isTouchPrimary = useMediaQuery('(pointer: coarse)');
-  const containerRef = useRef<HTMLDivElement>(null);
+  const coarsePointer = useMediaQuery('(pointer: coarse)');
+  const isTouchPrimary = coarsePointer || isAndroidMobileShell();
+  const containerRef = useFocusTrap<HTMLDialogElement>(true, { initialFocus: false });
 
   // ⚠️ tick interval 由父组件 GlobalPomodoroWidget 统一驱动，此处不再重复注册
 
@@ -189,11 +237,15 @@ export const ImmersiveFocusMode: React.FC<{
     };
   }, []);
 
-  // 进入沉浸后把焦点收进全屏层，避免底层「专注趋势」/关闭钮仍持焦时
-  // Space 被原生按钮语义吞掉（表现为退出沉浸或打开统计）。
-  useEffect(() => {
-    containerRef.current?.focus({ preventScroll: true });
-  }, []);
+  // 原生模态层隔离工作台和快捷键。退出动画结束后再释出背景、还焦到入口。
+  React.useLayoutEffect(() => {
+    const dialog = containerRef.current;
+    if (!dialog) return;
+    if (dialog.showModal) dialog.showModal();
+    else dialog.setAttribute('open', '');
+    dialog.focus({ preventScroll: true });
+    return () => dialog.close?.();
+  }, [containerRef]);
 
   // ESC 退出 / Space 暂停恢复（严格模式专注中 no-op + shake 反馈）
   // Space 在沉浸态一律由本层处理（capture），不要求 target === body：
@@ -243,8 +295,12 @@ export const ImmersiveFocusMode: React.FC<{
   const wakeChrome = useCallback(() => {
     setChromeVisible(true);
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
-    hideTimerRef.current = window.setTimeout(() => setChromeVisible(false), 3000);
-  }, []);
+    hideTimerRef.current = window.setTimeout(() => {
+      if (!containerRef.current?.querySelector('button:focus-visible, input:focus-visible')) {
+        setChromeVisible(false);
+      }
+    }, 3000);
+  }, [containerRef]);
   useEffect(() => {
     if (isTouchPrimary || status !== 'running') {
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
@@ -313,6 +369,7 @@ export const ImmersiveFocusMode: React.FC<{
           )
       : 0;
 
+  const isPreview = isCountUpWork && elapsedWorkSeconds < MIN_FOCUS_SECONDS_FOR_CREDIT;
   const handleStop = useCallback(() => {
     if (mode === 'work' && elapsedWorkSeconds > 10 && !confirmingStop) {
       setConfirmingStop(true);
@@ -334,19 +391,19 @@ export const ImmersiveFocusMode: React.FC<{
       t('pomodoro.notifications.stopped', { defaultValue: '已停止当前番茄钟' }),
     );
   }, [mode, elapsedWorkSeconds, confirmingStop, stop, t]);
-  useEffect(() => () => {
-    if (stopConfirmTimerRef.current != null) window.clearTimeout(stopConfirmTimerRef.current);
-  }, []);
   useEffect(() => {
     setConfirmingStop(false);
-  }, [mode]);
+    return () => {
+      if (stopConfirmTimerRef.current != null) window.clearTimeout(stopConfirmTimerRef.current);
+    };
+  }, [mode, currentTaskId, sessionStartTime]);
 
   // 触屏：轻触屏幕空白处暂停/恢复（按钮/滑杆等交互元素除外；严格模式给 shake 反馈）
   const handleBackdropTap = useCallback(
     (e: React.MouseEvent) => {
       if (!isTouchPrimary || mode === 'idle') return;
       const target = e.target as Element | null;
-      if (target?.closest('button, input, a, [role="slider"], [role="progressbar"]')) return;
+      if (target?.closest('button, input, a, [role="slider"], [role="progressbar"], .pomodoro-focus-header')) return;
       if (pauseLocked) {
         triggerStrictNudge();
         return;
@@ -393,20 +450,10 @@ export const ImmersiveFocusMode: React.FC<{
     }
   })();
 
-  const getModeInfo = () => {
-    switch (mode) {
-      case 'work':
-        return { label: t('pomodoro.modes.focusing'), icon: <Brain size={20} /> };
-      case 'short_break':
-        return { label: t('pomodoro.modes.shortBreak'), icon: <Coffee size={20} /> };
-      case 'long_break':
-        return { label: t('pomodoro.modes.longBreak'), icon: <Coffee size={20} /> };
-      default:
-        return { label: t('pomodoro.modes.ready'), icon: <Brain size={20} /> };
-    }
+  const modeInfo = {
+    label: mode === 'idle' ? t('pomodoro.modes.ready') : formatPomodoroPhase(mode, status, t),
+    icon: mode === 'short_break' || mode === 'long_break' ? <Coffee size={20} /> : <Brain size={20} />,
   };
-
-  const modeInfo = getModeInfo();
 
   // 控制栏淡出（影院模式）：只动 opacity；淡出后禁止误点
   const chromeClass = cn(
@@ -419,15 +466,20 @@ export const ImmersiveFocusMode: React.FC<{
     'flex items-center justify-center w-12 h-12 rounded-full border border-border bg-card text-muted-foreground transition-[transform,background-color,border-color,color] duration-150 hover:text-foreground hover:bg-[var(--interactive-hover)] active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100';
 
   return (
-    <motion.div
+    <motion.dialog
       ref={containerRef}
-      tabIndex={-1}
+      aria-modal="true"
+      aria-label={t('pomodoro.controls.immersive')}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={motionSafe({ type: 'tween', duration: 0.3, ease: [0.22, 1, 0.36, 1] })}
       className={cn(
-        'fixed inset-0 z-modal flex min-h-[100dvh] flex-col items-center justify-center bg-background select-none outline-none',
+        'pomodoro-immersive fixed inset-0 z-modal m-0 flex h-[100dvh] max-h-none w-full max-w-none flex-col items-center overflow-hidden border-0 bg-background p-0 text-foreground select-none outline-none',
         !chromeVisible && 'cursor-none'
       )}
       style={{ '--focus-accent': focusAccent } as React.CSSProperties}
@@ -455,16 +507,15 @@ export const ImmersiveFocusMode: React.FC<{
 
       {/* 顶部栏（预留移动端安全区，避免刘海/状态栏遮挡） */}
       <div
-        className={cn('absolute left-0 right-0 top-0 flex items-start justify-between gap-2 px-3 pb-4 sm:px-6', chromeClass)}
-        style={{ paddingTop: 'calc(1rem + var(--mobile-safe-area-top, 0px))' }}
+        className={cn('pomodoro-focus-header relative z-10 flex w-full shrink-0 items-center justify-between gap-2 px-3 pb-4 sm:px-6', chromeClass)}
       >
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           <span
-            className="flex items-center gap-2 text-sm font-medium"
+            className="flex min-w-0 items-center gap-2 text-sm font-medium"
             style={{ color: mode === 'idle' ? undefined : 'var(--focus-accent)' }}
           >
             {modeInfo.icon}
-            {modeInfo.label}
+            <span className="truncate">{modeInfo.label}</span>
           </span>
           {completedPomodorosToday > 0 && (
             <span
@@ -549,18 +600,17 @@ export const ImmersiveFocusMode: React.FC<{
       </div>
 
       {/* 中央计时器区域（入场微缩放上浮） */}
-      <div className="pomodoro-center-enter relative flex flex-col items-center gap-4 sm:gap-8">
+      <div className="pomodoro-center-enter relative my-auto flex min-h-0 w-full flex-col items-center gap-4 overflow-y-auto overscroll-contain sm:gap-8">
         {/* 圆形进度 + 时间 */}
         <div
-          className="relative"
+          className="relative shrink-0"
           role="progressbar"
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={Math.round(Math.min(1, Math.max(0, progress)) * 100)}
           aria-label={modeInfo.label}
         >
-          {/* 窄屏（如竖屏手机）圆环收缩到 70vw；横屏矮视口再受 55vh 约束，避免垂直溢出 */}
-          <CircularProgress progress={progress} size={280} strokeWidth={4} cssSize="min(280px, 70vw, 55vh)" />
+          <CircularProgress progress={progress} size={280} strokeWidth={4} cssSize="var(--focus-dial)" />
           <div className="absolute inset-0 flex flex-col items-center justify-center">
             {/* 逐位滚动：与 PomodoroPanel 同款 RollingTime，秒位变化不再生硬跳变 */}
             <RollingTime
@@ -579,7 +629,7 @@ export const ImmersiveFocusMode: React.FC<{
 
         {/* 当前任务 */}
         {currentTaskTitle && (
-          <div className="min-w-0 max-w-full sm:max-w-md px-4 text-center">
+          <div className="pomodoro-focus-task min-w-0 max-w-full shrink-0 px-4 text-center sm:max-w-md">
             <p className="text-muted-foreground/70 text-xs uppercase tracking-widest mb-1">{t('pomodoro.immersive.currentTask')}</p>
             <p className="min-w-0 max-w-full truncate sm:whitespace-normal sm:line-clamp-2 break-words text-lg font-medium text-foreground/90" title={currentTaskTitle}>
               {currentTaskTitle}
@@ -589,7 +639,7 @@ export const ImmersiveFocusMode: React.FC<{
 
         {/* 控制按钮 */}
         <div className={cn('flex min-w-0 max-w-full flex-col items-center px-3', chromeClass)}>
-          <div className="mt-4 flex min-w-0 max-w-full flex-wrap items-center justify-center gap-3 sm:gap-5">
+          <div className="pomodoro-focus-actions mt-4 flex min-w-0 max-w-full flex-wrap items-center justify-center gap-3 sm:gap-5">
             {/* 停止 */}
             {mode !== 'idle' && (
               <button
@@ -617,10 +667,10 @@ export const ImmersiveFocusMode: React.FC<{
             {/* 正计时专注中：完成按钮 */}
             {isCountUpWork && status === 'running' && (
               <button
-                onClick={() => completeCurrentSession()}
+                onClick={() => isPreview ? handleStop() : completeCurrentSession()}
                 className="flex items-center justify-center w-16 h-16 rounded-full bg-success text-success-foreground shadow-lg hover:bg-success/90 transition-[transform,background-color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100"
-                title={t('pomodoro.controls.finish')}
-                aria-label={t('pomodoro.controls.finish')}
+                title={isPreview ? t('pomodoro.controls.finishEarlyShortHint') : t('pomodoro.controls.finish')}
+                aria-label={isPreview ? t('pomodoro.controls.finishEarlyShort') : t('pomodoro.controls.finish')}
               >
                 <CheckCircle size={26} />
               </button>
@@ -704,8 +754,7 @@ export const ImmersiveFocusMode: React.FC<{
       {/* 底部提示（预留手势条安全区）：
           触屏无键盘，换成「轻触屏幕暂停」；桌面保留 ESC/Space 快捷键提示 */}
       <div
-        className={cn('absolute left-0 right-0 text-center', chromeClass)}
-        style={{ bottom: 'calc(1.5rem + var(--mobile-safe-area-bottom, 0px))' }}
+        className={cn('pomodoro-focus-hint w-full shrink-0 px-3 text-center', chromeClass)}
       >
         {isTouchPrimary ? (
           mode !== 'idle' && !pauseLocked && (
@@ -729,6 +778,6 @@ export const ImmersiveFocusMode: React.FC<{
           </p>
         )}
       </div>
-    </motion.div>
+    </motion.dialog>
   );
 };

@@ -31,6 +31,7 @@ import {
   selectLegacyProcessed,
   selectTombstoneWatermark,
   selectUploadSeq,
+  selectUsedInstances,
   stateRows,
   upsertCursor,
   upsertTombstoneWatermark,
@@ -90,6 +91,10 @@ export class SqliteSyncStateStore implements SyncStateStore {
 
   static defaultInstanceId(): string {
     return DEFAULT_INSTANCE_ID;
+  }
+
+  usedInstanceIds(): string[] {
+    return guard('读取已同步的云端实例失败', () => this._db.all(selectUsedInstances, []).map(row => row.instance_id));
   }
 
   bindInstance(instanceId: string, provider: string, endpointHint: string): void {

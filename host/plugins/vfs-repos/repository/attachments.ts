@@ -443,12 +443,36 @@ export class AttachmentRepo implements AttachmentRepository {
     });
   }
 
-  getContentBounded(conn: SqlExecutor, blobsDir: string, id: string, maxBytes: number): string | null {
+  getContentBounded(conn: SqlExecutor, blobsDir: string, id: string, maxBytes: number, expectedImageHash?: string): string | null {
     return databaseResult(() => {
-      const source = this.getContentSource(conn, blobsDir, id, maxBytes);
-      if (source === null) return null;
-      if (source.kind === 'base64') return source.data;
-      return toBase64(this.readFileBounded(source.path, maxBytes));
+      // Historical answers can refer to a pre-merge ID, or an ID since reused
+      // for a newer revision. Prefer the original bytes when a digest was saved.
+      const hash = expectedImageHash && /^[0-9a-f]{64}$/i.test(expectedImageHash)
+        ? expectedImageHash.toLowerCase() : null;
+      const read = (fileId: string) => {
+        const source = this.getContentSource(conn, blobsDir, fileId, maxBytes);
+        if (source === null) return null;
+        if (source.kind === 'base64') {
+          return !hash || this.computeHash(this.decodeBase64Bounded(source.data, maxBytes)) === hash
+            ? source.data : null;
+        }
+        const bytes = this.readFileBounded(source.path, maxBytes);
+        return !hash || this.computeHash(bytes) === hash ? toBase64(bytes) : null;
+      };
+      const content = read(id);
+      if (content !== null || !hash) return content;
+      const canonical = this.getByHash(conn, hash);
+      if (canonical && canonical.id !== id && canonical.mimeType.startsWith('image/')) {
+        const equivalent = read(canonical.id);
+        if (equivalent !== null) return equivalent;
+      }
+      // Cropped question figures and older submissions may have only a blob.
+      const blob = this.blobs.getBlob(conn, hash);
+      if (!blob?.mimeType?.startsWith('image/')) return null;
+      const path = this.blobs.resolveBlobPath(blobsDir, blob.relativePath);
+      if (!path) return null;
+      const bytes = this.readFileBounded(path, maxBytes);
+      return this.computeHash(bytes) === hash ? toBase64(bytes) : null;
     });
   }
 

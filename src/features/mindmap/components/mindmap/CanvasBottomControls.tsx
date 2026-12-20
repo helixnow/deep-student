@@ -202,35 +202,56 @@ export function useCanvasTouchToolbar({
     return () => cancelAnimationFrame(frame);
   }, [canvasContainerRef, focusedNodeId, mobileToolbarPanel, reactFlowInstance, showMobileToolbar]);
 
-  // 移动端虚拟键盘弹出时上移画布避免遮挡编辑节点
+  // Android adjustResize 会缩短容器，iOS 则可能仅缩短视觉视口。只补偿实际被遮住的部分。
   useEffect(() => {
-    if (!editingNodeId) return;
-    if (!window.matchMedia?.('(pointer: coarse)').matches) return;
+    const canvas = canvasContainerRef.current;
+    if (!canvas || !isCanvasActive || !isCoarsePointer || !(editingNodeId || editingNoteNodeId)) return;
     const vv = window.visualViewport;
-    if (!vv) return;
+    let frame: number | undefined;
+    const adjust = () => {
+      frame = undefined;
+      const bounds = canvas.getBoundingClientRect();
+      const visibleTop = Math.max(bounds.top, vv?.offsetTop ?? 0);
+      const visibleBottom = Math.min(bounds.bottom, vv ? vv.offsetTop + vv.height : window.innerHeight);
+      const bar = canvas.querySelector<HTMLElement>('.mm-title-toolbar');
+      if (bar) bar.style.bottom = `${Math.max(0, bounds.bottom - visibleBottom)}px`;
 
-    const ensureAboveKeyboard = () => {
-      const node = reactFlowInstance.getNodes().find((n) => n.id === editingNodeId);
-      if (!node) return;
-      const center = {
-        x: node.position.x + (node.measured?.width ?? 0) / 2,
-        y: node.position.y + (node.measured?.height ?? 0) / 2,
-      };
-      const screen = reactFlowInstance.flowToScreenPosition(center);
-      if (screen.y > vv.height * 0.55) {
-        const dy = screen.y - vv.height * 0.35;
-        const vp = reactFlowInstance.getViewport();
-        reactFlowInstance.setViewport({ ...vp, y: vp.y - dy }, { duration: 200 });
+      const input = canvas.querySelector<HTMLTextAreaElement>('.react-flow__node textarea:focus');
+      if (!input) return;
+      observer?.observe(input);
+      const viewport = reactFlowInstance.getViewport();
+      const top = visibleTop + 12;
+      const bottom = visibleBottom - (bar?.offsetHeight ?? 0) - 12;
+      if (bottom <= top) return;
+      const wrap = input.closest<HTMLElement>('.mm-title-editor-wrap');
+      if (wrap) wrap.style.maxHeight = `${(bottom - top) / viewport.zoom}px`;
+      const rect = input.getBoundingClientRect();
+      const dy = rect.top < top ? top - rect.top : Math.min(0, bottom - rect.bottom);
+      const dx = rect.left < bounds.left + 12
+        ? bounds.left + 12 - rect.left
+        : Math.min(0, bounds.right - 12 - rect.right);
+      if (Math.abs(dy) >= 1 || Math.abs(dx) >= 1) {
+        void reactFlowInstance.setViewport({ ...viewport, x: viewport.x + dx, y: viewport.y + dy });
       }
     };
-
-    vv.addEventListener('resize', ensureAboveKeyboard);
-    const timer = window.setTimeout(ensureAboveKeyboard, 350);
-    return () => {
-      vv.removeEventListener('resize', ensureAboveKeyboard);
-      window.clearTimeout(timer);
+    const schedule = () => {
+      if (frame === undefined) frame = requestAnimationFrame(adjust);
     };
-  }, [editingNodeId, reactFlowInstance]);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+    observer?.observe(canvas);
+    canvas.addEventListener('focusin', schedule);
+    vv?.addEventListener('resize', schedule);
+    vv?.addEventListener('scroll', schedule);
+    schedule();
+    return () => {
+      observer?.disconnect();
+      canvas.removeEventListener('focusin', schedule);
+      vv?.removeEventListener('resize', schedule);
+      vv?.removeEventListener('scroll', schedule);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      canvas.querySelector<HTMLElement>('.mm-title-editor-wrap')?.style.removeProperty('max-height');
+    };
+  }, [canvasContainerRef, isCanvasActive, isCoarsePointer, editingNodeId, editingNoteNodeId, reactFlowInstance]);
 
   const closeMobileToolbar = useCallback(() => {
     setMobileToolbarPanel(null);

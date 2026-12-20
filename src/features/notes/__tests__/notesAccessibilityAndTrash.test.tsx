@@ -1,4 +1,6 @@
 import React from 'react';
+import * as platform from '@/utils/platform';
+import { saveContentNow } from '@/shared/content/contentDirtyRegistry';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import zhNotes from '@/locales/zh-CN/notes.json';
@@ -391,6 +393,52 @@ describe('NoteLearningViews inline Move to Trash and Delete key', () => {
 });
 
 describe('NotesEditorHeader draft vs commit title sync and keyboard exit', () => {
+  it('restores an Android title after a reload, never over a different saved title', async () => {
+    const android = vi.spyOn(platform, 'isAndroidMobileShell').mockReturnValue(true);
+    const key = 'notes:pending-title:title-restore';
+    const save = vi.fn(async () => {});
+    const renderNote = (title: string) => render(
+      <NotesEditorHeader noteId="title-restore" initialTitle={title} lastSaved={null} onTitleChange={save} />,
+    );
+    try {
+      const initial = renderNote('Week 1');
+      const title = () => screen.getByRole('textbox', { name: zhNotes.header.documentTitle }) as HTMLTextAreaElement;
+      fireEvent.change(title(), { target: { value: 'Week 2' } });
+      expect(save).not.toHaveBeenCalled();
+      const persisted = localStorage.getItem(key);
+      expect(persisted).toBeTruthy();
+      initial.unmount();
+      const resumed = renderNote('Week 1');
+      expect(title().value).toBe('Week 2');
+      fireEvent.blur(title());
+      await waitFor(() => expect(localStorage.getItem(key)).toBeNull());
+      resumed.unmount();
+      localStorage.setItem(key, persisted!);
+      renderNote('Changed elsewhere');
+      expect(title().value).toBe('Changed elsewhere');
+    } finally {
+      android.mockRestore();
+      localStorage.removeItem(key);
+    }
+  });
+
+  it('waits for a blur rename before a chat reference can read metadata', async () => {
+    let finish!: () => void;
+    const save = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    render(<NotesEditorHeader noteId="attach-title" initialTitle="Old" lastSaved={null} onTitleChange={save} />);
+    const title = screen.getByRole('textbox', { name: zhNotes.header.documentTitle });
+    fireEvent.change(title, { target: { value: 'Updated' } });
+    fireEvent.blur(title);
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    let ready = false;
+    const ref = saveContentNow('note', 'attach-title').then(ok => { ready = ok; });
+    await act(async () => { await Promise.resolve(); });
+    expect(ready).toBe(false);
+    await act(async () => { finish(); await ref; });
+    expect(ready).toBe(true);
+    expect(save).toHaveBeenCalledOnce();
+  });
+
   it('emits onTitleDraftChange while typing without premature vault rename, commits once on blur, and preserves cursor', async () => {
     const onTitleChange = vi.fn(async () => {});
     const onTitleDraftChange = vi.fn();

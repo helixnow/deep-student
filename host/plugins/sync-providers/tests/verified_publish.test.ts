@@ -3,7 +3,9 @@ import type { PublishRecovery } from '../src/verified_publish.ts';
 import {
   VERIFIED_PUBLISH_MISMATCH_CODE,
   VERIFIED_PUBLISH_OVERSIZE_CODE,
+  VERIFIED_PUBLISH_CONFLICT_CODE,
   VERIFIED_PUBLISH_UNCONDITIONAL_WRITE_CODE,
+  conditionalSpec,
   unconditionalSpec,
   verifiedPublish,
 } from '../src/verified_publish.ts';
@@ -45,6 +47,62 @@ describe('verified_publish.rs', () => {
     expect(error.message).toContain(VERIFIED_PUBLISH_UNCONDITIONAL_WRITE_CODE);
     expect(error.message).toContain('无条件写');
     expect(mem.keys()).toEqual([]);
+  });
+
+  it('a rejected If-Match stays rejected when a peer now exposes a weak tag', async () => {
+    const mem = new class extends MemoryStorage {
+      override supportsConditionalPut() { return true; }
+      override async stat(key: string) {
+        const info = await super.stat(key);
+        return info && { ...info, etag: 'W/"after"' };
+      }
+      async putIfMatch(key: string) {
+        this.putAt(key, Buffer.from('peer'), Date.now());
+        return false;
+      }
+    }();
+    mem.putAt('index', Buffer.from('prior'), Date.now());
+    await expect(verifiedPublish(mem,
+      conditionalSpec('index', 1024, '"prior"', 'KeepTmp', { allowLeaseReadBackFallback: true }),
+      Buffer.from('mine'))).rejects.toThrow(VERIFIED_PUBLISH_CONFLICT_CODE);
+    expect(mem.text('index')).toBe('peer');
+    expect(mem.putLog).not.toContain('index');
+    expect(mem.keys()).toEqual(['index']);
+  });
+
+  it.each([
+    ['"prior"', 'W/"prior"'],
+    ['"prior"', null],
+    ['W/"prior"', 'W/"after"'],
+  ])('a leased fallback still rejects revision change %s → %s', async (expected, now) => {
+    const mem = new class extends MemoryStorage {
+      override async stat(key: string) {
+        const info = await super.stat(key);
+        return info && { ...info, etag: now };
+      }
+    }();
+    mem.putAt('index', Buffer.from('peer'), Date.now());
+    await expect(verifiedPublish(mem,
+      conditionalSpec('index', 1024, expected!, 'KeepTmp', { allowLeaseReadBackFallback: true }),
+      Buffer.from('mine'))).rejects.toThrow(VERIFIED_PUBLISH_CONFLICT_CODE);
+    expect(mem.text('index')).toBe('peer');
+    expect(mem.keys()).toEqual(['index']);
+  });
+
+  it('preserves the staged and live copies when a conditional commit loses its response', async () => {
+    const mem = new class extends MemoryStorage {
+      override supportsConditionalPut() { return true; }
+      async putIfMatch(key: string, data: Uint8Array): Promise<boolean> {
+        this.putAt(key, data, Date.now());
+        throw new Error('unconfirmed response');
+      }
+    }();
+    await expect(verifiedPublish(mem,
+      conditionalSpec('index', 1024, '"prior"', 'KeepTmp', { allowLeaseReadBackFallback: true }),
+      Buffer.from('mine'))).rejects.toThrow('unconfirmed response');
+    expect(mem.text('index')).toBe('mine');
+    expect(mem.putLog).not.toContain('index');
+    expect(mem.text(mem.keys().find(name => name.startsWith('index.tmp-'))!)).toBe('mine');
   });
 
   it('tmp_corruption_keeps_tmp_and_never_touches_final_key', async () => {

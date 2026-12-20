@@ -117,5 +117,13 @@ describe('McpToolEditorModal validation and Escape handling', () => {
     const transportLabel = screen.getByText('settings:mcp_descriptions.transport_type');
     expect(transportLabel.tagName).toBe('LABEL');
     expect(transportLabel).toHaveClass('block');
+
+    const transport = screen.getByRole('button', { name: 'settings:mcp_descriptions.transport_type' });
+    expect((transportLabel as HTMLLabelElement).control).toBe(transport);
+    expect(transport).toHaveClass('w-full');
+    expect(transport).toHaveTextContent('settings:mcp.transport.streamable_http');
+    expect(transport).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(transportLabel);
+    expect(transport).toHaveAttribute('aria-expanded', 'true');
   });
 });

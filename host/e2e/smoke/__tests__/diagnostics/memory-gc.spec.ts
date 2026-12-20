@@ -25,7 +25,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launchApp, repoRoot, type LaunchedApp } from '../support/app.ts';
 import { freePort, inspector, memoryUsageMB, type Inspector } from '../support/inspector.ts';
-import { AGREEMENT_BUTTON, dismissWelcome, waitForBridge } from '../support/onboarding.ts';
+import { acceptAgreement, dismissWelcome, waitForBridge } from '../support/onboarding.ts';
 import { openDockApp } from '../support/renderer.ts';
 
 const OUT = join(repoRoot, 'test-results/w12-heap');
@@ -136,7 +136,7 @@ async function measure(variant: string, env: Record<string, string>, kind: 'cold
   try {
     await waitForBridge(app.page);
     await app.call('plugin:host|status', {}, 90_000);
-    if (kind === 'cold') await app.page.getByRole('button', { name: AGREEMENT_BUTTON }).click({ timeout: 60_000 });
+    if (kind === 'cold') await acceptAgreement(app.page);
     await expect(app.page.getByTestId('wb-dock')).toBeVisible({ timeout: 60_000 });
     if (kind === 'cold') await dismissWelcome(app.page);
     await app.page.waitForTimeout(3_000);

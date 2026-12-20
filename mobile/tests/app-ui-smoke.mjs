@@ -5,6 +5,7 @@
  * 2. Returning-user cold start with 2000ms delayed `zh-CN-*.js`: 0 raw-key flash across every sampled frame.
  * 3. Android en-US boot: 0 raw i18n keys, 0 dock label truncation (e.g. "Flashcards" must fit without ellipsis).
  * 4. Non-native mobile shell (`os: linux`): mounts Mobile Shell cleanly (never empty desktop workbench).
+ * 5. Mixed Android share: the first note opens with its PDF and a locally resolved, tappable PNG.
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -71,7 +72,7 @@ function assertNoRawKeys(label, text) {
   }
 }
 
-async function createContext(locale, { nativeAndroid = true } = {}) {
+async function createContext(locale, { nativeAndroid = true, shareFiles = null } = {}) {
   const ctx = await browser.newContext({
     viewport: { width: 390, height: 844 },
     hasTouch: true,
@@ -79,7 +80,7 @@ async function createContext(locale, { nativeAndroid = true } = {}) {
     userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/127.0.6533.103 Mobile Safari/537.36',
   });
   if (nativeAndroid) {
-    await ctx.addInitScript(() => {
+    await ctx.addInitScript((files) => {
       window.CapacitorCustomPlatform = { name: 'android' };
       window.Capacitor = {
         PluginHeaders: [
@@ -93,21 +94,35 @@ async function createContext(locale, { nativeAndroid = true } = {}) {
               { name: 'setNotificationPolicy', rtype: 'promise' },
               { name: 'addListener', rtype: 'promise' },
               { name: 'startShareListener', rtype: 'promise' },
+              ...['openIncomingFile', 'readDocumentChunk', 'closeDocument', 'finishIncomingShare']
+                .map(name => ({ name, rtype: 'promise' })),
             ],
           },
         ],
-        nativePromise: async (p, m) =>
-          p === 'LegacyData'
-            ? { available: false }
-            : m === 'getNotificationPermission'
-              ? { state: 'prompt' }
-              : m === 'startShareListener'
-                ? { shares: [] }
-                : {},
+        nativePromise: async (p, m, args) => {
+          if (p === 'LegacyData') return { available: false };
+          if (m === 'getNotificationPermission') return { state: 'prompt' };
+          if (m === 'startShareListener') {
+            if (!files) return { shares: [] };
+            return new Promise(resolve => { window.deliverShare = resolve; });
+          }
+          if (m === 'openIncomingFile') {
+            const file = files[args.id];
+            file.sent = false;
+            return { id: args.id, size: atob(file.data).length };
+          }
+          if (m === 'readDocumentChunk') {
+            const file = files[args.id];
+            if (file.sent) return { done: true };
+            file.sent = true;
+            return { data: file.data };
+          }
+          return {};
+        },
         nativeCallback: () => '1',
       };
       window.__DEEP_STUDENT_PENDING_SAFE_AREA__ = [44, 34, 0, 0];
-    });
+    }, shareFiles);
   }
   return ctx;
 }
@@ -145,7 +160,7 @@ try {
   if (errs1.length > 0) {
     throw new Error(`Unexpected mobile console/page errors (${errs1.length}): ${errs1.slice(0, 3).join(' | ')}`);
   }
-  console.log('[app-ui-smoke] PASS 1/4: Android zh-CN boot (0 raw keys, 0 console errors)');
+  process.stdout.write('[app-ui-smoke] PASS 1/5: Android zh-CN boot (0 raw keys, 0 console errors)\n');
 
   // 2) Returning-user cold start with 2000ms delayed zh-CN bundle
   delayZhCnMs = 2000;
@@ -163,7 +178,7 @@ try {
   if (settledPlaceholder !== '请输入问题...') {
     throw new Error(`Delayed cold start did not settle to zh-CN placeholder: "${settledPlaceholder}"`);
   }
-  console.log('[app-ui-smoke] PASS 2/4: Delayed 2000ms zh-CN cold start (0 raw-key flashes)');
+  process.stdout.write('[app-ui-smoke] PASS 2/5: Delayed 2000ms zh-CN cold start (0 raw-key flashes)\n');
   await ctx1.close();
 
   // 3) Android en-US + dock label truncation check
@@ -251,7 +266,7 @@ try {
   await warning.waitFor({ state: 'detached' });
   const reserved = await p2.evaluate(() => document.documentElement.style.getPropertyValue('--mobile-storage-warning-height'));
   if (reserved) throw new Error('Storage warning retained its inset after dismissal');
-  console.log('[app-ui-smoke] PASS 3/4: Android en-US drawer (0 raw keys, 0 dock label truncation, storage warning and rotation)');
+  process.stdout.write('[app-ui-smoke] PASS 3/5: Android en-US drawer (0 raw keys, 0 dock label truncation, storage warning and rotation)\n');
   await ctx2.close();
 
   // 4) Non-native mobile shell (os: linux) never renders desktop workbench
@@ -267,8 +282,56 @@ try {
   if (linuxCheck.hasWorkbench || linuxCheck.placeholder !== '请输入问题...') {
     throw new Error(`Non-native mobile shell check failed: ${JSON.stringify(linuxCheck)}`);
   }
-  console.log('[app-ui-smoke] PASS 4/4: Non-native mobile shell renders Mobile Shell cleanly');
+  process.stdout.write('[app-ui-smoke] PASS 4/5: Non-native mobile shell renders Mobile Shell cleanly\n');
   await ctx3.close();
+
+  // 5) Keep the library unopened until the incoming share triggers the first navigation.
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const ctx4 = await createContext('zh-CN', { shareFiles: {
+    pdf: { data: btoa('%PDF-1.4\n% smoke\n%%EOF') },
+    png: { data: png },
+  } });
+  const p4 = await ctx4.newPage();
+  await p4.setViewportSize({ width: 320, height: 640 });
+  const assetRequests = [];
+  p4.on('request', req => {
+    if (req.url().startsWith(baseUrl + 'notes_assets/')) assetRequests.push(req.url());
+  });
+  await p4.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+  await dismissOnboarding(p4);
+  await p4.waitForFunction(() => typeof window.deliverShare === 'function');
+  await p4.evaluate(() => window.deliverShare({ shares: [{
+    id: crypto.randomUUID(), receivedAt: Date.now(),
+    files: [
+      { id: 'pdf', name: 'source.pdf', mime: 'application/pdf' },
+      { id: 'png', name: 'figure.png', mime: 'image/png' },
+    ],
+  }] }));
+  await p4.getByRole('button', { name: '新建笔记并打开' }).click();
+  await p4.locator('.ProseMirror').getByText('source.pdf', { exact: true }).first().waitFor();
+  const picture = p4.locator('.milkdown-image-block img[src^="data:image/png"]').first();
+  await picture.waitFor({ state: 'visible' });
+  await picture.evaluate(img => img.decode());
+  await picture.tap();
+  const preview = p4.locator('.crepe-image-lightbox[role=dialog]');
+  const original = await preview.locator('img').first().evaluate(async img => {
+    await img.decode();
+    return img.src;
+  });
+  if (original !== 'data:image/png;base64,' + png || assetRequests.length) {
+    throw new Error('Shared image was not resolved locally from the original file');
+  }
+  await p4.keyboard.press('Escape');
+  await preview.waitFor({ state: 'hidden' });
+  // The editor keeps the image selected after closing. Its highlight must not intercept the next tap.
+  await picture.tap();
+  await preview.waitFor({ state: 'visible' });
+  await p4.keyboard.press('Escape');
+  await preview.waitFor({ state: 'hidden' });
+  await p4.locator('.milkdown-image-block .operation-item').first().tap();
+  await p4.locator('.milkdown-image-block .caption-input').first().waitFor({ state: 'visible' });
+  process.stdout.write('[app-ui-smoke] PASS 5/5: Mixed share opens a note and previews the local image\n');
+  await ctx4.close();
 } finally {
   await browser.close();
   server.close();

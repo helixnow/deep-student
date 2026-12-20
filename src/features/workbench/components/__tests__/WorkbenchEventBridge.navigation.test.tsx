@@ -40,6 +40,7 @@ vi.mock('../../hooks/useWorkbenchA11y', () => ({ announceWorkbench: vi.fn() }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: showGlobalNotificationMock }));
 
 import { notifyWorkbenchHostChanged } from '@/shared/workbenchHost';
+import { addTypedEventListener } from '@/events';
 import WorkbenchEventBridge from '../WorkbenchEventBridge';
 
 afterEach(() => {
@@ -147,6 +148,26 @@ describe('WorkbenchEventBridge classic navigation events (previously dead in wor
 });
 
 describe('WorkbenchEventBridge pdf-ref:open (sole handler for known resource ids on the desktop)', () => {
+  it('passes the selected passage to the foreground reader even with a serialized snapshot', async () => {
+    const text = 'NADPH 为卡尔文循环提供还原力。';
+    const source = { kind: 'pdf', sourceId: 'file_lecture', locator: 'page:17' };
+    invokeMock.mockResolvedValueOnce({ data: JSON.stringify({ text, source }) });
+    const focus = vi.fn((event: Event) => (event as CustomEvent).detail.acknowledge(true));
+    const offFocus = addTypedEventListener('pdf-ref:focus', (_detail, event) => focus(event), undefined, 'document');
+    try {
+      render(<WorkbenchEventBridge />);
+      act(() => {
+        document.dispatchEvent(new CustomEvent('context-ref:preview', { detail: { resourceId: 'res_pdf', typeId: 'selection' } }));
+      });
+      await waitFor(() => expect(focus).toHaveBeenCalledWith(expect.objectContaining({
+        detail: expect.objectContaining({ sourceId: source.sourceId, pageNumber: 17, quote: text }),
+      })));
+      expect(launch).toHaveBeenCalledTimes(1);
+    } finally {
+      offFocus();
+    }
+  });
+
   it('opens one reader window and re-sends the page jump until the reader acknowledges it', () => {
     vi.useFakeTimers();
     try {

@@ -6,6 +6,8 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { duplicateFileCues } from '@/features/learning-hub/utils/duplicateFileCues';
+import { hasContentSaveHandler, saveContentNow } from '../../content/contentDirtyRegistry';
 import * as lookup from '../lookup';
 import * as official from '../official';
 
@@ -146,11 +148,21 @@ export async function consumerMatrix(baseline: boolean, revision?: string, targe
         },
         getActiveChatScope: () => ({ sessionId: null, spaceId: null }),
         canInject: () => true, injectToChat, activeTab: { type, resourceId: 'resource-id', title: 'Title' },
+        hasContentSaveHandler, saveContentNow,
+        dstu: { get: async (path: string) => {
+          calls.push(['readNote', path]);
+          return { ok: true, value: { name: 'Saved title' } };
+        } },
+        duplicateFileCues,
+        useHostFinderStore: { getState: () => ({ items: [
+          { id: 'older-id', type, name: 'Title', createdAt: 1 },
+          { id: 'resource-id', type, name: 'Title', createdAt: 2 },
+        ] }) },
         setIsInjecting: effect('injecting'), showGlobalNotification: effect('notification'),
         debugLog: { log() {}, error() {}, warn() {} },
         getErrorMessage: (error: Error) => error.message,
         pLimit: () => (fn: () => unknown) => fn(),
-        sessionManager: { getCurrentSessionId: () => 'session', has: () => true, get: () => ({ getState: () => ({ addContextRef: effect('contextRef'), addAttachment: effect('attachment') }) }) },
+        sessionManager: { getCurrentSessionId: () => 'session', has: () => true, get: () => ({ getState: () => ({ attachments: [], addContextRef: effect('contextRef'), addAttachment: effect('attachment') }) }) },
         getResourceRefsV2: async () => ({ ok: true, value: { refs: [{}], truncated: false } }),
         resourceStoreApi: { createOrReuse: async () => ({ resourceId: 'ref', hash: 'hash' }) },
         mimeTypeFromFileName: () => undefined,

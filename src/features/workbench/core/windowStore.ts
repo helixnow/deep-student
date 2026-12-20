@@ -527,39 +527,24 @@ export const useWindowStore = create<WorkbenchStoreState>((set, get) => ({
       let changed = false;
       const windows = { ...s.windows };
       for (const win of Object.values(s.windows)) {
+        const frameKey = win.displayMode === 'floating' ? 'frame' : 'restoreFrame';
+        const f = win[frameKey];
+        if (!f) continue;
         const minSize = appRegistry.get(win.typeId)?.minSize ?? ADAPT_FALLBACK_MIN_SIZE;
-        if (win.displayMode !== 'floating') {
-          if (!win.restoreFrame) continue;
-          const rf = win.restoreFrame;
-          const adaptedRestore = adaptFrameToDesktop(rf, null, size, minSize);
-          const restoreShrunk = adaptedRestore.w !== rf.w || adaptedRestore.h !== rf.h;
-          if (restoreShrunk && adaptedRestore.w <= size.w && adaptedRestore.h <= size.h) {
-            adaptedRestore.x = clampNumber(adaptedRestore.x, 0, size.w - adaptedRestore.w);
-            adaptedRestore.y = clampNumber(adaptedRestore.y, 0, size.h - adaptedRestore.h);
-          }
-          if (
-            adaptedRestore.x !== rf.x ||
-            adaptedRestore.y !== rf.y ||
-            adaptedRestore.w !== rf.w ||
-            adaptedRestore.h !== rf.h
-          ) {
-            windows[win.id] = { ...win, restoreFrame: adaptedRestore };
-            changed = true;
-          }
-          continue;
-        }
-        const f = win.frame;
         const adapted = adaptFrameToDesktop(f, null, size, minSize);
         const wasShrunk = adapted.w !== f.w || adapted.h !== f.h;
+        const right = f.x + f.w;
         // 因超出桌面被收缩的窗口：进一步完全钳入桌面（不只做边缘可见性钳制），
         // 否则底/右缘仍留在屏外，窗口内容照样被截断。
-        // 未收缩的窗口保持原有边缘钳制，尊重用户有意半停放的摆位。
         if (wasShrunk && adapted.w <= size.w && adapted.h <= size.h) {
           adapted.x = clampNumber(adapted.x, 0, size.w - adapted.w);
           adapted.y = clampNumber(adapted.y, 0, size.h - adapted.h);
+        } else if (!wasShrunk && f.x >= 0 && right <= s.desktopSize.w && right > size.w && f.w <= size.w) {
+          // 桌面缩窄才越界的窗口只左移必要距离，原来横向半停放的窗口保留边缘钳制。
+          adapted.x = size.w - f.w;
         }
         if (adapted.x !== f.x || adapted.y !== f.y || adapted.w !== f.w || adapted.h !== f.h) {
-          windows[win.id] = { ...win, frame: adapted };
+          windows[win.id] = { ...win, [frameKey]: adapted };
           changed = true;
         }
       }

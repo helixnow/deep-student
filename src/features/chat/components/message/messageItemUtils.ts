@@ -233,3 +233,8 @@ export function buildAssistantSegments(blocks: Block[]): AssistantRenderSegment[
 
   return segments;
 }
+
+/** Replacing even one reply invalidates the previous rewind confirmation. */
+export function sameMessageIds(ids: string[], confirmed: string[] | null): boolean {
+  return ids.length === confirmed?.length && ids.every((id, index) => id === confirmed[index]);
+}

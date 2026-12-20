@@ -5,5 +5,13 @@ export { PomodoroStatsContent } from './components/PomodoroStatsPopover';
 export { RollingTime } from './components/RollingTime';
 export { ImmersiveFocusMode } from './components/ImmersiveFocusMode';
 export { usePomodoroStore } from './stores/usePomodoroStore';
+export { usePomodoroTaskSwitch } from './components/usePomodoroTaskSwitch';
+export { getPomodoroTodayStats, listPomodorosByTodo, type PomodoroRecord, type PomodoroTodayStats } from './api';
 export { setAndroidBackgroundCompletion } from './androidBackgroundAlarm';
-export { formatFocusDisplay, formatFocusTooltip } from './utils/focusDuration';
+export {
+  formatClock,
+  formatFocusDisplay,
+  formatFocusTooltip,
+  formatPomodoroPhase,
+  MIN_FOCUS_SECONDS_FOR_CREDIT,
+} from './utils/focusDuration';

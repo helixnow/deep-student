@@ -153,6 +153,9 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
   }, [isCodeMode, screenPosition]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const hasDesktopHeaderHost = useHasDesktopHeaderHost();
+  const useClassicDesktopHeader = !isSmallScreen && !workbenchWindowId && hasDesktopHeaderHost;
+  const [searchExpandSeq, setSearchExpandSeq] = useState(0);
   const [searchTerm, setSearchTerm] = useState('');
   const [defaultTemplateId, setDefaultTemplateId] = useState<string | null>(null);
 
@@ -204,7 +207,7 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
   // capture 阶段消费，抢在 WebView 原生查找之前；编辑视图不渲染搜索框
   // （querySelector 落空）时完全放行。
   useEffect(() => {
-    if (workbenchWindowId) return;
+    if (workbenchWindowId || (!isSelectingMode && activeTab !== 'browse')) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
       if (e.key.toLowerCase() !== 'f') return;
@@ -221,6 +224,14 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
         const target = e.target as HTMLElement | null;
         if (!target || !windowShell.contains(target)) return;
       }
+      if (e.defaultPrevented || e.isComposing || root.closest('[inert], [aria-hidden="true"]')) return;
+      if (e.target instanceof Element && e.target.closest('[aria-modal="true"], [contenteditable="true"]')) return;
+      if (useClassicDesktopHeader && !isSelectingMode) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSearchExpandSeq((seq) => seq + 1);
+        return;
+      }
       const input = root.querySelector<HTMLInputElement>('[data-template-search]');
       if (!input) return;
       e.preventDefault();
@@ -230,7 +241,7 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
     };
     document.addEventListener('keydown', handleKeyDown, true);
     return () => document.removeEventListener('keydown', handleKeyDown, true);
-  }, [workbenchWindowId]);
+  }, [activeTab, isSelectingMode, useClassicDesktopHeader, workbenchWindowId]);
 
   const agentTemplatesRef = useRef<CustomAnkiTemplate[]>([]);
   const agentSnapshotRef = useRef<TemplateAgentSnapshot>({
@@ -798,8 +809,6 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
     { id: 'rules', icon: ListChecks, label: t('extraction_rules'), selected: editorTab === 'rules' },
     { id: 'advanced', icon: GearSix, label: t('advanced_settings'), selected: editorTab === 'advanced' },
   ];
-  const hasDesktopHeaderHost = useHasDesktopHeaderHost();
-  const useClassicDesktopHeader = !isSmallScreen && !workbenchWindowId && hasDesktopHeaderHost;
   const navigateToFlashcards = useCallback(() => {
     dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'flashcards' });
   }, []);
@@ -899,6 +908,7 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
       ) : (
         <>
           <DesktopHeaderSearch
+            expandSeq={searchExpandSeq}
             value={searchTerm}
             onChange={setSearchTerm}
             placeholder={t('search_placeholder', { defaultValue: t('common:search') })}
@@ -962,6 +972,7 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
       editorSubmitting,
       filteredTemplates.length,
       searchTerm,
+      searchExpandSeq,
       isImporting,
       onCancel,
       backToBrowse,

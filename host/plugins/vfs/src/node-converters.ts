@@ -384,6 +384,7 @@ export function fileToDstuNode(file: VfsFile): DstuNode {
     file.size,
   );
   return withNodeMetadata(withNodePreviewType(node, previewTypeFromFilename(file.fileName)), {
+    ...(file.deletedAt ? { deletedAt: file.deletedAt } : {}),
     filePath: file.originalPath ?? null,
     mimeType: file.mimeType ?? null,
     size: file.size,

@@ -138,6 +138,23 @@ describe('loadEarlierMessages（store action）', () => {
     await first;
   });
 
+  it('定位复用滚动触发的在途分页，在该页加载完成后再返回', async () => {
+    const { sessionActions } = createHarness({ hasMoreHistory: true });
+    let release!: () => void;
+    const callback = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
+    sessionActions.setLoadEarlierMessagesCallback(callback);
+    const scroll = sessionActions.loadEarlierMessages();
+    const located = vi.fn();
+    const search = sessionActions.loadEarlierMessages({ waitForPending: true }).then(located);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(located).not.toHaveBeenCalled();
+    expect(callback).toHaveBeenCalledTimes(1);
+    release();
+    await Promise.all([scroll, search]);
+    expect(located).toHaveBeenCalledTimes(1);
+  });
+
   it('快速切会话：迟到的失败不污染新会话分页状态', async () => {
     const { sessionActions, getState } = createHarness({ hasMoreHistory: true });
     const callback = vi.fn(async () => {

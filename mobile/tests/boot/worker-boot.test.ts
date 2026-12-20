@@ -10,8 +10,8 @@
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join, relative } from 'node:path';
+import profileEntries from 'virtual:dstu-profile/mobile';
 import { build, type Plugin } from 'vite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { MOBILE_APP_COMMANDS } from '../../src/worker/command-acl.ts';
@@ -57,7 +57,15 @@ function closure(into: Bundle): Plugin {
           const name = id.startsWith('\0') ? id : relative(REPO, id);
           into.files.add(name);
           const hits = [...(module.code ?? '').matchAll(DYNAMIC_CODE)].map(match => match[0].replace(/\s+/g, ' '));
-          if (hits.length > 0) into.dynamicCode.set(name, hits);
+          if (hits.length > 0) {
+            // PDF.js legacy has core-js global/require fallbacks and an empty eval capability probe.
+            // Check their expressions, not just how many Function calls the library makes.
+            const calls = name.endsWith('/pdfjs-dist/legacy/build/pdf.mjs')
+              ? [...(module.code ?? '').matchAll(DYNAMIC_CODE)].map(match =>
+                  module.code!.slice(match.index, module.code!.indexOf('\n', match.index)).trim())
+              : hits;
+            into.dynamicCode.set(name, calls);
+          }
           const shims = (this.getModuleInfo(id)?.importedIds ?? []).map(imported => relative(REPO, imported)).filter(path => path.startsWith(SHIMS_DIR));
           if (shims.length > 0 && !name.startsWith(SHIMS_DIR)) into.nodeShimImporters.set(name, shims.map(path => path.slice(SHIMS_DIR.length)).sort());
         }
@@ -66,17 +74,7 @@ function closure(into: Bundle): Plugin {
   };
 }
 
-/** 只把 host-worker.ts 对移动端 profile 的导入换成 ACL 夹具（夹具自己再导入真实 profile）。 */
-function aclFixtureProfile(): Plugin {
-  return {
-    name: 'w31-acl-fixture-profile',
-    enforce: 'pre',
-    resolveId: (source, importer) =>
-      (source === 'virtual:dstu-profile/mobile' && importer?.endsWith('/mobile/src/worker/host-worker.ts') ? join(MOBILE, 'tests/boot/acl-fixture-profile.ts') : null),
-  };
-}
-
-async function bundleWorker(mode: 'production' | 'diagnostics', outDir: string, write: boolean, extra: Plugin[] = []): Promise<Bundle> {
+async function bundleWorker(mode: 'production' | 'diagnostics', outDir: string, write: boolean): Promise<Bundle> {
   const result: Bundle = { files: new Set(), dynamicCode: new Map(), nodeShimImporters: new Map() };
   const nodeEnv = process.env.NODE_ENV;
   // `vite build` 在 NODE_ENV 未设置时按 production；vitest 把它设成 test，会让 import.meta.env.DEV 为 true。
@@ -89,7 +87,7 @@ async function bundleWorker(mode: 'production' | 'diagnostics', outDir: string, 
       appType: 'custom',
       publicDir: false,
       logLevel: 'warn',
-      plugins: [...extra, rejectNodeBuiltins(), mobileProfile(), compactContracts(), probeSqlite(), closure(result)],
+      plugins: [rejectNodeBuiltins(), mobileProfile(), compactContracts(), probeSqlite(), closure(result)],
       resolve: { alias: NODE_SHIM_ALIASES },
       build: {
         target: 'es2022',
@@ -130,42 +128,10 @@ function runBundle(bundleDir: string, extraInvokes: readonly [string, unknown][]
 /** Worker 内 Host logger 写到 console 的 warn / error 行（info 行是迁移与启动进度）。 */
 const warningsAndErrors = (result: Record<string, unknown>) => (result.console as string[]).filter(line => !line.startsWith('info: '));
 
-/**
- * mobile profile 的服务闭环缺口：只有提供方也在同一 profile（或外壳 `dstu.mobile.shell`）里的服务才算可用。
- * 先声明 mobile、提供方仍只在桌面的业务插件装配后 inactive，这里按同样的级联算出预期，而不是写死名单。
- */
-async function mobileServiceGaps(): Promise<{ id: string; missing: string[]; unavailable: Map<string, string> }[]> {
-  const entries = (JSON.parse(readFileSync(join(REPO, 'host/profiles/mobile.json'), 'utf8')) as { plugins: { id: string; module: string }[] }).plugins;
-  const plugins = await Promise.all(entries.map(async (entry) => {
-    const loaded = await import(pathToFileURL(resolve(REPO, 'host/profiles', entry.module)).href) as {
-      default: { inject?: readonly string[] | Record<string, unknown>; meta: { provides?: readonly string[] } };
-    };
-    const inject = Array.isArray(loaded.default.inject) ? loaded.default.inject : Object.keys(loaded.default.inject ?? {});
-    return { id: entry.id, inject, provides: loaded.default.meta.provides ?? [] };
-  }));
-  const provided = new Set(['sqliteRuntime']);
-  let pending = plugins;
-  while (pending.length > 0) {
-    const ready = pending.filter(plugin => plugin.inject.every(name => provided.has(name)));
-    if (ready.length === 0) break;
-    pending = pending.filter(plugin => !ready.includes(plugin));
-    for (const plugin of ready) for (const name of plugin.provides) provided.add(name);
-  }
-  const unavailable = new Map<string, string>();
-  for (const plugin of pending) {
-    for (const name of plugin.provides) {
-      if (!unavailable.has(name)) unavailable.set(name, plugin.id);
-    }
-  }
-  return pending
-    .map(plugin => ({ id: plugin.id, missing: plugin.inject.filter(name => !provided.has(name)), unavailable }));
-}
-
-/** 已知的服务缺口与新激活业务插件在空白库/无桌面治理服务时的启动 warn 之外的 warn / error。 */
+// 已接入 nativeCompression 等外壳服务，正常启动不允许再有 SERVICE_MISSING。
 const unexpectedWarnings = (result: Record<string, unknown>) =>
   warningsAndErrors(result).filter(
     line =>
-      !line.includes(' is inactive: SERVICE_MISSING: ') &&
       !line.includes('[VfsIndexWorker] Text embedding model not configured; skipping text indexing batch.') &&
       !line.includes('[RAG] 找不到多模态嵌入模型配置') &&
       !line.includes('[AppSetup] 跳过启动删除恢复：'),
@@ -191,7 +157,7 @@ describe('production Host Worker bundle', () => {
     expect(bundled).toEqual(contracts);
   });
 
-  it('generates code at run time only in Ajv schema compilation and Schemastery callback revival (V06-L9)', () => {
+  it('limits runtime code generation to the reviewed dependency call sites (V06-L9)', () => {
     // Ajv 编译每个契约 schema（contract-set.ts 模块求值时就编译一次），CSP 不含 'unsafe-eval' 时契约校验不可用；
     // Schemastery 只在反序列化带字符串 callback 的 schema 时用，且包在 try 里。
     const packagePath = (id: string) => (id.includes('node_modules/') ? id.slice(id.lastIndexOf('node_modules/') + 'node_modules/'.length) : id);
@@ -199,10 +165,15 @@ describe('production Host Worker bundle', () => {
       'ajv/dist/compile/index.js': ['new Function('],
       '@deepseek-ai/schemastery/lib/index.mjs': ['new Function('],
       'jszip/dist/jszip.min.js': ['new Function('],
+      'pdfjs-dist/legacy/build/pdf.mjs': [
+        `Function('return this')();`,
+        `Function('return require("' + name + '")')();`,
+        'new Function("");',
+      ],
     });
   });
 
-  it('Node built-ins reach the Worker only through the kernel bootstrap modules, as shims (mobile/vite.config.ts)', () => {
+  it('only the reviewed modules import Node shims (mobile/vite.config.ts)', () => {
     // acl.ts 的文件读取只给桌面 `CapabilityAcl.fromDirectory` 用，拆分交 W01（mobile/W31-PROGRESS.md 第二轮交接）。
     // M1：`connection.ts` 静态导入桌面插件管理器（`PluginAdmin`）后，它的闭包（profile 存储、同意账本、插件包、
     // Node files、zip 的 Node 编解码、AsyncLocalStorage）跟着进了 Worker；移动端走 `installs`，这些模块只求值不调用。
@@ -212,6 +183,8 @@ describe('production Host Worker bundle', () => {
       'host/kernel/community-consent.ts': ['crypto.ts', 'fs-promises.ts', 'path.ts'],
       'host/kernel/connection.ts': ['fs-promises.ts', 'path.ts'],
       'host/kernel/contracts.ts': ['fs.ts', 'path.ts', 'url.ts'],
+      // profile.ts loads the desktop declarative adapter, never used by mobile bundled installs.
+      'host/kernel/declarative-loader.ts': ['fs-promises.ts', 'path.ts'],
       'host/kernel/plugin-admin.ts': ['crypto.ts', 'fs-promises.ts', 'path.ts', 'url.ts'],
       'host/kernel/plugin-execution.ts': ['async-hooks.ts'],
       'host/kernel/plugin-packages/index.ts': ['crypto.ts'],
@@ -221,6 +194,8 @@ describe('production Host Worker bundle', () => {
       'host/platform/files/index.ts': ['crypto.ts', 'fs-promises.ts', 'fs.ts'],
       'host/platform/util/durable-fs.ts': ['fs.ts'],
       'host/platform/zip/node/file.ts': ['fs-promises.ts', 'stream.ts', 'zlib.ts'],
+      // Workshop uses the synchronous SHA-256 implementation in mobile/src/shims/crypto.ts.
+      'host/plugins/plugin-workshop/src/remote-pack-fetch.ts': ['crypto.ts'],
     });
   });
 
@@ -230,13 +205,15 @@ describe('production Host Worker bundle', () => {
   }, BUILD_TIMEOUT_MS);
 
   it('the production Worker applies the mobile command ACL: a registered command missing from the manifest is refused', async () => {
-    const out = join(dir, 'acl');
-    await bundleWorker('production', out, true, [aclFixtureProfile()]);
-    const result = runBundle(out, [['test_rmcp_streamable_http', { url: 'https://example.com/mcp' }]]);
+    // The bundled MCP plugin now registers this command itself. A second registration
+    // from a fixture would make that plugin inactive and no longer exercise the shipped ACL.
+    const mcp = profileEntries.find(entry => entry.id === 'dstu.mcp');
+    expect(mcp?.plugin.meta.commands).toContain('test_rmcp_streamable_http');
+    const result = runBundle(join(dir, 'production'), [['test_rmcp_streamable_http', { url: 'http://127.0.0.1:1/mcp' }]]);
     expect(result.error).toBeUndefined();
     expect(result.ready).toBe('ready');
     const manifest = result.manifest as { body: { plugins: { id: string }[] } };
-    expect(manifest.body.plugins.map(p => p.id)).toContain('fixture.acl');
+    expect(manifest.body.plugins.map(p => p.id)).toContain('dstu.mcp');
     expect(Object.values(MOBILE_APP_COMMANDS).flat()).not.toContain('test_rmcp_streamable_http');
     expect(result.extra).toEqual([{ ok: false, body: 'Command test_rmcp_streamable_http not allowed by ACL' }]);
     expect(unexpectedWarnings(result)).toEqual([]);
@@ -262,32 +239,17 @@ describe('production Host Worker bundle', () => {
     expect(statusEvents).toHaveLength(1);
     expect(statusEvents[0]!.payload).toMatchObject({ success: true, migrations_applied: sqlFiles.length, warnings: [] });
 
-    // 只允许“提供方还没进 mobile profile”造成的 SERVICE_MISSING inactive；其他降级（apply 失败、版本不符）都算启动失败。
-    const gaps = (await mobileServiceGaps()).sort((a, b) => a.id.localeCompare(b.id));
-    const status = result.status as { ok: boolean; body: { id: string; reason: string }[] };
-    expect({
-      ok: status.ok,
-      body: [...status.body].sort((a, b) => a.id.localeCompare(b.id)),
-    }).toEqual({
-      ok: true,
-      body: gaps.map(({ id, missing, unavailable }) => ({
-        id,
-        reason: `SERVICE_MISSING: ${missing.map(name => {
-          const provider = unavailable.get(name);
-          return provider === undefined ? `missing service "${name}"` : `missing service "${name}" (provided by inactive plugin "${provider}")`;
-        }).join(', ')}`,
-      })),
-    });
+    // Require every bundled plugin to start, including sync on the shell compression service.
+    expect(result.status).toEqual({ ok: true, body: [] });
     // V06-L10：打包进应用的插件是官方插件（不是按打包产物 URL 判成 community）。
     const profile = JSON.parse(readFileSync(join(REPO, 'host/profiles/mobile.json'), 'utf8')) as { plugins: { id: string }[] };
     const manifest = result.manifest as { ok: boolean; body: { plugins: { id: string; origin: string; platforms: string[] }[] } };
     expect(manifest.ok).toBe(true);
-    // 服务缺口里的条目按 inactive 安装（不进清单）；其余 profile 条目全部装上，外壳排第一。
-    const installed = profile.plugins.map(entry => entry.id).filter(id => !gaps.some(gap => gap.id === id));
+    const installed = profile.plugins.map(entry => entry.id);
     const manifestIds = manifest.body.plugins.map(plugin => plugin.id);
     expect(manifestIds[0]).toBe('dstu.mobile.shell');
     expect([...manifestIds].sort()).toEqual(['dstu.mobile.shell', ...installed].sort());
-    // 命令 ACL 清单按插件列出的正是 mobile profile 的条目（inactive 条目的命令按维护占位拒绝）。
+    // 命令 ACL 清单按插件列出的正是 mobile profile 的条目。
     expect(Object.keys(MOBILE_APP_COMMANDS)).toEqual(['dstu.mobile.shell', ...profile.plugins.map(entry => entry.id)]);
     for (const plugin of manifest.body.plugins) {
       expect(plugin.origin, plugin.id).toBe('builtin');

@@ -63,6 +63,35 @@ describe('localized approval descriptions', () => {
     expect(description).toBe('将执行命令：git status');
   });
 
+  it('shows the actual file operation and paths without hashes, edits or file contents', () => {
+    const describeAction = (tool: string, args: Record<string, unknown>) =>
+      getLocalizedApprovalDescription(tool, args, 'legacy backend description', translator(zh as typeof en));
+    const path = '数学/线代复习提纲-旧版.md';
+    const args = { path, expected_current_hash: 'opaque', content: 'private' };
+    expect(describeAction('builtin-workspace_file_delete', args)).toBe('要删除文件「数学/线代复习提纲-旧版.md」吗？');
+    expect(describeAction('builtin:workspace_file_edit', { ...args, edits: [{ old_string: 'private' }] }))
+      .toBe('将编辑文件「数学/线代复习提纲-旧版.md」');
+    expect(describeAction('workspace_file_move', { source_path: path, destination_path: '归档/旧版.md' }))
+      .toBe('将把文件「数学/线代复习提纲-旧版.md」移至「归档/旧版.md」');
+    expect(describeAction('workspace_file_write', args)).toContain('覆盖');
+    expect(describeAction('workspace_file_write', { path })).toContain('新建');
+    expect(describeAction('workspace_file_read', { path })).toContain(path);
+    expect(describeAction('workspace_change_revert', { receipt: { relative_path: path } })).toContain(path);
+    expect(describeAction('dstu_delete', { path })).toContain('回收站');
+    expect(describeAction('dstu_purge', { path })).toContain('无法恢复');
+  });
+
+  it('distinguishes preflight, external commands and incomplete descriptions', () => {
+    const t = translator(zh as typeof en);
+    const command = 'git status --short\n git  diff --stat';
+    expect(getLocalizedApprovalDescription('builtin-local_shell_preflight', { command }, '', t))
+      .toContain('不会执行');
+    expect(getLocalizedApprovalDescription('mcp.tools.run', { command }, '', t)).toContain(command);
+    expect(getLocalizedApprovalDescription(
+      'builtin-workspace_file_move', { source_path: 'test.md' }, '{"secret":"value"}', t, undefined, '移动工作区文件',
+    )).toBe('请求使用「移动工作区文件」，请核对参数后再决定。');
+  });
+
   it('supports the legacy builtin colon prefix', () => {
     expect(getLocalizedApprovalDescription(
       'builtin:note_set',

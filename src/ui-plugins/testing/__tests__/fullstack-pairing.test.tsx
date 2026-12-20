@@ -90,6 +90,8 @@ async function officialKernel(): Promise<UiKernel> {
   const kernel = new UiKernel({ legacyRegistries: chatLegacyRegistries() });
   await installOfficialUiPlugins(kernel);
   await installOfficialChatUiPlugin(kernel);
+  // The full inventory includes the official extensions announced when the editor loads.
+  await import('@/components/crepe/CrepeEditor');
   return kernel;
 }
 

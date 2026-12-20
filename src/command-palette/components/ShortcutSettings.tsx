@@ -10,7 +10,6 @@ import {
   Trash,
 } from '@phosphor-icons/react';
 import { unifiedConfirm } from '@/utils/unifiedDialogs';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
@@ -51,6 +50,8 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<CommandCategory | 'all'>('all');
   const [editing, setEditing] = useState<EditingState | null>(null);
+  const recorderRef = React.useRef<HTMLDivElement>(null);
+  const returnToCommand = React.useRef<string | null>(null);
   const [version, setVersion] = useState(0);
 
   useEffect(() => {
@@ -150,9 +151,23 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
     });
   }, []);
 
-  const cancelEditing = useCallback(() => {
+  const finishEditing = useCallback(() => {
+    returnToCommand.current = editing?.commandId ?? null;
     setEditing(null);
+  }, [editing?.commandId]);
+
+  const restoreTrigger = useCallback((button: HTMLButtonElement | null) => {
+    if (!button || returnToCommand.current !== button.dataset.shortcutId) return;
+    returnToCommand.current = null;
+    button.focus({ preventScroll: true });
   }, []);
+
+  // Reset and Disable can remove their own buttons. Keep keyboard focus in the
+  // same command row, just as after saving or cancelling a recording.
+  const focusRowEditor = (button: HTMLButtonElement) => {
+    button.closest('[data-shortcut-actions]')?.querySelector<HTMLButtonElement>('[data-shortcut-id]')
+      ?.focus({ preventScroll: true });
+  };
 
   const saveShortcut = useCallback(() => {
     if (!editing || !editing.newShortcut) return;
@@ -167,8 +182,8 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
     }
 
     showGlobalNotification('success', t('command_palette:shortcut_saved'));
-    setEditing(null);
-  }, [editing, t]);
+    finishEditing();
+  }, [editing, finishEditing, t]);
 
   const resetShortcut = useCallback((commandId: string) => {
     shortcutManager.resetShortcut(commandId);
@@ -237,49 +252,28 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
     input.click();
   }, [t]);
 
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     if (!editing?.listening) return;
+    recorderRef.current?.focus({ preventScroll: true });
     shortcutManager.setRecording(true);
     return () => {
       shortcutManager.setRecording(false);
     };
   }, [editing?.listening]);
 
-  useEventRegistry(
-    editing?.listening
-      ? [
-          {
-            target: 'window',
-            type: 'keydown',
-            options: true,
-            listener: (event) => {
-              const e = event as KeyboardEvent;
-              e.preventDefault();
-              e.stopPropagation();
-
-              // Escape 键取消录入（修复：录入模式可通过键盘退出）
-              if (e.key === 'Escape') {
-                setEditing(null);
-                return;
-              }
-
-              const shortcut = buildShortcutString(e);
-              if (!shortcut) return;
-
-              const conflict = shortcutManager.checkConflict(shortcut, editing.commandId);
-
-              setEditing({
-                ...editing,
-                listening: false,
-                newShortcut: shortcut,
-                conflict,
-              });
-            },
-          },
-        ]
-      : [],
-    [editing],
-  );
+  const recordShortcut = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!editing?.listening || event.key === 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    const shortcut = buildShortcutString(event.nativeEvent);
+    if (!shortcut) return;
+    setEditing({
+      ...editing,
+      listening: false,
+      newShortcut: shortcut,
+      conflict: shortcutManager.checkConflict(shortcut, editing.commandId),
+    });
+  };
 
   const categories: Array<{ value: CommandCategory | 'all'; label: string }> = [
     { value: 'all', label: t('command_palette:all_categories') },
@@ -370,9 +364,24 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
 
                       <div className="flex items-center gap-3 flex-shrink-0">
                         {isEditing ? (
-                          <div className="flex items-center gap-2 ui-slide-fade-in [--ui-enter-x:8px]">
+                          <div
+                            data-shortcut-editor
+                            className="flex items-center gap-2 ui-slide-fade-in [--ui-enter-x:8px]"
+                            onKeyDown={(event) => {
+                              if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+                              event.preventDefault();
+                              event.stopPropagation();
+                              finishEditing();
+                            }}
+                          >
                             {editing.listening ? (
-                              <div className="flex items-center gap-2 px-2.5 py-1 bg-primary/10 rounded-md text-primary text-xs font-medium">
+                              <div
+                                ref={recorderRef}
+                                tabIndex={-1}
+                                onKeyDown={recordShortcut}
+                                onBlur={() => setEditing(null)}
+                                className="flex items-center gap-2 px-2.5 py-1 bg-primary/10 rounded-md text-primary text-xs font-medium"
+                              >
                                 <Keyboard size={13} className="animate-pulse motion-reduce:animate-none" />
                                 {t('command_palette:press_shortcut')}
                               </div>
@@ -393,20 +402,22 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
                                 <DsButton size="sm" onClick={saveShortcut} disabled={!editing.newShortcut || !!editing.conflict}>
                                   {t('common:save')}
                                 </DsButton>
-                                <DsButton size="sm" variant="ghost" onClick={() => startEditing(command.id)}>
+                                <DsButton autoFocus size="sm" variant="ghost" onClick={() => startEditing(command.id)}>
                                   {t('command_palette:re_record')}
                                 </DsButton>
-                                <DsButton size="sm" variant="ghost" onClick={cancelEditing}>
+                                <DsButton size="sm" variant="ghost" onClick={finishEditing}>
                                   {t('common:cancel')}
                                 </DsButton>
                               </div>
                             )}
                           </div>
                         ) : (
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5" data-shortcut-actions>
                             <DsButton
                               size="sm"
                               variant="ghost"
+                              ref={restoreTrigger}
+                              data-shortcut-id={command.id}
                               onClick={() => startEditing(command.id)}
                               title={t('command_palette:edit_shortcut')}
                               aria-label={`${getCommandLabel(command.id)} - ${t('command_palette:edit_shortcut')}`}
@@ -427,7 +438,10 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
                                     size="sm"
                                     variant="ghost"
                                     iconOnly
-                                    onClick={() => resetShortcut(command.id)}
+                                    onClick={(event) => {
+                                      focusRowEditor(event.currentTarget);
+                                      resetShortcut(command.id);
+                                    }}
                                     title={t('command_palette:reset_shortcut')}
                                     aria-label={t('command_palette:reset_shortcut')}
                                   >
@@ -439,7 +453,10 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
                                     size="sm"
                                     variant="ghost"
                                     iconOnly
-                                    onClick={() => disableShortcut(command.id)}
+                                    onClick={(event) => {
+                                      focusRowEditor(event.currentTarget);
+                                      disableShortcut(command.id);
+                                    }}
                                     className="hover:text-destructive"
                                     title={t('command_palette:disable_shortcut')}
                                     aria-label={t('command_palette:disable_shortcut')}

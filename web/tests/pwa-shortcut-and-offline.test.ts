@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { URL as NodeURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { answerDeviceProbe } from './device-probe-fixture.ts';
 
 vi.mock('../../electron/preload/bridge.ts', () => ({ installTauriBridge: vi.fn() }));
 
@@ -34,7 +35,7 @@ class FakeSocket extends EventTarget {
     super();
     FakeSocket.instances.push(this);
   }
-  send() {}
+  send(data: unknown) { answerDeviceProbe(this, data); }
   open() {
     this.readyState = 1;
     this.dispatchEvent(new Event('open'));
@@ -158,6 +159,28 @@ describe('PWA shortcut preservation across WebUI auth and reconnect', () => {
 });
 
 describe('WebUI offline / disconnect resilience & troubleshooting guidance', () => {
+  it('names the English boot dialog and restores focus when the host reconnects', () => {
+    const original = document.documentElement.lang;
+    const trigger = document.body.appendChild(document.createElement('button'));
+    document.documentElement.lang = 'en-US';
+    try {
+      trigger.focus();
+      showOfflineBootOverlay(vi.fn());
+      const card = document.querySelector('[role="alertdialog"]')!;
+      const title = document.getElementById(card.getAttribute('aria-labelledby')!)!;
+      expect(title.textContent).toMatch(/Unable to connect/);
+      expect(document.activeElement).toBe(title);
+      title.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+      expect(document.activeElement?.textContent).toBe('Retry now');
+      hideOfflineBootOverlay();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      hideOfflineBootOverlay();
+      document.documentElement.lang = original;
+      trigger.remove();
+    }
+  });
+
   it('renders student-facing troubleshooting tips, immediate retry button, and online auto-probe on boot overlay', () => {
     const onRetry = vi.fn();
     showOfflineBootOverlay(onRetry);

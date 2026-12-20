@@ -162,6 +162,7 @@
     "edit_suggestion_markdown_title": "建议说明",
     "edit_dispatch_no_panel": "当前环境没有可用的建议面板",
     "edit_dispatch_invalid": "笔记编辑建议无效或内容过大",
+    "edit_undo_unavailable": "无法从此卡片撤销，请打开原笔记检查建议和编辑记录。",
     "edit_dispatch_unclaimed": "没有匹配的笔记编辑器认领建议"
   },
   "exam": {

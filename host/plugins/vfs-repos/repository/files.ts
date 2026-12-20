@@ -1,6 +1,7 @@
 /** Port of dstu-vfs file_repo.rs. All functions take the caller's connection. */
 import { logError, logWarn } from './logger.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
+import { parseFlexibleTimestampMillis } from '../../../platform/time/index.ts';
 import { nanoid } from 'nanoid';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
 import {
@@ -19,7 +20,7 @@ import { databaseResult } from './errors.ts';
 import { FolderRepo, newFolderItem } from './folders.ts';
 import { purgeIndexArtifactsByResource } from './index-artifacts.ts';
 import { parseOcrPagesJson, serializeOcrPages } from './ocr-utils.ts';
-import { utcTimestamp } from './timestamps.ts';
+import { utcTimestamp, utcTimestampFromMillis } from './timestamps.ts';
 import { parsePdfPreviewJson } from './pdf-preview-json.ts';
 import { vfsReposLocalRuntime } from '../src/local-runtime.ts';
 export { parsePdfPreviewJson } from './pdf-preview-json.ts';
@@ -42,6 +43,18 @@ const FILE_COLUMNS_PREFIXED = `f.id, f.resource_id, f.blob_hash, f.sha256, f.fil
 
 const SPECIAL_SCHEMES = ['content://', 'asset://', 'ph://', 'image://', 'camera://'];
 const ANDROID_SAF_PREFIXES = ['primary:', 'secondary:', 'raw:'];
+
+// Background processing often finishes in the same second as the upload.
+// Use the same strictly increasing millisecond version as content replacement.
+function nextFileMillis(previous: string | null | undefined): number {
+  const current = previous ? parseFlexibleTimestampMillis(previous) : null;
+  return Math.max(Date.now(), current === null ? 0 : current + 1);
+}
+
+function nextFileTimestamp(conn: SqlExecutor, fileId: string): string {
+  const previous = conn.pluck<string | null>('SELECT updated_at FROM files WHERE id = ?1', [fileId]);
+  return utcTimestampFromMillis(nextFileMillis(previous));
+}
 
 function notFound(fileId: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_NOT_FOUND', `File not found: ${fileId}`, { resourceType: 'File', id: fileId });
@@ -709,8 +722,9 @@ export class FileRepo implements FileRepository {
 
   backfillExtractedText(conn: SqlExecutor, fileId: string, extractedText: string): void {
     databaseResult(() => {
-      conn.run(`UPDATE files SET extracted_text = ?1, updated_at = datetime('now')
-        WHERE id = ?2 AND deleted_at IS NULL AND trim(COALESCE(extracted_text, '')) = ''`, [extractedText, fileId]);
+      conn.run(`UPDATE files SET extracted_text = ?1, updated_at = ?3
+        WHERE id = ?2 AND deleted_at IS NULL AND trim(COALESCE(extracted_text, '')) = ''`,
+      [extractedText, fileId, nextFileTimestamp(conn, fileId)]);
     });
   }
 
@@ -718,9 +732,9 @@ export class FileRepo implements FileRepository {
     pageCount: number | null): void {
     databaseResult(() => {
       conn.run(
-        `UPDATE files SET extracted_text = ?1, page_count = ?2, updated_at = datetime('now')
+        `UPDATE files SET extracted_text = ?1, page_count = ?2, updated_at = ?4
          WHERE id = ?3`,
-        [extractedText, pageCount, fileId]);
+        [extractedText, pageCount, fileId, nextFileTimestamp(conn, fileId)]);
     });
   }
 
@@ -728,25 +742,25 @@ export class FileRepo implements FileRepository {
     pageCount: number): void {
     databaseResult(() => {
       conn.run(
-        `UPDATE files SET preview_json = ?1, page_count = ?2, updated_at = datetime('now')
+        `UPDATE files SET preview_json = ?1, page_count = ?2, updated_at = ?4
          WHERE id = ?3`,
-        [previewJson, pageCount, fileId]);
+        [previewJson, pageCount, fileId, nextFileTimestamp(conn, fileId)]);
     });
   }
 
   updatePdfPreviewOnly(conn: SqlExecutor, fileId: string, previewJson: string): void {
     databaseResult(() => {
       conn.run(
-        "UPDATE files SET preview_json = ?1, updated_at = datetime('now') WHERE id = ?2",
-        [previewJson, fileId]);
+        'UPDATE files SET preview_json = ?1, updated_at = ?3 WHERE id = ?2',
+        [previewJson, fileId, nextFileTimestamp(conn, fileId)]);
     });
   }
 
   updatePdfOcrPages(conn: SqlExecutor, fileId: string, ocrPagesJson: string): void {
     databaseResult(() => {
       conn.run(
-        "UPDATE files SET ocr_pages_json = ?1, updated_at = datetime('now') WHERE id = ?2",
-        [ocrPagesJson, fileId]);
+        'UPDATE files SET ocr_pages_json = ?1, updated_at = ?3 WHERE id = ?2',
+        [ocrPagesJson, fileId, nextFileTimestamp(conn, fileId)]);
     });
   }
 
@@ -762,8 +776,8 @@ export class FileRepo implements FileRepository {
   updateCompressedBlobHash(conn: SqlExecutor, fileId: string, blobHash: string): void {
     databaseResult(() => {
       conn.run(
-        "UPDATE files SET compressed_blob_hash = ?1, updated_at = datetime('now') WHERE id = ?2",
-        [blobHash, fileId]);
+        'UPDATE files SET compressed_blob_hash = ?1, updated_at = ?3 WHERE id = ?2',
+        [blobHash, fileId, nextFileTimestamp(conn, fileId)]);
     });
   }
 
@@ -965,9 +979,8 @@ export class FileRepo implements FileRepository {
         effectiveContentHash = contentHashTaken ? `${params.sha256}_edit_${nanoid(8)}` : params.sha256;
       }
 
-      const currentMs = Date.parse(current.updatedAt);
-      const nextMs = Math.max(Date.now(), Number.isNaN(currentMs) ? 0 : currentMs + 1);
-      const updatedAt = new Date(nextMs).toISOString();
+      const nextMs = nextFileMillis(current.updatedAt);
+      const updatedAt = utcTimestampFromMillis(nextMs);
 
       if (current.resourceId !== undefined) {
         const resHashTaken = conn.get('SELECT 1 FROM resources WHERE hash = ?1 AND id != ?2',

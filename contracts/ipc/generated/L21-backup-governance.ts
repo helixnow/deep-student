@@ -59,6 +59,7 @@ export type BackupInfoResponse = {
   backup_type: string;
   recovery_kind: string;
   restorable: boolean;
+  anki_media_missing?: boolean;
   databases: string[];
 };
 /** dstu_sync::backup_job_manager::BackupJobResultPayload */
@@ -301,6 +302,7 @@ export interface Commands {
       config: Shared.SafeCloudStorageConfig__De;
       credentials: Shared.CloudStorageCredentials;
       encryptionPasswordIsPreexisting?: boolean | null;
+      useStoredProviderCredential?: boolean;
     };
     result: CloudConfigDraftTestResponse;
     error: Shared.CommandError;
@@ -390,6 +392,8 @@ export interface Commands {
       encryptionPassword?: string | null;
       useStoredCloudEncryptionPassword?: boolean | null;
       excludeTrash?: boolean | null;
+      expectedCloudGeneration?: number;
+      forCloudUpload?: boolean;
     };
     result: BackupJobStartResponse;
     error: string;
@@ -491,6 +495,7 @@ export interface Commands {
     args: {
       backupId: string;
       restoreAssets?: boolean | null;
+      cloudConfig?: Shared.CloudStorageConfig | null;
     };
     result: BackupJobStartResponse;
     error: string;

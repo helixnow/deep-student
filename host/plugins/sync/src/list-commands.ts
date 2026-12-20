@@ -9,6 +9,7 @@ import {
   sqliteTableExists,
   type QuarantineRow, type RecordConflictRow,
 } from '../repository/conflicts.ts';
+import { projectAnswerDecisions } from '../repository/answer-decisions.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 
 const databases: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
@@ -64,6 +65,7 @@ export function listRecordConflicts(storage: StorageService, limit?: number | nu
       let rows;
       try {
         rows = listUnresolvedConflictRows(db);
+        if (name === 'vfs') rows = projectAnswerDecisions(db, rows);
       } catch (error) {
         throw new CommandError(message(error));
       }

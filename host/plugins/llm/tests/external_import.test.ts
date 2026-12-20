@@ -118,6 +118,38 @@ async function startModelsServer(models: Array<{ id: string; context_length?: nu
 }
 
 describe('L02 external LLM config import commands', () => {
+  it('applies relay windows only to the original model ID and preserves registered aliases and explicit limits', async () => {
+    activeHost = await createTestHost({
+      plugins: [providers, llm],
+      provide: {
+        settings: createInMemorySettings(), secrets: createReversibleCrypto(),
+        nativeImage: image, nativeTokenizer: tokenizer, injectionBudget: realInjectionBudget,
+        vfsDatabase: {}, vfsRepo: { essays: {} },
+      },
+    });
+    const relay = 'deepseek-v4-1-flash-1017';
+    const models = [
+      { id: relay },
+      { id: `unknown/${relay}` },
+      { id: `school/${relay}`, contextWindow: 24_321 },
+      { id: 'school/deepseek-v4.1-flash' },
+    ];
+    const scan = await activeHost.invoke<ExternalLlmScanReport>('scan_external_llm_configs', {
+      textInput: JSON.stringify({ providers: [{
+        id: 'academy', baseUrl: 'https://academy.invalid/v1', apiKey: 'offline-import-fixture', models,
+      }] }),
+    });
+    const { vendorIds } = await activeHost.invoke<ExternalLlmImportResult>('import_external_llm_configs', {
+      sessionId: scan.sessionId,
+      selections: [{ candidateId: scan.candidates[0]!.candidateId, selectedModelIds: models.map(m => m.id) }],
+      autoFetchMissingModels: false, autoAssignEmptySlots: false,
+    });
+    const profiles = await activeHost.invoke<ModelProfile[]>('get_model_profiles', {});
+    const imported = profiles.filter(p => vendorIds.includes(p.vendorId));
+    expect(models.map(m => imported.find(p => p.model === m.id)?.contextWindow))
+      .toEqual([1_000_000, null, 24_321, 1_000_000]);
+  });
+
   it('scans Magpie + CC Switch + OpenCode, filters proxy placeholders, merges multi-keys, aligns builtins, and supports incremental re-sync', async () => {
     const relayBaseUrl = await startModelsServer([
       { id: 'claude-sonnet-4-5', context_length: 200000 },

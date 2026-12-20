@@ -91,6 +91,19 @@ function noteFromRow(row: NoteRow): VfsNote {
   };
 }
 
+/** Collect only active favorites. Applying the generic resource page first hides older stars. */
+export function listFavoriteItemsWithConn(conn: SqlExecutor): { itemType: string; itemId: string }[] {
+  return database(() => conn.all<{ itemType: string; itemId: string }>(
+    `SELECT 'note' AS itemType, id AS itemId FROM notes WHERE is_favorite = 1 AND deleted_at IS NULL
+     UNION ALL SELECT CASE WHEN mime_type LIKE '%pdf%' OR file_name LIKE '%.pdf' THEN 'textbook' ELSE 'file' END, id
+       FROM files WHERE is_favorite = 1 AND status = 'active'
+     UNION ALL SELECT 'exam', id FROM exam_sheets WHERE is_favorite = 1 AND deleted_at IS NULL
+     UNION ALL SELECT 'translation', id FROM translations WHERE is_favorite = 1 AND deleted_at IS NULL
+     UNION ALL SELECT 'essay', id FROM essay_sessions WHERE is_favorite = 1 AND deleted_at IS NULL
+     UNION ALL SELECT 'mindmap', id FROM mindmaps WHERE is_favorite = 1 AND deleted_at IS NULL`,
+  ));
+}
+
 const NOTE_COLUMNS = 'id, resource_id, title, tags, is_favorite, created_at, updated_at, deleted_at, props';
 
 export function getNoteWithConn(conn: SqlExecutor, noteId: string): VfsNote | undefined {
@@ -767,53 +780,12 @@ export function restoreMindmapWithConn(conn: SqlExecutor, mindmapId: string): Vf
   }));
 }
 
-function purgeMindmapResourceIfOrphaned(conn: SqlExecutor, resourceId: string): void {
-  const mindmapRefs = Number(conn.pluck<number>(
-    'SELECT COUNT(*) FROM mindmaps WHERE resource_id = ?1', [resourceId]) ?? 0);
-  const versionRefs = Number(conn.pluck<number>(
-    'SELECT COUNT(*) FROM mindmap_versions WHERE resource_id = ?1', [resourceId]) ?? 0);
-  if (mindmapRefs !== 0 || versionRefs !== 0) return;
-  vfsRepositories().embeddingUnits.purgeIndexArtifactsByResource(conn, resourceId);
-  conn.run('DELETE FROM resources WHERE id = ?1', [resourceId]);
-}
-
-/** `VfsMindMapRepo::purge_mindmap_inner` (mindmap_repo.rs:1247-1332). */
 export function purgeMindmapWithConn(conn: SqlExecutor, mindmapId: string): void {
-  database(() => withSavepoint(conn, 'vfs_mindmap_purge_tx', () => {
-    const resourceId = conn.pluck<string | null>(
-      'SELECT resource_id FROM mindmaps WHERE id = ?1', [mindmapId]);
-    const versionResourceIds: string[] = [];
-    for (const row of conn.all<{ resource_id: string | null }>(
-      'SELECT resource_id FROM mindmap_versions WHERE mindmap_id = ?1', [mindmapId])) {
-      if (typeof row.resource_id === 'string') versionResourceIds.push(row.resource_id);
-    }
-
-    conn.run('DELETE FROM mindmap_versions WHERE mindmap_id = ?1', [mindmapId]);
-    conn.run('DELETE FROM mindmaps WHERE id = ?1', [mindmapId]);
-    conn.run("DELETE FROM folder_items WHERE item_id = ?1 AND item_type = 'mindmap'", [mindmapId]);
-
-    if (typeof resourceId === 'string') {
-      vfsRepositories().resources.decrementRef(conn, resourceId);
-      purgeMindmapResourceIfOrphaned(conn, resourceId);
-    }
-    for (const versionResourceId of versionResourceIds) {
-      const remaining = vfsRepositories().resources.decrementRef(conn, versionResourceId);
-      if (remaining <= 0) purgeMindmapResourceIfOrphaned(conn, versionResourceId);
-    }
-  }));
+  database(() => vfsRepositories().mindmaps.purgeMindmapWithConn(conn, mindmapId));
 }
 
-/** `VfsMindMapRepo::purge_deleted_mindmaps_with_conn` (mindmap_repo.rs:1473-1506). */
 export function purgeDeletedMindmapsWithConn(conn: SqlExecutor): number {
-  return database(() => {
-    const ids = conn.all<{ id: string }>(
-      'SELECT id FROM mindmaps WHERE deleted_at IS NOT NULL').map(row => row.id);
-    if (ids.length === 0) return 0;
-    return withSavepoint(conn, 'purge_deleted_mindmaps', () => {
-      for (const id of ids) purgeMindmapWithConn(conn, id);
-      return ids.length;
-    });
-  });
+  return database(() => vfsRepositories().mindmaps.purgeDeletedMindmapsWithConn(conn));
 }
 
 /** `VfsFileRepo::list_files_by_type_with_conn` (file_repo.rs:866-896). */

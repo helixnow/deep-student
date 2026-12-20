@@ -149,7 +149,7 @@ export function examHistoryRows(db: SqlExecutor, examId: string): ExamHistoryRow
       'SELECT s.question_id, q.question_label, s.user_answer, s.is_correct, s.grading_method, ' +
       's.submitted_at, ROW_NUMBER() OVER (PARTITION BY s.question_id ORDER BY s.submitted_at DESC) AS rn ' +
       'FROM answer_submissions s INNER JOIN questions q ON q.id = s.question_id ' +
-      'WHERE q.exam_id = ?1 AND q.deleted_at IS NULL) sub ' +
+      'WHERE q.exam_id = ?1 AND q.deleted_at IS NULL AND s.deleted_at IS NULL) sub ' +
       'WHERE sub.rn <= 5 ORDER BY sub.question_id, sub.submitted_at DESC',
       [examId],
     );

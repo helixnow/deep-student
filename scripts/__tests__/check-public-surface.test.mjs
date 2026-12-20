@@ -20,6 +20,21 @@ function writeRel(rootDir, relPath, content) {
   fs.writeFileSync(abs, content);
 }
 
+test('only allows the published frontend guides', () => {
+  withTempWorkspace((rootDir) => {
+    const guides = ['README', 'components', 'design-tokens', 'patterns', 'ui-review-checklist']
+      .map((name) => `docs/frontend/${name}.md`);
+    const extras = ['docs/frontend/example.md', 'docs/frontend/assets/example.png'];
+    const trackedFiles = [...guides, ...extras];
+    for (const file of trackedFiles) writeRel(rootDir, file, 'example');
+    const { errors } = auditPublicSurface({ rootDir, trackedFiles, ignoredButTrackedFiles: [] });
+    assert.equal(errors.length, extras.length);
+    for (const file of extras) {
+      assert.ok(errors.some((error) => error.startsWith(`[docs-whitelist] "${file}"`)));
+    }
+  });
+});
+
 test('accepts standard generic test home paths across POSIX and Windows', () => {
   withTempWorkspace((rootDir) => {
     writeRel(

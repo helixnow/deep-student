@@ -2,6 +2,8 @@ import React from 'react';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import type { TodoItem } from '../../types';
+import { RowPriorityMenu } from '../main/RowPriorityMenu';
+import { RescheduleMenu } from '../main/RescheduleMenu';
 import { TodoItemRow } from '../main/TodoItemRow';
 
 const makeItem = (overrides: Partial<TodoItem> = {}): TodoItem => ({
@@ -34,6 +36,39 @@ describe('TodoItemRow detail & completion separation (W8B-09)', () => {
         dispatchEvent: vi.fn(),
       })),
     );
+  });
+
+  it('keeps priority choices keyboard navigable and returns focus on Escape', () => {
+    render(<RowPriorityMenu item={makeItem()} />);
+    const opener = screen.getByRole('button');
+    fireEvent.click(opener);
+    const choices = screen.getAllByRole('menuitemradio');
+    expect(choices[2]).toHaveFocus();
+    fireEvent.keyDown(choices[2], { key: 'ArrowDown' });
+    expect(choices[3]).toHaveFocus();
+    fireEvent.keyDown(choices[3], { key: 'Escape' });
+    expect(opener).toHaveFocus();
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('moves through rescheduling options and across calendar months without selecting a date', () => {
+    render(<RescheduleMenu item={makeItem({ dueDate: '2026-11-30' })} />);
+    const opener = screen.getByRole('button');
+    fireEvent.click(opener);
+    const choices = screen.getAllByRole('menuitem');
+    expect(choices[0]).toHaveFocus();
+    fireEvent.keyDown(choices[0], { key: 'ArrowDown' });
+    expect(choices[1]).toHaveFocus();
+    const initialDay = screen.getByRole('gridcell', { name: '2026-11-30' });
+    initialDay.focus();
+    expect(screen.getAllByRole('gridcell').filter(cell => cell.tabIndex === 0)).toEqual([initialDay]);
+    fireEvent.keyDown(initialDay, { key: 'ArrowRight' });
+    expect(document.activeElement).toHaveAttribute('aria-label', '2026-12-01');
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(document.activeElement).toHaveAttribute('aria-label', '2026-12-08');
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(opener).toHaveFocus();
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('clicking the task title opens detail/subtasks and never marks it complete', () => {

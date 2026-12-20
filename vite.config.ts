@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { defineConfig, normalizePath, searchForWorkspaceRoot, type Plugin } from "vite";
 import react from "@vitejs/plugin-react-swc";
+import { minify } from "@swc/core";
 import { fileURLToPath } from "node:url";
 import { viteStaticCopy } from "vite-plugin-static-copy";
 import { visualizer } from "rollup-plugin-visualizer";
@@ -245,6 +246,22 @@ export default defineConfig(({ command, mode }) => ({
   // dev 使用默认根路径，build 使用相对路径
   base: command === 'serve' ? '/' : './',
   plugins: [
+    mode === 'production' && {
+      name: 'desktop-swc-minify',
+      apply: 'build',
+      enforce: 'post',
+      async renderChunk(code, _chunk, output) {
+        const result = await minify(code, {
+          module: true,
+          ecma: 2022,
+          compress: { passes: 2 },
+          mangle: true,
+          format: { comments: 'some' },
+          sourceMap: Boolean(output.sourcemap),
+        });
+        return { code: result.code, map: result.map ?? null };
+      },
+    },
     // 生产构建排除 mcp-debug 模块（4,573 行调试代码），替换为空实现
     mode === 'production' && {
       name: 'exclude-mcp-debug',
@@ -472,6 +489,9 @@ export default defineConfig(({ command, mode }) => ({
     // Bundle 体积门禁会在构建后自行以 gzip(level 9) 统计产物，
     // 无需让 Vite 重复计算压缩体积。
     reportCompressedSize: false,
+    // 生产 JS 用 SWC 直接压缩 Rollup 分块，CSS 仍用 esbuild。
+    minify: mode === 'production' ? false : 'esbuild',
+    cssMinify: 'esbuild',
     // 仅在发布流水线明确准备上传时生成 hidden source map。
     // 上传脚本成功后会删除 .map，避免源码随 Tauri 安装包分发。
     sourcemap:

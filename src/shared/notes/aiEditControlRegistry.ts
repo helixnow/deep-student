@@ -12,6 +12,8 @@
  */
 
 export interface NoteAIEditControlHandle {
+  /** Action-card undo must identify the original suggestion, including after acceptance. */
+  undoSuggestion?: (requestId: string) => Promise<boolean>;
   /** 当前是否有待确认建议 */
   hasPendingSuggestion(): boolean;
   /** 撤回待确认建议（= reject；无 pending 时 no-op） */

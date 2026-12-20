@@ -1,3 +1,5 @@
+import './local-fs-fixture.ts';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +10,7 @@ import {
   DSBK_V2_HEADER_LEN,
   createBackupCrypto,
 } from '../../../platform/secrets/backup-crypto.ts';
-import { dsbkHeaderError, versionIdIsValid } from '../src/repo_check.ts';
+import { dsbkHeaderError, runRepoCheck, versionIdIsValid } from '../src/repo_check.ts';
 import { MemoryStorage } from './memory_storage.ts';
 
 const backup = createBackupCrypto();
@@ -38,6 +40,51 @@ function v2Header(chunk = 1024 * 1024): Buffer {
 }
 
 describe('repo_check.rs', () => {
+  it.each(['staged', 'legacy', 'active', 'missing', 'conflict', 'corrupt', 'case', 'truncated'])(
+    'only offers recovery for a verified, existing and unlisted copy (%s)', async scenario => {
+      let mode: string | undefined;
+      const storage = new class extends MemoryStorage {
+        override async checkConnection(value?: 'read-only') { mode = value; }
+        override async listOutcome(prefix: string) {
+          return { files: await this.list(prefix), truncated: scenario === 'truncated' && prefix === 'backups/' };
+        }
+      }();
+      const content = Buffer.from('PK archive bytes');
+      const digest = createHash('sha256').update(content).digest('hex');
+      const updatedAt = '2025-02-03T12:00:00Z';
+      const index = (checksum: string) => Buffer.from(JSON.stringify({
+        version: 1, latest: 'OLD', updatedAt, versions: [{
+          id: 'OLD', size: content.length, deviceId: 'prior', timestamp: updatedAt, checksum,
+        }],
+      }));
+      const objectKey = 'backups/OLD.zip';
+      if (scenario !== 'missing') {
+        await storage.put(scenario === 'case' ? objectKey.toLowerCase() : objectKey, content);
+      }
+      if (scenario === 'legacy') {
+        await storage.put('manifest.json', Buffer.from(JSON.stringify({ version: 1, updatedAt, versions: [] })));
+        await storage.put('manifest.json.bak', index(digest));
+      } else {
+        await storage.put('manifests/prior.json.tmp-a', index(scenario === 'corrupt' ? '0'.repeat(64) : digest));
+        if (scenario === 'active') await storage.put('manifests/prior.json', index(digest));
+        if (scenario === 'conflict') await storage.put('manifests/prior.json.tmp-b', index('1'.repeat(64)));
+        if (scenario === 'staged') await storage.put('manifests/prior.json.tmp-b', index(digest));
+      }
+      const before = storage.putLog.slice();
+      const report = await runRepoCheck(storage);
+      expect(mode).toBe('read-only');
+      expect(storage.putLog).toEqual(before);
+      expect(storage.deleted).toEqual([]);
+      expect(report.orphanObjects).toBe(0);
+      const offered = report.problems.filter(p => p.kind === 'unlistedBackup');
+      if (scenario === 'staged' || scenario === 'legacy') {
+        expect(offered).toMatchObject([{ objectKey, versionId: 'OLD' }]);
+      } else {
+        expect(offered).toEqual([]);
+      }
+    },
+  );
+
   it('version_id_whitelist_matches_sync_manager_rules', () => {
     expect(versionIdIsValid('20260824-063000-123-abc123-deadbeef')).toBe(true);
     expect(versionIdIsValid('')).toBe(false);

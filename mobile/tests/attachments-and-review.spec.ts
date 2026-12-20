@@ -1,8 +1,10 @@
 /** End-to-end coverage for local attachments, exam images, note archives and imported Anki media in a fresh mobile profile. */
 import { expect, test, type Page } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import JSZip from 'jszip';
-import type { DstuNode } from '../../contracts/ipc/generated/_shared.ts';
+import type { AnkiCard, DstuNode } from '../../contracts/ipc/generated/_shared.ts';
 import type { AutoStageContextAttachmentsResult } from '../../contracts/ipc/generated/L04-chat-session.ts';
 import type { NoteItem, NotesExportCommandResponse, NotesImportCommandResponse } from '../../contracts/ipc/generated/L10-notes.ts';
 import type { VfsAttachmentContentResult, VfsUploadAttachmentResult } from '../../contracts/ipc/generated/L13-vfs-api.ts';
@@ -152,6 +154,77 @@ async function makeDeck(): Promise<Buffer> {
     db.close();
   }
 }
+
+test('official Anki 26.11 deck survives mobile export and a reverse-card review across Worker restarts', async ({ page }, testInfo) => {
+  // Use the shell's download fallback instead of opening an OS save picker in CI.
+  await page.addInitScript(() => Object.defineProperty(window, 'showSaveFilePicker', { value: undefined }));
+  await boot(page);
+  const sample = fileURLToPath(new URL('../../host/plugins/anki/tests/fixtures/official-26.11.apkg', import.meta.url));
+  const chooser = page.waitForEvent('filechooser');
+  const picking = page.evaluate(async () => {
+    const { invoke } = await globalThis.__dstuMobile!;
+    const path = await invoke<string>('plugin:dialog|open', { options: { multiple: false } });
+    return invoke<ApkgImportResult>('import_apkg_to_library', { path });
+  });
+  await (await chooser).setFiles(sample);
+  const imported = await picking;
+  expect(imported).toMatchObject({
+    importedCards: 5, mediaImported: 2, mediaSkipped: 0,
+    reviewEnqueue: { enqueued: 5, withHistory: 1, suspended: 0 },
+  });
+
+  const exportDeck = async (name: string) => {
+    const exporting = page.evaluate(async ({ name, importDocumentId }) => {
+      const { invoke } = await globalThis.__dstuMobile!;
+      const { items: cards } = await invoke<{ items: AnkiCard[] }>('list_anki_library_cards', {
+        request: { page: 1, pageSize: 20, importDocumentId },
+      });
+      const outputPath = await invoke<string>('plugin:dialog|save', { options: { defaultPath: name } });
+      const { path } = await invoke<{ path: string }>('export_multi_template_apkg', {
+        cards, deckName: 'DS互通', outputPath,
+      });
+      return invoke<{ method: string }>('mobile_export_picked_document', { path });
+    }, { name, importDocumentId: imported.documentId });
+    const [download, result] = await Promise.all([page.waitForEvent('download'), exporting]);
+    expect(result.method).toBe('download');
+    expect(download.suggestedFilename()).toBe(name);
+    const output = testInfo.outputPath(name);
+    await download.saveAs(output);
+    const archive = await JSZip.loadAsync(await readFile(output));
+    const media = JSON.parse(await archive.file('media')!.async('string')) as Record<string, string>;
+    expect(Object.values(media).sort()).toEqual(['光反应.wav', '呼吸 光.png']);
+    const db = new Database(await archive.file('collection.anki2')!.async('nodebuffer'));
+    try {
+      // Otherwise Anki applies its legacy three-button conversion to learning reviews.
+      expect(JSON.parse(db.prepare('SELECT conf FROM col').pluck().get() as string)).toMatchObject({ schedVer: 2 });
+      expect(db.prepare('SELECT count(*) FROM notes').pluck().get()).toBe(3);
+      expect(db.prepare('SELECT count(*) FROM cards').pluck().get()).toBe(5);
+      expect(db.prepare('SELECT ivl, factor, reps, lapses FROM cards WHERE reps=8').get())
+        .toEqual({ ivl: 11, factor: 2410, reps: 8, lapses: 2 });
+      return db.prepare(`SELECT n.flds, c.ord, c.reps, r.ease, r.time FROM revlog r
+        JOIN cards c ON c.id=r.cid JOIN notes n ON n.id=c.nid`).all();
+    } finally {
+      db.close();
+    }
+  };
+
+  await reboot(page);
+  expect(await exportDeck('before.apkg')).toEqual([]);
+  const rating = await page.evaluate(async () => {
+    const { invoke } = await globalThis.__dstuMobile!;
+    const due = await invoke<FsrsDueCard[]>('fsrs_get_due', { limit: 10 });
+    const reverse = due.find(c => c.front === '三碳化合物' && c.back === 'C3');
+    if (!reverse) throw new Error('Missing reverse card in study queue');
+    return invoke<FsrsRateResult>('fsrs_rate', { cardStateId: reverse.id, rating: 3, durationMs: 1350 });
+  });
+  await reboot(page);
+  const last = await page.evaluate(async () =>
+    (await globalThis.__dstuMobile!).invoke<FsrsUndoableReview>('fsrs_get_last_undoable_review', {}));
+  expect(last).toMatchObject({ reviewLogId: rating.logId, cardStateId: rating.cardState.id, rating: 3 });
+  expect(await exportDeck('reviewed.apkg')).toEqual([
+    { flds: 'C3\u001f三碳化合物', ord: 1, reps: 1, ease: 3, time: 1350 },
+  ]);
+});
 
 test('a picked APKG preserves its history and media without duplicating cards on reimport', async ({ page }) => {
   await boot(page);

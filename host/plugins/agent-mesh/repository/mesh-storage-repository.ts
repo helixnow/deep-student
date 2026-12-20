@@ -388,6 +388,17 @@ export class MeshStorageRepository {
     return rows.map(rowToThread);
   }
 
+  // A late completion on an older thread must not select it again after a reset or rebind.
+  findLatestThreadForRoster(chatSessionId: string, rosterName: string): MeshThreadRecord | null {
+    const row = this.db.get(
+      `SELECT * FROM mesh_threads
+       WHERE chat_session_id = ? AND roster_name = ?
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      [chatSessionId, rosterName],
+    );
+    return row ? rowToThread(row) : null;
+  }
+
   findLatestThreadForAgent(chatSessionId: string, agentOrRoster: string): MeshThreadRecord | null {
     const row = this.db.get(
       `SELECT * FROM mesh_threads

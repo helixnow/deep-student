@@ -4,7 +4,7 @@
  * 每个用例都经 `host.invoke` 或已发布的备份服务执行，不复制命令实现。
  */
 import {
-  existsSync, mkdirSync, readFileSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import JSZip from 'jszip';
@@ -389,6 +389,7 @@ it('B03 cancelling a queued run_backup settles within the 200ms polling window',
 
 it('B04 includeAssets=true fails the job when the produced archive is not slot-restorable', async () => {
   const { host } = await setupRealHost();
+  const before = await host.invoke('data_governance_get_backup_list', {});
   const started = await host.invoke('data_governance_run_backup', {
     includeAssets: true, assetTypes: ['images'],
   }) as { job_id: string };
@@ -396,6 +397,7 @@ it('B04 includeAssets=true fails the job when the produced archive is not slot-r
   expect(job.status).toBe('failed');
   expect(String(job.error ?? job.message ?? '')).toContain('备份失败');
   expect(String(job.error ?? job.message ?? '')).toContain('备份不是可替换数据槽的完整快照');
+  expect(await host.invoke('data_governance_get_backup_list', {})).toEqual(before);
 });
 
 it('B04 unknown-only assetTypes fall back to the default catalog instead of an empty selection', async () => {
@@ -514,6 +516,33 @@ function captureLogs(host: TestHost): string[] {
   return logs;
 }
 
+it('never writes a local manual recovery point into a redirected directory', async () => {
+  const { host, root } = await setupRealHost();
+  const redirected = join(host.app.dataDir, 'external');
+  mkdirSync(redirected);
+  mkdirSync(join(host.app.dataDir, 'recovery'), { recursive: true });
+  symlinkSync(redirected, root, 'dir');
+  const started = await host.invoke<{ job_id: string }>('data_governance_run_backup', { includeAssets: true });
+  const job = await waitForJob(host, started.job_id);
+  expect(job.status).toBe('failed');
+  expect(job.message).toContain('本机恢复点目录已重定向');
+  expect(readdirSync(redirected)).toEqual([]);
+});
+
+it('manual import cannot assume the reserved name of a future automatic retention candidate', async () => {
+  const { host, root } = await setupRealHost();
+  const zipPath = join(host.app.dataDir, 'manual.zip');
+  const archive = new JSZip();
+  archive.file('manifest.json', JSON.stringify(partialManifest('manual', { files: {} })));
+  writeFileSync(zipPath, await archive.generateAsync({ type: 'nodebuffer' }));
+  const backupId = '20261219_000000_1234abcd_001_auto';
+  const started = await host.invoke<{ job_id: string }>('data_governance_import_zip', { zipPath, backupId });
+  const job = await waitForJob(host, started.job_id);
+  expect(job.status).toBe('failed');
+  expect(job.message).toContain('此名称为自动备份保留');
+  expect(existsSync(join(root, backupId))).toBe(false);
+});
+
 // Rust commands_zip.rs:436-453：未知层级逐项warn并忽略；合法层级继续，全部非法则保原拒绝。
 it.for(['mixed', 'all-invalid'] as const)('X6-LP-0080 tiered ZIP export warns about unknown tiers (%s)', async (scenario, { signal }) => {
   const { host } = await setupStorageServiceHost();
@@ -565,13 +594,33 @@ it('X6-LP-0081 ZIP import logs initial and resumed failures through the real com
   const retried = await waitForJob(host, resumed.job_id, signal);
   expect(retried.status).toBe('failed');
   expect(retried.result).toMatchObject({ success: false, error: `ZIP 导入失败: ${diagnostic}` });
-  expect(readFileSync(join(target, 'manifest.json'), 'utf8')).toBe('{}');
+  // A retry can retain its checkpoint, but failed imports cannot appear in the published list.
+  expect(existsSync(target)).toBe(false);
+  expect(readFileSync(join(root, '.importing', started.job_id, 'manifest.json'), 'utf8')).toBe('{}');
   const guard = host.ctx.backup.tryAcquireOperation('backup');
   guard.release();
   expect(logs.filter(line => line.startsWith('error [data_governance] ZIP 导入'))).toEqual([
     `error [data_governance] ZIP 导入任务失败: ${diagnostic}`,
     `error [data_governance] ZIP 导入失败: ${diagnostic}`,
   ]);
+});
+
+it('a failed ZIP retry cannot overwrite another import that has since claimed the same backup ID', async ({ signal }) => {
+  const { host, root } = await setupStorageServiceHost();
+  const zipPath = join(host.app.dataDir, 'failed-then-reused.zip');
+  const archive = new JSZip();
+  archive.file('manifest.json', '{}');
+  writeFileSync(zipPath, await archive.generateAsync({ type: 'nodebuffer' }));
+  const backupId = 'reused-id';
+  const job = await host.invoke<{ job_id: string }>('data_governance_import_zip', { zipPath, backupId });
+  expect((await waitForJob(host, job.job_id, signal)).status).toBe('failed');
+  const target = join(root, backupId);
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, 'manifest.json'), 'preserve-this-new-backup');
+  const retry = await host.invoke<{ job_id: string }>('data_governance_resume_backup_job', { jobId: job.job_id });
+  const result = await waitForJob(host, retry.job_id, signal);
+  expect(result).toMatchObject({ status: 'failed', message: '备份已存在: reused-id' });
+  expect(readFileSync(join(target, 'manifest.json'), 'utf8')).toBe('preserve-this-new-backup');
 });
 
 // Rust commands_backup.rs:2254 请求 info 在取消结果日志之前。
@@ -711,3 +760,28 @@ it.each(['oversized-master-key', 'secure-subdirectory'] as const)(
     expect(() => storage.database('vfs')).not.toThrow();
   },
 );
+
+it('only accepts one resume while the failed ZIP import waits for the operation lock', async ({ signal }) => {
+  const { host } = await setupStorageServiceHost();
+  const zipPath = join(host.app.dataDir, 'invalid.zip');
+  const archive = new JSZip().file('manifest.json', '{}');
+  writeFileSync(zipPath, await archive.generateAsync({ type: 'nodebuffer' }));
+  const { job_id: jobId } = await host.invoke<{ job_id: string }>('data_governance_import_zip', { zipPath });
+  expect(await waitForJob(host, jobId, signal)).toMatchObject({ status: 'failed', resumable: true });
+  expect(await host.invoke('data_governance_cancel_backup', { jobId })).toBe(false);
+
+  const guard = host.ctx.backup.tryAcquireOperation('backup');
+  try {
+    const resume = () => host.invoke('data_governance_resume_backup_job', { jobId });
+    const attempts = await Promise.allSettled([resume(), resume()]);
+    expect(attempts.filter(x => x.status === 'fulfilled')).toHaveLength(1);
+    expect(attempts.filter(x => x.status === 'rejected')).toEqual([
+      { status: 'rejected', reason: '该任务已恢复或结束，请勿重复恢复' },
+    ]);
+    expect(await host.invoke('data_governance_list_resumable_jobs')).toEqual([]);
+  } finally {
+    guard.release();
+  }
+  expect(await waitForJob(host, jobId, signal)).toMatchObject({ status: 'failed', resumable: true });
+  expect(await host.invoke('data_governance_list_resumable_jobs')).toMatchObject([{ job_id: jobId }]);
+});

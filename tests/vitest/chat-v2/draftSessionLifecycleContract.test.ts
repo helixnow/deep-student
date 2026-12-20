@@ -42,9 +42,11 @@ describe('hidden draft session lifecycle contract', () => {
   });
 
   it('promotes the hidden draft when the first message appears', () => {
-    expect(chatPageSource).toContain('promoteHiddenDraftSession');
-    expect(chatPageSource).toContain('clearHiddenDraftSessionMetadata');
-    expect(chatPageSource).toContain('clearHiddenDraftSessionId');
+    expect(chatPageSource).toContain('promoteHiddenDraftSession(currentSessionId, initialState.sessionMetadata)');
+    expect(chatPageSource).toContain('promoteHiddenDraftSession(currentSessionId, state.sessionMetadata)');
+    expect(lifecycleSource).toContain('const promoteHiddenDraftSession = useCallback');
+    expect(lifecycleSource).toContain('clearHiddenDraftSessionMetadata(metadata)');
+    expect(lifecycleSource).toContain('clearHiddenDraftSessionId(draftScope, sessionId)');
   });
 
   it('hides hidden draft sessions from backend list and count queries', () => {

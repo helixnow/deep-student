@@ -304,8 +304,12 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
       </AppMenuTrigger>
       <AppMenuContent
         align="end"
-        width={compactMobile ? 168 : 188}
-        className={compactMobile ? '[&_.app-menu-item]:text-xs [&_.app-menu-item]:min-h-10 [&_.app-menu-item-icon_svg]:h-3.5 [&_.app-menu-item-icon_svg]:w-3.5' : undefined}
+        width="max-content"
+        style={{
+          minWidth: compactMobile ? 'min(168px, calc(100vw - 16px))' : 'min(188px, calc(100vw - 16px))',
+          maxWidth: 'min(280px, calc(100vw - 16px))',
+        }}
+        className={compactMobile ? '[&_.app-menu-item]:text-xs [&_.app-menu-item]:!min-h-[var(--touch-target-size)] [&_.app-menu-item-icon_svg]:h-3.5 [&_.app-menu-item-icon_svg]:w-3.5' : undefined}
       >
         {compactMobile && isUser && onEdit && (
           <AppMenuItem onClick={onEdit} disabled={!canEdit} icon={<PencilSimple size={16} />}>
@@ -373,7 +377,9 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
                 </SlotEntryScope>
               ) : undefined}
             >
-              {entry.value.label}
+              {entry.origin === 'builtin'
+                ? t(`messageItem.contributedActions.${entry.owner}.${entry.id}`, { defaultValue: entry.value.label })
+                : entry.value.label}
             </AppMenuItem>
           );
         })}

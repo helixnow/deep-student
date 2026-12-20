@@ -4,10 +4,10 @@
  * 只由桌面入口 `host/plugins/sync/index.ts` 注入；移动端入口（`mobile.ts`）不导入本文件。
  */
 import {
-  closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync,
+  closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync,
   realpathSync, statSync, writeSync,
 } from 'node:fs';
-import { mkdir, mkdtemp, open, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, open, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import type { LocalAsyncHandle, LocalBigStats, LocalPath, LocalRuntime, LocalStats } from './local-runtime.ts';
 
@@ -21,7 +21,8 @@ export const nodeLocalRuntime: LocalRuntime = {
   readdirSyncRaw: (path: LocalPath) => readdirSync(path as never, { encoding: 'buffer' }),
   mkdirSync: (path, options) => mkdirSync(path, options),
   rmSync: (path, options) => rmSync(path, options),
-  copyFileSync: (from, to) => copyFileSync(from, to),
+  copyFileSync: (from, to) => copyFileSync(from, to, constants.COPYFILE_EXCL),
+  copyFileDurably: (from, to) => copyFile(from, to, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE),
   readFileSync: (path) => readFileSync(path),
   openSync: (path, flags) => openSync(path, flags as 'w'),
   writeSync: (fd, buffer, offset, length) => writeSync(fd, buffer, offset, length),
@@ -34,6 +35,7 @@ export const nodeLocalRuntime: LocalRuntime = {
   mkdir: (path, options) => mkdir(path, options),
   stat: async (path) => stat(path),
   statBig: async (path) => stat(path, { bigint: true }) as unknown as LocalBigStats,
+  setModifiedTime: (path, epochNanos) => utimes(path, new Date(), Number(epochNanos / 1_000n) / 1_000_000),
   rename: (from, to) => rename(from, to),
   rm: (path, options) => rm(path, options),
   writeFile: (path, data) => writeFile(path, data),

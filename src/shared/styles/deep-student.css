@@ -384,11 +384,7 @@ html.is-android .android-safe-top {
   display: inline-flex;
   align-items: center;
   gap: var(--shell-window-control-gap);
-  padding: 2px;
-  border-radius: calc(var(--shell-window-control-radius) + 2px);
-  border: 1px solid var(--shell-control-border);
-  background: var(--shell-control-surface);
-  box-shadow: var(--shell-shadow-active);
+  padding-inline: 3px;
 }
 
 [data-shell-window-button] {

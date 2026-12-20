@@ -15,6 +15,7 @@
 
 import React, { useState, useMemo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
+import { formatChatAnkiError } from '../../utils/chatAnkiError';
 import { cn } from '@/utils/cn';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { DsButton } from '@/components/ui/DsButton';
@@ -392,7 +393,6 @@ const McpToolBlockComponent: React.FC<BlockComponentProps> = React.memo(({
   store, // 🔧 P1-24: 接收 store 用于重试
 }) => {
   const { t } = useTranslation('chatV2');
-  const [inputCollapsed, setInputCollapsed] = useState(true);
   const toolResultEntries = useOptionalSlot('chat.toolResults');
 
   // 从 block 中提取数据（通过 updateBlock 设置到 block 的直接字段上）
@@ -446,16 +446,6 @@ const McpToolBlockComponent: React.FC<BlockComponentProps> = React.memo(({
       console.warn('[McpToolBlock] retryMessage not available in store');
     }
   }, [store, block.messageId]);
-
-  // 根据状态展开/折叠输入
-  React.useEffect(() => {
-    // 执行中或错误时自动展开输入
-    if (block.status === 'running' || block.status === 'error') {
-      setInputCollapsed(false);
-    } else if (block.status === 'success') {
-      setInputCollapsed(true);
-    }
-  }, [block.status]);
 
   const templateDebugSignatureRef = React.useRef<string>('');
   React.useEffect(() => {
@@ -527,10 +517,7 @@ const McpToolBlockComponent: React.FC<BlockComponentProps> = React.memo(({
       {/* 输入参数 */}
       {Object.keys(toolInput).length > 0 && !(ToolResultView && toolResult.placement === 'output' && toolName.replace(/^builtin[-:]/, '') === 'dstu_plugin_propose_install') && (
         <div className="px-3 py-2 border-b border-border/20">
-          <ToolInputView
-            input={toolInput}
-            collapsed={inputCollapsed}
-          />
+          <ToolInputView key={block.id} input={toolInput} />
         </div>
       )}
 
@@ -559,7 +546,7 @@ const McpToolBlockComponent: React.FC<BlockComponentProps> = React.memo(({
       {/* 错误展示 */}
       {block.status === 'error' && (
         <ToolError
-          error={block.error || t('blocks.mcpTool.unknownError')}
+          error={block.error ? formatChatAnkiError(block.error, key => t(key)) : t('blocks.mcpTool.unknownError')}
           onRetry={handleRetry}
           retryDisabledReason={retryState.canRetry ? undefined : retryState.reason}
         />

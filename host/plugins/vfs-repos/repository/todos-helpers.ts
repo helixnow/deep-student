@@ -292,3 +292,33 @@ export function shiftReminder(reminder: string, oldDue: LocalDate, newDue: Local
   if (shifted === null) return null;
   return `${formatDate(shifted)}T${pad2(hour)}:${pad2(minute)}`;
 }
+
+
+/** 日期和时间都是本地日历字段，按墙钟分钟换算以免跨夏令时改变偏移。 */
+export function rescheduledReminder(
+  current: { dueDate?: string; dueTime?: string; reminder?: string },
+  dueDate: string | null, dueTime: string | null,
+): string | null {
+  if (!current.reminder || !current.dueDate) return current.reminder ?? null;
+  // 旧数据不记录来源。仅随动与详情快捷方式一致的准点、提前15分和提前1小时。
+  const due = Date.parse(current.dueDate + 'T' + (current.dueTime || '09:00') + ':00Z');
+  const offset = (due - Date.parse(current.reminder + 'Z')) / 60_000;
+  if (offset !== 0 && offset !== 15 && offset !== 60) return current.reminder;
+  if (!dueDate) return null;
+  const next = Date.parse(dueDate + 'T' + (dueTime || '09:00') + ':00Z');
+  if (!Number.isFinite(next)) return current.reminder;
+  return new Date(next - offset * 60_000).toISOString().slice(0, 16);
+}
+
+/** 后继关系属于这条任务，不能由复制/导入的规则指向另一条任务。 */
+export function publicRepeatJson(json: string | null): string | null {
+  if (!json) return null;
+  try {
+    const rule = JSON.parse(json);
+    if (!isRecord(rule) || !Object.hasOwn(rule, '_next')) return json;
+    delete rule._next;
+    return JSON.stringify(rule);
+  } catch {
+    return json; // 交给原有规则校验处理
+  }
+}

@@ -589,6 +589,8 @@ export async function validateAndCleanupContextRefs(
 
     if (typeof storeState?.removeContextRef === 'function') {
       for (const invalidRef of result.invalidRefs) {
+        // A replacement with the same resourceId may have landed during validation.
+        if (Array.isArray(storeState.pendingContextRefs) && !storeState.pendingContextRefs.includes(invalidRef)) continue;
         (storeState.removeContextRef as (id: string) => void)(invalidRef.resourceId);
         console.log(
           LOG_PREFIX,

@@ -38,6 +38,12 @@ function parseFormat(data: DbJson): NoteFormat {
   return { note_id: noteId, content_format: contentFormat, format_version: formatVersion,
     serializer_version: serializer, baseline_version_id: typeof data.baseline_version_id === 'string' ? data.baseline_version_id : null };
 }
+function validateBodyFormat(notes: NotesService, format: NoteFormat, content: string): void {
+  const detected = detectFormat(notes, format.note_id, content);
+  const detectedCapabilities = wrap(() => notes.format.requiredCapabilities(detected));
+  const capabilities = wrap(() => notes.format.requiredCapabilities(format));
+  if (detected.content_format !== format.content_format || (detectedCapabilities.length > 0 && capabilities.length === 0)) databaseError('Note format/body capability mismatch');
+}
 function validateBatchFormatsImpl(notes: NotesService, changes: readonly EngineChange[]): void {
   for (const change of changes) {
     if (change.table_name !== 'note_document_formats' || change.operation === 'Delete') continue;
@@ -48,12 +54,7 @@ function validateBatchFormatsImpl(notes: NotesService, changes: readonly EngineC
     const resourceId = note != null && isJsonObject(note) ? note.resource_id : null;
     const body = typeof resourceId === 'string' ? changes.find(item => item.table_name === 'resources' && item.record_id === resourceId)?.data : null;
     const content = body != null && isJsonObject(body) ? body.data : null;
-    if (typeof content === 'string') {
-      const detected = detectFormat(notes, format.note_id, content);
-      const detectedCapabilities = wrap(() => notes.format.requiredCapabilities(detected));
-      const capabilities = wrap(() => notes.format.requiredCapabilities(format));
-      if (detected.content_format !== format.content_format || (detectedCapabilities.length > 0 && capabilities.length === 0)) databaseError('Note format/body capability mismatch');
-    }
+    if (typeof content === 'string') validateBodyFormat(notes, format, content);
   }
 }
 function validateIncomingImpl(notes: NotesService, reader: NoteHistoryReader, db: SqlExecutor, table: string, id: string, data: DbJson): void {
@@ -90,6 +91,19 @@ export function createNoteHistoryHooks(
   };
   return {
     validateBatchFormats: (_db, changes) => validateBatchFormatsImpl(resolve(), changes),
+    validateBodyFormat: (id, body, data) => {
+      const service = resolve();
+      const format = parseFormat(data);
+      if (format.note_id !== id) databaseError('Note format identity mismatch');
+      ensureSupported(service, format);
+      validateBodyFormat(service, format, body);
+    },
+    matchesInferredFormat: (id, body, data) => {
+      const inferred = detectFormat(resolve(), id, body);
+      return isJsonObject(data) && data.note_id === id && data.content_format === inferred.content_format
+        && data.format_version === inferred.format_version && data.serializer_version === inferred.serializer_version
+        && data.baseline_version_id == null;
+    },
     validateIncoming: (db, table, id, data) => {
       // note_history.rs:371-373 gates the entire feature before consulting owners.
       if (!tableHasColumn(db, 'note_document_revisions', 'version_id')) return;

@@ -1604,6 +1604,9 @@ export interface Commands {
     args: {
       folderId: string;
       newParentId?: string | null;
+      expectedLocation?: {
+        folderId: string | null;
+      } | null;
     };
     result: null;
     error: string;
@@ -1614,6 +1617,9 @@ export interface Commands {
       itemType: string;
       itemId: string;
       newFolderId?: string | null;
+      expectedLocation?: {
+        folderId: string | null;
+      } | null;
     };
     result: null;
     error: string;
@@ -1632,6 +1638,7 @@ export interface Commands {
     args: {
       folderId: string;
       title: string;
+      expectedName?: string;
     };
     result: null;
     error: string;
@@ -1813,6 +1820,7 @@ export interface Commands {
     args: {
       path: string;
       newName: string;
+      expectedName?: string;
     };
     result: Shared.DstuNode;
     error: string;
@@ -1904,6 +1912,7 @@ export interface Commands {
       content: string;
       resourceType: string;
       expectedUpdatedAtMs?: number | null;
+      appendToNote?: boolean | null;
       lease?: Shared.NoteLeaseAuth | null;
     };
     result: Shared.DstuNode;
@@ -2594,6 +2603,7 @@ export interface Commands {
     args: {
       attachmentId: string;
       maxBytes?: number | null;
+      expectedImageHash?: string | null;
     };
     result: VfsAttachmentContentResult;
     error: string;

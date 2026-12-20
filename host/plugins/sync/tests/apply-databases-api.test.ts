@@ -55,7 +55,10 @@ it.each(['missing', 'unknown', 'ambiguous'] as const)('unpersistable target %s r
   const f = await fixture();
   const invalid = { ...f.change, record_id: 'bad', database_name: kind === 'missing' ? 'chat_v2' : kind === 'unknown' ? 'unknown-db' : null,
     table_name: kind === 'ambiguous' ? 'resources' : 'chat_v2_sessions' };
-  await expect(f.host.ctx.sync.applyDownloadedChangesToDatabases([f.change, invalid], 'UseCloud')).rejects.toThrow('部分数据库应用变更失败');
+  const applying = f.host.ctx.sync.applyDownloadedChangesToDatabases([f.change, invalid], 'UseCloud');
+  await expect(applying).rejects.toThrow('部分数据库应用变更失败');
+  await expect(applying).rejects.toThrow('已成功 1 条，失败 1 条');
+  await expect(applying).rejects.not.toThrow('请重试同步以修复');
   expect(f.db.pluck("SELECT title FROM todo_items WHERE id='a'")).toBe('remote');
   expect(existsSync(f.storage.pathOf('chat_v2'))).toBe(false);
   expect(f.ack).not.toHaveBeenCalled();

@@ -6,6 +6,7 @@ import { afterEach, expect, it } from 'vitest';
 import { createTestHost } from './host-fixture.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { createBackupCrypto } from '../../../platform/secrets/backup-crypto.ts';
+import { offerCloudTransfer } from '../../../platform/files/cloud-transfer.ts';
 import backup from '../../backup/index.ts';
 import provider from '../../sync-providers/index.ts';
 import workspace from '../../agent-workspace/index.ts';
@@ -17,11 +18,13 @@ afterEach(async () => { for (const clean of cleanups.splice(0)) await clean(); }
 
 // Test transport only: production WebDAV, backup permit/SSOT, F4 crypto and L20b
 // tombstone owner execute normally through the registered kernel commands.
-async function fixture(encryptionPassword?: string) {
+async function fixture(encryptionPassword?: string, unresolvedStage = false) {
+  const requests: string[] = [];
   const objects = new Map<string, Buffer>();
   const writes: string[] = [];
   const server = createServer(async (request, response) => {
     const path = decodeURI(new URL(request.url!, 'http://localhost').pathname);
+    requests.push(request.method + ' ' + path);
     if (request.method === 'MKCOL') { response.writeHead(201).end(); return; }
     if (request.method === 'PUT') {
       if (request.headers['if-none-match'] === '*' && objects.has(path)) { response.writeHead(412).end(); return; }
@@ -48,17 +51,56 @@ async function fixture(encryptionPassword?: string) {
   const root = mkdtempSync(join(tmpdir(), 'sync-tombstone-ipc-'));
   const storage = createStorageService({ baseDir: root, dataLocalDir: root });
   const config = { provider: 'webdav', webdav: { endpoint: `http://127.0.0.1:${address.port}/dav/`, username: 'user' }, root: 'cloud' };
+  const settings = new Map([['cloud_storage.config.safe_v1', JSON.stringify(config)]]);
   const host = await createTestHost({ app: { dataDir: root }, plugins: [backup, provider, workspace, sync], provide: {
     storage, backup: undefined, syncProvider: undefined,
-    settings: { get: () => JSON.stringify(config), listByPrefix: () => [] }, paths: { deviceId: async () => 'ipc-device' },
-    secrets: { backup: createBackupCrypto(), openStore: () => ({ getCloudCredentials: async () => ({ webdavPassword: 'password', encryptionPassword }) }) },
+    settings: { get: (key: string) => settings.get(key), save: (key: string, value: string) => settings.set(key, value),
+      listByPrefix: () => [] }, paths: { deviceId: async () => 'ipc-device', dataSpaceDeviceId: async () => 'ipc-device' },
+    secrets: { backup: createBackupCrypto(), openStore: () => ({
+      getStagedCloudCredentialsRecord: async () => unresolvedStage ? { generation: 3n, credentials: {} } : null,
+      cloudCredentialsActiveGeneration: async () => 2n,
+      getCloudCredentials: async () => ({ webdavPassword: 'password', encryptionPassword }),
+    }) },
   } });
   cleanups.push(async () => {
     await host.dispose(); storage.dispose(); rmSync(root, { recursive: true, force: true });
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   });
-  return { host, storage, objects, writes };
+  return { host, storage, objects, writes, requests };
 }
+
+it('does not read or publish when a legacy staged account cannot be resolved', async () => {
+  const { host, requests } = await fixture(undefined, true);
+  await expect(host.invoke('cloud_sync_list_versions', { config: {} })).rejects.toMatchObject({
+    error_type: 'Conflict', details: { code: 'E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE' },
+  });
+  await expect(host.invoke('data_governance_list_unsynced_items', { cloudConfig: {} }))
+    .rejects.toMatch(/E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE/);
+  expect(requests).toHaveLength(0);
+});
+
+it('rejects an upload sealed before a credential rotation and releases its temporary file before network access', async () => {
+  const { host, requests } = await fixture('second-archive-password');
+  const zipPath = join(host.app.dataDir, 'tmp', 'old-key.zip');
+  let released = false;
+  offerCloudTransfer(host.app.dataDir, zipPath, 'upload', async () => { released = true; }, 1n);
+  await expect(host.invoke('cloud_sync_upload', { config: {}, zipPath, recoveryKind: 'disaster_recovery' }))
+    .rejects.toMatchObject({ error_type: 'Conflict', details: { code: 'E_CLOUD_CONFIG_TARGET_CHANGED' } });
+  expect(requests).toHaveLength(0);
+  expect(released).toBe(true);
+});
+
+it('refuses a previous window’s target across version history and record sync before using saved credentials', async () => {
+  const { host, objects } = await fixture();
+  const config = { provider: 'webdav', root: 'other', webdav: { endpoint: 'http://127.0.0.1:1/', username: 'other', password: '' } };
+  await expect(host.invoke('cloud_sync_list_versions', { config })).rejects.toMatchObject({
+    error_type: 'Conflict', details: { code: 'E_CLOUD_CONFIG_TARGET_CHANGED' },
+  });
+  await expect(host.invoke('data_governance_list_unsynced_items', { cloudConfig: config }))
+    .rejects.toMatch(/E_CLOUD_CONFIG_TARGET_CHANGED/);
+  await expect(host.invoke('cloud_sync_list_versions', { config: {} })).resolves.toEqual([]);
+  expect(objects.size).toBe(0);
+});
 
 it('registered deletion commands use the real owner, share the backup permit, and roundtrip tombstone bytes', async () => {
   const { host, objects } = await fixture();
@@ -86,6 +128,18 @@ it('registered unsynced inspection consumes real tombstones and remains read-onl
     blobEntriesTotal: 0, assetEntriesTotal: 0, encryptionEnabled: false });
   expect(writes).toEqual([]);
   expect(report.generatedAt).toMatch(/Z$/);
+});
+
+it('rejects a manual blob release if a surviving local file references it, even with a stale count', async () => {
+  const { host, storage, objects } = await fixture();
+  const db = storage.database('vfs');
+  db.exec('CREATE TABLE blobs(hash TEXT PRIMARY KEY, ref_count INTEGER); CREATE TABLE files(id TEXT PRIMARY KEY, blob_hash TEXT);');
+  const hash = 'd'.repeat(64);
+  db.run('INSERT INTO blobs VALUES (?, 0)', [hash]);
+  db.run("INSERT INTO files VALUES ('file_live', ?)", [hash]);
+  await expect(host.invoke('data_governance_mark_blob_deleted', { cloudConfig: {}, hash }))
+    .rejects.toMatch(/仍在引用/);
+  expect([...objects.keys()].some(key => key.includes('tombstones/blobs/'))).toBe(false);
 });
 
 it('registered deletion and inspection roundtrip the real asynchronous DSBK tombstone codec', async () => {

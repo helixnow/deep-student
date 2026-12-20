@@ -12,10 +12,10 @@ import { formatBackupProgressMessage, resolveBackupLocale } from './progress-mes
 import type { Governance } from './governance.ts';
 import {
   backupInfo, createBackup, deleteBackup, findBackup, listBackups, verifyWithAssets,
-  type BackupContext,
+  type BackupContext, type BackupVerifyResult,
 } from './backup-manager.ts';
 import {
-  INCREMENTAL_BACKUP_REMOVED_MESSAGE, classifyRecoveryKind, validateForSlotRestore,
+  INCREMENTAL_BACKUP_REMOVED_MESSAGE, classifyRecoveryKind,
   type BackupManifest,
 } from './manifest.ts';
 import {
@@ -27,6 +27,7 @@ import { toRfc3339 } from '../../../platform/time/index.ts';
 import { ioMessage } from './io.ts';
 import type { BackupJobContext, BackupJobResultPayload, PersistedJob } from '../api.ts';
 import { DATABASE_IDS } from './migrations.ts';
+import { requestsAllAssetTypes } from './asset-catalog.ts';
 
 export interface BackupCommandsOptions {
   readonly ctx: Context;
@@ -61,7 +62,8 @@ export class BackupCommands {
     const root = backupDir(this.ctx.app.dataDir);
     if (!existsSync(root)) return [];
     try {
-      return listBackups(root, message => this.ctx.logger('backup').warn(message)).map(backupInfo);
+      return listBackups(root, message => this.ctx.logger('backup').warn(message))
+        .map(manifest => backupInfo(manifest, root, this.ctx.storage));
     } catch (e) {
       this.ctx.logger('backup').error(`[data_governance] 获取备份列表失败: ${ioMessage(e)}`);
       throw new Error(`获取备份列表失败: ${ioMessage(e)}`);
@@ -141,8 +143,8 @@ export class BackupCommands {
     if (!existsSync(root)) throw new Error(backupDirMissingError());
     const guard = await this.acquireVerifyGuard();
     try {
+      if (existsSync(join(root, id))) ensureExistingPathWithinBackupDir(join(root, id), root, userHomeDir(this.ctx));
       const manifest = findBackup(root, id, '备份不存在', message => this.ctx.logger('backup').warn(message));
-      ensureExistingPathWithinBackupDir(join(root, manifest.backup_id), root, userHomeDir(this.ctx));
       try {
         return this.buildVerifyResponse(manifest, await verifyWithAssets(this.ctx, root, manifest));
       } catch (e) {
@@ -155,17 +157,16 @@ export class BackupCommands {
     }
   }
 
-  private buildVerifyResponse(manifest: BackupManifest, result: { isValid: boolean; databaseErrors: string[]; assetErrors: { path: string; message: string }[] }): BackupVerifyResponse {
+  private buildVerifyResponse(manifest: BackupManifest, result: BackupVerifyResult): BackupVerifyResponse {
     const errors = [...result.databaseErrors];
-    const checksumMatch = result.databaseErrors.length === 0;
     for (const asset of result.assetErrors) errors.push(`资产校验失败 [${asset.path}]: ${asset.message}`);
-    const databasesVerified: DatabaseVerifyStatus[] = manifest.files
-      .flatMap(file => file.database_id == null ? [] : [{
-        id: file.database_id,
-        is_valid: result.isValid,
-        error: result.isValid ? null : '校验失败',
-      }]);
-    return { is_valid: result.isValid, checksum_match: checksumMatch, databases_verified: databasesVerified, errors };
+    const databasesVerified: DatabaseVerifyStatus[] = [];
+    for (const { database_id: id } of manifest.files) {
+      if (id == null) continue;
+      const error = result.databaseFailures ? result.databaseFailures.get(id) ?? null : result.isValid ? null : '校验失败';
+      databasesVerified.push({ id, is_valid: error === null, error });
+    }
+    return { is_valid: result.isValid, checksum_match: result.isValid, databases_verified: databasesVerified, errors };
   }
 
   async verifyBackupWithAssets(backupId: string): Promise<BackupVerifyWithAssetsResponse> {
@@ -180,22 +181,20 @@ export class BackupCommands {
     const guard = await this.acquireVerifyGuard();
     try {
       const warn = (message: string) => this.ctx.logger('backup').warn(message);
+      const checkedManifest = (dir: string) => {
+        const target = join(dir, id);
+        if (existsSync(target)) ensureExistingPathWithinBackupDir(target, dir, userHomeDir(this.ctx));
+        return listBackups(dir, warn).find(candidate => candidate.backup_id === id);
+      };
       let effectiveRoot = root;
-      let manifest = hasModernRoot
-        ? listBackups(root, warn).find(candidate => candidate.backup_id === id)
-        : undefined;
+      let manifest = hasModernRoot ? checkedManifest(root) : undefined;
       if (manifest === undefined && hasLegacyRoot) {
         effectiveRoot = legacyRoot;
-        manifest = listBackups(legacyRoot, warn).find(candidate => candidate.backup_id === id);
+        manifest = checkedManifest(legacyRoot);
       }
       if (manifest === undefined) {
         throw new Error(`备份不存在: ${id}`);
       }
-      ensureExistingPathWithinBackupDir(
-        join(effectiveRoot, manifest.backup_id),
-        effectiveRoot,
-        userHomeDir(this.ctx),
-      );
       const result = await verifyWithAssets(this.ctx, effectiveRoot, manifest);
       return {
         is_valid: result.isValid,
@@ -232,19 +231,14 @@ export class BackupCommands {
       const latest = manifests.reduce((best, candidate) => candidate.created_at > best.created_at ? candidate : best);
       const verifiedAt = toRfc3339();
       const start = performance.now();
-      let result: { isValid: boolean; databaseErrors: string[]; assetErrors: { path: string; message: string }[] };
+      let result: BackupVerifyResult;
       try {
         result = await verifyWithAssets(this.ctx, root, latest);
       } catch (e) {
         result = { isValid: false, databaseErrors: [ioMessage(e)], assetErrors: [] };
       }
       const durationMs = Math.trunc(performance.now() - start);
-      const errors = [...result.databaseErrors];
-      for (const asset of result.assetErrors) errors.push(`资产校验失败 [${asset.path}]: ${asset.message}`);
-      const databasesVerified: DatabaseVerifyStatus[] = latest.files
-        .flatMap(file => file.database_id == null ? [] : [{
-          id: file.database_id, is_valid: result.isValid, error: result.isValid ? null : '校验失败',
-        }]);
+      const { errors, databases_verified: databasesVerified } = this.buildVerifyResponse(latest, result);
       const autoVerifySize = latest.files.reduce((sum, file) => sum + file.size, 0) + (latest.assets?.total_size ?? 0);
       const log = withAuditDetails(newAuditLog({
         type: 'Backup', backup_type: 'Auto', file_count: latest.files.length, total_size: autoVerifySize,
@@ -277,7 +271,7 @@ export class BackupCommands {
       include_assets: includeAssets, asset_types: args.assetTypes ?? null,
     }), { createIfMissing: false });
     void this.executeBackup(job, backupType, args.baseVersion ?? null, includeAssets, args.assetTypes ?? null)
-      .catch(e => this.jobs.markFailure(job.job_id, `备份失败: ${ioMessage(e)}`));
+      .catch(e => job.fail(`备份失败: ${ioMessage(e)}`));
     const locale = resolveBackupLocale(this.ctx);
     return {
       job_id: job.job_id, kind: 'export', status: 'queued',
@@ -328,8 +322,7 @@ export class BackupCommands {
       job.markRunning('checkpoint', 10, formatBackupProgressMessage(locale, 'backup.checkpointing_databases'), 0, 4);
       if (job.isCancelled()) { cancelJob(formatBackupProgressMessage(locale, 'backup.cancelled')); return; }
 
-      const allAssetTypes = assetTypes === null || assetTypes.length === 0
-        || assetTypes.every(type => !defaultTypes().includes(type));
+      const allAssetTypes = requestsAllAssetTypes(assetTypes);
       // Rust commands_backup.rs:2003-2018：屏障覆盖整个 staging（数据库 + 资产），
       // 释放失败优先于备份结果错误。
       let barrier;
@@ -340,6 +333,7 @@ export class BackupCommands {
       try {
         manifest = await createBackup(this.context(), {
           includeAssets,
+          requireFull: includeAssets,
           assetTypes,
           ...(includeAssets && allAssetTypes ? { assetOptions: { max_file_size: Number.MAX_SAFE_INTEGER, max_total_size: Number.MAX_SAFE_INTEGER } } : {}),
           onProgress: (phase, message, processed, total) => job.markRunning(phase, phase === 'verify' ? 80 : 30, message, processed, total),
@@ -351,8 +345,6 @@ export class BackupCommands {
       if (releaseFailure !== null) { failJob(ioMessage(releaseFailure)); return; }
       if (backupFailure !== null) throw backupFailure;
       if (manifest === null) throw new Error('备份未生成清单');
-      // Rust commands_backup.rs:2040-2046：请求包含资产的备份必须满足可槽恢复契约。
-      if (includeAssets) validateForSlotRestore(manifest);
       if (job.isCancelled()) { cancelJob(formatBackupProgressMessage(locale, 'backup.cancelled')); return; }
       job.markRunning('verify', 80, formatBackupProgressMessage(locale, 'backup.verifying_ellipsis'), 3, 4);
 
@@ -431,7 +423,7 @@ export class BackupCommands {
     const includeAssets = params.include_assets === true;
     const assetTypes = Array.isArray(params.asset_types) ? params.asset_types.map(String) : null;
     void this.executeBackup(restored, backupType, baseVersion, includeAssets, assetTypes)
-      .catch(e => this.jobs.markFailure(restored.job_id, `备份失败: ${ioMessage(e)}`));
+      .catch(e => restored.fail(`备份失败: ${ioMessage(e)}`));
     const locale = resolveBackupLocale(this.ctx);
     return {
       job_id: restored.job_id, kind: 'export', status: 'queued',
@@ -451,7 +443,7 @@ export class BackupCommands {
       include_databases: args.includeDatabases ?? null, exclude_databases: args.excludeDatabases ?? null,
       include_assets: args.includeAssets ?? false, max_asset_size: args.maxAssetSize ?? null,
     }), { createIfMissing: false });
-    void this.executeTiered(job, args).catch(e => this.jobs.markFailure(job.job_id, `分层备份失败: ${ioMessage(e)}`));
+    void this.executeTiered(job, args).catch(e => job.fail(`分层备份失败: ${ioMessage(e)}`));
     const locale = resolveBackupLocale(this.ctx);
     return {
       job_id: job.job_id, kind: 'export', status: 'queued',
@@ -592,8 +584,4 @@ export class BackupCommands {
       guard.release();
     }
   }
-}
-
-function defaultTypes(): string[] {
-  return ['images', 'notes_assets', 'documents', 'vfs_blobs', 'subjects', 'workspaces', 'audio', 'videos', 'textbooks', 'pdf_ocr_sessions'];
 }

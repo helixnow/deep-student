@@ -7,10 +7,10 @@ import { createStorageService, type StorageServiceImpl } from '../../../platform
 import {
   archivePathRequiresExplicitTrust, classifyRecoveryKind, domainRestorePlan, loadManifest, markFull,
   newCoverageLedger, newManifest, parseManifest, persistentDomainRegistry, saveManifest,
-  sha256File, validateLegacyCandidateForUpgrade, type BackupManifest,
+  sha256File, updateCoverage, validateForSlotRestore, validateLegacyCandidateForUpgrade, type BackupManifest,
 } from '../src/manifest.ts';
 import { listBackups, resolveExistingBackupFile } from '../src/backup-manager.ts';
-import { createBackupHost, createDatabaseFile, hostBackupRoot, partialManifest, waitForJob, writeBackup } from './helpers.ts';
+import { createBackupHost, createDatabaseFile, fullManifest, hostBackupRoot, partialManifest, waitForJob, writeBackup } from './helpers.ts';
 
 function partial(): BackupManifest {
   return partialManifest('manifest-test', { files: { 'persistent/a.json': 'a' } });
@@ -211,4 +211,49 @@ it('new_coverage_ledger_contains_every_registered_domain', () => {
       status: 'excluded', paths: [], file_count: 0, total_size: 0,
     });
   }
+});
+
+it('does not offer a future schema as restorable or accept unknown key and coverage states', () => {
+  const manifest = fullManifest('future');
+  manifest.schema_versions.vfs = 29990101;
+  expect(classifyRecoveryKind(manifest).restorable).toBe(false);
+  manifest.schema_versions.vfs = 20260130;
+  expect(classifyRecoveryKind(manifest).restorable).toBe(true);
+  expect(() => validateForSlotRestore(parseManifest({ ...manifest, key_policy: 'future_policy' }))).toThrow('备份密钥策略');
+  const coverage = structuredClone(manifest.coverage!);
+  Object.assign(coverage.domains.audit!, { status: 'remote_only' });
+  expect(() => validateForSlotRestore(parseManifest({ ...manifest, coverage }))).toThrow('持久域覆盖状态');
+  expect(() => parseManifest({ ...manifest, files: [{ ...manifest.files[0], size: -1 }] })).toThrow('非负安全整数');
+});
+
+it('refuses a full backup whose assets overwrite one another or falsely report completeness', () => {
+  const manifest = fullManifest('duplicate');
+  manifest.assets = {
+    files: ['a', 'b'].map(id => ({
+      asset_type: 'documents', relative_path: `assets/documents/${id}`, original_path: 'documents/essay',
+      size: 10, checksum: id.repeat(64), is_directory: false,
+    })),
+    total_files: 2, total_size: 20, skipped_files: 0, skip_reasons: {}, incomplete_asset_types: [],
+    by_asset_type: {}, started_at: '', completed_at: '',
+  };
+  updateCoverage(manifest, 'asset-root:documents', 'complete', manifest.assets.files.map(file => file.relative_path));
+  expect(() => validateForSlotRestore(manifest)).toThrow('重复的恢复目标');
+  manifest.assets.files[0]!.original_path = 'documents/essay-v1';
+  expect(() => validateForSlotRestore(manifest)).not.toThrow();
+  manifest.assets.total_size = 0;
+  expect(() => validateForSlotRestore(manifest)).toThrow('资产统计');
+  manifest.assets.total_size = 20;
+  manifest.assets.skipped_files = 1;
+  expect(() => validateForSlotRestore(manifest)).toThrow('未备份的资产');
+});
+
+it('requires a separate quarantine record for agents even when their workspace tree is complete', () => {
+  const manifest = fullManifest('workspaces');
+  const path = 'assets/workspaces/agents/example.md';
+  manifest.files.push({ path, size: 10, sha256: 'a'.repeat(64) });
+  updateCoverage(manifest, 'asset-root:workspaces', 'complete', [path]);
+  expect(() => validateForSlotRestore(manifest)).toThrow('缺少工作区代理的隔离恢复记录');
+  updateCoverage(manifest, 'agents', 'complete', [path]);
+  expect(() => validateForSlotRestore(manifest)).not.toThrow();
+  expect(archivePathRequiresExplicitTrust('assets/workspaces/agents\\example.md')).toBe(true);
 });

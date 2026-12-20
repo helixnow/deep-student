@@ -20,6 +20,7 @@ import type { McpCachedDetailsState, McpPolicyModalState, McpPreviewState, McpTe
 import { renderMcpToolEditorModal } from './mcp-editor/McpToolEditorModal';
 import { renderMcpToolEditorEmbedded as renderMcpToolEditorEmbeddedPanel } from './mcp-editor/McpToolEditorEmbedded';
 import { renderMcpPolicyEditorEmbedded as renderMcpPolicyEditorEmbeddedPanel } from './mcp-editor/McpPolicyEditorEmbedded';
+import { useMcpWorkbenchDraft } from './mcp-editor/McpWorkbenchDraft';
 import { createMcpServerOps } from './mcp-editor/mcpServerOps';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
@@ -52,6 +53,19 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
     cacheMax: 500,
     cacheTtlMs: 300000
   });
+  const windowDraft = useMcpWorkbenchDraft();
+  const policyInitial = useRef<McpPolicyModalState | null>(null);
+  React.useLayoutEffect(() => {
+    if (!windowDraft) return;
+    const initial = policyInitial.current;
+    const current = mcpPolicyModal;
+    windowDraft.updatePolicy(Boolean(current.open && initial && (
+      current.advertiseAll !== initial.advertiseAll || current.whitelist !== initial.whitelist
+      || current.blacklist !== initial.blacklist
+      || (['timeoutMs', 'rateLimit', 'cacheMax', 'cacheTtlMs'] as const).some(field =>
+        (current.numberFields?.[field]?.raw ?? String(current[field])) !== String(initial[field]))
+    )));
+  }, [mcpPolicyModal, windowDraft]);
   // MCP 快速体检/预览状态
   const [mcpPreview, setMcpPreview] = useState<McpPreviewState>({ open: false, loading: false, tools: [], prompts: [], resources: [] });
   // stdio 测试细粒度进度步骤（null = 未在测试）
@@ -479,7 +493,7 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
       const parsed = typeof value === 'number' ? value : parseInt(String(value ?? ''), 10);
       return Number.isFinite(parsed) && parsed >= 0 ? Number(parsed) : fallback;
     };
-    setMcpPolicyModal({
+    const policy = {
       open: true,
       advertiseAll: config.mcpAdvertiseAll,
       whitelist: config.mcpWhitelist,
@@ -488,7 +502,9 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
       rateLimit: normalizePositiveNumber(config.mcpRateLimit, 10),
       cacheMax: normalizeNonNegativeNumber(config.mcpCacheMax, 500),
       cacheTtlMs: normalizeNonNegativeNumber(config.mcpCacheTtlMs, 300000),
-    });
+    };
+    policyInitial.current = policy;
+    setMcpPolicyModal(policy);
     // 移动端：使用右侧滑动面板
     if (isSmallScreen) {
       setRightPanelType('mcpPolicy');

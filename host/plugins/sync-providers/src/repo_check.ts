@@ -26,7 +26,10 @@ import { decodeEncryptionMarker } from './marker.ts';
 import { SerdeJsonError } from './serde_struct.ts';
 import { getFileWithOptionalResume } from './resume.ts';
 import { chronoAutoSiZ } from './time.ts';
-import { decodeManifest, type CloudManifest } from './manifest.ts';
+import {
+  backupObjectVersionId, conflictingBackupVersion, decodeManifest, isStagedManifestKey,
+  MANIFEST_OBJECT_MAX_BYTES, type CloudManifest, type ManifestVersion,
+} from './manifest.ts';
 
 /** Backup object directory (stable storage layout, deliberately duplicated). */
 const BACKUPS_PREFIX = 'backups/';
@@ -49,6 +52,7 @@ export type RepoCheckProblemKind =
   | 'plaintextInEncryptedRepo'
   | 'encryptedWithoutMarker'
   | 'orphanObject'
+  | 'unlistedBackup'
   | 'tempLeftover'
   | 'corruptManifest'
   | 'conflictingManifestEntry'
@@ -79,6 +83,9 @@ export interface RepoCheckReport {
 
 interface ExpectedVersion {
   checksums: Set<string>;
+  metadata: ManifestVersion;
+  conflicting: boolean;
+  published: boolean;
 }
 
 interface CheckContext {
@@ -209,23 +216,29 @@ async function collectManifest(
   key: string,
   expected: Map<string, ExpectedVersion>,
   ctx: CheckContext,
-): Promise<void> {
+  published: boolean,
+): Promise<boolean> {
   let data: Uint8Array | null;
   try {
-    data = await storage.get(key);
+    data = await storage.getBounded(key, MANIFEST_OBJECT_MAX_BYTES);
   } catch (error) {
     pushProblem(ctx, 'objectReadFailed', key, null,
       `读取 manifest 失败: ${error instanceof Error ? error.message : String(error)}`);
-    return;
+    return false;
   }
-  if (data === null) return;
+  if (data === null) {
+    if (key.startsWith(MANIFESTS_PREFIX)) {
+      pushProblem(ctx, 'objectReadFailed', key, null, '列举后无法读取清单，仓库可能正在变化');
+    }
+    return false;
+  }
   let manifest: CloudManifest;
   try {
     manifest = decodeManifest(key, data);
   } catch (error) {
     pushProblem(ctx, 'corruptManifest', key, null,
       `manifest 无法解析: ${error instanceof Error ? error.message : String(error)}`);
-    return;
+    return false;
   }
   for (const version of manifest.versions) {
     if (!versionIdIsValid(version.id)) {
@@ -234,16 +247,21 @@ async function collectManifest(
     }
     let entry = expected.get(version.id);
     if (entry === undefined) {
-      entry = { checksums: new Set() };
+      entry = { checksums: new Set(), metadata: version, conflicting: false, published };
       expected.set(version.id, entry);
+    } else {
+      entry.published ||= published;
+      if (conflictingBackupVersion(entry.metadata, version)) entry.conflicting = true;
+      if (!entry.metadata.recoveryKind && version.recoveryKind) entry.metadata = version;
     }
     if (checksumIsValid(version.checksum)) {
-      entry.checksums.add(version.checksum);
+      entry.checksums.add(version.checksum.toLowerCase());
     } else {
       pushProblem(ctx, 'corruptManifest', key, version.id,
         `版本 ${version.id} 登记的校验和非法: ${JSON.stringify(version.checksum)}`);
     }
   }
+  return true;
 }
 
 /**
@@ -253,7 +271,7 @@ async function collectManifest(
  * are collected in the report so the remaining objects are still checked.
  */
 export async function runRepoCheck(storage: CloudStorage): Promise<RepoCheckReport> {
-  await storage.checkConnection();
+  await storage.checkConnection('read-only');
 
   const ctx = newContext();
 
@@ -273,35 +291,47 @@ export async function runRepoCheck(storage: CloudStorage): Promise<RepoCheckRepo
   const expected = new Map<string, ExpectedVersion>();
   for (const file of manifestsList.files) {
     if (file.key.endsWith('.json')) {
-      await collectManifest(storage, file.key, expected, ctx);
+      await collectManifest(storage, file.key, expected, ctx, true);
     } else {
       pushProblem(ctx, 'tempLeftover', file.key, null,
         `manifests/ 下的非 manifest 残留对象（${file.size} 字节）`);
+      // A verified staging copy can be the only way to download a backup
+      // after the final manifest PUT was interrupted or corrupted.
+      if (isStagedManifestKey(file.key)) await collectManifest(storage, file.key, expected, ctx, false);
     }
   }
-  for (const key of LEGACY_MANIFEST_KEYS) {
-    await collectManifest(storage, key, expected, ctx);
-  }
+  const hasPrimary = await collectManifest(storage, LEGACY_MANIFEST_KEYS[0], expected, ctx, true);
+  await collectManifest(storage, LEGACY_MANIFEST_KEYS[1], expected, ctx, !hasPrimary);
 
   for (const [id, version] of expected) {
-    if (version.checksums.size > 1) {
+    if (version.conflicting) {
       pushProblem(ctx, 'conflictingManifestEntry', `${BACKUPS_PREFIX}${id}.zip`, id,
-        `版本 ${id} 在不同 manifest 中登记了 ${version.checksums.size} 个互相矛盾的校验和`);
+        `版本 ${id} 在不同清单登记的文件大小、校验和或恢复类型不一致`);
     }
   }
 
-  // 3. Orphan detection (skipped when the manifest listing itself is truncated).
+  // 3. Never suggest that a ZIP is disposable if its index could not be read.
   const backupsList = await storage.listOutcome(BACKUPS_PREFIX);
   if (backupsList.truncated) ctx.listingTruncated = true;
+  const listedKeys = new Set(backupsList.files.map(file => file.key));
   const referencedKeys = new Set([...expected.keys()].map(id => `${BACKUPS_PREFIX}${id}.zip`));
-  if (manifestsTruncated) {
-    defaultLogSink().warn('[RepoCheck] manifests 列表被截断，本轮跳过孤儿对象判定');
+  const incompleteHistory = ctx.listingTruncated || ctx.readFailed || ctx.problems.some(
+    p => p.kind === 'corruptManifest' && !isStagedManifestKey(p.objectKey ?? ''),
+  );
+  if (incompleteHistory) {
+    defaultLogSink().warn('[RepoCheck] 备份清单或目录不完整，本轮跳过孤儿对象判定');
   } else {
+    const missingNames = new Set([...referencedKeys].filter(key => !listedKeys.has(key)).map(key => key.toLowerCase()));
     for (const file of backupsList.files) {
       if (!referencedKeys.has(file.key)) {
+        if (missingNames.has(file.key.toLowerCase())) {
+          pushProblem(ctx, 'conflictingManifestEntry', file.key, null,
+            '文件名与已有清单引用仅大小写不同，可能是同一份备份，请保留并核对');
+          continue;
+        }
         ctx.orphanObjects += 1;
-        pushProblem(ctx, 'orphanObject', file.key, null,
-          `未被任何 manifest 引用（${file.size} 字节），仅占用空间`);
+        pushProblem(ctx, 'orphanObject', file.key, backupObjectVersionId(file.key),
+          `当前清单未引用此文件（${file.size} 字节），请先核对各设备是否仍需此备份`);
       }
     }
   }
@@ -315,6 +345,7 @@ export async function runRepoCheck(storage: CloudStorage): Promise<RepoCheckRepo
   try {
     for (const [id, version] of expected) {
       const key = `${BACKUPS_PREFIX}${id}.zip`;
+      const previousProblems = ctx.problems.length;
 
       let info;
       try {
@@ -359,6 +390,10 @@ export async function runRepoCheck(storage: CloudStorage): Promise<RepoCheckRepo
       }
       ctx.objectsChecked += 1;
       ctx.bytesVerified += objectLen;
+      if (!version.conflicting && BigInt(objectLen) !== version.metadata.size) {
+        pushProblem(ctx, 'corruptManifest', key, id,
+          `备份大小与云端清单不符（清单 ${version.metadata.size} 字节，实际 ${objectLen} 字节）`);
+      }
       if (version.checksums.size > 0 && !version.checksums.has(actualChecksum)) {
         const expectedShort = [...version.checksums].map(shortHash).join(' / ');
         pushProblem(ctx, 'checksumMismatch', key, id,
@@ -393,6 +428,10 @@ export async function runRepoCheck(storage: CloudStorage): Promise<RepoCheckRepo
         }
       }
 
+      if (!version.published && !version.conflicting && !incompleteHistory && listedKeys.has(key)
+        && version.checksums.has(actualChecksum) && ctx.problems.length === previousProblems) {
+        pushProblem(ctx, 'unlistedBackup', key, id, '仅副本清单引用此文件，大小与校验和一致，可单独取回核对');
+      }
       await fs.rm(localPath, { force: true });
     }
   } finally {

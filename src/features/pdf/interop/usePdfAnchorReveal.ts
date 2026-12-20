@@ -88,14 +88,24 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
         if (!canHandle(anchor)) return false;
         return latest.current.containerRef.current?.contains(document.activeElement) ? 'exact-focused' : 'exact-mounted';
       },
-      reveal: (anchor, ctx) => !ctx.signal?.aborted && canHandle(anchor) && apply(anchor, ctx.pulse),
+      reveal: async (anchor, ctx) => {
+        if (ctx.signal?.aborted || !canHandle(anchor)) return false;
+        // Occluded readers stay mounted. A jump in the hidden window would
+        // consume the request without ever taking the learner to the passage.
+        const owner = latest.current.containerRef.current?.closest<HTMLElement>('[data-wb-window-id]');
+        const windowId = owner?.dataset.wbWindowId;
+        if (windowId && !owner.dataset.focused) {
+          const { useWindowStore } = await import('@/features/workbench');
+          if (ctx.signal?.aborted || !canHandle(anchor)) return false;
+          useWindowStore.getState().focusWindow(windowId);
+        }
+        return apply(anchor, ctx.pulse);
+      },
     });
     return () => {
       disposed = true;
       unregister();
     };
-    // Registration identity changes only with the document / its aliases.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [options.documentKey, idsKey, apply, matches]);
 
   useEffect(() => {

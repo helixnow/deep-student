@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { ConcreteFileLeasePort } from '../src/port-adapters.ts';
 import { HOST_CALL_COMMAND } from '../../../kernel/api.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { AgentToolExecutorRegistry } from '../../agent-skills/api.ts';
@@ -215,6 +216,71 @@ class RecordingCheckpointPort implements CheckpointPort {
 }
 
 describe('MeshOrchestrator, Tools, PromptHook & Cordis Host Plugin', () => {
+  it.each(['wrong-id', 'undelivered', 'superseded', 'during-delivery'] as const)(
+    'keeps the correct approval pending when a response is %s',
+    async (scenario) => {
+      let finish!: () => void;
+      const held = new Promise<void>((resolve) => { finish = resolve; });
+      let started!: () => void;
+      const ready = new Promise<void>((resolve) => { started = resolve; });
+      const adapter = new ProgrammableAdapter(fullCapabilities(), async function* () {
+        yield { type: 'approval_requested', requestId: 'current', toolName: 'Edit', targetPath: 'src/a.ts' };
+        started();
+        await held;
+      });
+      const events: AgentMeshEvent[] = [];
+      const leases = scenario === 'undelivered' ? new ConcreteFileLeasePort() : new DefaultInMemoryFileLeasePort();
+      const orchestrator = createMeshOrchestrator({
+        inMemoryDb: true, fileLeases: leases, checkpoints: new RecordingCheckpointPort(),
+        emitEvent: (event) => events.push(event),
+        adapters: new TestAdapterRegistry({
+          codex: { adapter, agent: { id: 'codex', kind: 'codex', name: 'Codex', command: 'codex',
+            installed: true, authenticated: true, version: '1', capabilities: fullCapabilities() } },
+        }),
+      });
+      const chatSessionId = 'approval-test';
+      const { threadId } = await orchestrator.startTurn({ chatSessionId, agentId: 'codex', rootPath: '/repo', prompt: 'edit' });
+      await ready;
+      const next = (requestId: string) => adapter.startedInputs[0]!.onEvent?.({
+        type: 'approval_requested', toolName: 'Edit', targetPath: 'src/b.ts', requestId,
+      });
+      try {
+        await leases.acquireLease({ rootPath: '/repo', patterns: ['src/**'], holderAgentId: 'codex', threadId });
+        const input = { threadId, requestId: scenario === 'wrong-id' ? 'old' : 'current', approved: true, scope: 'session' as const };
+        if (scenario === 'during-delivery') {
+          adapter.respondApproval = () => { next('new'); return true; };
+        }
+        const response = orchestrator.respondApproval(input);
+        if (scenario === 'superseded') next('new');
+        expect((await response).delivered).toBe(false);
+        const [thread] = (await orchestrator.getSessionSnapshot(chatSessionId)).threads;
+        expect(thread?.pendingApproval?.requestId).toBe(
+          scenario === 'superseded' || scenario === 'during-delivery' ? 'new' : 'current',
+        );
+        expect(thread?.status).toBe('waiting_approval');
+        expect(events.some(event => event.type === 'approval_resolved')).toBe(false);
+        expect(adapter.approvalDecisions).toHaveLength(scenario === 'undelivered' ? 1 : 0);
+        expect(leases.listActiveLeases().map(lease => lease.pattern)).toEqual(['src/**']);
+        next('later');
+        expect((await orchestrator.getSessionSnapshot(chatSessionId)).threads[0]?.pendingApproval?.requestId).toBe('later');
+        if (scenario === 'undelivered') {
+          const received = adapter.waitForApproval('later');
+          const retry = orchestrator.respondApproval({ ...input, requestId: 'later' });
+          const duplicate = orchestrator.respondApproval({ ...input, requestId: 'later' });
+          expect((await retry).delivered).toBe(true);
+          expect((await duplicate).delivered).toBe(false);
+          expect((await received).approved).toBe(true);
+          expect(adapter.approvalDecisions.map(item => item.requestId)).toEqual(['current', 'later']);
+          expect(events.filter(event => event.type === 'approval_resolved')).toHaveLength(1);
+        }
+      } finally {
+        finish();
+        await orchestrator.waitForThreadIdle(threadId);
+        await orchestrator.dispose();
+      }
+    },
+  );
+
   it('enforces nested subagent quiescence before settling turn, releasing leases, or capturing after-checkpoint', async () => {
     let releaseSubagent!: () => void;
     const subagentGate = new Promise<void>((resolve) => {
@@ -764,6 +830,251 @@ describe('MeshOrchestrator, Tools, PromptHook & Cordis Host Plugin', () => {
       expect(typeof registerMeshPromptHook).toBe('function');
     } finally {
       await host.dispose();
+    }
+  });
+});
+describe('external CLI session ownership', () => {
+  const request = {
+    chatSessionId: 'biology', rosterName: 'tutor', rootPath: '/lectures/biology',
+    agentId: 'codex', prompt: 'explain', awaitCompletion: true,
+  };
+
+  function setup(
+    script: ConstructorParameters<typeof ProgrammableAdapter>[1] = async function* (input) {
+      yield { type: 'session_bound', externalSessionId: input.resumeSessionId ?? 'native-' + input.prompt };
+    },
+    capabilities = fullCapabilities(),
+  ) {
+    const cli = new ProgrammableAdapter(capabilities, script);
+    const mesh = createMeshOrchestrator({
+      inMemoryDb: true,
+      checkpoints: new RecordingCheckpointPort(),
+      adapters: { getAdapter: () => cli, probeAgents: async () => [] },
+    });
+    return { cli, mesh };
+  }
+
+  it('rejects a foreign thread and unowned native ID before creating a binding or changing the original', async () => {
+    const { mesh, cli } = setup();
+    try {
+      const first = await mesh.startTurn(request);
+      const switched = { ...request, chatSessionId: 'physics', rootPath: '/lectures/physics' };
+      await expect(mesh.startTurn({ ...switched, threadId: ' ' + first.threadId })).rejects.toThrow('AGENT_MESH_THREAD_MISMATCH');
+      await expect(mesh.startTurn({ ...switched, resumeSessionId: 'native-explain' })).rejects.toThrow('AGENT_MESH_RESUME_MISMATCH');
+      await expect(mesh.startTurn({ ...request, threadId: first.threadId, agentId: 'claude' })).rejects.toThrow('AGENT_MESH_THREAD_MISMATCH');
+      expect(await mesh.getWorkspaceBinding('physics')).toBeNull();
+      expect(mesh.storage.getThread(first.threadId)).toMatchObject({
+        chatSessionId: request.chatSessionId, agentId: request.agentId,
+        rootPath: request.rootPath, externalSessionId: 'native-explain',
+      });
+      expect(cli.startedInputs).toHaveLength(1);
+    } finally {
+      await mesh.dispose();
+    }
+  });
+
+  it('keeps a compatible continuation and starts fresh for another driver, workspace, roster or explicit reset', async () => {
+    const { mesh, cli } = setup();
+    try {
+      const first = await mesh.startTurn(request);
+      const resumed = await mesh.startTurn({ ...request, model: 'another-model' });
+      const explicit = await mesh.startTurn({ ...request, resumeSessionId: 'native-explain' });
+      expect([resumed.threadId, explicit.threadId]).toEqual([first.threadId, first.threadId]);
+      const otherDriver = await mesh.startTurn({ ...request, agentId: 'claude', prompt: 'driver' });
+      const alias = await mesh.startTurn({ ...request, agentId: 'claude', rosterName: 'claude', prompt: 'alias' });
+      await mesh.setWorkspaceBinding('biology', '/lectures/chemistry');
+      const otherRoot = await mesh.startTurn({ ...request, agentId: 'claude', rootPath: undefined, prompt: 'workspace' });
+      const reset = await mesh.startTurn({ ...request, agentId: 'claude', rootPath: undefined,
+        threadId: otherRoot.threadId, resumeSessionId: null, prompt: 'reset' });
+      const after = await mesh.startTurn({ ...request, agentId: 'claude', rootPath: undefined });
+      expect(new Set([first, otherDriver, alias, otherRoot, reset].map((r) => r.threadId)).size).toBe(5);
+      expect(after.threadId).toBe(reset.threadId);
+      expect(cli.startedInputs.map((s) => s.resumeSessionId)).toEqual([
+        null, 'native-explain', 'native-explain', null, null, null, null, 'native-reset',
+      ]);
+      expect(mesh.storage.getThread(first.threadId)).toMatchObject({
+        chatSessionId: request.chatSessionId, agentId: request.agentId,
+        rootPath: request.rootPath, externalSessionId: 'native-explain',
+      });
+    } finally {
+      await mesh.dispose();
+    }
+  });
+
+  it('does not forward native IDs to a driver without session resume support', async () => {
+    const { mesh, cli } = setup(undefined, fullCapabilities({ sessionResume: false }));
+    try {
+      await mesh.startTurn(request);
+      await mesh.startTurn(request);
+      expect(cli.startedInputs[1]?.resumeSessionId).toBeNull();
+    } finally {
+      await mesh.dispose();
+    }
+  });
+
+  it('distinguishes rapidly edited profile revisions even in the same millisecond', async () => {
+    const { mesh } = setup();
+    const fixedTime = vi.spyOn(Date, 'now').mockReturnValue(1_750_000_000_000);
+    try {
+      const a = mesh.storage.saveCliOverride({ agentId: 'codex', extraArgs: ['--profile', 'one'] });
+      const b = mesh.storage.saveCliOverride({ agentId: 'codex', extraArgs: ['--profile', 'two'] });
+      expect(a?.updatedAt).not.toBe(b?.updatedAt);
+      const x = mesh.storage.saveCustomTemplate({ name: 'test', command: 'one' });
+      const y = mesh.storage.saveCustomTemplate({ id: x.id, name: 'test', command: 'two' });
+      expect(x.updatedAt).not.toBe(y.updatedAt);
+    } finally {
+      fixedTime.mockRestore();
+      await mesh.dispose();
+    }
+  });
+
+  it('separates CLI override and template changes without copying their environment into thread metadata', async () => {
+    const { mesh, cli } = setup();
+    try {
+      const first = await mesh.startTurn(request);
+      await mesh.saveCliOverride({ agentId: 'codex', env: { CODEX_HOME: '/private/not-for-metadata' } });
+      const changed = await mesh.startTurn(request);
+      await mesh.startTurn(request);
+      await mesh.deleteCliOverride('codex');
+      const cleared = await mesh.startTurn(request);
+      expect([changed.threadId, cleared.threadId]).not.toContain(first.threadId);
+      expect(JSON.stringify(changed.thread.meta)).not.toContain('/private/not-for-metadata');
+      const template = { name: 'sample', command: 'sample', resumeArgs: ['--resume'] };
+      const { id } = await mesh.saveCustomCliTemplate(template);
+      const custom = { ...request, agentId: 'custom:' + id };
+      await mesh.startTurn(custom);
+      await mesh.saveCustomCliTemplate({ ...template, id, command: 'other' });
+      await mesh.startTurn(custom);
+      expect(cli.startedInputs.map((s) => s.resumeSessionId)).toEqual([
+        null, null, 'native-explain', null, null, null,
+      ]);
+    } finally {
+      await mesh.dispose();
+    }
+  });
+
+  it('keeps an already queued turn on its original binding when a new workspace starts', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const { mesh, cli } = setup(async function* (input) {
+      if (input.prompt === 'old') await pending;
+      yield { type: 'session_bound', externalSessionId: input.resumeSessionId ?? 'id-' + input.prompt };
+    });
+    try {
+      const old = await mesh.startTurn({ ...request, prompt: 'old', awaitCompletion: false });
+      const queued = await mesh.startTurn({ ...request, prompt: 'queued', awaitCompletion: false });
+      expect(queued.queued).toBe(true);
+      const next = { ...request, rootPath: '/new' };
+      const moved = await mesh.startTurn({ ...next, prompt: 'moved', awaitCompletion: false });
+      release();
+      await Promise.all([old, moved].map((r) => mesh.waitForThreadIdle(r.threadId)));
+      expect(cli.startedInputs.find((s) => s.prompt === 'queued')).toMatchObject({
+        cwd: request.rootPath, resumeSessionId: 'id-old',
+      });
+      expect(cli.startedInputs.find((s) => s.prompt === 'moved')).toMatchObject({
+        cwd: '/new', resumeSessionId: null,
+      });
+      expect((await mesh.startTurn(next)).threadId).toBe(moved.threadId);
+    } finally {
+      release();
+      await mesh.dispose();
+    }
+  });
+
+  it('does not deliver queued input through a CLI profile changed after submission', async () => {
+    let release!: () => void;
+    let started!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    const { mesh, cli } = setup(async function* () {
+      started();
+      await pending;
+      yield { type: 'session_bound', externalSessionId: 'original' };
+    });
+    try {
+      await mesh.startTurn({ ...request, awaitCompletion: false });
+      await ready;
+      const later = mesh.startTurn({ ...request, prompt: 'only for original account' });
+      await mesh.saveCliOverride({ agentId: 'codex', extraArgs: ['--profile', 'alternate'] });
+      release();
+      await expect(later).rejects.toThrow('AGENT_MESH_CLI_CONFIG_CHANGED');
+      expect(cli.startedInputs).toHaveLength(1);
+    } finally {
+      release();
+      await mesh.dispose();
+    }
+  });
+
+  it('prevents late CLI output from reviving an old assignment after a roster swap', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const { mesh, cli } = setup(async function* (input) {
+      if (input.prompt === 'old') await pending;
+      yield { type: 'session_bound', externalSessionId: 'id-' + input.prompt };
+    });
+    try {
+      const { chatSessionId, rosterName } = request;
+      mesh.swarm.startSession({ chatSessionId, title: 'course', goal: 'read', members: [request] });
+      const old = await mesh.startTurn({ ...request, prompt: 'old', awaitCompletion: false });
+      mesh.swarm.swapMemberCli({ chatSessionId, rosterName, newAgentId: 'claude' });
+      const switched = await mesh.startTurn({ ...request, agentId: 'claude', prompt: 'new' });
+      release();
+      await mesh.waitForThreadIdle(old.threadId);
+      expect(mesh.storage.getSwarmMember(chatSessionId, rosterName)).toMatchObject({
+        threadId: switched.threadId, agentId: 'claude', externalSessionId: 'id-new',
+      });
+      cli.startedInputs.find((s) => s.prompt === 'new')!.onEvent?.({ type: 'session_bound', externalSessionId: 'late' });
+      expect(mesh.storage.getThread(switched.threadId)?.externalSessionId).toBe('id-new');
+      mesh.swarm.swapMemberCli({ chatSessionId, rosterName, newAgentId: 'claude' });
+      const restarted = await mesh.startTurn({ ...request, agentId: 'claude', prompt: 'newer' });
+      expect(restarted.threadId).not.toBe(switched.threadId);
+      expect(cli.startedInputs.at(-1)?.resumeSessionId).toBeNull();
+    } finally {
+      release();
+      await mesh.dispose();
+    }
+  });
+
+  it('refuses to steer, stop or take control of another chat’s thread', async () => {
+    const { mesh, cli } = setup();
+    try {
+      const { threadId } = await mesh.startTurn(request);
+      const target = { threadId, chatSessionId: 'physics' };
+      await expect(mesh.steerTurn({ ...target, text: 'private' })).rejects.toThrow('AGENT_MESH_THREAD_MISMATCH');
+      await expect(mesh.interruptTurn(target)).rejects.toThrow('AGENT_MESH_THREAD_MISMATCH');
+      await expect(mesh.setHumanControlled({ ...target, humanControlled: true })).rejects.toThrow('AGENT_MESH_THREAD_MISMATCH');
+      expect(cli.startedInputs).toHaveLength(1);
+      expect(mesh.storage.getThread(threadId)).toMatchObject({ status: 'idle', humanControlled: false });
+    } finally {
+      await mesh.dispose();
+    }
+  });
+
+  it('remembers approvals within the native thread only', async () => {
+    let requested!: () => void;
+    const ready = new Promise<void>((resolve) => { requested = resolve; });
+    const { mesh, cli } = setup(async function* (input, adapter) {
+      const id = input.prompt;
+      if (id === 'explain' || id === 'replaced') yield { type: 'session_bound', externalSessionId: id };
+      const ack = adapter.waitForApproval(id);
+      yield { type: 'approval_requested', toolName: 'Read', requestId: id };
+      if (id === 'explain') {
+        requested();
+        await ack;
+      }
+    });
+    try {
+      const first = await mesh.startTurn({ ...request, awaitCompletion: false });
+      await ready;
+      await mesh.respondApproval({ threadId: first.threadId, requestId: 'explain', approved: true, scope: 'session' });
+      await mesh.waitForThreadIdle(first.threadId);
+      await mesh.startTurn({ ...request, prompt: 'same' });
+      await mesh.startTurn({ ...request, prompt: 'other', rosterName: 'grader' });
+      await mesh.startTurn({ ...request, prompt: 'replaced' });
+      await mesh.startTurn({ ...request, prompt: 'fresh', resumeSessionId: null });
+      expect(cli.approvalDecisions.map((d) => d.requestId)).toEqual(['explain', 'same']);
+    } finally {
+      await mesh.dispose();
     }
   });
 });

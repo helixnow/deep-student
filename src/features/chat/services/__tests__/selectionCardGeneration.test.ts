@@ -4,10 +4,12 @@ const {
   mockStartGeneration,
   mockShowGlobalNotification,
   mockInvoke,
+  readResource,
 } = vi.hoisted(() => ({
   mockStartGeneration: vi.fn(),
   mockShowGlobalNotification: vi.fn(),
   mockInvoke: vi.fn(),
+  readResource: vi.fn(),
 }));
 
 vi.mock('@/components/anki/cardforge', () => ({
@@ -23,6 +25,8 @@ vi.mock('@/components/UnifiedNotification', () => ({
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: mockInvoke,
 }));
+
+vi.mock('../../resources', () => ({ resourceStoreApi: { get: readResource } }));
 
 vi.mock('@/events', () => ({
   APP_EVENTS: {
@@ -131,6 +135,49 @@ describe('selectionCardGeneration', () => {
           action: expect.objectContaining({ label: expect.any(String) }),
         })
       );
+    });
+
+    const selection = { typeId: 'selection', resourceId: 'retrieval_17', hash: 'exact-version' };
+    const source = { kind: 'pdf', sourceId: 'file_abc', title: '讲义.pdf', locator: 'page:17' };
+    const answer = '卡尔文循环中的还原力由 NADPH 提供。';
+    const excerpt = 'NADPH 为卡尔文循环提供还原力。';
+
+    it('uses the actual PDF selection for review without appending the excerpt to the AI answer', async () => {
+      readResource.mockResolvedValueOnce({
+        type: 'retrieval', hash: selection.hash, data: JSON.stringify({ text: excerpt, source }),
+      });
+      mockStartGeneration.mockResolvedValueOnce({ ok: true });
+      await generateCardsFromSelection({ selectedText: answer, selections: [selection], t });
+      expect(readResource).toHaveBeenCalledWith('retrieval_17');
+      expect(mockStartGeneration).toHaveBeenCalledWith(expect.objectContaining({
+        content: answer,
+        sourceRef: { kind: 'resource', id: 'file_abc', title: '讲义.pdf', page: 17, quote: excerpt },
+      }));
+    });
+
+    it('links an explicitly selected page without storing its instructions as a quote', async () => {
+      readResource.mockResolvedValueOnce({
+        type: 'retrieval', hash: selection.hash,
+        data: JSON.stringify({ text: 'Read the page using a tool', source: { ...source, pagesContext: true } }),
+      });
+      mockStartGeneration.mockResolvedValueOnce({ ok: true });
+      await generateCardsFromSelection({ selectedText: answer, selections: [selection], t });
+      expect(mockStartGeneration.mock.calls[0][0].sourceRef).toEqual({
+        kind: 'resource', id: 'file_abc', title: '讲义.pdf', page: 17,
+      });
+    });
+
+    it.each([
+      { reason: 'different version', refs: [selection], hash: 'changed', locator: 'page:17' },
+      { reason: 'multiple pages', refs: [selection], hash: selection.hash, locator: 'page:3-17' },
+      { reason: 'multiple selections', refs: [selection, { ...selection, resourceId: 'other' }], hash: selection.hash, locator: 'page:17' },
+    ])('does not invent a source from the answer or title for $reason', async ({ refs, hash, locator }) => {
+      readResource.mockResolvedValue({
+        type: 'retrieval', hash, data: JSON.stringify({ text: excerpt, source: { ...source, locator } }),
+      });
+      mockStartGeneration.mockResolvedValueOnce({ ok: true });
+      await generateCardsFromSelection({ selectedText: answer + ' 讲义.pdf 第17页', selections: refs, t });
+      expect(mockStartGeneration.mock.calls[0][0].sourceRef).toBeUndefined();
     });
 
     it('toasts failure when the pipeline start returns ok:false', async () => {

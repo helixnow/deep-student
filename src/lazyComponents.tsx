@@ -82,7 +82,7 @@ export const LazySettings = React.lazy(() =>
 
 // SOTA 仪表盘
 export const LazySOTADashboard = React.lazy(() =>
-  import('./components/SOTADashboardLite').then(m => ({ default: m.SOTADashboard }))
+  import('./app/components/dashboard/SOTADashboardLite').then(m => ({ default: m.SOTADashboard }))
 );
 
 // ★ 2026-07-08：移除 LazyLlmUsageStatsPage 死导出（llm-usage-stats 独立视图已并入 DataStats，
@@ -90,7 +90,7 @@ export const LazySOTADashboard = React.lazy(() =>
 
 // 数据导入导出
 export const LazyDataImportExport = React.lazy(() =>
-  import('./components/DataImportExport').then(m => ({ default: m.DataImportExport }))
+  import('./app/components/dashboard/DataImportExport').then(m => ({ default: m.DataImportExport }))
 );
 
 // 导入对话框

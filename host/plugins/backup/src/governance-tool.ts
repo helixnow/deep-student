@@ -8,6 +8,7 @@
  */
 import type { BackupJobPhase, BackupJobStatus, BackupJobSummary } from '../api.ts';
 import { rustTrim, takeChars } from '../../../platform/util/portable.ts';
+import { catalog } from './asset-catalog.ts';
 import type { ChatExecutionContext, ToolCall, ToolExecutor, ToolResultInfo } from '../../chat/api.ts';
 import type {} from '../../sync/api.ts';
 import {
@@ -41,14 +42,11 @@ export const MAX_MAX_BACKUPS = 100;
 
 export const MAX_PAGE_SIZE = 20;
 export const MAX_TOOL_TEXT_CHARS = 2_000;
-export const MAX_ASSET_TYPES = 10;
+export const MAX_ASSET_TYPES = catalog.length;
 export const JOB_RECEIPT_TTL_MS = 24 * 60 * 60 * 1_000;
 export const MAX_JOB_RECEIPTS = 256;
 
-export const ALLOWED_ASSET_TYPES = [
-  'images', 'notes_assets', 'documents', 'vfs_blobs', 'subjects', 'workspaces',
-  'audio', 'videos', 'textbooks', 'pdf_ocr_sessions',
-] as const;
+export const ALLOWED_ASSET_TYPES = catalog.map(([id]) => id);
 
 export const ALLOWED_SYNC_DIRECTIONS = ['upload', 'download', 'bidirectional'] as const;
 export const ALLOWED_SYNC_STRATEGIES = ['keep_local', 'use_cloud', 'keep_latest'] as const;
@@ -243,7 +241,7 @@ export function pagination(argumentsValue: Record<string, unknown>): [number, nu
   return [page, pageSize, Number(offset)];
 }
 
-/** `parse_asset_types`：仅在 include_assets=true 时允许，去重并限制 1..=10 项。 */
+/** `parse_asset_types`：仅在 include_assets=true 时允许，去重并限制在资产目录内。 */
 export function parseAssetTypes(
   argumentsValue: Record<string, unknown>,
   includeAssets: boolean,

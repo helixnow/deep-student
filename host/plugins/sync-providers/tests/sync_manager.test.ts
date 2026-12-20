@@ -1,9 +1,9 @@
 import './local-fs-fixture.ts';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { CloudStorage, FileInfo, ListOutcome } from '../api.ts';
 import type { BackupCrypto } from '../../../platform/secrets/api.ts';
 import { DSBK_V2_HEADER_LEN } from '../../../platform/secrets/backup-crypto.ts';
@@ -22,6 +22,7 @@ import {
   encodeManifest,
   generateNeutralVersionId,
   NEUTRAL_VERSION_ID_LEN,
+  timestampNanos,
   type CloudManifest,
 } from '../src/manifest.ts';
 import { ENCRYPTION_MARKER_LEASE_SUFFIX, SYNC_E2EE_CLAIM_CONFLICT_CODE } from '../src/e2ee_claim.ts';
@@ -31,7 +32,8 @@ import {
   SYNC_E2EE_PLAINTEXT_LEGACY_REJECTED_CODE,
   SYNC_E2EE_WRONG_PASSWORD_CODE,
 } from '../src/mod.ts';
-import { MemoryStorage } from './memory_storage.ts';
+import { MemoryStorage, ResumableMemoryStorage } from './memory_storage.ts';
+import { runRepoCheck } from '../src/repo_check.ts';
 import { createNativeBackupHost, type NativeBackupHost } from './native_backup_host.ts';
 
 let fixture: NativeBackupHost | undefined;
@@ -167,6 +169,21 @@ class CorruptingStorage extends CloudStorageBase {
 }
 
 describe('sync_manager.rs', () => {
+  it('looks up a missing cloud folder without creating it or reporting an empty successful history', async () => {
+    let created = false;
+    const storage = new class extends MemoryStorage {
+      override async checkConnection(mode?: 'read-only') {
+        if (mode !== 'read-only') created = true;
+        if (!created) throw new Error('missing cloud folder');
+      }
+    }();
+    const manager = managerOn(storage, 'device-status');
+    expect(await manager.getStatus()).toMatchObject({ connected: false, error: 'missing cloud folder' });
+    expect(created).toBe(false);
+    await storage.checkConnection();
+    expect(await manager.getStatus()).toMatchObject({ connected: true, cloudVersionCount: 0 });
+  });
+
   // ================== [R5-prove-cost] prove 首块降本 ==================
 
   it('prove_uses_first_chunk_without_full_download_for_v2', async () => {
@@ -675,14 +692,23 @@ describe('sync_manager.rs', () => {
   it('upload_fails_when_published_manifest_reread_mismatches', async () => {
     const inner = new MemoryStorage();
     const storage = new CorruptingStorage(inner, key =>
-      key.endsWith('.json') ? Buffer.from('corrupted-manifest') : null);
+      key.startsWith('manifests/') && key.endsWith('.json') ? Buffer.from('corrupted-manifest') : null);
     const manager = managerOn(storage, 'device-corrupt');
     const zip = await writeTemp('backup.zip', Buffer.from('zip-bytes-manifest-reread'));
 
     const error = await failure(manager.upload(zip, '1.2.3', null, null));
     expect(error.message).toContain(VERIFIED_PUBLISH_MISMATCH_CODE);
-    expect(inner.keys().some(key => key.startsWith(BACKUPS_DIR) && key.endsWith('.zip'))).toBe(false);
+    // A staged manifest is a recovery point only if its ZIP survives the failed read-back.
     expect(inner.keys().some(key => key.includes('.tmp-'))).toBe(true);
+    const peer = managerOn(inner, 'other-device');
+    const before = inner.keys();
+    const restored = await peer.download(null, await tempDir());
+    expect(await readFile(restored.localPath, 'utf8')).toBe('zip-bytes-manifest-reread');
+    expect(inner.keys()).toEqual(before);
+    const report = await runRepoCheck(inner);
+    expect(report.problems.map(p => p.kind)).toEqual(expect.arrayContaining(['corruptManifest', 'tempLeftover']));
+    expect(report.orphanObjects).toBe(0);
+    expect(report.versionsReferenced).toBe(1);
   });
 
   it('upload_without_recovery_kind_stays_unknown', async () => {
@@ -694,5 +720,411 @@ describe('sync_manager.rs', () => {
     expect(uploaded.recoveryKind ?? null).toBeNull();
     const listed = await manager.listVersions();
     expect(listed[0]!.recoveryKind ?? null).toBeNull();
+  });
+});
+
+describe('cloud archive retention across devices and client versions', () => {
+  const device = 'device-old';
+  const key = `manifests/${deviceIdShortHash(device)}.json`;
+  const oldKey = `manifests/${device}.json`;
+
+  it.each(['ignored', 'rejected', 'incomplete', 'already-published'])('probes create-only PUT and cleans a rejected upload only when safe (%s)', async scenario => {
+    let probes = 0;
+    let attempts = 0;
+    const storage = new class extends MemoryStorage {
+      async putIfMatch(_name: string, _bytes: Uint8Array, _etag: string) {
+        throw new Error('the initial publication must probe If-None-Match');
+      }
+      override async putIfAbsent(name: string, bytes: Uint8Array) {
+        if (name.startsWith(`${key}.tmp-`)) {
+          probes++;
+          if (scenario === 'ignored') {
+            await this.put(name, bytes);
+            return true;
+          }
+          return super.putIfAbsent(name, bytes);
+        }
+        attempts++;
+        if (scenario === 'already-published') await this.put(name, bytes);
+        return false;
+      }
+      override async listOutcome(prefix: string) {
+        return { files: await this.list(prefix), truncated: scenario === 'incomplete' && prefix === 'manifests/' };
+      }
+    }();
+    const writer = managerOn(storage, device);
+    const upload = writer.upload(await writeTemp('new.zip', 'new'));
+    if (scenario === 'ignored') {
+      await expect(upload).resolves.toHaveProperty('version');
+      expect(attempts).toBe(0);
+    } else {
+      await expect(upload).rejects.toThrow('E_VERIFIED_PUBLISH_CONFLICT');
+      expect(attempts).toBe(1);
+    }
+    expect(probes).toBe(1);
+    expect(await storage.list('backups/')).toHaveLength(scenario === 'rejected' ? 0 : 1);
+    if (scenario === 'already-published' || scenario === 'ignored') {
+      expect(await readFile((await writer.download(null, await tempDir())).localPath, 'utf8')).toBe('new');
+    }
+  });
+
+  it.each(['create', 'replace', 'delete'])('preserves an older writer that publishes while staging (%s)', async action => {
+    let armed = false;
+    const storage = new class extends MemoryStorage {
+      override async put(name: string, bytes: Uint8Array) {
+        if (armed && name.startsWith(`${key}.tmp-`)) {
+          armed = false;
+          const item = {
+            id: 'from-old-device', deviceId: device, timestamp: '2025-01-02T03:04:05Z',
+            checksum: 'a'.repeat(64), size: 5,
+          };
+          await super.put('backups/from-old-device.zip', Buffer.from('older'));
+          const previous = this.text(key);
+          await super.put(key, Buffer.from(JSON.stringify({
+            version: 1, updatedAt: item.timestamp, latest: item.id,
+            versions: [item, ...(previous ? JSON.parse(previous).versions : [])],
+          })));
+        }
+        await super.put(name, bytes);
+      }
+    }();
+    const writer = managerOn(storage, device);
+    const file = await writeTemp('new.zip', 'new');
+    const initial = action === 'create' ? null : (await writer.upload(file)).version.id;
+    const apply = () => action === 'delete' ? writer.deleteVersion(initial!) : writer.upload(file);
+    armed = true;
+    await expect(apply()).rejects.toThrow('E_CLOUD_MANIFEST_CONFLICT');
+    expect(armed).toBe(false);
+    expect((await writer.listVersions()).map(v => v.id)).toContain('from-old-device');
+    expect((await storage.list('manifests/')).map(item => item.key)).toEqual([key]);
+    expect(await storage.list('backups/')).toHaveLength(initial ? 2 : 1);
+    await apply();
+    expect((await writer.listVersions()).map(v => v.id)).toContain('from-old-device');
+    expect(storage.text('backups/from-old-device.zip')).toBe('older');
+  });
+
+  it.each(['absent', 'timeout'])('refuses to label ZIPs as orphans on an uncertain manifest GET (%s)', async fault => {
+    let interrupted = false;
+    const storage = new class extends MemoryStorage {
+      override async getBounded(name: string, maxBytes: number) {
+        if (interrupted && name === key) {
+          if (fault === 'timeout') throw new Error('timeout');
+          return null;
+        }
+        return super.getBounded(name, maxBytes);
+      }
+    }();
+    await managerOn(storage, device).upload(await writeTemp('old.zip', 'old'));
+    interrupted = true;
+    const report = await runRepoCheck(storage);
+    expect(report.status).toBe('incomplete');
+    expect(report.orphanObjects).toBe(0);
+    expect(report.problems.map(p => p.kind)).toEqual(['objectReadFailed']);
+  });
+
+  it.each([false, true])('distinguishes a failed ZIP delete from a lost reply (removed %s)', async removed => {
+    const storage = new class extends MemoryStorage {
+      override async delete(name: string) {
+        if (!name.startsWith('backups/')) return super.delete(name);
+        if (removed) await super.delete(name);
+        throw new Error('interrupted');
+      }
+    }();
+    const writer = managerOn(storage, device);
+    const original = (await writer.upload(await writeTemp('old.zip', 'old'))).version;
+    const deletion = writer.deleteVersion(original.id);
+    if (removed) await expect(deletion).resolves.toBeUndefined();
+    else await expect(deletion).rejects.toThrow('E_CLOUD_VERSION_FILE_REMAINS');
+    expect(await writer.listVersions()).toEqual([]);
+    expect((await runRepoCheck(storage)).orphanObjects).toBe(removed ? 0 : 1);
+  });
+
+  it('serializes a cloned device during publication but permits another device to publish', async () => {
+    const next = await writeTemp('other.zip', 'other device');
+    let raced = false;
+    const storage = new class extends MemoryStorage {
+      override async put(name: string, bytes: Uint8Array) {
+        if (name === key && !raced) {
+          raced = true;
+          const clone = managerOn(this, device);
+          await expect(clone.upload(next)).rejects.toThrow('E_BACKUP_LEASE_HELD');
+          await expect(clone.deleteVersion('first')).rejects.toThrow('E_BACKUP_LEASE_HELD');
+          await managerOn(this, 'other').upload(next);
+        }
+        await super.put(name, bytes);
+      }
+    }();
+    const first = managerOn(storage, device);
+    await first.upload(await writeTemp('first.zip', 'first'));
+    await managerOn(storage, device).upload(next);
+    expect(raced).toBe(true);
+    expect(await first.listVersions()).toHaveLength(3);
+    expect(await storage.list('backups/')).toHaveLength(3);
+    expect(await storage.list('backup-locks/')).toEqual([]);
+  });
+
+  it.each(['corrupt', 'truncated'])('refuses a %s lease without publishing an index', async fault => {
+    const storage = new class extends MemoryStorage {
+      override async put(name: string, bytes: Uint8Array) {
+        await super.put(name, fault === 'corrupt' && name.startsWith('backup-locks/') ? Buffer.from('?') : bytes);
+      }
+      override async listOutcome(prefix: string) {
+        return { files: await this.list(prefix), truncated: fault === 'truncated' && prefix.startsWith('backup-locks/') };
+      }
+    }();
+    await expect(managerOn(storage, device).upload(await writeTemp('first.zip', 'first'))).rejects.toThrow(/租约/);
+    expect(await storage.list('manifests/')).toEqual([]);
+    expect(await storage.list('backups/')).toEqual([]);
+  });
+
+  it.each(['manual', 'retention', 'distinct'])('checks case aliases before retiring a history object (%s)', async scenario => {
+    const storage = new MemoryStorage();
+    const writer = new CloudSyncManager(storage, device, { backup, maxVersions: 1 });
+    const path = await writeTemp('first.zip', 'first');
+    const original = (await writer.upload(path)).version;
+    const old = { ...original, id: 'OldID' };
+    const peer = { ...original, id: 'oldid', deviceId: 'peer' };
+    const index = (version: typeof old) => Buffer.from(JSON.stringify({
+      version: 1, versions: [version], latest: version.id, updatedAt: version.timestamp,
+    }));
+    await storage.put(key, index(old));
+    await storage.put('manifests/peer.json', index(peer));
+    await storage.put('backups/OldID.zip', Buffer.from('first'));
+    if (scenario === 'distinct') {
+      await storage.put('backups/oldid.zip', Buffer.from('first'));
+      await writer.deleteVersion(old.id);
+      expect(storage.bytes('backups/OldID.zip')).toBeNull();
+      expect(storage.text('backups/oldid.zip')).toBe('first');
+      return;
+    }
+    if (scenario === 'manual') {
+      await expect(writer.deleteVersion(old.id)).rejects.toThrow('E_CLOUD_VERSION_STILL_REFERENCED');
+    } else {
+      const uploaded = await writer.upload(path);
+      expect(uploaded.prunedVersions).toEqual([]);
+    }
+    expect((await writer.listVersions()).map(v => v.id)).toEqual(expect.arrayContaining(['OldID', 'oldid']));
+    expect(storage.text('backups/OldID.zip')).toBe('first');
+  });
+
+  it('does not adopt or retire another device’s hashed index as a raw legacy alias', async () => {
+    const storage = new MemoryStorage();
+    const first = managerOn(storage, device);
+    const original = (await first.upload(await writeTemp('first.zip', 'first'))).version;
+    const firstIndex = storage.text(key);
+    const other = new CloudSyncManager(storage, deviceIdShortHash(device), { backup, maxVersions: 1 });
+    const uploaded = await other.upload(await writeTemp('other.zip', 'other'));
+    expect(uploaded.prunedVersions).toEqual([]);
+    expect(storage.text(key)).toBe(firstIndex);
+    expect(storage.text(`backups/${original.id}.zip`)).toBe('first');
+    await expect(other.deleteVersion(original.id)).rejects.toThrow('版本不存在');
+    expect(await first.listVersions()).toHaveLength(2);
+  });
+
+  it('refuses to overwrite a legacy index occupying the modern key', async () => {
+    const storage = new MemoryStorage();
+    const otherId = deviceIdShortHash(device);
+    await managerOn(storage, otherId).upload(await writeTemp('first.zip', 'first'));
+    const otherIndex = storage.bytes(`manifests/${deviceIdShortHash(otherId)}.json`)!;
+    await storage.put(key, otherIndex);
+    await expect(managerOn(storage, device).upload(await writeTemp('new.zip', 'new')))
+      .rejects.toThrow('E_CLOUD_MANIFEST_CONFLICT');
+    expect(storage.bytes(key)).toEqual(otherIndex);
+    expect(await storage.list('backups/')).toHaveLength(1);
+  });
+
+  it.each(['missing', 'truncated', 'timeout', 'unsorted'])('preserves a usable restore point (%s)', async fault => {
+    let latestKey = '';
+    const storage = new class extends MemoryStorage {
+      override async stat(name: string) {
+        if (name === latestKey && fault === 'timeout') throw new Error('offline');
+        return super.stat(name);
+      }
+    }();
+    const writer = new CloudSyncManager(storage, device, { backup, maxVersions: 2 });
+    const full = await writeTemp('full.zip', 'restore');
+    const original = (await writer.upload(full, null, null, 'disaster_recovery')).version;
+    const latest = (await writer.upload(full, null, null, 'disaster_recovery')).version;
+    latestKey = `backups/${latest.id}.zip`;
+    const snapshot = JSON.parse(storage.text(key)!);
+    snapshot.versions[0].timestamp = '2025-02-05T00:00:00Z';
+    snapshot.versions[1].timestamp = '2025-02-03T00:00:00Z';
+    if (fault === 'unsorted') snapshot.versions.reverse();
+    if (fault === 'missing') await storage.delete(latestKey);
+    if (fault === 'truncated') await storage.put(latestKey, Buffer.from('r'));
+    await storage.put(key, Buffer.from(JSON.stringify(snapshot)));
+    const result = await writer.upload(await writeTemp('portable.zip', 'part'), null, null, 'partial_archive');
+    expect(result.prunedVersions).toEqual(fault === 'unsorted' ? [original.id] : []);
+    const survivingId = fault === 'unsorted' ? latest.id : original.id;
+    const reader = managerOn(storage, 'independent');
+    expect(await readFile((await reader.download(survivingId, await tempDir())).localPath, 'utf8')).toBe('restore');
+    if (fault === 'missing' || fault === 'truncated') {
+      const next = await writer.upload(await writeTemp('next.zip', 'next'), null, null, 'partial_archive');
+      expect(next.prunedVersions).toEqual([result.version.id]);
+      expect((await reader.listVersions()).map(v => v.id)).toEqual([next.version.id, latest.id, original.id]);
+    }
+  });
+
+  it.each([false, true])('keeps the new export at a frozen clock (previous process %s)', async previousProcess => {
+    const storage = new MemoryStorage();
+    const writer = new CloudSyncManager(storage, device, { backup, maxVersions: 2 });
+    const full = await writeTemp('old.zip', 'old full');
+    const portable = await writeTemp('portable.zip', 'latest export');
+    const replacement = await writeTemp('new.zip', 'new full');
+    const imported = previousProcess ? {
+      ...(await managerOn(storage, device).upload(full, null, null, 'disaster_recovery')).version,
+      timestamp: '2099-01-01T00:00:00.000999999Z',
+    } : null;
+    if (imported) {
+      // A separate host can already have published at the last nanosecond of
+      // this same wall millisecond, even when our process clock starts at zero.
+      const remote = JSON.parse(storage.text(key)!);
+      remote.versions[0].timestamp = imported.timestamp;
+      remote.updatedAt = imported.timestamp;
+      await storage.put(key, Buffer.from(JSON.stringify(remote)));
+    }
+    vi.useFakeTimers({ toFake: ['Date', 'performance'], now: new Date('2099-01-01T00:00:00Z') });
+    try {
+      const first = imported ?? (await writer.upload(full, null, null, 'disaster_recovery')).version;
+      const second = (await writer.upload(portable, null, null, 'partial_archive')).version;
+      const third = await writer.upload(replacement, null, null, 'disaster_recovery');
+      expect(timestampNanos(second.timestamp)).toBeGreaterThan(timestampNanos(first.timestamp));
+      expect(timestampNanos(third.version.timestamp)).toBeGreaterThan(timestampNanos(second.timestamp));
+      expect(third.prunedVersions).toEqual([first.id]);
+      expect(storage.bytes(`backups/${first.id}.zip`)).toBeNull();
+      const reader = managerOn(storage, 'peer');
+      expect((await reader.listVersions()).map(v => v.id)).toEqual([third.version.id, second.id]);
+      expect(await readFile((await reader.download(second.id, await tempDir())).localPath, 'utf8')).toBe('latest export');
+      expect(await readFile((await reader.download(null, await tempDir())).localPath, 'utf8')).toBe('new full');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([1, 2, 10])('retains a full restore point through a run of portable exports (limit %d)', async maxVersions => {
+    const storage = new MemoryStorage();
+    const writer = new CloudSyncManager(storage, device, { backup, maxVersions });
+    const full = await writeTemp('full.zip', 'complete learning data');
+    const portable = await writeTemp('portable.zip', 'selected learning data');
+    const original = (await writer.upload(full, null, null, 'disaster_recovery')).version;
+    let latestId = '';
+    for (let i = 0; i <= maxVersions; i++) {
+      latestId = (await writer.upload(portable, null, null, 'partial_archive')).version.id;
+    }
+    const reader = managerOn(storage, 'second-device');
+    const versions = await reader.listVersions();
+    expect(versions).toHaveLength(Math.max(2, maxVersions));
+    expect(versions.map(v => v.id)).toContain(latestId);
+    expect(await readFile((await reader.download(original.id, await tempDir())).localPath, 'utf8')).toBe('complete learning data');
+    const replacement = await writer.upload(full, null, null, 'disaster_recovery');
+    expect(replacement.prunedVersions).toContain(original.id);
+    expect(await reader.listVersions()).toHaveLength(maxVersions);
+  });
+
+  it.each([true, false])('preserves a prior download when one manifest has a wrong size (resumable %s)', async resumable => {
+    const storage = resumable ? new ResumableMemoryStorage() : new MemoryStorage();
+    const writer = managerOn(storage, device);
+    const original = (await writer.upload(await writeTemp('essay.zip', 'essay'))).version;
+    const manifest = JSON.parse(storage.text(key)!);
+    const dir = await tempDir();
+    const target = join(dir, `${original.id}.zip`);
+    await writeFile(target, 'local copy');
+    for (const size of [original.size + 1, 0]) {
+      manifest.versions[0].size = size;
+      await storage.put(key, Buffer.from(JSON.stringify(manifest)));
+      const reader = managerOn(storage, 'another-device');
+      await expect(reader.download(original.id, dir)).rejects.toThrow('备份大小与云端清单不符');
+      expect(await readFile(target, 'utf8')).toBe('local copy');
+      const check = await runRepoCheck(storage);
+      expect(check.status).toBe('problemsFound');
+      expect(check.problems).toContainEqual(expect.objectContaining({ kind: 'corruptManifest', versionId: original.id }));
+    }
+    manifest.versions[0].size = original.size;
+    await storage.put(key, Buffer.from(JSON.stringify(manifest)));
+    expect((await runRepoCheck(storage)).status).toBe('ok');
+    expect(await readFile((await writer.download(original.id, dir)).localPath, 'utf8')).toBe('essay');
+  });
+
+  it.each(['checksum', 'size', 'recoveryKind'])('blocks mismatched %s across indexes and exposes it to read-only inspection', async field => {
+    const storage = new MemoryStorage();
+    const writer = managerOn(storage, device);
+    const original = (await writer.upload(await writeTemp('draft.zip', 'essay'), null, null, 'partial_archive')).version;
+    const legacy = JSON.parse(storage.text(key)!);
+    legacy.versions[0][field] = { checksum: 'a'.repeat(64), size: original.size + 1, recoveryKind: 'disaster_recovery' }[field];
+    await storage.put(oldKey, Buffer.from(JSON.stringify(legacy)));
+    await expect(writer.listVersions()).rejects.toThrow('E_CLOUD_MANIFEST_CONFLICT');
+    await expect(writer.download(original.id, await tempDir())).rejects.toThrow('E_CLOUD_MANIFEST_CONFLICT');
+    await expect(writer.deleteVersion(original.id)).rejects.toThrow('E_CLOUD_MANIFEST_CONFLICT');
+    expect((await runRepoCheck(storage)).problems).toContainEqual(expect.objectContaining({
+      kind: 'conflictingManifestEntry', versionId: original.id,
+    }));
+    expect(storage.text(`backups/${original.id}.zip`)).toBe('essay');
+  });
+
+  it('preserves recovery metadata from the new index if a legacy alias omits it', async () => {
+    const storage = new MemoryStorage();
+    const writer = managerOn(storage, device);
+    await writer.upload(await writeTemp('draft.zip', 'essay'), null, null, 'partial_archive');
+    const legacy = JSON.parse(storage.text(key)!);
+    delete legacy.versions[0].recoveryKind;
+    legacy.versions[0].checksum = legacy.versions[0].checksum.toUpperCase();
+    await storage.put('manifest.json', Buffer.from(JSON.stringify(legacy)));
+    expect(await writer.listVersions()).toEqual([expect.objectContaining({ recoveryKind: 'partial_archive' })]);
+  });
+
+  it('a lost final PUT response leaves a downloadable version for the next device', async () => {
+    const storage = new class extends MemoryStorage {
+      override async put(name: string, bytes: Uint8Array) {
+        await super.put(name, bytes);
+        if (name === key) throw new Error('response lost');
+      }
+    }();
+    await expect(managerOn(storage, device).upload(await writeTemp('new.zip', 'review-42'))).rejects.toThrow('response lost');
+    const downloaded = await managerOn(storage, 'new-device').download(null, await tempDir());
+    expect(await readFile(downloaded.localPath, 'utf8')).toBe('review-42');
+  });
+
+  it.each(['broken', 'future'])('reading a %s manifest is repeatable and never rewrites it', async kind => {
+    const storage = new MemoryStorage();
+    const original = kind === 'broken' ? '{' : JSON.stringify({
+      version: 99, future: true, versions: [], updatedAt: '2026-11-21T00:00:00Z',
+    });
+    await storage.put(key, Buffer.from(original));
+    const peer = managerOn(storage, 'new-device');
+    const error = kind === 'broken' ? '损坏' : 'E_CLOUD_MANIFEST_VERSION';
+    await expect(peer.listVersions()).rejects.toThrow(error);
+    await expect(peer.listVersions()).rejects.toThrow(error);
+    expect(storage.deleted).toEqual([]);
+    expect(storage.putLog).toEqual([key]);
+    await expect(managerOn(storage, device).upload(await writeTemp('new.zip', 'newer'))).rejects.toThrow(error);
+    expect(storage.text(key)).toBe(original);
+  });
+
+  it.each(['legacy', 'other', 'single', 'fallback', 'truncated'])('does not prune still referenced or uncertain ZIPs (%s)', async scenario => {
+    const storage = new class extends MemoryStorage {
+      override async delete(name: string) {
+        if (name === oldKey) throw new Error('old client still writing');
+        await super.delete(name);
+      }
+      override async listOutcome(prefix: string) {
+        return { files: await this.list(prefix), truncated: scenario === 'truncated' && prefix === 'manifests/' };
+      }
+    }();
+    const writer = new CloudSyncManager(storage, device, { backup, maxVersions: 1 });
+    const previous = await writer.upload(await writeTemp('original.zip', 'first'));
+    const alias = { legacy: oldKey, other: 'manifests/other.json', single: 'manifest.json', fallback: 'manifest.json.bak', truncated: null }[scenario];
+    if (alias) await storage.put(alias, storage.bytes(key)!);
+    const result = await writer.upload(await writeTemp('next.zip', 'second'));
+    expect(result.prunedVersions).toEqual([]);
+    expect(JSON.parse(storage.text(key)!).versions.map((v: { id: string }) => v.id)).toContain(previous.version.id);
+    expect(storage.text(`backups/${previous.version.id}.zip`)).toBe('first');
+    expect(storage.text(`backups/${result.version.id}.zip`)).toBe('second');
+  });
+
+  it('does not delete a shared ZIP or claim success when another manifest retains it', async () => {
+    const storage = new MemoryStorage();
+    const writer = managerOn(storage, device);
+    const original = await writer.upload(await writeTemp('original.zip', 'keep'));
+    await storage.put('manifest.json', storage.bytes(key)!);
+    await expect(writer.deleteVersion(original.version.id)).rejects.toThrow('E_CLOUD_VERSION_STILL_REFERENCED');
+    expect(storage.text(`backups/${original.version.id}.zip`)).toBe('keep');
   });
 });

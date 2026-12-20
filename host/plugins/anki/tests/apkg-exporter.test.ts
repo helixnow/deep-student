@@ -220,6 +220,30 @@ describe('crates/dstu-anki/src/apkg_exporter_service.rs::tests', () => {
     expect(convert([structuredClone(first)])[0]![6]).toEqual([0, 1]);
   });
 
+  it('reunites edited imported clozes with their full text and preserves the edited Back Extra', () => {
+    const full = '光反应生成{{c1::ATP}}和{{c2::NADPH}}';
+    const answer = '光反应的两种产物';
+    const cards = ['光反应生成{{c1::ATP}}和NADPH', '光反应生成ATP和{{c2::NADPH}}'].map((focused, ord) => {
+      const card = testCard(String(ord), focused, answer);
+      card.text = focused;
+      card.extra_fields = {
+        AnkiCardScope: 'card', AnkiCardOrd: String(ord), AnkiModelId: '100', AnkiNoteId: '200',
+        Text: full, 'Back Extra': ord === 0 ? answer : '产物',
+      };
+      // Previous editor builds wrote a second field instead of updating Back Extra.
+      if (ord === 1) card.extra_fields.Extra = answer;
+      return card;
+    });
+    const convert = (fields: string[]) => convertCardsToAnkiRecordsWithFields(cards, 'Cloze', fields);
+    const result = convert(['Text', 'Back Extra']);
+    expect(result).toHaveLength(1);
+    expect(result[0]![2]).toBe(full + '\u001f' + answer);
+    expect(result[0]![6]).toEqual([0, 1]);
+    expect(() => convert(['Text', 'Back Extra', 'Extra'])).toThrow(/字段或标签/);
+    cards[0]!.extra_fields['Back Extra'] = '另一条批注';
+    expect(() => convert(['Text', 'Back Extra'])).toThrow(/字段或标签/);
+  });
+
   it('test_clean_template_placeholders_keep_fields', () => {
     const input = 'Hello {{Front}} and {{Back}}';
     expect(cleanTemplatePlaceholders(input)).toBe('Hello {{Front}} and {{Back}}');
@@ -338,6 +362,11 @@ describe('crates/dstu-anki/src/apkg_exporter_service.rs::tests', () => {
 
     const fresh = testCard('fresh', 'Q', 'A');
     fresh.extra_fields = { AnkiIvl: '10', AnkiReps: '0' };
+    expect(cardSchedRestore(fresh)).toBeNull();
+
+    fresh.extra_fields = { AnkiSchedType: '0', AnkiQueue: '-1' };
+    expect(cardSchedRestore(fresh)).toMatchObject({ fsrs: { cardType: 0, queue: -1 } });
+    fresh.extra_fields.AnkiFsrs = JSON.stringify({ state: 0, susp: false });
     expect(cardSchedRestore(fresh)).toBeNull();
 
     const reviewed = testCard('reviewed', 'Q', 'A');

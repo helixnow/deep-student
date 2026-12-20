@@ -141,14 +141,21 @@ describe('S3 boundary with the production S3Storage client (AWS SDK)', () => {
     const service = await start('s3-paged');
     const storage = s3(service);
     await storage.checkConnection();
+    const probe = service.requests();
+    expect(probe).toHaveLength(1);
+    expect(probe[0]!.query).toContain('list-type=2');
+    expect(new URLSearchParams(probe[0]!.query).get('max-keys')).toBe('1');
     await storage.put('docs/a.txt', enc('alpha'));
     expect(dec(await storage.get('docs/a.txt'))).toBe('alpha');
     expect(await storage.stat('docs/a.txt')).toMatchObject({ key: 'docs/a.txt', size: 5 });
 
     const paged = (await storage.list('paged/')).map(file => file.key).sort();
     expect(paged).toEqual(['paged/p0.txt', 'paged/p1.txt', 'paged/p2.txt', 'paged/p3.txt', 'paged/p4.txt']);
-    const lists = service.requests().filter(entry => entry.method === 'GET' && entry.query.includes('list-type=2'));
+    const lists = service.requests().slice(probe.length)
+      .filter(entry => entry.method === 'GET' && entry.query.includes('list-type=2'));
     expect(lists).toHaveLength(3); // maxKeys=2 → pages of 2, 2, 1
+    expect(lists.map(entry => new URLSearchParams(entry.query).has('continuation-token')))
+      .toEqual([false, true, true]);
 
     await storage.delete('docs/a.txt');
     expect(await storage.get('docs/a.txt')).toBeNull();

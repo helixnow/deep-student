@@ -380,6 +380,8 @@
     }
   },
   "matrix": {
+    "moveToQuadrant": "移动到象限",
+    "dragToQuadrant": "拖拽移动到其他象限",
     "urgentImportant": "重要且紧急",
     "importantNotUrgent": "重要不紧急",
     "urgentNotImportant": "紧急不重要",
@@ -388,6 +390,7 @@
     "dropHere": "放到这里"
   },
   "reviewLink": {
+    "reviewNotesCta": "复习待看笔记 ({{count}})",
     "cards": "卡片 {{count}}",
     "mistakes": "错题 {{count}}",
     "notes": "笔记 {{count}}",
@@ -467,6 +470,9 @@
     }
   },
   "subtasks": {
+    "actions": "「{{title}}」的操作",
+    "up": "上移",
+    "down": "下移",
     "title": "子任务",
     "progress": "子任务 {{done}}/{{total}}",
     "addPlaceholder": "添加子任务...",
@@ -534,6 +540,9 @@
     "noSearchResultsHint": "换个关键词试试。"
   },
   "detail": {
+    "unsavedChangesPrompt": "有未保存修改，确定放弃？",
+    "continueEditing": "继续编辑",
+    "discardChanges": "放弃修改",
     "title": "详情",
     "updatedAt": "更新于 {{date}}",
     "reminderAtTime": "准点",
@@ -562,6 +571,12 @@
     "tags": "标签"
   },
   "reminder": {
+    "off": "通知未开启",
+    "allowInSettings": "已保存提醒时间。请在系统设置里允许通知，以便按时收到提醒。",
+    "policyOff": "系统通知已在应用内关闭。请在设置的通用选项中开启通知。",
+    "openSettings": "打开通知设置",
+    "manualSettings": "请在系统设置中找到 Deep Student，打开通知。",
+    "late": "提醒晚于截止时间，请核对日期。",
     "clear": "清除提醒",
     "notificationTitle": "提醒：{{title}}",
     "notificationBody": "该处理这条待办了",
@@ -674,7 +689,18 @@
     "title": "待办标题"
   },
   "pomodoro": {
+    "taskSwitch": {
+      "title": "切换专注任务",
+      "free": "自由专注",
+      "elapsed": "「{{current}}」已专注 {{elapsed}}。",
+      "restart": "结束并新开",
+      "transfer": "整轮转移",
+      "restartHint": "结束并新开　已用时间记给「{{current}}」，本轮标记为中断。「{{target}}」从头开始（{{duration}}）。",
+      "transferHint": "整轮转移　本轮全部时间记给「{{target}}」，计时进度保持不变。"
+    },
     "modes": {
+      "focusPaused": "专注已暂停",
+      "breakPaused": "{{phase}}已暂停",
       "focusing": "专注中",
       "shortBreak": "短休息",
       "longBreak": "长休息",
@@ -691,6 +717,9 @@
       "finishEarly": "提前完成并记录",
       "finishEarlyShort": "结束预览（不足 1 分钟不计番茄）",
       "finishEarlyShortHint": "专注不足 1 分钟，仅作为短时预览结束，不计入完整番茄数",
+      "finishCompact": "提前完成",
+      "finishPreviewCompact": "结束（不计数）",
+      "stopProgress": "停止将保留 {{time}}，不计番茄",
       "skipBreak": "跳过休息",
       "skipPhase": "跳过到休息",
       "bindTodo": "绑定待办任务",
@@ -733,6 +762,7 @@
       "rain": "雨声"
     },
     "statsPopover": {
+      "loadFailed": "暂时无法读取专注趋势",
       "title": "专注趋势",
       "rangeDays": "{{count}} 天",
       "heatmap": "热力图",
@@ -747,6 +777,7 @@
       "weekFlat": "与上周同期持平",
       "weekNoBase": "上周同期无记录",
       "emptyHint": "完成第一个番茄后，这里会出现你的专注趋势",
+      "partialLoadFailed": "未能加载{{sections}}",
       "weekCompareTitle": "本周 vs 上周",
       "weekNarrativeUp": "比上周同期多专注了 {{value}}%，保持住！",
       "weekNarrativeDown": "比上周同期少了 {{value}}%，今天补一个番茄吧",
@@ -839,7 +870,7 @@
       "hintEscSuffix": " 退出",
       "hintSpacePrefix": "",
       "hintSpaceSuffix": " 暂停/恢复",
-      "tapToPause": "轻触屏幕暂停 / 恢复"
+      "tapToPause": "轻触空白处暂停或继续"
     },
     "presets": {
       "label": "时长快捷预设",
@@ -889,6 +920,10 @@
     "selectMode": "选择"
   },
   "quickAdd": {
+    "added": "已添加",
+    "undone": "已撤销",
+    "failed": "添加失败「{{title}}」",
+    "dismiss": "忽略",
     "removeToken": "移除",
     "focusShortcutHint": "按 N 快速添加待办",
     "continuousHint": "Enter 连续添加 · Esc 收起",

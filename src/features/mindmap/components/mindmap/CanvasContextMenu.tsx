@@ -1,6 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { TFunction } from 'i18next';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Z_INDEX } from '@/config/zIndex';
@@ -8,7 +7,6 @@ import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence'
 import {
   Plus,
   Pencil,
-  Check,
   CheckCircle,
   CheckSquare,
   Circle,
@@ -55,13 +53,16 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsButton } from '@/components/ui/DsButton';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { AppMenuItem, AppMenuSubLevelProvider } from '@/components/ui/app-menu';
+import { addVisualViewportChangeListener, getVisualViewportSize } from '@/components/ui/visualViewport';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { MindMapSubmenu } from '../shared/MindMapSubmenu';
 import { tweenFast, transitionInstant } from '@/styles/motion-springs';
 import {
   BACK_PRIORITY,
   registerBackHandler,
 } from '@/app/navigation/androidBackCoordinator';
 import { useMindMapStore, useMindMapStoreApi } from '../../store';
-import type { MindMapStoreApi } from '../../store';
 import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
 import type { MindMapBatchNodeUpdate } from '../../store/mindmapStoreTypes';
 import { useMindMapIsActive } from '../../MindMapActiveContext';
@@ -73,12 +74,10 @@ import { serializeNodesToOutlineText } from '../../utils/node/outlineText';
 import { countAllDescendants } from '../../utils/layout/countDescendants';
 import { resolveSiblingRangeForSummary } from '../../utils/summaryBraces';
 import {
-  encodeMindMapClipboard,
-  fingerprintText,
-  readMindMapClipboard,
-  writeMindMapClipboard,
-} from '../../utils/clipboardCodec';
-import { looksLikeMarkdownList, markdownListToNodes } from '../../utils/pasteMarkdown';
+  copyNodesWithSystemClipboard,
+  cutNodesWithSystemClipboard,
+  pasteNodesWithSystemClipboard,
+} from '../../hooks/mindMapClipboardActions';
 import type { MindMapNode, SubtreeStructureClass, UpdateNodeParams } from '../../types';
 import { getQuickTextColors, getQuickBgColors } from '../../constants';
 import { EmojiPicker } from '../shared/EmojiPicker';
@@ -132,168 +131,7 @@ function normalizeSafeHref(raw: string): { ok: true; href: string | undefined } 
   }
 }
 
-function countForestNodes(nodes: MindMapNode[]): number {
-  let count = 0;
-  const stack = [...nodes];
-  while (stack.length > 0) {
-    const item = stack.pop()!;
-    count += 1;
-    if (item.children?.length) stack.push(...item.children);
-  }
-  return count;
-}
-
-function resolveClipboardTargetNodes(
-  root: MindMapNode,
-  rawIds: string[],
-  options?: { excludeRoot?: boolean },
-): { ids: string[]; nodes: MindMapNode[] } {
-  let sourceIds = rawIds;
-  if (!options?.excludeRoot && rawIds.includes(root.id) && root.children.length > 0) {
-    sourceIds = root.children.map((child) => child.id);
-  }
-  const ids = collectTopLevelNodeIds(root, sourceIds, options);
-  const { nodeById } = getCachedNodeIndex(root);
-  return {
-    ids,
-    nodes: ids.flatMap((id) => {
-      const item = nodeById.get(id);
-      return item ? [item] : [];
-    }),
-  };
-}
-
-/**
- * 复用系统剪贴板编解码器执行节点复制（供右键菜单与触屏工具条共享），
- * 让跨导图无损粘贴与跨应用 Markdown 粘贴即时生效。
- */
-export function copyNodesWithSystemClipboard(
-  storeApi: MindMapStoreApi,
-  rawIds: string[],
-  t: TFunction<'mindmap'>,
-): void {
-  const state = storeApi.getState();
-  const { ids, nodes } = resolveClipboardTargetNodes(state.document.root, rawIds);
-  if (ids.length === 0) return;
-  state.copyNodes(ids);
-  if (nodes.length > 0) {
-    void writeMindMapClipboard(nodes);
-    showGlobalNotification(
-      'success',
-      t('shellV2.clipboard.copiedNodes', {
-        count: countForestNodes(nodes),
-        defaultValue: '已复制 {{count}} 个节点',
-      }),
-    );
-  }
-}
-
-/** 复用系统剪贴板编解码器执行节点剪切（自动保护根节点） */
-export function cutNodesWithSystemClipboard(
-  storeApi: MindMapStoreApi,
-  rawIds: string[],
-  t: TFunction<'mindmap'>,
-): void {
-  const state = storeApi.getState();
-  const { ids, nodes } = resolveClipboardTargetNodes(state.document.root, rawIds, {
-    excludeRoot: true,
-  });
-  if (ids.length === 0) return;
-  state.cutNodes(ids);
-  if (nodes.length > 0) {
-    void writeMindMapClipboard(nodes);
-    showGlobalNotification(
-      'success',
-      t('shellV2.clipboard.cutNodes', {
-        count: countForestNodes(nodes),
-        defaultValue: '已剪切 {{count}} 个节点',
-      }),
-    );
-  }
-}
-
-/**
- * 复用系统剪贴板仲裁器执行粘贴：
- * 1. 系统剪贴板不可读/为空 → 回退 store 内部剪贴板；
- * 2. 指纹与本实例内部剪贴板一致 → 走内部 pasteNodes（保留 cut 清空语义）；
- * 3. 结构化载荷（跨导图）→ 灌回内部剪贴板后 pasteNodes；
- * 4. Markdown 列表 / HTML 大纲 → pasteMarkdownChildren 自动生成层级子树；
- * 5. 多行纯文本 → pasteTextChildren 逐行生成子节点。
- */
-export async function pasteNodesWithSystemClipboard(
-  storeApi: MindMapStoreApi,
-  targetId: string,
-  t: TFunction<'mindmap'>,
-): Promise<boolean> {
-  const read = await readMindMapClipboard();
-  const state = storeApi.getState();
-
-  if (read.kind === 'empty') {
-    if (state.clipboard && state.clipboard.nodes.length > 0) {
-      state.pasteNodes(targetId);
-      return true;
-    }
-    showGlobalNotification(
-      'info',
-      t('clipboard.empty', { defaultValue: '剪贴板为空' }),
-    );
-    return false;
-  }
-
-  if (state.clipboard && state.clipboard.nodes.length > 0 && read.text !== null) {
-    const encoded = encodeMindMapClipboard(state.clipboard.nodes);
-    if (encoded && encoded.payload.fingerprint === fingerprintText(read.text)) {
-      state.pasteNodes(targetId);
-      return true;
-    }
-  }
-
-  if (read.kind === 'structured') {
-    const hydrated = {
-      nodes: read.payload.nodes,
-      sourceOperation: 'copy' as const,
-      copiedAt: read.payload.copiedAt,
-    };
-    type ClipboardState = ReturnType<MindMapStoreApi['getState']>['clipboard'];
-    storeApi.setState({ clipboard: hydrated as unknown as ClipboardState });
-    storeApi.getState().pasteNodes(targetId);
-    return true;
-  }
-
-  const text = read.text;
-  if (!text?.trim()) return false;
-
-  const markdown =
-    read.kind === 'markdown'
-      ? read.markdown
-      : looksLikeMarkdownList(text)
-        ? text
-        : null;
-  if (markdown) {
-    try {
-      if (markdownListToNodes(markdown).length > 0) {
-        state.pasteMarkdownChildren(targetId, markdown);
-        return true;
-      }
-    } catch {
-      showGlobalNotification(
-        'warning',
-        t('clipboard.pasteParseFailed', {
-          defaultValue: '粘贴内容过大或层级过深，无法解析',
-        }),
-      );
-      return false;
-    }
-  }
-
-  const lines =
-    read.kind === 'lines'
-      ? read.lines
-      : text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  if (lines.length === 0) return false;
-  state.pasteTextChildren(targetId, lines);
-  return true;
-}
+export { copyNodesWithSystemClipboard, cutNodesWithSystemClipboard, pasteNodesWithSystemClipboard };
 
 interface CanvasContextMenuProps {
   isOpen: boolean;
@@ -320,7 +158,7 @@ interface CanvasContextMenuProps {
 
 /** 菜单外壳：对齐 AppMenu 的 --menu-shell-* 语言（与全局下拉/右键菜单同族） */
 const MENU_SHELL_CLASS = cn(
-  'mindmap-container fixed min-w-[200px] max-w-[248px]',
+  'mindmap-container fixed mm-node-menu min-w-[200px] max-w-[248px]',
   'max-h-[calc(100vh-16px)] rounded-[var(--menu-shell-radius)]',
   'border border-[var(--menu-shell-border)] bg-[var(--menu-shell-surface)]',
   'text-[var(--menu-shell-foreground)] shadow-[var(--menu-shell-shadow)]',
@@ -342,31 +180,21 @@ interface MenuItemProps {
 }
 
 const MenuItem: React.FC<MenuItemProps> = ({ icon, label, shortcut, destructive, disabled, active, onClick }) => (
-  <DsButton variant="ghost"
-    role="menuitem"
-    {...{ [MENU_ITEM_ATTR]: '' }}
-    className={cn(
-      'flex items-center gap-2 w-full px-2.5 py-1.5 rounded-[var(--menu-shell-row-radius)] text-[13px] text-left transition-colors',
-      'focus-visible:outline-none focus-visible:bg-[var(--menu-shell-row-hover)]',
-      destructive
-        ? 'text-destructive hover:bg-destructive/10 focus-visible:bg-destructive/10'
-        : active
-          ? 'text-primary font-medium hover:bg-[var(--menu-shell-row-hover)]'
-          : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
-      disabled && 'opacity-40 pointer-events-none'
-    )}
-    onClick={onClick}
+  <AppMenuItem
+    data-mm-menuitem=""
+    icon={icon}
+    shortcut={shortcut}
+    destructive={destructive}
+    checked={active || undefined}
     disabled={disabled}
+    onClick={(event) => {
+      // 画布由 exec 决定是否收起，多次设置颜色和优先级时保持打开。
+      event.preventDefault();
+      onClick();
+    }}
   >
-    <span className="w-4 h-4 flex-shrink-0 flex items-center justify-center">{icon}</span>
-    <span className="flex-1">{label}</span>
-    {active && (
-      <Check size={12} className="text-primary mr-1 shrink-0" aria-hidden="true" />
-    )}
-    {shortcut && (
-      <span className="text-[11px] text-muted-foreground ml-auto pl-2 flex-shrink-0">{shortcut}</span>
-    )}
-  </DsButton>
+    {label}
+  </AppMenuItem>
 );
 
 const MenuSeparator: React.FC = () => (
@@ -387,7 +215,7 @@ export const ColorPalette: React.FC<{
 }> = ({ colors, activeColor, onSelect }) => {
   const { t } = useTranslation('mindmap');
   return (
-    <div className="flex flex-wrap items-center gap-1 px-2 py-1.5">
+    <div className="mm-menu-swatches flex flex-wrap items-center gap-1 px-2 py-1.5">
       {colors.map(color => {
         const selected = activeColor === color;
         const label = t('contextMenu.selectColor', {
@@ -440,6 +268,11 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
 }) => {
   const { t } = useTranslation('mindmap');
   const menuRef = useRef<HTMLDivElement>(null);
+  // 子菜单通过 portal 与画布菜单并列挂载，不能只用 contains 判断内外。
+  const menuOwner = React.useId();
+  const inSubmenu = useCallback((target: EventTarget | null) =>
+    target instanceof Element && target.closest('[data-mm-menu-owner]')?.getAttribute('data-mm-menu-owner') === menuOwner,
+  [menuOwner]);
   const hrefInputRef = useRef<HTMLInputElement>(null);
   const {
     onCompositionStart: onHrefCompositionStart,
@@ -728,13 +561,17 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
     if (!isOpen) return;
 
     const handleClickOutside = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as HTMLElement)) {
+      if (menuRef.current && !menuRef.current.contains(e.target as HTMLElement) && !inSubmenu(e.target)) {
         onClose();
       }
     };
     const handleEscape = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isHrefComposingKeyEvent(e)) return;
-      if (e.key !== 'Escape') return;
+      if (e.defaultPrevented || e.key !== 'Escape') return;
+      if (isHrefComposingKeyEvent(e)) {
+        if (inSubmenu(e.target)) e.stopPropagation();
+        return;
+      }
+      if (!showHrefPanel && !showIconPanel && inSubmenu(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
       if (showHrefPanel) {
@@ -749,19 +586,16 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
     };
     // 菜单内部滚动（如 emoji 面板）不应触发关闭
     const handleScroll = (e: Event) => {
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return;
+      if (inSubmenu(e.target) || (e.target instanceof Node && menuRef.current?.contains(e.target))) return;
       onClose();
     };
 
-    window.addEventListener('mousedown', handleClickOutside);
-    window.addEventListener('keydown', handleEscape, true);
-    window.addEventListener('scroll', handleScroll, true);
-    return () => {
-      window.removeEventListener('mousedown', handleClickOutside);
-      window.removeEventListener('keydown', handleEscape, true);
-      window.removeEventListener('scroll', handleScroll, true);
-    };
-  }, [confirmingDelete, isHrefComposingKeyEvent, isOpen, onClose, showHrefPanel, showIconPanel]);
+    return registerEventEntries([
+      { target: 'window', type: 'mousedown', listener: handleClickOutside as EventListener },
+      { target: 'window', type: 'keydown', listener: handleEscape as EventListener, options: true },
+      { target: 'window', type: 'scroll', listener: handleScroll, options: true },
+    ]);
+  }, [confirmingDelete, inSubmenu, isHrefComposingKeyEvent, isOpen, onClose, showHrefPanel, showIconPanel]);
 
   // 打开时把焦点移入菜单容器（方向键立即可用），关闭时归还原焦点
   useEffect(() => {
@@ -778,30 +612,37 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
         return;
       }
       const active = window.document.activeElement;
-      const focusIsOurs = active === window.document.body || (menuEl?.contains(active) ?? false);
+      const focusIsOurs = active === window.document.body || inSubmenu(active) || (menuEl?.contains(active) ?? false);
       if (focusIsOurs && prevActive instanceof HTMLElement && prevActive.isConnected) {
         prevActive.focus({ preventScroll: true });
       }
     };
-  }, [isOpen, storeApi]);
+  }, [inSubmenu, isOpen, storeApi]);
 
   // 越界钳位：渲染后同步测量，定位完成前保持不可见，避免第一帧闪跳
   useLayoutEffect(() => {
     if (!isOpen) return;
     const menu = menuRef.current;
     if (!menu) return;
-    const rect = menu.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-
-    let x = position.x;
-    let y = position.y;
-    if (x + rect.width > vw - 8) x = vw - rect.width - 8;
-    if (y + rect.height > vh - 8) y = vh - rect.height - 8;
-    if (x < 8) x = 8;
-    if (y < 8) y = 8;
-    setCoords(prev => (prev?.left === x && prev.top === y ? prev : { left: x, top: y }));
-  }, [isOpen, position, showIconPanel, showHrefPanel, confirmingDelete]);
+    const place = () => {
+      const { width, height } = getVisualViewportSize();
+      menu.style.maxHeight = Math.max(0, height - 16) + 'px';
+      // 不使用入场动画期间已缩放的包围盒。
+      const left = Math.max(8, Math.min(position.x, width - menu.offsetWidth - 8));
+      const top = Math.max(8, Math.min(position.y, height - menu.offsetHeight - 8));
+      setCoords(prev => prev?.left === left && prev.top === top ? prev : { left, top });
+    };
+    place();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place);
+    observer?.observe(menu);
+    const dispose = registerEventEntries([{ target: 'window', type: 'resize', listener: place }]);
+    const unsubscribe = addVisualViewportChangeListener(place);
+    return () => {
+      observer?.disconnect();
+      unsubscribe();
+      dispose();
+    };
+  }, [isOpen, position.x, position.y, nodeId, associationId, paneMenu]);
 
   /** 方向键 / Home / End 在菜单项间移动焦点（roving focus） */
   const handleMenuKeyDown = useCallback((e: React.KeyboardEvent) => {
@@ -828,6 +669,7 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
     else if (e.key === 'Home') next = 0;
     else next = items.length - 1;
     items[next]?.focus({ preventScroll: true });
+    items[next]?.scrollIntoView?.({ block: 'nearest' });
   }, []);
 
   const menuStyle: React.CSSProperties = {
@@ -943,6 +785,25 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
 
   if (!nodeId || !node) return null;
 
+  const collapseItem = hasChildren && (
+    <MenuItem
+      icon={isCollapsed
+        ? <CaretRight className="w-4 h-4" />
+        : <CaretDown className="w-4 h-4" />}
+      label={isCollapsed ? t('actions.expand') : t('actions.collapse')}
+      shortcut={isCollapsed ? '⌘]' : '⌘['}
+      onClick={() => exec(() => toggleCollapse(nodeId))}
+    />
+  );
+
+  const focusBranchItem = (
+    <MenuItem
+      icon={<MagnifyingGlassPlus size={16} />}
+      label={t('outline.enterFocusMode')}
+      onClick={() => exec(() => onFocusBranch?.(nodeId))}
+    />
+  );
+
   /** 格式类快捷按钮（加粗/标题等）：保持菜单打开，可连续操作 */
   const formatBtnClass = (activeState: boolean) => cn(
     'w-7 aspect-square [@media(pointer:coarse)]:!w-11 flex items-center justify-center rounded-[var(--menu-shell-row-radius)]',
@@ -950,13 +811,13 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
     activeState && 'bg-[var(--menu-shell-row-active)] text-primary',
   );
 
-  return createPortal(
+  const nodeMenu = (
     <ScrollArea
       ref={menuRef}
       role="menu"
       tabIndex={-1}
       aria-label={t('contextMenu.nodeMenuLabel', { defaultValue: '节点菜单' })}
-      className={MENU_SHELL_CLASS}
+      className={cn(MENU_SHELL_CLASS, 'w-[min(248px,calc(100vw-16px))]')}
       data-testid="mm-context-menu"
       data-state={menuDataState}
       aria-hidden={exiting || undefined}
@@ -1009,540 +870,520 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
         })}
       />
 
-      <MenuItem
-        icon={<Link className="w-4 h-4" />}
-        label={t('contextMenu.linkResource')}
-        onClick={() => exec(() => {
-          if (nodeId) onOpenResourcePicker?.(nodeId);
-        })}
-      />
-
-      <MenuItem
-        icon={<LineSegment className="w-4 h-4" />}
-        label={t('association.add', { defaultValue: '添加关联线' })}
-        shortcut="⌘L"
-        onClick={() => exec(() => {
-          if (nodeId) onStartAssociation?.(nodeId);
-        })}
-      />
-
-      {!isRoot && (
+      <MenuSeparator />
+      <MindMapSubmenu owner={menuOwner} icon={<Link size={16} />} label={t('contextMenu.insertGroup')}>
         <MenuItem
-          icon={<MagnifyingGlassPlus className="w-4 h-4" />}
-          label={t('outline.enterFocusMode')}
+          icon={<Link className="w-4 h-4" />}
+          label={t('contextMenu.linkResource')}
           onClick={() => exec(() => {
-            if (nodeId) onFocusBranch?.(nodeId);
+            if (nodeId) onOpenResourcePicker?.(nodeId);
           })}
         />
-      )}
 
-      {/* 单选非根节点：异构子分支结构与平衡布局左右侧锁定 */}
-      {!isBatchSelection && !isRoot && !reciteMode && (
-        <>
-          <MenuSeparator />
-          <div className="flex items-center gap-2 px-2 pt-1 pb-0.5 text-xs text-muted-foreground select-none">
-            <GitBranch className="w-4 h-4 flex-shrink-0" />
-            <span>{t('contextMenu.branchStructure')}</span>
-          </div>
+        <MenuItem
+          icon={<LineSegment className="w-4 h-4" />}
+          label={t('association.add', { defaultValue: '添加关联线' })}
+          shortcut="⌘L"
+          onClick={() => exec(() => {
+            if (nodeId) onStartAssociation?.(nodeId);
+          })}
+        />
+        {/* 添加图标：内联展开 emoji 面板（不再另开弹层） */}
+        <MenuItem
+          icon={node.style?.icon
+            ? <span className="text-sm leading-none">{node.style.icon}</span>
+            : <Smiley className="w-4 h-4" />}
+          label={t('contextMenu.addIcon', { defaultValue: '添加图标' })}
+          onClick={() => setShowIconPanel(v => !v)}
+        />
+        {showIconPanel && (
+          <EmojiPicker
+            value={node.style?.icon}
+            onChange={(emoji) => exec(
+              () => applyBatchUpdate((target) => ({ style: { ...target.style, icon: emoji } })),
+              { keepOpen: true },
+            )}
+            onClose={() => setShowIconPanel(false)}
+            className="!w-full !border-0 !bg-transparent !shadow-none !rounded-none px-1.5 pb-1"
+          />
+        )}
+        {/* 添加/编辑超链接：内联输入框（不弹 Dialog，IME 安全） */}
+        <MenuItem
+          icon={<LinkSimple className="w-4 h-4" />}
+          label={node.href
+            ? t('contextMenu.editHref', { defaultValue: '编辑超链接' })
+            : t('contextMenu.addHref', { defaultValue: '添加超链接' })}
+          active={Boolean(node.href)}
+          onClick={() => setShowHrefPanel(v => !v)}
+        />
+        {showHrefPanel && (
           <div
-            className="flex flex-wrap items-center gap-1 px-2 py-1"
-            role="group"
-            aria-label={t('contextMenu.branchStructure')}
-            data-testid="mm-ctx-branch-structure"
+            className="flex flex-col gap-1.5 px-2 pb-1.5 pt-0.5"
+            onClick={(e) => e.stopPropagation()}
           >
-            {CONTEXT_SUBTREE_STRUCTURES.map((opt) => {
-              const currentStructure = node.structureClass ?? null;
-              const active = currentStructure === opt.value;
-              const slug = opt.value ?? 'inherit';
-              return (
+            <input
+              ref={hrefInputRef}
+              type="url"
+              value={hrefDraft}
+              onChange={(e) => setHrefDraft(e.target.value)}
+              onCompositionStart={onHrefCompositionStart}
+              onCompositionEnd={onHrefCompositionEnd}
+              onKeyDown={(e) => {
+                if (isHrefComposingKeyEvent(e)) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleSaveHref();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setShowHrefPanel(false);
+                }
+              }}
+              placeholder="https://..."
+              aria-label={t('contextMenu.hrefInputLabel', { defaultValue: '超链接地址' })}
+              className="h-7 [@media(pointer:coarse)]:min-h-[44px] w-full rounded-[var(--menu-shell-row-radius)] border border-[var(--menu-shell-border)] bg-[var(--mm-bg)] px-2 text-xs text-[var(--menu-shell-foreground)] outline-none focus:border-primary"
+            />
+            <div className="flex items-center justify-end gap-1">
+              {node.href && (
                 <DsButton
-                  key={slug}
                   variant="ghost"
                   size="sm"
-                  {...{ [MENU_ITEM_ATTR]: '' }}
-                  className={cn(
-                    '!px-1.5 py-0.5 text-2xs rounded-[var(--menu-shell-row-radius)]',
-                    active
-                      ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
-                      : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
-                  )}
-                  aria-pressed={active}
-                  onClick={() =>
-                    exec(
-                      () => updateNode(nodeId, { structureClass: opt.value }),
-                      { keepOpen: true },
-                    )
-                  }
-                  data-testid={`mm-ctx-structure-${slug}`}
+                  className="px-2 py-0.5 text-xs"
+                  onClick={() => exec(() => {
+                    applyBatchUpdate(() => ({ href: undefined }));
+                    setHrefDraft('');
+                    setShowHrefPanel(false);
+                  }, { keepOpen: true })}
                 >
-                  {t(opt.labelKey)}
+                  {t('contextMenu.clearHref', { defaultValue: '清除' })}
                 </DsButton>
-              );
-            })}
-          </div>
-
-          {isFirstLevelChild && isBalancedCanvasLayout && (
-            <>
-              <div className="flex items-center gap-2 px-2 pt-1 pb-0.5 text-xs text-muted-foreground select-none">
-                <span>{t('contextMenu.pinSide')}</span>
-              </div>
-              <div
-                className="flex flex-wrap items-center gap-1 px-2 py-1"
-                role="group"
-                aria-label={t('contextMenu.pinSide')}
-                data-testid="mm-ctx-pin-side"
+              )}
+              <DsButton
+                variant="primary"
+                size="sm"
+                className="px-2.5 py-0.5 text-xs"
+                onClick={handleSaveHref}
               >
-                {CONTEXT_PIN_SIDES.map((opt) => {
-                  const currentSide = node.preferredSide ?? null;
-                  const active = currentSide === opt.value;
-                  const slug = opt.value ?? 'auto';
-                  return (
-                    <DsButton
-                      key={slug}
-                      variant="ghost"
-                      size="sm"
-                      {...{ [MENU_ITEM_ATTR]: '' }}
-                      className={cn(
-                        '!px-1.5 py-0.5 text-2xs rounded-[var(--menu-shell-row-radius)]',
-                        active
-                          ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
-                          : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
-                      )}
-                      aria-pressed={active}
-                      onClick={() =>
-                        exec(
-                          () => updateNode(nodeId, { preferredSide: opt.value }),
-                          { keepOpen: true },
-                        )
-                      }
-                      data-testid={`mm-ctx-pin-side-${slug}`}
-                    >
-                      {t(opt.labelKey)}
-                    </DsButton>
-                  );
-                })}
-              </div>
-            </>
-          )}
-        </>
-      )}
-
-      <MenuSeparator />
-
-      {/* 画布原生一键 AI 助手分区 */}
-      {!reciteMode && (
-        <>
-          <div className="flex items-center gap-2 px-2 pt-1 pb-0.5 text-xs font-medium text-muted-foreground select-none">
-            <span>{t('contextMenu.aiAssistant', { defaultValue: 'AI 助手' })}</span>
+                {t('common.save', { defaultValue: '保存' })}
+              </DsButton>
+            </div>
           </div>
-          <MenuItem
-            icon={<TreeStructure className="w-4 h-4" />}
-            label={t('contextMenu.aiExpand', { defaultValue: 'AI 扩写子节点' })}
-            onClick={() => exec(() => handleAiNodeAction('expand'))}
-          />
-          <MenuItem
-            icon={<ListBullets className="w-4 h-4" />}
-            label={t('contextMenu.aiSummarize', { defaultValue: 'AI 总结当前分支' })}
-            onClick={() => exec(() => handleAiNodeAction('summarize'))}
-          />
-          <MenuItem
-            icon={<MagicWand className="w-4 h-4" />}
-            label={t('contextMenu.aiCloze', { defaultValue: 'AI 智能生成挖空' })}
-            onClick={() => exec(() => handleAiNodeAction('cloze'))}
-          />
-          <MenuItem
-            icon={<ChatCircleDots className="w-4 h-4" />}
-            label={t('contextMenu.aiAsk', { defaultValue: '追问当前知识点' })}
-            onClick={() => exec(() => handleAiNodeAction('ask'))}
-          />
-          <MenuSeparator />
-        </>
-      )}
+        )}
+      </MindMapSubmenu>
+      {!isRoot && (
+        (isBatchSelection || reciteMode) && !hasChildren ? focusBranchItem : (
+          <MindMapSubmenu owner={menuOwner} icon={<GitBranch size={16} />} label={t('contextMenu.branchGroup')}>
+            {collapseItem}
+            {focusBranchItem}
+            {!isBatchSelection && !reciteMode && (
+              <>
+                <MenuSeparator />
+                <div className="flex items-center gap-2 px-2 pt-1 pb-0.5 text-xs text-muted-foreground select-none">
+                  <GitBranch className="w-4 h-4 flex-shrink-0" />
+                  <span>{t('contextMenu.branchStructure')}</span>
+                </div>
+                <div
+                  className="flex flex-wrap items-center gap-1 px-2 py-1"
+                  role="group"
+                  aria-label={t('contextMenu.branchStructure')}
+                  data-testid="mm-ctx-branch-structure"
+                >
+                  {CONTEXT_SUBTREE_STRUCTURES.map((opt) => {
+                    const currentStructure = node.structureClass ?? null;
+                    const active = currentStructure === opt.value;
+                    const slug = opt.value ?? 'inherit';
+                    return (
+                      <DsButton
+                        key={slug}
+                        variant="ghost"
+                        size="sm"
+                        {...{ [MENU_ITEM_ATTR]: '' }}
+                        className={cn(
+                          '!px-1.5 py-0.5 text-2xs rounded-[var(--menu-shell-row-radius)]',
+                          active
+                            ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
+                            : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
+                        )}
+                        aria-pressed={active}
+                        onClick={() =>
+                          exec(
+                            () => updateNode(nodeId, { structureClass: opt.value }),
+                            { keepOpen: true },
+                          )
+                        }
+                        data-testid={`mm-ctx-structure-${slug}`}
+                      >
+                        {t(opt.labelKey)}
+                      </DsButton>
+                    );
+                  })}
+                </div>
 
-      <MenuItem
-        icon={node.completed
-          ? <Circle className="w-4 h-4" />
-          : <CheckCircle className="w-4 h-4" />}
-        label={node.completed ? t('contextMenu.unmarkComplete') : t('contextMenu.markComplete')}
-        active={node.completed}
-        onClick={() => exec(() => applyBatchUpdate(() => ({ completed: !node.completed })), { keepOpen: true })}
-      />
-      <MenuItem
-        icon={<CheckSquare className="w-4 h-4" />}
-        label={t('contextMenu.toggleCheckbox', { defaultValue: '显示待办勾选框' })}
-        active={Boolean(node.style?.showCheckbox)}
-        onClick={() => exec(() => {
-          const nextShow = !node.style?.showCheckbox;
-          applyBatchUpdate((target) => ({
-            style: { ...target.style, showCheckbox: nextShow ? true : undefined },
-          }));
-        }, { keepOpen: true })}
-      />
-      {/* 添加图标：内联展开 emoji 面板（不再另开弹层） */}
-      <MenuItem
-        icon={node.style?.icon
-          ? <span className="text-sm leading-none">{node.style.icon}</span>
-          : <Smiley className="w-4 h-4" />}
-        label={t('contextMenu.addIcon', { defaultValue: '添加图标' })}
-        onClick={() => setShowIconPanel(v => !v)}
-      />
-      {showIconPanel && (
-        <EmojiPicker
-          value={node.style?.icon}
-          onChange={(emoji) => exec(
-            () => applyBatchUpdate((target) => ({ style: { ...target.style, icon: emoji } })),
+                {isFirstLevelChild && isBalancedCanvasLayout && (
+                  <>
+                    <div className="flex items-center gap-2 px-2 pt-1 pb-0.5 text-xs text-muted-foreground select-none">
+                      <span>{t('contextMenu.pinSide')}</span>
+                    </div>
+                    <div
+                      className="flex flex-wrap items-center gap-1 px-2 py-1"
+                      role="group"
+                      aria-label={t('contextMenu.pinSide')}
+                      data-testid="mm-ctx-pin-side"
+                    >
+                      {CONTEXT_PIN_SIDES.map((opt) => {
+                        const currentSide = node.preferredSide ?? null;
+                        const active = currentSide === opt.value;
+                        const slug = opt.value ?? 'auto';
+                        return (
+                          <DsButton
+                            key={slug}
+                            variant="ghost"
+                            size="sm"
+                            {...{ [MENU_ITEM_ATTR]: '' }}
+                            className={cn(
+                              '!px-1.5 py-0.5 text-2xs rounded-[var(--menu-shell-row-radius)]',
+                              active
+                                ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
+                                : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
+                            )}
+                            aria-pressed={active}
+                            onClick={() =>
+                              exec(
+                                () => updateNode(nodeId, { preferredSide: opt.value }),
+                                { keepOpen: true },
+                              )
+                            }
+                            data-testid={`mm-ctx-pin-side-${slug}`}
+                          >
+                            {t(opt.labelKey)}
+                          </DsButton>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+          </MindMapSubmenu>
+        )
+      )}
+      <MindMapSubmenu owner={menuOwner} icon={<Palette size={16} />} label={t('contextMenu.textStyleGroup')}>
+        {/* B / I / U / S | H1 / H2 / H3 / T */}
+        <div className="mm-menu-format px-2 py-1" role="group" aria-label={t('contextMenu.textStyleGroup', { defaultValue: '文本样式' })}>
+          {[
+            { key: 'bold', icon: TextB, prop: 'fontWeight' as const, val: 'bold' as const, cur: node.style?.fontWeight },
+            { key: 'italic', icon: TextItalic, prop: 'fontStyle' as const, val: 'italic' as const, cur: node.style?.fontStyle },
+            { key: 'underline', icon: TextUnderline, prop: 'textDecoration' as const, val: 'underline' as const, cur: node.style?.textDecoration },
+            { key: 'strikethrough', icon: TextStrikethrough, prop: 'textDecoration' as const, val: 'line-through' as const, cur: node.style?.textDecoration },
+          ].map(({ key, icon: Icon, prop, val, cur }) => (
+            <DsButton variant="ghost" key={key}
+              {...{ [MENU_ITEM_ATTR]: '' }}
+              className={formatBtnClass(cur === val)}
+              onClick={() => exec(
+                () => applyBatchUpdate((target) => ({
+                  style: { ...target.style, [prop]: cur === val ? undefined : val },
+                })),
+                { keepOpen: true },
+              )}
+              aria-pressed={cur === val}
+              title={t(`contextMenu.${key}`)}
+            ><Icon className="w-4 h-4" /></DsButton>
+          ))}
+          {([['h1', TextHOne], ['h2', TextHTwo], ['h3', TextHThree]] as const).map(([level, Icon]) => (
+            <DsButton variant="ghost" key={level}
+              {...{ [MENU_ITEM_ATTR]: '' }}
+              className={formatBtnClass(node.style?.headingLevel === level)}
+              onClick={() => exec(
+                () => applyBatchUpdate((target) => ({
+                  style: {
+                    ...target.style,
+                    headingLevel: node.style?.headingLevel === level ? undefined : level,
+                  },
+                })),
+                { keepOpen: true },
+              )}
+              aria-pressed={node.style?.headingLevel === level}
+              title={t(`contextMenu.${level === 'h1' ? 'heading1' : level === 'h2' ? 'heading2' : 'heading3'}`)}
+            ><Icon className="w-4 h-4" /></DsButton>
+          ))}
+          <DsButton variant="ghost"
+            {...{ [MENU_ITEM_ATTR]: '' }}
+            className={formatBtnClass(!node.style?.headingLevel)}
+            onClick={() => exec(
+              () => applyBatchUpdate((target) => ({ style: { ...target.style, headingLevel: undefined } })),
+              { keepOpen: true },
+            )}
+            aria-pressed={!node.style?.headingLevel}
+            title={t('contextMenu.normalText')}
+          ><TextT className="w-4 h-4" /></DsButton>
+        </div>
+        <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-muted-foreground select-none">
+          <Palette className="w-4 h-4 flex-shrink-0" />
+          <span>{t('contextMenu.textColor')}</span>
+        </div>
+        <ColorPalette
+          colors={quickTextColors}
+          activeColor={node.style?.textColor}
+          onSelect={(color) => exec(
+            () => applyBatchUpdate((target) => ({ style: { ...target.style, textColor: color } })),
             { keepOpen: true },
           )}
-          onClose={() => setShowIconPanel(false)}
-          className="!w-full !border-0 !bg-transparent !shadow-none !rounded-none px-1.5 pb-1"
         />
-      )}
-      {/* 添加/编辑超链接：内联输入框（不弹 Dialog，IME 安全） */}
-      <MenuItem
-        icon={<LinkSimple className="w-4 h-4" />}
-        label={node.href
-          ? t('contextMenu.editHref', { defaultValue: '编辑超链接' })
-          : t('contextMenu.addHref', { defaultValue: '添加超链接' })}
-        active={Boolean(node.href)}
-        onClick={() => setShowHrefPanel(v => !v)}
-      />
-      {showHrefPanel && (
+        <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-muted-foreground select-none">
+          <Highlighter className="w-4 h-4 flex-shrink-0" />
+          <span>{t('contextMenu.highlight')}</span>
+        </div>
+        <ColorPalette
+          colors={quickBgColors}
+          activeColor={node.style?.bgColor}
+          onSelect={(color) => exec(
+            () => applyBatchUpdate((target) => ({ style: { ...target.style, bgColor: color } })),
+            { keepOpen: true },
+          )}
+        />
+      </MindMapSubmenu>
+      <MindMapSubmenu owner={menuOwner} icon={<CheckSquare size={16} />} label={t('contextMenu.taskGroup')}>
+        <MenuItem
+          icon={node.completed
+            ? <Circle className="w-4 h-4" />
+            : <CheckCircle className="w-4 h-4" />}
+          label={node.completed ? t('contextMenu.unmarkComplete') : t('contextMenu.markComplete')}
+          active={node.completed}
+          onClick={() => exec(() => applyBatchUpdate(() => ({ completed: !node.completed })), { keepOpen: true })}
+        />
+        <MenuItem
+          icon={<CheckSquare className="w-4 h-4" />}
+          label={t('contextMenu.toggleCheckbox', { defaultValue: '显示待办勾选框' })}
+          active={Boolean(node.style?.showCheckbox)}
+          onClick={() => exec(() => {
+            const nextShow = !node.style?.showCheckbox;
+            applyBatchUpdate((target) => ({
+              style: { ...target.style, showCheckbox: nextShow ? true : undefined },
+            }));
+          }, { keepOpen: true })}
+        />
+        {/* W08 快捷属性：优先级 P1–P6 / 清除 */}
+        <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-muted-foreground select-none">
+          <Flag className="w-4 h-4 flex-shrink-0" />
+          <span>{t('contextMenu.priority', { defaultValue: '优先级' })}</span>
+        </div>
         <div
-          className="flex flex-col gap-1.5 px-2 pb-1.5 pt-0.5"
-          onClick={(e) => e.stopPropagation()}
+          className="flex flex-wrap items-center gap-1 px-2 py-1"
+          role="group"
+          aria-label={t('contextMenu.priority', { defaultValue: '优先级' })}
         >
-          <input
-            ref={hrefInputRef}
-            type="url"
-            value={hrefDraft}
-            onChange={(e) => setHrefDraft(e.target.value)}
-            onCompositionStart={onHrefCompositionStart}
-            onCompositionEnd={onHrefCompositionEnd}
-            onKeyDown={(e) => {
-              if (isHrefComposingKeyEvent(e)) return;
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                e.stopPropagation();
-                handleSaveHref();
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopPropagation();
-                setShowHrefPanel(false);
-              }
-            }}
-            placeholder="https://..."
-            aria-label={t('contextMenu.hrefInputLabel', { defaultValue: '超链接地址' })}
-            className="h-7 [@media(pointer:coarse)]:min-h-[44px] w-full rounded-[var(--menu-shell-row-radius)] border border-[var(--menu-shell-border)] bg-[var(--mm-bg)] px-2 text-xs text-[var(--menu-shell-foreground)] outline-none focus:border-primary"
-          />
-          <div className="flex items-center justify-end gap-1">
-            {node.href && (
+          {PRIORITY_LEVELS.map((level) => {
+            const active = node.priority === level;
+            return (
               <DsButton
+                key={level}
                 variant="ghost"
                 size="sm"
-                className="px-2 py-0.5 text-xs"
-                onClick={() => exec(() => {
-                  applyBatchUpdate(() => ({ href: undefined }));
-                  setHrefDraft('');
-                  setShowHrefPanel(false);
-                }, { keepOpen: true })}
+                {...{ [MENU_ITEM_ATTR]: '' }}
+                className={cn(
+                  '!min-w-[26px] !px-1 py-0.5 text-[11px] font-semibold rounded-[var(--menu-shell-row-radius)]',
+                  '[@media(pointer:coarse)]:!min-w-11',
+                  active
+                    ? 'bg-[var(--menu-shell-row-active)] text-primary'
+                    : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
+                )}
+                aria-pressed={active}
+                aria-label={t('node.priorityBadge', { level, defaultValue: `优先级 ${level}` })}
+                onClick={() => exec(
+                  () => applyBatchUpdate(() => ({ priority: active ? undefined : level })),
+                  { keepOpen: true },
+                )}
               >
-                {t('contextMenu.clearHref', { defaultValue: '清除' })}
+                P{level}
               </DsButton>
-            )}
-            <DsButton
-              variant="primary"
-              size="sm"
-              className="px-2.5 py-0.5 text-xs"
-              onClick={handleSaveHref}
-            >
-              {t('common.save', { defaultValue: '保存' })}
-            </DsButton>
-          </div>
+            );
+          })}
+          <DsButton
+            variant="ghost"
+            size="icon"
+            iconOnly
+            {...{ [MENU_ITEM_ATTR]: '' }}
+            className="!w-6 !min-w-0 !p-0 aspect-square rounded-[var(--menu-shell-row-radius)] [@media(pointer:coarse)]:!w-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)]"
+            aria-label={t('contextMenu.clearPriority', { defaultValue: '清除优先级' })}
+            onClick={() => exec(() => applyBatchUpdate(() => ({ priority: undefined })), { keepOpen: true })}
+          >
+            <X className="w-2.5 h-2.5" />
+          </DsButton>
         </div>
-      )}
 
-      {/* W08 快捷属性：优先级 P1–P6 / 清除 */}
-      <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-muted-foreground select-none">
-        <Flag className="w-4 h-4 flex-shrink-0" />
-        <span>{t('contextMenu.priority', { defaultValue: '优先级' })}</span>
-      </div>
-      <div
-        className="flex flex-wrap items-center gap-1 px-2 py-1"
-        role="group"
-        aria-label={t('contextMenu.priority', { defaultValue: '优先级' })}
-      >
-        {PRIORITY_LEVELS.map((level) => {
-          const active = node.priority === level;
-          return (
-            <DsButton
-              key={level}
-              variant="ghost"
-              size="sm"
-              {...{ [MENU_ITEM_ATTR]: '' }}
-              className={cn(
-                '!min-w-[26px] !px-1 py-0.5 text-[11px] font-semibold rounded-[var(--menu-shell-row-radius)]',
-                '[@media(pointer:coarse)]:!min-w-11',
-                active
-                  ? 'bg-[var(--menu-shell-row-active)] text-primary'
-                  : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
-              )}
-              aria-pressed={active}
-              aria-label={t('node.priorityBadge', { level, defaultValue: `优先级 ${level}` })}
-              onClick={() => exec(
-                () => applyBatchUpdate(() => ({ priority: active ? undefined : level })),
-                { keepOpen: true },
-              )}
-            >
-              P{level}
-            </DsButton>
-          );
-        })}
-        <DsButton
-          variant="ghost"
-          size="icon"
-          iconOnly
-          {...{ [MENU_ITEM_ATTR]: '' }}
-          className="!w-6 !min-w-0 !p-0 aspect-square rounded-[var(--menu-shell-row-radius)] [@media(pointer:coarse)]:!w-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)]"
-          aria-label={t('contextMenu.clearPriority', { defaultValue: '清除优先级' })}
-          onClick={() => exec(() => applyBatchUpdate(() => ({ priority: undefined })), { keepOpen: true })}
+        {/* W08 快捷属性：完成进度 0%–100% / 清除 */}
+        <div className="flex items-center gap-2 px-2 pt-1 pb-0.5 text-[13px] text-muted-foreground select-none">
+          <ChartPieSlice className="w-4 h-4 flex-shrink-0" />
+          <span>{t('contextMenu.progress', { defaultValue: '完成进度' })}</span>
+        </div>
+        <div
+          className="flex flex-wrap items-center gap-1 px-2 py-1"
+          role="group"
+          aria-label={t('contextMenu.progress', { defaultValue: '完成进度' })}
         >
-          <X className="w-2.5 h-2.5" />
-        </DsButton>
-      </div>
-
-      {/* W08 快捷属性：完成进度 0%–100% / 清除 */}
-      <div className="flex items-center gap-2 px-2 pt-1 pb-0.5 text-[13px] text-muted-foreground select-none">
-        <ChartPieSlice className="w-4 h-4 flex-shrink-0" />
-        <span>{t('contextMenu.progress', { defaultValue: '完成进度' })}</span>
-      </div>
-      <div
-        className="flex flex-wrap items-center gap-1 px-2 py-1"
-        role="group"
-        aria-label={t('contextMenu.progress', { defaultValue: '完成进度' })}
-      >
-        {PROGRESS_PRESETS.map((percent) => {
-          const active = node.progress === percent;
-          return (
-            <DsButton
-              key={percent}
-              variant="ghost"
-              size="sm"
-              {...{ [MENU_ITEM_ATTR]: '' }}
-              className={cn(
-                '!min-w-[32px] !px-1 py-0.5 text-[11px] tabular-nums rounded-[var(--menu-shell-row-radius)]',
-                '[@media(pointer:coarse)]:!min-w-11',
-                active
-                  ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
-                  : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
-              )}
-              aria-pressed={active}
-              aria-label={t('node.progressLabel', { percent, defaultValue: `进度 ${percent}%` })}
-              onClick={() => exec(
-                () => applyBatchUpdate(() => ({ progress: active ? undefined : percent })),
-                { keepOpen: true },
-              )}
-            >
-              {percent}%
-            </DsButton>
-          );
-        })}
-        <DsButton
-          variant="ghost"
-          size="icon"
-          iconOnly
-          {...{ [MENU_ITEM_ATTR]: '' }}
-          className="!w-6 !min-w-0 !p-0 aspect-square rounded-[var(--menu-shell-row-radius)] [@media(pointer:coarse)]:!w-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)]"
-          aria-label={t('contextMenu.clearProgress', { defaultValue: '清除进度' })}
-          onClick={() => exec(() => applyBatchUpdate(() => ({ progress: undefined })), { keepOpen: true })}
-        >
-          <X className="w-2.5 h-2.5" />
-        </DsButton>
-      </div>
-
-      {/* B / I / U / S | H1 / H2 / H3 / T */}
-      <div className="flex flex-wrap items-center gap-1 px-2 py-1" role="group" aria-label={t('contextMenu.textStyleGroup', { defaultValue: '文本样式' })}>
-        {[
-          { key: 'bold', icon: TextB, prop: 'fontWeight' as const, val: 'bold' as const, cur: node.style?.fontWeight },
-          { key: 'italic', icon: TextItalic, prop: 'fontStyle' as const, val: 'italic' as const, cur: node.style?.fontStyle },
-          { key: 'underline', icon: TextUnderline, prop: 'textDecoration' as const, val: 'underline' as const, cur: node.style?.textDecoration },
-          { key: 'strikethrough', icon: TextStrikethrough, prop: 'textDecoration' as const, val: 'line-through' as const, cur: node.style?.textDecoration },
-        ].map(({ key, icon: Icon, prop, val, cur }) => (
-          <DsButton variant="ghost" key={key}
+          {PROGRESS_PRESETS.map((percent) => {
+            const active = node.progress === percent;
+            return (
+              <DsButton
+                key={percent}
+                variant="ghost"
+                size="sm"
+                {...{ [MENU_ITEM_ATTR]: '' }}
+                className={cn(
+                  '!min-w-[32px] !px-1 py-0.5 text-[11px] tabular-nums rounded-[var(--menu-shell-row-radius)]',
+                  '[@media(pointer:coarse)]:!min-w-11',
+                  active
+                    ? 'bg-[var(--menu-shell-row-active)] text-primary font-medium'
+                    : 'text-[var(--menu-shell-foreground)] hover:bg-[var(--menu-shell-row-hover)]',
+                )}
+                aria-pressed={active}
+                aria-label={t('node.progressLabel', { percent, defaultValue: `进度 ${percent}%` })}
+                onClick={() => exec(
+                  () => applyBatchUpdate(() => ({ progress: active ? undefined : percent })),
+                  { keepOpen: true },
+                )}
+              >
+                {percent}%
+              </DsButton>
+            );
+          })}
+          <DsButton
+            variant="ghost"
+            size="icon"
+            iconOnly
             {...{ [MENU_ITEM_ATTR]: '' }}
-            className={formatBtnClass(cur === val)}
-            onClick={() => exec(
-              () => applyBatchUpdate((target) => ({
-                style: { ...target.style, [prop]: cur === val ? undefined : val },
-              })),
-              { keepOpen: true },
-            )}
-            aria-pressed={cur === val}
-            title={t(`contextMenu.${key}`)}
-          ><Icon className="w-4 h-4" /></DsButton>
-        ))}
-        <div className="w-px h-4 bg-[var(--menu-shell-border)] mx-0.5" />
-        {([['h1', TextHOne], ['h2', TextHTwo], ['h3', TextHThree]] as const).map(([level, Icon]) => (
-          <DsButton variant="ghost" key={level}
-            {...{ [MENU_ITEM_ATTR]: '' }}
-            className={formatBtnClass(node.style?.headingLevel === level)}
-            onClick={() => exec(
-              () => applyBatchUpdate((target) => ({
-                style: {
-                  ...target.style,
-                  headingLevel: node.style?.headingLevel === level ? undefined : level,
-                },
-              })),
-              { keepOpen: true },
-            )}
-            aria-pressed={node.style?.headingLevel === level}
-            title={t(`contextMenu.${level === 'h1' ? 'heading1' : level === 'h2' ? 'heading2' : 'heading3'}`)}
-          ><Icon className="w-4 h-4" /></DsButton>
-        ))}
-        <DsButton variant="ghost"
-          {...{ [MENU_ITEM_ATTR]: '' }}
-          className={formatBtnClass(!node.style?.headingLevel)}
-          onClick={() => exec(
-            () => applyBatchUpdate((target) => ({ style: { ...target.style, headingLevel: undefined } })),
-            { keepOpen: true },
-          )}
-          aria-pressed={!node.style?.headingLevel}
-          title={t('contextMenu.normalText')}
-        ><TextT className="w-4 h-4" /></DsButton>
-      </div>
-      <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-muted-foreground select-none">
-        <Palette className="w-4 h-4 flex-shrink-0" />
-        <span>{t('contextMenu.textColor')}</span>
-      </div>
-      <ColorPalette
-        colors={quickTextColors}
-        activeColor={node.style?.textColor}
-        onSelect={(color) => exec(
-          () => applyBatchUpdate((target) => ({ style: { ...target.style, textColor: color } })),
-          { keepOpen: true },
-        )}
-      />
-      <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-muted-foreground select-none">
-        <Highlighter className="w-4 h-4 flex-shrink-0" />
-        <span>{t('contextMenu.highlight')}</span>
-      </div>
-      <ColorPalette
-        colors={quickBgColors}
-        activeColor={node.style?.bgColor}
-        onSelect={(color) => exec(
-          () => applyBatchUpdate((target) => ({ style: { ...target.style, bgColor: color } })),
-          { keepOpen: true },
-        )}
-      />
-
-      {/* 背诵与闪卡投影 / 归纳总结 / 引用与讲义：学习闭环入口 */}
-      <MenuSeparator />
-      {!reciteMode && (
-        <>
-          <MenuItem
-            icon={<Cards className="w-4 h-4" />}
-            label={t(
-              allTargetFlashcards ? 'mn5.unprojectFlashcard' : 'mn5.projectAsFlashcard',
-              { defaultValue: allTargetFlashcards ? '取消闪卡' : '转为闪卡' },
-            )}
-            active={allTargetFlashcards}
-            onClick={() => exec(() => {
-              if (targetNodes.length > 1) {
-                const nextEnabled = !allTargetFlashcards;
-                applyBatchUpdate((target) => {
-                  if ((target.isFlashcard === true) === nextEnabled) return null;
-                  return { isFlashcard: nextEnabled ? true : undefined };
-                });
-              } else {
-                toggleNodeFlashcard(nodeId);
-              }
-            })}
-          />
-          {canAddSummaryBrace && (
+            className="!w-6 !min-w-0 !p-0 aspect-square rounded-[var(--menu-shell-row-radius)] [@media(pointer:coarse)]:!w-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)]"
+            aria-label={t('contextMenu.clearProgress', { defaultValue: '清除进度' })}
+            onClick={() => exec(() => applyBatchUpdate(() => ({ progress: undefined })), { keepOpen: true })}
+          >
+            <X className="w-2.5 h-2.5" />
+          </DsButton>
+        </div>
+      </MindMapSubmenu>
+      <MindMapSubmenu owner={menuOwner} icon={<Cards size={16} />} label={t('contextMenu.studyGroup')}>
+        {!reciteMode && (
+          <>
             <MenuItem
-              icon={<BracketsCurly className="w-4 h-4" />}
-              label={t('mn5.addSummaryBrace', { defaultValue: '添加归纳总结' })}
+              icon={<Cards className="w-4 h-4" />}
+              label={t(
+                allTargetFlashcards ? 'mn5.unprojectFlashcard' : 'mn5.projectAsFlashcard',
+                { defaultValue: allTargetFlashcards ? '取消闪卡' : '转为闪卡' },
+              )}
+              active={allTargetFlashcards}
               onClick={() => exec(() => {
-                addSummaryBrace(summaryCandidateIds);
-              })}
-            />
-          )}
-          <MenuItem
-            icon={<EyeSlash className="w-4 h-4" />}
-            label={t('recite.blankBranch', { defaultValue: '挖空整个分支' })}
-            onClick={() => exec(() => {
-              const count = blankBranchNodes(nodeId);
-              if (count > 0) {
-                showGlobalNotification('success', t('recite.blankBranchDone', { count }));
-              }
-            })}
-          />
-          {hasSubtreeBlanks && (
-            <MenuItem
-              icon={<Eye className="w-4 h-4" />}
-              label={t('recite.clearBranchBlanks', { defaultValue: '清除分支挖空' })}
-              onClick={() => exec(() => {
-                const count = clearBranchBlanks(nodeId);
-                if (count > 0) {
-                  showGlobalNotification('success', t('recite.clearBranchBlanksDone', { count }));
+                if (targetNodes.length > 1) {
+                  const nextEnabled = !allTargetFlashcards;
+                  applyBatchUpdate((target) => {
+                    if ((target.isFlashcard === true) === nextEnabled) return null;
+                    return { isFlashcard: nextEnabled ? true : undefined };
+                  });
+                } else {
+                  toggleNodeFlashcard(nodeId);
                 }
               })}
             />
-          )}
-        </>
-      )}
-      <MenuItem
-        icon={<Quotes className="w-4 h-4" />}
-        label={t('toolbar.quoteToChat', { defaultValue: '引用到 AI 对话' })}
-        disabled={!mindmapId}
-        onClick={() => exec(handleQuoteToChat)}
-      />
-      <MenuItem
-        icon={<Article className="w-4 h-4" />}
-        label={t('mn5.exportHandout', { defaultValue: '导出讲义笔记' })}
-        disabled={!mindmapId || exportingHandout}
-        onClick={() => exec(handleExportHandout)}
-      />
-
-      <MenuSeparator />
-
-      <MenuItem
-        icon={<Copy className="w-4 h-4" />}
-        label={isBatchSelection ? `${t('contextMenu.copy')} (${targetIds.length})` : t('contextMenu.copy')}
-        shortcut="⌘C"
-        onClick={() => exec(() => copyNodesWithSystemClipboard(storeApi, targetIds, t))}
-      />
-      <MenuItem
-        icon={<Scissors className="w-4 h-4" />}
-        label={isBatchSelection ? `${t('contextMenu.cut')} (${deletableIds.length})` : t('contextMenu.cut')}
-        shortcut="⌘X"
-        disabled={deletableIds.length === 0}
-        onClick={() => exec(() => cutNodesWithSystemClipboard(storeApi, targetIds, t))}
-      />
-      <MenuItem
-        icon={<ClipboardText className="w-4 h-4" />}
-        label={t('contextMenu.pasteAsChild')}
-        shortcut="⌘V"
-        onClick={() => exec(() => {
-          void pasteNodesWithSystemClipboard(storeApi, nodeId, t);
-        })}
-      />
-
-      <MenuSeparator />
-
-      {hasChildren && (
+            {canAddSummaryBrace && (
+              <MenuItem
+                icon={<BracketsCurly className="w-4 h-4" />}
+                label={t('mn5.addSummaryBrace', { defaultValue: '添加归纳总结' })}
+                onClick={() => exec(() => {
+                  addSummaryBrace(summaryCandidateIds);
+                })}
+              />
+            )}
+            <MenuItem
+              icon={<EyeSlash className="w-4 h-4" />}
+              label={t('recite.blankBranch', { defaultValue: '挖空整个分支' })}
+              onClick={() => exec(() => {
+                const count = blankBranchNodes(nodeId);
+                if (count > 0) {
+                  showGlobalNotification('success', t('recite.blankBranchDone', { count }));
+                }
+              })}
+            />
+            {hasSubtreeBlanks && (
+              <MenuItem
+                icon={<Eye className="w-4 h-4" />}
+                label={t('recite.clearBranchBlanks', { defaultValue: '清除分支挖空' })}
+                onClick={() => exec(() => {
+                  const count = clearBranchBlanks(nodeId);
+                  if (count > 0) {
+                    showGlobalNotification('success', t('recite.clearBranchBlanksDone', { count }));
+                  }
+                })}
+              />
+            )}
+          </>
+        )}
         <MenuItem
-          icon={isCollapsed
-            ? <CaretRight className="w-4 h-4" />
-            : <CaretDown className="w-4 h-4" />}
-          label={isCollapsed ? t('actions.expand') : t('actions.collapse')}
-          shortcut={isCollapsed ? '⌘]' : '⌘['}
-          onClick={() => exec(() => toggleCollapse(nodeId))}
+          icon={<Article className="w-4 h-4" />}
+          label={t('mn5.exportHandout', { defaultValue: '导出讲义笔记' })}
+          disabled={!mindmapId || exportingHandout}
+          onClick={() => exec(handleExportHandout)}
         />
-      )}
+      </MindMapSubmenu>
+      <MindMapSubmenu owner={menuOwner} icon={<MagicWand size={16} />} label={t('contextMenu.aiAssistant')}>
+        <MenuItem
+          icon={<Quotes className="w-4 h-4" />}
+          label={t('toolbar.quoteToChat', { defaultValue: '引用到 AI 对话' })}
+          disabled={!mindmapId}
+          onClick={() => exec(handleQuoteToChat)}
+        />
+        {!reciteMode && (
+          <>
+            <MenuItem
+              icon={<TreeStructure className="w-4 h-4" />}
+              label={t('contextMenu.aiExpand', { defaultValue: 'AI 扩写子节点' })}
+              onClick={() => exec(() => handleAiNodeAction('expand'))}
+            />
+            <MenuItem
+              icon={<ListBullets className="w-4 h-4" />}
+              label={t('contextMenu.aiSummarize', { defaultValue: 'AI 总结当前分支' })}
+              onClick={() => exec(() => handleAiNodeAction('summarize'))}
+            />
+            <MenuItem
+              icon={<MagicWand className="w-4 h-4" />}
+              label={t('contextMenu.aiCloze', { defaultValue: 'AI 智能生成挖空' })}
+              onClick={() => exec(() => handleAiNodeAction('cloze'))}
+            />
+            <MenuItem
+              icon={<ChatCircleDots className="w-4 h-4" />}
+              label={t('contextMenu.aiAsk', { defaultValue: '追问当前知识点' })}
+              onClick={() => exec(() => handleAiNodeAction('ask'))}
+            />
+          </>
+        )}
+      </MindMapSubmenu>
+
+      <MindMapSubmenu owner={menuOwner} icon={<ClipboardText size={16} />} label={t('contextMenu.clipboardGroup')}>
+        <MenuItem
+          icon={<Copy className="w-4 h-4" />}
+          label={isBatchSelection ? `${t('contextMenu.copy')} (${targetIds.length})` : t('contextMenu.copy')}
+          shortcut="⌘C"
+          onClick={() => exec(() => copyNodesWithSystemClipboard(storeApi, targetIds, t))}
+        />
+        <MenuItem
+          icon={<Scissors className="w-4 h-4" />}
+          label={isBatchSelection ? `${t('contextMenu.cut')} (${deletableIds.length})` : t('contextMenu.cut')}
+          shortcut="⌘X"
+          disabled={deletableIds.length === 0}
+          onClick={() => exec(() => cutNodesWithSystemClipboard(storeApi, targetIds, t))}
+        />
+        <MenuItem
+          icon={<ClipboardText className="w-4 h-4" />}
+          label={t('contextMenu.pasteAsChild')}
+          shortcut="⌘V"
+          onClick={() => exec(() => {
+            void pasteNodesWithSystemClipboard(storeApi, nodeId, t);
+          })}
+        />
+      </MindMapSubmenu>
+      {isRoot && collapseItem}
 
       {deletableIds.length > 0 && (
         <>
-          {hasChildren && <MenuSeparator />}
+          <MenuSeparator />
           {/* 危险项内联确认：带子树或多选批量删除先原位展开确认条（无 Dialog），
               单叶子节点仍一步删除。确认态自动聚焦取消（误触安全默认）。 */}
           <AnimatePresence mode="wait" initial={false}>
@@ -1616,7 +1457,10 @@ const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boo
           </AnimatePresence>
         </>
       )}
-    </ScrollArea>,
+    </ScrollArea>
+  );
+  return createPortal(
+    <AppMenuSubLevelProvider key={nodeId} hoverDelay={220}>{nodeMenu}</AppMenuSubLevelProvider>,
     window.document.body
   );
 };

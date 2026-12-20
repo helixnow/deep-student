@@ -383,6 +383,26 @@ const countUpElapsed = (phaseStartedAt: number | null, fallback: number): number
   return Math.max(0, Math.floor((Date.now() - phaseStartedAt) / 1000));
 };
 
+/** 停止、换任务或跳到休息都保留本轮实际投入时间，不计为已完成的番茄。 */
+function recordInterruptedWork(state: PomodoroState): void {
+  const {
+    mode, status, currentTaskId, sessionStartTime, sessionCountUp, sessionDuration,
+    settings, phaseStartedAt, phaseEndsAt, phaseExtraSeconds, timeLeft,
+  } = state;
+  if (mode !== 'work' || !sessionStartTime) return;
+
+  // 优先用本轮锁定的模式与时长；旧持久化会话缺少锁定字段时再按运行状态推断。
+  const countUp = sessionCountUp ??
+    (phaseStartedAt != null || (status === 'paused' && phaseEndsAt == null && settings.countUp));
+  const planned = (sessionDuration ?? settings.workDuration) + phaseExtraSeconds;
+  const elapsed = countUp
+    ? (status === 'running' ? countUpElapsed(phaseStartedAt, timeLeft) : timeLeft)
+    : planned - (status === 'running' ? wallClockRemaining(phaseEndsAt, timeLeft) : timeLeft);
+  if (elapsed > 0) {
+    recordSession(currentTaskId, sessionStartTime, countUp ? elapsed : planned, elapsed, 'work', 'interrupted');
+  }
+}
+
 export const usePomodoroStore = create<PomodoroState>()(
   persist(
     (set, get) => ({
@@ -410,19 +430,11 @@ export const usePomodoroStore = create<PomodoroState>()(
         void flushPendingRecords().catch(error => console.warn('[Pomodoro] Record retry failed:', error));
         const {
           mode,
-          status,
           settings,
           currentTaskId,
           currentTaskTitle,
-          sessionStartTime,
-          phaseEndsAt,
-          phaseStartedAt,
-          timeLeft,
           lastActiveDate,
           completedPomodorosToday,
-          sessionCountUp,
-          sessionDuration,
-          phaseExtraSeconds,
         } = get();
 
         const today = localToday();
@@ -477,34 +489,7 @@ export const usePomodoroStore = create<PomodoroState>()(
         // 立即为新任务开启新番茄——而不是静默忽略新任务
         const isSwitchingTask = !!taskId && taskId !== currentTaskId;
         if (isSwitchingTask) {
-          if (mode === 'work' && sessionStartTime) {
-            // 以会话锁定的计时模式为准；旧持久化状态（无锁定字段）回退运行时特征推断
-            const isCountUpPhase =
-              sessionCountUp ??
-              (phaseStartedAt != null || (status === 'paused' && phaseEndsAt == null && settings.countUp));
-            if (isCountUpPhase) {
-              const elapsed = status === 'running' ? countUpElapsed(phaseStartedAt, timeLeft) : timeLeft;
-              if (elapsed > 0) {
-                recordSession(currentTaskId, sessionStartTime, elapsed, elapsed, 'work', 'interrupted');
-              }
-            } else {
-              // 计划总时长含 extendPhase 加时（优先采用开局锁定基础时长）
-              const planned = (sessionDuration ?? settings.workDuration) + phaseExtraSeconds;
-              const remaining =
-                status === 'running' ? wallClockRemaining(phaseEndsAt, timeLeft) : timeLeft;
-              const actualDuration = planned - remaining;
-              if (actualDuration > 0) {
-                recordSession(
-                  currentTaskId,
-                  sessionStartTime,
-                  planned,
-                  actualDuration,
-                  'work',
-                  'interrupted',
-                );
-              }
-            }
-          }
+          recordInterruptedWork(get());
           beginWork();
           return;
         }
@@ -578,48 +563,8 @@ export const usePomodoroStore = create<PomodoroState>()(
       },
 
       stop: (interrupted = true) => {
-        const {
-          mode,
-          status,
-          currentTaskId,
-          settings,
-          sessionStartTime,
-          phaseEndsAt,
-          phaseStartedAt,
-          timeLeft,
-          sessionCountUp,
-          sessionDuration,
-          phaseExtraSeconds,
-        } = get();
-
-        if (interrupted && mode === 'work' && sessionStartTime) {
-          const isCountUpPhase =
-            sessionCountUp ??
-            (phaseStartedAt != null || (phaseEndsAt == null && status === 'paused' && settings.countUp));
-          if (isCountUpPhase) {
-            // 正计时：已专注秒数即实际时长
-            const elapsed = status === 'running' ? countUpElapsed(phaseStartedAt, timeLeft) : timeLeft;
-            if (elapsed > 0) {
-              recordSession(currentTaskId, sessionStartTime, elapsed, elapsed, 'work', 'interrupted');
-            }
-          } else {
-            // 计划总时长含 extendPhase 加时（优先采用开局锁定基础时长）
-            const planned = (sessionDuration ?? settings.workDuration) + phaseExtraSeconds;
-            const remaining =
-              status === 'running' ? wallClockRemaining(phaseEndsAt, timeLeft) : timeLeft;
-            const actualDuration = planned - remaining;
-            if (actualDuration > 0) {
-              recordSession(
-                currentTaskId,
-                sessionStartTime,
-                planned,
-                actualDuration,
-                'work',
-                'interrupted',
-              );
-            }
-          }
-        }
+        const { settings } = get();
+        if (interrupted) recordInterruptedWork(get());
 
         const rolloverPatch = resolveCalendarDayRolloverPatch(get());
         set({
@@ -699,6 +644,7 @@ export const usePomodoroStore = create<PomodoroState>()(
           get().skipBreak();
           return;
         }
+        recordInterruptedWork(get());
         const autoStart = settings.autoStartBreaks;
         const rolloverPatch = resolveCalendarDayRolloverPatch(get());
         set({

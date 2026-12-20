@@ -5,7 +5,8 @@ import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
-import { SettingRow, SwitchRow } from '@/components/settings';
+import { SettingRow } from '@/components/settings';
+import { Checkbox } from '@/components/ui/shad/Checkbox';
 
 import {
   parseConfigNumber,
@@ -58,7 +59,7 @@ const numberTexts = (fields: readonly PluginConfigField[], values: Readonly<Reco
 
 /**
  * 配置表单（W35）：只渲染 W01 投影出的可序列化 schema 子集——
- * boolean → Switch、enum → SegmentedControl、string / number → Input。
+ * boolean → Checkbox、enum → SegmentedControl、string / number → Input。
  * 默认值来自 `meta.default`；保存带 revision；冲突时不静默覆盖。
  */
 export function ConfigForm({
@@ -104,6 +105,7 @@ export function ConfigForm({
   };
 
   const submit = () => {
+    if (saving) return;
     const issues = validatePluginConfig(form, draft);
     setLocalIssues(issues);
     if (issues.length) return;
@@ -126,18 +128,26 @@ export function ConfigForm({
     return (
       <div key={field.key} data-config-field={field.key} data-kind={field.kind}>
         {field.kind === 'boolean' ? (
-          <SwitchRow title={title} description={description} checked={value === true} disabled={saving}
-            onCheckedChange={(checked) => update(field.key, checked)} />
+          <SettingRow title={title} description={description}>
+            <Checkbox
+              aria-label={title}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={errorId}
+              checked={value === true}
+              disabled={saving}
+              onCheckedChange={(checked) => update(field.key, checked === true)}
+            />
+          </SettingRow>
         ) : (
         <SettingRow title={`${title}${field.required ? ' *' : ''}`} description={description} controlClassName="md:max-w-[50%]">
           <label htmlFor={inputId} className="sr-only">{title}{field.required ? ' *' : ''}</label>
 
         {field.kind === 'enum' ? (
           <SegmentedControl
-            ariaLabel={field.key}
+            ariaLabel={title}
             value={encodeOption((value ?? field.defaultValue) as string | number | boolean)}
             onValueChange={(next) => update(field.key, decodeOption(next))}
-            options={field.options.map((option) => ({ value: encodeOption(option.value), label: option.label }))}
+            options={field.options.map((option) => ({ value: encodeOption(option.value), label: option.label, disabled: saving }))}
             size="compact"
             stretch
             className="w-full max-w-full flex-wrap"
@@ -148,6 +158,7 @@ export function ConfigForm({
         {field.kind === 'string' ? (
           <Input
             id={inputId}
+            disabled={saving}
             data-config-input={field.key}
             value={typeof value === 'string' ? value : ''}
             onChange={(event) => update(field.key, event.target.value)}
@@ -159,6 +170,7 @@ export function ConfigForm({
         {field.kind === 'number' ? (
           <Input
             id={inputId}
+            disabled={saving}
             data-config-input={field.key}
             type="number"
             inputMode="decimal"

@@ -12,7 +12,7 @@ import {
 import { createDefaultPanelStates } from '../../../core/types/common';
 
 const { keyboardInsetState } = vi.hoisted(() => ({
-  keyboardInsetState: { value: 0 },
+  keyboardInsetState: { value: 0, shown: false },
 }));
 
 vi.mock('@/hooks/usePdfProcessingProgress', () => ({
@@ -31,6 +31,7 @@ vi.mock('@/hooks/useKeyboardHeight', async (importOriginal) => {
   return {
     ...actual,
     useKeyboardInset: () => keyboardInsetState.value,
+    useIsKeyboardShown: () => keyboardInsetState.shown,
   };
 });
 
@@ -77,12 +78,59 @@ describe('InputBarUI 360px mobile bottom Dock clearance contract (S4-17)', () =>
   beforeEach(() => {
     cleanup();
     keyboardInsetState.value = 0;
+    keyboardInsetState.shown = false;
     resetDocumentDockState();
   });
 
   afterEach(() => {
     cleanup();
     resetDocumentDockState();
+  });
+
+  it.each([0, 284])('counts only the obscured pixels above an active keyboard (%ipx inset)', async (inset) => {
+    keyboardInsetState.shown = true;
+    keyboardInsetState.value = inset;
+    renderMobileInputBar();
+    const root = screen.getByTestId('input-bar-v2-root');
+    const field = screen.getByTestId('input-bar-v2-textarea');
+    expect(root.hasAttribute('data-keyboard-active')).toBe(false);
+    act(() => field.focus());
+    expect(root.getAttribute('data-keyboard-active')).toBe('true');
+    expect(root.style.paddingBottom).toBe(`${inset + 4}px`);
+    await act(async () => {
+      field.blur();
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    expect(root.hasAttribute('data-keyboard-active')).toBe(false);
+    expect(root.style.paddingBottom).toContain('--android-safe-area-bottom');
+  });
+
+  it('reveals a focused draft clipped by the composer itself without centering the chat', async () => {
+    renderMobileInputBar({ inputValue: '先判断条件事件，再说明该选哪个分母。'.repeat(8) });
+    const field = screen.getByTestId('input-bar-v2-textarea') as HTMLTextAreaElement;
+    const body = field.closest<HTMLElement>('[data-slot="composer-body"]')!;
+    const reveal = vi.fn();
+    field.scrollIntoView = reveal;
+    // The field fits the window, but a notice and attachments have pushed
+    // it below the visible part of the composer, behind the toolbar.
+    body.getBoundingClientRect = () => new DOMRect(16, 170, 288, 72);
+    field.getBoundingClientRect = () => new DOMRect(16, 230, 288, 40);
+    const resize = () => act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    act(() => field.focus());
+    await resize();
+    expect(reveal).toHaveBeenCalledWith({ block: 'nearest', behavior: 'instant' });
+
+    reveal.mockClear();
+    field.getBoundingClientRect = () => new DOMRect(16, 202, 288, 40);
+    await resize();
+    expect(reveal).not.toHaveBeenCalled();
+    act(() => field.blur());
+    field.getBoundingClientRect = () => new DOMRect(16, 230, 288, 40);
+    await resize();
+    expect(reveal).not.toHaveBeenCalled();
   });
 
   it('reserves zero extra dock clearance when collapsed, immediately adds clearance when mobile Dock is revealed, and resets on collapse', async () => {

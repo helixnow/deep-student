@@ -8,10 +8,10 @@
  *
  * 1. reclaim expired contenders and reject immediately when an active one exists;
  * 2. write this operation's pending contender (`activation_committed = false`);
- * 3. list every contender and pick the unique winner by `(created_at, operation_id)`;
- * 4. promote the winner to committed, then list once more to confirm ownership.
+ * 3. respect any committed holder, then elect a pending winner by `(created_at, operation_id)`;
+ * 4. promote the winner and verify no other contender has committed.
  *
- * The two namespaces are deliberately isolated: separate prefix, target, format
+ * Lease namespaces are deliberately isolated: separate prefix, target, format
  * version and stable error code. Truncated listings, unreadable leases and
  * corrupted leases inside their fallback window all fail closed.
  */
@@ -732,6 +732,12 @@ export async function acquireLease(
       : (options?.liveness?.currentPid?.() ?? activeLeaseLivenessHook.currentPid?.() ?? null));
   const lease = createLeaseRecord(spec, holderDeviceId, ttlMs, nowEpochNanos(), resolvedHolderPid);
   const key = leaseKey(spec, lease.operation_id);
+  // A delayed PUT can arrive after a later contender has already entered the
+  // critical section. Creation time only elects a winner among pending leases.
+  // Neither a delayed pending write nor a stale commit may evict a live owner.
+  const winnerForThisAttempt = (leases: ActiveLease[]) =>
+    leases.find(other => other.lease?.activation_committed && other.lease.operation_id !== lease.operation_id)
+      ?? leases[0];
   activeInProcessOperations.add(lease.operation_id);
   let contenderWriteStarted = false;
   try {
@@ -741,7 +747,7 @@ export async function acquireLease(
     // Concurrent devices may all see an empty directory on the first scan; after
     // writing their contenders they elect one winner from the complete listing.
     active = await scanActiveLeases(spec, storage, ttlMs, nowEpochNanos(), reclaimContext);
-    const winner = active[0];
+    const winner = winnerForThisAttempt(active);
     if (winner === undefined) {
       throw new CloudStorageError('Network', spec.messages.contenderInvisible);
     }
@@ -754,7 +760,7 @@ export async function acquireLease(
     lease.activation_committed = true;
     await putVerified(spec, storage, key, lease);
     active = await scanActiveLeases(spec, storage, ttlMs, nowEpochNanos(), reclaimContext);
-    const committed = active[0];
+    const committed = winnerForThisAttempt(active);
     const committedIsSelf = committed !== undefined
       && committed.lease !== null
       && committed.lease.operation_id === lease.operation_id

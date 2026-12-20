@@ -171,6 +171,27 @@ describe('question_repo.rs / question_bank_service.rs', () => {
     } finally { await f.dispose(); }
   });
 
+  it('reads current totals after synced rows change without refreshing the local stats cache', async () => {
+    const f = await fixture();
+    try {
+      const created = await f.host.invoke<Question>('qbank_create_question', { params: questionParams() });
+      const stats = (examId: string) => f.host.invoke('qbank_get_stats', { examId });
+      const cached = await f.host.invoke('qbank_refresh_stats', { examId: 'exam_1' });
+      // Remote record application writes only the synced table. The receiving
+      // device may have an older aggregate, or no aggregate at all.
+      f.db.run("UPDATE questions SET status='review',attempt_count=2,correct_count=1 WHERE id=?1", [created.id]);
+      await expect(stats('exam_1')).resolves.toMatchObject({
+        total_count: 1, review_count: 1, new_count: 0, total_attempts: 2, total_correct: 1, correct_rate: 0.5,
+      });
+      expect(f.db.get("SELECT * FROM question_bank_stats WHERE exam_id='exam_1'")).toMatchObject(cached as object);
+      f.db.run("UPDATE questions SET exam_id='exam_2' WHERE id=?1", [created.id]);
+      await expect(stats('exam_1')).resolves.toMatchObject({ total_count: 0, total_attempts: 0, correct_rate: 0 });
+      await expect(stats('exam_2')).resolves.toMatchObject({ total_count: 1, total_attempts: 2, correct_rate: 0.5 });
+      f.db.run("UPDATE questions SET deleted_at=updated_at WHERE id=?1", [created.id]);
+      await expect(stats('exam_2')).resolves.toBeNull();
+    } finally { await f.dispose(); }
+  });
+
   it('update_params_clear_stale_structured_data_only_on_type_switch', async () => {
     const f = await fixture();
     try {
@@ -418,6 +439,31 @@ describe('question_repo.rs / question_bank_service.rs', () => {
     } finally { await f.dispose(); }
   });
 
+  it('regrades against the submitted concept and subject after the question is retagged', async () => {
+    const f = await fixtureWithMastery();
+    try {
+      const question = await f.host.invoke('qbank_create_question', {
+        params: { ...questionParams(), tags: ['受力', 'subject:物理'] },
+      }) as Question;
+      const wrong = await f.host.invoke('qbank_submit_answer', {
+        request: { question_id: question.id, user_answer: 'B', is_correct_override: false,
+          client_request_id: 'original-tags' },
+      }) as SubmitAnswerResult;
+      await f.host.invoke('qbank_update_question', {
+        request: { question_id: question.id, params: { tags: ['平衡', 'subject:其他'] }, record_history: true },
+      });
+      const regrade = () => f.host.invoke('qbank_submit_answer', {
+        request: { question_id: question.id, user_answer: 'B', is_correct_override: true,
+          regrade_submission_id: wrong.submission_id },
+      });
+      await regrade();
+      await regrade();
+      expect(f.mastery.getState('受力')).toMatchObject({ total: 1, wrongCount: 0 });
+      expect(f.mastery.getState('平衡')).toBeNull();
+      expect(f.db.pluck('SELECT subject FROM mastery_states WHERE concept_key = ?1', ['受力'])).toBe('物理');
+    } finally { await f.dispose(); }
+  });
+
   it('apply_submission_verdict_counts_and_rowsync', async () => {
     const f = await fixtureWithMastery();
     try {
@@ -451,6 +497,8 @@ describe('question_repo.rs / question_bank_service.rs', () => {
 
       const initial = row();
       const first = await apply(true);
+      expect(first.updated_question.updated_at).toMatch(/^\d{4}-\d\d-\d\dT/);
+      expect(first.updated_question.updated_at).not.toBe(pending.updated_question.updated_at);
       expect(first.updated_question).toMatchObject({ correct_count: 1, is_correct: true });
       expect(row().local_version).toBe(1);
       expect(row().updated_at).not.toBeNull();
@@ -463,6 +511,8 @@ describe('question_repo.rs / question_bank_service.rs', () => {
       expect(chain().live).toHaveLength(1);
 
       const back = await apply(false);
+      expect(back.updated_question.updated_at).toMatch(/^\d{4}-\d\d-\d\dT/);
+      expect(back.updated_question.updated_at).not.toBe(first.updated_question.updated_at);
       expect(back.updated_question).toMatchObject({ correct_count: 0, status: 'review' });
       expect(row().local_version).toBe(2);
       expect(chain()).toEqual({ live: [{ id: `me_qbank_${submissionId}_r1`, outcome: 'wrong' }], tombstones: 1 });

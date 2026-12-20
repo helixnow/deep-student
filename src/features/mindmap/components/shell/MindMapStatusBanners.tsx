@@ -9,10 +9,8 @@ import {
   CircleNotch,
   Copy,
   Download,
-  FloppyDisk,
   Info,
   MagnifyingGlass,
-  Upload,
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
@@ -31,6 +29,7 @@ import { useIsMobile } from '@/hooks/useBreakpoint';
 import { Input } from '@/components/ui/shad/Input';
 import { Progress } from '@/components/ui/shad/Progress';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
+import { getCachedNodeIndex } from '../../utils/node/traverse';
 import { useMindMapStore } from '../../store';
 import { useImeCompositionGuard } from '../../hooks/useImeCompositionGuard';
 import { MindMapFormatBar } from '../toolbar/FormatBar';
@@ -497,6 +496,16 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
     const searchFilterMode = useMindMapStore((state) => state.searchFilterMode);
     const setSearchFilterMode = useMindMapStore((state) => state.setSearchFilterMode);
 
+    const matchId = searchResults[currentSearchIndex];
+    const matchPath = useMindMapStore((state) => {
+      if (!showSearch || !matchId) return '';
+      const { nodeById, parentById } = getCachedNodeIndex(state.document.root);
+      const parts: string[] = [];
+      for (let node = parentById.get(matchId); node; node = parentById.get(node.id)) {
+        parts.push(node.text.trim().split('\n')[0]);
+      }
+      return parts.reverse().join(' › ') || nodeById.get(matchId)?.text || '';
+    });
     const [localQuery, setLocalQuery] = useState(searchInput);
     const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
     const [searchWholeWord, setSearchWholeWord] = useState(false);
@@ -584,12 +593,13 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
     return (
       <div
         role="search"
-        className="mm-search-popover ui-drop-in max-md:flex-wrap"
+        className="mm-search-popover ui-drop-in"
         data-wb-blur-surface
       >
-              <MagnifyingGlass size={16} className="text-[var(--mm-text-muted)]" />
+              <MagnifyingGlass size={16} className="shrink-0 text-[var(--mm-text-muted)]" />
               <Input
                 type="search"
+                aria-label={t('mindmap:toolbar.searchPlaceholder')}
                 className="mm-search-input"
                 placeholder={t('mindmap:toolbar.searchPlaceholder')}
                 value={localQuery}
@@ -652,7 +662,7 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
 
               {/* W08 SearchOptions：大小写敏感 / 全词匹配开关 */}
               <div
-                className="flex items-center gap-0.5"
+                className="mm-search-options flex items-center gap-0.5"
                 role="group"
                 aria-label={t('mindmap:toolbar.searchOptions')}
               >
@@ -763,7 +773,7 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
 
               {searchResults.length > 0 && (
                 <div className="mm-search-results">
-                  <span className="tabular-nums">
+                  <span className="tabular-nums" aria-live="polite">
                     {currentSearchIndex + 1}/{searchResults.length}
                   </span>
                   <div className="mm-search-navigation">
@@ -789,12 +799,17 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
 
               <DsButton
                 variant="ghost"
-                className={cn('mm-search-close', !presentationMode && 'md:hidden')}
+                className="mm-search-close"
                 aria-label={t('mindmap:toolbar.closeSearch')}
                 onClick={onCloseSearch}
               >
                 <X className="w-4 h-4" />
               </DsButton>
+              {matchPath && (
+                <div className="mm-search-path" title={matchPath} aria-live="polite">
+                  <bdi>{matchPath}</bdi>
+                </div>
+              )}
       </div>
     );
   },
@@ -814,7 +829,8 @@ export interface MindMapStatusBannersProps {
   onRetryImport: () => void;
   onDismissImportError: () => void;
   onDismissImportReport: () => void;
-  onSaveAndImport: () => void;
+  onImportAsNew: () => void;
+  importTargetTitle?: string;
   onConfirmImport: () => void;
   onCancelImportConfirm: () => void;
   onCloseVersionHistory: () => void;
@@ -840,7 +856,8 @@ export const MindMapStatusBanners: React.FC<MindMapStatusBannersProps> = React.m
     onRetryImport,
     onDismissImportError,
     onDismissImportReport,
-    onSaveAndImport,
+    onImportAsNew,
+    importTargetTitle,
     onConfirmImport,
     onCancelImportConfirm,
     onCloseVersionHistory,
@@ -865,39 +882,20 @@ export const MindMapStatusBanners: React.FC<MindMapStatusBannersProps> = React.m
       }
       if (showImportConfirm) {
         return (
-          <InlineCollapse key="import-confirm" role="alert">
-            <div className="mm-inline-banner flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2 border-b border-[var(--mm-warning)] bg-[var(--mm-warning-soft)] text-[var(--mm-warning)]">
-              <WarningCircle size={16} className="shrink-0" />
-              <span className="text-sm flex-1 min-w-[160px]">
-                {t('mindmap:import.unsavedWarning')}
-              </span>
-              <DsButton
-                variant="ghost"
-                className="ds-btn shrink-0 text-[var(--mm-warning)] hover:bg-[var(--mm-warning-soft)]"
-                onClick={onSaveAndImport}
-              >
-                <FloppyDisk size={14} />
-                <span className="text-xs">
-                  {t('mindmap:import.saveAndImport', { defaultValue: '保存并导入' })}
-                </span>
-              </DsButton>
-              <DsButton
-                variant="ghost"
-                className="ds-btn shrink-0 text-[var(--mm-warning)] hover:bg-[var(--mm-warning-soft)]"
-                onClick={onConfirmImport}
-              >
-                <Upload size={14} />
-                <span className="text-xs">{t('mindmap:import.unsavedConfirm')}</span>
-              </DsButton>
-              <DsButton
-                variant="ghost"
-                className="ds-btn shrink-0 text-[var(--mm-text-muted)]"
-                onClick={onCancelImportConfirm}
-              >
-                <span className="text-xs">{t('common:cancel')}</span>
-              </DsButton>
-            </div>
-          </InlineCollapse>
+          <DsDialog open onOpenChange={(open) => { if (!open) onCancelImportConfirm(); }}
+            aria-label={t('mindmap:import.dialogTitle')} maxWidth="max-w-md">
+            <DsDialogHeader>
+              <DsDialogTitle>{t('mindmap:import.dialogTitle')}</DsDialogTitle>
+              <DsDialogDescription className="break-words">
+                {t('mindmap:import.targetPrompt', { name: importTargetTitle || resourceId || t('mindmap:defaultRootText') })}
+              </DsDialogDescription>
+            </DsDialogHeader>
+            <DsDialogBody className="flex flex-col gap-2">
+              <DsButton onClick={onImportAsNew}>{t('mindmap:import.createNew')}</DsButton>
+              <DsButton variant="outline" onClick={onConfirmImport}>{t('mindmap:import.replaceCurrent')}</DsButton>
+              <DsButton variant="ghost" onClick={onCancelImportConfirm}>{t('common:cancel')}</DsButton>
+            </DsDialogBody>
+          </DsDialog>
         );
       }
       if (importError) {

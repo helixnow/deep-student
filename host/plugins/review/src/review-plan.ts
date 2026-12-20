@@ -25,7 +25,7 @@ import type {
 
 export interface ReviewPlanStore {
   readonly questions: {
-    getQuestion(conn: SqlExecutor, id: string): { exam_id: string; tags: string[]; status?: QuestionStatus } | null;
+    getQuestion(conn: SqlExecutor, id: string): { exam_id: string; tags: string[]; status?: QuestionStatus; updated_at?: string } | null;
     listQuestions(
       conn: SqlExecutor, examId: string, filters: QuestionFilters, page: number, pageSize: number,
     ): { questions: readonly { id: string }[]; has_more: boolean };
@@ -363,8 +363,11 @@ export class ReviewPlanService {
   processReviewWithExpected(
     planId: string, quality: number, userAnswer: string | null, timeSpentSeconds: number | null,
     expectedUpdatedAt: string | null,
+    expectedQuestionUpdatedAt?: string | null,
   ): ProcessReviewResult {
-    return this.processReviewImpl(planId, quality, userAnswer, timeSpentSeconds, expectedUpdatedAt, true);
+    return this.processReviewImpl(
+      planId, quality, userAnswer, timeSpentSeconds, expectedUpdatedAt, true, undefined, false, expectedQuestionUpdatedAt,
+    );
   }
 
   advanceFromPractice(planId: string): ProcessReviewResult {
@@ -385,13 +388,17 @@ export class ReviewPlanService {
     recordMastery: boolean,
     operationId?: string,
     reactivateSuspended = false,
+    expectedQuestionUpdatedAt?: string | null,
   ): ProcessReviewResult {
     const quality = Math.min(5, qualityInput);
     const plan = withContext(
       `Failed to get review plan: ${requestedPlanId}`,
       () => this.repos.reviewPlans.getPlan(this.db, requestedPlanId),
     );
-    if (plan === null) throw new Error(`Review plan not found: ${requestedPlanId}`);
+    if (plan === null) {
+      if (expectedUpdatedAt != null) throw new Error('REVIEW_CONFLICT: review plan is no longer available');
+      throw new Error(`Review plan not found: ${requestedPlanId}`);
+    }
     // Open review queues can still carry the ID that preceded a sync merge.
     const planId = plan.id;
     if (expectedUpdatedAt !== null && plan.updated_at !== expectedUpdatedAt) {
@@ -399,10 +406,12 @@ export class ReviewPlanService {
     }
     // Rust: get_question(...).ok().flatten() —— 题目读取失败按无标签处理，不影响复习。
     let tags: string[] | null = null;
-    try {
-      tags = this.repos.questions.getQuestion(this.db, plan.question_id)?.tags ?? null;
-    } catch {
-      tags = null;
+    if (expectedQuestionUpdatedAt == null) {
+      try {
+        tags = this.repos.questions.getQuestion(this.db, plan.question_id)?.tags ?? null;
+      } catch {
+        tags = null;
+      }
     }
     const effectivePlan = reactivateSuspended && plan.status === 'suspended'
       ? { ...plan, status: 'learning' as const }
@@ -427,6 +436,7 @@ export class ReviewPlanService {
     const history: { value: ReviewHistory | null } = { value: null };
     const updatedPlan: { value: ReviewPlan | null } = { value: null };
     let masteryState: ReturnType<MasteryWriter['recordQbankAnswerWithConn']> | null = null;
+    let savedQuestionAt: string | undefined;
     let replayed = false;
     if (operationId !== undefined && this.mastery === null) {
       throw new Error('Sprint review requires mastery for its transactional receipt');
@@ -437,6 +447,15 @@ export class ReviewPlanService {
         if (operationId !== undefined && eventConcept(tx, `me_qbank_${operationId}`) !== null) {
           replayed = true;
           return plan;
+        }
+        // A sync can change the prompt or answer without touching its plan.
+        // Check the queued question inside the same transaction as the rating.
+        if (expectedQuestionUpdatedAt != null) {
+          const question = this.repos.questions.getQuestion(tx, plan.question_id);
+          if (!question || question.updated_at !== expectedQuestionUpdatedAt || question.exam_id !== plan.exam_id) {
+            throw new ReviewPlanContextError('REVIEW_CONFLICT: question changed or is no longer available', undefined);
+          }
+          tags = question.tags;
         }
         const updated = withContext(
           `Failed to update review plan: ${planId}`,
@@ -482,13 +501,18 @@ export class ReviewPlanService {
             : null;
         if (targetQuestionStatus !== null && typeof this.repos.questions.updateQuestion === 'function') {
           try {
-            tx.savepoint(sp => {
+            const savedQuestion = tx.savepoint(sp => {
               const currentQuestion = this.repos.questions.getQuestion(sp, plan.question_id);
               if (currentQuestion !== null && currentQuestion.status !== targetQuestionStatus) {
-                this.repos.questions.updateQuestion!(sp, plan.question_id, { status: targetQuestionStatus });
+                const changed = this.repos.questions.updateQuestion!(sp, plan.question_id, { status: targetQuestionStatus });
                 this.repos.questions.refreshStats?.(sp, plan.exam_id);
+                return changed;
               }
             });
+            if (expectedQuestionUpdatedAt != null && savedQuestion && typeof savedQuestion === 'object'
+                && 'updated_at' in savedQuestion && typeof savedQuestion.updated_at === 'string') {
+              savedQuestionAt = savedQuestion.updated_at;
+            }
           } catch (error) {
             this.warn(`[ReviewPlanService] question status sync failed for question_id=${plan.question_id}: ${errorText(error)}`);
           }
@@ -507,8 +531,13 @@ export class ReviewPlanService {
       }, { behavior: operationId === undefined ? 'deferred' : 'immediate' });
     } catch (error) {
       if (error instanceof ReviewPlanContextError) {
+        if (expectedUpdatedAt != null && error.cause instanceof VfsRepositoryError &&
+            error.cause.code === 'VFS_CONFLICT' && error.cause.data?.key === 'review_plan.updated_at') {
+          throw new Error('REVIEW_CONFLICT: review plan changed before the rating could be saved', { cause: error });
+        }
         if (error.cause instanceof VfsRepositoryError && error.cause.code === 'VFS_NOT_FOUND'
             && error.cause.data?.resourceType === 'review_plan') {
+          if (expectedUpdatedAt != null) throw new Error('REVIEW_CONFLICT: review plan is no longer available', { cause: error });
           throw new Error(`Review plan not found: ${requestedPlanId}`, { cause: error });
         }
         throw error;
@@ -535,8 +564,19 @@ export class ReviewPlanService {
       throw new Error(`Failed to record review history for plan: ${planId}`);
     }
     this.info(`[ReviewPlanService] Processed review: plan_id=${planId}, quality=${quality}, passed=${passed}, new_interval=${newInterval}, next_date=${nextReviewDate}`);
+    // Keep the completed queue usable for Again and Restart without another
+    // round trip. Only a guarded caller can reuse the question it displayed.
+    let savedPlan = updatedPlan.value;
+    if (expectedUpdatedAt != null) {
+      try {
+        savedPlan = { ...savedPlan, rating_previews: planRatingPreviews(savedPlan, fsrsOutcome.fsrs, nowMs, fsrsConfig) };
+      } catch (error) {
+        this.warn(`[ReviewPlanService] interval previews unavailable: ${errorText(error)}`);
+      }
+    }
     return {
-      plan: updatedPlan.value,
+      plan: savedPlan,
+      ...(savedQuestionAt === undefined ? {} : { question_updated_at: savedQuestionAt }),
       passed,
       new_interval: newInterval,
       next_review_date: nextReviewDate,
@@ -668,10 +708,10 @@ export class ReviewPlanService {
   }
 
   getCalendarData(
-    startDate: string | null, endDate: string | null, examId: string | null,
+    startDate: string | null, endDate: string | null, examId: string | null, timezone?: string,
   ): CalendarHeatmapData[] {
     return withContext('Failed to get calendar data',
-      () => this.repos.reviewPlans.getCalendarData(this.db, startDate, endDate, examId));
+      () => this.repos.reviewPlans.getCalendarData(this.db, startDate, endDate, examId, timezone));
   }
 
   // ---------------------------------------------------------------- mutate

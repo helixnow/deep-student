@@ -418,7 +418,7 @@ export function resolveOne(
   if (!(options.hasPendingLocalChange ?? localHasUnsyncedChange(db, change.table_name, change.record_id))) return null;
   const localData = getRecordData(db, change.table_name, change.record_id, idColumn);
   if (localData === null) return null;
-  if (!differsSemantically(localData, cloudData)) return null;
+  if (!differsSemantically(localData, cloudData, change.table_name)) return null;
 
   const cloudDeletedAt = isJsonObject(cloudData) ? cloudData.deleted_at : undefined;
   if (cloudDeletedAt !== undefined && cloudDeletedAt !== null && isJsonObject(localData)) {

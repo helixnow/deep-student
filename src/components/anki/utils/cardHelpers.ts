@@ -4,7 +4,23 @@
  * 从 AnkiCardGeneration.tsx 提取的卡片操作相关函数
  */
 
-import type { AnkiCard } from '@/types';
+import type { AnkiCard, AnkiCardTemplate } from '@/types';
+
+/** 生成和导入的兄弟卡均以 0 起的 AnkiCardOrd 对应 c(N+1)，无编号时沿用整题遮盖。 */
+export function resolveClozeOrdinal(
+  card: AnkiCard,
+  template?: Pick<AnkiCardTemplate, 'note_type'> | null,
+): number | null {
+  if (template && (template.note_type ?? '').trim().toLowerCase() !== 'cloze') return null;
+  const raw = card.extra_fields?.AnkiCardOrd ?? card.fields?.AnkiCardOrd;
+  const ord = typeof raw === 'string'
+    ? (/^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN)
+    : typeof raw === 'number'
+      ? raw
+      : Number.NaN;
+  if (!Number.isInteger(ord) || ord < 0) return null;
+  return ord + 1;
+}
 
 /**
  * 卡片选择映射结果

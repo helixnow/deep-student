@@ -3,8 +3,12 @@ import { CommandError, isAppErrorValue } from '../../../../platform/errors/api.t
 import type { DatabaseHandle, SqlExecutor } from '../../../../platform/storage/api.ts';
 import { isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../../platform/util/lossless-json.ts';
 import { readPackEntryRange } from '../../../sync-providers/api.ts';
+import { isProtectedSyncTable } from '../classification.ts';
 import { changeLogMaxId } from '../../repository/apply-refcounts.ts';
+import { suppressDownloadedEcho } from '../../repository/apply-record.ts';
 import { blockedByOpaqueLegacyDelete } from '../../repository/deletion-metadata.ts';
+import { saveConflictRecord } from '../../repository/conflict-resolver.ts';
+import { noteResourceBodyFields } from '../../repository/conflict-copy.ts';
 import { readStoredUnknownFields, replaceStoredUnknownFields } from '../../repository/unknown-fields.ts';
 import { suppressEchoChangeLog } from '../../repository/apply-shared.ts';
 import { InvalidCompositeRecordIdError, primaryKeyColumns, tableColumnNames, tableExists, v5CompositeRecordId } from '../../repository/sqlite-values.ts';
@@ -35,6 +39,7 @@ import {
   appendUnknownOp,
   applyRowWithColumnLifecycle,
   hasV5AppliedOp,
+  IncompleteV5DeleteConflict,
   listV5MaterializedOpIds,
   recordReceivedOp,
   transitionOpMaterializationState,
@@ -133,7 +138,10 @@ export function rehydrateUnknownFieldsV5(db: DatabaseHandle, table: string, data
   }
 }
 
-export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): 'applied' | 'pending_fk' | 'quarantined' {
+export function materializeRemoteOpV5(
+  env: V5PullEnv, op: V5RuntimeOperation,
+  conflictBody?: (writer: V5RuntimeOperation, noteId: string, resourceId: string) => string | undefined,
+): 'applied' | 'pending_fk' | 'quarantined' | 'conflict' {
   let change = parseSyncChange(op.change);
   const parsedHlc = Hlc.parse(change.changed_at);
   if (!parsedHlc) throw new Error('Invalid remote V5 HLC');
@@ -148,7 +156,7 @@ export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): '
     hlc: change.changed_at,
     dev: op.deviceId,
   });
-  let outcome: 'applied' | 'quarantined';
+  let outcome: 'applied' | 'quarantined' | 'conflict';
   try {
     outcome = db.transaction(tx => {
       const received = recordReceivedOp(
@@ -158,10 +166,12 @@ export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): '
         () => legacyBackfillCandidateHashesV5(op, change),
       );
       if (!received.shouldMaterialize) return received.materializationState === 'quarantined' ? 'quarantined' : 'applied';
-      if (!tableExists(tx, change.table_name)) {
+      const protectedTable = isProtectedSyncTable(databaseName, change.table_name);
+      if (protectedTable || !tableExists(tx, change.table_name)) {
+        if (protectedTable) transitionOpMaterializationState(tx, identity, 'quarantined');
         appendUnknownOp(tx, identity, change);
         insertV5QuarantineRecord(tx, op.deviceId, op.incarnationId, op.seq.toString(), encodeV5Json(op));
-        return 'applied';
+        return protectedTable ? 'quarantined' : 'applied';
       }
       try {
         const recordId = v5CompositeRecordId(change.table_name, change.record_id, primaryKeyColumns(tx, change.table_name), change.data);
@@ -181,18 +191,42 @@ export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): '
         return 'quarantined';
       }
       const preLogMax = changeLogMaxId(tx);
+      if (change.table_name !== 'review_plans') {
+        try {
+          if (change.operation === 'Delete') applyIncomingTombstoneV5(tx, change);
+          else applyIncomingRowV5(tx, change, incoming);
+        } catch (error) {
+          if (!(error instanceof IncompleteV5DeleteConflict)) throw error;
+          // The row savepoint has rolled back, including its versions and
+          // unknown fields. Preserve the two real choices and original op.
+          const key = { table_name: change.table_name, record_id: change.record_id,
+            winning_device_id: env.deviceId, losing_device_id: op.deviceId };
+          let cloud = change.operation === 'Delete' ? null : change.data;
+          if (databaseName === 'vfs' && change.table_name === 'notes' && isJsonObject(cloud)
+              && !Object.hasOwn(cloud, 'content_md') && typeof cloud.resource_id === 'string') {
+            const body = conflictBody?.(op, change.record_id, cloud.resource_id);
+            if (body !== undefined) cloud = { ...cloud, ...noteResourceBodyFields(tx, body) };
+          }
+          saveConflictRecord(tx, { ...key, side: 'Local', data: error.local });
+          saveConflictRecord(tx, { ...key, side: 'Cloud', data: cloud });
+          transitionOpMaterializationState(tx, identity, 'quarantined');
+          insertV5QuarantineRecord(tx, op.deviceId, op.incarnationId, op.seq.toString(), encodeV5Json(op));
+          return 'conflict';
+        }
+      }
       transitionOpMaterializationState(tx, identity, 'materialized');
       deleteV5QuarantineRecord(tx, op.deviceId, op.incarnationId, op.seq.toString());
       if (change.table_name === 'review_plans') {
         for (const questionId of recordV5ReviewPlanChange(tx, change, incoming)) {
           projectV5ReviewPlan(tx, databaseName, questionId);
         }
-        if (preLogMax !== null) suppressEchoChangeLog(tx, Math.floor(env.now() / 1000), preLogMax);
-        return 'applied';
       }
-      if (change.operation === 'Delete') applyIncomingTombstoneV5(tx, change);
-      else applyIncomingRowV5(tx, change, incoming);
-      if (preLogMax !== null) suppressEchoChangeLog(tx, Math.floor(env.now() / 1000), preLogMax);
+      if (preLogMax !== null) {
+        // V5 uses the published HLC, even if a row contains a legacy
+        // updated_at. Keep it for any cascading legacy trigger records.
+        suppressDownloadedEcho(tx, preLogMax, { ...change, data: null }, env.deviceId, Math.floor(env.now() / 1000));
+      }
+      if (change.table_name === 'review_plans') return 'applied';
 
       const meta = getV5RowMetaRow(tx, change.table_name, change.record_id);
       const accepted = meta ? decodeV5Json<Versions>(meta.col_versions_json) : {};
@@ -250,7 +284,7 @@ export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): '
 
 export async function pullAndApplyFromV5CloudImpl(
   env: V5PullEnv,
-): Promise<{ applied: number; downloadedEntries: number }> {
+): Promise<{ applied: number; downloadedEntries: number; conflicts?: number; pendingForeignKeys?: number }> {
   refreshV5HeadCommitRecords(env, true);
   const localOps = new Map(listV5UnpublishedOps(env.stateDb, env.repoId).map(row => [v5OpKey(row), row]));
   const confirmed = new Map<string, V5UnpublishedOp>();
@@ -286,6 +320,7 @@ export async function pullAndApplyFromV5CloudImpl(
     for (const row of listV5UnknownFieldTables(db)) rehydrateUnknownFieldsV5(db, row.table_name, databaseName);
   }
   let applied = 0;
+  let conflicts = 0;
   let downloadedEntries = 0;
   const unavailablePacks = new Set<string>();
   for (const info of await env.storage.list(`sync-v5/${env.repoId}/heads/`)) {
@@ -401,16 +436,42 @@ export async function pullAndApplyFromV5CloudImpl(
       });
     }
   }
+  // A title-only edit can carry a companion resource whose column versions
+  // predate a hard deletion. Preserve its text only in the conflict, never in
+  // the live table. Do not guess between versions or borrow a different owner.
+  let bodies: Map<string, string | null> | undefined;
+  const conflictBody = (writer: V5RuntimeOperation, noteId: string, resourceId: string) => {
+    if (!bodies) {
+      bodies = new Map();
+      for (const op of ordered) {
+        const change = parseSyncChange(op.change);
+        if ((change.database_name ?? 'vfs') !== 'vfs' || change.table_name !== 'resources') continue;
+        const data = change.data;
+        if (!isJsonObject(data) || data.source_table !== 'notes' || typeof data.source_id !== 'string'
+            || data.type !== 'note' || data.id !== change.record_id || data.deleted_at != null || typeof data.data !== 'string') continue;
+        const key = JSON.stringify([writerKeyOf(op), data.source_id, change.record_id]);
+        bodies.set(key, bodies.has(key) && bodies.get(key) !== data.data ? null : data.data);
+      }
+    }
+    return bodies.get(JSON.stringify([writerKeyOf(writer), noteId, resourceId])) ?? undefined;
+  };
   let retry = ordered;
   while (retry.length) {
     const blocked: V5RuntimeOperation[] = [];
     for (const op of retry) {
-      const outcome = materializeRemoteOpV5(env, op);
+      const outcome = materializeRemoteOpV5(env, op, conflictBody);
       if (outcome === 'applied') applied++;
+      else if (outcome === 'conflict') conflicts++;
       else if (outcome === 'pending_fk') blocked.push(op);
     }
     if (blocked.length === retry.length) break;
     retry = blocked;
   }
-  return { applied, downloadedEntries };
+  // Retry also includes durable rows from an earlier pull. Counting the
+  // blocked operations directly avoids counting replayed rows as downloads.
+  return {
+    applied, downloadedEntries,
+    ...(conflicts ? { conflicts } : {}),
+    ...(retry.length ? { pendingForeignKeys: retry.length } : {}),
+  };
 }

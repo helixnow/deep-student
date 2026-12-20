@@ -40,6 +40,9 @@ export const UNTRUSTED_IMPORT_PROTOCOL_FIELDS = [
   '_original_generation',
   '_content_provenance',
   '_qa_flags',
+  '_anki_guid',
+  '_anki_fields',
+  '_anki_reversed',
 ] as const;
 
 export const MEDIA_SKIP_REASON_IMPORT_DISABLED = 'media_import_disabled';

@@ -39,6 +39,23 @@ describe('TodoItemRow narrow container (<440px vs 440–499px) overflow menu ded
     cleanup();
   });
 
+  it('opens linked materials from the attachment count without firing a row click', () => {
+    const onSelect = vi.fn();
+    render(
+      <TodoItemRow
+        item={makeLinkedItem()}
+        onToggle={vi.fn()}
+        onSelect={onSelect}
+        onDelete={vi.fn()}
+        isSelected={false}
+      />,
+    );
+
+    fireEvent.click(screen.getByText('2', { selector: 'button' }));
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith('ti_narrow_1');
+  });
+
   it('includes linked-materials (Paperclip) and open-detail actions inside TouchRowMoreMenu when row width < 440px', () => {
     const onSelect = vi.fn();
     const { container } = render(

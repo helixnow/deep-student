@@ -8,6 +8,7 @@ import { invoke } from '@tauri-apps/api/core';
 import i18next from 'i18next';
 import { parseCommandErrorEnvelope } from '@/api/tauriClient';
 import { getErrorMessage } from './errorUtils';
+import type { RecoveredObject } from '../../contracts/ipc/generated/L23-sync-providers';
 
 export const FTP_UNSUPPORTED_ON_ANDROID_CODE = 'E_FTP_UNSUPPORTED_ON_ANDROID';
 export const S3_UNSUPPORTED_IN_BUILD_CODE = 'E_S3_UNSUPPORTED_IN_BUILD';
@@ -40,11 +41,11 @@ export const ZIP_EXPORT_COPY_TARGET_FAILED_CODE = 'E_ZIP_EXPORT_COPY_TARGET_FAIL
  * `partial_archive` or explicit `restorable: false` must not start slot restore.
  */
 export function isImportedArchiveSlotRestorable(
-  stats: { recovery_kind?: unknown; restorable?: unknown } | null | undefined,
+  stats: { recovery_kind?: unknown; restorable?: unknown; legacy_anki_media_missing?: unknown } | null | undefined,
 ): boolean {
   if (!stats || typeof stats !== 'object') return true;
-  if (stats.recovery_kind === 'partial_archive') return false;
-  if (stats.restorable === false) return false;
+  if (stats.recovery_kind === 'partial_archive' || stats.recovery_kind === 'damaged') return false;
+  if (stats.restorable === false || stats.legacy_anki_media_missing === true) return false;
   return true;
 }
 
@@ -75,6 +76,7 @@ export function getCloudStorageErrorCode(error: unknown): string | undefined {
   const envelope = parseCommandErrorEnvelope(error)
     ?? (error instanceof Error ? parseCommandErrorEnvelope(error.message) : null);
   if (envelope) return envelope.code;
+  if (error instanceof Error && 'code' in error && typeof error.code === 'string') return error.code;
 
   const record = asErrorRecord(error);
   if (record) {
@@ -331,6 +333,14 @@ export function toSafeCloudStorageConfig(config: CloudStorageConfig): SafeCloudS
   }
 }
 
+/** Compare only the normalized public destination the user confirmed. */
+export function matchesCloudDestination(
+  current: CloudStorageConfig | null,
+  confirmed: SafeCloudStorageConfig,
+): boolean {
+  return current !== null && JSON.stringify(toSafeCloudStorageConfig(current)) === JSON.stringify(confirmed);
+}
+
 /** Rebuild a runtime DTO with explicit empty secret placeholders. */
 export function fromSafeCloudStorageConfig(config: SafeCloudStorageConfig): CloudStorageConfig {
   // RUST-FIX(RF-W09-cloud-config-allow-insecure-wire-key): the Tauri frontend read `allowInsecure`, so the persisted opt-in always came back false
@@ -508,18 +518,50 @@ export function loadStoredCloudStorageConfigSafe(): CloudStorageConfig | null {
   try {
     const parsed = parseStoredCloudStorageConfig(raw);
     const safe = toSafeCloudStorageConfig(parsed);
-    writeSafeCloudConfigCache(storage, safe);
+    // A preview must not discard the only copy of a legacy secret before
+    // resolveCloudStorageConfig has atomically published it.
+    if (!hasCredentials(credentialsFromLegacyConfig(parsed))) writeSafeCloudConfigCache(storage, safe);
     return fromSafeCloudStorageConfig(safe);
   } catch {
     return null;
   }
 }
 
+/** Form fields for a one-time migration that needs the owner to re-enter credentials. */
+export function pendingCloudConfigForReview(): CloudStorageConfig | null {
+  try {
+    const storage = browserStorage();
+    if (!storage || storage.getItem(CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY) === '1') return null;
+    const raw = storage.getItem(CLOUD_STORAGE_CONFIG_V2_STORAGE_KEY) ?? storage.getItem(CLOUD_STORAGE_LEGACY_STORAGE_KEY);
+    return raw ? fromSafeCloudStorageConfig(toSafeCloudStorageConfig(parseStoredCloudStorageConfig(raw))) : null;
+  } catch {
+    return null;
+  }
+}
+
+interface ExpectedCloudPublication {
+  config: CloudStorageConfig | null;
+  generation?: number;
+  interrupted?: boolean;
+}
+
+function expectedPublication(expected: ExpectedCloudPublication) {
+  return {
+    expected: {
+      ...(expected.config ? { config: toSafeCloudStorageConfig(expected.config) } : {}),
+      ...(expected.generation === undefined ? {} : { generation: expected.generation }),
+      ...(expected.interrupted ? { interrupted: true } : {}),
+    },
+  };
+}
+
 export async function saveCloudConfigSsot(
   config: CloudStorageConfig,
+  options?: { expected?: ExpectedCloudPublication },
 ): Promise<CloudConfigSsotResponse> {
   return invoke<CloudConfigSsotResponse>('cloud_config_ssot_save', {
     config: toSafeCloudStorageConfig(config),
+    ...(options?.expected ? expectedPublication(options.expected) : {}),
   });
 }
 
@@ -527,7 +569,8 @@ export async function getCloudConfigSsot(): Promise<CloudConfigSsotResponse> {
   return invoke<CloudConfigSsotResponse>('cloud_config_ssot_get');
 }
 
-export async function clearCloudConfigSsot(): Promise<CloudConfigSsotResponse> {
+export async function clearCloudConfigSsot(expected?: ExpectedCloudPublication): Promise<CloudConfigSsotResponse> {
+  if (expected) return invoke<CloudConfigSsotResponse>('cloud_config_ssot_clear', expectedPublication(expected));
   return invoke<CloudConfigSsotResponse>('cloud_config_ssot_clear');
 }
 
@@ -559,8 +602,7 @@ export interface CloudConfigPublishResponse {
  * 后端不写安全存储、不改 active SSOT/generation——测试失败的配置只存在
  * 于表单草稿中，永远不会成为「已发布」配置。
  *
- * 凭据空字段表示「草稿缺该凭据」；「空=保留」的合并语义只属于 publish，
- * 不属于草稿测试。
+ * 默认只使用表单凭据。仅在明确请求时由主机核对完整账号，允许同账号试连其他目录。
  *
  * 保留后端 CommandError envelope，调用方按稳定 code（SECURE_STORE_* /
  * 平台能力 code）展示可行动提示。
@@ -569,12 +611,14 @@ export async function testConnectionDraft(
   config: CloudStorageConfig,
   credentials: CloudStorageCredentials,
   options?: {
+    useStoredProviderCredential?: boolean;
     /** 声明草稿携带的是存量加密口令（换机/重装重输），放行 8 字符门。 */
     encryptionPasswordIsPreexisting?: boolean;
   },
 ): Promise<CloudConfigDraftTestResponse> {
   return invoke<CloudConfigDraftTestResponse>('cloud_config_test_connection_draft', {
     config: toSafeCloudStorageConfig(config),
+    ...(options?.useStoredProviderCredential ? { useStoredProviderCredential: true } : {}),
     credentials,
     encryptionPasswordIsPreexisting: options?.encryptionPasswordIsPreexisting ?? false,
   });
@@ -594,20 +638,23 @@ export async function publishCloudConfig(
   options?: {
     /** 声明提交的是存量加密口令（换机/重装重输），放行 8 字符门。 */
     encryptionPasswordIsPreexisting?: boolean;
+    /** The saved account and credential generation displayed before this edit. */
+    expected?: ExpectedCloudPublication;
   },
 ): Promise<CloudConfigPublishResponse> {
   return invoke<CloudConfigPublishResponse>('cloud_config_publish', {
     config: toSafeCloudStorageConfig(config),
     credentials,
+    ...(options?.expected ? expectedPublication(options.expected) : {}),
     encryptionPasswordIsPreexisting: options?.encryptionPasswordIsPreexisting ?? false,
   });
 }
 
 function credentialsFromLegacyConfig(config: CloudStorageConfig): CloudStorageCredentials {
   return {
-    webdavPassword: config.webdav?.password || undefined,
-    s3SecretAccessKey: config.s3?.secretAccessKey || undefined,
-    ftpPassword: config.ftp?.password || undefined,
+    webdavPassword: config.provider === 'webdav' ? config.webdav?.password || undefined : undefined,
+    s3SecretAccessKey: config.provider === 's3' ? config.s3?.secretAccessKey || undefined : undefined,
+    ftpPassword: config.provider === 'ftp' ? config.ftp?.password || undefined : undefined,
     encryptionPassword: config.encryptionPassword || undefined,
   };
 }
@@ -625,9 +672,8 @@ function hasCredentials(credentials: CloudStorageCredentials): boolean {
  * Resolve cloud configuration with the backend DB as the only authority.
  *
  * localStorage participates only when the backend explicitly returns
- * `configured: false`. The local candidate is migrated once; credentials are
- * committed to secure storage before the non-secret DB record is published.
- * Local secrets are removed only after both writes succeed.
+ * `configured: false`. The local candidate and its credentials are published
+ * together, only while the backend is still empty. Keep the cache on failure.
  */
 export async function resolveCloudStorageConfig(
   storageOverride?: CloudConfigStorage | null,
@@ -661,15 +707,20 @@ export async function resolveCloudStorageConfig(
   if (!raw) return null;
 
   const candidate = parseStoredCloudStorageConfig(raw);
-  const safe = toSafeCloudStorageConfig(candidate);
   const credentials = credentialsFromLegacyConfig(candidate);
-  if (hasCredentials(credentials)) {
-    // 迁移携带的是 v0.9.44 时代已经在用的存量口令：按「新设口令」的最小长度
-    // 拒绝它会让整个 resolveCloudStorageConfig 抛错，云配置直接解析失败。
-    await saveCredentials(credentials, { encryptionPasswordIsPreexisting: true });
+  let migrated: CloudConfigSsotResponse | CloudConfigPublishResponse;
+  try {
+    migrated = hasCredentials(credentials)
+      ? await publishCloudConfig(candidate, credentials, {
+        encryptionPasswordIsPreexisting: true,
+        expected: { config: null },
+      })
+      : await saveCloudConfigSsot(candidate, { expected: { config: null } });
+  } catch (error) {
+    if (getCloudStorageErrorCode(error) !== 'E_CLOUD_CONFIG_TARGET_CHANGED') throw error;
+    migrated = await getCloudConfigSsot();
   }
-  const migrated = await saveCloudConfigSsot(candidate);
-  if (!migrated.configured || !migrated.config) {
+  if (!('configured' in migrated ? migrated.configured : migrated.ok) || !migrated.config) {
     throw new Error('Backend rejected the migrated cloud configuration');
   }
 
@@ -972,7 +1023,8 @@ export async function downloadBackup(
   config: CloudStorageConfig,
   versionId: string | null,
   localDir: string,
-  allowPlaintextHistory?: boolean
+  allowPlaintextHistory?: boolean,
+  transfer?: { forImport: true },
 ): Promise<DownloadResult> {
   try {
     return await invoke<DownloadResult>('cloud_sync_download', {
@@ -980,6 +1032,24 @@ export async function downloadBackup(
       versionId,
       localDir,
       allowPlaintextHistory: allowPlaintextHistory === true,
+      ...(transfer?.forImport ? { forImport: true } : {}),
+    });
+  } catch (error: unknown) {
+    throw normalizeCloudStorageError(error);
+  }
+}
+
+/** Only an unclaimed temporary archive owned by this host can be released. */
+export async function releaseTransfer(path: string): Promise<boolean> {
+  return invoke<boolean>('cloud_sync_release_transfer', { path });
+}
+
+/** The host rechecks the saved repository and the selected object before returning a local archive. */
+export async function recoverBackupObject(config: CloudStorageConfig, objectKey: string): Promise<RecoveredObject> {
+  try {
+    return await invoke<RecoveredObject>('cloud_sync_recover_object', {
+      config: toRuntimeCloudStorageConfig(config),
+      objectKey,
     });
   } catch (error: unknown) {
     throw normalizeCloudStorageError(error);
@@ -1129,6 +1199,7 @@ export interface CloudStorageCredentials {
 
 /** Secret-presence flags returned by the backend; no credential value is exposed. */
 export interface CloudStorageCredentialStatus {
+  generation?: number;
   webdavPasswordConfigured: boolean;
   s3SecretAccessKeyConfigured: boolean;
   ftpPasswordConfigured: boolean;
@@ -1163,7 +1234,8 @@ export async function saveCredentials(
 /**
  * 获取系统安全存储中的凭据存在状态。Secret 值永不返回前端。
  */
-export async function getCredentialStatus(): Promise<CloudStorageCredentialStatus> {
+export async function getCredentialStatus(options?: { includeGeneration?: boolean }): Promise<CloudStorageCredentialStatus> {
+  if (options?.includeGeneration) return invoke<CloudStorageCredentialStatus>('secure_get_cloud_credentials', { includeGeneration: true });
   return await invoke<CloudStorageCredentialStatus>('secure_get_cloud_credentials');
 }
 
@@ -1173,7 +1245,8 @@ export async function getCredentialStatus(): Promise<CloudStorageCredentialStatu
  *
  * 保留后端 CommandError envelope，调用方按 SECURE_STORE_* code 展示可行动提示。
  */
-export async function clearEncryptionPassword(): Promise<CloudStorageCredentialStatus> {
+export async function clearEncryptionPassword(expected?: ExpectedCloudPublication): Promise<CloudStorageCredentialStatus> {
+  if (expected) return invoke<CloudStorageCredentialStatus>('secure_clear_cloud_encryption_password', expectedPublication(expected));
   return await invoke<CloudStorageCredentialStatus>('secure_clear_cloud_encryption_password');
 }
 

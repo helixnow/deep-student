@@ -506,3 +506,18 @@ describe('Mixed Subtree & Sticky Side Layout Convergence Suite', () => {
     }
   });
 });
+
+it('keeps existing branches on their sides on append, collapse and re-expansion', () => {
+  const initial = ['光反应', '碳反应', '影响因素'].map(name =>
+    makeNode(name, [makeNode('one'), makeNode('two')]));
+  const extra = makeNode('实验设计', Array.from({ length: 9 }, () => makeNode('气泡')));
+  for (const engine of [balancedLayout, logicBalancedLayout]) {
+    const sides = (children: MindMapNode[]) => {
+      const result = engine.calculate(makeNode('中心', children), { ...DEFAULT_LAYOUT_CONFIG }, 'both');
+      return children.map(child => findNode(result.nodes, child.id).data.side);
+    };
+    const expanded = sides([...initial, extra]);
+    expect(expanded.slice(0, 3)).toEqual(sides(initial));
+    expect(sides([{ ...initial[0], collapsed: true }, ...initial.slice(1), extra])).toEqual(expanded);
+  }
+});

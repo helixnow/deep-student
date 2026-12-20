@@ -5,13 +5,16 @@ import type { Context } from '@deepseek-ai/cordis';
 import { rustTrim } from '../../../../platform/util/portable.ts';
 import { ZipEntrySizeMismatchError, type ZipEntry } from '../../../../platform/zip/index.ts';
 import { ioMessage } from '../io.ts';
-import { loadManifest, sha256FileFullAsync, type BackupFile, type BackupManifest } from '../manifest.ts';
+import {
+  loadManifest, MAX_MANIFEST_BYTES, parseManifest, sha256FileFullAsync, validateUntrusted,
+  type BackupFile, type BackupManifest,
+} from '../manifest.ts';
 import {
   ENCRYPTED_SECRETS_ENTRY,
   SEALED_BACKUP_DECRYPT_FAILED_CODE,
   SEALED_BACKUP_PASSWORD_REQUIRED_CODE,
 } from '../zip-codes.ts';
-import { ArchiveReader, ArchiveWriter, allowPath, writeStreamToFile, type ArchiveIo } from '../zip-io.ts';
+import { ArchiveReader, allowPath, writeStreamToFile, type ArchiveIo } from '../zip-io.ts';
 import {
   MAX_ARCHIVE_FILES,
   MAX_ARCHIVE_UNCOMPRESSED_BYTES,
@@ -20,7 +23,7 @@ import {
   tooManyEntries,
   validateSecretsArchive,
 } from '../zip-policy.ts';
-import { openArchive } from './ManifestValidator.ts';
+import { openArchive, writeImportableArchive } from './ManifestValidator.ts';
 import {
   KEY_SEED_RELATIVE_PATH,
   MIN_ENCRYPTION_PASSWORD_CHARS,
@@ -29,6 +32,8 @@ import {
   removeTempFile,
   sha256Bytes,
   walkExportEntries,
+  writeVerifiedZipFile,
+  type WalkEntry,
   zipCancelled,
   zipError,
   type ExtractBudget,
@@ -57,9 +62,9 @@ export async function buildSealedSecretsPayload(
   if (original.snapshot_kind === 'legacy_candidate') {
     throw new Error('旧版备份缺少 coverage ledger，不支持加密全保真导出；请先在本机创建一次新版完整备份');
   }
-  const sealedFiles: Array<{ absolute: string; relative: string; size: number }> = [];
+  const sealedFiles: WalkEntry[] = [];
   let sealedBytes = 0n;
-  for (const entry of await walkExportEntries(backupDir, { includePortableExcluded: true })) {
+  for (const entry of await walkExportEntries(backupDir, original, { includePortableExcluded: true })) {
     if (isCancelled()) throw zipCancelled('导出');
     if (entry.isDirectory) continue;
     const shouldSeal = sealFullArchive
@@ -68,7 +73,7 @@ export async function buildSealedSecretsPayload(
     if (!shouldSeal) continue;
     sealedBytes += BigInt(entry.size);
     if (sealedBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('敏感数据总大小超出归档策略上限');
-    sealedFiles.push({ absolute: entry.absolute, relative: entry.relative, size: entry.size });
+    sealedFiles.push(entry);
     if (sealedFiles.length > MAX_ARCHIVE_FILES) throw new Error('敏感数据文件数量超出归档策略上限');
   }
 
@@ -99,22 +104,20 @@ export async function buildSealedSecretsPayload(
   const innerPath = join(tempDir, `zip-seal-inner-${randomUUID()}.zip`);
   const payloadPath = join(tempDir, `zip-seal-payload-${randomUUID()}.dsbk`);
   try {
-    const inner = await ArchiveWriter.create(io, innerPath);
-    try {
-      await inner.addBuffer('manifest.json', JSON.stringify(innerManifest));
+    await writeImportableArchive(ctx, io, innerPath, async (inner, stored) => {
+      await inner.addBuffer('manifest.json', JSON.stringify(innerManifest), {
+        compression: stored.has('manifest.json') ? 'stored' : 'deflated',
+      });
       for (const file of sealedFiles) {
         if (isCancelled()) throw zipCancelled('导出');
+        const compression = stored.has(file.relative) ? 'stored' : 'deflated';
         if (file.relative === KEY_SEED_RELATIVE_PATH && seedPlaintext) {
-          await inner.addBuffer(file.relative, seedPlaintext);
+          await inner.addBuffer(file.relative, seedPlaintext, { compression });
         } else {
-          await inner.addFile(file.relative, file.absolute);
+          await writeVerifiedZipFile(inner, file, compression, isCancelled);
         }
       }
-      await inner.finish();
-    } catch (error) {
-      await inner.abort();
-      throw error;
-    }
+    }, { allowFullArchive: sealFullArchive });
     if (isCancelled()) throw zipCancelled('导出');
     await ctx.secrets.backup.encryptBackupFile(innerPath, payloadPath, password);
   } catch (error) {
@@ -250,6 +253,11 @@ export async function unsealEncryptedSecrets(
     throw new Error(`[${SEALED_BACKUP_PASSWORD_REQUIRED_CODE}] 这是加密全保真备份 ZIP：请提供导出时设置的备份密码后重试导入`);
   }
 
+  const payload = manifest.files.find(file => file.path === ENCRYPTED_SECRETS_ENTRY);
+  if (!payload || (await stat(payloadPath)).size !== payload.size
+    || await sha256FileFullAsync(payloadPath) !== payload.sha256.toLowerCase()) {
+    throw new Error('密封载荷大小或 SHA-256 与 ZIP 清单不一致');
+  }
   const tempDir = join(ctx.app.dataDir, 'temp_zip_export');
   await mkdir(tempDir, { recursive: true });
   const innerPath = join(tempDir, `zip-unseal-${randomUUID()}.zip`);
@@ -267,8 +275,13 @@ export async function unsealEncryptedSecrets(
     }
     const written: string[] = [];
     try {
-      const isFullSealed = manifest.files.length > 0 && manifest.files.every(file => file.path === ENCRYPTED_SECRETS_ENTRY);
-      const entries = validateSecretsArchive(archiveEntries(inner), { allowFullArchive: isFullSealed });
+      const isFullSealed = manifest.files.length === 1 && manifest.files[0]?.path === ENCRYPTED_SECRETS_ENTRY;
+      const original = inner.find('manifest.json');
+      if (!original || original.size > MAX_MANIFEST_BYTES) throw new Error('密封载荷缺少有效的 manifest.json');
+      const decryptedManifest = parseManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await inner.readEntry(original))));
+      validateUntrusted(decryptedManifest);
+      if (decryptedManifest.backup_id !== manifest.backup_id) throw new Error('密封载荷与 ZIP 的备份 ID 不一致');
+      const entries = validateSecretsArchive(archiveEntries(inner), { allowFullArchive: isFullSealed, decryptedManifest });
       const budget: ExtractBudget = { written: 0n };
       try {
         for (const entry of entries) {

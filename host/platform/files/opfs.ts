@@ -31,6 +31,7 @@ import {
   type LocalFileRef,
   type OpenFileMode,
   type RandomAccessFile,
+  type RenameOptions,
   type WalkEntry,
   type WalkOptions,
 } from './api.ts';
@@ -70,6 +71,11 @@ export interface OpfsFileHandle {
   getFile(): Promise<OpfsFile>;
   /** 只在专用 Worker 中存在。 */
   createSyncAccessHandle?(): Promise<OpfsSyncAccessHandle>;
+  createWritable?(options?: { mode?: 'exclusive' }): Promise<{
+    write(data: Uint8Array): Promise<void>;
+    close(): Promise<void>;
+    abort(): Promise<void>;
+  }>;
   /** 覆盖同名文件；不是所有引擎都提供。 */
   move?(parent: OpfsDirectoryHandle, name: string): Promise<void>;
 }
@@ -416,7 +422,7 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
    * Android System WebView (Chromium) exposes `FileSystemFileHandle.prototype.move`,
    * but `StoragePartitionImpl::GetFileSystemAccessPermissionContext()` returns nullptr,
    * making `handle.move(parent, name)` reject with `DOMException(NotAllowedError)`.
-   * Fall back to SyncAccessHandle copy + removeEntry in that exact WebView case.
+   * Stage with createWritable so a failed copy cannot truncate the live target.
    */
   async function moveFileWithWebViewFallback(
     sourceParent: OpfsDirectoryHandle,
@@ -426,6 +432,7 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
     destName: string,
     operation: FileOperation,
     path: string,
+    copy?: RenameOptions['webViewCopy'],
   ): Promise<void> {
     try {
       await sourceHandle.move!(destParent, destName);
@@ -433,20 +440,40 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
     } catch (error) {
       if ((error as { name?: unknown } | null)?.name !== 'NotAllowedError') throw error;
     }
+    if (!sourceHandle.createWritable) throw unsupported(operation, path, 'atomic copy', 'createWritable() is missing');
     const file = await sourceHandle.getFile();
-    const destHandle = await destParent.getFileHandle(destName, { create: true });
-    const destSah = await openSah(destHandle, operation, path);
+    const existing = await child(destParent, destName, operation, path);
+    if (existing?.kind === 'directory') throw fault('IsADirectory', operation, path);
+    copy?.begin(existing !== null);
+    const destHandle = existing?.handle ?? await destParent.getFileHandle(destName, { create: true });
+    let writer, placeholderMs: number | undefined;
     try {
-      destSah.truncate(0);
+      if (!existing) {
+        const initial = await destHandle.getFile();
+        if (initial.size !== 0) throw fault('AlreadyExists', operation, path);
+        placeholderMs = initial.lastModified;
+        copy?.placeholder(placeholderMs);
+      }
+      if (!destHandle.createWritable) throw unsupported(operation, path, 'atomic copy', 'createWritable() is missing');
+      writer = await destHandle.createWritable({ mode: 'exclusive' });
       for (let pos = 0; pos < file.size; pos += DEFAULT_CHUNK) {
         const chunk = new Uint8Array(await file.slice(pos, pos + DEFAULT_CHUNK).arrayBuffer());
-        writeAll(destSah, chunk, pos);
+        await writer.write(chunk);
       }
-      destSah.flush();
-    } finally {
-      destSah.close();
+      await writer.close();
+    } catch (error) {
+      if (writer) await Promise.allSettled([writer.abort()]);
+      if (placeholderMs !== undefined) {
+        const [current] = await Promise.allSettled([destHandle.getFile()]);
+        if (current.status === 'fulfilled' && current.value.size === 0 && current.value.lastModified === placeholderMs) {
+          await removeQuietly(destParent, destName);
+        }
+      }
+      throw error;
     }
-    if ((await destHandle.getFile()).size !== file.size) throw new Error('Incomplete OPFS copy');
+    const committed = await destHandle.getFile();
+    if (committed.size !== file.size) throw new Error('Incomplete OPFS copy');
+    copy?.committed(committed.lastModified);
     await sourceParent.removeEntry(sourceName);
   }
 
@@ -821,7 +848,7 @@ export function createOpfsFiles(options: OpfsFilesOptions): FilesService {
         if (occupant?.kind === 'file' && entry.kind === 'directory') throw fault('NotADirectory', 'rename', destination.input);
         try {
           if (entry.kind === 'file') {
-            await moveFileWithWebViewFallback(entry.parent, entry.handle.name, entry.handle, destParent, destName, 'rename', source.input);
+            await moveFileWithWebViewFallback(entry.parent, entry.handle.name, entry.handle, destParent, destName, 'rename', source.input, options.webViewCopy);
           } else {
             await entry.handle.move(destParent, destName);
           }

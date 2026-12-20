@@ -1101,6 +1101,7 @@ export interface Commands {
     args: {
       sessionId: string;
       messageId: string;
+      expectedFollowingIds?: string[];
       newContent: string;
       newContextRefs?: Shared.SendContextRef[] | null;
       newPathMap?: { [key: string]: string } | null;
@@ -1442,6 +1443,7 @@ export interface Commands {
     args: {
       sessionId: string;
       messageId: string;
+      expectedFollowingIds?: string[];
       options?: (Shared.SendOptions & {
         preserveVariant?: boolean | null;
       }) | null;

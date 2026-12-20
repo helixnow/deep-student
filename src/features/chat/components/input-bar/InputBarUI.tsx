@@ -40,6 +40,7 @@ const LazyBlockingInteractionBar = React.lazy(() =>
 );
 import { ComposerPanelOverlay } from './ComposerPanelOverlay';
 import { ComposerInlinePanel } from './ComposerInlinePanel';
+import './MobileComposer.css';
 import { ThreadContentShell } from '../ui/ThreadContentShell';
 import { activatePdfPageRefSession, getSoleComposerSession } from './pdfPageRefRouting';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
@@ -48,7 +49,7 @@ import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
 import { useVoiceInputIntegration } from '@/voice-input';
 import { registerBackHandler, BACK_PRIORITY, hasOpenRadixOverlayBesides } from '@/app/navigation/androidBackCoordinator';
-import { useKeyboardInset, isEditableElement } from '@/hooks/useKeyboardHeight';
+import { useKeyboardInset, useIsKeyboardShown, isEditableElement } from '@/hooks/useKeyboardHeight';
 import { setComposerDockHeight } from '@/hooks/useComposerDockHeight';
 import { ComposerTextarea } from './ComposerTextarea';
 import { ComposerToolbar } from './ComposerToolbar';
@@ -103,6 +104,8 @@ const COMPOSER_OVERLAY_OWNER_ID = 'input-bar-composer';
 const COMPOSER_OWNED_OVERLAY_SELECTOR = '[data-app-menu-id]';
 
 export interface InputBarUIExtendedProps extends InputBarUIProps {
+  queueLength?: number;
+  collapsedQueueControl?: React.ReactNode;
   allowSteer?: boolean;
   onSteerSend?: () => void | Promise<void>;
   suppressDraftRestore?: boolean;
@@ -114,6 +117,8 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   canSend,
   queueEnabled = false,
   queueFull = false,
+  queueLength = 0,
+  collapsedQueueControl,
   allowSteer = true,
   canSubmit,
   canAbort,
@@ -195,6 +200,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   onAttachBrowserTab,
   onAttachAllBrowserTabs,
   onRefreshBrowserTabs,
+  studyScopeChip,
   pdfPageRefs,
   onRemovePdfPageRef,
   onClearPdfPageRefs,
@@ -213,6 +219,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   const mobileLayout = useMobileLayoutSafe();
   const isMobile = mobileLayout?.isMobile ?? false;
   const globalKeyboardInset = useKeyboardInset();
+  const keyboardShown = useIsKeyboardShown();
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -495,7 +502,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
     onSteerSend,
     onAbort,
     textareaRef,
-    textareaScrollViewportRef,
+    textareaScrollViewportRef: isMobile ? textareaRef : textareaScrollViewportRef,
     ghostRef,
     inputContainerRef,
     setTextareaViewportHeight,
@@ -816,17 +823,19 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   }, [slashAndSend.syncGhostStyles, slashAndSend.adjustTextareaHeight]);
 
   const keyboardInsetPx = isMobile && composerEditableFocused ? globalKeyboardInset : 0;
-  const isMobileKeyboardActive = isMobile && keyboardInsetPx > 0;
+  // Android adjustResize already shortens the layout viewport (zero inset).
+  // Overlay keyboards still need the actual obscured height.
+  const isMobileKeyboardActive = isMobile && composerEditableFocused && (keyboardShown || keyboardInsetPx > 0);
   const effectiveBottomGapPx = isMobileKeyboardActive ? 4 : bottomGapPx;
   const safeAreaExpr = 'var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))';
   const effectiveMobileDockClearancePx =
-    isMobile && keyboardInsetPx === 0 ? mobileDockClearance.clearancePx : 0;
+    isMobile && !isMobileKeyboardActive ? mobileDockClearance.clearancePx : 0;
   const mobileDockClearanceExpr =
     effectiveMobileDockClearancePx > 0
       ? `max(${MOBILE_DOCK_CLEARANCE_CSS_EXPR}, ${effectiveMobileDockClearancePx}px)`
       : MOBILE_DOCK_CLEARANCE_CSS_EXPR;
-  const bottomGapValue = keyboardInsetPx > 0
-    ? `calc(max(${safeAreaExpr}, ${keyboardInsetPx}px) + ${effectiveBottomGapPx}px)`
+  const bottomGapValue = isMobileKeyboardActive
+    ? `${keyboardInsetPx + effectiveBottomGapPx}px`
     : isMobile
       ? `calc(max(${safeAreaExpr}, 8px) + ${effectiveBottomGapPx}px + ${mobileDockClearanceExpr})`
       : `calc(${safeAreaExpr} + ${effectiveBottomGapPx}px)`;
@@ -937,6 +946,52 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
     }
   }
 
+  // A second full-height banner can collapse the queue to zero on a short
+  // landscape screen. Keep the configuration action in the existing row.
+  const inlineQueueSetup = Boolean(queueLength && showFloatingPreemptBar);
+  const setupLabel = isZh ? '配置 AI 模型' : 'Configure AI Model';
+  const setupAction = missingApiKey && (
+    <DsButton
+      ref={configureApiKeyBtnRef}
+      variant="primary"
+      size={inlineQueueSetup ? 'icon' : 'sm'}
+      iconOnly={inlineQueueSetup}
+      aria-label={setupLabel}
+      title={inlineQueueSetup ? setupLabel : undefined}
+      data-testid="chat-configure-api-key-btn"
+      onClick={handleOpenApiSettingsClick}
+      className={inlineQueueSetup
+        ? 'shrink-0 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:min-w-[var(--touch-target-size)]'
+        : '!h-7 shrink-0 !px-2.5 !text-sm font-medium [@container_(max-width:380px)]:w-full [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]'}
+    >
+      <Key size={14} aria-hidden="true" className={inlineQueueSetup ? undefined : 'hidden [@container_(max-width:380px)]:inline'} />
+      {!inlineQueueSetup && setupLabel}
+    </DsButton>
+  );
+
+  const referenceChips = (
+    <>
+      {pendingContextRefs && onRemoveContextRef && onClearContextRefs && (
+        <ContextRefChips
+          refs={pendingContextRefs}
+          attachments={attachments}
+          onRemove={onRemoveContextRef}
+          onClearAll={onClearContextRefs}
+          disabled={isStreaming}
+        />
+      )}
+
+      {pdfPageRefs && onRemovePdfPageRef && onClearPdfPageRefs && (
+        <PageRefChips
+          pageRefs={pdfPageRefs}
+          onRemove={onRemovePdfPageRef}
+          onClearAll={onClearPdfPageRefs}
+          disabled={isStreaming}
+        />
+      )}
+    </>
+  );
+
   return (
     <div
       ref={dropZoneRef}
@@ -945,7 +1000,8 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
       data-mobile-dock-clearance={isMobile ? `${effectiveMobileDockClearancePx}px` : undefined}
       data-mobile-dock-cleared={isMobile && effectiveMobileDockClearancePx > 0 ? 'true' : undefined}
       className={cn(
-        'relative isolate z-[100] w-full flex-shrink-0 transition-[padding,background-color] duration-300 ease-out unified-input-docked',
+        'relative isolate z-[100] w-full flex-shrink-0 [container-type:inline-size] transition-[padding,background-color] duration-300 ease-out unified-input-docked',
+        isMobile && 'mobile-composer',
         isMobileKeyboardActive ? 'px-2.5 pt-1' : cn('px-4 md:px-8 md:pb-4', isMobile && 'pt-2.5'),
         className
       )}
@@ -998,7 +1054,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
         {inlineComposerPanelNode}
 
         {composerInlinePanel && (
-          <div className="mb-2 w-full">
+          <div className="mb-2 w-full" data-slot="composer-inline-panel">
             {composerInlinePanel}
           </div>
         )}
@@ -1009,7 +1065,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           </div>
         )}
 
-        {pendingApprovalRequest ? (
+        {pendingApprovalRequest && (
           <React.Suspense fallback={null}>
             <LazyBlockingInteractionBar
               interaction={pendingApprovalRequest}
@@ -1017,9 +1073,11 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
               restoreFocusRef={textareaRef}
             />
           </React.Suspense>
-        ) : (
-          <>
-        <div className="mb-2 relative">
+        )}
+        {/* Keep the native selection and scroll position on the same draft while
+            approval temporarily replaces the editor. Hidden controls cannot tab. */}
+        <div className={pendingApprovalRequest ? 'hidden' : 'contents'}>
+        <div className="mb-2 relative" data-slot="composer-body">
           {(slashAndSend.skillSlash.open || slashAndSend.slashPopoverEverOpenedRef.current) && (
             <React.Suspense fallback={null}>
               <LazySkillSlashPopover
@@ -1062,7 +1120,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
             </React.Suspense>
           )}
 
-          {missingApiKey ? (
+          {missingApiKey ? !inlineQueueSetup && (
             <div
               data-testid="chat-missing-api-key-banner"
               data-slot="model-setup-notice"
@@ -1070,13 +1128,13 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
               role="status"
               aria-live="polite"
               className={cn(
-                'mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-shell-control)] border px-3 py-2 text-xs transition-colors',
+                'mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-shell-control)] border px-3 py-2 text-sm transition-colors',
                 missingApiKeyAttention
                   ? 'border-warning/60 bg-warning/[0.12] text-foreground'
                   : 'border-warning/35 bg-warning/[0.07] text-foreground/90',
               )}
             >
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+              <div className="flex min-w-0 flex-[1_1_12rem] items-center gap-2 [@container_(max-width:380px)]:hidden">
                 <Key
                   size={14}
                   weight="duotone"
@@ -1089,16 +1147,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                     : 'Connect an AI provider to start chatting.'}
                 </span>
               </div>
-              <DsButton
-                ref={configureApiKeyBtnRef}
-                variant="primary"
-                size="sm"
-                data-testid="chat-configure-api-key-btn"
-                onClick={handleOpenApiSettingsClick}
-                className="!h-7 shrink-0 !px-2.5 !text-xs font-medium [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
-              >
-                {isZh ? '配置 AI 模型' : 'Configure AI Model'}
-              </DsButton>
+              {setupAction}
             </div>
           ) : attPipeline.longPasteCandidate ? (
             <div
@@ -1182,15 +1231,22 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
             </div>
           ) : null}
 
+          {!showFloatingPreemptBar && collapsedQueueControl}
           {showFloatingPreemptBar && (
             <div
               data-testid="floating-preempt-bar"
-              className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-background px-2.5 py-1.5 text-xs shadow-sm"
+              className="mb-2 flex flex-wrap items-center justify-between gap-1 text-xs"
             >
-              <div className="flex min-w-0 items-center text-muted-foreground">
-                <span className="truncate">正在生成回复，可选择排队或抢占打断</span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
+              {inlineQueueSetup && setupAction}
+              {collapsedQueueControl || <span className={cn(
+                'text-muted-foreground',
+                !queueLength && '[@container(max-width:24rem)]:sr-only [@media(max-height:500px)]:sr-only',
+              )}>
+                {queueLength
+                  ? t('chatV2:queue.waiting', { count: queueLength })
+                  : t('chatV2:queue.inProgress')}
+              </span>}
+              <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
                 {canShowQueueButton && (
                   <DsButton
                     variant="ghost"
@@ -1200,7 +1256,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                     onClick={slashAndSend.handleFloatingQueueSend}
                     className="!h-6 border border-border/35 bg-muted/60 !px-2.5 !text-xs font-medium text-foreground hover:bg-muted [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
                   >
-                    加入队列 Queue
+                    {t('chatV2:queue.add')}
                   </DsButton>
                 )}
                 {canShowSteerButton && (
@@ -1211,7 +1267,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                     onClick={() => void slashAndSend.handleFloatingSteerSend()}
                     className="!h-6 !px-2.5 !text-xs font-medium [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
                   >
-                    抢占打断 Steer
+                    {t('chatV2:queue.interrupt')}
                   </DsButton>
                 )}
               </div>
@@ -1221,7 +1277,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           {/* 单槽位上下文芯片栏（统一 h-7 rounded-lg text-xs） */}
           <div
             data-testid="composer-context-chips-slot"
-            className="mb-2 flex flex-wrap items-center gap-1.5 empty:mb-0 empty:hidden"
+            className="mb-2 flex max-h-[min(12rem,24dvh)] flex-wrap items-center gap-1.5 overflow-y-auto overscroll-contain empty:mb-0 empty:hidden"
           >
             {modelMentionState && modelMentionActions && (
               <ModelMentionChips
@@ -1242,23 +1298,14 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
               />
             )}
 
-            {pendingContextRefs && onRemoveContextRef && onClearContextRefs && (
-              <ContextRefChips
-                refs={pendingContextRefs}
-                onRemove={onRemoveContextRef}
-                onClearAll={onClearContextRefs}
-                disabled={isStreaming}
-              />
-            )}
-
-            {pdfPageRefs && onRemovePdfPageRef && onClearPdfPageRefs && (
-              <PageRefChips
-                pageRefs={pdfPageRefs}
-                onRemove={onRemovePdfPageRef}
-                onClearAll={onClearPdfPageRefs}
-                disabled={isStreaming}
-              />
-            )}
+            {studyScopeChip ? (
+              <div className="flex min-w-0 max-w-full items-center gap-1.5 sm:contents">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:contents">
+                  {referenceChips}
+                </div>
+                {studyScopeChip}
+              </div>
+            ) : referenceChips}
 
             <AttachmentPreviewChips
               attachments={attachments}
@@ -1275,7 +1322,8 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                 data-testid="large-paste-pills-bar"
                 className="contents"
               >
-                {pastedPills.map((pill) => {
+                {pastedPills.map((pill, index) => {
+                  const preview = pill.content.trimStart().slice(0, 48).split(/\r?\n/)[0];
                   const pillSummary = t('chatV2:inputBar.pastedSnippetSummary', {
                     charCount: pill.charCount,
                     lineCount: pill.lineCount,
@@ -1285,10 +1333,10 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                   <div
                     key={pill.id}
                     data-testid={`large-paste-pill-${pill.id}`}
-                    className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-lg border border-border/40 bg-muted/70 px-2.5 text-xs text-foreground"
+                    className="inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-border/40 bg-muted/70 px-2.5 text-xs text-foreground [@media(pointer:coarse)]:h-11"
                   >
-                    <span className="truncate font-mono tabular-nums">
-                      {pillSummary}
+                    <span className="min-w-0 truncate tabular-nums" title={pillSummary}>
+                      {index + 1}. {preview} · {pillSummary}
                     </span>
                     <DsButton
                       variant="ghost"
@@ -1306,7 +1354,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
                       variant="ghost"
                       size="sm"
                       data-testid={`large-paste-pill-remove-${pill.id}`}
-                      aria-label={t('chatV2:inputBar.pastedSnippetRemove', { summary: pillSummary })}
+                      aria-label={t('chatV2:inputBar.pastedSnippetRemove', { summary: preview + ' · ' + pillSummary })}
                       onClick={() => attPipeline.handleRemovePastedPill(pill.id)}
                       className={cn(
                         '!h-5 !w-5 shrink-0 !px-0 !text-xs text-muted-foreground hover:text-foreground',
@@ -1437,8 +1485,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           disabledSend={disabledSend}
           sendBlockedReason={sendBlockedReason}
         />
-          </>
-        )}
+        </div>
       </div>
       </ThreadContentShell>
 

@@ -15,6 +15,8 @@ import {
   createBlockWithConn,
   createMessageWithConn,
   createSessionWithConn,
+  createUserRefsSnapshot,
+  type ContextRef,
   EVENT_TYPE,
   generateMessageId,
   getMessageWithConn,
@@ -83,6 +85,7 @@ export interface PrepareNativeTurnTimelineInput {
   readonly model?: string;
   readonly prompt: string;
   readonly userPrompt?: string;
+  readonly contextRefs?: readonly ContextRef[];
   readonly userMessageId?: string;
   readonly assistantMessageId?: string;
   readonly skipUserMessageSave?: boolean;
@@ -181,6 +184,17 @@ export function prepareNativeTurnTimeline(
   const chatSessionId = input.chatSessionId.trim();
   const nowIso = new Date().toISOString();
 
+  // Reject foreign or role-conflicting IDs before creating either half of a turn.
+  const userMsgId = input.skipUserMessageSave ? null : input.userMessageId?.trim() || generateMessageId();
+  const asstMsgId = input.assistantMessageId?.trim() || generateMessageId();
+  const existingUserMsg = userMsgId ? getMessageWithConn(conn, userMsgId) : null;
+  let asstMsg = getMessageWithConn(conn, asstMsgId);
+  if (userMsgId === asstMsgId ||
+      (existingUserMsg && (existingUserMsg.sessionId !== chatSessionId || existingUserMsg.role !== 'user')) ||
+      (asstMsg && (asstMsg.sessionId !== chatSessionId || asstMsg.role !== 'assistant'))) {
+    throw new Error('AGENT_MESH_MESSAGE_MISMATCH: message does not belong to this session and role');
+  }
+
   // 1) Ensure ChatV2 session row exists synchronously before persisting messages.
   let session: ChatSession | null = getSessionWithConn(conn, chatSessionId);
   if (!session) {
@@ -199,10 +213,8 @@ export function prepareNativeTurnTimeline(
   let persistedUserMsgId: string | null = null;
 
   // 2) Persist user message & content block unless caller already saved it (`skipUserMessageSave`).
-  if (input.skipUserMessageSave !== true) {
-    const userMsgId = input.userMessageId?.trim() || generateMessageId();
+  if (userMsgId) {
     persistedUserMsgId = userMsgId;
-    const existingUserMsg = getMessageWithConn(conn, userMsgId);
     if (!existingUserMsg) {
       const userContentText = input.userPrompt?.trim() || input.prompt;
       const userBlock = newContentBlock(userMsgId, 0);
@@ -215,6 +227,9 @@ export function prepareNativeTurnTimeline(
       const userMsg = newUserMessage(chatSessionId, [userBlock.id]);
       userMsg.id = userMsgId;
       userMsg.timestamp = userTimestamp;
+      const selectionRefs = input.contextRefs?.filter((ref) => ref.typeId === 'selection') ?? [];
+      const contextSnapshot = createUserRefsSnapshot(selectionRefs);
+      if (contextSnapshot) userMsg._meta = { contextSnapshot };
 
       // Insert message BEFORE block to satisfy `chat_v2_blocks.message_id -> chat_v2_messages.id` FK.
       createMessageWithConn(conn, userMsg);
@@ -233,10 +248,8 @@ export function prepareNativeTurnTimeline(
   );
   const trimmedCliModel = input.model?.trim();
   const modelId = trimmedCliModel ? `${baseAgentLabel} (${trimmedCliModel})` : baseAgentLabel;
-  const asstMsgId = input.assistantMessageId?.trim() || generateMessageId();
   const asstTimestamp = Math.max(Date.now(), userTimestamp + 1);
 
-  let asstMsg = getMessageWithConn(conn, asstMsgId);
   if (!asstMsg) {
     asstMsg = newAssistantMessage(chatSessionId);
     asstMsg.id = asstMsgId;

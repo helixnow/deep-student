@@ -9,6 +9,19 @@ import {
 } from '../cardMediaSource';
 
 describe('card media source', () => {
+  it('keeps PDF export data intact while hiding the generated footer and encoded quote in review', () => {
+    const Source = '[讲义 第 17 页](pdfref://file_lesson?page=17&quote=NADPH%20%E4%B8%BA)';
+    const back = 'NADPH\n\n' + Source;
+    const fields = { _origin_kind: 'pdf-quick-local', _source_anchor: 'ds-anchor://v1/pdf/file_lesson?page=17', Source, Back: back };
+    const card = { id: 's1', front: '还原力来源？', back, extraFields: fields };
+    const face = withoutCardMediaSourceRefs(card);
+    expect(face.back).toBe('NADPH');
+    expect(face.extraFields?.Back).toBe('NADPH');
+    expect(face.extraFields?.Source).toBe('讲义 第 17 页');
+    expect(card.extraFields.Source).toBe(Source);
+    expect(stripCardMediaSourceRefs('参见 ' + Source)).toBe('参见 讲义 第 17 页');
+  });
+
   it('finds the first valid [媒体@id:mm:ss] anchor, back field first', () => {
     const card = {
       front: '正面 [媒体@file_front:00:10]',

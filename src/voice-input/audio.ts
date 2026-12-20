@@ -312,8 +312,10 @@ export async function blobToBase64(blob: Blob): Promise<string> {
 export async function startBrowserVoiceRecording(options: {
   onLevel: (level: number) => void;
   pcmWav?: boolean;
+  signal?: AbortSignal;
 }): Promise<VoiceRecorderSession> {
   const support = await detectVoiceRecordingSupport(options.pcmWav ? { mediaRecorder: null } : undefined);
+  if (options.signal?.aborted) throw new Error('recording-cancelled');
   if (!support.canRecord) {
     throw new Error(support.reasonCode ?? 'recording-unavailable');
   }
@@ -325,18 +327,33 @@ export async function startBrowserVoiceRecording(options: {
     throw new Error(mapGetUserMediaErrorCode(error));
   }
 
-  if (support.recorderMode === 'pcm-wav') {
-    return createPcmFallbackVoiceSession(stream, options);
+  // 浏览器权限框无法由应用关闭。用户已松手或取消时，迟到的音轨不进入录音器。
+  const release = () => stopStream(stream);
+  if (options.signal?.aborted) {
+    release();
+    throw new Error('recording-cancelled');
   }
 
+  options.signal?.addEventListener('abort', release, { once: true });
   try {
+    if (support.recorderMode === 'pcm-wav') {
+      return await createPcmFallbackVoiceSession(stream, options);
+    }
     return await createMediaRecorderVoiceSession(stream, options);
   } catch (error) {
-    const fallbackSupport = await detectVoiceRecordingSupport({ mediaRecorder: null });
-    if (fallbackSupport.canRecord && fallbackSupport.recorderMode === 'pcm-wav') {
-      return createPcmFallbackVoiceSession(stream, options);
+    if (options.signal?.aborted) throw error;
+    if (support.recorderMode === 'pcm-wav') {
+      release();
+      throw error;
     }
-    stopStream(stream);
+    const fallbackSupport = await detectVoiceRecordingSupport({ mediaRecorder: null });
+    if (options.signal?.aborted) throw error;
+    if (fallbackSupport.canRecord && fallbackSupport.recorderMode === 'pcm-wav') {
+      return await createPcmFallbackVoiceSession(stream, options);
+    }
+    release();
     throw error;
+  } finally {
+    options.signal?.removeEventListener('abort', release);
   }
 }

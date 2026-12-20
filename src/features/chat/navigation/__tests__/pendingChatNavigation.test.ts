@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { requestChatSessionNavigation as requestFromShell } from '@/shared/pendingChatNavigation';
 import {
   invalidatePendingChatNavigation,
   isChatPageReady,
@@ -22,16 +23,19 @@ describe('pendingChatNavigation', () => {
     const received = vi.fn();
     window.addEventListener('navigate-to-session', received);
     try {
-      requestChatSessionNavigation('sess_cold');
+      const target = { messageId: 'msg_2', query: '光合作用' };
+      requestFromShell('sess_cold', target);
 
       expect(received).toHaveBeenCalledOnce();
       expect(peekPendingChatNavigation()).toEqual({
         kind: 'session',
         sessionId: 'sess_cold',
+        target,
       });
 
       const release = markChatPageReady();
       expect(received).toHaveBeenCalledTimes(2);
+      expect(received.mock.calls[1][0].detail).toEqual({ sessionId: 'sess_cold', target });
       expect(peekPendingChatNavigation()).toBeNull();
       expect(isChatPageReady()).toBe(true);
 

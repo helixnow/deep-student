@@ -11,6 +11,7 @@ import type { FilePayloadCodec } from './payload.ts';
 import type { SyncLogger } from './log.ts';
 import { SyncError } from './errors.ts';
 import { fs } from './local-runtime.ts';
+import { parseFlexibleTimestampSqlite } from '../../../platform/time/index.ts';
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const database = (text: string) => new SyncError(`Database error: ${text}`);
@@ -34,19 +35,19 @@ export async function ensureFileUploadEncryptionPolicy(storage: CloudStorage, en
     '请在云同步设置里填入该根目录既有的加密密码后重试，或改用一个全新的云端根目录。');
 }
 
-export interface EncryptedUploadObject {
+export interface UploadObject {
   path: string;
   sha256: string;
   size: bigint;
   dispose(): Promise<void>;
 }
 
-export async function encryptUploadObject(path: string, codec: FilePayloadCodec): Promise<EncryptedUploadObject | null> {
+export async function encryptUploadObject(path: string, codec: FilePayloadCodec): Promise<UploadObject | null> {
   if (!codec.encrypted) return null;
   const cipher = await codec.fileCipher();
-  if (cipher === null) return null;
+  if (cipher === null) throw database(`[${SYNC_E2EE_PASSWORD_REQUIRED_CODE}] 缺少加密会话，已停止文件上传`);
   let dir;
-  try { dir = await fs.mkdtemp(join(fs.tmpDir(), 'dsbk-up-')); }
+  try { dir = await fs.mkdtemp(join(fs.tmpDir('upload'), 'dsbk-up-')); }
   catch (error) { throw database(`创建加密临时文件失败: ${ioMessage(error)}`); }
   const encrypted = join(dir, 'payload.tmp');
   try {
@@ -62,13 +63,42 @@ export async function encryptUploadObject(path: string, codec: FilePayloadCodec)
   } catch (error) { await removeTemporary(dir, true); throw error; }
 }
 
+/** A shared object key may already serve other notes. Verify a private copy before
+ * any PUT, including when encryption will read the source asynchronously. */
+export async function prepareFileUpload(
+  source: string, sha256: string, size: bigint, codec: FilePayloadCodec,
+): Promise<UploadObject> {
+  const dir = await fs.mkdtemp(join(fs.tmpDir('upload'), 'ds-sync-up-'));
+  const path = join(dir, 'source.tmp');
+  const dispose = () => removeTemporary(dir, true);
+  try {
+    const info = fs.lstatSync(source);
+    if (info.isSymbolicLink() || !info.isFile()) throw database('上传源文件已被替换，请重新同步');
+    await fs.copyFileDurably(source, path);
+    if ((await fs.statBig(path)).size !== size || await calculateFileHash(path) !== sha256) {
+      throw database('本地文件内容自扫描后已变化，请重新同步');
+    }
+    const encrypted = await encryptUploadObject(path, codec);
+    if (!encrypted) return { path, sha256, size, dispose };
+    await dispose();
+    return encrypted;
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
 export async function putFileAndVerifySize(
   storage: CloudStorage, key: string, path: string, expected: bigint, progress: UploadProgressCallback | null,
-  context: string, isCancelled: () => boolean, logger: SyncLogger,
+  context: string, isCancelled: () => boolean, logger: SyncLogger, expectedHash?: string,
 ): Promise<void> {
   if (isCancelled()) throw new SyncError('Sync cancelled by user');
-  try { await storage.putFile(key, path, progress); }
+  let uploadedHash: string;
+  try { uploadedHash = await storage.putFile(key, path, progress); }
   catch (error) { throw network(`${context} 上传失败: ${message(error)}`); }
+  if (expectedHash && uploadedHash.toLowerCase() !== expectedHash.toLowerCase()) {
+    throw database(`${context} 内容在上传期间已变化，未发布清单`);
+  }
   let info;
   try { info = await storage.stat(key); }
   catch (error) {
@@ -85,7 +115,21 @@ export async function putFileAndVerifySize(
 export async function downloadFileObject(
   storage: CloudStorage, key: string, dest: string, expectedPlain: string | null, expectedCipher: string | null,
   codec: FilePayloadCodec, isCancelled: () => boolean, progress: UploadProgressCallback | null, label: string,
+  expectedSize?: bigint, beforeReplace?: (verifiedPath: string) => void | Promise<void>, sourceTime?: string,
 ): Promise<void> {
+  const verify = async (path: string) => {
+    if (isCancelled()) throw new SyncError('Sync cancelled by user');
+    if (expectedSize !== undefined && expectedSize > 0n && fs.statBigSync(path).size !== expectedSize) {
+      throw database(`${label} 文件大小不匹配，未替换原文件`);
+    }
+    // A download must keep its source time or later remote edits look stale.
+    const modified = sourceTime && parseFlexibleTimestampSqlite(sourceTime);
+    if (modified && modified.epochNanos > 0n) await fs.setModifiedTime?.(path, modified.epochNanos, expectedPlain ?? undefined);
+    else if (expectedPlain) fs.markUntimedDownload?.(path, expectedPlain);
+    if (isCancelled()) throw new SyncError('Sync cancelled by user');
+    await beforeReplace?.(path);
+    if (isCancelled()) throw new SyncError('Sync cancelled by user');
+  };
   if (isCancelled()) throw new SyncError('Sync cancelled by user');
   if (expectedCipher === null) {
     if (codec.encrypted) throw database(`[${SYNC_E2EE_PLAINTEXT_LEGACY_REJECTED_CODE}] ` +
@@ -94,17 +138,13 @@ export async function downloadFileObject(
       '处理办法：在仍持有该数据的设备上配置同一加密密码并执行一次上传同步' +
       '（会自动把该对象重新加密上传）；或暂时清除本端加密密码取回旧明文数据后，' +
       '重新配置密码并执行一次完整上传。');
-    if (storage.supportsResumableDownload()) {
-      const part = contentKeyedPartPath(dest, expectedPlain ?? 'unknown');
-      await cleanupStaleParts(dest, part);
-      try { await getFileWithOptionalResume(storage, key, part, expectedPlain, progress); }
-      catch (error) { throw network(`下载 ${label} 失败: ${message(error)}`); }
-      try { await persistDownload(part, dest); }
-      catch (error) { throw database(`保存 ${label} 失败: ${message(error)}`); }
-    } else {
-      try { await storage.getFile(key, dest, expectedPlain, progress); }
-      catch (error) { throw network(`下载 ${label} 失败: ${message(error)}`); }
-    }
+    const part = contentKeyedPartPath(dest, expectedPlain ?? 'unknown');
+    await cleanupStaleParts(dest, part);
+    try { await getFileWithOptionalResume(storage, key, part, expectedPlain, progress); }
+    catch (error) { throw network(`下载 ${label} 失败: ${message(error)}`); }
+    await verify(part);
+    try { await persistDownload(part, dest); }
+    catch (error) { throw database(`保存 ${label} 失败: ${message(error)}`); }
     return;
   }
   const cipher = await codec.fileCipher();
@@ -131,6 +171,7 @@ export async function downloadFileObject(
       catch (error) { throw database(`计算 ${label} 明文哈希失败: ${message(error)}`); }
       if (actual !== expectedPlain) throw database(`${label} 解密后明文哈希不匹配: 期望 ${expectedPlain}, 实际 ${actual}`);
     }
+    await verify(plain);
     try { await fs.rename(plain, dest); }
     catch (error) { throw database(`替换 ${label} 目标文件失败: ${ioMessage(error)}`); }
     await removeTemporary(part);

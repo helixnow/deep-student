@@ -81,10 +81,10 @@ export function collectLearningActivities(startDate: string, endDate: string,
   }
 
   const sourceErrors: SourceError[] = [];
-  const applyRows = (conn: SqlExecutor, sql: string, source: string,
+  const applyRows = (conn: SqlExecutor, sql: string | (() => string), source: string,
     assign: (details: DailyActivityDetails, count: number) => void): void => {
     try {
-      for (const row of conn.all<CountRow>(sql, [startDate, endDate])) {
+      for (const row of conn.all<CountRow>(typeof sql === 'string' ? sql : sql(), [startDate, endDate])) {
         const details = daily.get(row.date);
         if (details !== undefined) assign(details, row.count);
       }
@@ -147,10 +147,15 @@ export function collectLearningActivities(startDate: string, endDate: string,
        GROUP BY DATE(created_at)`,
       'learning_activity.essays',
       (details, count) => { details.essaysCreated = count; });
-    applyRows(vfsDb,
-      `SELECT DATE(submitted_at) AS date, COUNT(*) AS count FROM answer_submissions
-       WHERE DATE(submitted_at) >= ?1 AND DATE(submitted_at) <= ?2
-       GROUP BY DATE(submitted_at)`,
+    applyRows(vfsDb, () => {
+      // Early backups predate the soft-delete column. Probe inside this
+      // source's error boundary so a missing table cannot hide other days.
+      const tombstones = vfsDb.all<{ name: string }>('PRAGMA table_info(answer_submissions)')
+        .some(row => row.name === 'deleted_at');
+      return `SELECT DATE(submitted_at) AS date, COUNT(*) AS count FROM answer_submissions
+        WHERE ${tombstones ? 'deleted_at IS NULL AND ' : ''}DATE(submitted_at) >= ?1 AND DATE(submitted_at) <= ?2
+        GROUP BY DATE(submitted_at)`;
+    },
       'learning_activity.questions',
       (details, count) => { details.questionsAnswered = count; });
   } else {

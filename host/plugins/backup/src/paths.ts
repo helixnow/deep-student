@@ -16,6 +16,16 @@ export function backupDir(baseDir: string): string {
   return join(base, 'recovery', 'backups');
 }
 
+export function assertPrivateBackupRoot(baseDir: string): void {
+  if (realpathSync(backupDir(baseDir)) !== backupDir(realpathSync(baseDir))) {
+    throw new Error('本机恢复点目录已重定向，拒绝将含密钥的快照写入其他目录');
+  }
+}
+
+export function isAutomaticBackupId(id: string): boolean {
+  return /^\d{8}_\d{6}_[a-f0-9]{8}_\d{3}_auto$/.test(id);
+}
+
 /** `resolve_database_path` / `MigrationCoordinator::get_database_path`。 */
 export function databasePath(activeDir: string, id: CoordinatedId): string {
   switch (id) {

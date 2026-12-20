@@ -46,6 +46,7 @@ app_data/
 .#*
 #*#
 /tmp/
+/kubai-tasks/
 .tmp/
 temp_*/
 *_temp/
@@ -133,3 +134,11 @@ output/
 !src/**/*.tsx
 src/version.ts
 !scripts/**/*.mjs
+
+# Published frontend guides
+/docs/frontend/*
+!/docs/frontend/README.md
+!/docs/frontend/components.md
+!/docs/frontend/design-tokens.md
+!/docs/frontend/patterns.md
+!/docs/frontend/ui-review-checklist.md

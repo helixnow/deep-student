@@ -26,24 +26,12 @@
  *     滚动语义，由调用方按需开启。
  */
 import { useEffect, useRef } from 'react';
-import type React from 'react';
+import {
+  resolveElementTarget as resolveGestureTarget,
+  type ElementTarget as WorkbenchGestureTarget,
+} from '@/shared/utils/elementTarget';
 
-// ============================================================================
-// 目标解析（useDesktopDrop 复用）
-// ============================================================================
-
-export type WorkbenchGestureTarget =
-  | React.RefObject<HTMLElement | null>
-  | (() => HTMLElement | null)
-  | HTMLElement
-  | null;
-
-export function resolveGestureTarget(target: WorkbenchGestureTarget): HTMLElement | null {
-  if (!target) return null;
-  if (target instanceof HTMLElement) return target;
-  if (typeof target === 'function') return target();
-  return target.current;
-}
+export { resolveGestureTarget, type WorkbenchGestureTarget };
 
 // ============================================================================
 // 滚轮归一化

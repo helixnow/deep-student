@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Cloud, Gauge, HardDrive, ShieldCheck } from '@phosphor-icons/react';
-import { CustomScrollArea } from './custom-scroll-area';
+import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { useMobileHeader, MobileSlidingLayout } from '@/components/layout';
 import { useDesktopHeader, useHasDesktopHeaderHost } from '@/components/layout/DesktopHeaderContext';
 import { TITLEBAR_CONTROL_CLASS } from '@/components/layout/desktopTitlebarTokens';
@@ -9,8 +9,8 @@ import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { DsButton } from '@/components/ui/DsButton';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { SettingSection } from '@/features/settings/components/SettingsCommon';
-import { DataChartsPanel } from './stats/DataChartsPanel';
-import { TodayCommandCenter } from './dashboard/TodayCommandCenter';
+import { DataChartsPanel } from '@/components/stats/DataChartsPanel';
+import { TodayCommandCenter } from './TodayCommandCenter';
 import { openDataGovernanceSettings } from '@/utils/pendingSettingsTab';
 
 interface DataImportExportProps {
@@ -181,7 +181,7 @@ export const DataImportExport: React.FC<DataImportExportProps> = ({
                     className="overflow-visible"
                     hideHeader
                   >
-                    <DataChartsPanel />
+                    <DataChartsPanel inSettings />
                   </SettingSection>
                 ) : (
                   <div className="space-y-6">

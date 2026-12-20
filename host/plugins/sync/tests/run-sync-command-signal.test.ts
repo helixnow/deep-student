@@ -22,6 +22,7 @@ async function fixture() {
   let entered!: () => void; const started = new Promise<void>(resolve => { entered = resolve; });
   let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; }); gates.push(release);
   const cloud = {
+    getBounded() { return this.get(); },
     get: async () => {
       const signal = token; entered();
       await new Promise<void>((resolve, reject) => {
@@ -184,6 +185,7 @@ it('cancelling progress sync clears cancel token before releasing lease and reth
         const files = [...objects.keys()].filter(k => k.startsWith(prefix)).map(key => ({ key, size: objects.get(key)!.length, lastModified: null }));
         return { files, truncated: false };
       },
+      getBounded(key: string) { return this.get(key); },
       get: async (key: string) => {
         if (token?.aborted) throw new Error('云同步已取消');
         return objects.get(key) ?? null;

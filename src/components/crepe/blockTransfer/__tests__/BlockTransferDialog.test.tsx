@@ -17,6 +17,16 @@ function service(): BlockTransferService {
   };
 }
 describe('cross-page move UI', () => {
+  it('drops a target hidden by a subsequent search', async () => {
+    const api = service();
+    render(<BlockTransferDialog sourceNoteId="source" blockIds={['block']} service={api} onClose={vi.fn()} />);
+    fireEvent.click((await screen.findAllByRole('radio'))[0]);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'xyz' } });
+    const submit = screen.getByRole('button', { name: '移动' });
+    expect(submit).toBeDisabled();
+    fireEvent.click(submit);
+    expect(api.move).not.toHaveBeenCalled();
+  });
   it('distinguishes same-name notes by path, selects exact ID, and provides backend Undo', async () => {
     const api = service();
     render(<BlockTransferDialog sourceNoteId="source" blockIds={['block']} service={api} onClose={vi.fn()} />);

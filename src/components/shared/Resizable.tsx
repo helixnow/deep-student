@@ -26,6 +26,7 @@ function storeRatio(storageKey: string | undefined, ratio: number): void {
 }
 
 interface HorizontalResizableProps {
+  keyboardResize?: boolean;
   left: React.ReactNode;
   right: React.ReactNode;
   initial?: number; // 0..1 fraction for left width
@@ -40,6 +41,7 @@ export const HorizontalResizable: React.FC<HorizontalResizableProps> = ({
   left,
   right,
   initial = 0.5,
+  keyboardResize = false,
   minLeft = 0.25,
   minRight = 0.25,
   className,
@@ -103,9 +105,27 @@ export const HorizontalResizable: React.FC<HorizontalResizableProps> = ({
       <div
         role="separator"
         aria-orientation="vertical"
+        tabIndex={keyboardResize ? 0 : undefined}
+        aria-valuemin={keyboardResize ? Math.round(minLeft * 100) : undefined}
+        aria-valuemax={keyboardResize ? Math.round((1 - minRight) * 100) : undefined}
+        aria-valuenow={keyboardResize ? Math.round(ratio * 100) : undefined}
+        aria-valuetext={keyboardResize ? `${Math.round(ratio * 100)}%` : undefined}
+        onKeyDown={keyboardResize ? event => {
+          if (event.altKey || event.ctrlKey || event.metaKey) return;
+          const max = 1 - minRight;
+          const step = event.shiftKey ? 0.01 : 0.08;
+          const requested = event.key === 'Home' ? minLeft : event.key === 'End' ? max
+            : event.key === 'ArrowLeft' ? ratio - step : event.key === 'ArrowRight' ? ratio + step : null;
+          if (requested === null) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const next = Math.max(minLeft, Math.min(max, requested));
+          setRatio(next);
+          storeRatio(storageKey, next);
+        } : undefined}
         onMouseDown={() => setDragging(true)}
         onTouchStart={() => setDragging(true)}
-        className={`w-1.5 cursor-col-resize flex items-center justify-center shrink-0 bg-border ${dragging ? 'bg-primary' : 'hover:bg-primary/30'} transition-colors [@media(pointer:coarse)]:relative [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-y-0 [@media(pointer:coarse)]:after:-inset-x-[19px] [@media(pointer:coarse)]:after:content-['']`}
+        className={`w-1.5 cursor-col-resize focus-visible:ring-2 focus-visible:ring-primary focus-visible:z-10 flex items-center justify-center shrink-0 bg-border ${dragging ? 'bg-primary' : 'hover:bg-primary/30'} transition-colors [@media(pointer:coarse)]:relative [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-y-0 [@media(pointer:coarse)]:after:-inset-x-[19px] [@media(pointer:coarse)]:after:content-['']`}
         title={t('resizable.dragToResizeWidth')}
       >
         <DotsSixVertical size={12} className="text-muted-foreground/50" />

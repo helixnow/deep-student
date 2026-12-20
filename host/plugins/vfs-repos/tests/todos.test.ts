@@ -439,3 +439,56 @@ describe('todo_repo.rs', { timeout: 120_000 }, () => {
     expect(untouched.todoListId).toBe(source.id);
   });
 });
+
+describe('独立的复习计划', { timeout: 120_000 }, () => {
+  const study = (list: string, time: string, reminder: string, repeatJson: string | null = '{"freq":"daily","interval":1}') =>
+    repo().createTodoItem(db, {
+      todoListId: list, title: '听力练习', description: null, priority: 'none',
+      dueDate: today(), dueTime: time, reminder, tags: null, parentId: null, attachments: null, repeatJson,
+    });
+
+  it('同名早晚任务分别生成下一期，恢复并改名改期只修正对应的下一期', () => {
+    const list = createList('听力').id;
+    const am = study(list, '08:00', today() + 'T07:45');
+    const pm = study(list, '20:00', today() + 'T19:45');
+    repo().batchCompleteItems(db, [pm.id, am.id]);
+    const next = () => repo().listItemsByList(db, list, false);
+    expect(next().map(item => item.dueTime).sort()).toEqual(['08:00', '20:00']);
+    repo().toggleTodoItem(db, am.id);
+    repo().updateTodoItem(db, am.id, { title: '晨练', dueTime: '10:00' });
+    repo().toggleTodoItem(db, am.id);
+    expect(next()).toHaveLength(2);
+    expect(next().find(item => item.title === '晨练')).toMatchObject({
+      dueDate: tomorrow(), dueTime: '10:00', reminder: tomorrow() + 'T09:45',
+    });
+    expect(next().find(item => item.title === '听力练习')?.reminder).toBe(tomorrow() + 'T19:45');
+  });
+
+  it('再勾选不会替换用户独立修改的后继，复制规则不继承关联', () => {
+    const list = createList('错题').id;
+    const item = study(list, '08:00', today() + 'T07:45');
+    repo().toggleTodoItem(db, item.id);
+    const after = repo().listItemsByList(db, list, false)[0]!;
+    const raw = db.pluck<string>('SELECT repeat_json FROM todo_items WHERE id=?1', [item.id])!;
+    const copy = study(list, '19:00', today() + 'T18:45', raw);
+    repo().toggleTodoItem(db, copy.id);
+    expect(repo().getTodoItem(db, after.id)?.dueTime).toBe('08:00');
+    repo().updateTodoItem(db, after.id, { title: '只在下一次修改过' });
+    repo().toggleTodoItem(db, item.id);
+    repo().toggleTodoItem(db, item.id);
+    expect(repo().getTodoItem(db, after.id)?.title).toBe('只在下一次修改过');
+    expect(repo().listItemsByList(db, list, false)).toHaveLength(2);
+  });
+
+  it('批量改期与清空日期时只调整原快捷提醒，跨日仍保留相对提前量', () => {
+    const list = createList('报告').id;
+    const a = study(list, '00:10', yesterday() + 'T23:55', null);
+    const b = study(list, '10:20', today() + 'T07:00', null);
+    repo().batchRescheduleItems(db, [a.id, b.id], tomorrow(), '12:00');
+    expect(repo().getTodoItem(db, a.id)?.reminder).toBe(tomorrow() + 'T11:45');
+    expect(repo().getTodoItem(db, b.id)?.reminder).toBe(today() + 'T07:00');
+    repo().batchRescheduleItems(db, [a.id, b.id], '', '');
+    expect(repo().getTodoItem(db, a.id)?.reminder).toBeUndefined();
+    expect(repo().getTodoItem(db, b.id)?.reminder).toBe(today() + 'T07:00');
+  });
+});

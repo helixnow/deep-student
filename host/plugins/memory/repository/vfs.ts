@@ -587,6 +587,14 @@ export function findSystemNoteSnapshot(db: SqlExecutor, folderId: string,
   return db.get(systemNoteSnapshotQuery, [title, folderId]);
 }
 
+/** Never replace either side of an outstanding profile decision during a
+ * background projection. This table is lazy and absent on older clients. */
+export function hasProfileConflict(db: SqlExecutor, profileId?: string, historyId?: string): boolean {
+  if ((!profileId && !historyId) || !db.pluck("SELECT 1 FROM sqlite_master WHERE type='table' AND name='__sync_conflicts'")) return false;
+  return !!db.pluck(`SELECT 1 FROM __sync_conflicts WHERE table_name='notes' AND resolved_at IS NULL
+    AND record_id IN (?1, ?2) LIMIT 1`, [profileId ?? null, historyId ?? null]);
+}
+
 const dailyLogNotesSinceQuery = defineQuery<[string, string], { id: string; title: string }>(
   `SELECT n.id AS id, n.title AS title FROM notes n
    JOIN folder_items fi ON fi.item_type = 'note' AND fi.item_id = n.id
@@ -686,8 +694,8 @@ export function createNote(deps: MemoryVfsDependencies, db: SqlExecutor,
 
 /** Rust `VfsNoteRepo::update_note_with_conn` (CAS + resource swap). */
 export function updateNote(deps: MemoryVfsDependencies, db: SqlExecutor, noteId: string,
-  params: UpdateNoteParams): VfsNote {
-  const note = deps.notes.updateNote(noteId, params, db);
+  params: UpdateNoteParams, source?: 'mastery'): VfsNote {
+  const note = deps.notes.updateNote(noteId, params, db, source);
   return { ...note, deletedAt: note.deletedAt ?? null };
 }
 

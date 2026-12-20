@@ -7,7 +7,11 @@ import { describe, expect, it } from 'vitest';
 import { createManualChunks } from '../../src/platform/chunk-strategy.ts';
 
 describe('WebUI startup boundaries', () => {
-  it('starts the app after synchronous bridge installation without waiting for the handshake', async () => {
+  it.each([
+    { saved: 'en-US', browser: 'zh-CN', expected: 'en-US' },
+    { saved: 'zh-CN', browser: 'en-US', expected: 'zh-CN' },
+    { saved: null, browser: 'en-GB', expected: 'en-US' },
+  ])('uses $expected at bridge installation before the handshake (saved $saved, browser $browser)', async ({ saved, browser, expected }) => {
     const source = readFileSync(new URL('../client/entry.ts', import.meta.url), 'utf8');
     // Compile the real entry to CJS so its two module boundaries can be supplied
     // without loading the full application or opening a real WebSocket.
@@ -15,12 +19,17 @@ describe('WebUI startup boundaries', () => {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     });
     const events: string[] = [];
+    const documentElement = { lang: 'zh-CN' };
     const pendingHandshake = new Promise<void>(() => {});
     runInNewContext(outputText, {
       exports: {},
+      document: { documentElement },
+      navigator: { language: browser },
+      localStorage: { getItem: (key: string) => key === 'i18nextLng' ? saved : null },
       require(id: string) {
         if (id === './bootstrap.ts') return {
           bootstrapWebClient() {
+            expect(documentElement.lang).toBe(expected);
             events.push('bridge-installed');
             return pendingHandshake;
           },

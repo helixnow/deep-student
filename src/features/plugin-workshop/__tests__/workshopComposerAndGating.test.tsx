@@ -193,6 +193,31 @@ describe('G03b: WorkshopComposer & PluginWorkshopAppWindow availability alignmen
     expect(screen.getByTestId('workshop-request')).toHaveValue('');
   });
 
+  it('retains a draft and pending submit when the same workshop moves between shells', async () => {
+    const request = deferred<void>();
+    const onSubmit = vi.fn(() => request.promise);
+    const workshop = { onCreate: vi.fn(), onModify: vi.fn(), onSubmit, creations: null };
+    const user = userEvent.setup();
+    const onDirtyChange = vi.fn();
+    const view = render(<WorkshopComposer workshop={workshop} onDirtyChange={onDirtyChange} />);
+    await user.type(screen.getByTestId('workshop-request'), '双面打印卡片');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    view.rerender(<WorkshopComposer key="other" workshop={{ ...workshop }} />);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByTestId('workshop-request')).toHaveValue('');
+    view.rerender(<WorkshopComposer key="phone" workshop={workshop} />);
+    expect(screen.getByTestId('workshop-request')).toHaveValue('双面打印卡片');
+    await user.click(screen.getByTestId('workshop-submit'));
+    view.rerender(<WorkshopComposer key="desktop" workshop={workshop} onDirtyChange={onDirtyChange} />);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(screen.getByTestId('workshop-submit')).toBeDisabled();
+    expect(screen.getByTestId('workshop-request')).toHaveValue('双面打印卡片');
+    await act(async () => { request.resolve(); });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByTestId('workshop-request')).toHaveValue('');
+    expect(onSubmit).toHaveBeenCalledOnce();
+  });
+
   it('PluginWorkshopAppWindow propagates Safe Mode and enables Build it with AI once workshop registers', async () => {
     const hostStatus = new UiHostStatusService();
     provideAppUiKernel({ hostStatus } as unknown as UiKernel);

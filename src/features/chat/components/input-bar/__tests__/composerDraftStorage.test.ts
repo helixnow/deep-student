@@ -4,6 +4,8 @@ import {
   composerDraftStorageKey,
   restoreComposerDraftIfSafe,
   writeComposerDraft,
+  readPastedContents,
+  writePastedContents,
 } from '../composerDraftStorage';
 
 const SESSION_ID = 'sess_draft_test';
@@ -29,6 +31,15 @@ describe('composerDraftStorage', () => {
     expect(restoreComposerDraftIfSafe(SESSION_ID, '', 'streaming')).toBeNull();
     expect(restoreComposerDraftIfSafe(SESSION_ID, '', 'sending')).toBeNull();
     expect(sessionStorage.getItem(composerDraftStorageKey(SESSION_ID)!)).toBeNull();
+  });
+
+  it('retains ordered materials independently of text and clears them together on send', () => {
+    writePastedContents(SESSION_ID, ['first', 'second']);
+    writeComposerDraft(SESSION_ID, 'compare');
+    expect(readPastedContents(SESSION_ID)).toEqual(['first', 'second']);
+    expect(readPastedContents('other')).toEqual([]);
+    clearComposerDraft(SESSION_ID);
+    expect(readPastedContents(SESSION_ID)).toEqual([]);
   });
 
   it('clearComposerDraft removes persisted text synchronously', () => {

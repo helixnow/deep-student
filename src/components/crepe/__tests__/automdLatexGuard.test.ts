@@ -372,6 +372,29 @@ describe('V20-05 B.1 & B.2: character-by-character live typing of bold, italic, 
     }
   });
 
+  it.each([
+    [' abc 字间 空格', 'Sample abc 字间 空格'],
+    [' **bold text**', 'Sample bold text'],
+    [' ∅ ∴ ⁂', 'Sample ∅ ∴ ⁂'],
+  ])('preserves the identity of a block while typing %s', async (input, expected) => {
+    const marker = '<!-- ds:block-id=blk_test -->';
+    const f = await mountLatexCrepe(marker + '\n\nSample');
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(cb => frames.push(cb));
+    try {
+      f.view.dispatch(f.view.state.tr.setSelection(TextSelection.atEnd(f.view.state.doc)));
+      typeCharactersLive(f.view, input, () => {
+        for (const cb of frames.splice(0)) cb(performance.now());
+      });
+      expect(f.view.state.doc.textContent).toBe(expected);
+      expect(f.view.state.doc.firstChild?.attrs.dsBlockId).toBe('blk_test');
+      expect(f.crepe.getMarkdown().trim()).toBe(marker + '\n\nSample' + input);
+    } finally {
+      raf.mockRestore();
+      await f.destroy();
+    }
+  });
+
   it('types **bold text** as <strong> (never <em>) while keeping *italic text* as <em>', async () => {
     const rafCallbacks: FrameRequestCallback[] = [];
     const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {

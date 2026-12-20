@@ -24,6 +24,7 @@ const mockCountRecordConflicts = vi.hoisted(() => vi.fn());
 const mockResolveRecordConflict = vi.hoisted(() => vi.fn());
 const mockPurgeResolvedConflicts = vi.hoisted(() => vi.fn());
 const mockListSyncSnapshotBatches = vi.hoisted(() => vi.fn());
+const mockRestoredRecords = vi.hoisted(() => vi.fn());
 const mockRollbackSyncSnapshotBatch = vi.hoisted(() => vi.fn());
 const mockListQuarantine = vi.hoisted(() => vi.fn());
 const mockDetectConflicts = vi.hoisted(() => vi.fn());
@@ -74,6 +75,7 @@ vi.mock('@/api/dataGovernance', () => ({
   resolveRecordConflict: mockResolveRecordConflict,
   purgeResolvedConflicts: mockPurgeResolvedConflicts,
   listSyncSnapshotBatches: mockListSyncSnapshotBatches,
+  listRestoredSyncRecords: mockRestoredRecords,
   rollbackSyncSnapshotBatch: mockRollbackSyncSnapshotBatch,
   listQuarantine: mockListQuarantine,
   detectConflicts: mockDetectConflicts,
@@ -352,6 +354,37 @@ describe('W3B-2 BUG-4: Keep Both, persistent reminders, resources note titles, e
     await waitFor(() => {
       expect(mockRollbackSyncSnapshotBatch).toHaveBeenCalledWith('vfs', 'batch-roll-1');
     });
+  });
+
+  it('pages through the original payloads of a restored batch without reactivating the source decisions', async () => {
+    const user = userEvent.setup();
+    mockListSyncSnapshotBatches.mockResolvedValue([{
+      database_name: 'vfs', batch_id: 'archive-1', reason: 'restored_source',
+      created_at: '2026-12-10 12:00:00', record_count: 51, rolled_back_at: null,
+    }]);
+    const row = {
+      table_name: 'notes', record_id: 'note-first', source: 'conflict', reason: 'unresolved', side: 'local',
+      source_device_id: 'old-laptop', created_at: '2026-12-08 10:00:00', data_json: '{"note":"<img src=x>"}',
+    };
+    mockRestoredRecords.mockResolvedValueOnce(Array.from({ length: 50 }, (_, i) => ({ ...row, record_id: 'note-' + i })))
+      .mockResolvedValueOnce([{ ...row, record_id: 'note-last', source: 'quarantine', data_json: null }]);
+    const { container } = render(<RecordConflictsPanel />);
+    const view = await screen.findByRole('button', { name: 'View records' });
+    expect(mockRestoredRecords).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /Roll Back This Batch/i })).toBeNull();
+    await user.click(view);
+    await screen.findByText(/note-0 ·/);
+    expect(mockRestoredRecords).toHaveBeenCalledWith('vfs', 'archive-1', 0, 50);
+    expect(container.querySelector('img[src=x]')).toBeNull();
+    expect(container.querySelector('details pre')?.textContent).toBe(row.data_json);
+    await user.click(screen.getByRole('button', { name: /Next/i }));
+    await screen.findByText(/note-last ·/);
+    expect(mockRestoredRecords).toHaveBeenLastCalledWith('vfs', 'archive-1', 50, 50);
+    expect(screen.queryByText(/note-0 ·/)).toBeNull();
+    expect(screen.getByText('This record did not exist at the time.')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Hide records' }));
+    expect(screen.queryByText(/note-last ·/)).toBeNull();
+    expect(mockRollbackSyncSnapshotBatch).not.toHaveBeenCalled();
   });
 
   it('disables Keep Both button on cloud-only delete conflicts (null payload)', async () => {

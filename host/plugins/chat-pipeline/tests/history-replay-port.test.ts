@@ -36,6 +36,30 @@ function put(session: string, id: string, role: 'user' | 'assistant', values: Pe
 const data = (value: Partial<BlockReplayData>): BlockReplayData => ({ llmContent: null, toolCallId: null, roundText: null, ...value });
 
 describe('history.rs replay_consistency_tests through L03 production loader (external L04 port)', () => {
+  it.each(['', 'The first paper'])('resumes after tool results without repeating their lead-in text (tail: %j)', async tail => {
+    const { session, ctx, loader } = turn();
+    ctx.options.isContinue = true;
+    const id = ctx.assistantMessageId;
+    const tool = (index: number, toolName: string, roundText: string | null) => {
+      const block = { ...content(id, '', index), type: 'mcp_tool', toolName, toolOutput: { ok: true } };
+      replay.set(block.id, data({ toolCallId: `call_${index}`, roundText }));
+      return block;
+    };
+    put(session, ctx.userMessageId, 'user', [content(ctx.userMessageId, 'Research')]);
+    put(session, id, 'assistant', [
+      content(id, 'Check skills'), tool(1, 'builtin-load_skills', 'Check skills'),
+      content(id, 'Search ', 2), content(id, 'papers', 3), tool(4, 'builtin-scholar_search', 'Search papers'),
+      tool(5, 'builtin-memory_search', null), ...(tail ? [content(id, tail, 6)] : []),
+    ]);
+
+    await loader.loadChatHistory(ctx);
+    expect(ctx.chatHistory.map(m => [m.role, m.tool_result?.call_id ?? m.content])).toEqual([
+      ['user', 'Research'], ['assistant', 'Check skills'], ['tool', 'call_1'],
+      ['assistant', 'Search papers'], ['tool', 'call_4'], ['assistant', ''], ['tool', 'call_5'],
+      ...(tail ? [['assistant', tail]] : []),
+    ]);
+  });
+
   it('resumes from the selected reply with its completed ask_user receipt and original user message', async () => {
     const { session, ctx, loader } = turn();
     ctx.options.isContinue = true;

@@ -2286,7 +2286,9 @@ export class DailySprintService {
       ? Math.max(0, Math.round(request.totalElapsedSeconds))
       : 0;
     let studyTimeRecordedSeconds = 0;
-    if (confirmedItems.length > 0 && totalElapsedSeconds >= 5) {
+    // The presence clock already accounts for eligible seconds, even across
+    // midnight. Only legacy callers without a tracker need the elapsed fallback.
+    if (request.studyTimeSource !== 'presence' && confirmedItems.length > 0 && totalElapsedSeconds >= 5) {
       let remaining = totalElapsedSeconds;
       while (remaining > 0) {
         const chunk = Math.min(3600, remaining);

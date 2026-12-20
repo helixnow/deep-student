@@ -91,6 +91,21 @@ describe('ReviewSessionScreen template-aware editing', () => {
     templateState.lab = labTemplate;
   });
 
+  it('saves the imported reverse card with its own direction and no undefined text field', async () => {
+    const extraFields = {
+      _anki_fields: '["Front","Back","Source"]', _anki_reversed: '1', AnkiCardOrd: '1', Source: '植物生理 第 7 页',
+    };
+    seedCard({ id: 'state-reverse', ankiCardId: 'anki-reverse', front: '三碳化合物', back: 'C3', extraFields });
+    const saved = await useFsrsReviewStore.getState().updateCurrentCard('三碳化合物', 'C3', null);
+    expect(saved).toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith('update_anki_card', {
+      card: expect.objectContaining({ id: 'anki-reverse', front: '三碳化合物', back: 'C3', extra_fields: extraFields }),
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith('update_anki_card', {
+      card: expect.objectContaining({ text: undefined }),
+    });
+  });
+
   it('preserves an in-progress draft when the same card template refreshes', () => {
     seedCard({
       id: 'state-refresh',
@@ -113,6 +128,9 @@ describe('ReviewSessionScreen template-aware editing', () => {
     view.rerender(<ReviewSessionScreen />);
 
     expect(screen.getByLabelText('正面')).toHaveValue('Unsaved draft');
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.queryByTestId('fc-review-more-actions')).toBeNull();
+    expect(screen.queryByRole('button', { name: '退出' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '保存' })).toBeInTheDocument();
   });
 

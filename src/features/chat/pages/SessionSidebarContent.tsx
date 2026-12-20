@@ -998,8 +998,18 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
       <p className="min-w-0 truncate text-xl font-semibold leading-none tracking-[-0.02em] text-foreground">
         DeepStudent
       </p>
+      <DsButton
+        variant="ghost"
+        size="icon"
+        iconOnly
+        className="ml-auto !size-11 shrink-0 rounded-xl"
+        aria-label={t('page.searchPlaceholder')}
+        onClick={handleOpenBrowser}
+      >
+        <MagnifyingGlass size={20} />
+      </DsButton>
     </div>
-  ), []);
+  ), [handleOpenBrowser, t]);
 
   const buildSessionSidebarBody = (unified: boolean, includeUnifiedHeader = true) => {
     const shouldShowSearch = !unified || sessions.length >= 6 || searchQuery.length > 0;

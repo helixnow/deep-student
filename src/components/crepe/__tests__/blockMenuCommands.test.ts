@@ -8,6 +8,26 @@ import { resolveBlockSelection, resolveBlockTarget } from '../blockTarget';
 import { bullet, doc, item, p, schema, testView, textPos, wrap } from './blockCommandFixtures';
 
 describe('runtime BlockTarget commands', () => {
+  it.each(['bullet-list', 'ordered-list', 'quote'] as const)('keeps reversed text ranges through %s and back', (kind) => {
+    const original = doc(p('first'), p('second'), p('third'));
+    const view = testView(original, textPos(original, 'second') + 4, textPos(original, 'first') + 1);
+    const selection = view.state.selection;
+    expect(toggleCrepeBlockFormat(view, resolveBlockSelection(view)!, kind)).toBe(true);
+    expect(view.state.selection.anchor).toBe(textPos(view.state.doc, 'second') + 4);
+    expect(view.state.selection.head).toBe(textPos(view.state.doc, 'first') + 1);
+    expect(toggleCrepeBlockFormat(view, resolveBlockSelection(view)!, kind)).toBe(true);
+    expect(view.state.doc.eq(original)).toBe(true);
+    expect(view.state.selection.eq(selection)).toBe(true);
+  });
+
+  it('keeps the caret inside a converted item when its containing list is split', () => {
+    const original = doc(bullet(item(p('first')), item(p('second')), item(p('third'))));
+    const view = testView(original, textPos(original, 'second') + 4);
+    expect(turnCrepeBlockInto(view, resolveBlockSelection(view)!, 'heading-2')).toBe(true);
+    expect(view.state.doc.child(1).type.name).toBe('heading');
+    expect(view.state.selection.from).toBe(textPos(view.state.doc, 'second') + 4);
+  });
+
   it.each(['blockquote', 'callout', 'toggle'])('deletes only the nearest content block in %s', (type) => {
     const original = doc(wrap(type, p('one'), p('two')), p('outside'));
     const view = testView(original, textPos(original, 'two'));

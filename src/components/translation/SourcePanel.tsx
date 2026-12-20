@@ -9,10 +9,13 @@ import { cn } from '@/utils/cn';
 import UnifiedDragDropZone, { FILE_TYPES } from '../shared/UnifiedDragDropZone';
 
 interface SourcePanelProps {
+    split?: boolean;
     sourceText: string;
     setSourceText: (text: string) => void;
     sourceMaxChars?: number;
     isSourceOverLimit?: boolean;
+    editingTarget?: boolean;
+    hasTranslation?: boolean;
     isTranslating: boolean;
     onFilesDropped: (files: File[]) => void;
     onClear: () => void;
@@ -42,10 +45,13 @@ const isCoarsePointer = () =>
  * 滚动契约：textarea 挂 data-translation-scroll="source"，供同步滚动识别。
  */
 export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProps>(({
+    split = false,
     sourceText,
     setSourceText,
     sourceMaxChars,
     isSourceOverLimit,
+    editingTarget = false,
+    hasTranslation = false,
     isTranslating,
     onFilesDropped,
     onClear,
@@ -79,7 +85,6 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
         } catch {
             // 某些 webview 对 setSelectionRange 抛错，忽略即可
         }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [autoFocus]);
 
     // ===== 内联清空确认（替代模态确认框） =====
@@ -122,8 +127,11 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
     }, []);
 
     useEffect(() => {
-        if (isTranslating) setShowPasteHint(false);
-    }, [isTranslating]);
+        if (isTranslating || editingTarget) {
+            setShowPasteHint(false);
+            dismissClearConfirm();
+        }
+    }, [isTranslating, editingTarget, dismissClearConfirm]);
 
     useEffect(() => () => {
         if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
@@ -132,8 +140,8 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
 
     // ===== 空状态：示例快捷入口 =====
     const sampleTexts = [
-        t('translation:workbench_core.sample_en'),
-        t('translation:workbench_core.sample_zh'),
+        { text: t('translation:workbench_core.sample_en'), language: t('translation:languages.en') },
+        { text: t('translation:workbench_core.sample_zh'), language: t('translation:languages.zh-CN') },
     ];
 
     const handleSampleClick = useCallback((sample: string) => {
@@ -161,7 +169,7 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
         </span>
     );
 
-    const clearControl = confirmingClear ? (
+    const clearControl = editingTarget ? null : confirmingClear ? (
         <div
             className="flex items-center gap-1 rounded-md bg-destructive/10 pl-2 pr-0.5 py-0.5 text-xs text-destructive"
             role="alertdialog"
@@ -192,7 +200,7 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                 variant="ghost"
                 size="icon"
                 onClick={requestClear}
-                disabled={!sourceText}
+                disabled={isTranslating || (!sourceText && !hasTranslation)}
                 className={cn(coarseHitClassFor28, 'h-7 w-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground/60 hover:text-destructive')}
                 aria-label={t('translation:actions.clear')}
             >
@@ -202,19 +210,23 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
     );
 
     return (
-        <div className="flex flex-col h-full min-h-0 flex-1 basis-1/2 min-w-0 border-b lg:border-b-0 lg:border-r border-border/35 bg-background relative group/source">
+        <div className={cn(
+            '@container/source-panel flex flex-col h-full min-h-0 flex-1 basis-1/2 min-w-0 border-border/35 bg-background relative group/source',
+            split ? 'border-r' : 'border-b'
+        )}>
             {/* 移动端紧凑操作行（桌面端不设独立面板小顶栏，与底部操作栏合一） */}
-            <div className="md:hidden flex items-center justify-between px-3 h-9 border-b border-border/25 bg-background/60 shrink-0">
-                <span className="text-xs text-muted-foreground flex items-center gap-1 min-w-0 truncate">
+            <div className="md:hidden flex items-center justify-between px-3 min-h-11 border-b border-border/25 bg-background/60 shrink-0">
+                <span className={cn('text-xs text-muted-foreground items-center gap-1 min-w-0 truncate', confirmingClear ? 'hidden' : 'flex')}>
                     <TextAa size={13} className="shrink-0" />
                     {charCounter}
                 </span>
-                <div className="flex items-center gap-0.5 shrink-0">
-                    {sourceText && !isTranslating && clearControl}
-                    {isTranslating ? (
+                <div className="flex flex-1 items-center justify-end gap-0.5 shrink-0">
+                    {(sourceText || hasTranslation) && !isTranslating && clearControl}
+                    {confirmingClear ? null : isTranslating ? (
                         <DsButton
                             variant="ghost"
                             size="sm"
+                            title={t('common:cancel') + ' · Esc'}
                             onClick={onCancelTranslation}
                             className={cn(coarseHitClassFor32, 'h-8 [@media(pointer:coarse)]:!min-h-0 px-2 text-muted-foreground')}
                         >
@@ -226,7 +238,7 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                             variant="ghost"
                             size="sm"
                             onClick={onTranslate}
-                            disabled={!sourceText.trim()}
+                            disabled={editingTarget || !sourceText.trim()}
                             className={cn(coarseHitClassFor32, 'h-8 [@media(pointer:coarse)]:!min-h-0 px-2 text-primary font-medium')}
                         >
                             {t('translation:actions.translate')}
@@ -253,33 +265,37 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                         placeholder={t('translation:source_section.placeholder')}
                         data-translation-scroll="source"
                         aria-label={t('translation:source_section.title')}
-                        className="flex-1 min-h-0 resize-none px-4 pt-5 pb-10 text-base leading-relaxed !border-0 !shadow-none !rounded-none !bg-transparent focus:!ring-0 focus:!ring-offset-0 focus-visible:!ring-0 focus-visible:!ring-offset-0 focus:!outline-none focus-visible:!outline-none selection:bg-primary/20"
+                        className="flex-1 !min-h-0 !resize-none px-4 pt-4 pb-2 !text-base [@media(pointer:coarse)]:!text-lg leading-relaxed !border-0 !shadow-none !rounded-none !bg-transparent focus:!ring-0 focus:!ring-offset-0 focus-visible:!ring-0 focus-visible:!ring-offset-0 focus:!outline-none focus-visible:!outline-none selection:bg-primary/20"
                     />
                 </UnifiedDragDropZone>
 
                 {/* 空状态引导：示例快捷入口 + 拖拽提示（不拦截输入区点击） */}
                 {!sourceText && !isTranslating && (
-                    <div className="pointer-events-none absolute inset-x-4 bottom-4 flex flex-col gap-2 ui-fade-in">
+                    <div className="mx-4 mb-2 flex max-h-[58%] shrink-0 flex-wrap items-center gap-x-3 gap-y-1 overflow-y-auto ui-fade-in">
                         <span className="flex items-center gap-1.5 text-xs text-muted-foreground/70 select-none">
                             <Lightning size={12} className="shrink-0" />
                             {t('translation:workbench_core.samples_label')}
                         </span>
-                        <div className="flex flex-wrap gap-1.5">
-                            {sampleTexts.map((sample) => (
-                                <button
-                                    key={sample}
+                        <div className="flex min-w-0 flex-wrap gap-x-4 gap-y-0.5">
+                            {sampleTexts.map(({ text, language }) => (
+                                <DsButton
+                                    variant="ghost"
+                                    size="sm"
+                                    key={text}
+                                    title={text}
                                     type="button"
-                                    onClick={() => handleSampleClick(sample)}
+                                    onClick={() => handleSampleClick(text)}
                                     className={cn(
                                         coarseHitClassFor28,
-                                        'pointer-events-auto max-w-full rounded-full border border-border/35 bg-foreground/[0.025] px-3 py-1 text-xs text-muted-foreground transition-colors duration-150 hover:border-border/60 hover:bg-foreground/[0.05] hover:text-foreground active:scale-[0.98] motion-reduce:transition-none',
+                                        'max-w-full !justify-start !px-0 text-xs text-muted-foreground hover:text-foreground',
                                     )}
                                 >
-                                    <span className="block truncate">{sample}</span>
-                                </button>
+                                    <span className="md:hidden">{language}</span>
+                                    <span className="hidden md:block truncate">{text}</span>
+                                </DsButton>
                             ))}
                         </div>
-                        <span className="flex items-center gap-1.5 text-xs text-muted-foreground/50 select-none">
+                        <span className="hidden md:flex basis-full items-center gap-1.5 text-xs text-muted-foreground/50 select-none">
                             <FileArrowUp size={12} className="shrink-0" />
                             {t('translation:workbench_core.drop_hint_inline')}
                         </span>
@@ -294,10 +310,25 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                 )}
             </div>
 
-            {/* 桌面底部单栏：合并字数统计、清空按钮与翻译主操作，消除上下双横栏夹击 */}
-            <div className="hidden md:flex px-4 py-2 border-t border-border/25 bg-background items-center justify-between gap-3 shrink-0">
+            {/* 左右对照时将桌面操作行与译文顶栏对齐，上下布局仍保留底栏。 */}
+            <div className={cn(
+                'hidden md:flex items-center justify-between shrink-0',
+                split
+                    ? 'order-first h-10 [@media(pointer:coarse)]:h-11 gap-1.5 px-3 border-b border-border/35'
+                    : 'flex-wrap px-4 py-2 gap-3 border-t border-border/25'
+            )}>
                 <div className="flex items-center gap-2 min-w-0">
-                    {charCounter}
+                    {(!split || !confirmingClear) && (
+                        <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                            {split && (
+                                <span className="hidden @[390px]/source-panel:flex items-center gap-1.5 shrink-0">
+                                    <TextAa size={13} aria-hidden="true" />
+                                    {t('translation:source_section.title')} ·
+                                </span>
+                            )}
+                            <span className="truncate">{charCounter}</span>
+                        </span>
+                    )}
                     {clearControl}
                 </div>
                 {isTranslating ? (
@@ -305,7 +336,8 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                         variant="default"
                         size="sm"
                         onClick={onCancelTranslation}
-                        className="min-w-[108px]"
+                        title={t('common:cancel') + ' · Esc'}
+                        className={split ? 'shrink-0 !h-7 px-2' : 'min-w-[108px]'}
                     >
                         <X size={14} className="mr-1.5" />
                         {t('common:cancel')}
@@ -315,12 +347,12 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                         variant="primary"
                         size="sm"
                         onClick={onTranslate}
-                        disabled={!sourceText.trim()}
-                        className="min-w-[108px]"
+                        disabled={editingTarget || !sourceText.trim()}
+                        className={split ? cn('shrink-0 !h-7 px-2', confirmingClear && 'hidden') : 'min-w-[108px]'}
                         title={`${t('translation:actions.translate')} · ${TRANSLATE_SHORTCUT}`}
                     >
                         {t('translation:actions.translate')}
-                        <kbd className="ml-2 hidden md:inline text-[10px] font-mono opacity-60 tracking-tight">
+                        <kbd className={cn('ml-2 hidden text-2xs font-mono opacity-60 tracking-tight', split ? '@[330px]/source-panel:inline' : 'md:inline')}>
                             {isMacLike ? '⌘↵' : 'Ctrl↵'}
                         </kbd>
                     </DsButton>

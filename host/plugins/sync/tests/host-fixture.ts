@@ -27,7 +27,7 @@ export async function createTestHost(options: Parameters<typeof createKernelTest
   await ownerHost.install(syncSupport);
   const provide: Record<string, unknown> = {
     notes: unused('notes'), mastery: unused('mastery'), backup: unused('backup'),
-    syncProvider: unused('syncProvider'), secrets: { backup: createBackupCrypto() },
+    syncProvider: unused('syncProvider'), secrets: { backup: createBackupCrypto(), openStore: () => ({ getStagedCloudCredentialsRecord: async () => null }) },
     syncSupport: ownerHost.ctx.syncSupport,
     nativeCompression: compression,
     vfsRepo: ownerHost.ctx.vfsRepo,

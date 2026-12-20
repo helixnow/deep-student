@@ -1,11 +1,15 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import i18n from '@/i18n';
+import { formatDstuSearchSubtitle } from '@/dstu/searchSubtitle';
 import { dstu } from '@/dstu/api';
 import { ensureInbox, createTodoItem, getActiveTodoSummary } from '@/features/todo/api';
 import { ankiApiAdapter } from '@/services/ankiApiAdapter';
 import { ensureNamedExam } from '@/utils/ensureNamedExam';
 import { mapFsrsRow } from '@/features/flashcards/store/fsrsReviewStore';
+import type { ContentSearchResult } from '@/features/chat/hooks/useContentSearch';
+import type { ChatSearchTarget } from '@/features/chat/navigation/pendingChatNavigation';
+import type { ReportSearchFailure } from '@/hooks/useAbortableDebouncedQuery';
 import type { ReviewCard } from '@/features/flashcards/store/fsrsReviewStore';
 
 export type QuickLearningAction = 'ask' | 'explain' | 'translate' | 'summarize' | 'hint';
@@ -16,7 +20,10 @@ export interface QuickAnswer {
 }
 
 export interface QuickSearchResult {
+  /** 区分同一会话里多个命中块，id 仍是打开目标的会话或资料 ID。 */
+  key: string;
   id: string;
+  target?: ChatSearchTarget;
   kind: 'resource' | 'conversation';
   title: string;
   snippet: string;
@@ -314,26 +321,38 @@ export async function saveAsTodo(source: string, answer: string): Promise<string
   return item.id;
 }
 
-export async function searchLearningHistory(query: string): Promise<QuickSearchResult[]> {
+export async function searchLearningHistory(
+  query: string,
+  signal?: AbortSignal,
+  reportFailure?: ReportSearchFailure,
+): Promise<QuickSearchResult[]> {
   const value = query.trim();
   if (value.length < 2) return [];
-  const [resources, conversations] = await Promise.all([
+  const [resourceResponse, conversationResponse] = await Promise.allSettled([
     dstu.search(value, { recursive: true, limit: 12 }),
-    invoke<Array<{ sessionId: string; sessionTitle: string | null; snippet: string }>>('chat_v2_search_content', {
+    invoke<ContentSearchResult[]>('chat_v2_search_content', {
       query: value,
       limit: 12,
-    }).catch(() => []),
+    }),
   ]);
-  const resourceResults = resources.ok ? resources.value.map((item) => ({
+  if (signal?.aborted) return [];
+  const resources = resourceResponse.status === 'fulfilled' ? resourceResponse.value : null;
+  if (!resources?.ok) reportFailure?.('files');
+  if (conversationResponse.status === 'rejected') reportFailure?.('messages');
+  const conversations = conversationResponse.status === 'fulfilled' ? conversationResponse.value : [];
+  const resourceResults = resources?.ok ? resources.value.map((item) => ({
+    key: `resource:${item.id}`,
     id: item.id,
     kind: 'resource' as const,
     title: item.name,
-    snippet: item.path,
+    snippet: formatDstuSearchSubtitle(item) || tt(item.type === 'note' ? 'answer.note' : 'search.resource_fallback'),
     resourceType: item.type,
     path: item.path,
   })) : [];
   const conversationResults = conversations.map((item) => ({
+    key: `conversation:${item.sessionId}:${item.blockId || item.messageId}`,
     id: item.sessionId,
+    target: { messageId: item.messageId, query: value },
     kind: 'conversation' as const,
     title: item.sessionTitle || tt('search.conversation_fallback'),
     snippet: item.snippet,

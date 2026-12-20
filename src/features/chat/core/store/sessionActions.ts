@@ -173,11 +173,23 @@ export function createSessionActions(
     },
 
     updateAttachment: (attachmentId: string, updates: Partial<AttachmentMeta>): void => {
-      set((s) => ({
-        attachments: s.attachments.map((a) =>
+      set((s) => {
+        const attachments = s.attachments.map((a) =>
           a.id === attachmentId ? { ...a, ...updates } : a,
-        ),
-      }));
+        );
+        if (!updates.resourceId) return { attachments };
+        // Upload completion order is independent of the order of the visible
+        // chips. Reorder only the linked file slots, leaving other refs in place.
+        const positions = new Map(attachments.map((file, i) => [file.resourceId, i]));
+        const ordered = s.pendingContextRefs.filter(ref => positions.has(ref.resourceId))
+          .sort((a, b) => positions.get(a.resourceId)! - positions.get(b.resourceId)!);
+        let next = 0;
+        const pendingContextRefs = s.pendingContextRefs.map(ref =>
+          positions.has(ref.resourceId) ? ordered[next++] : ref);
+        return pendingContextRefs.some((ref, index) => ref !== s.pendingContextRefs[index])
+          ? { attachments, pendingContextRefs, pendingContextRefsDirty: true }
+          : { attachments };
+      });
     },
 
     removeAttachment: (attachmentId: string): void => {

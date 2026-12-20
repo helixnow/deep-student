@@ -1,4 +1,4 @@
-import { useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useId, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { isMobilePlatform } from '@/utils/platform';
@@ -14,7 +14,8 @@ import {
   DEFAULT_STDIO_ARGS_PLACEHOLDER,
   resolveSettingsStdioFraming,
 } from '../constants';
-import { Plus, X } from '@phosphor-icons/react';
+import { McpEnvironmentEditor, environmentRows, environmentValues } from './McpEnvironmentEditor';
+import { switchToolMode } from './mcpToolDraft';
 import { saveSetting } from '@/utils/settingsApi';
 import type { UseMcpEditorSectionDeps, McpToolConfig } from '../hookDepsTypes';
 import { TECHNICAL_INPUT_PROPS } from '@/components/ui/shad/technicalInputProps';
@@ -57,7 +58,8 @@ function McpToolEditorEmbeddedView({
   const isEditing = mcpToolModal.index != null;
   const draft = mcpToolModal.draft;
   const transport = draft.transportType ?? 'stdio';
-  const envEntries = Object.entries(draft.env || {});
+  const fieldId = useId();
+  const envRows = mcpToolModal.envRows ?? environmentRows(draft.env);
   const argsInput = Array.isArray(draft.args)
     ? draft.args.join(', ')
     : typeof draft.args === 'string'
@@ -77,40 +79,16 @@ function McpToolEditorEmbeddedView({
   };
 
   const handleModeChange = (value: string) => {
-    if (value === 'json' && mcpToolModal.mode !== 'json') {
-      const name = draft.name || t('common:unnamed_mcp_tool');
-      const config: Record<string, Record<string, Record<string, unknown>>> = { mcpServers: {} };
-      const server: Record<string, unknown> = {};
-      if (transport === 'sse' || transport === 'streamable_http') {
-        server.type = transport;
-        server.url = draft.endpoint || draft.fetch?.url || '';
-      } else if (transport === 'websocket') {
-        server.type = 'websocket';
-        server.url = draft.url || '';
-      } else {
-        server.command = (draft.command || '').trim();
-        const argsSource = draft.args;
-        const normalizedArgs = Array.isArray(argsSource)
-          ? argsSource.map(item => (typeof item === 'string' ? item.trim() : String(item))).filter(Boolean)
-          : typeof argsSource === 'string'
-            ? argsSource.split(',').map(item => item.trim()).filter(Boolean)
-            : [];
-        server.args = normalizedArgs;
-        server.framing = resolveSettingsStdioFraming(draft.framing);
-        if (draft.cwd) server.cwd = draft.cwd;
-      }
-      if (draft.apiKey) server.apiKey = draft.apiKey;
-      else if (draft.oauth) server.oauth = draft.oauth;
-      if (draft.namespace) server.namespace = draft.namespace;
-      if (draft.env && Object.keys(draft.env).length > 0) server.env = draft.env;
-      config.mcpServers[name] = server;
-      setMcpToolModal(prev => ({ ...prev, jsonInput: JSON.stringify(config, null, 2) }));
-    }
-    setMcpToolModal(prev => ({ ...prev, mode: value as 'json' | 'form' }));
+    setMcpToolModal(prev => switchToolMode(prev, value, t));
   };
 
   const handleSubmit = async () => {
     if (savingRef.current) return;
+    const env = environmentValues(envRows);
+    if (mcpToolModal.mode === 'form' && !env) {
+      setMcpToolModal(prev => ({ ...prev, error: t('settings:mcp_server_edit.env_invalid') }));
+      return;
+    }
     try {
       let toolToSave: McpToolConfig;
       if (mcpToolModal.mode === 'json') {
@@ -206,7 +184,8 @@ function McpToolEditorEmbeddedView({
           transportType: transport,
           command: transport === 'stdio' ? draft.command?.trim() : undefined,
           args: transport === 'stdio' ? normalizedArgs : undefined,
-          env: draft.env,
+          env: env ?? undefined,
+          headers: draft.headers,
           url: transport === 'websocket'
             ? draft.url?.trim()
             : (transport === 'sse' || transport === 'streamable_http')
@@ -290,16 +269,16 @@ function McpToolEditorEmbeddedView({
             <CustomScrollArea className="h-full min-h-0" viewportClassName="pr-2">
               <div className="space-y-4 pb-4">
                 <div className="space-y-2">
-                  <label className="block text-sm font-medium">{t('settings:mcp_server_edit.server_name')} *</label>
-                  <Input value={draft.name} onChange={e => updateDraft({ name: e.target.value })} placeholder={t('settings:placeholders.server_name')} />
+                  <label htmlFor={`${fieldId}-name`} className="block text-sm font-medium">{t('settings:mcp_server_edit.server_name')} *</label>
+                  <Input id={`${fieldId}-name`} value={draft.name} onChange={e => updateDraft({ name: e.target.value })} placeholder={t('settings:placeholders.server_name')} />
                 </div>
                 <div className="space-y-2">
-                  <label className="block text-sm font-medium">ID</label>
-                  <Input value={draft.id} onChange={e => updateDraft({ id: e.target.value })} placeholder="mcp_filesystem" />
+                  <label htmlFor={`${fieldId}-id`} className="block text-sm font-medium">ID</label>
+                  <Input id={`${fieldId}-id`} value={draft.id} onChange={e => updateDraft({ id: e.target.value })} placeholder="mcp_filesystem" />
                 </div>
                 <div className="space-y-2">
-                  <label className="block text-sm font-medium">{t('settings:mcp_descriptions.transport_type')}</label>
-                  <AppSelect value={transport} onValueChange={value => {
+                  <span className="block text-sm font-medium">{t('settings:mcp_descriptions.transport_type')}</span>
+                  <AppSelect ariaLabel={t('settings:mcp_descriptions.transport_type')} value={transport} onValueChange={value => {
                     const nextTransport = value as 'stdio' | 'websocket' | 'sse' | 'streamable_http';
                     if (nextTransport === 'sse' || nextTransport === 'streamable_http') {
                       updateDraft({ transportType: nextTransport, fetch: { type: nextTransport, url: draft.fetch?.url || draft.endpoint || '' } });
@@ -324,16 +303,16 @@ function McpToolEditorEmbeddedView({
 
                 {transport === 'websocket' && (
                   <div className="space-y-2">
-                    <label className="block text-sm font-medium">{t('settings:mcp.websocket_url')}</label>
-                    <Input {...TECHNICAL_INPUT_PROPS} value={draft.url || ''} onChange={e => updateDraft({ url: e.target.value })} placeholder="ws://localhost:8000" />
+                    <label htmlFor={`${fieldId}-url`} className="block text-sm font-medium">{t('settings:mcp.websocket_url')}</label>
+                    <Input id={`${fieldId}-url`} {...TECHNICAL_INPUT_PROPS} value={draft.url || ''} onChange={e => updateDraft({ url: e.target.value })} placeholder="ws://localhost:8000" />
                   </div>
                 )}
 
                 {(transport === 'sse' || transport === 'streamable_http') && (
                   <>
                     <div className="space-y-2">
-                      <label className="block text-sm font-medium">{transport === 'streamable_http' ? t('settings:mcp_descriptions.http_endpoint_label', 'HTTP Endpoint *') : t('settings:mcp_descriptions.sse_endpoint_label', 'SSE Endpoint *')}</label>
-                      <Input
+                      <label htmlFor={`${fieldId}-endpoint`} className="block text-sm font-medium">{transport === 'streamable_http' ? t('settings:mcp_descriptions.http_endpoint_label', 'HTTP Endpoint *') : t('settings:mcp_descriptions.sse_endpoint_label', 'SSE Endpoint *')}</label>
+                      <Input id={`${fieldId}-endpoint`}
                         {...TECHNICAL_INPUT_PROPS}
                         value={draft.endpoint || draft.fetch?.url || ''}
                         onChange={e => updateDraft({ endpoint: e.target.value, fetch: { type: transport, url: e.target.value } })}
@@ -341,8 +320,8 @@ function McpToolEditorEmbeddedView({
                       />
                     </div>
                     <div className="space-y-2">
-                      <label className="block text-sm font-medium">{t('settings:mcp.api_key')}</label>
-                      <ApiKeyField
+                      <label htmlFor={`${fieldId}-api-key`} className="block text-sm font-medium">{t('settings:mcp.api_key')}</label>
+                      <ApiKeyField id={`${fieldId}-api-key`}
                         value={draft.apiKey || ''}
                         onChange={e => updateDraft({ apiKey: e.target.value })}
                         placeholder={t('settings:placeholders.api_key')}
@@ -360,8 +339,8 @@ function McpToolEditorEmbeddedView({
                 {transport === 'stdio' && (
                   <>
                     <div className="space-y-2">
-                      <label className="block text-sm font-medium">{t('settings:mcp_descriptions.command_label')}</label>
-                      <Input
+                      <label htmlFor={`${fieldId}-command`} className="block text-sm font-medium">{t('settings:mcp_descriptions.command_label')}</label>
+                      <Input id={`${fieldId}-command`}
                         {...TECHNICAL_INPUT_PROPS}
                         value={draft.command || ''}
                         onChange={e => updateDraft({ command: e.target.value })}
@@ -369,78 +348,27 @@ function McpToolEditorEmbeddedView({
                       />
                     </div>
                     <div className="space-y-2">
-                      <label className="block text-sm font-medium">{t('settings:mcp_descriptions.args_label')}</label>
-                      <Input
+                      <label htmlFor={`${fieldId}-args`} className="block text-sm font-medium">{t('settings:mcp_descriptions.args_label')}</label>
+                      <Input id={`${fieldId}-args`}
                         value={argsInput}
                         onChange={e => updateDraft({ args: e.target.value })}
                         placeholder={t('settings:mcp_descriptions.args_placeholder', DEFAULT_STDIO_ARGS_PLACEHOLDER)}
                       />
                     </div>
                     <div className="space-y-2">
-                      <label className="block text-sm font-medium">{t('settings:mcp_descriptions.cwd_label')}</label>
-                      <Input value={draft.cwd || ''} onChange={e => updateDraft({ cwd: e.target.value })} placeholder="/Users/you/projects" />
+                      <label htmlFor={`${fieldId}-cwd`} className="block text-sm font-medium">{t('settings:mcp_descriptions.cwd_label')}</label>
+                      <Input id={`${fieldId}-cwd`} value={draft.cwd || ''} onChange={e => updateDraft({ cwd: e.target.value })} placeholder="/Users/you/projects" />
                     </div>
                   </>
                 )}
 
                 <div className="space-y-2">
-                  <label className="block text-sm font-medium">{t('settings:mcp.namespace')}</label>
-                  <Input value={draft.namespace || ''} onChange={e => updateDraft({ namespace: e.target.value })} placeholder={t('common:optional')} />
+                  <label htmlFor={`${fieldId}-namespace`} className="block text-sm font-medium">{t('settings:mcp.namespace')}</label>
+                  <Input id={`${fieldId}-namespace`} value={draft.namespace || ''} onChange={e => updateDraft({ namespace: e.target.value })} placeholder={t('common:optional')} />
                 </div>
 
-                {/* 环境变量 */}
-                <div className="space-y-2">
-                  <label className="block text-sm font-medium">{t('settings:mcp_descriptions.env_label')}</label>
-                  {envEntries.map(([key, value], idx) => (
-                    <div key={idx} className="flex min-w-0 flex-col gap-2 sm:flex-row">
-                      <Input
-                        value={key}
-                        onChange={e => {
-                          const newEnv = { ...draft.env };
-                          delete newEnv[key];
-                          newEnv[e.target.value] = value;
-                          updateDraft({ env: newEnv });
-                        }}
-                        placeholder={t('settings:placeholders.env_key')}
-                        className="min-w-0 flex-1"
-                      />
-                      <Input
-                        value={value}
-                        onChange={e => updateDraft({ env: { ...draft.env, [key]: e.target.value } })}
-                        placeholder={t('settings:placeholders.env_value')}
-                        className="min-w-0 flex-1"
-                      />
-                      <DsButton
-                        variant="ghost"
-                        iconOnly size="sm"
-                        className="self-end max-sm:!h-11 max-sm:!w-11 sm:self-auto [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
-                        onClick={() => {
-                          const newEnv = { ...draft.env };
-                          delete newEnv[key];
-                          updateDraft({ env: newEnv });
-                        }}
-                      >
-                        <X className="h-4 w-4" />
-                      </DsButton>
-                    </div>
-                  ))}
-                  <DsButton
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      const existing = draft.env || {};
-                      let idx = Object.keys(existing).length + 1;
-                      while (Object.prototype.hasOwnProperty.call(existing, `ENV_${idx}`)) {
-                        idx += 1;
-                      }
-                      updateDraft({ env: { ...existing, [`ENV_${idx}`]: '' } });
-                    }}
-                    className="min-h-11 sm:min-h-0 [@media(pointer:coarse)]:!min-h-11"
-                  >
-                    <Plus className="h-4 w-4 mr-1" />
-                    {t('settings:mcp_descriptions.add_env')}
-                  </DsButton>
-                </div>
+                <McpEnvironmentEditor rows={envRows}
+                  onChange={rows => setMcpToolModal(prev => ({ ...prev, envRows: rows, error: null }))} />
               </div>
             </CustomScrollArea>
           </TabsContent>
@@ -448,8 +376,9 @@ function McpToolEditorEmbeddedView({
           <TabsContent value="json" className="h-full min-h-0 data-[state=inactive]:hidden">
             <div className="flex h-full min-h-0 flex-col">
               <UnifiedCodeEditor
+                ariaLabel={t('settings:mcp_json_config.label')}
                 value={mcpToolModal.jsonInput}
-                onChange={(value) => setMcpToolModal(prev => ({ ...prev, jsonInput: value }))}
+                onChange={(value) => setMcpToolModal(prev => ({ ...prev, jsonInput: value, error: null }))}
                 language="json"
                 height="100%"
                 lineNumbers

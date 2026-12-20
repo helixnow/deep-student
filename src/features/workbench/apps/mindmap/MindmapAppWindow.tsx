@@ -530,7 +530,6 @@ const MindmapAppWindow: React.FC<AppWindowProps> = ({
       if (result.ok) {
         setCreatedResourceId(result.value.id);
         handleTitleChange(result.value.name);
-        showGlobalNotification('success', t('learningHub:finder.create.mindmapSuccess'));
       } else {
         showGlobalNotification('error', result.error.toUserMessage());
       }

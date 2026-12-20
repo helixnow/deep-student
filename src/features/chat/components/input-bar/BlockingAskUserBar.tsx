@@ -13,7 +13,7 @@
  * 设计决策：无超时。用户操作不应被自动替代。
  */
 
-import { stripRecommendedMarker } from '@/features/chat/utils/askUserLabel';
+import { parseAskUserOption } from '@/features/chat/utils/askUserLabel';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { DsButton } from '@/components/ui/DsButton';
 import { useTranslation } from 'react-i18next';
@@ -43,6 +43,7 @@ type AskUserInteraction = Extract<BlockingInteraction, { kind: 'ask_user' }> | P
 
 interface AskUserOptionViewModel {
   label: string;
+  isRecommended: boolean;
   reason?: string;
 }
 
@@ -100,7 +101,7 @@ export const BlockingAskUserBar: React.FC<BlockingAskUserBarProps> = React.memo(
           }
           return { label: String(opt ?? '') };
         })
-        .map((option) => ({ ...option, label: stripRecommendedMarker(option.label) }))
+        .map(parseAskUserOption)
         .filter((option) => option.label.length > 0);
     }, [rawOptions]);
 
@@ -303,7 +304,7 @@ export const BlockingAskUserBar: React.FC<BlockingAskUserBarProps> = React.memo(
         {options.length > 0 && (
           <div className="space-y-2 pl-6">
             {options.map((option, index) => {
-              const isRecommended = index === 0;
+              const { isRecommended } = option;
               const isChecked = multiple ? checkedIndices.has(index) : selectedIndex === index;
               const numberLabel = `${index + 1}.`;
 

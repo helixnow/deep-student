@@ -4,6 +4,7 @@
  * 卡片网格布局，顶部工具栏包含搜索和筛选功能
  */
 
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import React, { useState, useCallback, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
@@ -16,6 +17,7 @@ import {
   Plus,
   ArrowCounterClockwise,
   MagnifyingGlass,
+  Funnel,
   Lightning,
   Globe,
   FolderOpen,
@@ -38,13 +40,14 @@ import {
   TITLEBAR_TITLE_CLASS,
 } from '@/components/layout/desktopTitlebarTokens';
 import { DsButton } from '@/components/ui/DsButton';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/shad/Select';
 import { Input } from '@/components/ui/shad/Input';
 import {
   AppMenu,
   AppMenuTrigger,
   AppMenuContent,
   AppMenuItem,
+  AppMenuLabel,
+  AppMenuSeparator,
 } from '@/components/ui/app-menu/AppMenu';
 import { showGlobalNotification } from '../UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -69,7 +72,7 @@ import {
   useSkillDefaults,
   extractCustomizationFromSkill,
 } from '@/features/chat/skills';
-import { setSkillTrustOverride } from '@/features/chat/skills/skillTrustStorage';
+import { resolveEffectiveTrustStatus, setSkillTrustOverride } from '@/features/chat/skills/skillTrustStorage';
 import {
   checkSkillUpdates,
   updateSkillFromSource,
@@ -84,6 +87,7 @@ import type { SkillDefinition, SkillLocation } from '@/features/chat/skills/type
 import { getLocalizedSkillDescription, getLocalizedSkillName } from '@/features/chat/skills/utils';
 import {
   isSkillDisabled,
+  SKILL_ENABLED_CHANGED_EVENT,
   setSkillDisabled,
 } from '@/features/chat/skills/skillEnableStorage';
 import {
@@ -94,6 +98,7 @@ import {
 // 子组件
 import { SkillsList } from './SkillsList';
 import { SkillDetailPreview } from './SkillDetailPreview';
+import type { SkillEditorPosition } from './skillEditorDraft';
 import { SkillEditorModal, type SkillFormData } from './SkillEditorModal';
 import { SkillFullscreenEditor } from './SkillFullscreenEditor';
 import { SkillTapBrowser } from './SkillTapBrowser';
@@ -106,6 +111,7 @@ interface SkillsManagementPageProps {
   className?: string;
   /** Workbench 窗口 id：提供时注册 skills agent 观察/操作面（ACR 4.0 A3） */
   workbenchWindowId?: string;
+  onDirtyChange?: (dirty: boolean) => void;
   /**
    * Workbench 窗口内容区尺寸分级（data-wb-sys-size 同源，SkillsAppWindow 下传）。
    * 页面自身的 viewport 断点在窗口里恒为桌面大屏；非 wide 档时工具栏的
@@ -220,6 +226,7 @@ const InlineConfirmSection: React.FC<InlineConfirmSectionProps> = ({
 export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
   className,
   workbenchWindowId,
+  onDirtyChange,
   windowSizeClass: _windowSizeClass,
 }) => {
   const { t } = useTranslation(['skills', 'common', 'sidebar']);
@@ -256,8 +263,7 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
   const toolbarPortalTarget = windowTitlebarSlot ?? null;
   const useClassicDesktopHeader = !isSmallScreen && !workbenchWindowId && !toolbarPortalTarget && hasDesktopHeaderHost;
   const inTitlebar = Boolean(toolbarPortalTarget) || useClassicDesktopHeader;
-  const [screenPosition, setScreenPosition] = useState<ScreenPosition>('center');
-  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [listPosition, setScreenPosition] = useState<ScreenPosition>('center');
 
   // ========== 状态 ==========
   const [registryVersion, setRegistryVersion] = useState(0);
@@ -266,6 +272,13 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
   // 搜索和筛选状态
   const [searchQuery, setSearchQuery] = useState('');
   const [locationFilter, setLocationFilter] = useState<'all' | SkillLocation>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'pending' | 'defaults'>('all');
+  const [enableVersion, setEnableVersion] = useState(0);
+  useEventRegistry([{
+    target: 'window',
+    type: SKILL_ENABLED_CHANGED_EVENT,
+    listener: () => setEnableVersion(v => v + 1),
+  }], []);
 
   // 当前选中的技能（用于列表高亮）与只读详情预览状态
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
@@ -275,6 +288,17 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
 
   // 编辑器状态
   const [editorOpen, setEditorOpen] = useState(false);
+  const draftRef = useRef<SkillFormData | null>(null);
+  const positionRef = useRef<SkillEditorPosition | null>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  // A window resize changes the presentation, never the current editing session.
+  const screenPosition = editorOpen ? 'right' : listPosition;
+  const closeEditor = useCallback(() => {
+    draftRef.current = null;
+    positionRef.current = null;
+    setEditorOpen(false);
+    setScreenPosition('center');
+  }, []);
   const [editingSkill, setEditingSkill] = useState<SkillDefinition | null>(null);
   const [editorLocation, setEditorLocation] = useState<SkillLocation>('global');
 
@@ -372,17 +396,6 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
     window.addEventListener('SKILL_TRUST_CHANGED', onTrustChanged);
     return () => window.removeEventListener('SKILL_TRUST_CHANGED', onTrustChanged);
   }, []);
-
-  // ========== 监听 screenPosition 变化，同步编辑器状态 ==========
-  // 当用户通过手势滑动从编辑器返回时，清除编辑器状态
-  useEffect(() => {
-    // 仅在移动端滑动布局下同步关闭右侧编辑器，避免桌面端意外闪闭
-    if (!isSmallScreen) return;
-    if (screenPosition !== 'right' && (editorOpen || rightPanelOpen)) {
-      setEditorOpen(false);
-      setRightPanelOpen(false);
-    }
-  }, [isSmallScreen, screenPosition, editorOpen, rightPanelOpen]);
 
   // ========== 获取技能列表 ==========
   const allSkills = useMemo(() => {
@@ -501,25 +514,26 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
 
   // 打开创建编辑器
   const handleCreate = useCallback(() => {
+    if (draftRef.current) return;
+    opener.current = document.activeElement as HTMLElement | null;
     setPreviewSkillId(null);
     setEditingSkill(null);
     setEditorLocation('global');
     setSelectedSkillId(null);
     setEditOriginRect(null); // 创建时没有原始位置
     setEditorOpen(true);
-    // 移动端时切换到右侧面板
-    if (isSmallScreen) {
-      setRightPanelOpen(true);
-      setScreenPosition('right');
-    }
-  }, [isSmallScreen]);
+  }, []);
 
   // 打开编辑器
   const handleEdit = useCallback((skill: SkillDefinition, cardRect?: DOMRect) => {
+    // A workbench command can target another skill while the editor is open.
+    // Keep the draft bound to its original skill until it is saved or discarded.
+    if (draftRef.current) return editingSkill?.id === skill.id;
     if (isPluginProvidedSkill(skill)) {
       showGlobalNotification('info', t('skills:management.plugin_readonly'));
-      return;
+      return false;
     }
+    opener.current = document.activeElement as HTMLElement | null;
     setPreviewSkillId(null);
     setEditingSkill(skill);
     setEditorLocation(skill.location);
@@ -538,12 +552,8 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
     }
     
     setEditorOpen(true);
-    // 移动端时切换到右侧面板
-    if (isSmallScreen) {
-      setRightPanelOpen(true);
-      setScreenPosition('right');
-    }
-  }, [isSmallScreen, t]);
+    return true;
+  }, [editingSkill, isSmallScreen, t]);
 
   // 打开删除确认
   const handleDelete = useCallback((skill: SkillDefinition) => {
@@ -558,11 +568,9 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
 
   // 从技能编辑器内请求删除：先收回全区/嵌入编辑器，再在列表顶部展示行内删除确认横幅
   const handleDeleteFromEditor = useCallback((skill: SkillDefinition) => {
-    setEditorOpen(false);
-    setRightPanelOpen(false);
-    setScreenPosition('center');
+    closeEditor();
     handleDelete(skill);
-  }, [handleDelete]);
+  }, [closeEditor, handleDelete]);
 
   // 选择技能
   const handleSelectSkill = useCallback((skillId: string | null) => {
@@ -758,12 +766,6 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
     // 刷新列表
     await reloadSkills();
   }, [skillToDelete, t]);
-
-  // 切换右侧面板
-  const toggleRightPanel = useCallback(() => {
-    setRightPanelOpen(prev => !prev);
-    setScreenPosition(prev => prev === 'right' ? 'center' : 'right');
-  }, []);
 
   // 导出技能为 SKILL.md 文件
   const handleExport = useCallback(async (skill: SkillDefinition) => {
@@ -1220,11 +1222,25 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
   // data-wb-sys-app="skills"）时要求所在窗口聚焦（data-focused）且事件
   // 发生在窗内；legacy 页面承载时要求页面可见（离场层 visibility:hidden 不消费）。
   const pageRootRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (editorOpen || !opener.current) return;
+    const previous = opener.current;
+    opener.current = null;
+    const root = pageRootRef.current;
+    if (!root) return;
+    const owner = root.closest('[data-wb-window]');
+    if (owner && !owner.hasAttribute('data-focused')) return;
+    // The window title bar slot is removed while editing and recreated on close.
+    const trigger = previous.isConnected && previous !== document.body ? previous
+      : (editingSkill && cardRefsMap.current.get(editingSkill.id)?.querySelector<HTMLElement>('[data-skill-edit]'))
+        || (owner ?? root).querySelector<HTMLElement>('[data-skill-create]');
+    trigger?.focus({ preventScroll: true });
+  }, [editorOpen, editingSkill]);
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (editorOpen || e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.defaultPrevented) return;
       const root = pageRootRef.current;
-      if (!root || !root.isConnected) return;
+      if (!root || !root.isConnected || root.querySelector('[data-testid="skill-detail-preview"]')) return;
       const target = e.target as HTMLElement | null;
       const wbHost = root.closest<HTMLElement>('[data-wb-sys-app="skills"]');
       if (wbHost) {
@@ -1252,7 +1268,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [editorOpen]);
 
   // 行内确认横幅 / 技能源浏览器渲染在列表顶部：打开时把列表滚回顶部保证可见
   const listViewportRef = useRef<HTMLDivElement>(null);
@@ -1327,11 +1343,11 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
 
   // ========== 移动端统一顶栏配置 ==========
   const headerTitle = useMemo(() => {
-    if (isSmallScreen && !(screenPosition === 'right' && (editorOpen || rightPanelOpen))) {
+    if (isSmallScreen && !editorOpen) {
       return t('skills:management.title');
     }
     // 右侧面板打开时显示编辑器标题
-    if (screenPosition === 'right' && (editorOpen || rightPanelOpen)) {
+    if (editorOpen) {
       return editingSkill
         ? t('skills:management.edit')
         : t('skills:management.create');
@@ -1343,11 +1359,11 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
       return defaultSkills[0].name;
     }
     return t('skills:management.default_count', { count: defaultSkills.length });
-  }, [defaultSkills, t, screenPosition, editorOpen, rightPanelOpen, editingSkill, isSmallScreen]);
+  }, [defaultSkills, t, editorOpen, editingSkill, isSmallScreen]);
 
   const headerSubtitle = useMemo(() => {
     if (isSmallScreen) {
-      if (screenPosition === 'right' && (editorOpen || rightPanelOpen)) {
+      if (editorOpen) {
         return undefined;
       }
       if (isLoading && allSkills.length === 0) {
@@ -1356,7 +1372,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
       return t('skills:management.skills_count', { count: allSkills.length });
     }
     // 右侧面板打开时不显示副标题
-    if (screenPosition === 'right' && (editorOpen || rightPanelOpen)) {
+    if (editorOpen) {
       return undefined;
     }
     if (defaultSkills.length === 1) {
@@ -1366,17 +1382,14 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
       return defaultSkills.map(s => s.name).join(', ');
     }
     return undefined;
-  }, [allSkills.length, defaultSkills, t, screenPosition, editorOpen, rightPanelOpen, isSmallScreen, isLoading]);
-
-  // 判断是否在编辑器视图
-  const isEditorView = screenPosition === 'right' && (editorOpen || rightPanelOpen);
+  }, [allSkills.length, defaultSkills, t, editorOpen, isSmallScreen, isLoading]);
 
   useMobileHeader('skills-management', {
     title: headerTitle,
     subtitle: headerSubtitle,
-    showMenu: !isEditorView,
-    showBackArrow: isEditorView,
-    onMenuClick: isEditorView
+    showMenu: !editorOpen,
+    showBackArrow: editorOpen,
+    onMenuClick: editorOpen
       ? () => {
           // 优先走编辑器的脏检查关闭（有未保存更改时先二次确认）；
           // 编辑器未挂载时兜底直接关闭
@@ -1384,17 +1397,15 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
             editorRequestCloseRef.current();
             return;
           }
-          setEditorOpen(false);
-          setRightPanelOpen(false);
-          setScreenPosition('center');
+          closeEditor();
         }
       : () => setScreenPosition('left'),
-    rightActions: !isEditorView ? (
-      <DsButton variant="ghost" size="icon" iconOnly onClick={handleCreate} className="hover:bg-[var(--interactive-hover)] text-muted-foreground hover:text-foreground" title={t('skills:management.create')} aria-label={t('skills:management.create')}>
+    rightActions: !editorOpen ? (
+      <DsButton variant="ghost" size="icon" iconOnly data-skill-create="" onClick={handleCreate} className="hover:bg-[var(--interactive-hover)] text-muted-foreground hover:text-foreground" title={t('skills:management.create')} aria-label={t('skills:management.create')}>
         <Plus size={20} />
       </DsButton>
     ) : undefined,
-  }, [headerTitle, headerSubtitle, isEditorView, screenPosition, handleCreate, t, workbenchWindowId],
+  }, [headerTitle, headerSubtitle, editorOpen, closeEditor, handleCreate, t, workbenchWindowId],
   // Workbench 窗口内嵌入时不接管全局移动端顶栏（对照 TodoContentView）
   !workbenchWindowId);
 
@@ -1419,11 +1430,22 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
     if (locationFilter !== 'all') {
       result = result.filter(skill => skill.location === locationFilter);
     }
+    if (statusFilter === 'defaults') {
+      result = result.filter((skill) => defaultSkillIds.includes(skill.id));
+    } else if (statusFilter !== 'all') {
+      result = result.filter((skill) => {
+        const pending = !skill.isBuiltin && skill.location !== 'builtin' &&
+          resolveEffectiveTrustStatus(skill) === 'untrusted';
+        if (pending) return statusFilter === 'pending';
+        return statusFilter === (isSkillDisabled(skill.id) ? 'disabled' : 'enabled');
+      });
+    }
     const query = searchQuery.trim().toLowerCase();
     if (query) {
       result = result.filter(skill =>
         getLocalizedSkillName(skill.id, skill.name, t).toLowerCase().includes(query) ||
         getLocalizedSkillDescription(skill.id, skill.description, t).toLowerCase().includes(query) ||
+        skill.author?.toLowerCase().includes(query) ||
         skill.id.toLowerCase().includes(query)
       );
     }
@@ -1440,7 +1462,9 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
       if (byPriority !== 0) return byPriority;
       return a.name.localeCompare(b.name, 'zh');
     });
-  }, [allSkills, locationFilter, searchQuery, t]);
+  // 启停覆盖独立于注册表保存，收到变更事件时同步更新列表。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allSkills, locationFilter, statusFilter, defaultSkillIds, enableVersion, searchQuery, t]);
 
   // ========== 桌面端统一顶栏（经典壳面包屑范式） ==========
   useDesktopHeader(
@@ -1455,7 +1479,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 if (editorRequestCloseRef.current) {
                   editorRequestCloseRef.current();
                 } else {
-                  setEditorOpen(false);
+                  closeEditor();
                 }
               },
             },
@@ -1498,7 +1522,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
           <DsButton
             variant="ghost"
             size="sm"
-            onClick={handleCreate}
+            data-skill-create="" onClick={handleCreate}
             className={cn(TITLEBAR_CONTROL_CLASS, 'bg-[color:var(--button-tonal-bg)] text-foreground')}
           >
             <Plus size={14} />
@@ -1512,6 +1536,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
       t,
       editorOpen,
       editingSkill?.name,
+      closeEditor,
       tapBrowserOpen,
       isLoading,
       allSkills,
@@ -1591,8 +1616,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
       openSkill: (skillId) => {
         const skill = findSkill(skillId);
         if (!skill) return false;
-        agentHandleEditRef.current(skill);
-        return true;
+        return agentHandleEditRef.current(skill);
       },
       setEnabled: (skillId, enabled) => {
         if (!findSkill(skillId)) return false;
@@ -1617,41 +1641,73 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
       />
     );
 
-    const locationFilterControl = (() => {
-      const visibleLocationTabs = locationTabs.filter(
-        (tab) => tab.id === 'all' || locationCounts[tab.id] > 0,
-      );
-      // 仅存在单一来源（例如只有内置技能）时隐藏来源下拉，避免重复出现「全部 N」
-      if (visibleLocationTabs.length <= 2 && locationFilter === 'all') {
-        return null;
-      }
-      return (
-        <Select
-          value={locationFilter}
-          onValueChange={(value) => setLocationFilter(value as typeof locationFilter)}
-        >
-          <SelectTrigger
-            aria-label={t('skills:location.all')}
+    const resetFilters = () => {
+      setSearchQuery('');
+      setLocationFilter('all');
+      setStatusFilter('all');
+    };
+    const filterNames = [
+      ...(locationFilter === 'all' ? [] : [t(`skills:location.${locationFilter}`)]),
+      ...(statusFilter === 'all' ? [] : [t(`skills:management.filters.${statusFilter}`)]),
+    ];
+    const filterLabel = filterNames.join(' · ') || t('skills:management.filters.filter');
+    const locationFilterControl = (
+      <AppMenu>
+        <AppMenuTrigger asChild>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            data-testid="skills-filter-trigger"
+            aria-label={filterLabel}
+            title={filterLabel}
             className={cn(
-              '!w-auto min-w-[6.5rem] max-w-[8.5rem] sm:max-w-[10.5rem] shrink-0 gap-1.5 border-border/50 bg-[color:var(--surface-muted)] px-2.5 text-xs shadow-none',
-              isSmallScreen ? 'h-11 rounded-xl' : 'lg:h-8 lg:min-h-0 rounded-lg',
+              'min-w-0 shrink-0 gap-1.5 px-2 text-xs',
+              filterNames.length > 0 && 'bg-primary/10 text-primary',
             )}
           >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent align="end">
-            {visibleLocationTabs.map((tab) => (
-              <SelectItem key={tab.id} value={tab.id} className="text-xs">
-                {tab.label} ({locationCounts[tab.id]})
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      );
-    })();
+            <Funnel size={16} weight={filterNames.length ? 'fill' : 'regular'} />
+            <span className="max-w-[9rem] truncate max-sm:hidden">{filterLabel}</span>
+            {filterNames.length > 0 && <span className="sm:hidden">{filterNames.length}</span>}
+          </DsButton>
+        </AppMenuTrigger>
+        <AppMenuContent width={224} align="end">
+          <AppMenuLabel>{t('skills:management.filters.status')}</AppMenuLabel>
+          {(['all', 'enabled', 'disabled', 'pending', 'defaults'] as const).map((status) => (
+            <AppMenuItem
+              key={status}
+              data-testid={`skills-status-${status}`}
+              checked={statusFilter === status}
+              onClick={() => setStatusFilter(status)}
+            >
+              {t(`skills:management.filters.${status}`)}
+            </AppMenuItem>
+          ))}
+          <AppMenuSeparator />
+          <AppMenuLabel>{t('skills:management.filters.source')}</AppMenuLabel>
+          {locationTabs.filter((tab) => tab.id === 'all' || locationCounts[tab.id] > 0).map((tab) => (
+            <AppMenuItem
+              key={tab.id}
+              icon={tab.icon}
+              checked={locationFilter === tab.id}
+              onClick={() => setLocationFilter(tab.id)}
+              data-testid={`skills-location-${tab.id}`}
+              suffix={<span className="tabular-nums">{locationCounts[tab.id]}</span>}
+            >
+              {tab.label}
+            </AppMenuItem>
+          ))}
+          {(filterNames.length > 0 || searchQuery.trim()) && (
+            <>
+              <AppMenuSeparator />
+              <AppMenuItem onClick={resetFilters}>{t('skills:management.filters.clear')}</AppMenuItem>
+            </>
+          )}
+        </AppMenuContent>
+      </AppMenu>
+    );
 
     const searchInputControl = (
-      <div className="relative flex-1 min-w-[140px]">
+      <div className="relative flex-1 min-w-0">
         <MagnifyingGlass size={isSmallScreen ? 16 : 14} className={cn("absolute top-1/2 -translate-y-1/2 text-muted-foreground/60", isSmallScreen ? "left-3" : "left-2.5")} />
         <Input
           type="search"
@@ -1659,6 +1715,14 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
           onChange={(e) => setSearchQuery(e.target.value)}
           placeholder={t('skills:selector.searchPlaceholder')}
           data-skills-search
+          aria-label={t('skills:management.filters.search')}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && searchQuery && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.stopPropagation();
+              setSearchQuery('');
+            }
+          }}
           className={cn(
             'bg-[color:var(--surface-muted)] pr-3',
             isSmallScreen
@@ -1683,11 +1747,11 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
         </div>
 
         <div className={cn("flex items-center gap-1 flex-shrink-0", toolbarPortalTarget && 'pointer-events-auto')}>
-          {!isSmallScreen && (
+          {(!isSmallScreen || workbenchWindowId) && (
             <DsButton
               variant="shell"
               size="sm"
-              onClick={handleCreate}
+              data-skill-create="" onClick={handleCreate}
               className={inTitlebar
                 ? cn(TITLEBAR_CONTROL_CLASS, 'border-transparent bg-[color:var(--button-tonal-bg)]')
                 : 'lg:h-7 border-transparent bg-[color:var(--button-tonal-bg)] px-2.5 text-xs'}
@@ -1702,7 +1766,8 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
     );
 
     return (
-    <div className="study-shell-page flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+    <div ref={node => { node?.toggleAttribute('inert', editorOpen); }}
+      className="study-shell-page flex-1 flex flex-col min-w-0 h-full overflow-hidden">
       {!isSmallScreen && hiddenFileInput}
       {toolbarPortalTarget && !editorOpen
         ? createPortal(
@@ -1731,7 +1796,12 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
             <div className="flex flex-wrap items-center gap-2">
               {searchInputControl}
               {locationFilterControl}
-              {mobileOverflowMenu}
+              {!toolbarPortalTarget && workbenchWindowId && (
+                <DsButton variant="ghost" size="icon" data-skill-create="" onClick={handleCreate} aria-label={t('skills:management.create')}>
+                  <Plus size={20} />
+                </DsButton>
+              )}
+              {!toolbarPortalTarget && mobileOverflowMenu}
             </div>
           </>
         ) : toolbarPortalTarget ? (
@@ -1761,7 +1831,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
               <DsButton
                 variant="shell"
                 size="sm"
-                onClick={handleCreate}
+                data-skill-create="" onClick={handleCreate}
                 className="lg:h-7 border-transparent bg-[color:var(--button-tonal-bg)] px-2.5 text-xs"
               >
                 <Plus size={14} className="mr-1.5" />
@@ -1779,7 +1849,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
         viewportRef={listViewportRef}
         viewportClassName="pb-[calc(1rem+var(--mobile-safe-area-bottom,0px))] sm:pb-[calc(1.5rem+var(--mobile-safe-area-bottom,0px))]"
       >
-        <div className={cn(isSmallScreen ? 'px-4 pt-3' : 'px-5 pt-5 sm:px-8 sm:pt-7 lg:px-10')}>
+        <div className={cn(isSmallScreen ? 'px-3 pt-1' : 'mx-auto max-w-6xl px-5 pt-2 sm:px-8 lg:px-10')}>
           {/* 技能源浏览器 / 上游更新确认：列表顶部内联展开（非模态，不遮挡页面） */}
           {tapBrowserOpen && (
             <SkillTapBrowser onClose={() => setTapBrowserOpen(false)} />
@@ -1789,6 +1859,10 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
           {renderInlineConfirms()}
           <SkillsList
             skills={filteredSkills}
+            onClearFilter={filterNames.length || searchQuery.trim() ? () => {
+              resetFilters();
+              pageRootRef.current?.querySelector<HTMLInputElement>('[data-skills-search]')?.focus();
+            } : undefined}
             selectedSkillId={selectedSkillId}
             defaultSkillIds={defaultSkillIds}
             onEdit={handleEdit}
@@ -1811,23 +1885,20 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
   const renderRightPanel = () => (
     <div className="h-full flex flex-col bg-background">
       {/* 面板内容 - 编辑器（嵌入模式，头部由统一顶栏管理） */}
-      {(editorOpen || rightPanelOpen) && (
+      {editorOpen && (
         <SkillEditorModal
           open={true}
-          onOpenChange={(open) => {
-            if (!open) {
-              setEditorOpen(false);
-              setRightPanelOpen(false);
-              setScreenPosition('center');
-            }
-          }}
+          onOpenChange={(next) => { if (!next) closeEditor(); }}
+          draftRef={draftRef}
+          positionRef={positionRef}
+          onDirtyChange={onDirtyChange}
           skill={editingSkill ?? undefined}
           location={editorLocation}
           onSave={handleSave}
           onDelete={handleDeleteFromEditor}
           embeddedMode={true}
           requestCloseRef={editorRequestCloseRef}
-/>
+        />
       )}
     </div>
   );
@@ -2103,13 +2174,13 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 name: getLocalizedSkillName(skillToDelete.id, skillToDelete.name, t),
               })}
             </p>
-            <div className="rounded-md bg-muted/50 p-2 text-xs">
+            <div className="border-l-2 border-destructive/30 pl-2 text-xs">
               <div className="flex items-center gap-2">
                 <Trash size={14} className="flex-shrink-0 text-muted-foreground" />
                 <span className="min-w-0 truncate font-medium">
                   {getLocalizedSkillName(skillToDelete.id, skillToDelete.name, t)}
                 </span>
-                <span className="flex-shrink-0 text-2xs text-muted-foreground">({skillToDelete.id})</span>
+                <span className="min-w-0 break-all text-2xs text-muted-foreground">({skillToDelete.id})</span>
               </div>
               {skillToDelete.description && (
                 <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
@@ -2275,19 +2346,14 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
             // 手势从编辑器右屏滑回时，走编辑器的脏检查关闭入口：
             // 有未保存更改先二次确认，拒绝本次位置切换（不更新 state 即回弹），
             // 确认/无脏数据时由编辑器 onClose 收敛状态。与顶栏返回箭头同一条路径。
-            if (
-              screenPosition === 'right' &&
-              next !== 'right' &&
-              (editorOpen || rightPanelOpen) &&
-              editorRequestCloseRef.current
-            ) {
-              editorRequestCloseRef.current();
+            if (editorOpen) {
+              if (next !== 'right') editorRequestCloseRef.current?.();
               return;
             }
-            setScreenPosition(next);
+            if (next !== 'right') setScreenPosition(next);
           }}
           // 仅编辑器打开时允许手势滑入右屏：否则左滑会滑到一块空白面板（死胡同）
-          rightPanelEnabled={editorOpen || rightPanelOpen}
+          rightPanelEnabled={editorOpen}
           showSidebarAppNavigation
           showContentOverlay
           enableGesture={true}
@@ -2336,7 +2402,10 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
             删除/覆盖确认与移动端共用列表顶部行内横幅（renderInlineConfirms），无模态 */}
         <SkillFullscreenEditor
           open={editorOpen}
-          onClose={() => setEditorOpen(false)}
+          onClose={closeEditor}
+          draftRef={draftRef}
+          positionRef={positionRef}
+          onDirtyChange={onDirtyChange}
           requestCloseRef={editorRequestCloseRef}
           skill={editingSkill ?? undefined}
           location={editorLocation}
@@ -2344,7 +2413,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
           onDelete={handleDeleteFromEditor}
           originRect={editOriginRect}
           theme={isDarkMode ? 'dark' : 'light'}
-/>
+        />
       </div>
     </LayoutGroup>
   );

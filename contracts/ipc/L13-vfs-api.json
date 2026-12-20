@@ -818,6 +818,37 @@
             "x-option": "null"
           },
           "optional": true
+        },
+        {
+          "key": "expectedLocation",
+          "rustName": "expected_location",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "folderId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "folderId"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -867,6 +898,37 @@
             "anyOf": [
               {
                 "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "expectedLocation",
+          "rustName": "expected_location",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "folderId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "folderId"
+                ]
               },
               {
                 "type": "null"
@@ -957,6 +1019,14 @@
             "type": "string"
           },
           "optional": false
+        },
+        {
+          "key": "expectedName",
+          "rustName": "expected_name",
+          "schema": {
+            "type": "string"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -1909,6 +1979,14 @@
             "type": "string"
           },
           "optional": false
+        },
+        {
+          "key": "expectedName",
+          "rustName": "expected_name",
+          "schema": {
+            "type": "string"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -2391,6 +2469,22 @@
               {
                 "type": "integer",
                 "x-int": "i64"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "appendToNote",
+          "rustName": "append_to_note",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "boolean"
               },
               {
                 "type": "null"
@@ -5870,6 +5964,22 @@
                 "type": "integer",
                 "x-int": "u64",
                 "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "expectedImageHash",
+          "rustName": "expected_image_hash",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
               },
               {
                 "type": "null"

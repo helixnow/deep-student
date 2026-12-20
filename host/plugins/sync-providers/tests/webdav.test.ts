@@ -1,4 +1,6 @@
 import './local-fs-fixture.ts';
+import { createHash } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
 import { writeFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -57,6 +59,69 @@ async function failure(promise: Promise<unknown>): Promise<Error> {
   catch (error) { return error as Error; }
   throw new Error('expected the operation to fail');
 }
+
+describe('WebDAV manifest preconditions', () => {
+  it.each([
+    ['&quot;revision:1&quot;', '"revision:1"'],
+    ['278706858-1797715556-8', '"278706858-1797715556-8"'],
+    ['W/&quot;weak&quot;', undefined],
+    ['*', undefined],
+    ['first,second', undefined],
+    ['first&#13;&#10;X-Unknown:second', undefined],
+  ])('only accepts a single strong revision token (%s)', (property, expected) => {
+    const body = filePropfindXml('/sync/index.json', 7)
+      .replace('</d:prop>', `<d:getetag>${property}</d:getetag></d:prop>`);
+    expect(testStorage('sync').parsePropfindResponse(body, '')[0]!.etag).toBe(expected);
+  });
+
+  it('does not use a tag in a failed propstat, even with readable size metadata', () => {
+    const body = filePropfindXml('/sync/index.json', 7).replace('</d:response>',
+      '<d:propstat><d:prop><d:getetag>stale</d:getetag></d:prop>'
+      + '<d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>');
+    expect(testStorage('sync').parsePropfindResponse(body, '')[0]!.etag).toBeUndefined();
+  });
+
+  it('passes the service revision back on PUT and never overwrites a stale or occupied key', async () => {
+    let value = 'old';
+    const server = await spawnFakeDav((method, path, _i, headers, bytes) => {
+      if (method === 'MKCOL') return { status: 201 };
+      if (method === 'PROPFIND') return { status: 207, body: filePropfindXml(path, value.length)
+        .replace('</d:prop>', `<d:getetag>${value}</d:getetag></d:prop>`) };
+      if (method !== 'PUT') return { status: 405 };
+      if (headers['if-none-match'] === '*' || headers['if-match'] !== `"${value}"`) return { status: 412 };
+      value = bytes.toString();
+      return { status: 204 };
+    });
+    try {
+      const storage = storageFor(server.endpoint, 'sync');
+      expect(storage.supportsConditionalPut()).toBe(false);
+      const tag = (await storage.stat('index.json'))!.etag!;
+      expect(tag).toBe('"old"');
+      expect(await storage.putIfMatch('index.json', Buffer.from('current'), tag)).toBe(true);
+      expect(await storage.putIfMatch('index.json', Buffer.from('stale'), tag)).toBe(false);
+      expect(await storage.putIfAbsent('index.json', Buffer.from('duplicate'))).toBe(false);
+      expect(value).toBe('current');
+      expect(server.requests.filter(request => request.method === 'PUT')
+        .map(request => request.headers['if-match'] ?? request.headers['if-none-match'])).toEqual(['"old"', '"old"', '*']);
+      expect(server.requests.find(request => request.method === 'PROPFIND')!.body.toString()).toContain('d:getetag');
+      await expect(storage.putIfMatch('index.json', Buffer.from('unsafe'), '*')).rejects.toThrow('ETag');
+    } finally { await server.close(); }
+  });
+
+  it('does not treat 412 after a lost response as a confirmed no-op', async () => {
+    let writes = 0;
+    const server = await spawnFakeDav(method => {
+      if (method === 'MKCOL') return { status: 201 };
+      if (method !== 'PUT') return { status: 405 };
+      return ++writes === 1 ? { status: 201, destroySocket: true } : { status: 412 };
+    });
+    try {
+      const storage = storageFor(server.endpoint, 'sync');
+      await expect(storage.putIfAbsent('index.json', Buffer.from('once'))).rejects.toThrow('首次写入结果不确定');
+      expect(writes).toBe(2);
+    } finally { await server.close(); }
+  });
+});
 
 describe('webdav.rs', () => {
   it('cancelled_token_aborts_waits', async () => {
@@ -372,6 +437,27 @@ describe('webdav.rs', () => {
     }
   });
 
+  it('only hashes the body of the successful upload attempt', async () => {
+    const local = await tempFile('notes.zip', 'first');
+    const uploads: string[] = [];
+    const server = await spawnFakeDav((method, path, _index, _headers, body) => {
+      if (method === 'MKCOL') return { status: 405 };
+      if (method === 'PROPFIND') return { status: 207, body: filePropfindXml(path, 5) };
+      if (method !== 'PUT') return { status: 500 };
+      uploads.push(body.toString());
+      if (uploads.length === 1) {
+        writeFileSync(local, 'newer');
+        return { status: 503, headers: { 'Retry-After': '0' } };
+      }
+      return { status: 201 };
+    });
+    try {
+      const checksum = await storageFor(server.endpoint, 'sync').putFile('notes.zip', local);
+      expect(uploads).toEqual(['first', 'newer']);
+      expect(checksum).toBe(createHash('sha256').update('newer').digest('hex'));
+    } finally { await server.close(); }
+  });
+
   it('put_file_fails_when_propfind_size_mismatches', async () => {
     let deleteHits = 0;
     const responder: Responder = (method, path) => {
@@ -511,7 +597,7 @@ describe('webdav.rs', () => {
     }
   });
 
-  it('check_connection_get_fallback_404_fails_when_mkcol_rejected', async () => {
+  it('rejects unsupported PROPFIND when directory creation is forbidden', async () => {
     const responder: Responder = method => {
       if (method === 'MKCOL') return { status: 403 };
       if (method === 'PROPFIND') return { status: 501 };
@@ -521,9 +607,40 @@ describe('webdav.rs', () => {
     const server = await spawnFakeDav(responder);
     try {
       await failure(storageFor(server.endpoint, 'sync').checkConnection());
+      expect(countMethod(server.log, 'GET')).toBe(0);
     } finally {
       await server.close();
     }
+  });
+
+  it.each([
+    { status: 401, body: 'Authentication required' },
+    { status: 200, body: '<html><title>Sign in</title></html>' },
+    { status: 207, body: multistatusXml('/other/', 0) },
+    { status: 207, body: multistatusXml('/sync/', 0).replace('200 OK', '403 Forbidden') },
+    { status: 207, body: '<d:multistatus xmlns:d="DAV:"><d:response><d:href>/sync/</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response></d:multistatus>' },
+  ])('never accepts an unrelated or inaccessible directory as a connected, empty root (%#)', async reply => {
+    const server = await spawnFakeDav(method => {
+      if (method === 'MKCOL') return { status: 405 };
+      if (method === 'PROPFIND') return reply;
+      return { status: 200, body: '<html>Login</html>' };
+    });
+    try {
+      const storage = storageFor(server.endpoint, 'sync');
+      await expect(storage.checkConnection()).rejects.toThrow();
+      await expect(storage.list('')).rejects.toThrow();
+      expect(countMethod(server.log, 'GET')).toBe(0);
+    } finally { await server.close(); }
+  });
+
+  it('rejects inaccessible children while tolerating an unavailable optional property', async () => {
+    const xml = multistatusXml('/sync/', 0).replace('</d:response>',
+      '<d:propstat><d:prop><d:getcontentlength/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>');
+    const storage = storageFor('http://127.0.0.1:9999/', 'sync');
+    expect(storage.parsePropfindEntries(xml, '', '').files).toEqual([]);
+    const withDenied = xml.replace('</d:multistatus>',
+      '<d:response><d:href>/sync/notes/</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response></d:multistatus>');
+    expect(() => storage.parsePropfindEntries(withDenied, '', '')).toThrow('403');
   });
 
   it('directory_cache_skips_repeat_mkcol', async () => {

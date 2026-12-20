@@ -132,6 +132,20 @@ it('restore_cutover_lease_survives_restart_until_activation_commit', async () =>
   manager.markRestoreActivationCommitted(manager.activeDir(), 'backup-1'); expect(manager.completeRestoreCutover(manager.activeDir())).toBe(true);
   expect(manager.restoreCutoverPending()).toBeNull();
 });
+it('a pending cutover keeps its slot and activation state through repeated UI actions', async () => {
+  manager.ensureLayout();
+  populate('slotA', 'main.db', 'active');
+  populate('slotB', 'main.db', 'candidate');
+  manager.markRestoreCutoverPending('slotB', 'backup-first');
+  expect(() => manager.clearSlotForRestore('slotB')).toThrow('请先重启应用');
+  expect(() => manager.markPendingSwitch('slotA')).toThrow('请先重启应用');
+  await manager.initializeOnStart();
+  expect(fs.readFileSync(path.join(manager.activeDir(), 'main.db'), 'utf8')).toBe('candidate');
+  manager.markRestoreActivationCommitted(manager.activeDir(), 'backup-first');
+  manager.markRestoreCutoverPending('slotB', 'backup-first');
+  expect(manager.readState().pending).toBeNull();
+  expect(manager.completeRestoreCutover(manager.activeDir())).toBe(true);
+});
 it('legacy_slot_backups_are_durably_migrated_and_idempotent', () => {
   manager.ensureLayout(); const source = path.join(manager.slotDir('slotA'), 'backups/backup-1'); fs.mkdirSync(source, { recursive: true });
   fs.writeFileSync(path.join(source, 'manifest.json'), '{"backup_id":"backup-1"}'); manager.migrateLegacySlotBackups();

@@ -30,7 +30,7 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-import { doc, p, textPos } from '@/components/crepe/__tests__/blockCommandFixtures';
+import { bullet, doc, item, p, schema, textPos } from '@/components/crepe/__tests__/blockCommandFixtures';
 import type { CrepeEditorApi } from '@/components/crepe';
 import {
   MobileEditorToolbar,
@@ -276,6 +276,63 @@ describe('MobileEditorToolbar', () => {
     expect(view.state.selection.empty).toBe(true);
   });
 
+  it('跨段、行内图片和 IME 组合中的选区禁止插入双链，不平铺原文', () => {
+    const original = doc(p('first'), schema.node('paragraph', null, [
+      schema.text('second'), schema.node('image', { src: 'cover.png' }),
+    ]));
+    const { view, api } = createProseEditor(original);
+    const commands = buildMobileEditorCommands(api);
+    const second = textPos(original, 'second');
+    for (const [from, to] of [[1, second + 2], [second, second + 7]]) {
+      view.dispatch(view.state.tr.setSelection(TextSelection.create(original, from, to)));
+      const before = view.state;
+      expect(commands.canExecute?.('wikilink')).toBe(false);
+      expect(insertWikilinkBracketPair(api)).toBe(false);
+      expect(view.state).toBe(before);
+    }
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(original, second)));
+    vi.spyOn(view, 'composing', 'get').mockReturnValue(true);
+    expect(insertWikilinkBracketPair(api)).toBe(false);
+    expect(view.state.doc).toBe(original);
+  });
+
+  it('包裹双链时保留原有行内标记和光标位置', () => {
+    const original = doc(schema.node('paragraph', null, [
+      schema.text('aa'), schema.text('重点', [schema.mark('strong')]), schema.text('bb'),
+    ]));
+    const { view, api } = createProseEditor(original);
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(original, 1, 7)));
+    expect(insertWikilinkBracketPair(api)).toBe(true);
+    expect(view.state.doc.textContent).toBe('[[aa重点bb]]');
+    expect(view.state.doc.rangeHasMark(5, 7, schema.marks.strong)).toBe(true);
+    expect(view.state.selection.from).toBe(9);
+  });
+
+  it('列表优先显示缩进和移动，边界禁用不换位，切换选区才重置滚动位置', () => {
+    const original = doc(bullet(item(p('first')), item(p('second'), bullet(item(p('child'))))));
+    const { view, api } = createProseEditor(original);
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(original, textPos(original, 'second') + 2)));
+    const commands = buildMobileEditorCommands(api);
+    const toolbar = <MobileEditorToolbar commands={commands} visible activeStates={{ bullet: true }} />;
+    const { rerender } = render(toolbar);
+    const order = ['insert-toggle', 'undo', 'redo', 'outdent', 'indent', 'move-block-up', 'move-block-down'];
+    expect(actionOrder().slice(0, order.length)).toEqual(order);
+    expect(byAction('move-block-down')).toBeDisabled();
+    const rail = screen.getByTestId('mobile-editor-toolbar-scroller');
+    rail.scrollLeft = 102;
+    fireEvent.click(byAction('move-block-up'));
+    rerender(React.cloneElement(toolbar));
+    expect(view.state.doc.firstChild!.firstChild!.textContent).toBe('secondchild');
+    expect(view.state.selection.from).toBe(textPos(view.state.doc, 'second') + 2);
+    expect(byAction('move-block-up')).toBeDisabled();
+    expect(actionOrder().slice(0, order.length)).toEqual(order);
+    expect(rail.scrollLeft).toBe(102);
+    rerender(React.cloneElement(toolbar, { collapsed: true, hasSelection: true }));
+    expect(rail.scrollLeft).toBe(0);
+    expect(screen.getByTestId('mobile-editor-toolbar')).not.toHaveAttribute('data-collapsed');
+    expect(byAction('highlight')).toBeInTheDocument();
+  });
+
   it('支持块上移/下移（moveBlockUp / moveBlockDown）与右端一键收起软键盘（dismiss-keyboard）', () => {
     const { view, api } = createProseEditor(doc(p('First'), p('Second'), p('Third')));
     const secondPos = textPos(view.state.doc, 'Second') + 2;
@@ -317,6 +374,8 @@ describe('MobileEditorToolbar', () => {
       'table-del-row',
       'table-del-col',
     ]);
+    expect(byAction('table-del-row')).toHaveTextContent('删除行');
+    expect(byAction('table-del-col')).toHaveTextContent('删除列');
 
     fireEvent.click(byAction('table-add-row'));
     fireEvent.click(byAction('table-add-col'));
@@ -523,6 +582,18 @@ describe('MobileEditorToolbar', () => {
     render(<MobileEditorToolbar commands={commands} visible />);
     expect(byAction('bold').getAttribute('data-active')).toBeNull();
     expect(byAction('bold').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('插入菜单显示有序列表、代码块和任务列表的当前状态', () => {
+    const commands = { ...mockCommands(), toggleOrderedList: vi.fn(), insertCodeBlock: vi.fn() };
+    const { rerender } = render(<MobileEditorToolbar commands={commands} visible activeStates={{ ordered: true }} />);
+    fireEvent.click(byAction('insert-toggle'));
+    expect(byAction('ordered')).toHaveAttribute('aria-pressed', 'true');
+    rerender(<MobileEditorToolbar commands={commands} visible activeStates={{ codeBlock: true }} />);
+    expect(byAction('codeblock')).toHaveAttribute('aria-pressed', 'true');
+    expect(byAction('ordered')).toHaveAttribute('aria-pressed', 'false');
+    rerender(<MobileEditorToolbar commands={commands} visible activeStates={{ task: true }} />);
+    expect(byAction('insert-task')).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('按钮带 44px 命中区 class 契约，且 CSS 遵守安全区、去 transform 缓动与 reduced-transparency 规范', () => {

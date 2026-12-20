@@ -85,7 +85,7 @@ async function storageFor(endpoint: string) {
       secrets: {
         backup: createBackupCrypto(),
         openStore() {
-          return { async getCloudCredentials() { return { webdavPassword: 'secret' }; } };
+          return { async getStagedCloudCredentialsRecord() { return null; }, async getCloudCredentials() { return { webdavPassword: 'secret' }; } };
         },
       },
       backup: backupServiceStub(() => ({ webdavPassword: 'secret' })),

@@ -19,6 +19,7 @@ vi.mock('@/ui-kernel/bootstrap', () => ({
 vi.mock('@/utils/lazyStyles', () => ({ ensureKatexStyles: vi.fn() }));
 
 import { addTypedEventListener } from '@/events/registry';
+import * as platform from '@/utils/platform';
 import { CardMathText, renderCardPreviewMathHtml } from '../cardMathPreview';
 import {
   cardMediaSourceTexts,
@@ -32,6 +33,7 @@ import {
   findCardMediaSource,
   withoutCardMediaSourceRefs,
 } from '../library/cardMediaSource';
+import { openReviewCardSource } from '../review/openReviewCardSource';
 import type { ReviewCard } from '../store/fsrsReviewStore';
 
 describe('resolveCardSource & MindMap/PDF/Media provenance resolution', () => {
@@ -191,24 +193,88 @@ describe('findLibraryCard', () => {
     invoke.mockReset();
   });
 
-  it('searches the library by a hint and matches the exact card id', async () => {
-    invoke.mockResolvedValue({ items: [{ id: 'other' }, { id: 'card_2', sourceRef: { id: 'tb_1' } }], page: 1, pageSize: 200, total: 2 });
-    const card = await findLibraryCard('card_2', '  什么是 极限  ');
+  it('reads the exact card ID without any search text', async () => {
+    invoke.mockResolvedValue({ id: 'card_2', sourceRef: { id: 'tb_1' } });
+    const card = await findLibraryCard('card_2');
     expect(card?.id).toBe('card_2');
-    expect(invoke).toHaveBeenCalledWith('list_anki_library_cards', {
-      request: expect.objectContaining({ search: '什么是 极限', page: 1, pageSize: 200 }),
-    });
+    expect(invoke).toHaveBeenCalledWith('get_anki_library_card_content', { cardId: 'card_2' });
   });
 
-  it('does not query without a hint and returns null when the id is not on the page', async () => {
-    expect(await findLibraryCard('card_2', '   ')).toBeNull();
+  it('does not query without an ID and returns null for a missing card', async () => {
+    expect(await findLibraryCard('   ')).toBeNull();
     expect(invoke).not.toHaveBeenCalled();
-    invoke.mockResolvedValue({ items: [{ id: 'other' }] });
-    expect(await findLibraryCard('card_2', 'hint')).toBeNull();
+    invoke.mockResolvedValue(null);
+    expect(await findLibraryCard('card_2')).toBeNull();
+  });
+
+  it('opens the direct anchor before consulting the library', async () => {
+    const uri = 'ds-anchor://v1/pdf/file_bio?page=17';
+    await openReviewCardSource({ id: 'row', ankiCardId: 'card', front: 'Q', back: 'A', extraFields: { _source_anchor: uri } });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(revealMock).toHaveBeenCalledWith(uri, { splitIfClosed: true, pulse: true });
+  });
+
+  it('still uses inline source markers if the library is temporarily unavailable', async () => {
+    invoke.mockRejectedValue(new Error('offline'));
+    const show = vi.fn();
+    const off = addTypedEventListener('media-ref:open', (detail) => show(detail), undefined, 'document');
+    try {
+      await openReviewCardSource({ id: 'row', ankiCardId: 'card', front: 'Q', back: '[媒体@file_v1:01:05]' });
+      expect(show).toHaveBeenCalledWith({ resourceId: 'file_v1', seconds: 65 });
+    } finally {
+      off();
+    }
   });
 });
 
 describe('openCardSourceTarget', () => {
+  beforeEach(() => {
+    revealMock.mockClear();
+  });
+
+  it('brings a quick-card PDF on screen and keeps the review return path on Android', async () => {
+    const mobile = vi.spyOn(platform, 'isMobilePlatform').mockReturnValue(true);
+    const navigate = vi.fn();
+    const focus = vi.fn();
+    const offView = addTypedEventListener('NAVIGATE_TO_VIEW', detail => navigate(detail));
+    const offFocus = addTypedEventListener('pdf-ref:focus', detail => {
+      focus(detail);
+      (detail as { acknowledge?: (handled: boolean) => void }).acknowledge?.(true);
+    }, undefined, 'document');
+    try {
+      await openReviewCardSource({
+        id: 'due', front: 'Q', back: 'A',
+        extraFields: { _source_anchor: 'ds-anchor://v1/pdf/file_bio?page=17&quote=NADPH' },
+      });
+      expect(navigate).toHaveBeenCalledWith({ view: 'learning-hub', openResource: '/file_bio', returnTo: 'flashcards' });
+      expect(focus).toHaveBeenCalledWith(expect.objectContaining({ pageNumber: 17, quote: 'NADPH' }));
+      expect(revealMock).not.toHaveBeenCalled();
+    } finally {
+      mobile.mockRestore();
+      offView();
+      offFocus();
+    }
+  });
+
+  it('routes review PDFs to the learning hub without also opening a hidden chat reader', async () => {
+    const navigate = vi.fn();
+    const openChat = vi.fn();
+    const offView = addTypedEventListener('NAVIGATE_TO_VIEW', (detail) => navigate(detail));
+    const offChat = addTypedEventListener('pdf-ref:open', (detail) => openChat(detail), undefined, 'document');
+    const offFocus = addTypedEventListener('pdf-ref:focus', (detail) => {
+      (detail as { acknowledge?: (handled: boolean) => void }).acknowledge?.(true);
+    }, undefined, 'document');
+    try {
+      await openCardSourceTarget({ kind: 'ref', ref: { kind: 'resource', id: 'file_bio', page: 17 } }, 'flashcards-review');
+      expect(navigate).toHaveBeenCalledWith({ view: 'learning-hub', openResource: '/file_bio', returnTo: 'flashcards' });
+      expect(openChat).not.toHaveBeenCalled();
+    } finally {
+      offView();
+      offChat();
+      offFocus();
+    }
+  });
+
   it('opens notes through DSTU_OPEN_NOTE with the caller as source and dispatches media-ref:open at the timestamp', () => {
     const onOpenNote = vi.fn();
     const onOpenMedia = vi.fn();

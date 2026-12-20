@@ -49,6 +49,9 @@ function fakeFiles(store: Map<string, Uint8Array>): Partial<FilesService> {
   return {
     exists: async (path: string) => store.has(path) || dirs.has(path)
       || [...store.keys()].some(key => key.startsWith(`${path}/`)),
+    stat: async (path: string) => ({
+      kind: 'file', size: store.get(path)!.byteLength, modifiedMs: 1, createdMs: null, unixMode: null,
+    }),
     readBytes: async (path: string) => {
       const bytes = store.get(path);
       if (bytes === undefined) throw new Error(`missing ${path}`);
@@ -92,6 +95,29 @@ function runtime(): MobileLocalRuntime {
 }
 
 describe('mobile local runtime', () => {
+  it('mounts just the interrupted cloud download on demand after a Worker restart', async () => {
+    const root = '/deep-student/backups/cloud-downloads';
+    const part = `${root}/.v1.${'a'.repeat(64)}.zip.part`;
+    const other = `${root}/.v1.${'b'.repeat(64)}.zip.part`;
+    const saved = Uint8Array.of(10, 20, 30);
+    const disk = new Map([[part, saved], [other, Uint8Array.of(75)]]);
+    const files = fakeFiles(disk) as FilesService;
+    files.writeAtomic = files.writeBytes;
+    const tree = new MobileLocalRuntime('/deep-student', () => files);
+    await tree.startHydration();
+    expect(tree.exists(part)).toBe(false);
+    const provider = tree.views().providerFiles;
+    await provider.prepareDownloadPartial!(part);
+    expect(tree.exists(other)).toBe(false);
+    expect((await provider.lstat(part)).size).toBe(3);
+    const handle = await provider.open(part, 'a');
+    try { await handle.write(Uint8Array.of(40)); }
+    finally { await handle.close(); }
+    expect(await provider.readFile(part)).toEqual(Uint8Array.of(10, 20, 30, 40));
+    expect(disk.get(part)).toEqual(Uint8Array.of(10, 20, 30, 40));
+    expect(disk.get(other)).toEqual(Uint8Array.of(75));
+  });
+
   it('serves synchronous writes, reads, renames and deletes', () => {
     const r = runtime();
     r.writeBytes('/deep-student/notes_assets/a.txt', new TextEncoder().encode('hello'));
@@ -177,6 +203,33 @@ describe('mobile local runtime', () => {
 });
 
 describe('mobile Anki media durability', () => {
+  it('waits for the final APKG name before handing the file to the system picker', async () => {
+    const disk = new Map<string, Uint8Array>();
+    const service = fakeFiles(disk) as FilesService;
+    service.writeAtomic = service.writeBytes;
+    const target = '/deep-student/tmp/dialog-saves/deck.apkg';
+    const bytes = Uint8Array.of(80, 75, 3, 4);
+    const { anki } = new MobileLocalRuntime('/deep-student', () => service).views();
+    anki.writeBytes(target + '.tmp', bytes);
+    anki.rename(target + '.tmp', target);
+    await anki.persistFile!(target);
+    expect(disk.get(target)).toEqual(bytes);
+    expect(disk.has(target + '.tmp')).toBe(false);
+  });
+
+  it.each(['writeAtomic', 'rename'] as const)('reports an APKG %s failure to the exporting caller', async operation => {
+    const disk = new Map<string, Uint8Array>();
+    const service = fakeFiles(disk) as FilesService;
+    service.writeAtomic = service.writeBytes;
+    service[operation] = async () => { throw new Error(operation + ' failed'); };
+    const target = '/deep-student/tmp/dialog-saves/deck.apkg';
+    const { anki } = new MobileLocalRuntime('/deep-student', () => service).views();
+    anki.writeBytes(target + '.tmp', Uint8Array.of(80, 75));
+    anki.rename(target + '.tmp', target);
+    await expect(anki.persistFile!(target)).rejects.toThrow(operation + ' failed');
+    expect(disk.has(target)).toBe(false);
+  });
+
   it('waits for exclusive persistence before releasing the in-memory copy', async () => {
     const path = '/deep-student/anki_media/picture.png';
     const disk = new Map<string, Uint8Array>();

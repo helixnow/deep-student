@@ -3,6 +3,7 @@
  */
 
 import i18next from 'i18next';
+import { isInternalMemoryVfsName, parseNameWithNumber, sanitizeName } from '@/dstu/naming';
 import * as api from '../../api/mindmapApi';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
@@ -20,6 +21,18 @@ import {
   reconcileMindMapProjectedFlashcards,
 } from '../../interop/mindmapCardProjection';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
+
+// createEmpty 的文件名和中心主题是两个不同的占位值。语言切换后仍需识别原模板。
+function initialFileTitle(current: string | undefined, rootText: string): string | undefined {
+  if (!current) return;
+  const { baseName, number } = parseNameWithNumber(current);
+  if (baseName !== 'New Mind Map' && baseName !== '新思维导图') return;
+  if (number !== null && (number < 2 || current !== `${baseName} ${number}`)) return;
+  const title = sanitizeName(rootText.trim().split(/[\r\n]/, 1)[0]);
+  if (!title || title === current || title === '中心主题' || title === 'Central Topic' ||
+    title === '根节点' || isInternalMemoryVfsName(title)) return;
+  return title;
+}
 
 export const createPersistenceSlice: MindMapSliceCreator<
   | 'save'
@@ -91,7 +104,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
           ...cleanDocument,
           meta: {
             ...cleanDocument.meta,
-            lastFocusId: focusedNodeId || undefined,
+            lastFocusId: (rt.searchOrigin() ?? { focusedNodeId }).focusedNodeId || undefined,
             updatedAt: new Date().toISOString(),
             renderConfig: {
               layoutId: savingLayoutId,
@@ -109,13 +122,18 @@ export const createPersistenceSlice: MindMapSliceCreator<
           },
         };
 
+        const title = rt.editedRootText === cleanDocument.root.text
+          ? initialFileTitle(metadata?.title, cleanDocument.root.text)
+          : undefined;
         const updated = await api.updateMindMap(savingMindmapId, {
+          ...(title ? { title, expectedTitle: metadata?.title } : {}),
           content: JSON.stringify(docWithViewState),
           defaultView: currentView,
           expectedUpdatedAt,
           versionSource: saveSource,
         });
         if (rt.documentGeneration !== savingGeneration || get().mindmapId !== savingMindmapId) return true;
+        if (rt.editedRootText === cleanDocument.root.text) rt.editedRootText = undefined;
 
         removeConflictSnapshot(savingMindmapId);
         set((state) => {
@@ -251,7 +269,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
           rt.saveRetryCount = nextRetry;
         } else if (canAutoRetry) {
           if (rt.saveRetryCount === 0) {
-            showGlobalNotification('error', userMessage, i18next.t('store.saveFailedTitle', { ns: 'mindmap' }));
+            showGlobalNotification('warning', i18next.t('store.saveRetryPending', { ns: 'mindmap' }));
           }
           rt.saveRetryCount = nextRetry;
           if (!rt.retrySaveTimer) {

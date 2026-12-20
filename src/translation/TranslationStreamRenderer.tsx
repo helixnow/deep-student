@@ -14,7 +14,6 @@ import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CustomScrollArea } from '../components/custom-scroll-area';
 import { MathText } from '../components/ui/MathText';
-import { CircleNotch } from '@phosphor-icons/react';
 
 /** 是否包含可能需要 KaTeX 或行内 Markdown 解析的标记字符 */
 const HAS_RICH_SYNTAX = /[$*`~]/;
@@ -350,14 +349,6 @@ export const TranslationStreamRenderer: React.FC<TranslationStreamRendererProps 
 
   return (
     <div className={`translation-stream-renderer flex min-h-0 flex-col h-full ${className || ''}`}>
-      {/* 流式状态提示 */}
-      {isStreaming && (
-        <div className="flex items-center gap-2 mb-3 px-4 text-sm text-primary">
-          <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" />
-          <span>{t('translation:progress.translating')}...</span>
-        </div>
-      )}
-
       {/* 译文内容 */}
       <CustomScrollArea
         className="translation-content flex-1 min-h-0"
@@ -368,7 +359,7 @@ export const TranslationStreamRenderer: React.FC<TranslationStreamRendererProps 
         viewportRef={attachViewport}
       >
         {content || isStreaming ? (
-          <div data-selectable="true" className="px-4 pt-6 pb-16 text-base leading-relaxed whitespace-pre-wrap break-words">
+          <div data-selectable="true" className="px-4 pt-4 pb-16 text-base [@media(pointer:coarse)]:text-lg leading-relaxed whitespace-pre-wrap break-words">
             {segments.map((segment, i) =>
               i < segments.length - 1 || !isStreaming ? (
                 <StaticSegment key={i} text={segment} />
@@ -384,7 +375,7 @@ export const TranslationStreamRenderer: React.FC<TranslationStreamRendererProps 
             )}
           </div>
         ) : (
-          <div className="h-full flex items-center justify-center text-muted-foreground/50 italic select-none px-4 pt-6 pb-16">
+          <div className="h-full flex items-center justify-center text-muted-foreground/50 italic select-none px-4 pt-4 pb-16">
             {displayPlaceholder}
           </div>
         )}

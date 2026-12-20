@@ -10,7 +10,7 @@ import type { LlmAnkiRouting, LLMManager, LlmRawPrompt, LlmStreamingService } fr
 import type { NativeRegex } from '../../../platform/native/api.ts';
 import type { AnkiDocumentPipeline } from '../api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
-import { throwApp, messages } from './plugin-runtime.ts';
+import { messages } from './plugin-runtime.ts';
 import {
   buildRetryTaskForDocument,
   cancelDocumentProcessing,
@@ -37,24 +37,18 @@ export function backendEventWindow(ctx: Context): AnkiEventWindow {
 
 /**
  * 本 lane 的生成服务；缺 L02 `llm` / `llmStreaming` 时返回 null，
- * 有 LLM 但缺 F7 `nativeRegex` 时显式 Configuration 失败（不回退到具体 import 的单例）。
+ * 移动端不装载 F7。只有带 validation_pattern 的模板才需要正则服务。
  */
 export function createGenerationService(ctx: Context, db: DatabaseHandle): AnkiGenerationService | null {
   const llm = ctx.get('llm') as LLMManager | undefined;
   const streaming = ctx.get('llmStreaming') as LlmStreamingService | undefined;
   if (llm === undefined || streaming === undefined) return null;
-  const nativeRegex = ctx.get('nativeRegex') as NativeRegex | undefined;
-  if (nativeRegex === undefined) {
-    throwApp(
-      'Configuration',
-      'Anki 生成服务不可用：F7 未提供 nativeRegex 服务',
-    );
-  }
+  const nativeRegex = (ctx.get('nativeRegex') as NativeRegex | undefined) ?? null;
   const routing = (ctx.get('llmAnkiRouting') as LlmAnkiRouting | undefined) ?? null;
   const rawPrompt = (ctx.get('llmRawPrompt') as LlmRawPrompt | undefined) ?? null;
   const streamingAnki = new StreamingAnkiService({ db, regex: nativeRegex, logger: ctx.logger });
   return new AnkiGenerationService(
-    { db, llm, streaming, regex: nativeRegex, logger: ctx.logger, routing, rawPrompt },
+    { db, llm, streaming, logger: ctx.logger, routing, rawPrompt },
     streamingAnki,
   );
 }

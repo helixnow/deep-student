@@ -47,6 +47,12 @@ export type BackupTier__De = ("core" | "core_config_chat" | "important" | "vfs_f
 } | {
   large_files: null;
 };
+/** CloudConfigExpectation */
+export type CloudConfigExpectation = {
+  interrupted?: boolean;
+  config?: Shared.SafeCloudStorageConfig__De;
+  generation?: number;
+};
 /** dstu_sync::cloud_config_commands::CloudConfigPublishResponse */
 export type CloudConfigPublishResponse = {
   ok: boolean;
@@ -64,6 +70,7 @@ export type CloudConfigSsotResponse = {
 };
 /** dstu_security::secure_store::CloudStorageCredentialStatus */
 export type CloudStorageCredentialStatus = {
+  generation?: number;
   webdavPasswordConfigured: boolean;
   s3SecretAccessKeyConfigured: boolean;
   ftpPasswordConfigured: boolean;
@@ -288,13 +295,16 @@ export interface Commands {
       config: Shared.SafeCloudStorageConfig__De;
       credentials: Shared.CloudStorageCredentials;
       encryptionPasswordIsPreexisting?: boolean | null;
+      expected?: CloudConfigExpectation;
     };
     result: CloudConfigPublishResponse;
     error: Shared.CommandError;
   };
   /** src/cloud_config_commands.rs:47 `cloud_config_ssot_clear` */
   cloud_config_ssot_clear: {
-    args: Record<string, never>;
+    args: {
+      expected?: CloudConfigExpectation;
+    };
     result: CloudConfigSsotResponse;
     error: Shared.CommandError;
   };
@@ -308,6 +318,7 @@ export interface Commands {
   cloud_config_ssot_save: {
     args: {
       config: Shared.SafeCloudStorageConfig__De;
+      expected?: CloudConfigExpectation;
     };
     result: CloudConfigSsotResponse;
     error: Shared.CommandError;
@@ -464,7 +475,9 @@ export interface Commands {
   };
   /** src/secure_store.rs:66 `secure_clear_cloud_encryption_password` */
   secure_clear_cloud_encryption_password: {
-    args: Record<string, never>;
+    args: {
+      expected?: CloudConfigExpectation;
+    };
     result: CloudStorageCredentialStatus;
     error: Shared.CommandError;
   };
@@ -476,7 +489,9 @@ export interface Commands {
   };
   /** src/secure_store.rs:42 `secure_get_cloud_credentials` */
   secure_get_cloud_credentials: {
-    args: Record<string, never>;
+    args: {
+      includeGeneration?: boolean;
+    };
     result: CloudStorageCredentialStatus;
     error: Shared.CommandError;
   };

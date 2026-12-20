@@ -746,6 +746,50 @@ function buildParagraphs(markers: StreamingMarker[]): ParagraphBlock[] {
   return blocks;
 }
 
+/** 批注和纯文本共用同高的评分行，生成分数时正文无需重新定位。 */
+export function EssayScoreSummary({
+  text, isStreaming, score, scorePending, gradingModeId, onRetry,
+}: Pick<StreamingAnnotatedTextProps, 'text' | 'isStreaming' | 'gradingModeId' | 'onRetry'> &
+  Pick<StreamingParseResult, 'score' | 'scorePending'>) {
+  const { t } = useTranslation('essay_grading');
+  if (score) return <ScoreCard score={score} gradingModeId={gradingModeId} collapsible />;
+  if (isStreaming) {
+    return (
+      <div className="mb-6 flex h-12 items-center gap-2 border-b border-border/35 text-xs text-muted-foreground" role="status">
+        <span className="font-medium">{t('essay_grading:score.total')}</span>
+        <span className="font-mono text-xl">—</span>
+        <CircleNotch size={14} className="ml-auto animate-spin motion-reduce:animate-none" />
+        {scorePending ? t('essay_grading:score_generating') : t('essay_grading:progress.grading')}
+      </div>
+    );
+  }
+  if (!text.trim()) return null;
+  return (
+    <div
+      data-testid="essay-score-missing-notice"
+      className="mb-6 flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-lg border border-warning/35 bg-warning/5 text-sm text-foreground/85"
+      role="status"
+    >
+      <span className="min-w-0 flex-1 text-xs leading-relaxed text-muted-foreground">
+        {hasScoreMarker(text)
+          ? t('essay_grading:score.parse_failed')
+          : t('essay_grading:score.missing_notice')}
+      </span>
+      {onRetry && (
+        <DsButton
+          variant="outline"
+          size="sm"
+          onClick={onRetry}
+          className="h-7 shrink-0 text-xs"
+        >
+          <ArrowClockwise size={12} />
+          {t('essay_grading:score.retry_grading')}
+        </DsButton>
+      )}
+    </div>
+  );
+}
+
 /**
  * 流式批注文本组件 - 简洁风格
  */
@@ -784,14 +828,6 @@ export const StreamingAnnotatedText: React.FC<StreamingAnnotatedTextProps> = ({
       setInternalActive(index);
     }
   }, [onMarkerSelect]);
-
-  // 评分缺失/畸形提示：流已结束、有正文结果却未解析出分数时明确提示并给出重试入口，
-  // 避免评分区静默消失（无论模型是否输出了 <score> 标签）。
-  const hasMalformedScoreTag = useMemo(() => hasScoreMarker(text), [text]);
-  const scoreUnavailable = useMemo(
-    () => showScore && !isStreaming && !score && text.trim().length > 0,
-    [showScore, isStreaming, score, text]
-  );
 
   // 已采纳建议下标 → 替换文本映射（基于未过滤 markers 构造，与 buildSuggestionChange key 口径一致）
   const appliedReplacementByIndex = useMemo(() => {
@@ -908,31 +944,15 @@ export const StreamingAnnotatedText: React.FC<StreamingAnnotatedTextProps> = ({
 
   return (
     <div ref={rootRef} className={cn('space-y-6', className)}>
-      {/* 评分卡片 */}
-      {showScore && score && <ScoreCard score={score} gradingModeId={gradingModeId} />}
-      {scoreUnavailable && (
-        <div
-          data-testid="essay-score-missing-notice"
-          className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-lg border border-warning/35 bg-warning/5 text-sm text-foreground/85"
-          role="status"
-        >
-          <span className="min-w-0 flex-1 text-xs leading-relaxed text-muted-foreground">
-            {hasMalformedScoreTag
-              ? t('essay_grading:score.parse_failed')
-              : t('essay_grading:score.missing_notice')}
-          </span>
-          {onRetry && (
-            <DsButton
-              variant="outline"
-              size="sm"
-              onClick={onRetry}
-              className="h-7 shrink-0 text-xs"
-            >
-              <ArrowClockwise size={12} />
-              {t('essay_grading:score.retry_grading')}
-            </DsButton>
-          )}
-        </div>
+      {showScore && (
+        <EssayScoreSummary
+          text={text}
+          isStreaming={isStreaming}
+          score={score}
+          scorePending={scorePending}
+          gradingModeId={gradingModeId}
+          onRetry={onRetry}
+        />
       )}
 
       {/* 批注文本 - 段落化排版，多段文章左侧展示 ¶N 段落锚点，详情卡内联锚定在所属段落下方 */}
@@ -1002,17 +1022,6 @@ export const StreamingAnnotatedText: React.FC<StreamingAnnotatedTextProps> = ({
         })}
         {isStreaming && paragraphs.length === 0 && <div>{streamingCursor}</div>}
       </div>
-
-      {/* 评分段流式中不进正文，完成后一次性出现在顶部分数卡 */}
-      {showScore && isStreaming && scorePending && (
-        <div
-          className="flex items-center gap-2 rounded-md border border-border/30 bg-muted/10 px-4 py-3 text-sm text-muted-foreground"
-          role="status"
-        >
-          <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" />
-          <span>{t('essay_grading:score_generating')}</span>
-        </div>
-      )}
     </div>
   );
 };

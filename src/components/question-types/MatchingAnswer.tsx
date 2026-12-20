@@ -174,11 +174,11 @@ export const MatchingAnswer: React.FC<MatchingAnswerProps> = ({
           // 提交后揭示
           submitted && resultCorrect === true && 'border-success/60 bg-success/[0.08] dark:bg-success/[0.15]',
           submitted && resultCorrect === false && 'border-destructive/50 bg-destructive/[0.08] dark:bg-destructive/[0.15] qbank-anim-shake',
-          submitted && !isPaired && 'border-border/40 opacity-55',
+          submitted && !isPaired && 'border-border/40',
           'disabled:cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40'
         )}
       >
-        {/* 配对徽标 / 待配对指示 */}
+        {/* 揭晓后保留左右两边原有的配对编号，正误标记另列。 */}
         <span
           className={cn(
             'flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full text-2xs font-semibold transition-colors',
@@ -187,19 +187,17 @@ export const MatchingAnswer: React.FC<MatchingAnswerProps> = ({
             submitted && resultCorrect === false && 'bg-destructive text-destructive-foreground',
             !isPaired && 'bg-transparent border border-dashed border-foreground/25 text-transparent'
           )}
-          aria-hidden
+          aria-hidden={!isPaired}
         >
-          {submitted && resultCorrect === true ? (
-            <Check size={11} weight="bold" />
-          ) : submitted && resultCorrect === false ? (
-            <X size={11} />
-          ) : isPaired ? (
-            pairedIndex + 1
-          ) : (
-            '·'
-          )}
+          {isPaired ? pairedIndex + 1 : '·'}
         </span>
         <LatexText content={item.content} className="min-w-0 flex-1 text-sm leading-relaxed" />
+        {resultCorrect === true && (
+          <Check size={15} weight="bold" className="shrink-0 text-success" aria-label={t('editor.correct')} />
+        )}
+        {resultCorrect === false && (
+          <X size={15} weight="bold" className="shrink-0 text-destructive" aria-label={t('editor.wrong')} />
+        )}
         {isPaired && !submitted && (
           <X size={12} className="flex-shrink-0 text-muted-foreground/60" aria-hidden />
         )}

@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { ComposerResourceName } from './ComposerResourceName';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
@@ -43,6 +44,44 @@ export const COMPOSER_PICKER_FOLDER_LIMIT = 200;
 function isPickableResourceNode(node: DstuNode): boolean {
   if (isInternalMemoryVfsNode(node)) return false;
   return node.type === 'folder' || node.type === 'mindmap' || isValidVfsResourceType(node.type);
+}
+
+// Mixed host searches can return a PDF in both textbook and file results.
+// Keep the first pickable representation. Pagination still uses raw counts.
+function appendPickerItems(previous: DstuNode[], page: DstuNode[]): DstuNode[] {
+  const byId = new Map(previous.map(node => [node.id, node]));
+  for (const node of page) {
+    if (!byId.has(node.id) && isPickableResourceNode(node)) byId.set(node.id, node);
+  }
+  return [...byId.values()];
+}
+
+function duplicateNameDetails(items: DstuNode[], language: string) {
+  const byName = new Map<string, DstuNode[]>();
+  for (const node of items) {
+    const group = byName.get(node.name);
+    if (group) group.push(node);
+    else byName.set(node.name, [node]);
+  }
+  const details = new Map<string, string>();
+  for (const group of byName.values()) {
+    if (group.length < 2) continue;
+    const descriptions = group.map(node => {
+      const size = node.size ?? node.metadata?.size;
+      const folder = node.path?.slice(0, node.path.lastIndexOf('/'));
+      return [
+        typeof size === 'number' && size.toLocaleString(language, { style: 'unit', unit: 'byte' }),
+        folder,
+        node.updatedAt && new Date(node.updatedAt).toLocaleString(language, { dateStyle: 'short', timeStyle: 'short' }),
+      ].filter(Boolean).join(' · ');
+    });
+    group.forEach((node, i) => {
+      const detail = descriptions[i];
+      const tied = descriptions.indexOf(detail) !== descriptions.lastIndexOf(detail);
+      details.set(node.id, tied ? [detail, node.id].filter(Boolean).join(' · ') : detail);
+    });
+  }
+  return details;
 }
 
 function getResourceNodeIcon(node: DstuNode): Icon {
@@ -137,7 +176,7 @@ export function ComposerResourcePicker({
   effectiveChatModelId?: string | null;
   onClose: () => void;
 }) {
-  const { t } = useTranslation(['chatV2', 'learningHub', 'common', 'notes']);
+  const { t, i18n } = useTranslation(['chatV2', 'learningHub', 'common', 'notes']);
   const isMobileSheet = useIsMobile();
   const titleId = useId();
   const [query, setQuery] = useState('');
@@ -145,6 +184,7 @@ export function ComposerResourcePicker({
   const queryPending = query.trim() !== debouncedQuery.trim();
   const [folders, setFolders] = useState<DstuNode[]>([]);
   const [items, setItems] = useState<DstuNode[] | null>(null);
+  const details = useMemo(() => duplicateNameDetails(items ?? [], i18n.language), [items, i18n.language]);
   const [nextOffset, setNextOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -180,7 +220,7 @@ export function ComposerResourcePicker({
         setHasMore(false);
         return;
       }
-      setItems(result.value.filter(isPickableResourceNode));
+      setItems(appendPickerItems([], result.value));
       setNextOffset(result.value.length);
       setHasMore(isSubfolder && result.value.length >= COMPOSER_PICKER_FOLDER_LIMIT);
     });
@@ -220,12 +260,7 @@ export function ComposerResourcePicker({
         setLoadError(result.error.toUserMessage());
         return;
       }
-      const nextBatch = result.value.filter(isPickableResourceNode);
-      setItems((prev) => {
-        const existing = prev ?? [];
-        const seen = new Set(existing.map((item) => item.id));
-        return [...existing, ...nextBatch.filter((item) => !seen.has(item.id))];
-      });
+      setItems((prev) => appendPickerItems(prev ?? [], result.value));
       setNextOffset((prev) => prev + result.value.length);
       setHasMore(result.value.length >= COMPOSER_PICKER_FOLDER_LIMIT);
     } finally {
@@ -375,15 +410,18 @@ export function ComposerResourcePicker({
               {items.map((node) => {
                 const ItemIcon = getResourceNodeIcon(node);
                 const isFolder = node.type === 'folder';
+                const detail = details.get(node.id);
+                const label = detail ? `${node.name} · ${detail}` : node.name;
                 return (
                   <li key={node.id} data-resource-type={node.type}>
                     <DsButton
                       variant="ghost"
                       size="lg"
-                      className="group w-full min-w-0 !justify-start gap-2.5 !rounded-none !border-0 !bg-transparent !px-3.5 py-2.5 text-left !font-normal hover:!bg-muted/40 active:!bg-muted/60"
+                      className="group !h-auto w-full min-w-0 !justify-start gap-2.5 !rounded-none !border-0 !bg-transparent !px-3.5 py-2.5 text-left !font-normal hover:!bg-muted/40 active:!bg-muted/60"
                       onClick={() => { void select(node); }}
                       disabled={busy}
-                      title={node.name}
+                      aria-label={label}
+                      title={label}
                     >
                       <span
                         data-slot="leading-icon"
@@ -392,7 +430,12 @@ export function ComposerResourcePicker({
                         <ItemIcon className="h-4 w-4" aria-hidden="true" />
                       </span>
                       <span className="min-w-0 flex-1 truncate text-sm text-foreground">
-                        {node.name}
+                        <ComposerResourceName name={node.name} />
+                        {detail && (
+                          <span className="mt-0.5 block whitespace-normal text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                            {detail}
+                          </span>
+                        )}
                       </span>
                       <span
                         data-slot="trailing-indicator"

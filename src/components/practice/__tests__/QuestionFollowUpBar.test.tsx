@@ -1,15 +1,26 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const { dispatch } = vi.hoisted(() => ({ dispatch: vi.fn() }));
+const { dispatch, invoke } = vi.hoisted(() => ({ dispatch: vi.fn(), invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tauri-apps/api/core')>()),
+  invoke,
+}));
+const card = vi.hoisted(() => ({ save: vi.fn(), queue: vi.fn(), notify: vi.fn() }));
+vi.mock('@/services/ankiApiAdapter', () => ({ ankiApiAdapter: { saveAnkiCards: card.save } }));
+vi.mock('@/components/anki/utils/queueSavedFlashcard', () => ({ queueSavedFlashcard: card.queue }));
+vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: card.notify }));
 vi.mock('@/events', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/events')>()),
   dispatchAppEvent: dispatch,
 }));
 import { QuestionFollowUpBar, questionSourceResourceId } from '../QuestionFollowUpBar';
 
-afterEach(() => { cleanup(); dispatch.mockClear(); });
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
 
 const prefilled = (index = 0) => {
   const [eventName, detail] = dispatch.mock.calls[index];
@@ -26,6 +37,42 @@ const question = {
 } as never;
 
 describe('QuestionFollowUpBar', () => {
+  it.each(['概念不清', '错因:概念不清'])('preserves the tag format and unrelated tags when replacing %s', async (reason) => {
+    const tagged = { ...(question as object), tags: ['复习', reason] } as never;
+    invoke.mockResolvedValueOnce({});
+    render(<QuestionFollowUpBar question={tagged} examId="exam_1" isCorrect={false} />);
+    expect(screen.getByRole('button', { name: '概念不清' })).toHaveAttribute('aria-pressed', 'true');
+    const next = screen.getByRole('button', { name: '计算失误' });
+    fireEvent.click(next);
+    await waitFor(() => expect(next).toBeEnabled());
+    expect(invoke).toHaveBeenCalledWith('qbank_update_question', {
+      request: { question_id: 'q1', params: { tags: ['复习', '错因:计算失误'] }, record_history: false },
+    });
+    expect(next).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('restores the selected cause and reports a localized failure without showing internal IDs', async () => {
+    const tagged = { ...(question as object), tags: ['错因:审题遗漏'] } as never;
+    invoke.mockRejectedValueOnce(new Error('question not found: private-question-id'));
+    render(<QuestionFollowUpBar question={tagged} examId="exam_1" isCorrect={false} />);
+    fireEvent.click(screen.getByRole('button', { name: '公式记错' }));
+    await waitFor(() => expect(card.notify).toHaveBeenCalledWith('error', '错因保存失败，已恢复原选择。'));
+    expect(screen.getByRole('button', { name: '审题遗漏' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '公式记错' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('keeps partial success feedback when a saved question still needs to be queued', async () => {
+    card.save.mockResolvedValueOnce({ savedIds: ['saved-question'] });
+    card.queue.mockResolvedValueOnce(false);
+    render(<QuestionFollowUpBar question={question} examId="exam_1" />);
+    const button = screen.getByRole('button', { name: /转闪卡/ });
+    fireEvent.click(button);
+    await waitFor(() => expect(card.queue).toHaveBeenCalledWith('saved-question'));
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(card.notify).not.toHaveBeenCalled();
+    expect(card.save).toHaveBeenCalledOnce();
+  });
+
   it('prefills a wrong-answer explanation request with stem, options, answers and explanation', () => {
     render(<QuestionFollowUpBar question={question} examId="exam_1" userAnswer="A" isCorrect={false} />);
     fireEvent.click(screen.getByRole('button', { name: /问 AI 讲解/ }));

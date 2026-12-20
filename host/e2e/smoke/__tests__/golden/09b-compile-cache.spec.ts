@@ -1,7 +1,7 @@
 /**
  * Node compile cache in the real Electron Host (W01, `host/kernel/compile-cache.ts`): the Host enables
  * `module.enableCompileCache()` before loading the profile and flushes after HostReady. The cache lives in
- * `<os.tmpdir()>/node-compile-cache`, and every smoke data root has its own TMPDIR, so a cold start (fresh
+ * `<userData>/host-compile-cache`, and every smoke data root has its own userData, so a cold start (fresh
  * root) begins with an empty cache and a warm restart on the same root reuses it.
  *
  * Each mode (cache disabled with `NODE_DISABLE_COMPILE_CACHE=1`, cache enabled = product default) runs
@@ -29,7 +29,7 @@ function hostTimes(allRows: readonly WireRow[]): { hostReadyMs: number; forkToRe
   return { hostReadyMs: Math.round(ready!.time), forkToReadyMs: Math.round(ready!.time - spawn!.time) };
 }
 
-const cacheDir = (root: string) => join(root, 'tmp', 'node-compile-cache');
+const cacheDir = (root: string) => join(root, 'userdata', 'host-compile-cache');
 const countEntries = (dir: string): number => (existsSync(dir)
   ? readdirSync(dir, { withFileTypes: true }).reduce((n, e) => n + (e.isDirectory() ? countEntries(join(dir, e.name)) : 1), 0)
   : 0);
@@ -74,5 +74,5 @@ test('Host compile cache: Host ready with the cache disabled vs enabled, cold an
   test.info().annotations.push({ type: 'compile-cache', description: JSON.stringify(summary) });
 
   expect(runs.filter((r) => r.mode === 'disabled').map((r) => r.cacheEntries), 'NODE_DISABLE_COMPILE_CACHE=1 writes no cache').toEqual(runs.filter((r) => r.mode === 'disabled').map(() => 0));
-  expect(runs.filter((r) => r.mode === 'enabled').every((r) => r.cacheEntries > 0), 'the Host writes its compile cache under the root TMPDIR').toBe(true);
+  expect(runs.filter((r) => r.mode === 'enabled').every((r) => r.cacheEntries > 0), 'the Host writes its compile cache under the isolated userData directory').toBe(true);
 });

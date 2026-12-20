@@ -54,6 +54,7 @@ export interface SidebarFinderToolbarProps {
   sortBy: SortBy;
   sortOrder: SortOrder;
   setSorting: (sortBy: SortBy, sortOrder?: SortOrder) => void;
+  searchExpandSeq?: number;
   searchQuery: string;
   setSearchQuery: (query: string) => void;
   searchPlaceholder: string;
@@ -93,6 +94,7 @@ export function SidebarFinderToolbar({
   sortBy,
   sortOrder,
   setSorting,
+  searchExpandSeq,
   searchQuery,
   setSearchQuery,
   searchPlaceholder,
@@ -174,6 +176,7 @@ export function SidebarFinderToolbar({
   const shellActions = (
     <>
       <DesktopHeaderSearch
+        expandSeq={searchExpandSeq}
         value={searchQuery}
         onChange={setSearchQuery}
         placeholder={resolvedSearchPlaceholder}
@@ -265,6 +268,7 @@ export function SidebarFinderToolbar({
     },
     [
       shellBreadcrumbs,
+      searchExpandSeq,
       searchQuery,
       resolvedSearchPlaceholder,
       canSearchInCurrentView,
@@ -304,6 +308,7 @@ export function SidebarFinderToolbar({
       sortBy={sortBy}
       sortOrder={sortOrder}
       onSortChange={setSorting}
+      searchExpandSeq={searchExpandSeq}
       searchQuery={searchQuery}
       onSearchChange={setSearchQuery}
       searchPlaceholder={searchPlaceholder}

@@ -7,12 +7,12 @@ import {
   WarningCircle,
   SpinnerGap,
 } from '@phosphor-icons/react';
-import { Badge } from './ui/shad/Badge';
+import { Badge } from '@/components/ui/shad/Badge';
 import { DsButton } from '@/components/ui/DsButton';
-import { TodayCommandCenter } from './dashboard/TodayCommandCenter';
-import { DESIGN } from './dashboard/design';
-import './dashboard/coreStats';
-import './dashboard/coreCharts';
+import { TodayCommandCenter } from './TodayCommandCenter';
+import { DESIGN } from '@/components/dashboard/design';
+import '@/components/dashboard/coreStats';
+import '@/components/dashboard/coreCharts';
 import { SlotOutlet } from '@/ui-kernel/outlet';
 import { useOptionalUiKernel } from '@/ui-kernel/react';
 import {
@@ -20,14 +20,14 @@ import {
   useUnattachedDashboardStats,
   type DashboardStatistics,
 } from '@/ui-plugins/official/dashboard/api';
-import { useAllStatistics } from '../hooks/useStatisticsData';
+import { useAllStatistics } from '@/hooks/useStatisticsData';
 import { useViewVisibility } from '@/hooks/useViewVisibility';
 import { useMobileHeader, MobileSlidingLayout } from '@/components/layout';
 import { useDesktopHeader, useHasDesktopHeaderHost } from '@/components/layout/DesktopHeaderContext';
 import { TITLEBAR_CONTROL_CLASS } from '@/components/layout/desktopTitlebarTokens';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
-import { fileManager } from '../utils/fileManager';
+import { fileManager } from '@/utils/fileManager';
 
 interface SOTADashboardProps {
   onBack?: () => void;
@@ -202,7 +202,7 @@ export const SOTADashboard: React.FC<SOTADashboardProps> = ({ onBack, embedded =
         {/* ★ 5.1 今日指挥中心：可行动入口置顶，统计下沉 */}
         <TodayCommandCenter onNavigate={onNavigate} />
 
-        {/* 所有统计卡片平铺展示：`dashboard.stats`（官方卡片见 ./dashboard/coreStats） */}
+        {/* 所有统计卡片平铺展示：`dashboard.stats`（官方卡片见 @/components/dashboard/coreStats） */}
         <div className="sota-stats-grid">
           <SlotOutlet
             name="dashboard.stats"
@@ -215,7 +215,7 @@ export const SOTADashboard: React.FC<SOTADashboardProps> = ({ onBack, embedded =
           />
         </div>
 
-        {/* 图表区域：`dashboard.charts`（官方图表见 ./dashboard/coreCharts）；没有一张图有数据时显示空卡片 */}
+        {/* 图表区域：`dashboard.charts`（官方图表见 @/components/dashboard/coreCharts）；没有一张图有数据时显示空卡片 */}
         {enhancedStats ? (
           <div className="sota-charts">
             <SlotOutlet

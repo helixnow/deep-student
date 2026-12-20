@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import { expect, it } from 'vitest';
+import { registerContentSaveHandler } from '../../content/contentDirtyRegistry';
 import { BASE, consumerMatrix, INPUTS, TARGETS } from './consumerGoldenHarness';
 
 const golden = 'src/shared/resource-types/__golden__/consumer-functions.json';
+const pageKey = 'src/features/learning-hub/useLearningHubPageController.tsx:handleInjectToChat';
 
 it('matches actual consumer outputs captured from e73e0d98 (not the new capability table)', async () => {
   if (process.env.W37_CAPTURE_BASELINE === BASE) {
@@ -31,6 +33,26 @@ it('matches actual consumer outputs captured from e73e0d98 (not the new capabili
   const normalized = structuredClone(actual);
   normalized[groupIconKey]!.folder = expected.consumers[groupIconKey].folder;
   normalized[chipColorKey] = expected.consumers[chipColorKey];
+  const labelKey = 'src/features/chat/components/input-bar/ContextRefChips.tsx:getTypeLabelKey';
+  for (const type of ['image', 'file']) {
+    expect(actual[labelKey]![type]).toEqual({ result: 'chatV2:contextRef.type.' + type, calls: [] });
+    normalized[labelKey]![type] = expected.consumers[labelKey][type];
+  }
+  // The active tab reads back a saved note title and identifies same-name files by version.
+  for (const type of Object.keys(expected.consumers[pageKey])) {
+    const row = expected.consumers[pageKey][type];
+    if (!row.calls.length) continue;
+    const [[inject, payload]] = row.calls;
+    const fileCue = type === 'file' || type === 'textbook' ? '#2' : '<undefined>';
+    expect(actual[pageKey]![type]).toEqual({
+      result: row.result,
+      calls: type === 'note' ? [
+        ['readNote', '/resource-id'],
+        [inject, { ...payload, fileCue, name: 'Saved title', metadata: { title: 'Saved title' } }],
+      ] : [[inject, { ...payload, fileCue }]],
+    });
+    normalized[pageKey]![type] = row;
+  }
   // A successful sidebar reference now targets the owning space's chat session.
   // Keep the original type mapping, payload, callback and all rejection rows under comparison.
   const referenceKey = 'src/features/learning-hub/sidebar/useSidebarChatActions.ts:useSidebarReferenceToChat';
@@ -53,6 +75,19 @@ it('matches actual consumer outputs captured from e73e0d98 (not the new capabili
   }
   expect(normalized).toEqual(expected.consumers);
 }, 60_000);
+
+it('keeps a note out of chat if the pending editor save fails', async () => {
+  const unregister = registerContentSaveHandler('note', 'resource-id', async () => { throw new Error('offline'); });
+  try {
+    const actual = await consumerMatrix(false, undefined, TARGETS.filter(target => target.mode === 'pageInject'));
+    expect((actual[pageKey] as Record<string, unknown>).note).toEqual({
+      result: '<undefined>',
+      calls: [['notification', 'error', 'notes:host.save_before_attach']],
+    });
+  } finally {
+    unregister();
+  }
+});
 
 it('reproduces the frozen consumer evidence from the original git blobs', async () => {
   const expected = JSON.parse(fs.readFileSync(golden, 'utf8'));

@@ -229,9 +229,9 @@ describe('dstu_get_content, dstu_search and dstu_search_in_folder', { timeout: 3
     seedMindmap('mm_1', '微积分导图', '{}', iso(10));
 
     const results = await invoke<DstuNode[]>('dstu_search', { query: '微积分' });
-    // tb_1 matches both the textbook branch and the document-file branch.
+    // PDF matches both title projections but represents one resource.
     expect(results.map(node => node.id)).toEqual([
-      'mm_1', 'img_1', 'file_1', 'essay_session_1', 'tb_1', 'tb_1', 'tr_1', 'exam_1',
+      'mm_1', 'img_1', 'file_1', 'essay_session_1', 'tb_1', 'tr_1', 'exam_1',
       'note_title', 'note_body',
     ]);
     expect(results.find(node => node.id === 'note_title')!.metadata).not.toHaveProperty('snippet');

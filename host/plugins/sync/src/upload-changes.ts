@@ -13,6 +13,7 @@ import { serializeSyncChange } from './change-payload.ts';
 import { advanceMonotonicPhysicalMs, formatMonotonicTimestampLike } from './hlc.ts';
 import { lwwTimestampMillis, timestampValueToLwwString } from './lww.ts';
 import { persistHlcFloorAcrossDatabases, readMaxPersistedHlcFloorMs } from '../repository/apply-record.ts';
+import { projectFilePlacementsForUpload } from '../repository/apply-id-aliases.ts';
 import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
 import { ensureRemoteInstanceId } from './manifest-upload.ts';
 import { fs } from './local-runtime.ts';
@@ -74,6 +75,8 @@ export interface UploadChangesOptions extends ValidateRemoteFormatOptions {
   localStorage?: StorageService;
   now?: () => number;
   hlcFloorMs?: number;
+  /** Shared by the chunks of one upload, never across different sync runs. */
+  reviewUpdatedAt?: Map<string, DbJson>;
 }
 
 /**
@@ -85,28 +88,39 @@ export function applyMonotonicHlcFloorToChanges(
   changes: readonly EngineChange[],
   initialFloorMs: number,
   wallClockMs: number = Date.now(),
+  reviewUpdatedAt = new Map<string, DbJson>(),
 ): { changes: EngineChange[]; nextFloorMs: number; advanced: boolean } {
   const baseFloorMs = Number.isFinite(initialFloorMs) && initialFloorMs > 0 ? Math.trunc(initialFloorMs) : 0;
-  if (baseFloorMs <= 0) {
-    return { changes: [...changes], nextFloorMs: 0, advanced: false };
-  }
+  // Even a writer that has never pulled anything must remember its first
+  // publication. Otherwise two SQLite edits in one second can tie forever.
   let liftedFloorMs = baseFloorMs;
   let maxObservedMs = baseFloorMs;
   let advanced = false;
   const output: EngineChange[] = [];
   for (const change of changes) {
+    // Synthetic snapshot rows are historical observations, not new edits.
+    if (change.change_log_id === null && change.operation === 'Insert') {
+      output.push(change);
+      continue;
+    }
     const dataObj = isJsonObject(change.data) ? change.data : null;
     const hasUpdatedAt = dataObj !== null && Object.hasOwn(dataObj, 'updated_at');
     const updatedAtRaw = hasUpdatedAt ? dataObj.updated_at : undefined;
     const updatedAtStr = updatedAtRaw !== undefined ? timestampValueToLwwString(updatedAtRaw) : null;
     const updatedAtMs = updatedAtStr !== null ? lwwTimestampMillis(updatedAtStr) : null;
     const changedAtMs = change.changed_at ? lwwTimestampMillis(change.changed_at) : null;
+    // The card state and its review log share a single revision. Undo checks
+    // updated_at for exact equality, even when the two records span shards.
+    const stateId = change.table_name === 'fsrs_card_states' ? change.record_id
+      : change.table_name === 'fsrs_review_logs' ? dataObj?.card_state_id : null;
+    const revision = typeof stateId === 'string' && updatedAtStr !== null
+      ? JSON.stringify([stateId, updatedAtStr]) : null;
 
     // LWW compares `data.updated_at` for upserts (when present) and `changed_at` for deletes or rows without `updated_at`.
     // Avoid false-lifting normal-clock upserts merely because SQLite trigger `changed_at` is truncated to whole seconds,
     // and strip synthetic `.999Z` second-ceiling padding on Deletes when advancing the persisted HLC floor.
     const lwwEffectiveMs = updatedAtMs !== null ? Number(updatedAtMs) : (changedAtMs !== null ? Number(changedAtMs) : null);
-    const needsLift = lwwEffectiveMs !== null && lwwEffectiveMs <= baseFloorMs;
+    const needsLift = baseFloorMs > 0 && lwwEffectiveMs !== null && lwwEffectiveMs <= baseFloorMs;
     const floorCandidateMs = (
       lwwEffectiveMs !== null
       && updatedAtMs === null
@@ -123,10 +137,12 @@ export function applyMonotonicHlcFloorToChanges(
       advanced = true;
       let nextData: DbJson = change.data;
       if (dataObj !== null && updatedAtMs !== null) {
-        nextData = {
-          ...dataObj,
-          updated_at: formatMonotonicTimestampLike(updatedAtRaw, nextMs) as DbJson,
-        };
+        let stamp: DbJson = formatMonotonicTimestampLike(updatedAtRaw, nextMs);
+        if (revision !== null) {
+          stamp = reviewUpdatedAt.get(revision) ?? stamp;
+          reviewUpdatedAt.set(revision, stamp);
+        }
+        nextData = { ...dataObj, updated_at: stamp };
       }
       const nextChangedAt = changedAtMs !== null && Number(changedAtMs) <= nextMs - 1
         ? String(formatMonotonicTimestampLike(change.changed_at, nextMs))
@@ -137,6 +153,7 @@ export function applyMonotonicHlcFloorToChanges(
         data: nextData,
       });
     } else {
+      if (revision !== null && updatedAtRaw != null) reviewUpdatedAt.set(revision, updatedAtRaw);
       output.push(change);
       if (floorCandidateMs !== null && Number.isFinite(floorCandidateMs) && floorCandidateMs > maxObservedMs) {
         maxObservedMs = Math.trunc(floorCandidateMs);
@@ -165,10 +182,21 @@ export async function uploadEnrichedChanges(
   const operation = parsed?.kind === 'v4Shard' ? parsed.operationId : null;
   const persistedFloorMs = options.localStorage ? readMaxPersistedHlcFloorMs(options.localStorage) : 0;
   const initialFloorMs = Math.max(options.hlcFloorMs ?? 0, persistedFloorMs);
+  let projected = changes;
+  if (options.localStorage && changes.some(c => c.table_name === 'folder_items' || c.table_name === 'vfs_space_mounts')) {
+    const local = options.localStorage;
+    const path = local.pathOf('vfs');
+    if (path && fs.existsSync(path)) {
+      const db = local.openFile(path, { profile: 'plain' });
+      try { projected = projectFilePlacementsForUpload(db, changes); }
+      finally { local.close(db); }
+    }
+  }
   const { changes: outgoingChanges, nextFloorMs, advanced } = applyMonotonicHlcFloorToChanges(
-    changes,
+    projected,
     initialFloorMs,
     (options.now ?? Date.now)(),
+    options.reviewUpdatedAt,
   );
   let json: Uint8Array;
   try {

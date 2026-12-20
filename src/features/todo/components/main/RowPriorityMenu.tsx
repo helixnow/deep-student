@@ -5,7 +5,7 @@
  * 不进详情面板即可调整优先级（行内 p1-p4 快改）。
  */
 
-import React, { useCallback, useState } from 'react';
+import React, { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowDown,
@@ -19,6 +19,7 @@ import {
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
+import { useRowActionMenu } from './useRowActionMenu';
 import { useTodoStore } from '../../stores/useTodoStore';
 import type { TodoItem, TodoPriority } from '../../types';
 import { PRIORITY_CONFIG } from '../../types';
@@ -46,15 +47,15 @@ const InlinePriorityIcon: React.FC<{ priority: TodoPriority; className?: string 
 export const RowPriorityMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
   const { t } = useTranslation(['todo']);
   const updateItem = useTodoStore((s) => s.updateItem);
-  const [open, setOpen] = useState(false);
+  const { open, setOpen, triggerRef, setMenu, close, onKeyDown, onBlur } = useRowActionMenu();
 
   const handlePick = useCallback(
     (priority: TodoPriority) => {
-      setOpen(false);
+      close();
       if (priority === item.priority) return;
       void updateItem({ id: item.id, priority });
     },
-    [item.id, item.priority, updateItem],
+    [close, item.id, item.priority, updateItem],
   );
 
   return (
@@ -65,7 +66,7 @@ export const RowPriorityMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
       onDoubleClick={(e) => e.stopPropagation()}
     >
       <Popover open={open} onOpenChange={setOpen}>
-        <PopoverTrigger asChild>
+        <PopoverTrigger asChild ref={triggerRef} aria-haspopup="menu">
           <DsButton
             variant="utility"
             size="icon"
@@ -83,8 +84,12 @@ export const RowPriorityMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
           </DsButton>
         </PopoverTrigger>
         <PopoverContent
+          onKeyDown={onKeyDown}
+          onBlur={onBlur}
           align="end"
-          className="w-44 rounded-[var(--radius-shell-control)] p-1.5"
+          collisionPadding={16}
+          ref={setMenu}
+          className="max-h-[calc(100dvh-32px)] w-44 overflow-y-auto overscroll-contain rounded-[var(--radius-shell-control)] p-1.5"
           role="menu"
           aria-label={t('todo:actions.setPriority', '设置优先级')}
         >

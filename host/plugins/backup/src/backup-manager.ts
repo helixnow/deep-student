@@ -1,28 +1,31 @@
 import {
   existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
-  rmSync, statSync,
+  statSync,
 } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
-import { hasRefineryHistory, integrityCheck, maxRefineryVersion } from '../repository/backup-verify.ts';
+import { purgeAndCompactFts5 } from '../repository/portable-trash.ts';
+import { hasRefineryHistory, integrityCheck, maxRefineryVersion, verifyDatabaseAssets } from '../repository/backup-verify.ts';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { Context } from '@deepseek-ai/cordis';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, StorageService } from '../../../platform/storage/api.ts';
 import type { AssetVerifyErrorResponse } from '../api.ts';
 import type { AssetType } from './asset-catalog.ts';
 import { backupAssets, defaultAssetOptions, verifyAssets, type AssetBackupOptions } from './assets.ts';
 import {
-  MANIFEST_FILENAME, classifyRecoveryKind, generateBackupId, loadManifest, markFull, markPartial,
-  newManifest, normalizeBackupIdForDir, refreshIncludedComponents, saveManifest, sha256File, sha256FileAsync,
+  INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE, MANIFEST_FILENAME, ankiMediaWarning, assertSupportedSchema, classifyRecoveryKind, generateBackupId,
+  isIncrementalBackup, isWorkspaceDatabase, loadManifest, markFull, markPartial,
+  manifestPathSizes, newManifest, normalizeBackupIdForDir, predatesAnkiMediaCoverage, refreshIncludedComponents, saveManifest, sha256File, sha256FileAsync,
   updateCoverage, validateForSlotRestore, validateSafeRelativePath, validateUntrusted,
   type AssetBackupResult, type BackupFile, type BackupManifest,
 } from './manifest.ts';
-import { auditBackupSource, databasePath, userHomeDir } from './paths.ts';
+import { assertPrivateBackupRoot, auditBackupSource, backupDir as localBackupDir, databasePath, isAutomaticBackupId, userHomeDir } from './paths.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import { ioMessage } from './io.ts';
 import { formatBackupProgressMessage, resolveBackupLocale } from './progress-messages.ts';
+import { VfsAttachmentError } from './vfs-attachments.ts';
 import { archivePathRequiresExplicitTrust } from './manifest.ts';
-import { prepareBackupRestoreDestination } from './restore-files.ts';
+import { copyVerified, prepareBackupRestoreDestination } from './restore-files.ts';
 import type { VfsMaintenanceService } from '../../vfs-repos/api.ts';
 import { DATABASE_IDS, type CoordinatedId } from './migrations.ts';
 import {
@@ -40,11 +43,14 @@ export interface BackupContext {
 export interface BackupVerifyResult {
   isValid: boolean;
   databaseErrors: string[];
+  databaseFailures?: Map<string, string>;
   assetErrors: AssetVerifyErrorResponse[];
+  attachmentIssues?: VfsAttachmentError[];
 }
 
 export interface CreateBackupOptions {
   includeAssets: boolean;
+  requireFull?: boolean;
   assetTypes?: readonly string[] | null;
   assetOptions?: Partial<AssetBackupOptions>;
   selectedDatabases?: readonly CoordinatedId[];
@@ -65,15 +71,16 @@ export function listBackups(
   try { entries = readdirSync(root); }
   catch (error) { throw new Error(`IO error: ${ioMessage(error)}`); }
   for (const entry of entries) {
+    if (entry.startsWith('.')) continue;
     const path = join(root, entry);
     let isDir: boolean;
-    try { isDir = statSync(path).isDirectory(); }
+    try { isDir = lstatSync(path).isDirectory(); }
     catch { isDir = false; }
     if (!isDir) continue;
     const manifestPath = join(path, MANIFEST_FILENAME);
     if (!existsSync(manifestPath)) continue;
     try {
-      const manifest = loadManifest(manifestPath);
+      const manifest = loadManifest(manifestPath, 'list');
       const manifestId = manifest.backup_id;
       normalizeBackupIdForDir(manifest, entry);
       if (manifestId !== entry) {
@@ -89,17 +96,33 @@ export function listBackups(
   return backups;
 }
 
-/** `BackupManager::cleanup_old_backups`：只清理已验证的完整快照，失败记录 warn 后继续。 */
+/** Safety copies are outside the retention quota. Never retire an older complete
+ * snapshot on the strength of a newer snapshot's declaration alone. */
 export async function cleanupOldBackups(
+  ctx: Context,
   root: string,
   keepCount: number,
   warn: (message: string) => void,
+  latestAutomaticId?: string,
 ): Promise<string[]> {
-  const backups = listBackups(root, warn)
-    .filter(backup => !backup.is_incremental && backup.snapshot_kind === 'full');
+  const backups = listBackups(root, warn).filter(backup => !backup.is_incremental
+    && backup.snapshot_kind === 'full' && !backup.backup_id.endsWith('_pre_restore')
+    && (latestAutomaticId === undefined || isAutomaticBackupId(backup.backup_id)));
+  const keep = Math.max(1, keepCount);
+  if (!Number.isSafeInteger(keep) || backups.length <= keep) return [];
+  // The scheduler just verified its published pair. Pin that ID even if the
+  // system clock moved backwards. A direct cleanup has no such verification.
+  const latest = latestAutomaticId === undefined ? backups[0] : backups.find(item => item.backup_id === latestAutomaticId);
+  if (!latest || !classifyRecoveryKind(latest).restorable) return [];
+  const healthy = latestAutomaticId === undefined
+    ? (await verifyWithAssets(ctx, root, latest)).isValid
+    : hasDeclaredFiles(root, latest);
+  if (!healthy) {
+    warn(`最新备份未通过完整性校验，已暂停清理旧备份: ${latest.backup_id}`);
+    return [];
+  }
   const deleted: string[] = [];
-  if (backups.length <= keepCount) return deleted;
-  for (const backup of backups.slice(keepCount)) {
+  for (const backup of backups.filter(candidate => candidate !== latest).slice(keep - 1)) {
     try {
       await deleteBackup(root, backup.backup_id);
       deleted.push(backup.backup_id);
@@ -154,64 +177,6 @@ async function fileEntryAsync(root: string, relative: string, databaseId?: strin
     sha256: await sha256FileAsync(path, metadata.size),
     ...(databaseId === undefined ? {} : { database_id: databaseId }),
   };
-}
-
-export function purgeAndCompactFts5(conn: Pick<DatabaseHandle, 'get' | 'all' | 'exec'>): void {
-  if (typeof conn.get !== 'function' || typeof conn.all !== 'function') return;
-  const hasNotesFts = conn.get<{ ok: number }>(
-    "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'notes_fts'",
-  );
-  if (hasNotesFts) {
-    let rebuilt = false;
-    try {
-      conn.exec("INSERT INTO notes_fts(notes_fts) VALUES('rebuild');");
-      rebuilt = true;
-    } catch {
-      rebuilt = false;
-    }
-    if (!rebuilt) {
-      const hasNotes = Boolean(conn.get<{ ok: number }>(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'notes'",
-      ));
-      conn.exec('BEGIN IMMEDIATE;');
-      try {
-        conn.exec("INSERT INTO notes_fts(notes_fts) VALUES('delete-all');");
-        if (hasNotes) {
-          const noteCols = new Set(conn.all<{ name?: unknown }>('PRAGMA table_info("notes")').map(r => String(r.name ?? '')));
-          const hasResources = Boolean(conn.get<{ ok: number }>(
-            "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'resources'",
-          ));
-          const deletedFilter = noteCols.has('deleted_at') ? ' WHERE n.deleted_at IS NULL' : '';
-          if (hasResources && noteCols.has('resource_id')) {
-            conn.exec(
-              `INSERT INTO notes_fts(rowid, title, body)
-               SELECT n.rowid, COALESCE(n.title, ''), COALESCE(r.data, '')
-               FROM notes n
-               LEFT JOIN resources r ON r.id = n.resource_id${deletedFilter};`,
-            );
-          } else {
-            conn.exec(
-              `INSERT INTO notes_fts(rowid, title, body)
-               SELECT n.rowid, COALESCE(n.title, ''), ''
-               FROM notes n${deletedFilter};`,
-            );
-          }
-        }
-        conn.exec('COMMIT;');
-      } catch (ftsError) {
-        try { conn.exec('ROLLBACK;'); } catch { /* ignore */ }
-        throw ftsError;
-      }
-    }
-    conn.exec("INSERT INTO notes_fts(notes_fts) VALUES('optimize');");
-  }
-  const hasQuestionsFts = conn.get<{ ok: number }>(
-    "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'questions_fts'",
-  );
-  if (hasQuestionsFts) {
-    try { conn.exec("INSERT INTO questions_fts(questions_fts) VALUES('rebuild');"); } catch { /* ignore */ }
-    try { conn.exec("INSERT INTO questions_fts(questions_fts) VALUES('optimize');"); } catch { /* ignore */ }
-  }
 }
 
 async function snapshotDatabase(
@@ -467,12 +432,13 @@ async function backupPersistentDomains(ctx: Context, backupDir: string, manifest
 export async function createBackup(context: BackupContext, options: CreateBackupOptions): Promise<BackupManifest> {
   const { ctx, backupRoot, activeDir } = context;
   if (!existsSync(backupRoot)) mkdirSync(backupRoot, { recursive: true });
+  if (backupRoot === localBackupDir(ctx.app.dataDir)) assertPrivateBackupRoot(ctx.app.dataDir);
   let backupId = '';
   let backupDir = '';
   for (let attempt = 0; attempt < 10; attempt++) {
     backupId = generateBackupId(options.backupIdSuffix);
     backupDir = join(backupRoot, backupId);
-    try { mkdirSync(backupDir); break; }
+    try { mkdirSync(backupDir, { mode: 0o700 }); break; }
     catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'EEXIST' && attempt < 9) continue;
       throw new Error(ioMessage(e));
@@ -507,7 +473,7 @@ export async function createBackup(context: BackupContext, options: CreateBackup
       const file = await fileEntryAsync(backupDir, `${id}.db`, id);
       manifest.files.push(file);
       updateCoverage(manifest, `database:${id}`, 'complete', [file.path]);
-      manifest.schema_versions[id] = schemaVersionOf(ctx, src);
+      manifest.schema_versions[id] = schemaVersionOf(ctx, dest);
       index += 1;
       options.onProgress?.('checkpoint', formatBackupProgressMessage(locale, 'backup.database_backed_up', { id }), index, total);
     }
@@ -532,6 +498,8 @@ export async function createBackup(context: BackupContext, options: CreateBackup
       const requested = filtered.length > 0 ? filtered : defaultAssetOptions().asset_types;
       const assetOptions: AssetBackupOptions = {
         ...defaultAssetOptions(requested),
+        // Private recovery points must retain all selected study files. Portable export filters its own copy.
+        skip_sensitive_files: false,
         ...options.assetOptions,
         asset_types: requested,
       };
@@ -596,15 +564,27 @@ export async function createBackup(context: BackupContext, options: CreateBackup
 
     options.onProgress?.('verify', formatBackupProgressMessage(locale, 'backup.verifying'), 0, 1);
     validateUntrusted(manifest);
-    if (manifest.snapshot_kind === 'full') validateForSlotRestore(manifest);
-    saveManifest(join(backupDir, MANIFEST_FILENAME), manifest, ctx.logger('backup'));
-    const verification = await verifyWithAssets(ctx, backupRoot, manifest);
-    if (!verification.isValid) {
+    const beforeRestore = options.backupIdSuffix === 'pre_restore';
+    if (options.requireFull || manifest.snapshot_kind === 'full' || (beforeRestore && selected.length === DATABASE_IDS.length)) {
+      validateForSlotRestore(manifest);
+    }
+    const verification = await verifySnapshotFiles(ctx, backupDir, manifest);
+    // When repairing an already broken slot, keep every readable file. A failed copy, database
+    // integrity error or incomplete scan must still abort before publishing any restore keys.
+    if (beforeRestore && verification.attachmentIssues?.length
+      && verification.databaseErrors.length === verification.attachmentIssues.length && verification.assetErrors.length === 0) {
+      for (const { domain, message } of verification.attachmentIssues) {
+        updateCoverage(manifest, domain, 'failed', manifest.coverage!.domains[domain]!.paths, message);
+      }
+      markPartial(manifest);
+      validateUntrusted(manifest);
+    } else if (!verification.isValid) {
       const detail = [...verification.databaseErrors, ...verification.assetErrors.map(e => `资产校验失败 [${e.path}]: ${e.message}`)].join('\n');
-      try { rmSync(join(backupDir, MANIFEST_FILENAME), { force: true }); }
-      catch (e) { ctx.logger('backup').warn(`删除未通过校验的清单失败: ${ioMessage(e)}`); }
       throw new Error(`备份验证失败（${verification.databaseErrors.length + verification.assetErrors.length} 个错误）。备份可能已损坏，请使用其他备份或重新创建备份。\n详情:\n${detail}`);
     }
+    options.checkContinue?.();
+    // Manifest presence is the publication signal used by listBackups and restore.
+    saveManifest(join(backupDir, MANIFEST_FILENAME), manifest, ctx.logger('backup'));
     options.onProgress?.('verify', formatBackupProgressMessage(locale, 'backup.completed_short'), 1, 1);
     return manifest;
   } catch (error) {
@@ -626,31 +606,48 @@ export async function verifyWithAssets(ctx: Context, backupRoot: string, manifes
 export async function verifyDirectoryWithAssets(
   ctx: Context, backupDir: string, manifest: BackupManifest,
 ): Promise<BackupVerifyResult> {
+  const result = await verifySnapshotFiles(ctx, backupDir, manifest);
+  if (existsSync(backupDir) && !existsSync(join(backupDir, MANIFEST_FILENAME))) {
+    result.databaseErrors.push('清单文件不存在');
+    result.isValid = false;
+  }
+  return result;
+}
+
+async function verifySnapshotFiles(
+  ctx: Context, backupDir: string, manifest: BackupManifest,
+): Promise<BackupVerifyResult> {
   if (!existsSync(backupDir)) {
     return { isValid: false, databaseErrors: [`备份目录不存在: ${backupDir}`], assetErrors: [] };
   }
+  if (isIncrementalBackup(manifest)) {
+    return { isValid: false, databaseErrors: [INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE], assetErrors: [] };
+  }
   const databaseErrors: string[] = [];
+  const databaseFailures = new Map<string, string>();
+  const attachmentIssues: VfsAttachmentError[] = [];
   try { validateUntrusted(manifest); }
   catch (e) { databaseErrors.push(ioMessage(e)); }
   for (const file of manifest.files) {
+    const failFile = (error: string) => {
+      databaseErrors.push(error);
+      if (file.database_id != null) databaseFailures.set(file.database_id, error);
+    };
     let path: string;
-    try { path = resolveExistingBackupFile(backupDir, file.path); }
-    catch (e) { databaseErrors.push(ioMessage(e)); continue; }
-    const metadata = await stat(path);
-    if (metadata.size !== file.size) {
-      databaseErrors.push(`文件大小不匹配 ${file.path}: expected=${file.size}, actual=${metadata.size}`);
-      continue;
-    }
-    const actual = await sha256FileAsync(path, file.size);
-    if (actual !== file.sha256) {
-      databaseErrors.push(`校验和不匹配 ${file.path}: expected=${file.sha256}, actual=${actual}`);
-      continue;
-    }
-    const isWorkspaceDatabase = file.path.startsWith('workspaces/')
-      && !file.path.slice('workspaces/'.length).includes('/')
-      && file.path.slice('workspaces/'.length).startsWith('ws_')
-      && file.path.endsWith('.db');
-    const governed = file.database_id != null || file.path === 'databases/audit.db' || isWorkspaceDatabase;
+    try {
+      path = resolveExistingBackupFile(backupDir, file.path);
+      const metadata = await stat(path);
+      if (metadata.size !== file.size) {
+        failFile(`文件大小不匹配 ${file.path}: expected=${file.size}, actual=${metadata.size}`);
+        continue;
+      }
+      const actual = await sha256FileAsync(path, file.size);
+      if (actual !== file.sha256.toLowerCase()) {
+        failFile(`校验和不匹配 ${file.path}: expected=${file.sha256}, actual=${actual}`);
+        continue;
+      }
+    } catch (e) { failFile(ioMessage(e)); continue; }
+    const governed = file.database_id != null || file.path === 'databases/audit.db' || isWorkspaceDatabase(file.path);
     if (governed) {
       // Rust 的 `verify_database_integrity` 在函数内部 `Connection::open`，
       // 打开失败与完整性检查失败同样归入该文件的验证错误。
@@ -658,10 +655,17 @@ export async function verifyDirectoryWithAssets(
         const db = ctx.storage.openFile(path, { label: `verify:${file.path}`, mustExist: true });
         try {
           const result = integrityCheck(db);
-          if (result !== 'ok') databaseErrors.push(`数据库完整性检查失败 ${file.path}: 完整性检查失败: ${String(result)}`);
+          if (result !== 'ok') failFile(`数据库完整性检查失败 ${file.path}: 完整性检查失败: ${String(result)}`);
+          else if (file.database_id != null && manifest.snapshot_kind === 'full') {
+            if (hasRefineryHistory(db)) assertSupportedSchema(file.database_id, maxRefineryVersion(db));
+            if (file.database_id === 'vfs' || file.database_id === 'chat_v2' || file.database_id === 'mistakes') {
+              verifyDatabaseAssets(db, manifest, file.database_id, ctx.storage, relative => resolveExistingBackupFile(backupDir, relative));
+            }
+          }
         } finally { ctx.storage.close(db); }
       } catch (e) {
-        databaseErrors.push(`数据库完整性检查失败 ${file.path}: ${ioMessage(e)}`);
+        if (e instanceof VfsAttachmentError) attachmentIssues.push(e);
+        failFile(`数据库完整性检查失败 ${file.path}: ${ioMessage(e)}`);
       }
     }
   }
@@ -722,30 +726,55 @@ export async function verifyDirectoryWithAssets(
       }
     }
   }
-  if (!existsSync(join(backupDir, MANIFEST_FILENAME))) databaseErrors.push('清单文件不存在');
-  return { isValid: databaseErrors.length === 0 && assetErrors.length === 0, databaseErrors, assetErrors };
+  return {
+    isValid: databaseErrors.length === 0 && assetErrors.length === 0, databaseErrors, databaseFailures, assetErrors,
+    ...(attachmentIssues.length ? { attachmentIssues } : {}),
+  };
 }
 
 export function resolveExistingBackupFile(backupDir: string, relative: string): string {
+  return inspectBackupFile(backupDir, relative).path;
+}
+
+function inspectBackupFile(backupDir: string, relative: string, checkedDirectories?: Set<string>) {
   validateSafeRelativePath(relative);
-  const rootStat = lstatSync(backupDir);
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error(`备份根路径必须是普通目录: ${backupDir}`);
+  if (!checkedDirectories?.has(backupDir)) {
+    const rootStat = lstatSync(backupDir);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error(`备份根路径必须是普通目录: ${backupDir}`);
+    checkedDirectories?.add(backupDir);
+  }
   let resolved = backupDir;
   const components = relative.split('/');
   for (let index = 0; index < components.length; index++) {
     resolved = join(resolved, components[index]!);
+    if (index < components.length - 1 && checkedDirectories?.has(resolved)) continue;
     let stat;
     try { stat = lstatSync(resolved); }
     catch (e) { throw new Error(`无法检查备份路径 ${resolved}: ${ioMessage(e)}`); }
     if (stat.isSymbolicLink()) throw new Error(`备份路径不允许符号链接: ${resolved}`);
-    if (index < components.length - 1 && !stat.isDirectory()) throw new Error(`备份路径包含非目录组件: ${resolved}`);
+    if (index === components.length - 1) return { path: resolved, stat };
+    if (!stat.isDirectory()) throw new Error(`备份路径包含非目录组件: ${resolved}`);
+    checkedDirectories?.add(resolved);
   }
-  return resolved;
+  throw new Error('备份文件路径为空');
 }
 
-export function backupInfo(manifest: BackupManifest): {
+/** Metadata only. Full integrity checks still run on explicit verification and restore. */
+function hasDeclaredFiles(root: string, manifest: BackupManifest): boolean {
+  const dir = join(root, manifest.backup_id);
+  const checked = new Set<string>();
+  try {
+    for (const [relative, size] of manifestPathSizes(manifest)) {
+      const { stat } = inspectBackupFile(dir, relative, checked);
+      if (!stat.isFile() || stat.size !== size) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+export function backupInfo(manifest: BackupManifest, root: string, storage?: StorageService): {
   path: string; created_at: string; size: number; backup_type: string;
-  recovery_kind: string; restorable: boolean; databases: string[];
+  recovery_kind: string; restorable: boolean; databases: string[]; anki_media_missing?: true;
 } {
   const assetSize = manifest.assets?.total_size ?? 0;
   let filesSize = 0n;
@@ -755,7 +784,26 @@ export function backupInfo(manifest: BackupManifest): {
     throw new Error('[E_RESTORE_DISK_BUDGET_OVERFLOW] 恢复备份文件大小统计溢出，已拒绝继续');
   }
   const classification = classifyRecoveryKind(manifest);
-  const backupType = manifest.is_incremental ? 'incremental'
+  let damaged = manifest.coverage !== undefined && manifest.key_policy !== 'included_encrypted'
+    && !hasDeclaredFiles(root, manifest);
+  const warning = ankiMediaWarning(manifest);
+  // Imported ZIPs were just verified. When listing a pre-upgrade local backup,
+  // its original ledger alone cannot distinguish text cards from omitted media.
+  if (storage && !damaged && classification.restorable && predatesAnkiMediaCoverage(manifest)) {
+    const dir = join(root, manifest.backup_id);
+    try {
+      const file = manifest.files.find(item => item.database_id === 'mistakes');
+      if (!file) throw new Error('缺少卡片数据库');
+      const path = resolveExistingBackupFile(dir, file.path);
+      const db = storage.openFile(path, { profile: { readonly: true }, mustExist: true, createParentDirs: false });
+      try { verifyDatabaseAssets(db, manifest, 'mistakes', storage, relative => resolveExistingBackupFile(dir, relative)); }
+      finally { storage.close(db); }
+    } catch (error) {
+      damaged = true;
+      if (error instanceof VfsAttachmentError && error.domain === 'asset-root:anki_media') warning.anki_media_missing = true;
+    }
+  }
+  const backupType = isIncrementalBackup(manifest) ? 'incremental'
     : manifest.snapshot_kind === 'full' ? 'full'
       : manifest.snapshot_kind === 'partial_overlay' ? 'partial_overlay' : 'legacy_unknown';
   return {
@@ -763,8 +811,9 @@ export function backupInfo(manifest: BackupManifest): {
     created_at: manifest.created_at,
     size: Number(size),
     backup_type: backupType,
-    recovery_kind: classification.kind,
-    restorable: classification.restorable,
+    recovery_kind: damaged ? 'damaged' : classification.kind,
+    restorable: classification.restorable && !damaged,
+    ...warning,
     databases: manifest.files.flatMap(file => file.database_id == null ? [] : [file.database_id]),
   };
 }
@@ -819,39 +868,26 @@ function resetRebuildableVfsIndex(ctx: Context, targetDir: string): void {
   }
 }
 
-async function restoreDbAtPath(ctx: Context, source: string, destination: string): Promise<void> {
-  if (!existsSync(source)) throw new Error(`备份文件不存在: ${source}`);
+/** Snapshots are frozen, standalone SQLite files. SQLite.backup rewrites
+ * page headers and cannot prove that the bytes we restored are the bytes we
+ * checked. Verify the actual destination against the original manifest. */
+async function restoreDbAtPath(ctx: Context, source: string, destination: string, file: BackupFile): Promise<void> {
   mkdirSync(dirname(destination), { recursive: true });
-
-  let sourceHandle: DatabaseHandle;
-  try { sourceHandle = ctx.storage.openFile(source, { label: `restore-src:${basename(source)}`, mustExist: true }); }
-  catch (error) { throw new Error(`打开备份数据库失败: ${source} (${ioMessage(error)})`); }
-  try {
-    try { sourceHandle.checkpoint('TRUNCATE'); }
-    catch (error) { ctx.logger('backup').warn(`备份数据库 checkpoint 失败，继续恢复: ${ioMessage(error)}`); }
-    if (existsSync(destination)) {
-      const existing = ctx.storage.openFile(destination, { label: `restore-dest:${basename(destination)}` });
-      try { existing.checkpoint('TRUNCATE'); } finally { ctx.storage.close(existing); }
-      for (const suffix of ['-wal', '-shm']) {
-        const sidecar = `${destination}${suffix}`;
-        if (existsSync(sidecar)) rmSync(sidecar, { force: true });
-      }
-    }
-    try { await sourceHandle.backupTo(destination); }
-    catch (error) { throw new Error(`恢复数据库失败: ${ioMessage(error)}`); }
-  } finally {
-    ctx.storage.close(sourceHandle);
+  if (existsSync(destination)) {
+    const existing = ctx.storage.openFile(destination, { label: `restore-dest:${basename(destination)}` });
+    try { existing.checkpoint('TRUNCATE'); } finally { ctx.storage.close(existing); }
   }
-
-  const target = ctx.storage.openFile(destination, { label: `restore-verify:${basename(destination)}`, mustExist: true });
+  if (['-wal', '-shm', '-journal'].some(suffix => existsSync(destination + suffix))) {
+    throw new Error(`恢复目标仍有数据库日志: ${file.path}`);
+  }
+  await copyVerified(source, destination, file.database_id ?? 'workspaces-root', file);
+  const target = ctx.storage.openFile(destination, {
+    label: `restore-verify:${basename(destination)}`, mustExist: true, profile: { readonly: true },
+  });
   try {
-    try { target.checkpoint('TRUNCATE'); }
-    catch (error) { ctx.logger('backup').warn(`恢复后 checkpoint 失败: ${ioMessage(error)}`); }
     const result = integrityCheck(target);
     if (result !== 'ok') throw new Error(`恢复后完整性检查失败: ${result}`);
-  } finally {
-    ctx.storage.close(target);
-  }
+  } finally { ctx.storage.close(target); }
 }
 
 /** `restore_single_database_to_dir`。 */
@@ -860,10 +896,13 @@ export async function restoreSingleDatabaseToDir(
   dbId: CoordinatedId,
   backupDir: string,
   targetDir: string,
+  expected?: BackupFile,
 ): Promise<void> {
-  const source = join(backupDir, `${dbId}.db`);
-  if (!existsSync(source)) throw new Error(`备份文件不存在: ${source}`);
-  await restoreDbAtPath(ctx, source, databasePath(targetDir, dbId));
+  const file = expected ?? loadManifest(join(backupDir, MANIFEST_FILENAME)).files.find(entry => entry.database_id === dbId);
+  if (!file || file.path !== `${dbId}.db` || file.database_id !== dbId) throw new Error(`备份缺少数据库声明: ${dbId}`);
+  const source = resolveExistingBackupFile(backupDir, file.path);
+  const destination = databasePath(targetDir, dbId);
+  await restoreDbAtPath(ctx, source, destination, file);
 }
 
 /** `restore_workspace_manifest_files_to_dir`：只恢复清单声明的 ws_*.db。 */
@@ -877,20 +916,14 @@ export async function restoreWorkspaceManifestFilesToDir(
   mkdirSync(workspaceTarget, { recursive: true });
   let restored = 0;
   for (const file of manifest.files) {
-    if (file.database_id != null || !file.path.startsWith('workspaces/')) continue;
+    if (file.database_id != null || !isWorkspaceDatabase(file.path)) continue;
     const source = resolveExistingBackupFile(backupDir, file.path);
     const name = basename(file.path);
     if (name === '' || name === '.' || name === '..') {
       throw new Error(`工作区数据库路径无文件名: ${file.path}`);
     }
     const destination = prepareBackupRestoreDestination(workspaceTarget, name);
-    await restoreDbAtPath(ctx, source, destination);
-    const restoredSize = statSync(destination).size;
-    if (restoredSize !== file.size) {
-      throw new Error(
-        `工作区数据库恢复后大小不匹配 ${file.path}: expected=${file.size}, actual=${restoredSize}`,
-      );
-    }
+    await restoreDbAtPath(ctx, source, destination, file);
     restored += 1;
   }
   return restored;
@@ -909,14 +942,8 @@ export async function restoreNonDatabaseManifestFiles(
     const root = file.path.split('/')[0];
     if (root === 'crypto' || root === 'persistent') continue;
     const source = resolveExistingBackupFile(backupDir, file.path);
-    const destination = prepareBackupRestoreDestination(targetDir, file.path);
-    await copyFile(source, destination);
-    const restoredSize = (await stat(destination)).size;
-    if (restoredSize !== file.size) {
-      throw new Error(
-        `文件恢复后大小不匹配 ${file.path}: expected=${file.size}, actual=${restoredSize}`,
-      );
-    }
+    const destination = prepareBackupRestoreDestination(targetDir, file.path.replace(/^assets\//, ''));
+    await copyVerified(source, destination, 'assets', file);
     restored += 1;
   }
   return restored;

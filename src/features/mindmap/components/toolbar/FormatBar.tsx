@@ -22,6 +22,8 @@ import {
   TextHTwo,
   TextHThree,
   TextT,
+  CaretDown,
+  Check,
   Palette,
   Highlighter,
   Quotes,
@@ -38,7 +40,6 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
-import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -77,9 +78,8 @@ function normalizeSafeHref(raw: string): string | undefined | null {
 
 const formatBtnClass = (active: boolean) =>
   cn(
-    'ds-btn !w-7 !h-7 !min-w-0 !min-h-0 !p-0 justify-center rounded shrink-0',
+    'ds-btn !w-7 !h-7 !p-0 justify-center rounded shrink-0',
     'transition-colors motion-reduce:transition-none',
-    coarseHitClassFor28,
     active
       ? 'bg-[var(--mm-bg-active)] text-[var(--mm-text)]'
       : 'text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
@@ -87,9 +87,8 @@ const formatBtnClass = (active: boolean) =>
 
 const formatPillBtnClass = (active: boolean) =>
   cn(
-    '!h-7 !min-h-0 px-2 text-xs gap-1 rounded-[var(--mm-radius-control,5px)] shrink-0',
+    '!h-7 px-2 text-xs gap-1 rounded-[var(--mm-radius-control,5px)] shrink-0',
     'transition-colors motion-reduce:transition-none',
-    coarseHitClassFor28,
     active
       ? 'bg-[var(--mm-celadon-pill-bg)] text-[var(--mm-celadon-pill-fg)] font-medium'
       : 'hover:bg-[var(--mm-bg-hover)] text-[var(--mm-text)]',
@@ -260,6 +259,7 @@ export const MindMapFormatBar: React.FC = () => {
     }),
   );
 
+  const [headingOpen, setHeadingOpen] = useState(false);
   const [w08Open, setW08Open] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [hrefDraft, setHrefDraft] = useState('');
@@ -470,7 +470,9 @@ export const MindMapFormatBar: React.FC = () => {
     ['h1', TextHOne, 'heading1'],
     ['h2', TextHTwo, 'heading2'],
     ['h3', TextHThree, 'heading3'],
+    [undefined, TextT, 'normalText'],
   ] as const;
+  const [, HeadingIcon, headingLabel] = headings.find(([level]) => level === style.headingLevel) ?? headings[3];
 
   return (
     <div
@@ -480,7 +482,7 @@ export const MindMapFormatBar: React.FC = () => {
     >
       {/* 格式与学习动作区：窄容器/分栏下独立水平滚动，避免挤压右侧固定的 AI 入口 */}
       <div
-        className="flex flex-1 min-w-0 flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none"
+        className="mm-format-scroller flex flex-1 min-w-0 flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none"
         data-testid="mm-format-scroll-group"
       >
       {/* 文本修饰 B / I / U / S */}
@@ -510,49 +512,53 @@ export const MindMapFormatBar: React.FC = () => {
 
       <div className="w-px h-4 bg-[var(--mm-border)] shrink-0" />
 
-      {/* 标题层级 H1 / H2 / H3 / T */}
-      <div className="flex items-center gap-0.5 shrink-0" role="group" aria-label={t('contextMenu.headingLevel')}>
-        {headings.map(([level, Icon, labelKey]) => {
-          const active = style?.headingLevel === level;
-          const nextHeading = active ? undefined : level;
-          const label = t(`contextMenu.${labelKey}`);
-          return (
-            <Tooltip key={level}>
-              <TooltipTrigger asChild>
-                <DsButton
-                  variant="ghost"
-                  className={formatBtnClass(active)}
-                  onClick={() =>
-                    applyStylePatch((s) => ({
-                      ...s,
-                      headingLevel: nextHeading,
-                    }))
-                  }
-                  aria-pressed={active}
-                  aria-label={label}
-                >
-                  <Icon className="w-4 h-4" />
-                </DsButton>
-              </TooltipTrigger>
-              <TooltipContent side="bottom" closeOnScroll>{label}</TooltipContent>
-            </Tooltip>
-          );
-        })}
-        <Tooltip>
+      {/* 用当前文字样式作入口，保留标题级别与正文切换，避免四个互斥按钮平铺。 */}
+      <Popover open={headingOpen} onOpenChange={setHeadingOpen}>
+        <Tooltip disabled={headingOpen}>
           <TooltipTrigger asChild>
-            <DsButton
-              variant="ghost"
-              className={formatBtnClass(!style?.headingLevel)}
-              onClick={() => applyStylePatch((s) => ({ ...s, headingLevel: undefined }))}
-              aria-pressed={!style?.headingLevel}
-              aria-label={t('contextMenu.normalText')}
-            >
-              <TextT className="w-4 h-4" />
-            </DsButton>
+            <PopoverTrigger asChild>
+              <DsButton
+                variant="ghost"
+                className={cn(formatPillBtnClass(headingOpen), '!px-1.5')}
+                aria-label={`${t('contextMenu.headingLevel')} · ${t(`contextMenu.${headingLabel}`)}`}
+                aria-expanded={headingOpen}
+                data-testid="mm-format-heading-trigger"
+              >
+                <HeadingIcon className="w-4 h-4" />
+                <CaretDown size={11} aria-hidden />
+              </DsButton>
+            </PopoverTrigger>
           </TooltipTrigger>
-          <TooltipContent side="bottom">{t('contextMenu.normalText')}</TooltipContent>
+          <TooltipContent side="bottom">{t('contextMenu.headingLevel')}</TooltipContent>
         </Tooltip>
-      </div>
+        <PopoverContent
+          side="bottom"
+          align="start"
+          sideOffset={6}
+          className="mindmap-container mm-format-popover mm-heading-picker w-40 p-1"
+          aria-label={t('contextMenu.headingLevel')}
+        >
+          {headings.map(([level, Icon, labelKey]) => {
+            const active = style.headingLevel === level;
+            return (
+              <DsButton
+                key={labelKey}
+                variant="ghost"
+                className="w-full justify-start gap-2 px-2 text-sm"
+                onClick={() => {
+                  applyStylePatch((s) => ({ ...s, headingLevel: active ? undefined : level }));
+                  setHeadingOpen(false);
+                }}
+                aria-pressed={active}
+              >
+                <Icon className="w-4 h-4" aria-hidden />
+                {t(`contextMenu.${labelKey}`)}
+                {active && <Check size={14} className="ml-auto" aria-hidden />}
+              </DsButton>
+            );
+          })}
+        </PopoverContent>
+      </Popover>
 
       <div className="w-px h-4 bg-[var(--mm-border)] shrink-0" />
 
@@ -774,13 +780,12 @@ export const MindMapFormatBar: React.FC = () => {
           <TooltipTrigger asChild>
             <DsButton
               variant="ghost"
-              className={formatPillBtnClass(false)}
+              className={formatBtnClass(false)}
               onClick={handleAddSummaryBrace}
               aria-label={t('mn5.addSummaryBrace')}
               data-testid="mm-format-add-summary-brace"
             >
-              <BracketsCurly className="w-3.5 h-3.5 text-[var(--mm-celadon-accent)]" />
-              <span>{t('mn5.addSummaryBrace')}</span>
+              <BracketsCurly className="w-4 h-4" aria-hidden />
             </DsButton>
           </TooltipTrigger>
           <TooltipContent side="bottom">{t('mn5.addSummaryBraceHint')}</TooltipContent>
@@ -791,14 +796,13 @@ export const MindMapFormatBar: React.FC = () => {
         <TooltipTrigger asChild>
           <DsButton
             variant="ghost"
-            className={formatPillBtnClass(allFlashcards)}
+            className={formatBtnClass(allFlashcards)}
             onClick={handleToggleFlashcard}
             aria-pressed={allFlashcards}
             aria-label={t(allFlashcards ? 'mn5.unprojectFlashcard' : 'mn5.projectAsFlashcard')}
             data-testid="mm-format-flashcard-toggle"
           >
-            <Cards className="w-3.5 h-3.5" />
-            <span className="mm-format-pill-label">{t('mn5.projectAsFlashcard')}</span>
+            <Cards className="w-4 h-4" aria-hidden />
           </DsButton>
         </TooltipTrigger>
         <TooltipContent side="bottom">
@@ -811,13 +815,12 @@ export const MindMapFormatBar: React.FC = () => {
           <DsButton
             variant="ghost"
             disabled={exportingHandout}
-            className={formatPillBtnClass(false)}
+            className={formatBtnClass(false)}
             onClick={handleExportHandout}
             aria-label={t('mn5.exportHandout')}
             data-testid="mm-format-export-handout"
           >
-            <Article className="w-3.5 h-3.5 text-[var(--mm-celadon-accent)]" />
-            <span className="mm-format-pill-label">{t('mn5.exportHandout')}</span>
+            <Article className="w-4 h-4" aria-hidden />
           </DsButton>
         </TooltipTrigger>
         <TooltipContent side="bottom">{t('mn5.exportHandoutHint')}</TooltipContent>

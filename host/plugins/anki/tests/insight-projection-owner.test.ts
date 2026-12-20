@@ -20,12 +20,17 @@ it('execute_srs_projection: owner seam upserts the synthetic task and inserts th
   const anki = env.host.ctx.anki;
   const db = env.storage.database('mistakes');
 
+  expect(anki.canProjectInsightWithConn(db, 'ins1', false)).toBe(false);
+  expect(anki.canProjectInsightWithConn(db, 'ins1', true)).toBe(true);
   anki.upsertInsightProjectionTaskWithConn(db, {
     taskId, documentId: 'insight:ins1', originalDocumentName: 'T1', contentSegment: 'rule-1', now: 'N1',
   });
+  // A retained task can be the only remaining trace of a manual card deletion.
+  expect(anki.canProjectInsightWithConn(db, 'ins1', true)).toBe(false);
   expect(anki.writeInsightProjectionCardWithConn(db, {
     cardId, taskId, front: 'F1', back: 'B1', sourceId: 'ins1', now: 'N1',
   })).toBe('inserted');
+  expect(anki.canProjectInsightWithConn(db, 'ins1', false)).toBe(true);
 
   expect(db.get<{ document_id: string; original_document_name: string; content_segment: string; status: string;
     segment_index: number; created_at: string; updated_at: string; anki_generation_options_json: string }>(
@@ -41,6 +46,7 @@ it('execute_srs_projection: owner seam upserts the synthetic task and inserts th
 
   // Tombstone then re-project: update clears deleted_at, keeps created_at and FSRS state.
   anki.tombstoneInsightProjectionCardWithConn(db, cardId, 'N2');
+  expect(anki.canProjectInsightWithConn(db, 'ins1', true)).toBe(false);
   expect(db.get<{ deleted_at: string; updated_at: string }>(
     'SELECT deleted_at, updated_at FROM anki_cards WHERE id = ?1', [cardId],
   )).toEqual({ deleted_at: 'N2', updated_at: 'N2' });
@@ -56,6 +62,7 @@ it('execute_srs_projection: owner seam upserts the synthetic task and inserts th
   expect(anki.writeInsightProjectionCardWithConn(db, {
     cardId, taskId, front: 'F2', back: 'B2', sourceId: 'ins1', now: 'N3',
   })).toBe('updated');
+  expect(anki.canProjectInsightWithConn(db, 'ins1', false)).toBe(true);
 
   expect(db.get<Record<string, unknown>>(
     'SELECT original_document_name, content_segment, created_at, updated_at FROM document_tasks WHERE id = ?1',

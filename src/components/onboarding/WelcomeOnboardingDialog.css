@@ -1,0 +1,24 @@
+/* 以卡片组实际空间判断，字号增大时避免图标和勾选挤占正文。 */
+.welcome-steps {
+  container: welcome-steps / inline-size;
+}
+
+@container welcome-steps (max-width: 16rem) {
+  .welcome-steps .welcome-step {
+    flex-direction: column;
+    gap: 0.375rem;
+    padding: min(0.625rem, 12px);
+  }
+
+  .welcome-step .welcome-step-icons {
+    width: 100%;
+  }
+
+  .welcome-step-icons [data-step-check] {
+    display: flex;
+  }
+
+  .welcome-step > [data-step-check] {
+    display: none;
+  }
+}

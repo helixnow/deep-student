@@ -17,7 +17,10 @@ export interface McpPreviewResource {
   mime_type?: string;
 }
 
+export type McpEnvRow = { id: number; name: string; value: string };
+
 export type McpToolModalState = {
+  envRows?: McpEnvRow[];
   open: boolean;
   index: number | null; // null 表示新增
   mode: 'form' | 'json'; // 编辑模式
@@ -62,7 +65,11 @@ export type McpToolModalState = {
   error?: string | null;
 };
 
-export type McpPolicyModalState = { open: boolean; advertiseAll: boolean; whitelist: string; blacklist: string; timeoutMs: number; rateLimit: number; cacheMax: number; cacheTtlMs: number };
+export type McpPolicyNumber = 'timeoutMs' | 'rateLimit' | 'cacheMax' | 'cacheTtlMs';
+
+export type McpPolicyModalState = {
+  numberFields?: Partial<Record<McpPolicyNumber, { raw: string; touched: boolean }>>;
+  open: boolean; advertiseAll: boolean; whitelist: string; blacklist: string; timeoutMs: number; rateLimit: number; cacheMax: number; cacheTtlMs: number };
 
 export type McpPreviewState = { open: boolean; loading: boolean; serverId?: string; serverName?: string; error?: string; tools: McpPreviewItem[]; prompts: McpPreviewItem[]; resources: McpPreviewResource[] };
 

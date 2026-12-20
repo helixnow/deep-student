@@ -56,6 +56,7 @@ export function setSystemNotificationPolicy(policy: SystemNotificationPolicy): v
     // localStorage 不可用时静默（当次会话默认值生效）
   }
   syncAndroidNotificationPolicy(policy);
+  window.dispatchEvent(new Event('notification-policy-change'));
   // 异步同步到后端 settings 表（Rust 侧发通知前读取同一键）；
   // 失败不阻塞——下次启动 syncSystemNotificationPolicyFromBackend 会再对齐。
   if (isTauriRuntime) {

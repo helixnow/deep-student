@@ -1128,3 +1128,17 @@ describe('StatusBar MenuBar backdrop, Escape in inputs, and window-focus auto-di
     expect(css).toMatch(/\.wb-menubar-dismiss-backdrop\s*\{[^}]*z-index:\s*calc\(var\(--wb-z-dock,\s*9000\)\s*-\s*1\);/);
   });
 });
+
+it('does not reserve native traffic light space or intercept window drag in the macOS web shell', () => {
+  const previous = navigator.userAgent;
+  vi.stubGlobal('__DS_WEBUI__', true);
+  Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', configurable: true });
+  try {
+    render(<StatusBar />);
+    expect(screen.getByTestId('wb-menubar')).not.toHaveAttribute('data-macos-chrome');
+    expect(screen.queryByTestId('wb-menubar-drag-region')).toBeNull();
+  } finally {
+    vi.unstubAllGlobals();
+    Object.defineProperty(navigator, 'userAgent', { value: previous, configurable: true });
+  }
+});

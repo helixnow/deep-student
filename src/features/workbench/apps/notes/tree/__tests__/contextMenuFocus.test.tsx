@@ -9,6 +9,8 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, options?: { defaultValue?: string; name?: string }) => {
       const catalog: Record<string, string> = {
+        'common:create': '新建',
+        'common:back': '返回',
         'workbench:notesWorkspace.tree.aria': '文件树',
         'workbench:notesWorkspace.tree.root': '资料库根目录',
         'workbench:notesWorkspace.tree.folder': '文件夹：{{name}}',
@@ -132,4 +134,45 @@ describe('NotesWorkspaceTree context menu focus restore', () => {
     expect(screen.queryByRole('menu')).toBeNull();
     expect(row).toHaveFocus();
   });
+});
+
+
+it('keeps file creation in a keyboard submenu, preserving disabled rows and the right-click target', async () => {
+  const create = vi.fn();
+  render(
+    <NotesWorkspaceTree
+      items={items}
+      expandedIds={['fld_a']}
+      selectedId="fld_a"
+      onToggleExpand={vi.fn()}
+      onSelect={vi.fn()}
+      onOpen={vi.fn()}
+      onMove={vi.fn()}
+      onRename={vi.fn()}
+      getMenuItems={(item) => [
+        { id: 'dstu.ui.menu:notes-tree:open', label: '打开', onSelect: vi.fn() },
+        { id: 'dstu.ui.menu:notes-tree:new-folder', label: '新建文件夹', disabled: true, onSelect: vi.fn() },
+        { id: 'dstu.ui.menu:notes-tree:new-note', label: '新建笔记', onSelect: () => create(item.id) },
+        { id: 'plugin:notes-tree:new-note', label: '插件动作', onSelect: vi.fn() },
+      ]}
+    />,
+  );
+  const row = screen.getByRole('treeitem', { name: '笔记：Alpha' });
+  fireEvent.contextMenu(row);
+  expect(screen.getByRole('menuitem', { name: '插件动作' })).toBeInTheDocument();
+  fireEvent.keyDown(screen.getByRole('menuitem', { name: '打开' }), { key: 'ArrowDown' });
+  const group = screen.getByRole('menuitem', { name: '新建' });
+  expect(group).toHaveFocus();
+  fireEvent.keyDown(group, { key: 'ArrowRight' });
+  await flushFrames();
+  expect(screen.getByRole('menuitem', { name: '新建文件夹' })).toBeDisabled();
+  const note = screen.getByRole('menuitem', { name: '新建笔记' });
+  expect(note).toHaveFocus();
+  fireEvent.keyDown(note, { key: 'ArrowLeft' });
+  expect(group).toHaveFocus();
+  fireEvent.keyDown(group, { key: 'Enter' });
+  fireEvent.pointerDown(screen.getByRole('menuitem', { name: '新建笔记' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: '新建笔记' }));
+  expect(create).toHaveBeenCalledExactlyOnceWith('note_1');
+  expect(screen.queryByRole('menu')).toBeNull();
 });

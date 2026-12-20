@@ -42,7 +42,9 @@ describe('secondary surface shell migration contract', () => {
     expect(chatPageSource).toContain('study-shell-page chat-v2 absolute inset-0 flex overflow-hidden');
     expect(chatPageSource).toContain('renderMainContent()');
     expect(chatPageSource).toContain('study-shell-panel h-full flex flex-col');
-    // 移动端全屏时工具栏隐藏（hidden/flex 由条件类切换），flex 不再写死在基类串里
-    expect(chatPageSource).toContain('study-shell-toolbar notes-tabbar-host items-center justify-between');
+    // 标题栏托管时铺满已有高度，独立工具栏才加内边距和底边。移动全屏由统一顶栏接管。
+    expect(chatPageSource).toContain('notes-tabbar-host items-center justify-between shrink-0');
+    expect(chatPageSource).toContain("host ? 'flex h-full w-full gap-1 pl-2' : 'study-shell-toolbar flex px-3 py-2 border-b'");
+    expect(chatPageSource).toContain('host ? createPortal(toolbar, host) : !options?.fullScreen && !hasPanelToolbar && toolbar');
   });
 });

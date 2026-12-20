@@ -80,9 +80,12 @@ vi.mock('@/features/settings/components/CloudStorageSection', () => ({
 vi.mock('@/features/settings/components/DevicePairingSection', () => ({
   DevicePairingSection: () => <div data-testid="device-pairing-stub" />,
 }));
-vi.mock('@/features/settings/components/data-governance/RecordConflictsPanel', () => ({
-  RecordConflictsPanel: () => <div id="record-conflicts-panel" data-testid="record-conflicts-panel" />,
-  default: () => <div id="record-conflicts-panel" data-testid="record-conflicts-panel" />,
+// 跳转、焦点和滚动由真实冲突面板处理，只隔离宿主数据。
+vi.mock('@/api/dataGovernance', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/api/dataGovernance')>(),
+  listRecordConflicts: vi.fn(async () => []),
+  countRecordConflicts: vi.fn(async () => ({ total_groups: 0, total_rows: 0, per_database: {} })),
+  listSyncSnapshotBatches: vi.fn(async () => []),
 }));
 vi.mock('@/features/settings/components/data-governance/SyncQuarantinePanel', () => ({
   SyncQuarantinePanel: () => <div data-testid="quarantine-stub" />,
@@ -296,7 +299,12 @@ describe('Unsaved Cloud Draft Guard & Anchored Sync Feedback in SyncTab', () => 
         useGlobalSyncStore.getState().requestJumpToConflicts();
       });
       render(<SyncTab {...props} />);
-      expect(scrollIntoViewMock).toHaveBeenCalled();
+      const panel = screen.getByTestId('record-conflicts-panel');
+      expect(panel).toHaveAttribute('id', 'record-conflicts-panel');
+      expect(panel).toHaveFocus();
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollIntoViewMock.mock.contexts[0]).toBe(panel);
+      expect(scrollIntoViewMock).toHaveBeenCalledWith(expect.objectContaining({ block: 'start' }));
       expect(useGlobalSyncStore.getState().conflictJumpRequestSeq).toBe(0);
     } finally {
       Element.prototype.scrollIntoView = origScroll;

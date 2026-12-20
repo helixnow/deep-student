@@ -16,7 +16,8 @@ import { applyClozeMarkup, extractClozeOrdinals, type TemplateRenderIssue } from
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import { formatAnchorShortLocator, parseSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { buildCardFaceCss, useCardFaceSurfaceColor, useDocumentDarkMode } from './utils/cardFaceStyles';
-import { cardHtmlNeedsKatex, renderCardFaceLatexHtml, renderCardTemplateMath } from './utils/cardFaceLatex';
+import { resolveClozeOrdinal } from './utils/cardHelpers';
+import { cardHtmlNeedsKatex, renderCardFaceLatexHtml, renderCardInlineHtml, renderCardTemplateMath } from './utils/cardFaceLatex';
 import { useKatexSandboxCss } from './utils/katexSandboxCss';
 import {
   CARD_FACE_HELPER_SCRIPT,
@@ -485,15 +486,22 @@ export function extractAccessibleCardText(html: string, fallback = ''): string {
       const doc = new DOMParser().parseFromString(html, 'text/html');
       doc
         .querySelectorAll(
-          'style, script, noscript, template, audio, video, .anki-sound-player, .anki-sound, .anki-sound-btn, .anki-sound-play, [aria-hidden="true"], .sr-only',
+          'style, script, noscript, template, audio, video, .anki-sound-player, .anki-sound, .anki-sound-btn, .anki-sound-play, [aria-hidden="true"], [hidden], .sr-only',
         )
+        .forEach((node) => node.remove());
+      // 玻璃和涂黑模板用隐藏节点保存所有空的答案，不能把原文读给正在答题的人。
+      doc.querySelectorAll<HTMLElement>('[style*="display" i]').forEach((node) => {
+        if (node.style.display === 'none') node.remove();
+      });
+      // DOMParser 不应用模板样式。正面折叠的脚注是答案，KaTeX 的 annotation 是重复的 TeX 源码。
+      doc.querySelectorAll('.fn-toggle:not(:checked) ~ .fn-area .fn-note, .katex annotation')
         .forEach((node) => node.remove());
       doc.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
       doc.querySelectorAll('p, div, li, tr, h1, h2, h3, h4, h5, h6, hr, blockquote').forEach((block) => {
         block.append('\n');
       });
-      const extracted = cleanText(doc.body?.textContent ?? '');
-      if (extracted) return extracted;
+      // 只有隐藏内容时也不能再从未过滤的 HTML 中回退取值。
+      return cleanText(doc.body?.textContent ?? '');
     } catch {
       // fall through to regex fallback
     }
@@ -510,25 +518,6 @@ export function extractAccessibleCardText(html: string, fallback = ''): string {
     );
 
   return stripFallback(html) || stripFallback(fallback);
-}
-
-/**
- * apkg 导入卡携带 AnkiCardOrd（0 起）：Cloze 笔记的第 N 张卡对应 c(N+1) 空位。
- * 仅对 Cloze 模板生效；本地生成卡无 ord（一卡多空全遮，属已知限制）。
- */
-function resolveClozeOrdinal(
-  card: AnkiCard,
-  template?: CustomAnkiTemplate | null,
-): number | null {
-  if (template && (template.note_type ?? '').trim().toLowerCase() !== 'cloze') return null;
-  const raw = card.extra_fields?.AnkiCardOrd ?? card.fields?.AnkiCardOrd;
-  const ord = typeof raw === 'string'
-    ? (/^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN)
-    : typeof raw === 'number'
-      ? raw
-      : Number.NaN;
-  if (!Number.isInteger(ord) || ord < 0) return null;
-  return ord + 1;
 }
 
 /** 卡面图片地址解析：优先用 read_anki_media 解析的 data URL，其次 data:/blob:/http(s)；仅非 anki_media 路径退回 asset protocol。 */
@@ -920,10 +909,10 @@ export const AnkiTemplateCardFace: React.FC<AnkiTemplateCardFaceProps> = ({
     return `m:${Array.from(media.keys()).sort().join(',')}:${mediaLoading ? '1' : '0'}`;
   }, [media, mediaLoading]);
 
-  // fallback 视图：\( \)、\[ \]、$、$$ 公式经 KaTeX 渲染；无公式时保持纯文本零成本
+  // 无模板时也保留与模板正文一致的行内格式。
   const latexHtml = useMemo(
-    () => (!occlusionSpec && plainText ? renderCardFaceLatexHtml(plainText) : null),
-    [occlusionSpec, plainText],
+    () => (!occlusionSpec && !previewHtml && plainText ? renderCardInlineHtml(plainText, renderCardFaceLatexHtml) : null),
+    [occlusionSpec, previewHtml, plainText],
   );
   const referencedInAnyFace = useMemo(() => {
     const refs = new Set<string>();

@@ -412,8 +412,8 @@
     "confirmDeleteBatch": "Confirm Delete Batch {{count}}",
     "confirmDeleteSingle": "Confirm Delete Single",
     "confirmReset": "Confirm Reset",
-    "confirmResetBatch": "Confirm Reset Batch {{count}}",
-    "confirmResetSingle": "Confirm Reset Single",
+    "confirmResetBatch": "Reset {{count}} questions to New? This clears their answers, accuracy and grading results here and on other devices when they sync. Notes, tags, review plans and topic mastery are kept.",
+    "confirmResetSingle": "Reset this question to New? This clears its answers, accuracy and grading results here and on other devices when they sync. Notes, tags, review plans and topic mastery are kept.",
     "favoriteUpdateFailed": "Favorite Update Failed",
     "favoriteUpdated": "Favorite Updated",
     "favorites": {
@@ -626,6 +626,7 @@
     "import_interrupted": "Import interrupted, {{count}} questions saved",
     "audit_imports": "Import history and reparse review",
     "resume_import": "Resume from where it stopped",
+    "resume_failure_title": "Couldn’t resume import",
     "resuming": "Resuming...",
     "filter_hint": "Unchecked questions won't be imported",
     "filter_delete_failed": "Failed to delete excluded questions",
@@ -813,8 +814,15 @@
     "flashcardFailed": "Could not convert to flashcard. Please try again.",
     "errorTagSaved": "Tagged error cause: {{reason}}",
     "errorTagCleared": "Cleared error cause tag",
+    "errorTagFailed": "Couldn’t save tag. Selection restored.",
     "toFlashcardAction": "To flashcard",
     "errorTagGroup": "Error cause",
+    "errorReasons": {
+      "concept": "Concept unclear",
+      "calculation": "Calculation error",
+      "detail": "Missed a detail",
+      "formula": "Wrong formula"
+    },
     "errorTagLabel": "Error cause: "
   },
   "agentDiff": {

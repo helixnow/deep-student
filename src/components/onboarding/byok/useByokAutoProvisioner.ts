@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ByokProbeError, probeByokEndpoint } from './endpointProber';
-import { detectByokProvider } from './keyDetector';
-import { provisionByokSlots } from './slotProvisioner';
+import { detectByokProvider, sanitizeRawApiKey } from './keyDetector';
+import { ByokProviderChangedError, provisionByokSlots } from './slotProvisioner';
 import type {
   ByokAutoProvisionSummary,
   ByokErrorInfo,
@@ -63,6 +63,7 @@ export function useByokAutoProvisioner(
 
   const abortRef = useRef<AbortController | null>(null);
   const pasteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const partial = useRef<{ vendorId: string; stage: 'vendor' | 'profiles' } | null>(null);
   const onProvisionedRef = useRef(onProvisioned);
   onProvisionedRef.current = onProvisioned;
 
@@ -158,6 +159,7 @@ export function useByokAutoProvisioner(
             })
           : detection;
 
+      if (activeDetection.sanitizedApiKey !== detection.sanitizedApiKey) partial.current = null;
       if (!activeDetection.sanitizedApiKey) {
         const emptyErr = formatProbeError(new ByokProbeError('empty_key', 'Empty key'));
         setError(emptyErr);
@@ -183,6 +185,12 @@ export function useByokAutoProvisioner(
         const slotResult = await provisionByokSlots(
           probeResult,
           activeDetection.sanitizedApiKey,
+          {
+            resumeVendorId: partial.current?.vendorId,
+            onSaved: (vendorId, stage) => {
+              if (!controller.signal.aborted) partial.current = { vendorId, stage };
+            },
+          },
         );
         if (controller.signal.aborted) return null;
 
@@ -210,45 +218,61 @@ export function useByokAutoProvisioner(
           latencyMs: probeResult.latencyMs,
         };
 
+        partial.current = null;
         setSummary(finalSummary);
         setState(vectorResult.status);
         onProvisionedRef.current?.(finalSummary);
         return finalSummary;
       } catch (err) {
         if (controller.signal.aborted) return null;
-        const formatted = formatProbeError(err);
+        if (err instanceof ByokProviderChangedError) {
+          partial.current = null;
+          setRawApiKeyState('');
+          setError({
+            code: 'probe_failed',
+            message: isZh
+              ? '已保存的服务商或密钥已变更，已停止配置。请确认账号后重新输入密钥连接。'
+              : 'The saved provider or key changed. Setup stopped. Check the account and re-enter your key to reconnect.',
+          });
+          setState('error');
+          return null;
+        }
+        const formatted: ByokErrorInfo = partial.current
+          ? {
+              code: 'probe_failed',
+              message: partial.current.stage === 'vendor'
+                ? isZh
+                  ? '服务商已保存，模型尚未配置。再次提交可继续配置该账号。'
+                  : 'Provider saved. Submit again to finish setting up models for this account.'
+                : isZh
+                  ? '模型已保存，配置尚未完成。再次提交可继续设置模型分配。'
+                  : 'Models saved. Submit again to finish configuring assignments.',
+            }
+          : formatProbeError(err);
         setError(formatted);
         setState('error');
         return null;
       }
     },
-    [clearPasteTimer, customBaseUrl, detection, fetcher, formatProbeError, selectedPresetId],
+    [clearPasteTimer, customBaseUrl, detection, fetcher, formatProbeError, isZh, selectedPresetId],
   );
 
   const setRawApiKey = useCallback(
     (nextKey: string) => {
       clearPasteTimer();
+      if (sanitizeRawApiKey(nextKey) !== detection.sanitizedApiKey) partial.current = null;
       abortRef.current?.abort();
       setSummary(null);
       setRawApiKeyState(nextKey);
       setError(null);
-      if (!nextKey.trim()) {
-        setSummary(null);
-        setState('idle');
-      } else {
-        setState('detecting');
-      }
+      setState(nextKey.trim() ? 'detecting' : 'idle');
     },
-    [clearPasteTimer],
+    [clearPasteTimer, detection.sanitizedApiKey],
   );
 
   const handlePasteApiKey = useCallback(
     (pastedText: string) => {
-      clearPasteTimer();
-      abortRef.current?.abort();
-      setSummary(null);
-      setRawApiKeyState(pastedText);
-      setError(null);
+      setRawApiKey(pastedText);
 
       const nextDetection = detectByokProvider({
         rawApiKey: pastedText,
@@ -261,8 +285,6 @@ export function useByokAutoProvisioner(
         return;
       }
 
-      setState('detecting');
-
       if (
         autoProbeOnPaste &&
         nextDetection.sanitizedApiKey.length >= 20 &&
@@ -274,12 +296,13 @@ export function useByokAutoProvisioner(
         }, debounceMs);
       }
     },
-    [autoProbeOnPaste, clearPasteTimer, customBaseUrl, debounceMs, selectedPresetId, submitProvision],
+    [autoProbeOnPaste, customBaseUrl, debounceMs, selectedPresetId, setRawApiKey, submitProvision],
   );
 
   const setCustomBaseUrl = useCallback(
     (nextUrl: string) => {
       clearPasteTimer();
+      if (nextUrl.trim() !== customBaseUrl.trim()) partial.current = null;
       abortRef.current?.abort();
       setSummary(null);
       setCustomBaseUrlState(nextUrl);
@@ -288,12 +311,13 @@ export function useByokAutoProvisioner(
         setState('detecting');
       }
     },
-    [clearPasteTimer, rawApiKey],
+    [clearPasteTimer, customBaseUrl, rawApiKey],
   );
 
   const setSelectedPresetId = useCallback(
     (presetId: ByokPresetId | null) => {
       clearPasteTimer();
+      if (presetId !== selectedPresetId) partial.current = null;
       abortRef.current?.abort();
       setSummary(null);
       setSelectedPresetIdState(presetId);
@@ -302,10 +326,11 @@ export function useByokAutoProvisioner(
         setState('detecting');
       }
     },
-    [clearPasteTimer, rawApiKey],
+    [clearPasteTimer, rawApiKey, selectedPresetId],
   );
 
   const reset = useCallback(() => {
+    partial.current = null;
     clearPasteTimer();
     abortRef.current?.abort();
     setRawApiKeyState('');

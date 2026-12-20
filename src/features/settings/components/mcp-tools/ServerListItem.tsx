@@ -222,10 +222,10 @@ export function ServerListItem({
                 ? 'opacity-100'
                 : showActions
                   ? 'opacity-100'
-                  : 'opacity-0 pointer-events-none [@media(pointer:coarse)]:opacity-100 [@media(pointer:coarse)]:pointer-events-auto',
+                  : 'opacity-0 pointer-events-none focus-within:opacity-100 focus-within:pointer-events-auto [@media(pointer:coarse)]:opacity-100 [@media(pointer:coarse)]:pointer-events-auto',
             )}
           >
-            {!(actionsWarm || isExpanded) ? (
+            {!(isBuiltin || actionsWarm || isExpanded) ? (
               <div className="hidden h-7 @[480px]:block" style={{ width: isBuiltin ? 28 : 124 }} aria-hidden="true" />
             ) : (
               <>

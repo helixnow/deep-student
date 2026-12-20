@@ -55,6 +55,10 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
   const { t } = useTranslation(['data']);
   const reasonText = useComponentReasonText();
   const affected = components.filter((component) => component.status !== 'healthy');
+  const startupUnavailable = affected.length > 0 && affected.every(
+    ({ component }) => component === 'startup_preflight' || component === 'maintenance_status',
+  );
+  const title = t(startupUnavailable ? 'data:recovery.startup_unavailable' : 'data:recovery.component_recovery_title');
   const healthy = components.filter((component) => component.status === 'healthy');
   const [retrying, setRetrying] = useState(false);
   const [retryStatus, setRetryStatus] = useState<string | null>(null);
@@ -76,6 +80,10 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
       return;
     }
     if (retrying) return;
+    if (startupUnavailable && isWebUi) {
+      window.location.reload();
+      return;
+    }
     setRetrying(true);
     setRetryError(null);
     setRetryStatus(null);
@@ -150,11 +158,11 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
               </div>
               <div>
                 <h1 className="text-xl font-semibold tracking-tight">
-                  {t('data:recovery.component_recovery_title')}
+                  {title}
                 </h1>
                 <p className="mt-2 text-sm leading-6 text-muted-foreground">
                   {/* RUST-FIX(RF-W09-recovery-description-by-outcome): Rust 版无论恢复做了什么都写“数据文件仍在原位置，没有被当作空数据覆盖” */}
-                  {t(DESCRIPTION_KEYS[describeComponentRecovery(affected)])}
+                  {t(startupUnavailable ? 'data:recovery.startup_unavailable_hint' : DESCRIPTION_KEYS[describeComponentRecovery(affected)])}
                 </p>
               </div>
             </div>
@@ -162,7 +170,7 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
 
           <Tabs value={tab} onValueChange={(value) => setTab(value as RecoveryTab)} className="mt-6">
             {/* RUST-FIX(RF-W09-recovery-shell-tab-roles): Rust 版两个标签是普通 button，没有 tablist/tab/aria-selected，读屏软件不知道哪个被选中（语义与方向键现由共享 Tabs 提供） */}
-            <TabsList aria-orientation="horizontal" aria-label={t('data:recovery.component_recovery_title')}>
+            <TabsList aria-orientation="horizontal" aria-label={title}>
               {RECOVERY_TABS.map((value) => (
                 <TabsTrigger key={value} value={value}>
                   {t(value === 'status' ? 'data:recovery.component_tab_status' : 'data:recovery.component_tab_next')}
@@ -178,17 +186,26 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
                     className="rounded-[var(--radius-shell-panel)] border border-warning/25 bg-[color:var(--surface-panel)] p-4"
                   >
                     <div className="flex items-start gap-3">
-                      <Database className="mt-0.5 shrink-0 text-warning" size={18} />
+                      {startupUnavailable ? <Warning className="mt-0.5 shrink-0 text-warning" size={18} /> : <Database className="mt-0.5 shrink-0 text-warning" size={18} />}
                       <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium text-foreground">{component.component}</span>
-                          <span className="rounded-full bg-warning/10 px-2 py-0.5 text-[11px] font-medium text-warning">
-                            {component.status}
-                          </span>
-                        </div>
-                        <p className="mt-1 break-words text-sm leading-6 text-muted-foreground">
-                          {reasonText(component.reason) ?? t('data:recovery.component_unknown_reason')}
-                        </p>
+                        {startupUnavailable ? (
+                          <details className="break-words text-sm text-muted-foreground">
+                            <summary className="cursor-pointer text-foreground">{t('data:recovery.startup_diagnostics')}</summary>
+                            <p className="mt-1 [overflow-wrap:anywhere]">{component.component} · {component.reason}</p>
+                          </details>
+                        ) : (
+                          <>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium text-foreground">{component.component}</span>
+                              <span className="rounded-full bg-warning/10 px-2 py-0.5 text-[11px] font-medium text-warning">
+                                {component.status}
+                              </span>
+                            </div>
+                            <p className="mt-1 break-words text-sm leading-6 text-muted-foreground">
+                              {reasonText(component.reason) ?? t('data:recovery.component_unknown_reason')}
+                            </p>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -214,7 +231,7 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
                       {t('data:recovery.component_next_title')}
                     </h2>
                     <p className="mt-1 text-sm leading-6 text-muted-foreground">
-                      {t('data:recovery.component_next_description')}
+                      {t(startupUnavailable ? 'data:recovery.startup_unavailable_next' : 'data:recovery.component_next_description')}
                     </p>
                     <div className="mt-4 flex flex-wrap gap-2">
                       <DsButton

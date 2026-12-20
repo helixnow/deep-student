@@ -187,6 +187,58 @@ describe('In-Place Checkpoint Engine (Git + Non-Git)', () => {
     expect(sha256File(indexPath)).toBe(indexHashBefore);
   });
 
+  it('isolates a workspace under an ignored parent without adding it to the enclosing Git repository', async () => {
+    const parent = await makeTempDir('dstu-ignored-parent-');
+    const engine = new CheckpointEngine({ storageDir: await makeTempDir('dstu-ignored-store-') });
+    const workspace = path.join(parent, 'tmp', 'learner notes');
+    await fsp.mkdir(workspace, { recursive: true });
+    runGit(parent, ['init']);
+    const rules = '/tmp/\n*.private\n';
+    await fsp.writeFile(path.join(parent, '.gitignore'), rules);
+    await fsp.writeFile(path.join(parent, 'course.md'), 'staged');
+    runGit(parent, ['add', '--', '.gitignore', 'course.md']);
+    await fsp.writeFile(path.join(parent, 'course.md'), 'unstaged');
+    const indexPath = path.join(parent, '.git/index');
+    const index = await fsp.readFile(indexPath);
+    const status = () => runGit(parent, ['--no-optional-locks', 'status', '--porcelain']);
+    const beforeStatus = status();
+
+    const input = { rootPath: workspace, chatSessionId: 'learner', agentId: 'custom:sample', turnSeq: 1 };
+    const empty = await engine.capture({ ...input, kind: 'before' });
+    expect(empty.backend).toBe('filesystem');
+    expect(empty.fileHashes).toEqual({});
+    await fsp.writeFile(path.join(workspace, 'card.md'), 'page 17');
+    const after = await engine.capture({ ...input, kind: 'after' });
+    const diff = await engine.diff(workspace, empty.ref, after.ref);
+    expect(diff.backend).toBe('filesystem');
+    expect(diff.files.map((f) => f.path)).toEqual(['card.md']);
+    expect(runGit(parent, ['for-each-ref', '--format=%(refname)'])).toBe('');
+    expect(await fsp.readFile(indexPath)).toEqual(index);
+    expect(await fsp.readFile(path.join(parent, '.gitignore'), 'utf8')).toBe(rules);
+    expect(status()).toBe(beforeStatus);
+  });
+
+  it('keeps Git checkpoints for normal subdirectories and independent repos inside ignored directories', async () => {
+    const parent = await makeTempDir('dstu-visible-parent-');
+    runGit(parent, ['init']);
+    await fsp.writeFile(path.join(parent, '.gitignore'), '/tmp/\n*.private\n');
+    const visible = path.join(parent, 'lessons');
+    await fsp.mkdir(visible);
+    await fsp.writeFile(path.join(visible, 'card.md'), 'page 17');
+    await fsp.writeFile(path.join(visible, 'account.private'), 'do not stage');
+    const input = { chatSessionId: 'learner', agentId: 'cli', kind: 'before' as const };
+    const subdir = await captureCheckpoint({ ...input, rootPath: visible });
+    expect(subdir.backend).toBe('git');
+    expect(Object.keys(subdir.fileHashes)).toEqual(['card.md']);
+    const nested = path.join(parent, 'tmp', 'own-repository');
+    await fsp.mkdir(nested, { recursive: true });
+    runGit(nested, ['init']);
+    await fsp.writeFile(path.join(nested, 'note.md'), 'independent');
+    const own = await captureCheckpoint({ ...input, rootPath: nested });
+    expect(own.backend).toBe('git');
+    expect(Object.keys(own.fileHashes)).toEqual(['note.md']);
+  });
+
   it('supports fresh git init repositories with unborn HEAD plus opt-in shadow worktrees', async () => {
     const repoDir = await makeTempDir('dstu-ckpt-unborn-');
     runGit(repoDir, ['init']);

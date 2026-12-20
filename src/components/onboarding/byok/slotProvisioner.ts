@@ -45,12 +45,17 @@ const DEFAULT_MODEL_ASSIGNMENTS: ModelAssignments = {
   translation_display_mode: null,
 };
 
+export class ByokProviderChangedError extends Error {}
+
 // ConfigAPI logs raw IPC errors, which may echo credential-bearing payloads.
 // The provisioner deliberately exposes only a stable credential-free failure.
-async function withConfigGuard<T>(operation: () => Promise<T>): Promise<T> {
+async function withConfigGuard<T>(operation: () => Promise<T>, resuming = false): Promise<T> {
   try {
     return await operation();
-  } catch {
+  } catch (error) {
+    if (resuming && error && typeof error === 'object' && 'error_type' in error && error.error_type === 'Conflict') {
+      throw new ByokProviderChangedError();
+    }
     throw new Error('BYOK configuration operation failed');
   }
 }
@@ -403,6 +408,10 @@ function dispatchConfigRefreshEvents(
 export async function provisionByokSlots(
   probeResult: ByokEndpointProbeResult,
   sanitizedApiKey: string,
+  progress?: {
+    resumeVendorId?: string;
+    onSaved: (vendorId: string, stage: 'vendor' | 'profiles') => void;
+  },
 ): Promise<SlotProvisionResult> {
   if (probeResult.chatModels.length === 0) throw new Error('No chat models available');
   const [existingVendorsRaw, existingProfilesRaw, existingAssignmentsRaw] = await Promise.all([
@@ -423,18 +432,30 @@ export async function provisionByokSlots(
       : {}),
   };
 
-  const { vendor, nextVendors } = resolveOrCreateVendor(
-    existingVendors,
-    probeResult.resolvedPreset,
-    probeResult.resolvedBaseUrl,
-    sanitizedApiKey,
-    probeResult.gatewayProtocolProbe,
-  );
-
-  // Backend `save_vendor_configs` securely persists builtin vendor API keys via encrypted secret storage.
-  await withConfigGuard(() =>
-    invoke('save_vendor_configs', { configs: nextVendors.map(serializeConfigForWire) }),
-  );
+  // A retry in the same form continues after the last durable write. The host
+  // masks credentials, so matching by API key would create a second account.
+  const saved = progress?.resumeVendorId
+    ? existingVendors.find(item => item.id === progress.resumeVendorId)
+    : undefined;
+  if (progress?.resumeVendorId && (!saved || saved.authMode === 'openai_codex_oauth' ||
+    normalizeBaseUrl(saved.baseUrl || '') !== normalizeBaseUrl(probeResult.resolvedBaseUrl))) {
+    throw new ByokProviderChangedError();
+  }
+  const { vendor, nextVendors } = saved
+    ? { vendor: saved, nextVendors: existingVendors }
+    : resolveOrCreateVendor(
+        existingVendors,
+        probeResult.resolvedPreset,
+        probeResult.resolvedBaseUrl,
+        sanitizedApiKey,
+        probeResult.gatewayProtocolProbe,
+      );
+  if (!saved) {
+    await withConfigGuard(() =>
+      invoke('save_vendor_configs', { configs: nextVendors.map(serializeConfigForWire) }),
+    );
+    progress?.onSaved(vendor.id, 'vendor');
+  }
 
   // Select winning models for the 8 Core Functional Slots
   const chatPool = probeResult.chatModels;
@@ -513,7 +534,11 @@ export async function provisionByokSlots(
   const embeddingProfile = ensureWinnerProfile(embeddingWinner, 'embedding');
   const rerankProfile = ensureWinnerProfile(rerankWinner, 'reranker');
 
-  await withConfigGuard(() => invoke('save_model_profiles', { profiles: nextProfiles }));
+  const condition = saved
+    ? { resumeVendor: { id: saved.id, baseUrl: saved.baseUrl, apiKey: sanitizedApiKey } }
+    : {};
+  await withConfigGuard(() => invoke('save_model_profiles', { profiles: nextProfiles, ...condition }), Boolean(saved));
+  progress?.onSaved(vendor.id, 'profiles');
 
   // Register OCR engine when a vision/OCR model was provisioned
   if (ocrProfile) {
@@ -696,7 +721,9 @@ export async function provisionByokSlots(
       slot.preservedExisting = true;
     }
   }
-  await withConfigGuard(() => invoke('save_model_assignments', { assignments: nextAssignments }));
+  await withConfigGuard(() =>
+    invoke('save_model_assignments', { assignments: nextAssignments, ...condition }), Boolean(saved),
+  );
 
   const assignedSlotCount = slots.filter((slot) => Boolean(slot.configId)).length;
   const distinctProfiles = Array.from(new Set(provisionedByModelKey.values()));

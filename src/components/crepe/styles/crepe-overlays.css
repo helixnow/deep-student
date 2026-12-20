@@ -291,6 +291,7 @@
     align-items: center;
   }
 
+  .crepe-block-menu [data-block-group],
   .crepe-block-menu button {
     min-height: 44px;
   }
@@ -388,6 +389,13 @@
   :where(.crepe-editor-wrapper .milkdown) [contenteditable='true'] .milkdown-image-block > .image-wrapper .operation,
   :where(.crepe-editor-wrapper .milkdown) [contenteditable='true'] .milkdown-image-block > .image-wrapper > .image-resize-handle {
     opacity: 1;
+  }
+
+  /* Align the expanded 44px caption target with the image corner so the
+     center of a 100px thumbnail still opens the preview on touch. */
+  :where(.crepe-editor-wrapper .milkdown) [contenteditable='true'] .milkdown-image-block > .image-wrapper .operation {
+    top: 6px;
+    right: 6px;
   }
 
   :where(.crepe-editor-wrapper .milkdown) [contenteditable='true'] .milkdown-image-block .operation > .operation-item {

@@ -4,7 +4,7 @@
  * - 周一为一周起点（与 mondayWeekStart / 后端重复规则一致）
  * - 今天描边、选中日 primary 填充、非本月日子淡化
  * - 月份切换：方向感知的水平滑动（tweenFast），reduced-motion 退化瞬时
- * - 键盘：格子为 button，Tab/Enter 原生可达；月份切换按钮带 aria-label
+ * - 键盘：Tab 进入一个日期，方向键按日或周移动，Enter 确认；月份切换按钮带 aria-label
  * - 项目内无现成日历组件（无 react-day-picker），此处用主题 token 自绘
  */
 
@@ -80,6 +80,39 @@ export const MiniCalendar: React.FC<{
     () => buildMonthGrid(viewYm.year, viewYm.month),
     [viewYm.year, viewYm.month],
   );
+
+  // 同一月份仅一个日期可 Tab 到达，跨月后将焦点交给新网格，不自动提交。
+  const [cursor, setCursor] = useState<string | null>(null);
+  const cursorRef = React.useRef<HTMLButtonElement>(null);
+  const pendingFocus = React.useRef(false);
+  const tabDate = [cursor, anchor, today].find(date => cells.some(cell => cell.inMonth && cell.date === date))
+    ?? cells.find(cell => cell.inMonth)?.date;
+  React.useLayoutEffect(() => {
+    if (!pendingFocus.current) return;
+    pendingFocus.current = false;
+    cursorRef.current?.focus();
+  }, [tabDate, cells]);
+
+  const moveDate = (event: React.KeyboardEvent, date: string) => {
+    const [year, month, day] = date.split('-').map(Number);
+    const current = new Date(year, month - 1, day);
+    const weekday = (current.getDay() + 6) % 7;
+    const moves: Record<string, number> = {
+      ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7, Home: -weekday, End: 6 - weekday,
+    };
+    const delta = moves[event.key];
+    if (typeof delta !== 'number') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!delta) return;
+    const target = addDays(current, delta);
+    pendingFocus.current = true;
+    setCursor(formatLocalDate(target));
+    if (target.getMonth() !== viewYm.month || target.getFullYear() !== viewYm.year) {
+      setDirection(Math.sign(delta));
+      setViewYm({ year: target.getFullYear(), month: target.getMonth() });
+    }
+  };
 
   // ARIA grid 要求 gridcell 必须位于 row 内：按整周切行
   const weeks = useMemo(() => {
@@ -192,12 +225,15 @@ export const MiniCalendar: React.FC<{
                       key={cell.date}
                       type="button"
                       role="gridcell"
+                      ref={cell.date === tabDate ? cursorRef : undefined}
+                      tabIndex={cell.date === tabDate ? 0 : -1}
+                      onKeyDown={(event) => moveDate(event, cell.date)}
                       aria-selected={isSelected}
                       aria-label={cell.date}
                       title={cell.date}
                       onClick={() => onSelect(cell.date)}
                       className={cn(
-                        'mx-auto flex h-9 w-9 items-center justify-center rounded-full text-xs tabular-nums sm:h-[1.625rem] sm:w-[1.625rem] [@media(pointer:coarse)]:h-9 [@media(pointer:coarse)]:w-9',
+                        'mx-auto flex h-9 w-9 max-w-full items-center justify-center rounded-full text-xs tabular-nums sm:h-[1.625rem] sm:w-[1.625rem] [@media(pointer:coarse)]:h-9 [@media(pointer:coarse)]:w-9',
                         'transition-colors duration-150 motion-reduce:transition-none',
                         'focus:outline-none focus-visible:ring-2 focus-visible:ring-[color:hsl(var(--primary))]',
                         isSelected

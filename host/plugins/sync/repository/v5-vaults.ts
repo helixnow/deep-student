@@ -5,6 +5,7 @@ import type { ChangeOperation, EngineChange } from '../src/change-payload.ts';
 import { serializeSyncChange } from '../src/change-payload.ts';
 import { compareLwwTimestamps, timestampValueToLwwString } from '../src/lww.ts';
 import { blockedByOpaqueLegacyDelete } from './deletion-metadata.ts';
+import { getDefaultNoteHistory } from './apply-shared.ts';
 import { discardUnknownFieldsThrough, readUnknownFieldsForRoundTrip, vaultUnknownFieldsWithVersion, type UnknownFieldVersion, type VersionedUnknownField } from './unknown-fields.ts';
 import { buildPrimaryKeyPredicate, ensureTableAllowedAndExists, getSafe, jsonValueToSqlParam, parseRecordKeyValues, primaryKeyColumns, quoteIdentifier, rowToJson, selectWithTypes, tableColumnNames, tableExists, v5CompositeRecordId } from './sqlite-values.ts';
 
@@ -178,6 +179,20 @@ export function restoreReviewPlanRevision(db: SqlExecutor, id: string, revision:
 function compareVersion(a: UnknownFieldVersion, b: UnknownFieldVersion): number {
   return compareLwwTimestamps(a.hlc, a.dev, '', b.hlc, b.dev, '');
 }
+/** A deletion and a later field edit can each be valid while the surviving
+ * subset lacks a required foreign key. Never recover that field from a
+ * stale value below the deletion floor. */
+export class IncompleteV5DeleteConflict extends Error {
+  readonly local: DbJson;
+  constructor(local: DbJson) {
+    super('删除与编辑并发，保留的字段不足以构成完整记录');
+    this.local = local;
+  }
+}
+type ColumnDefault = { name: string; notnull: number; dflt_value: string | null };
+const requiredWithoutDefault = (column: ColumnDefault) =>
+  Boolean(column.notnull) && (column.dflt_value == null || column.dflt_value.trim().toUpperCase() === 'NULL');
+
 /** A savepoint also works inside the caller's entity-closure transaction. */
 export function applyRowWithColumnLifecycle(db: SqlExecutor, table: string, recordId: string,
   op: ChangeOperation | EngineChange, incomingCols: Record<string, DbJson>, incomingColVersions: ColVersions,
@@ -198,6 +213,8 @@ export function applyRowWithColumnLifecycle(db: SqlExecutor, table: string, reco
 function applyLifecycle(db: SqlExecutor, table: string, id: string, op: ChangeOperation | EngineChange,
   incoming: Record<string, DbJson>, incomingVersions: ColVersions, deleteHlc?: string | UnknownFieldVersion): boolean {
   const operation = typeof op === 'string' ? op : op.operation;
+  // Pruning note history is local. A peer may have retained or pinned this version.
+  if (table === 'note_document_revisions' && operation === 'Delete') return false;
   const pk = primaryKeyColumns(db, table);
   id = v5CompositeRecordId(table, id, pk, typeof op === 'string' ? incoming : op.data);
   if (operation !== 'Delete' && typeof op !== 'string' && blockedByOpaqueLegacyDelete(db, table, id, op.changed_at)) {
@@ -237,8 +254,9 @@ function applyLifecycle(db: SqlExecutor, table: string, id: string, op: ChangeOp
       changed = db.run(`DELETE FROM ${ident} WHERE ${predicate}`, keys).changes > 0;
     } else if (local) {
       // Defaults come from SQLite's schema expression, never from incoming data.
-      const info = db.all<{ name: string; dflt_value: string | null }>(`PRAGMA table_info(${ident})`);
+      const info = db.all<ColumnDefault>(`PRAGMA table_info(${ident})`);
       const stale = info.filter(col => !pk.includes(col.name) && (!versions[col.name] || compareVersion(versions[col.name]!, floor!) <= 0));
+      if (stale.some(requiredWithoutDefault)) throw new IncompleteV5DeleteConflict(local);
       if (stale.length) changed = db.run(`UPDATE ${ident} SET ${stale.map(col => `${quoteIdentifier(col.name)}=${col.dflt_value ?? 'NULL'}`).join(',')} WHERE ${predicate}`, keys).changes > 0;
     }
     for (const [col, version] of Object.entries(versions)) if (compareVersion(version, floor) <= 0) delete versions[col];
@@ -256,7 +274,17 @@ function applyLifecycle(db: SqlExecutor, table: string, id: string, op: ChangeOp
       versions[col] = { ...version };
     }
     const names = Object.keys(winners);
-    if (names.length) {
+    if (table === 'note_document_revisions') {
+      // The note owner validates immutable snapshots, merges pins by union
+      // and assigns seq/edit_bucket locally. Keep future columns in the V5
+      // vault, outside the SQL payload passed to the current owner.
+      const history = getDefaultNoteHistory();
+      if (!history?.applyRevision) throw new Error('note history service unavailable (L10 note_format_repo)');
+      const revision = { ...local };
+      for (const [col, value] of Object.entries(incoming)) if (columns.includes(col)) revision[col] = value;
+      history.applyRevision(db, id, revision);
+      changed = !local || (!local.pinned && Boolean(revision.pinned));
+    } else if (names.length) {
       const params = names.map(col => {
         const param = jsonValueToSqlParam(winners[col]!);
         if (param === undefined) throw new TypeError(`列无法转换到 SQLite: ${col}`);
@@ -270,6 +298,10 @@ function applyLifecycle(db: SqlExecutor, table: string, id: string, op: ChangeOp
         }
       } else {
         const insertCols = [...pk, ...names];
+        if (floor && db.all<ColumnDefault>(`PRAGMA table_info(${ident})`)
+          .some(col => requiredWithoutDefault(col) && !insertCols.includes(col.name) && Object.hasOwn(incoming, col.name))) {
+          throw new IncompleteV5DeleteConflict(null);
+        }
         changed = db.run(`INSERT INTO ${ident} (${insertCols.map(quoteIdentifier).join(',')}) VALUES(${insertCols.map((_, i) => `?${i + 1}`).join(',')})`, [...keys, ...params]).changes > 0;
       }
     }

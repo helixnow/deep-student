@@ -29,7 +29,13 @@ describe('actual boot entry behavior before/after UI kernel wiring', () => {
       const providers: UiKernel[] = [];
       const file = path.resolve(`src/ui-plugins/testing/__golden__/boot/${name}.json`);
       const actual = await observeBoot(input, (kernel) => kernels.push(kernel), (kernel) => providers.push(kernel));
-      expect(actual).toEqual(JSON.parse(fs.readFileSync(file, 'utf8')));
+      const expected = JSON.parse(fs.readFileSync(file, 'utf8'));
+      // Startup recovery now imports getErrorMessage before platform initialization.
+      // Keep the legacy recorder's frozen traces intact and compare every boot step.
+      const platformIndex = expected.trace.findIndex(([kind, id]: unknown[]) => kind === 'import' && id === './utils/platform');
+      expect(platformIndex).toBeGreaterThanOrEqual(0);
+      expected.trace.splice(platformIndex, 0, ['import', './utils/errorUtils', false]);
+      expect(actual).toEqual(expected);
       const expectedKernel = !['recovery', 'blocked', 'preflight-desktop-error', 'debug-conflict', 'debug-preflight', 'debug-migration', 'pomodoro', 'assistant'].includes(name);
       expect(kernels).toHaveLength(expectedKernel ? 1 : 0);
       expect(providers).toEqual(kernels);

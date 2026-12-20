@@ -86,7 +86,7 @@
     },
     {
       "name": "DataImportExport",
-      "module": "src/components/DataImportExport",
+      "module": "src/app/components/dashboard/DataImportExport",
       "export": "DataImportExport"
     },
     {

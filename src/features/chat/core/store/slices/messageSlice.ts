@@ -1,3 +1,4 @@
+import type { ContextRef } from '../../../context/types';
 import i18n from 'i18next';
 import type { AttachmentMeta, MessageMeta } from '../../types/message';
 import type { BlockStatus, BlockType } from '../../types/block';
@@ -8,7 +9,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { modeRegistry } from '../../../registry';
 import { batchUpdate, updateSingleBlock } from '../immerHelpers';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
-import { revokeAttachmentBlobUrls } from '../attachmentBlobUtils';
+import { consumeSubmittedContext, revokeAttachmentBlobUrls } from '../attachmentBlobUtils';
 import { isStoreSubagentSession } from '../../subagentSession';
 import {
   IS_VITEST,
@@ -36,25 +37,59 @@ export function createMessageSlice(
     sendMessage: async (
       content: string,
       attachments?: AttachmentMeta[],
+      queuedRefs?: ContextRef[],
     ): Promise<void> => {
       if (isStoreSubagentSession(getState())) {
         console.warn('[ChatStore] sendMessage blocked for read-only subagent session');
         return;
       }
-      const sendCallback = (getState() as ChatStoreState & ChatStore & {
-        _sendCallback?: ((
-          content: string,
-          attachments: AttachmentMeta[] | undefined,
-          userMessageId: string,
-          assistantMessageId: string,
-        ) => Promise<void>) | null;
-      })._sendCallback;
+      const submitted = getState();
+      const sendCallback = submitted._sendCallback;
 
       const userMessageId = generateId('msg');
       const assistantMessageId = generateId('msg');
 
-      if (sendCallback) {
-        await sendCallback(content, attachments, userMessageId, assistantMessageId);
+      if (sendCallback && attachments && !queuedRefs) {
+        // An explicit composer submission owns its context as soon as the editor
+        // clears. Use the same recovery slot and local commit as a dequeued turn.
+        if (submitted.preparingQueuedMessage) throw new Error(i18n.t('chatV2:inputBar.sendGuard.notReady'));
+        const refs = submitted.pendingContextRefs;
+        const preparing = {
+          id: generateId('q'), content, attachments, createdAt: Date.now(), status: 'draft' as const,
+          contextRefs: refs.filter(ref => !ref.isSticky && !ref.autoLoaded),
+        };
+        const remaining = submitted.attachments.filter(file => !attachments.includes(file));
+        const sticky = refs.filter(ref => ref.isSticky);
+        set({
+          preparingQueuedMessage: preparing,
+          attachments: remaining,
+          pendingContextRefs: sticky,
+          pendingContextRefsDirty: submitted.pendingContextRefsDirty || refs.length !== sticky.length,
+        });
+        try {
+          await sendCallback(content, attachments, userMessageId, assistantMessageId, refs);
+        } catch (error) {
+          const current = getState();
+          if (current.preparingQueuedMessage === preparing) {
+            // The composer restores the original text or keeps a separate manual
+            // draft when the user has already started a different message.
+            const untouched = current.inputValue === submitted.inputValue &&
+              current.attachments === remaining && current.pendingContextRefs === sticky;
+            set({
+              preparingQueuedMessage: null,
+              ...(untouched && {
+                attachments: submitted.attachments, pendingContextRefs: refs, pendingContextRefsDirty: true,
+              }),
+            });
+          } else {
+            revokeAttachmentBlobUrls(attachments);
+          }
+          throw error;
+        }
+        if (getState().preparingQueuedMessage === preparing) set({ preparingQueuedMessage: null });
+        revokeAttachmentBlobUrls(attachments);
+      } else if (sendCallback) {
+        await sendCallback(content, attachments, userMessageId, assistantMessageId, queuedRefs);
       } else {
         if (!IS_VITEST) {
           console.warn(
@@ -67,6 +102,7 @@ export function createMessageSlice(
           attachments,
           userMessageId,
           assistantMessageId,
+          queuedRefs,
         );
       }
     },
@@ -252,6 +288,8 @@ export function createMessageSlice(
       attachments: AttachmentMeta[] | undefined,
       userMessageId: string,
       assistantMessageId: string,
+      turnRefs?: ContextRef[],
+      submittedDraft?: Pick<ChatStore, 'inputValue' | 'attachments' | 'pendingContextRefs'>,
     ): Promise<void> => {
       const state = getState();
       if (isStoreSubagentSession(state)) {
@@ -275,9 +313,13 @@ export function createMessageSlice(
         throw prepError;
       }
 
-      const userContextSnapshot = state.pendingContextRefs.length > 0
+      // A queued turn carries its own refs and never consumes the composer.
+      // Synchronous callers without an adapter submit the current draft.
+      const draft = submittedDraft ?? (turnRefs ? undefined : state);
+      const userRefs = turnRefs ?? state.pendingContextRefs;
+      const userContextSnapshot = userRefs.length > 0
         ? {
-            userRefs: state.pendingContextRefs.map((ref) => ({
+            userRefs: userRefs.map((ref) => ({
               resourceId: ref.resourceId,
               hash: ref.hash,
               typeId: ref.typeId,
@@ -293,7 +335,7 @@ export function createMessageSlice(
         role: 'user' as const,
         blockIds: [] as string[],
         timestamp: Date.now(),
-        attachments: attachments ?? state.attachments,
+        attachments: attachments ?? draft?.attachments ?? [],
         _meta: userContextSnapshot ? { contextSnapshot: userContextSnapshot } : undefined,
       };
 
@@ -321,7 +363,7 @@ export function createMessageSlice(
       };
       userMessage.blockIds = [userBlockId];
 
-      revokeAttachmentBlobUrls(state.attachments);
+      const remainingContext = draft && consumeSubmittedContext(getState(), draft);
 
       set((s) => ({
         sessionStatus: 'streaming',
@@ -331,11 +373,13 @@ export function createMessageSlice(
         messageOrder: [...s.messageOrder, userMessageId, assistantMessageId],
         blocks: new Map(s.blocks).set(userBlockId, userBlock),
         currentStreamingMessageId: assistantMessageId,
-        inputValue: '',
-        inputValueDirty: false,
-        attachments: [],
-        pendingContextRefs: s.pendingContextRefs.filter((ref) => ref.isSticky === true),
-        pendingContextRefsDirty: false,
+        // The queued send owns its attachment array, including an empty one.
+        // Remove its recovery copy atomically with this exact local turn.
+        ...(!draft && s.preparingQueuedMessage?.attachments === attachments && { preparingQueuedMessage: null }),
+        ...(draft && {
+          ...(s.inputValue === draft.inputValue && { inputValue: '', inputValueDirty: false }),
+          ...remainingContext,
+        }),
       }));
 
       if (!IS_VITEST) {

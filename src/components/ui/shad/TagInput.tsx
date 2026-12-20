@@ -6,6 +6,8 @@ import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { splitTagDraft } from '@/utils/tagDraft';
 
 export interface TagInputProps {
+  id?: string;
+  'aria-describedby'?: string;
   value: string[];
   onChange: (next: string[]) => void;
   placeholder?: string;
@@ -16,7 +18,7 @@ function normalizeToken(token: string) {
   return token.trim().replace(/\s+/g, ' ');
 }
 
-const TagInput: React.FC<TagInputProps> = ({ value, onChange, placeholder, disabled }) => {
+const TagInput: React.FC<TagInputProps> = ({ value, onChange, placeholder, disabled, id, 'aria-describedby': description }) => {
   const { t: translate } = useTranslation(['common']);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -108,6 +110,8 @@ const TagInput: React.FC<TagInputProps> = ({ value, onChange, placeholder, disab
         {chips}
         <Input
           ref={inputRef}
+          id={id}
+          aria-describedby={description}
           value={draft}
           onChange={(e) => {
             // 组字期间不切分：改写受控值会打断输入法，留给 compositionend 处理

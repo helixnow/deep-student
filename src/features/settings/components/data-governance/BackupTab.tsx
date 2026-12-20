@@ -43,11 +43,14 @@ import { Label } from '@/components/ui/shad/Label';
 import { Switch } from '@/components/ui/shad/Switch';
 import { settingsQuietTableRowClassName } from '../SettingsCommon';
 import { GroupTitle } from '../settingsTabPrimitives';
+import { MobileIsolatedFiles } from './MobileIsolatedFiles';
 import { localizeCloudStorageError, notifyErrorDeduped } from './localizeCloudError';
 import {
   BackupImportDialog,
   buildSnapshotAriaLabelMap,
   isPreRestoreSafetySnapshot,
+  isRestorableBackup,
+  type BackupVerificationStatus,
   type BackupImportOutcome,
 } from './BackupImportDialog';
 import type {
@@ -65,15 +68,12 @@ import {
 } from '@/types/dataGovernance';
 import type { BackupJobEvent, ResumableJob, BackupConfig } from '@/api/dataGovernance';
 import { getBackupConfig, setBackupConfig } from '@/api/dataGovernance';
+import { AutoBackupStatusLine } from './AutoBackupStatusLine';
 import { Input } from '@/components/ui/shad/Input';
 
 export type BackupJobOperation = 'backup' | 'tiered_backup' | 'zip_export' | 'zip_import' | 'restore';
 
-const isRestorableBackup = (backup: BackupInfoResponse): boolean =>
-  backup.restorable ?? backup.backup_type === 'full';
-
-/** 备份验证状态 */
-export type BackupVerificationStatus = 'verified' | 'unverified' | 'failed' | 'verifying';
+export type { BackupVerificationStatus } from './BackupImportDialog';
 
 export type { BackupImportOutcome };
 
@@ -81,6 +81,7 @@ export interface BackupTabProps {
   backups: BackupInfoResponse[];
   loading: boolean;
   onCreateLocalBackup?: () => void;
+  onAutomaticSnapshot?: () => void;
   onCreateBackup?: () => void;
   onBackupAndExportZip: (options: {
     compressionLevel: number;
@@ -408,6 +409,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   backups,
   loading,
   onCreateLocalBackup,
+  onAutomaticSnapshot,
   onCreateBackup,
   onBackupAndExportZip,
   onDeleteBackup,
@@ -443,6 +445,12 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   const [configLoading, setConfigLoading] = useState(false);
   const [configSaving, setConfigSaving] = useState(false);
   const [configLoadError, setConfigLoadError] = useState<string | null>(null);
+  const savedConfig = useRef<BackupConfig | null>(null);
+  const [failedConfig, setFailedConfig] = useState<BackupConfig | null>(null);
+  const retentionId = React.useId();
+  const [retentionDraft, setRetentionDraft] = useState<string | null>(null);
+  const [retentionInvalid, setRetentionInvalid] = useState(false);
+  const [confirmRetention, setConfirmRetention] = useState<number | null>(null);
   const configLoadAttemptedRef = useRef(false);
 
   // 加载备份配置
@@ -453,6 +461,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
     setConfigLoadError(null);
     try {
       const config = await getBackupConfig();
+      savedConfig.current = config;
       setBackupConfigState(config);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
@@ -479,16 +488,18 @@ export const BackupTab: React.FC<BackupTabProps> = ({
     setConfigSaving(true);
     try {
       await setBackupConfig(config);
+      savedConfig.current = config;
+      setFailedConfig(null);
       setBackupConfigState(config);
       showGlobalNotification(
         'success',
         t('data:governance.backup_config_saved')
       );
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
+    } catch {
+      setBackupConfigState(savedConfig.current);
+      setFailedConfig(config);
       showGlobalNotification(
         'error',
-        message,
         t('data:governance.backup_config_save_failed')
       );
     } finally {
@@ -496,33 +507,63 @@ export const BackupTab: React.FC<BackupTabProps> = ({
     }
   }, [t]);
 
-  // 防抖保存定时器：避免每次字段变更都立即落库+通知
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingConfigRef = useRef<BackupConfig | null>(null);
+  const flushConfigRef = useRef<BackupConfig | null>(null);
 
   // 更新并保存单个配置字段（带 500ms 防抖）
   const updateConfigField = useCallback(<K extends keyof BackupConfig>(
     key: K,
     value: BackupConfig[K]
   ) => {
-    if (!backupConfig) return;
-    const newConfig = { ...backupConfig, [key]: value };
+    if (!backupConfig || configSaving) return;
+    setFailedConfig(null);
+    const newConfig = { ...(pendingConfigRef.current ?? backupConfig), [key]: value };
     setBackupConfigState(newConfig);
     pendingConfigRef.current = newConfig;
+    flushConfigRef.current = newConfig;
+  }, [backupConfig, configSaving]);
 
-    // 清除之前的定时器
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
+  // 编辑保留数时重新计时，避免开关先保存旧上限并抢走焦点。
+  // 只有提高已有上限可以自动合并。清空、缩减和未输入完整的数字仍等用户提交。
+  React.useLayoutEffect(() => {
+    // 缩放可能直接卸载输入框而不触发 blur。离页保存与定时保存共用已校验的值，
+    // 草稿被撤销、清空、缩减或非法时只保留显式提交的配置。
+    flushConfigRef.current = pendingConfigRef.current;
+    if (!backupConfig || configSaving) return;
+    let pending = pendingConfigRef.current;
+    if (retentionDraft !== null) {
+      const count = Number(retentionDraft);
+      const limit = backupConfig.maxBackupCount;
+      if (retentionInvalid || !Number.isInteger(count) || limit === null || count < limit) return;
+      if (count > limit) pending = { ...backupConfig, maxBackupCount: count };
     }
-
-    // 500ms 后落库
-    saveTimerRef.current = setTimeout(() => {
-      if (pendingConfigRef.current) {
-        saveBackupConfig(pendingConfigRef.current);
-        pendingConfigRef.current = null;
-      }
+    if (!pending) return;
+    const config = pending;
+    flushConfigRef.current = config;
+    const timer = setTimeout(() => {
+      pendingConfigRef.current = null;
+      flushConfigRef.current = null;
+      setRetentionDraft(null);
+      setBackupConfigState(config);
+      void saveBackupConfig(config);
     }, 500);
-  }, [backupConfig, saveBackupConfig]);
+    return () => clearTimeout(timer);
+  }, [backupConfig, configSaving, retentionDraft, retentionInvalid, saveBackupConfig]);
+
+  // 编辑中的 1、1e 不能触发定时清理。只有明确留空才表示取消上限。
+  const commitRetention = (input: HTMLInputElement) => {
+    if (!backupConfig || retentionDraft === null) return;
+    const next = input.value === '' ? null : input.valueAsNumber;
+    const invalid = !input.validity.valid || (next !== null && !Number.isInteger(next));
+    setRetentionInvalid(invalid);
+    setRetentionDraft(null);
+    if (invalid || next === backupConfig.maxBackupCount || configSaving) return;
+    if (next !== null && (backupConfig.maxBackupCount === null || next < backupConfig.maxBackupCount)) {
+      setConfirmRetention(next);
+      return;
+    }
+    updateConfigField('maxBackupCount', next);
+  };
 
   // 保持 saveBackupConfig 最新引用，供卸载 cleanup 使用
   const saveConfigRef = useRef(saveBackupConfig);
@@ -531,16 +572,12 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   // 组件卸载时立即保存未落库的配置（空依赖，仅在真正卸载时执行）
   useEffect(() => {
     return () => {
-      if (saveTimerRef.current) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      if (pendingConfigRef.current) {
-        saveConfigRef.current(pendingConfigRef.current);
-        pendingConfigRef.current = null;
-      }
+      const config = flushConfigRef.current;
+      if (!config) return;
+      flushConfigRef.current = null;
+      pendingConfigRef.current = null;
+      void saveConfigRef.current(config);
     };
-
   }, []);
 
   /** 备份层级选项 */
@@ -574,17 +611,16 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   // 使默认分层导出覆盖 vfs_blobs（文件库原始文件）等重要资产目录；用户仍可自由增减。
   const [selectedTiers, setSelectedTiers] = useState<BackupTier[]>(['core', 'important']);
   const [includeAssets, setIncludeAssets] = useState(true);
-  const [selectedAssetTypes, setSelectedAssetTypes] = useState<AssetType[]>([]);
+  const [selectedAssetTypes, setSelectedAssetTypes] = useState<AssetType[]>(() => ASSET_TYPES.map(a => a.value));
   const [compressionLevel, setCompressionLevel] = useState(6);
   const [isActionRunning, setIsActionRunning] = useState(false);
-  // 备份密码（可选）：非空时密封凭据等敏感材料，使全保真包可整槽恢复。
-  // 外层业务归档仍为明文，用户可见文案必须明确这一边界。
+  // 密码会影响 ZIP 中的敏感项，能否整槽恢复以宿主结果为准。
   const [encryptionPassword, setEncryptionPassword] = useState('');
   const [showImportPasswordDialog, setShowImportPasswordDialog] = useState(false);
   const [resumeImportJobId, setResumeImportJobId] = useState<string | null>(null);
   const snapshotAriaLabels = useMemo(
-    () => buildSnapshotAriaLabelMap(backups),
-    [backups]
+    () => buildSnapshotAriaLabelMap(backups, t('data:governance.imported_copy')),
+    [backups, t]
   );
 
   /** 与后端 MIN_ENCRYPTION_PASSWORD_CHARS / `chars().count()` 对齐（按 Unicode 标量，不是 UTF-16）。 */
@@ -651,12 +687,15 @@ export const BackupTab: React.FC<BackupTabProps> = ({
     );
   };
 
-  // vfs_blobs（文件库原始文件）只由 important 层的资产目录提供（见后端 BackupTier::asset_directories）：
-  // 必须勾选 important 层并开启“包含资产文件”，且资产类型过滤为空（=全部）或显式包含 vfs_blobs。
-  const tieredSelectionCoversVfsBlobs =
-    includeAssets &&
-    selectedTiers.includes('important') &&
-    (selectedAssetTypes.length === 0 || selectedAssetTypes.includes('vfs_blobs'));
+  // Empty assetTypes means all on the host. Never send that sentinel for a deselected list.
+  const hasSelectedAssets = includeAssets && selectedAssetTypes.length > 0;
+  const tieredSelectionCoversVfsBlobs = hasSelectedAssets && selectedAssetTypes.includes('vfs_blobs');
+  const databaseGroups: [BackupTier, string][] = [
+    ['core', 'chat_v2, vfs, mistakes'],
+    ['important', 'llm_usage'],
+  ];
+  const selectedDatabases = databaseGroups.filter(([tier]) => selectedTiers.includes(tier));
+  const omittedDatabases = databaseGroups.filter(([tier]) => !selectedTiers.includes(tier));
 
   const handleBackupAndExport = () => {
     if (useTieredBackup && selectedTiers.length === 0) {
@@ -675,8 +714,9 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       addToBackupList,
       useTiered: useTieredBackup,
       tiers: useTieredBackup ? selectedTiers : undefined,
-      includeAssets: useTieredBackup ? includeAssets : true,
-      assetTypes: useTieredBackup && selectedAssetTypes.length > 0 ? selectedAssetTypes : undefined,
+      includeAssets: useTieredBackup ? hasSelectedAssets : true,
+      assetTypes: useTieredBackup && hasSelectedAssets && selectedAssetTypes.length < ASSET_TYPES.length
+        ? selectedAssetTypes : undefined,
       encryptionPassword: encryptionPassword || undefined,
       ...(!encryptionPassword && !excludeTrash ? { excludeTrash: false } : {}),
     });
@@ -691,8 +731,28 @@ export const BackupTab: React.FC<BackupTabProps> = ({
     onResumeJob?.(job.job_id);
   };
 
+  // A cached success predates the current on-disk list. Missing files win
+  // until the backing files have been repaired and rechecked.
+  const verificationOf = (backup: BackupInfoResponse) =>
+    backup.recovery_kind === 'damaged' ? 'failed' : verificationStatusMap?.[backup.path];
+  const verificationBlocksRestore = (backup: BackupInfoResponse) => {
+    const status = verificationOf(backup);
+    return backup.anki_media_missing === true || status === 'failed' || status === 'verifying';
+  };
+  const restoreHint = (backup: BackupInfoResponse) => {
+    if (backup.anki_media_missing) return t('data:governance.anki_media_missing');
+    if (backup.backup_type === 'incremental') return t('data:governance.restore_incremental_not_supported');
+    if (backup.recovery_kind === 'damaged') return t('data:governance.damaged_backup_notice');
+    if (verificationOf(backup) === 'failed') return t('data:governance.failed_backup_notice');
+    if (verificationOf(backup) === 'verifying') return t('data:governance.verification_verifying');
+    return isRestorableBackup(backup)
+      ? t('data:governance.restore')
+      : t('data:governance.partial_archive_not_restorable');
+  };
+
   // 恢复入口的前置校验：桌面表格行与移动卡片共用
   const handleRestoreClick = (backup: BackupInfoResponse) => {
+    if (verificationBlocksRestore(backup)) return;
     if (backup.backup_type === 'incremental') {
       showGlobalNotification(
         'warning',
@@ -714,10 +774,18 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   // 备份类型徽标：桌面表格与移动卡片共用（仅展示层）
   const renderBackupTypeBadge = (backup: BackupInfoResponse) => {
     const preRestoreSafety = isPreRestoreSafetySnapshot(backup);
+    if (backup.recovery_kind === 'damaged') {
+      return (
+        <Badge variant="destructive" className="rounded-sm font-normal whitespace-nowrap">
+          {t('data:governance.backup_damaged')}
+        </Badge>
+      );
+    }
+    const automatic = backup.path.endsWith('_auto');
     return (
       <Badge
         variant={
-          preRestoreSafety
+          preRestoreSafety || !isRestorableBackup(backup)
             ? 'secondary'
             : backup.backup_type === 'full'
               ? 'default'
@@ -732,12 +800,16 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             : undefined
         }
       >
-        {preRestoreSafety
+        {preRestoreSafety && !isRestorableBackup(backup)
+          ? t('data:governance.backup_type_pre_restore_partial')
+          : preRestoreSafety
           ? t('data:governance.backup_type_pre_restore', {
               defaultValue: '[Pre-restore safety snapshot]',
             })
           : backup.recovery_kind === 'partial_archive'
             ? t('data:governance.partial_archive', { defaultValue: 'Partial archive' })
+            : automatic && isRestorableBackup(backup)
+              ? t('data:governance.backup_type_automatic')
             : backup.backup_type === 'full'
               ? t('data:governance.full')
               : backup.backup_type === 'incremental'
@@ -751,7 +823,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
 
   // 验证状态徽标：桌面表格与移动卡片共用（仅展示层）
   const renderVerificationBadge = (backup: BackupInfoResponse) => {
-    const status = verificationStatusMap?.[backup.path];
+    const status = verificationOf(backup);
     if (status === 'verified') {
       return (
         <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-success/10 text-success text-xs whitespace-nowrap">
@@ -880,9 +952,11 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               />
             </div>
             <div className="flex justify-between text-xs text-muted-foreground">
-              <span>
-                {backupProgress.processed_items} / {backupProgress.total_items} {t('data:governance.items')}
-              </span>
+              {backupProgress.total_items > 0 && (
+                <span>
+                  {backupProgress.processed_items} / {backupProgress.total_items} {t('data:governance.items')}
+                </span>
+              )}
               {backupProgress.eta_seconds != null && backupProgress.eta_seconds > 0 && (
                 <span>
                   {t('data:governance.eta')}: {formatDuration(backupProgress.eta_seconds * 1000)}
@@ -893,6 +967,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
         </div>
       )}
 
+      {isNativeMobile && <MobileIsolatedFiles disabled={loading || isBackupRunning} />}
+
       {/* 导出备份 */}
       <section className="min-w-0">
         <GroupTitle
@@ -901,10 +977,10 @@ export const BackupTab: React.FC<BackupTabProps> = ({
         />
         <div className="rounded-2xl bg-muted p-4 space-y-4">
           {isValidEncryptionPassword ? (
-            <p className="text-xs text-success">
+            <p className="flex items-start gap-2 text-sm text-foreground">
+              <CheckCircle size={16} className="mt-0.5 shrink-0 text-success" aria-hidden />
               {t('data:governance.e2ee_export_note', {
-                defaultValue:
-                  '已设置备份密码：整个备份归档（数据库、笔记、附件与设置）将封装并由 AES-256-GCM 加密的 portable_secrets.dsbk 保护；输入同一密码后可整槽恢复。请妥善保管密码，丢失密码将无法解密或完成整槽恢复。',
+                defaultValue: '按下方范围生成的整个备份归档（数据库、笔记、附件与设置）由 AES-256-GCM 加密的 portable_secrets.dsbk 保护。丢失密码将无法解密或完成整槽恢复。能否整槽恢复以导出结果为准。',
               })}
             </p>
           ) : hasPasswordInput ? (
@@ -912,7 +988,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               {t('data:governance.e2ee_password_too_short', { min: MIN_E2EE_PASSWORD_CHARS })}
             </p>
           ) : (
-            <p className="text-xs text-warning">
+            <p className="text-sm text-foreground">
               {t('data:governance.portable_zip_honest_note', {
                 defaultValue:
                   '未加密的导出 ZIP 是便携归档：不包含本地加密密钥与审计记录，在其他设备导入后不能整槽恢复，API 密钥等凭据需要重新录入。',
@@ -999,24 +1075,31 @@ export const BackupTab: React.FC<BackupTabProps> = ({
 
         {useTieredBackup && (
           <div className="space-y-4 pl-4 border-l-2 border-border/40">
-            <p className="text-xs text-warning">
-              {t('data:governance.tiered_backup_honest_note', {
-                defaultValue:
-                  '分层备份（包括默认的核心层）只覆盖所选层级，产物是部分归档，不能整槽恢复，仅支持导出与检查。',
-              })}
-            </p>
+            <div className="text-sm text-foreground space-y-1" aria-live="polite">
+              <p>{t('data:governance.tiered_backup_honest_note')}</p>
+              <p>{t('data:governance.tiered_backup_fixed_items')}</p>
+              {addToBackupList && !isValidEncryptionPassword && (
+                <p>{t('data:governance.tiered_backup_local_only')}</p>
+              )}
+              <p>{t('data:governance.backup_databases_selected', {
+                names: selectedDatabases.map(([, names]) => names).join(', ') || t('data:governance.no_databases'),
+              })}</p>
+              {omittedDatabases.length > 0 && (
+                <p>{t('data:governance.backup_databases_omitted', {
+                  names: omittedDatabases.map(([, names]) => names).join(', '),
+                })}</p>
+              )}
+              {selectedTiers.length === 0 && <p>{t('data:governance.tiered_backup_select_tier_first')}</p>}
+            </div>
             {!tieredSelectionCoversVfsBlobs && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning"
-              >
-                <Warning size={14} className="mt-0.5 shrink-0" />
-                <span>
-                  {t('data:governance.tiered_backup_vfs_blobs_missing_warning', {
-                    defaultValue:
-                      '当前选择不包含文件库原始文件（vfs_blobs）：导出的部分归档不能整槽恢复，vfs_blobs 中的文件也无法从该归档找回。如需覆盖，请勾选「重要数据 (P1)」层级并开启「包含资产文件」（若筛选了资产类型，需保留 vfs_blobs）。',
-                  })}
-                </span>
+              <div role="alert" className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm text-foreground">
+                <Warning size={16} className="mt-0.5 shrink-0 text-warning" aria-hidden />
+                <div>
+                  <p>{t('data:governance.tiered_backup_vfs_blobs_missing_warning')}</p>
+                  <p>{t(includeAssets
+                    ? 'data:governance.tiered_backup_select_originals'
+                    : 'data:governance.tiered_backup_assets_disabled_warning')}</p>
+                </div>
               </div>
             )}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1031,6 +1114,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   onClick={() => handleTierToggle(tier.value)}
                 >
                   <Checkbox
+                    aria-label={tier.label}
                     checked={selectedTiers.includes(tier.value)}
                     onClick={(e) => e.stopPropagation()}
                     onCheckedChange={() => handleTierToggle(tier.value)}
@@ -1062,9 +1146,16 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             {includeAssets && (
               <div className="space-y-3">
                 <Label className="text-sm font-medium text-foreground">
-                  {t('data:governance.select_asset_types')}
+                  {t('data:governance.select_asset_types')} ({selectedAssetTypes.length}/{ASSET_TYPES.length})
                 </Label>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <Label className="flex items-center min-h-11 gap-2 cursor-pointer text-sm">
+                  <Checkbox
+                    checked={selectedAssetTypes.length === ASSET_TYPES.length}
+                    onCheckedChange={(all) => setSelectedAssetTypes(all ? ASSET_TYPES.map(a => a.value) : [])}
+                  />
+                  {t('data:governance.all_asset_types')}
+                </Label>
+                <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] gap-2">
                   {ASSET_TYPES.map((asset) => (
                     <div
                       key={asset.value}
@@ -1076,6 +1167,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                       onClick={() => handleAssetTypeToggle(asset.value)}
                     >
                       <Checkbox
+                        aria-label={asset.label}
                         checked={selectedAssetTypes.includes(asset.value)}
                         onClick={(e) => e.stopPropagation()}
                         onCheckedChange={() => handleAssetTypeToggle(asset.value)}
@@ -1132,7 +1224,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             variant="primary"
             size="sm"
             onClick={handleBackupAndExport}
-            disabled={loading || isBackupRunning}
+            disabled={loading || isBackupRunning || (useTieredBackup && !selectedTiers.length)}
             className="rounded-xl border-primary/40 bg-primary/15 px-4 font-medium text-primary hover:bg-primary/25 [@media(pointer:coarse)]:!h-11"
           >
             {isBackupRunning && currentJobOperation === 'zip_export' ? (
@@ -1199,15 +1291,23 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                 </p>
               </div>
               <Switch
+                aria-label={t('data:governance.auto_backup')}
                 checked={backupConfig.autoBackupEnabled}
                 onCheckedChange={(checked) => updateConfigField('autoBackupEnabled', checked)}
                 disabled={configSaving}
               />
             </div>
 
+            {backupConfig.autoBackupEnabled && (
+              <AutoBackupStatusLine
+                intervalHours={backupConfig.autoBackupIntervalHours}
+                onSnapshot={onAutomaticSnapshot}
+              />
+            )}
+
             {/* 自动备份间隔（仅在自动备份启用时显示） */}
             {backupConfig.autoBackupEnabled && (
-              <div className="flex items-center justify-between pl-4 border-l-2 border-border/40">
+              <div className="flex flex-wrap items-center justify-between gap-2 pl-4 border-l-2 border-border/40">
                 <div className="space-y-0.5">
                   <Label className="text-sm font-medium text-foreground">
                     {t('data:governance.auto_backup_interval')}
@@ -1216,8 +1316,10 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                     {t('data:governance.auto_backup_interval_desc')}
                   </p>
                 </div>
-                <div className="w-40 shrink-0">
+                <div className="w-40 max-w-full">
                   <AppSelect
+                    className="w-full min-w-0"
+                    ariaLabel={t('data:governance.auto_backup_interval')}
                     value={String(backupConfig.autoBackupIntervalHours)}
                     onValueChange={(v) => updateConfigField('autoBackupIntervalHours', Number(v))}
                     options={[
@@ -1238,37 +1340,72 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             {/* 最大备份保留数 */}
             <div className="flex items-center justify-between">
               <div className="space-y-0.5">
-                <Label className="text-sm font-medium text-foreground">
+                <Label htmlFor={retentionId} className="text-sm font-medium text-foreground">
                   {t('data:governance.max_backup_count')}
                 </Label>
-                <p className="text-xs text-muted-foreground">
+                <p id={`${retentionId}-hint`} className="text-xs text-muted-foreground">
                   {t('data:governance.max_backup_count_desc')}
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <Input
+                  id={retentionId}
                   type="number"
                   min={1}
                   max={100}
+                  step={1}
+                  aria-describedby={`${retentionId}-hint`}
+                  aria-invalid={retentionInvalid && retentionDraft !== null}
                   className="w-20 h-8 [@media(pointer:coarse)]:h-11 text-sm"
-                  value={backupConfig.maxBackupCount ?? ''}
+                  value={retentionDraft ?? String(backupConfig.maxBackupCount ?? '')}
                   placeholder={t('data:governance.max_backup_count_unlimited')}
-                  disabled={configSaving}
+                  readOnly={configSaving}
                   onChange={(e) => {
-                    const raw = e.target.value;
-                    if (raw === '') {
-                      updateConfigField('maxBackupCount', null);
-                    } else {
-                      const num = Math.min(100, Math.max(1, parseInt(raw, 10)));
-                      if (!isNaN(num)) {
-                        updateConfigField('maxBackupCount', num);
-                      }
+                    setRetentionDraft(e.currentTarget.value);
+                    setRetentionInvalid(!e.currentTarget.validity.valid);
+                  }}
+                  onBlur={(e) => commitRetention(e.currentTarget)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.currentTarget.blur();
+                    } else if (e.key === 'Escape') {
+                      e.stopPropagation();
+                      setRetentionDraft(null);
+                      setRetentionInvalid(false);
                     }
                   }}
                 />
               </div>
             </div>
+            {retentionInvalid && (
+              <p role="alert" className="text-xs text-destructive">{t('data:governance.max_backup_count_invalid')}</p>
+            )}
+            {confirmRetention !== null && (
+              <DsAlertDialog
+                open
+                onOpenChange={(open) => { if (!open) setConfirmRetention(null); }}
+                title={t('data:governance.max_backup_count_confirm_title', { count: confirmRetention })}
+                description={t('data:governance.max_backup_count_confirm_desc')}
+                confirmText={t('data:governance.max_backup_count_confirm')}
+                cancelText={t('common:actions.cancel')}
+                disabled={configSaving}
+                onConfirm={() => {
+                  updateConfigField('maxBackupCount', confirmRetention);
+                  setConfirmRetention(null);
+                }}
+              />
+            )}
 
+            {failedConfig && (
+              <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-foreground">
+                <span>{t('data:governance.backup_config_reverted')}</span>
+                <DsButton variant="outline" size="sm" disabled={configSaving} onClick={() => void saveBackupConfig(failedConfig)}>
+                  {t('common:actions.retry')}
+                </DsButton>
+              </div>
+            )}
             {/* 保存指示器 */}
             {configSaving && (
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -1286,6 +1423,15 @@ export const BackupTab: React.FC<BackupTabProps> = ({
           title={t('data:governance.backup_list')}
           description={t('data:governance.backup_list_desc')}
         />
+
+        {backups.some(backup => verificationOf(backup) === 'failed' && !backup.anki_media_missing) && (
+          <p role="status" className="flex items-start gap-2 rounded-lg bg-destructive/10 p-3 text-xs text-destructive">
+            <Warning size={16} className="mt-0.5 shrink-0" />
+            {backups.some(backup => backup.recovery_kind === 'damaged' && !backup.anki_media_missing)
+              ? t('data:governance.damaged_backup_notice')
+              : t('data:governance.failed_backup_notice')}
+          </p>
+        )}
 
         {/* 容器宽 >= 700px：宽表；< 700px（含窄设置窗与移动端）：下方卡片列表，确保「恢复」「删除」列永不溢出裁切 */}
         <div className="hidden [@container_(min-width:700px)]:block">
@@ -1311,10 +1457,15 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                 return (
                 <TableRow key={backup.path} className={settingsQuietTableRowClassName}>
                   <TableCell className="font-medium py-3 whitespace-nowrap">
-                    {formatTimestamp(backup.created_at)}
+                    {ariaTime}
                   </TableCell>
                   <TableCell className="py-3">
                     {renderBackupTypeBadge(backup)}
+                    {backup.anki_media_missing && (
+                      <p className="mt-1 text-xs text-destructive" title={t('data:governance.anki_media_missing')}>
+                        {t('data:governance.anki_media_missing_short')}
+                      </p>
+                    )}
                   </TableCell>
                   <TableCell className="py-3 font-mono text-xs whitespace-nowrap">{formatBytes(backup.size)}</TableCell>
                   <TableCell className="py-3">
@@ -1364,14 +1515,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                         size="sm"
                         className="h-7 gap-1 px-2 whitespace-nowrap shrink-0 max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
                         onClick={() => handleRestoreClick(backup)}
-                        disabled={isBackupRunning}
-                        title={
-                          isRestorableBackup(backup)
-                            ? t('data:governance.restore')
-                            : t('data:governance.partial_archive_not_restorable', {
-                                defaultValue: 'Partial archives cannot replace the data slot',
-                              })
-                        }
+                        disabled={isBackupRunning || verificationBlocksRestore(backup)}
+                        title={restoreHint(backup)}
                         aria-label={resolveSnapshotActionAriaLabel(
                           'data:governance.restore_snapshot_aria',
                           'data:governance.restore',
@@ -1431,9 +1576,12 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               className="rounded-md border border-border/40 bg-background/50 p-3 space-y-2"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-medium">{formatTimestamp(backup.created_at)}</span>
+                <span className="text-sm font-medium">{snapshotAriaLabels.get(backup.path)}</span>
                 {renderBackupTypeBadge(backup)}
               </div>
+              {backup.anki_media_missing && (
+                <p className="text-xs leading-relaxed text-destructive">{t('data:governance.anki_media_missing')}</p>
+              )}
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                 <span className="font-mono text-xs text-muted-foreground">{formatBytes(backup.size)}</span>
                 <span className="text-xs text-muted-foreground">
@@ -1480,7 +1628,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   size="sm"
                   className="gap-1 px-2 whitespace-nowrap shrink-0 [@media(pointer:coarse)]:!min-h-11"
                   onClick={() => handleRestoreClick(backup)}
-                  disabled={isBackupRunning}
+                  disabled={isBackupRunning || verificationBlocksRestore(backup)}
+                  title={restoreHint(backup)}
                   aria-label={resolveSnapshotActionAriaLabel(
                     'data:governance.restore_snapshot_aria',
                     'data:governance.restore',
@@ -1538,7 +1687,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
           ? selectedBackup.split(/[/\\]/).filter(Boolean).pop() || selectedBackup
           : '-';
         const snapshotTime = selectedBackupInfo
-          ? formatTimestamp(selectedBackupInfo.created_at)
+          ? snapshotAriaLabels.get(selectedBackupInfo.path) ?? formatTimestamp(selectedBackupInfo.created_at)
           : '-';
         const listSep = i18n?.language?.startsWith('zh') ? '、' : ', ';
         const coveredDbsText =
@@ -1592,9 +1741,9 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             loading={isActionRunning}
             disabled={isActionRunning}
           >
-            {actionType === 'restore' && (
+            {selectedBackup && (
               <div
-                data-testid="backup-restore-confirm-details"
+                data-testid={`backup-${actionType}-confirm-details`}
                 className="space-y-1.5 text-xs text-muted-foreground"
               >
                 <p className="font-medium text-foreground">
@@ -1603,16 +1752,20 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                     time: snapshotTime,
                   })}
                 </p>
-                <p>
-                  {t('data:governance.restore_dialog_covered_dbs', {
-                    databases: coveredDbsText,
-                  })}
-                </p>
-                <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
-                <p>{t('data:governance.restore_dialog_reload_notice')}</p>
-                <p className="text-warning font-medium">
-                  {t('data:governance.restore_save_work_warning')}
-                </p>
+                {actionType === 'restore' && (
+                  <>
+                    <p>
+                      {t('data:governance.restore_dialog_covered_dbs', {
+                        databases: coveredDbsText,
+                      })}
+                    </p>
+                    <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
+                    <p>{t('data:governance.restore_dialog_reload_notice')}</p>
+                    <p className="text-warning font-medium">
+                      {t('data:governance.restore_save_work_warning')}
+                    </p>
+                  </>
+                )}
               </div>
             )}
           </DsAlertDialog>

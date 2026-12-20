@@ -547,7 +547,13 @@
     "no_api_key_short": "No API key",
     "api_key_configured_short": "API key configured",
     "connection_not_configured": "Connection not configured",
-    "edit_form_api_key_hint": "API keys are not edited in this form: save, return to the detail page, and expand \"Connection\" to enter or update the key.",
+    "edit_form_api_key_hint": "To change only the API key, expand Connection on the vendor details page.",
+    "changed_endpoint": "Enter the credentials you want to use for {{origin}}. Your current connection stays in place until you save.",
+    "complete_address": "Enter the full endpoint URL, including http:// or https://.",
+    "reenter_credentials": "Fill in the missing credentials for this address. Asterisks cannot replace a credential.",
+    "backup_key": "Backup API key {{index}}",
+    "omit_credential": "Omit for this address",
+    "header_value": "Value for the {{name}} header",
     "connection_summary_tap_to_edit": "Tap to edit",
     "no_api_key_hint": "Add an API key to enable this provider.",
     "model_list_desc": "{{count}} models total",
@@ -567,7 +573,8 @@
     "select_model_to_edit": "Select a model to edit",
     "reorder_failed": "Reorder failed",
     "api_key_configured": "API Key configured",
-    "fetch_models_button": "Fetch Models",
+    "fetch_models_button": "Import models",
+    "collapse_model_import": "Close import",
     "codex_oauth": {
       "title": "ChatGPT account",
       "status": {
@@ -678,6 +685,7 @@
   },
   "vendor_model_fetcher": {
     "fetch_button": "Fetch Model List",
+    "refresh": "Refresh list",
     "fetching": "Fetching…",
     "fetch_success": "Successfully fetched {{count}} models",
     "fetch_failed": "Failed to fetch model list: {{error}}",
@@ -702,7 +710,8 @@
     "add_failed": "Failed to add models: {{error}}",
     "search_placeholder_empty": "Fetch the model list before searching...",
     "add_all_new": "Add all ({{count}})",
-    "click_fetch": "Click the button above to fetch available models",
+    "click_fetch": "Choose models to add to this provider.",
+    "empty_result": "The provider returned no available models.",
     "need_config": "Configure the base URL and API key first"
   },
   "vendor_modal": {
@@ -2038,6 +2047,7 @@
     }
   },
   "mcp_danger": {
+    "disable_now": "Disable now",
     "title": "Danger Zone: MCP Unrestricted Mode",
     "description": "By default, MCP stdio launches must pass an approved-config gate (command / args / env / cwd / framing must exactly match a saved server entry). When unrestricted mode is enabled, any JavaScript in a webview or plugin can invoke mcp_stdio_start to spawn any process on your machine — equivalent to PowerShell's Bypass policy. Enable only temporarily while debugging, and disable immediately afterwards.",
     "unapproved_toggle": "Allow unapproved MCP stdio launches",
@@ -2316,7 +2326,7 @@
     "builtin_cannot_delete": "Built-in free configuration cannot be deleted",
     "api_in_use_cannot_delete": "This API configuration is in use and cannot be deleted",
     "confirm_delete_api": "Are you sure you want to delete this API configuration?",
-    "confirm_delete_api_with_assignments": "This configuration is still used by {{count}} assignment(s). Deleting it will clear those slots. Continue?",
+    "confirm_delete_api_with_assignments": "This configuration is in use by {{count}} feature(s). You’ll need to reassign those features after deletion.",
     "api_deleted": "API configuration deleted",
     "delete": "Delete",
     "cannot_delete": "Cannot Delete",
@@ -2408,7 +2418,7 @@
     "unknown_version": "Unknown",
     "check_package_manager_failed": "Failed to check package manager environment: {{error}}",
     "policy_saved": "MCP security policy saved",
-    "policy_save_failed": "Failed to save MCP security policy: {{error}}",
+    "policy_save_failed": "Some MCP settings may not have been saved. Your edits are still here. Save again to retry.",
     "reconnected": "Frontend MCP client reconnected",
     "frontend_connect_failed": "Frontend MCP connection failed",
     "retry_connect": "Retry Connection",
@@ -2429,10 +2439,10 @@
     "advertise_all_hint": "When enabled, all tools are visible to AI",
     "whitelist_label": "Whitelist",
     "blacklist_label": "Blacklist",
-    "timeout_label": "Timeout",
-    "rate_limit_label": "Rate Limit",
-    "cache_max_label": "Cache Max",
-    "cache_ttl_label": "Cache TTL"
+    "timeout_label": "Request Timeout (ms)",
+    "rate_limit_label": "Rate Limit (req/s)",
+    "cache_max_label": "Cache Max Entries",
+    "cache_ttl_label": "Cache TTL (ms)"
   },
   "mcp_test_steps": {
     "spawn_process": "Starting process…",
@@ -2671,6 +2681,7 @@
     "strategy_hint": "Strategy (applies to this engine, defaults to 'default')"
   },
   "mcp_policy": {
+    "invalid_integer": "Enter a valid integer of at least {{min}}.",
     "advertise_all": "Expose All Tools to Model (Not Recommended)",
     "whitelist_mode_hint": "When disabled, uses whitelist mode, only allowing specified safe tools",
     "whitelist_label": "Allowed Tools (Whitelist)",
@@ -2682,6 +2693,12 @@
     "cache_ttl_label": "Cache TTL (ms)"
   },
   "mcp_server_edit": {
+    "env_name": "Environment variable {{index}} name",
+    "env_value": "Value of environment variable {{index}} {{name}}",
+    "env_remove": "Remove environment variable {{index}} {{name}}",
+    "env_name_required": "Enter a variable name.",
+    "env_name_duplicate": "This name is already in use. Choose a different name.",
+    "env_invalid": "Fix the missing or duplicate variable names first.",
     "server_name": "Server Name",
     "server_name_placeholder": "Enter server name",
     "namespace": "Namespace",
@@ -2926,6 +2943,7 @@
     "stdio_local_process": "Stdio (Local Process)"
   },
   "mcp_errors": {
+    "form_unsupported": "The form supports one server and only the fields it can display. Your JSON is unchanged. Continue editing it here.",
     "json_parse_error": "JSON parse error: ",
     "json_format_error": "JSON format error: ",
     "invalid_json_structure": "Invalid JSON structure, please use mcpServers format"
@@ -3060,14 +3078,14 @@
   },
   "data_governance": {
     "backup_tiers": {
-      "core_label": "Core Data (Essential)",
+      "core_label": "Core data (recommended)",
       "core_desc": "Chat history, study file library catalog, flashcards, mistakes, and settings",
-      "important_label": "Important Data (Recommended)",
-      "important_desc": "Includes Core Data plus AI usage statistics and note attachments",
+      "important_label": "Important data",
+      "important_desc": "Adds only AI usage statistics. Select the core tier separately for chats and notes.",
       "rebuildable_label": "Rebuildable Data (Optional)",
-      "rebuildable_desc": "Includes Core & Important Data plus knowledge search indexes (can be regenerated)",
+      "rebuildable_desc": "Adds no databases. Search indexes can be rebuilt after recovery.",
       "large_assets_label": "Large Assets (Media Files)",
-      "large_assets_desc": "Includes everything above plus images, documents, audio/video, and other large study files"
+      "large_assets_desc": "Adds no databases. Included files depend on the asset types selected below."
     },
     "asset_types": {
       "images": "Images",
@@ -3347,6 +3365,7 @@
     "generic_vlm": "General multimodal model for simple document recognition (fallback)"
   },
   "a11y": {
+    "delete_dimension": "Delete {{dimension}}-dimensional index ({{modality}})",
     "close": "Close",
     "edit": "Edit",
     "delete": "Delete",

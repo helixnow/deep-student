@@ -14,12 +14,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createDesktopHttp } from '../../../platform/http/index.ts';
 import { createBackupCrypto } from '../../../platform/secrets/backup-crypto.ts';
 import type { CloudStorage, RuntimeCloudStorageConfig } from '../api.ts';
 import { createStorageWithCapabilities } from '../index.ts';
 import { CloudSyncManager } from '../src/sync_manager.ts';
 import { DESKTOP_CAPABILITIES } from '../src/config.ts';
+import { setHttpLookup } from '../src/http.ts';
 import './local-fs-fixture.ts';
 
 const ENABLED = process.env.DS_SYNC_TEST_DOCKER === '1';
@@ -291,6 +293,17 @@ async function runS3MultipartFileContract(storage: CloudStorage): Promise<void> 
 }
 
 describe.skipIf(!ENABLED)('sync_provider_contract_tests.rs (DS_SYNC_TEST_DOCKER=1)', () => {
+  // Exercise the same dispatcher as an installed desktop plugin. Electron's
+  // bundled fetch can abort the process on a paused Connection: close body.
+  beforeAll(() => {
+    const http = createDesktopHttp({ env: {}, platformProxy: async () => null });
+    setHttpLookup(() => http);
+    return async () => {
+      setHttpLookup(null);
+      await http.close();
+    };
+  });
+
   it('webdav_basic_object_contract', async () => {
     await runBasicObjectContract(await storageFor(webdavConfig()));
   });

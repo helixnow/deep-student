@@ -1,5 +1,14 @@
 import { bootstrapWebClient } from './bootstrap.ts';
 
+// 离线提示可能先于应用语言包出现。与应用保持相同的偏好顺序。
+let bootLanguage = navigator.language;
+try {
+  bootLanguage = localStorage.getItem('i18nextLng') || bootLanguage;
+} catch {
+  // 禁用站点存储时保留浏览器语言。
+}
+document.documentElement.lang = /^en(?:-|$)/i.test(bootLanguage) ? 'en-US' : 'zh-CN';
+
 // 外壳与入口并行：`bootstrapWebClient()` 在同一 tick 内同步装好
 // `window.__TAURI_INTERNALS__` / `__DS_PLATFORM__` 与 Tauri 桥，随后才开始
 // 异步鉴权 + WebSocket 握手；动态 import 的模块求值一定发生在之后的任务里，

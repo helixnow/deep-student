@@ -5,12 +5,14 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
+import { createCloudConfigService } from '../../../plugins/backup/src/cloud-config.ts';
 import cryptoMobile from '../../crypto/mobile.ts';
 import { createOpfsFiles, mobileRoots } from '../../files/opfs.ts';
 import { createFakeOpfs } from '../../files/tests/__fixtures__/fake-opfs.ts';
 import logMobile from '../../log/mobile.ts';
 import pathsMobile from '../../paths/mobile.ts';
 import secretsMobile from '../../secrets/mobile.ts';
+import { createSettingsService } from '../../settings/index.ts';
 import type { CoordinatedDatabaseName, SqlParam } from '../../storage/api.ts';
 import { bindArgs, planParams } from '../../storage/params.ts';
 import { saveMobileAuditEntry } from '../audit.ts';
@@ -232,13 +234,20 @@ describe('storage-mobile commands', () => {
         confirmationToken: token,
       })).rejects.toContain('keep_recent');
 
-      // 3. Unified backup export      // 9. Unified backup export
+      // 3. Unified backup export
       host.ctx.storage.database('mistakes').run(
         'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)',
         ['ui.lang', '"zh"', '2026-01-01T00:00:00Z'],
       );
+      const privateValue = 'mobile-device-private';
+      for (const key of ['internal.sync.last_instance', 'cloud_storage.config.safe_v1', 'desktop.lastExportDir']) {
+        host.ctx.storage.database('mistakes').run(
+          'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)',
+          [key, privateValue, '2026-01-01T00:00:00Z'],
+        );
+      }
       host.ctx.reflect.provide('llm', {
-        getApiConfigs: async () => [{ id: 'cfg-1', provider: 'deepseek' }],
+        getApiConfigs: async () => [{ id: 'cfg-1', provider: 'deepseek', apiKey: privateValue, headers: { token: privateValue } }],
         getModelAssignments: async () => ({ chat: 'cfg-1' }),
       } as never);
       const unified = await host.invoke<{ version: string; traditional_data: { settings: { system_settings: Record<string, string>; api_configurations: unknown[] } } }>(
@@ -248,6 +257,8 @@ describe('storage-mobile commands', () => {
       expect(unified.version).toBe('3.0');
       expect(unified.traditional_data.settings.system_settings['ui.lang']).toBe('"zh"');
       expect(unified.traditional_data.settings.api_configurations).toEqual([{ id: 'cfg-1', provider: 'deepseek' }]);
+      expect(JSON.stringify(unified)).not.toContain(privateValue);
+      expect(unified.traditional_data.settings).toMatchObject({ model_assignments: { chat: 'cfg-1' } });
 
       // 4. Async export/import ZIP commands wrap rejections cleanly via guardAsync
       await expect(host.invoke('data_governance_export_zip', {
@@ -258,6 +269,25 @@ describe('storage-mobile commands', () => {
         zipPath: '/deep-student/missing.zip',
         useStoredCloudEncryptionPassword: true,
       })).rejects.toContain('未找到已保存的云端加密密码');
+
+      // The mobile cloud service loads after storage. An unresolved pre-upgrade
+      // stage must block stored keys without breaking the ZIP string error ABI.
+      const secrets = host.ctx.secrets;
+      const store = secrets.openFallbackStore();
+      const settings = createSettingsService({
+        db: () => host.ctx.storage.database('mistakes'), secrets, secureStore: () => store,
+      });
+      host.ctx.reflect.provide('cloudConfig', createCloudConfigService({
+        secrets, settings, dataDir: host.app.dataDir, warn: () => undefined,
+      }));
+      await store.saveCloudCredentials({ encryptionPassword: 'old-mobile-password' });
+      const generation = await store.writeStagedCloudCredentials({ encryptionPassword: 'next-mobile-password' }, false);
+      const args = { backupId: 'pending-publication', useStoredCloudEncryptionPassword: true };
+      await expect(host.invoke('data_governance_export_zip', args))
+        .rejects.toContain('E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE');
+      await expect(host.invoke('data_governance_export_zip', { ...args, encryptionPassword: 'short' }))
+        .rejects.toContain('备份密码至少需要 8 个字符');
+      expect((await store.getStagedCloudCredentialsRecord())?.generation).toBe(generation);
     } finally {
       await host.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

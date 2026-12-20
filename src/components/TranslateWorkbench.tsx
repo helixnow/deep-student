@@ -18,10 +18,11 @@ import * as TTS from '../utils/tts';
 import { fileManager } from '../utils/fileManager';
 import { isWebUiShell } from '@/utils/platform';
 import { MacTopSafeDragZone } from './layout/MacTopSafeDragZone';
-import { WarningCircle, ArrowClockwise, WifiSlash, Info, Translate, SlidersHorizontal } from '@phosphor-icons/react';
+import { WarningCircle, ArrowClockwise, WifiSlash, Info, SlidersHorizontal } from '@phosphor-icons/react';
 import { DsButton } from './ui/DsButton';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
 import { debugLog } from '../debug-panel/debugMasterSwitch';
 
@@ -62,9 +63,6 @@ const WORKBENCH_PREFS_KEY = 'translation.workbench.prefs';
 /** localStorage key prefix：单会话译文版本历史与正式度恢复快照（跨刷新持久化） */
 const VERSION_HISTORY_STORAGE_PREFIX = 'ds.translation.versions.v1.';
 const MAX_TRANSLATION_VERSION_HISTORY = 5;
-
-const IS_MAC = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent || '');
-const MOD_KEY_LABEL = IS_MAC ? '⌘' : 'Ctrl';
 
 export type TranslationFormalityValue = 'formal' | 'casual' | 'auto';
 
@@ -652,7 +650,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     lastTranslatedMeta: TranslationSyncedMeta | null;
     lastTranslatedSig: string | null;
   } | null>(null);
-  const [swapUndoBannerDismissed, setSwapUndoBannerDismissed] = useState(false);
   const [dismissedOutdatedSig, setDismissedOutdatedSig] = useState<string | null>(null);
   const [translationQuality, setTranslationQuality] = useState<number | null>(initialSession?.quality || null);
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -814,6 +811,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     updateWorkbenchPrefs({ autoTranslate: value });
   }, [updateWorkbenchPrefs]);
   const handleSetSrcLang = useCallback((value: string) => {
+    setPreSwapSnapshot(null);
     const now = Date.now();
     latestStateForPersistRef.current.srcLang = value;
     localLangOverrideRef.current = {
@@ -849,6 +847,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     getVersionStorageKeys,
   ]);
   const handleSetTgtLang = useCallback((value: string) => {
+    setPreSwapSnapshot(null);
     const now = Date.now();
     latestStateForPersistRef.current.tgtLang = value;
     localLangOverrideRef.current = {
@@ -1243,7 +1242,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
 
     if (!isSameSession) {
       setPreSwapSnapshot(null);
-      setSwapUndoBannerDismissed(false);
       setDismissedOutdatedSig(null);
       const nextHistory = persistedForSession?.versionHistory ?? [];
       const nextDismissed = persistedForSession?.undoBannerDismissed ?? false;
@@ -1518,6 +1516,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     forceOverwriteTranslateRef.current = false;
     saveAsNewVersionIntentRef.current = false;
 
+    if (isEditingTranslation) return;
     // 防止重复调用
     if (isTranslating) {
       console.warn('[Translation] Translation in progress, ignoring duplicate call');
@@ -1782,6 +1781,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     glossary,
     t,
     translationStream.startTranslation,
+    isEditingTranslation,
     setTranslatedText,
     isTranslating,
     dstuMode,
@@ -2104,7 +2104,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       lastTranslatedMeta: lastTranslatedMetaRef.current,
       lastTranslatedSig: lastTranslatedSigRef.current,
     });
-    setSwapUndoBannerDismissed(false);
 
     latestStateForPersistRef.current.srcLang = tgtLang;
     latestStateForPersistRef.current.tgtLang = effectiveSrcLang;
@@ -2150,40 +2149,40 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     flushSessionPersist();
   }, [srcLang, tgtLang, sourceText, translatedText, detectedLang, t, setTranslatedText, isTranslating, isEditingTranslation, flushSessionPersist, persistLocalDraft, updateWorkbenchPrefs, dstuMode.resourceId, initialSession?.id, getVersionStorageKeys]);
 
+  // 双栏交换只允许撤销原样的交换结果。仅换语向时，保留交换后的所有文本编辑。
+  const canUndoSwap = preSwapSnapshot && !isTranslating && !isEditingTranslation && (
+    preSwapSnapshot.langOnly ||
+    (sourceText === preSwapSnapshot.translatedText && translatedTextForDirty === preSwapSnapshot.sourceText)
+  );
   const handleUndoSwap = useCallback(() => {
-    if (!preSwapSnapshot) return;
+    if (!preSwapSnapshot || !canUndoSwap) return;
     const now = Date.now();
     latestStateForPersistRef.current.srcLang = preSwapSnapshot.srcLang;
     latestStateForPersistRef.current.tgtLang = preSwapSnapshot.tgtLang;
-    latestStateForPersistRef.current.sourceText = preSwapSnapshot.sourceText;
-    latestTranslatedForPersistRef.current = preSwapSnapshot.translatedText;
-    syncedInitialTranslatedRef.current = preSwapSnapshot.translatedText;
     localLangOverrideRef.current = {
       sessionId: dstuMode.resourceId ?? currentSessionIdRef.current ?? initialSession?.id ?? null,
       srcLang: preSwapSnapshot.srcLang,
       tgtLang: preSwapSnapshot.tgtLang,
       updatedAt: now,
     };
-    lastTranslatedMetaRef.current = preSwapSnapshot.lastTranslatedMeta;
-    lastTranslatedSigRef.current = preSwapSnapshot.lastTranslatedSig;
+    if (!preSwapSnapshot.langOnly) {
+      latestStateForPersistRef.current.sourceText = preSwapSnapshot.sourceText;
+      latestTranslatedForPersistRef.current = preSwapSnapshot.translatedText;
+      syncedInitialTranslatedRef.current = preSwapSnapshot.translatedText;
+      lastTranslatedMetaRef.current = preSwapSnapshot.lastTranslatedMeta;
+      lastTranslatedSigRef.current = preSwapSnapshot.lastTranslatedSig;
+      setSourceText(preSwapSnapshot.sourceText);
+      setTranslatedText(preSwapSnapshot.translatedText);
+      setLastTranslatedSig(preSwapSnapshot.lastTranslatedSig);
+    }
 
     setSrcLang(preSwapSnapshot.srcLang);
     setTgtLang(preSwapSnapshot.tgtLang);
     updateWorkbenchPrefs({ srcLang: preSwapSnapshot.srcLang, tgtLang: preSwapSnapshot.tgtLang });
-    setSourceText(preSwapSnapshot.sourceText);
-    setTranslatedText(preSwapSnapshot.translatedText);
-    setLastTranslatedSig(preSwapSnapshot.lastTranslatedSig);
     setVerbatimOutputWarning(false);
     setTranslationError(null);
     setPreSwapSnapshot(null);
-    setSwapUndoBannerDismissed(true);
-    persistLocalDraft({
-      srcLang: preSwapSnapshot.srcLang,
-      tgtLang: preSwapSnapshot.tgtLang,
-      sourceText: preSwapSnapshot.sourceText,
-      translatedText: preSwapSnapshot.translatedText,
-      lastTranslatedMeta: preSwapSnapshot.lastTranslatedMeta,
-    });
+    persistLocalDraft();
     writePersistedWorkbenchState(getVersionStorageKeys(), {
       versionHistory: versionHistoryRef.current,
       undoBannerDismissed: undoBannerDismissedRef.current,
@@ -2193,11 +2192,11 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       formality: latestStateForPersistRef.current.formality,
       formalityUpdatedAt: localFormalityOverrideRef.current?.updatedAt,
       domain: domainRef.current,
-      activeMeta: preSwapSnapshot.lastTranslatedMeta ?? undefined,
+      activeMeta: lastTranslatedMetaRef.current ?? undefined,
       updatedAt: now,
     });
     flushSessionPersist();
-  }, [preSwapSnapshot, setTranslatedText, flushSessionPersist, persistLocalDraft, updateWorkbenchPrefs, dstuMode.resourceId, initialSession?.id, getVersionStorageKeys]);
+  }, [preSwapSnapshot, canUndoSwap, setTranslatedText, flushSessionPersist, persistLocalDraft, updateWorkbenchPrefs, dstuMode.resourceId, initialSession?.id, getVersionStorageKeys]);
 
   // 自动翻译逻辑（智能 debounce：短文本快速触发，长文本延迟触发）
   // deps 包含所有影响翻译结果的参数，修改设置时也会重新触发
@@ -2208,7 +2207,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     // 守卫必须显式（对齐下方快捷键 effect 的 isActive 守卫），重新激活后
     // effect 因 isActive 变化重跑，签名失配的待译内容照常触发。
     if (isActive === false) return;
-    if (isAutoTranslate && sourceText.trim() && !isTranslating && !translationError) {
+    if (!isEditingTranslation && isAutoTranslate && sourceText.trim() && !isTranslating && !translationError) {
       // ★ A6-06：内容与参数均未变化时不再触发——否则翻译完成 → isTranslating 翻转 →
       // effect 重跑 → 同一文本被无限次重译（持续消耗 API 配额）
       if (buildTranslationSig() === lastTranslatedSigRef.current) {
@@ -2221,7 +2220,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       }, delay);
       return () => clearTimeout(timer);
     }
-  }, [sourceText, srcLang, tgtLang, formality, domain, glossary, isAutoTranslate, isTranslating, translationError, handleTranslate, buildTranslationSig, isActive]);
+  }, [sourceText, srcLang, tgtLang, formality, domain, glossary, isEditingTranslation, isAutoTranslate, isTranslating, translationError, handleTranslate, buildTranslationSig, isActive]);
 
   // 编辑译文
   const handleEditTranslation = useCallback(() => {
@@ -2475,11 +2474,17 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   useEffect(() => {
     if (isActive === false) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Ctrl/Cmd + Enter: 翻译
+      if (e.defaultPrevented || isComposingKeyEvent(e) || showPromptEditor) return;
+      // 精修中沿用同一提交键，只允许译文输入框保存，不能重新翻译覆盖草稿。
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         e.stopPropagation();
-        if (sourceText.trim() && !isTranslating) {
+        if (e.repeat) return;
+        if (isEditingTranslation) {
+          if (e.target instanceof HTMLTextAreaElement && e.target.dataset.translationScroll === 'target') {
+            void handleSaveEditedTranslation();
+          }
+        } else if (sourceText.trim() && !isTranslating) {
           void handleTranslate();
         }
         return;
@@ -2514,7 +2519,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
 
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [sourceText, isTranslating, isEditingTranslation, handleTranslate, handleSwapLanguages, handleCancelEdit, handleCancelTranslation, isActive]);
+  }, [sourceText, isTranslating, isEditingTranslation, showPromptEditor, handleSaveEditedTranslation, handleTranslate, handleSwapLanguages, handleCancelEdit, handleCancelTranslation, isActive]);
 
   // 清空逻辑：内联确认由 SourcePanel 承载（单次确认），此处执行真正的清空
   // 清空同时重置错误/编辑/评分/自动翻译签名，避免「清空后粘贴相同文本不再自动翻译」
@@ -2550,6 +2555,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     setEditedTranslation('');
     setHasManualEdits(false);
     setPendingOverwriteConfirm(false);
+    setPreSwapSnapshot(null);
     setVersionHistory([]);
     setUndoBannerDismissed(false);
     setDismissedOutdatedSig(null);
@@ -2585,9 +2591,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     : null;
   const selectedSrcLangName = t(`translation:languages.${srcLang}`, { defaultValue: srcLang });
 
-  const detectedLangName = detectedLang
-    ? t(`translation:languages.${detectedLang}`, { defaultValue: detectedLang })
-    : null;
   const effectiveTranslatedText = translatedText || syncedInitialTranslatedRef.current;
   const currentTranslationSig = buildTranslationSig();
   const isOutdated = Boolean(
@@ -2606,12 +2609,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         defaultValue: previousVersionEntry.formality,
       })}`
     : null;
-
-  const shortcutHints: Array<{ combo: string; label: string; visible: boolean }> = [
-    { combo: `${MOD_KEY_LABEL}+Enter`, label: t('translation:workbench_ui.shortcut_translate'), visible: true },
-    { combo: `${MOD_KEY_LABEL}+Shift+S`, label: t('translation:workbench_ui.shortcut_swap'), visible: true },
-    { combo: 'Esc', label: t('translation:workbench_ui.shortcut_cancel'), visible: isTranslating },
-  ];
 
   const handleOpenModelSettings = useCallback(() => {
     setPendingSettingsRoute({ tab: 'models' });
@@ -2743,10 +2740,11 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       );
     }
 
-    if (preSwapSnapshot !== null && !swapUndoBannerDismissed && !isTranslating) {
+    if (preSwapSnapshot && canUndoSwap) {
       return (
         <div
           data-testid="translation-swap-undo-banner"
+          role="status"
           className="flex items-center justify-between gap-2 px-4 py-2 bg-info/10 border-b border-info/20 ui-drop-in"
         >
           <div className="flex items-center gap-2 text-info min-w-0">
@@ -2771,7 +2769,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
             <DsButton
               variant="ghost"
               size="sm"
-              onClick={() => setSwapUndoBannerDismissed(true)}
+              onClick={() => setPreSwapSnapshot(null)}
               className="text-muted-foreground"
             >
               {t('translation:workbench_ui.dismiss')}
@@ -2981,29 +2979,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
 />
         </div>
 
-        {/* 底部状态条：检测语言回显 + 快捷键提示（桌面） */}
-        {!isExternalSettingsPageOpen && (
-          <div className="hidden md:flex items-center justify-between gap-3 px-4 py-1.5 border-t border-border/35 text-xs text-muted-foreground/75 select-none shrink-0">
-            <div className="flex items-center gap-1.5 min-w-0">
-              {srcLang === 'auto' && detectedLangName && (
-                <span className="flex items-center gap-1.5 truncate">
-                  <Translate size={12} className="shrink-0" />
-                  {t('translation:workbench_ui.detected_language', { language: detectedLangName })}
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-3 shrink-0">
-              {shortcutHints.filter((hint) => hint.visible).map((hint) => (
-                <span key={hint.combo} className="flex items-center gap-1">
-                  <kbd className="rounded border border-border/35 bg-foreground/[0.03] px-1.5 py-0.5 text-2xs leading-tight font-mono">
-                    {hint.combo}
-                  </kbd>
-                  {hint.label}
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
       </div>
   );
 };

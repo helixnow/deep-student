@@ -9,7 +9,11 @@
 import { installTauriBridge, type BridgeTransport } from '../../electron/preload/bridge.ts';
 import type { BridgeInit, InvokeMessage, MainToRenderer, RendererToMain, ResponseBody } from '../../electron/shell/bridge-messages.ts';
 import { decodeMainMessage, encodeRendererMessage } from '../shared/wire.ts';
+import { captureBrowserDrop } from '../shared/browserFileDrop.ts';
 import {
+  showFileTransfer,
+  showLibraryChanged,
+  type TransferState,
   hideOfflineBootOverlay,
   hidePwaInstallOption,
   showOfflineBootOverlay,
@@ -944,6 +948,40 @@ interface LaunchQueueFileHandle {
   name?: string;
 }
 
+type FileReceiver = (paths: string[]) => boolean | void;
+
+function transferFiles(sources: (File | LaunchQueueFileHandle)[], receive: FileReceiver): void {
+  const states: TransferState[] = sources.map(() => 'pending');
+  const { updateRow, updateBatch } = showFileTransfer(sources.map((source) => source.name ?? ''), () => void run());
+
+  async function run() {
+    const queue = sources.flatMap((source, i) =>
+      states[i] === 'pending' || states[i] === 'failed' ? [{ source, i }] : []);
+    for (const { i } of queue) states[i] = 'pending';
+    updateBatch(states);
+    // Preserve input order and issue a single drop per attempt, even on partial failure.
+    const paths = await Promise.all(queue.map(async ({ source, i }) => {
+      try {
+        const path = await stageBrowserFile('getFile' in source ? await source.getFile() : source);
+        states[i] = 'ready';
+        return path;
+      } catch {
+        states[i] = 'failed';
+        return null;
+      } finally {
+        updateRow(i, states[i]!);
+      }
+    }));
+    const delivered = receive(paths.filter((path): path is string => path !== null)) !== false;
+    for (const { i } of queue) {
+      if (!delivered) states[i] = 'expired';
+      else if (states[i] === 'ready') states[i] = 'sent';
+    }
+    updateBatch(states);
+  }
+  void run();
+}
+
 interface LaunchQueueWindow {
   launchQueue?: {
     setConsumer?: (
@@ -986,7 +1024,7 @@ function markPwaPromptDismissed(): void {
  * 但**必须**同时给出自己的入口，否则这个事件被吞掉、用户再也装不了：
  * 右下角出现一个可关闭的 `[安装到桌面] [暂不]` 胶囊，关闭后写入 localStorage 永久消失。
  */
-export function installPwaSupport(options: { onFilesOpened?: (paths: string[]) => void } = {}): void {
+export function installPwaSupport(options: { onFilesOpened?: FileReceiver; captureReceiver?: () => FileReceiver } = {}): void {
   let deferredPrompt: BeforeInstallPromptEvent | null = null;
 
   const promptInstall = async (): Promise<boolean> => {
@@ -994,9 +1032,15 @@ export function installPwaSupport(options: { onFilesOpened?: (paths: string[]) =
     const promptEvent = deferredPrompt;
     deferredPrompt = null;
     hidePwaInstallOption();
-    await promptEvent.prompt();
-    const choice = await promptEvent.userChoice;
-    return choice.outcome === 'accepted';
+    try {
+      await promptEvent.prompt();
+      const choice = await promptEvent.userChoice;
+      return choice.outcome === 'accepted';
+    } catch {
+      // 浏览器发出的安装事件只能使用一次，失败后保留手动入口说明。
+      if (!deferredPrompt && !isStandaloneDisplay()) showPwaInstallOption(null, () => {});
+      return false;
+    }
   };
 
   window.__DS_PWA__ = Object.freeze({
@@ -1008,6 +1052,7 @@ export function installPwaSupport(options: { onFilesOpened?: (paths: string[]) =
     event.preventDefault();
     deferredPrompt = event as BeforeInstallPromptEvent;
     if (isStandaloneDisplay() || isPwaPromptDismissed()) return;
+    hidePwaInstallOption();
     showPwaInstallOption(
       () => {
         void promptInstall();
@@ -1030,18 +1075,8 @@ export function installPwaSupport(options: { onFilesOpened?: (paths: string[]) =
     launchQueueWindow.launchQueue.setConsumer((params) => {
       const handles = params.files ?? [];
       if (handles.length === 0) return;
-      void (async () => {
-        const paths: string[] = [];
-        for (const handle of handles) {
-          try {
-            const file = await handle.getFile();
-            paths.push(await stageBrowserFile(file));
-          } catch (error) {
-            console.warn('[WebUI] Failed to stage launched file:', error);
-          }
-        }
-        if (paths.length > 0) options.onFilesOpened?.(paths);
-      })();
+      const receive = options.captureReceiver?.() ?? options.onFilesOpened;
+      if (receive) transferFiles(handles, receive);
     });
   }
 
@@ -1120,6 +1155,7 @@ export function bootstrapWebClient(): BootstrappedWebClient {
   const params = new URLSearchParams(window.location.search);
   const explicitShell = params.get('shell');
   const clientOs = detectClientOs();
+  const windowLabel = 'main';
   const shellKind: 'mobile' | 'desktop' =
     explicitShell === 'mobile'
       ? 'mobile'
@@ -1248,6 +1284,11 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
   let ws: WebSocket | null = null;
   let wsOpen = false;
   let hasEverOpened = false;
+  // The same URL can point at a different library after a restore or server switch.
+  // Keep this binding only for this page, never in a cache shared by other tabs.
+  let connectedDevice: string | null = null;
+  let libraryChanged = false;
+  const changedLibraryError = '服务器上的学习库已更换或无法确认，操作未发送。请先复制未保存的内容，再重新加载。';
   let reconnectAttempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let authProbeInFlight = false;
@@ -1312,6 +1353,10 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
 
   const sendRawToServer = (frame: string | Uint8Array, invoke?: InFlightInvoke, read?: InFlightRead) => {
     const payload = toWsPayload(frame);
+    if (libraryChanged || webuiReloadTriggered) {
+      rejectQueuedItem({ payload, invoke, read, enqueuedAt: Date.now() }, changedLibraryError);
+      return;
+    }
     if (ws && wsOpen && ws.readyState === WebSocket.OPEN) {
       ws.send(payload);
       if (invoke) inFlightInvokes.set(invoke.callback, { ...invoke, socket: ws });
@@ -1451,6 +1496,7 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
   }
 
   const scheduleReconnect = () => {
+    if (libraryChanged || webuiReloadTriggered) return;
     if (isBrowserOffline()) {
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
@@ -1478,7 +1524,7 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
   };
 
   const connectWebSocket = () => {
-    if (!authenticationReady) return;
+    if (!authenticationReady || libraryChanged || webuiReloadTriggered) return;
     // 已有连接或正在握手：不再叠加第二个 socket
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1486,7 +1532,36 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
     socket.binaryType = 'arraybuffer';
     ws = socket;
 
+    const probe = { callback: nextReconnectCallbackId(), error: nextReconnectCallbackId() };
+    let checkingDevice = true;
+    let probeTimer: ReturnType<typeof setTimeout> | undefined;
     socket.addEventListener('open', () => {
+      if (ws !== socket) return;
+      // Probe on the very same socket as the queue. A successful HTTP health
+      // check says nothing about which library will receive those writes.
+      probeTimer = setTimeout(() => {
+        if (ws === socket && checkingDevice) socket.close();
+      }, OUTBOUND_QUEUE_TIMEOUT_MS);
+      socket.send(toWsPayload(encodeRendererMessage({
+        type: 'invoke', cmd: 'cloud_sync_get_device_id', ...probe, headers: {},
+        payload: { contentType: 'application/json', data: '{}' },
+      })));
+    });
+
+    const acceptConnection = (device: string | null) => {
+      if (hasEverOpened && (!device || device !== connectedDevice)) {
+        libraryChanged = true;
+        ws = null;
+        wsOpen = false;
+        socket.close();
+        while (outboundQueue.length) rejectQueuedItem(outboundQueue.shift()!, changedLibraryError);
+        showLibraryChanged(triggerWebuiReload);
+        return;
+      }
+      // A recovery profile can lack sync commands. Let the first session
+      // start so it can be repaired, but never replay across unverified sessions.
+      const rejoined = hasEverOpened;
+      connectedDevice = device;
       wsOpen = true;
       const recovered = reconnectAttempt > 0;
       if (!hasEverOpened && bootShortcut) {
@@ -1537,9 +1612,19 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
         if (next.read) next.read.socket = socket;
       }
       onSocketOpenHook?.();
-    });
+      if (rejoined) {
+        // Replaying a subscription cannot recover events sent while offline.
+        window.dispatchEvent(new Event('ds-webui-reconnected'));
+        // The export dialog may have unmounted. Only this page knows the
+        // browser download associated with the job.
+        for (const jobId of pendingBackupExportJobs.keys()) {
+          void tauriInternals?.invoke?.('data_governance_get_backup_job', { jobId }).catch(() => undefined);
+        }
+      }
+    };
 
     socket.addEventListener('message', (event) => {
+      if (ws !== socket || libraryChanged) return;
       lastWsMessageAt = Date.now();
       const rawData =
         typeof event.data === 'string'
@@ -1553,6 +1638,18 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
         return;
       }
 
+      if (checkingDevice) {
+        if (decoded.type !== 'result' || (decoded.callbackId !== probe.callback && decoded.callbackId !== probe.error)) return;
+        clearTimeout(probeTimer);
+        checkingDevice = false;
+        let identity: unknown;
+        if (decoded.callbackId === probe.callback && decoded.body.kind === 'json') {
+          try { identity = JSON.parse(decoded.body.data); }
+          catch { identity = null; }
+        }
+        acceptConnection(typeof identity === 'string' && identity.trim() ? identity : null);
+        return;
+      }
       if (decoded.type === 'listen-js') {
         const replayed = replayedListeners.get(decoded.handlerId);
         replayedListeners.delete(decoded.handlerId);
@@ -1580,38 +1677,17 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
         if (decoded.event === 'host://webui-reload') {
           triggerWebuiReload();
         }
-        if (decoded.event === 'backup-job-progress' && pendingBackupExportJobs.size > 0) {
-          try {
-            const payload = JSON.parse(decoded.payload) as {
-              job_id?: unknown;
-              status?: unknown;
-              result?: { success?: unknown } | null;
-            };
-            const jobId = typeof payload?.job_id === 'string' ? payload.job_id : null;
-            if (jobId && pendingBackupExportJobs.has(jobId)) {
-              const trackedPath = pendingBackupExportJobs.get(jobId)!;
-              if (payload.status === 'completed') {
-                pendingBackupExportJobs.delete(jobId);
-                if (payload.result?.success !== false) {
-                  maybeTriggerSavedExport(trackedPath);
-                } else {
-                  pendingSavesByPath.delete(trackedPath);
-                }
-              } else if (payload.status === 'failed' || payload.status === 'cancelled') {
-                pendingBackupExportJobs.delete(jobId);
-                pendingSavesByPath.delete(trackedPath);
-              }
-            }
-          } catch {
-            /* ignore malformed progress payload */
-          }
-        }
+        if (decoded.event === 'backup-job-progress') settleBackupExport(decoded.payload);
         decoded = { ...decoded, ids: decoded.ids.flatMap((id) => {
           const clientId = serverEventToClient.get(id);
           return clientId === undefined ? [] : [clientId];
         }) };
       } else if (decoded.type === 'result') {
         const invocation = inFlightInvokes.get(decoded.callbackId) ?? inFlightInvokes.get(decoded.otherId);
+        if (invocation?.cmd === 'data_governance_get_backup_job' && decoded.callbackId === invocation.callback
+            && decoded.body.kind === 'json') {
+          settleBackupExport(decoded.body.data);
+        }
         if (invocation && decoded.callbackId === invocation.callback &&
             !COALESCED_READ_CMDS.has(invocation.cmd) && !isReadCacheExempt(invocation.cmd)) {
           invalidateReadCache();
@@ -1644,6 +1720,7 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
     });
 
     socket.addEventListener('close', () => {
+      clearTimeout(probeTimer);
       // 旧 socket 的迟到 close：只清掉它自己的在途帧，新连接不受影响
       if (ws !== socket) {
         rejectPendingInvokes('WebSocket 连接已断开，请重试', socket);
@@ -1697,10 +1774,30 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
     triggerExportDownload(pending.exportId, pending.fileName);
   };
 
+  const settleBackupExport = (payload: string): void => {
+    if (!pendingBackupExportJobs.size) return;
+    let job: { job_id?: unknown; status?: unknown; result?: { success?: unknown } } | null;
+    try { job = JSON.parse(payload); }
+    catch { return; }
+    if (typeof job?.job_id !== 'string') return;
+    const path = pendingBackupExportJobs.get(job.job_id);
+    if (!path || (job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled')) return;
+    // The event and the status query may race. Deliver a completed export once.
+    pendingBackupExportJobs.delete(job.job_id);
+    if (job.status === 'completed' && job.result?.success === true) maybeTriggerSavedExport(path);
+    else pendingSavesByPath.delete(path);
+  };
+
   const handleBrowserLocalPlugin = (msg: InvokeMessage): boolean => {
     const { cmd } = msg;
 
     if (cmd.startsWith('plugin:window|') || cmd.startsWith('plugin:webview|')) {
+      if (cmd === 'plugin:window|get_all_windows') {
+        // WebUI exposes one logical window. Tauri's getByLabel maps this
+        // list of labels before restoring focus after assistant navigation.
+        replyLocal(msg, true, [windowLabel]);
+        return true;
+      }
       const sub = cmd.split('|')[1] ?? '';
       const dpr = window.devicePixelRatio || 1;
       const physSize = {
@@ -2150,6 +2247,10 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
 
   const transport: BridgeTransport = {
     send(message: RendererToMain) {
+      if (libraryChanged || webuiReloadTriggered) {
+        if (message.type === 'invoke') emitInvokeError(message, changedLibraryError);
+        return;
+      }
       if (message.type === 'invoke') {
         if (message.cmd === 'plugin:event|listen') {
           const args = parseJsonArgs(message);
@@ -2229,8 +2330,8 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
   const init: BridgeInit = {
     osName: clientOs,
     protocolScheme: window.location.protocol === 'https:' ? 'https' : 'http',
-    windowLabel: 'main',
-    webviewLabel: 'main',
+    windowLabel,
+    webviewLabel: windowLabel,
     sep: '/',
     delimiter: ':',
     dragDropEnabled: true,
@@ -2285,7 +2386,12 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
         ids,
       });
     }
+    return ids.length > 0;
   };
+
+  const dropTargets = () => [...activeListeners.entries()]
+    .filter(([, rec]) => rec.event === 'tauri://drag-drop')
+    .map(([id]) => id);
 
   const hasDraggedFiles = (e: DragEvent): boolean =>
     Boolean(e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files'));
@@ -2321,24 +2427,19 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
       const files = Array.from(e.dataTransfer?.files ?? []);
       if (files.length === 0) return;
       // Only intercept for `tauri://drag-drop` when a native drag listener is active on the page
-      const dropListenerIds = [...activeListeners.entries()]
-        .filter(([, rec]) => rec.event === 'tauri://drag-drop')
-        .map(([id]) => id);
+      const dropListenerIds = dropTargets();
       if (dropListenerIds.length === 0) return;
+      const deliver = captureBrowserDrop();
       e.preventDefault();
       e.stopPropagation();
       const dpr = window.devicePixelRatio || 1;
       const position = { x: e.clientX * dpr, y: e.clientY * dpr };
-      void Promise.all(files.map(stageBrowserFile)).then(
-        (paths) => {
-          // Uploads may take minutes on WAN. Do not import into a view mounted after the drop.
-          emitLocalTauriDragEvent('tauri://drag-drop', { paths, position }, dropListenerIds);
-        },
-        (err) => {
-          console.warn('[WebUI] Failed to stage dropped files:', err);
-          emitLocalTauriDragEvent('tauri://drag-leave', null);
-        },
-      );
+      transferFiles(files, (paths) => {
+        // Retrying a failed file must never send it into another view.
+        if (paths.length) return deliver(() => emitLocalTauriDragEvent('tauri://drag-drop', { paths, position }, dropListenerIds));
+        emitLocalTauriDragEvent('tauri://drag-leave', null);
+        return dropTargets().some((id) => dropListenerIds.includes(id));
+      });
     },
     true,
   );
@@ -2413,6 +2514,7 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
   // 网络恢复 / 回到前台：立刻重连，不等退避计时器；明确离线时立刻断开半开连接并展示断网提示
   window.addEventListener('online', triggerImmediateReconnect);
   window.addEventListener('offline', () => {
+    if (libraryChanged || webuiReloadTriggered) return;
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -2446,8 +2548,18 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
     connectWebSocket();
   });
   installPwaSupport({
-    onFilesOpened: (paths) => {
-      emitLocalTauriDragEvent('tauri://drag-drop', { paths, position: { x: 0, y: 0 } });
+    captureReceiver: () => {
+      // Cold launches may arrive before the first view has subscribed.
+      let ids = dropTargets();
+      let deliver = ids.length ? captureBrowserDrop() : undefined;
+      return (paths) => {
+        if (ids.length === 0) {
+          ids = dropTargets();
+          deliver = captureBrowserDrop();
+        }
+        if (!paths.length) return true;
+        return deliver!(() => emitLocalTauriDragEvent('tauri://drag-drop', { paths, position: { x: 0, y: 0 } }, ids));
+      };
     },
   });
 

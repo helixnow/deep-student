@@ -6,6 +6,7 @@ export const QUESTION_IMAGE_LOAD_ERROR = 'error';
 interface QuestionImageRef {
   id: string;
   mime: string;
+  hash?: string;
 }
 
 interface AttachmentContentResult {
@@ -13,10 +14,13 @@ interface AttachmentContentResult {
   found: boolean;
 }
 
-type FetchAttachmentContent = (attachmentId: string) => Promise<AttachmentContentResult>;
+type FetchAttachmentContent = (attachmentId: string, hash?: string) => Promise<AttachmentContentResult>;
 
-const fetchViaVfs: FetchAttachmentContent = (attachmentId) =>
-  invoke<AttachmentContentResult>('vfs_get_attachment_content', { attachmentId });
+export const fetchQuestionImageContent: FetchAttachmentContent = (attachmentId, hash) =>
+  invoke<AttachmentContentResult>('vfs_get_attachment_content', {
+    attachmentId,
+    ...(hash && /^[0-9a-f]{64}$/i.test(hash) ? { expectedImageHash: hash } : {}),
+  });
 
 /**
  * 按题目 images_json 批量取图，返回 id → data URL / 失败哨兵。
@@ -26,11 +30,11 @@ const fetchViaVfs: FetchAttachmentContent = (attachmentId) =>
  */
 export async function loadQuestionImageUrls(
   images: readonly QuestionImageRef[],
-  fetchContent: FetchAttachmentContent = fetchViaVfs,
+  fetchContent: FetchAttachmentContent = fetchQuestionImageContent,
 ): Promise<Record<string, string>> {
   const results = await Promise.allSettled(
     images.map(async (img) => {
-      const result = await fetchContent(img.id);
+      const result = await fetchContent(img.id, img.hash);
       return result.found && result.content
         ? `data:${img.mime};base64,${result.content}`
         : QUESTION_IMAGE_LOAD_ERROR;

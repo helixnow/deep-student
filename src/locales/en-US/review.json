@@ -1,5 +1,6 @@
 {
   "title": "Review Plan",
+  "loadFailed": "Couldn’t load the review plan",
   "subtitle": "FSRS smart spaced repetition · review right before you forget",
   "unknownQuestion": "Unknown question",
   "interval": "Interval",
@@ -34,8 +35,9 @@
   "todayReview": {
     "title": "Today's Review",
     "hasDue": "You have {{count}} items to review",
-    "noDue": "Great job! No items to review today",
+    "noDue": "No questions are due right now",
     "itemsUnit": "items to review",
+    "available": "{{count}} available now",
     "estimatedTime": "about {{count}} min"
   },
 
@@ -61,8 +63,8 @@
   },
 
   "empty": {
-    "title": "All Done!",
-    "description": "Today's due questions are all consolidated. FSRS has scheduled your upcoming reviews — see you tomorrow!",
+    "title": "No questions are due right now",
+    "description": "More questions may be due later today. Check the review calendar for upcoming reviews.",
     "masteredChip": "{{count}} mastered",
     "viewCalendar": "View review history"
   },
@@ -79,6 +81,11 @@
   "session": {
     "noItems": "All caught up on due questions",
     "noItemsHint": "FSRS smart scheduling will bring questions back right before you forget, and new mistakes from practice join automatically.",
+    "changedWhileOpen": "The question or its schedule changed. Your rating was not saved. Reloading clears your answer to this question.",
+    "reloadFailed": "Could not reload the question and schedule. Your answer is still here. Try again or skip this question.",
+    "noLongerAvailable": "The question or its schedule was removed or suspended. Skip this question to continue.",
+    "skipChanged": "Skip question",
+    "reloadCurrent": "Reload question",
     "submitFailed": "Could not save the review. Please try again.",
     "submitFailedTitle": "Could not save review",
     "exitTitle": "End this review session?",
@@ -143,6 +150,8 @@
   },
 
   "complete": {
+    "noneRated": "No ratings this session",
+    "allSkipped": "You skipped all the questions. This session saved no reviews and made no changes to your schedule.",
     "excellent": "Excellent!",
     "excellentMsg": "Sharp recall! FSRS has stretched the intervals on these questions so you spend less time re-drilling.",
     "good": "Well Done!",
@@ -162,14 +171,14 @@
 
   "calendar": {
     "title": "Review Calendar",
-    "subtitle": "Track your review history",
+    "subtitle": "Based on reviews stored here. Restore a full backup to move this calendar.",
     "today": "Today",
     "totalReviews": "Total Reviews",
     "passed": "Passed",
     "accuracy": "Accuracy",
-    "history": "History",
-    "noData": "No reviews on this day",
-    "emptyHint": "Complete some reviews and your study footprint will light up here",
+    "history": "Reviews on this device",
+    "noData": "No reviews recorded here for this day",
+    "emptyHint": "Review plans sync. Use a full backup to transfer the calendar and daily history.",
     "less": "Less",
     "more": "More",
     "currentStreak": "Current Streak",

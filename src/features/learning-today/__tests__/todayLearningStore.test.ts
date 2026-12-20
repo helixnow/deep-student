@@ -59,6 +59,32 @@ describe('todayLearningStore', () => {
     }
   });
 
+  it('does not drop a sync during startup and replaces a timer even if the due count did not change', async () => {
+    vi.useFakeTimers();
+    const at = Date.now();
+    const zero = { cards: 0, mistakes: 0, notes: 1, dueNotes: [] };
+    loadTodayLearning.mockReset()
+      .mockResolvedValueOnce({ ...zero, planRefreshAt: at + 10_000 })
+      .mockResolvedValueOnce({ ...zero, planRefreshAt: at + 60_000 })
+      .mockResolvedValueOnce({ ...zero, mistakes: 1, planRefreshAt: at + 90_000 });
+    const unsubscribe = subscribeTodayLearning(() => {});
+    try {
+      window.dispatchEvent(new CustomEvent(TODAY_LEARNING_REFRESH_EVENT));
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(loadTodayLearning).toHaveBeenCalledTimes(2);
+      expect(getTodayLearningSnapshot().mistakes).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(loadTodayLearning).toHaveBeenCalledTimes(3);
+      expect(loadTodayLearning.mock.calls[2]?.[2]).toBe('mistakes');
+      expect(getTodayLearningSnapshot().mistakes).toBe(1);
+    } finally {
+      unsubscribe();
+      await vi.advanceTimersByTimeAsync(30_000);
+      vi.useRealTimers();
+    }
+    expect(loadTodayLearning).toHaveBeenCalledTimes(3);
+  });
+
   it('coalesces a refresh triggered while another refresh is still in flight', async () => {
     let releaseFirst!: () => void;
     const firstPending = new Promise<void>((resolve) => { releaseFirst = resolve; });

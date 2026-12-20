@@ -381,6 +381,10 @@ export function setInsightCardStatus(db: SqlExecutor, cardId: string,
   [cardId, status, nowIso()]);
 }
 
+export function isDeletedInsightCard(db: SqlExecutor, cardId: string): boolean {
+  return !!db.get('SELECT 1 FROM insights WHERE id=?1 AND deleted_at IS NOT NULL', [cardId]);
+}
+
 export function softDeleteInsightCard(db: SqlExecutor, cardId: string): void {
   const now = nowIso();
   db.run(`UPDATE insights

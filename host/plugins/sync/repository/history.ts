@@ -1,16 +1,19 @@
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { toRfc3339, toRfc3339Opts } from '../../../platform/time/index.ts';
-import type { JsonValue } from '../api.ts';
-import type { EngineChange } from '../src/change-payload.ts';
+import { removed, reviewOwner, type EngineChange } from '../src/change-payload.ts';
 import type { DbJson } from '../../../platform/util/lossless-json.ts';
-import { isJsonObject, parseJsonLossless } from '../../../platform/util/lossless-json.ts';
+import { isJsonFloat, isJsonObject, parseJsonLossless, stringifyJsonLossless } from '../../../platform/util/lossless-json.ts';
 import type { SnapshotBatchSummary } from '../src/history.ts';
-import { DEFAULT_MAX_BATCHES, newBatchId, REASON_ROLLBACK_UNDO, type RollbackOutcome } from '../src/history.ts';
+import { DEFAULT_MAX_BATCHES, newBatchId, REASON_CONFLICT_RESOLVE, REASON_RESTORED_SOURCE, REASON_ROLLBACK_UNDO, type RollbackOutcome } from '../src/history.ts';
 import { SyncError } from '../src/errors.ts';
 import { lwwTimestampMillis, timestampValueToLwwString } from '../src/lww.ts';
-import { getRecordData, normalizeSqliteSecondDeleteTimestamp, recordsSemanticallyEqualForSync } from './record-data.ts';
-import { logicalRecordId, syncCompositeKeyColumns, tableExists } from './sqlite-values.ts';
+import { getRecordData, normalizeSqliteSecondDeleteTimestamp, recordsSemanticallyEqualForSync, stampPublishedRecord } from './record-data.ts';
+import { columnDeclaredType, logicalRecordId, syncCompositeKeyColumns, tableExists } from './sqlite-values.ts';
 import { applyDownloadedChangesForceExactWithHooks } from './apply.ts';
+import { checkPendingRecordDecisions, reviewChildKeys } from './conflicts.ts';
+import { keyOf } from './apply-shared.ts';
+import { bumpUpdatedAtAndLog } from './conflict-copy.ts';
+import { validateNoteFormatDecision } from './note-format-decisions.ts';
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
@@ -49,13 +52,13 @@ function pruneBatches(db: SqlExecutor, maxBatches: number): number {
   ensureHistoryTable(db);
   try {
     return db.run(
-      `DELETE FROM __sync_record_history WHERE batch_id NOT IN (
-         SELECT batch_id FROM __sync_record_history
+      `DELETE FROM __sync_record_history WHERE reason<>?2 AND batch_id NOT IN (
+         SELECT batch_id FROM __sync_record_history WHERE reason<>?2
          GROUP BY batch_id
          ORDER BY MAX(id) DESC
          LIMIT ?1
        )`,
-      [Math.trunc(maxBatches)],
+      [Math.trunc(maxBatches), REASON_RESTORED_SOURCE],
     ).changes;
   } catch (error) {
     databaseError(`清理历史快照失败: ${message(error)}`);
@@ -69,13 +72,13 @@ export function snapshotRecordWithData(
   reason: string,
   tableName: string,
   recordId: string,
-  current: JsonValue | null,
+  current: DbJson,
 ): boolean {
   ensureHistoryTable(db);
   let dataJson: string | null = null;
   if (current !== null) {
     try {
-      dataJson = JSON.stringify(current);
+      dataJson = stringifyJsonLossless(current);
     } catch (error) {
       databaseError(`序列化快照数据失败: ${message(error)}`);
     }
@@ -167,6 +170,7 @@ export function listBatches(db: SqlExecutor, limit: number): SnapshotBatchSummar
 }
 
 interface HistorySnapshotRow {
+  reason: string;
   table_name: string;
   record_id: string;
   existed: boolean;
@@ -183,7 +187,26 @@ export function snapshotRecord(
   idColumn: string,
 ): boolean {
   const current = getRecordData(db, tableName, recordId, idColumn);
-  return snapshotRecordWithData(db, batchId, reason, tableName, recordId, current as JsonValue | null);
+  return snapshotRecordWithData(db, batchId, reason, tableName, recordId, current);
+}
+
+/** Earlier snapshots used JSON.stringify on JsonFloat instances, embedding
+ * their two JS fields. Decode that exact representation at the SQL boundary
+ * only. Text, user JSON, nested objects and the original snapshot stay intact. */
+function readSnapshotData(db: SqlExecutor, table: string, raw: string): DbJson {
+  const row = parseJsonLossless(raw);
+  if (!isJsonObject(row)) return row;
+  for (const [column, cell] of Object.entries(row)) {
+    if (!isJsonObject(cell) || Object.keys(cell).length !== 2 || typeof cell.source !== 'string'
+      || !('value' in cell) || !/^(?:REAL|FLOAT|DOUBLE|NUMERIC|DECIMAL)\b/i.test(columnDeclaredType(db, table, column) ?? '')) continue;
+    const number = parseJsonLossless(cell.source);
+    const value = isJsonFloat(cell.value) ? cell.value.value : cell.value;
+    if (!isJsonFloat(number) || !Number.isFinite(number.value) || number.value !== value) {
+      databaseError(`快照数值不一致: ${table}.${column}`);
+    }
+    row[column] = number;
+  }
+  return row;
 }
 
 function recordLwwMillis(data: DbJson | null | undefined): bigint | null {
@@ -262,21 +285,18 @@ function nextRollbackTimestamp(
 }
 
 /** `refresh_updated_at`（history.rs:315）：保留原值的数值/字符串形态。 */
-function refreshUpdatedAt(data: DbJson, millis: bigint, rfc3339: string): DbJson {
-  if (!isJsonObject(data)) return data;
+function refreshUpdatedAt(table: string, data: DbJson, millis: bigint, rfc3339: string): void {
+  if (!isJsonObject(data)) return;
   const current = data.updated_at;
-  if (current === undefined) return data;
-  data.updated_at = typeof current === 'number' || typeof current === 'bigint'
-    ? millis
-    : rfc3339;
-  return data;
+  if (current === undefined) return;
+  stampPublishedRecord(table, data, typeof current === 'number' || typeof current === 'bigint' ? millis : rfc3339);
 }
 
 function loadBatchSnapshots(db: SqlExecutor, batchId: string): HistorySnapshotRow[] {
   let rows;
   try {
-    rows = db.all<{ table_name: string; record_id: string; existed: number | bigint; data_json: string | null }>(
-      `SELECT table_name, record_id, existed, data_json
+    rows = db.all<{ reason: string; table_name: string; record_id: string; existed: number | bigint; data_json: string | null }>(
+      `SELECT reason, table_name, record_id, existed, data_json
        FROM __sync_record_history WHERE batch_id = ?1 ORDER BY id ASC`,
       [batchId],
     );
@@ -284,11 +304,65 @@ function loadBatchSnapshots(db: SqlExecutor, batchId: string): HistorySnapshotRo
     databaseError(`读取快照失败: ${message(error)}`);
   }
   return rows.map(row => ({
+    reason: row.reason,
     table_name: row.table_name,
     record_id: row.record_id,
     existed: Number(row.existed) !== 0,
     data_json: row.data_json,
   }));
+}
+
+/** A reset replaces the card's UNIQUE state. A soft delete leaves that key
+ * occupied, redirecting the previous state's logs to the retired ID. Only
+ * retire a complete replacement branch recorded by this exact batch. */
+function prepareReviewRollback(db: SqlExecutor, changes: EngineChange[], snapshots: HistorySnapshotRow[], clocks: Map<string, string>): void {
+  const restores = changes.filter(change => change.table_name === 'fsrs_card_states' && reviewOwner(change));
+  if (!restores.length) return;
+  const deletions = new Map(changes.filter(row => row.operation === 'Delete')
+    .map(row => [keyOf(row.table_name, row.record_id), row]));
+  for (const restore of restores) {
+    const card = reviewOwner(restore)!;
+    const state = db.get<{ id: string; updated_at: string }>(
+      'SELECT id,updated_at FROM fsrs_card_states WHERE anki_card_id=?1', [card]);
+    if (!state || state.id === restore.record_id) continue;
+    const reason = snapshots.find(row => row.table_name === restore.table_name && row.record_id === restore.record_id)?.reason;
+    if (reason === REASON_CONFLICT_RESOLVE && tableExists(db, '__sync_conflicts')) {
+      const decision = db.get<{ resolved_at: string }>(`SELECT resolved_at FROM __sync_conflicts
+        WHERE table_name='anki_cards' AND record_id=?1 AND side='cloud' AND resolution='keep_cloud'
+        ORDER BY id DESC LIMIT 1`, [card]);
+      if (decision && decision.resolved_at !== state.updated_at) {
+        databaseError('卡片的复习状态已在冲突处理后修改，无法覆盖后续进度');
+      }
+    }
+    reviewChildKeys(db, card, (table, id) => {
+      if (table === 'fsrs7_log_memory' && (!tableExists(db, table)
+          || !db.pluck('SELECT 1 FROM fsrs7_log_memory WHERE log_id=?1', [id]))) return;
+      const deletion = deletions.get(keyOf(table, id));
+      if (!deletion) databaseError('卡片存在快照之外的复习状态或记录，无法回退重置');
+      deletion.hard_delete = true;
+    });
+    // Republish the current card text, never an older copy. Fresh peers
+    // recognize a superseded reset only when card and history agree on
+    // one decision clock, including any previously uploaded deletion.
+    if (!tableExists(db, 'anki_cards')) continue;
+    const owner = getRecordData(db, 'anki_cards', card, 'id');
+    if (!isJsonObject(owner) || owner.deleted_at != null) continue;
+    if (reason === REASON_ROLLBACK_UNDO && owner.updated_at !== state.updated_at) {
+      databaseError('卡片或复习状态已在回退后修改，无法覆盖后续进度');
+    }
+    const branch = changes.filter(row => reviewOwner(row) === card
+      || (row.table_name === 'anki_cards' && row.record_id === card && !removed(row)));
+    let clock = nextRollbackTimestamp(db, 'anki_cards', card, owner, null);
+    for (const row of branch) {
+      const millis = lwwTimestampMillis(row.changed_at);
+      if (millis !== null && millis > clock.millis) clock = { millis, rfc3339: row.changed_at };
+    }
+    for (const row of branch) {
+      row.changed_at = clock.rfc3339;
+      refreshUpdatedAt(row.table_name, row.data, clock.millis, clock.rfc3339);
+    }
+    clocks.set(card, clock.rfc3339);
+  }
 }
 
 /** `history.rs:348-540` `rollback_batch`。 */
@@ -297,6 +371,7 @@ export function rollbackBatch(
   batchId: string,
   idColumnMap: ReadonlyMap<string, string> | null,
   databaseName: string | null,
+  recomputeMastery?: (tx: SqlExecutor) => void,
 ): RollbackOutcome {
   ensureHistoryTable(db);
 
@@ -308,6 +383,9 @@ export function rollbackBatch(
     ) ?? null;
   } catch (error) {
     databaseError(`读取快照批次状态失败: ${message(error)}`);
+  }
+  if (db.get('SELECT 1 FROM __sync_record_history WHERE batch_id=?1 AND reason=?2', [batchId, REASON_RESTORED_SOURCE])) {
+    databaseError('备份中的原设备同步记录仅供查看，不能在此设备回滚');
   }
   if (alreadyRolledBack !== null) {
     databaseError(`快照批次 ${batchId} 已回退过，不能重复回退（回退本身已生成新的撤销点批次）`);
@@ -334,7 +412,7 @@ export function rollbackBatch(
       }
       let value: DbJson;
       try {
-        value = parseJsonLossless(snapshot.data_json);
+        value = readSnapshotData(db, snapshot.table_name, snapshot.data_json);
       } catch (error) {
         databaseError(`解析快照数据失败: ${message(error)}`);
       }
@@ -343,7 +421,7 @@ export function rollbackBatch(
         continue;
       }
       const rollback = nextRollbackTimestamp(db, snapshot.table_name, snapshot.record_id, current, value);
-      refreshUpdatedAt(value, rollback.millis, rollback.rfc3339);
+      refreshUpdatedAt(snapshot.table_name, value, rollback.millis, rollback.rfc3339);
       restored += 1;
       changes.push({
         table_name: snapshot.table_name,
@@ -368,6 +446,9 @@ export function rollbackBatch(
         table_name: snapshot.table_name,
         record_id: snapshot.record_id,
         operation: 'Delete',
+        // Reset physically removes submissions. A soft tombstone would
+        // keep the request ID occupied and leak the old verdict on retry.
+        ...(snapshot.table_name === 'answer_submissions' && { hard_delete: true }),
         data: null,
         changed_at: rollback.rfc3339,
         change_log_id: null,
@@ -399,6 +480,7 @@ export function rollbackBatch(
     id_column: idColumnMap?.get(change.table_name) ?? 'id',
   }));
   const undoBatch = undoBatchId;
+  const reviewClocks = new Map<string, string>();
 
   applyDownloadedChangesForceExactWithHooks(
     db,
@@ -406,11 +488,26 @@ export function rollbackBatch(
     { deviceId: '', idColumnMap },
     {
       preflight(tx) {
+        checkPendingRecordDecisions(tx, changes);
+        prepareReviewRollback(tx, changes, snapshots, reviewClocks);
         for (const target of undoTargets) {
           snapshotRecord(tx, undoBatch, REASON_ROLLBACK_UNDO, target.table_name, target.record_id, target.id_column);
         }
       },
       finalize(tx) {
+        for (const change of changes) {
+          if (change.table_name === 'note_document_formats') validateNoteFormatDecision(tx, change.record_id);
+        }
+        for (const [card, clock] of reviewClocks) {
+          bumpUpdatedAtAndLog(tx, 'anki_cards', card, clock, Date.parse(clock));
+          if (tableExists(tx, 'fsrs7_log_memory') && tableExists(tx, '__change_log')) {
+            tx.run(`UPDATE __change_log SET changed_at=?1 WHERE sync_version=0 AND table_name='fsrs7_log_memory'
+              AND record_id IN (SELECT id FROM fsrs_review_logs WHERE anki_card_id=?2)`, [clock, card]);
+          }
+        }
+        if (databaseName === 'vfs' && changes.some(change => change.table_name === 'mastery_events')) {
+          recomputeMastery?.(tx);
+        }
         try {
           tx.run(
             'UPDATE __sync_record_history SET rolled_back_at = ?1 WHERE batch_id = ?2',

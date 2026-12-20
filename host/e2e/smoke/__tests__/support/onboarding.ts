@@ -1,15 +1,17 @@
 import { expect, type Page } from '@playwright/test';
 
 /**
- * First run on an empty data root: accept the agreement through the visible button, then dismiss the welcome
+ * First run on an empty data root: check consent and confirm with the visible button, then dismiss the welcome
  * dialog ("先随便看看") and the desktop tour. Both appear asynchronously and in either order, so keep
  * dismissing until neither has been visible for a while.
  */
-/** Accessible name of the first-run agreement button. */
-export const AGREEMENT_BUTTON = /我已阅读并同意|I have read and agree/;
+export async function acceptAgreement(page: Page): Promise<void> {
+  await page.getByTestId('user-agreement-consent-checkbox').check({ timeout: 60_000 });
+  await page.getByTestId('user-agreement-agree-continue').click();
+}
 
 export async function passFirstRun(page: Page): Promise<void> {
-  await page.getByRole('button', { name: AGREEMENT_BUTTON }).click({ timeout: 60_000 });
+  await acceptAgreement(page);
   await dismissWelcome(page);
 }
 

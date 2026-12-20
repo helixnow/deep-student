@@ -64,6 +64,7 @@
     "title": "找回学习记录",
     "empty": "输入至少 2 个字开始搜索",
     "searching": "正在查找你的学习内容…",
+    "resource_fallback": "学习资料",
     "conversation_fallback": "历史会话",
     "found": "找到 {{count}} 项",
     "none": "没有找到相关内容",

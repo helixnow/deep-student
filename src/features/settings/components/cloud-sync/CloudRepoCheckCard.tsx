@@ -3,33 +3,47 @@ import { useTranslation } from 'react-i18next';
 import { CheckCircle, CircleNotch, ShieldCheck, WarningCircle, XCircle } from '@phosphor-icons/react';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
+import { DsAlertDialog } from '@/components/ui/DsDialog';
 import * as cloudApi from '@/utils/cloudStorageApi';
-import { BAD_OBJECT_KINDS, MANIFEST_KINDS, type RepoCheckReport } from './types';
+import {
+  BAD_OBJECT_KINDS, MANIFEST_KINDS, isRecoverableBackup, type RecoverableBackup, type RepoCheckReport,
+} from './types';
 
 interface CloudRepoCheckCardProps {
   syncStatus: cloudApi.SyncStatus | null;
+  deleting: boolean;
   repoChecking: boolean;
   uploading: boolean;
   downloading: boolean;
   connectionStatus: 'unknown' | 'connected' | 'failed';
   repoCheckError: string | null;
   repoCheckReport: RepoCheckReport | null;
+  pendingRecovery: RecoverableBackup | null;
+  setPendingRecovery: (problem: RecoverableBackup | null) => void;
+  onRecover: () => Promise<void>;
   onRunRepoCheck: () => void;
 }
 
 export const CloudRepoCheckCard: React.FC<CloudRepoCheckCardProps> = ({
   syncStatus,
+  deleting,
   repoChecking,
   uploading,
   downloading,
   connectionStatus,
   repoCheckError,
   repoCheckReport,
+  pendingRecovery,
+  setPendingRecovery,
+  onRecover,
   onRunRepoCheck,
 }) => {
-  const { t } = useTranslation(['cloudStorage']);
+  const { t } = useTranslation(['cloudStorage', 'common']);
 
-  if (!syncStatus) return null;
+  // A lost primary manifest can itself prevent the version list from loading.
+  if (!syncStatus && connectionStatus !== 'connected') return null;
+  const busy = deleting || repoChecking || uploading || downloading || connectionStatus !== 'connected';
+  const selected = pendingRecovery && repoCheckReport?.problems.includes(pendingRecovery) ? pendingRecovery : null;
 
   return (
     <div className="border-t border-border/40 pt-4 space-y-3">
@@ -42,7 +56,7 @@ export const CloudRepoCheckCard: React.FC<CloudRepoCheckCardProps> = ({
       <DsButton
         size="sm"
         variant="outline"
-        disabled={repoChecking || uploading || downloading || connectionStatus !== 'connected'}
+        disabled={busy}
         onClick={onRunRepoCheck}
       >
         {repoChecking ? (
@@ -73,8 +87,8 @@ export const CloudRepoCheckCard: React.FC<CloudRepoCheckCardProps> = ({
       {repoCheckReport && (
         <div className="space-y-3 text-sm">
           {repoCheckReport.status === 'ok' && (
-            <div className="flex items-start gap-2 rounded-lg border border-success/40 bg-success/10 p-3 text-success">
-              <CheckCircle size={16} className="mt-0.5 shrink-0" aria-hidden />
+            <div className="flex items-start gap-2 rounded-lg border border-success/40 bg-success/10 p-3 text-foreground">
+              <CheckCircle size={16} className="mt-0.5 shrink-0 text-success" aria-hidden />
               <p className="font-medium">{t('cloudStorage:repoCheck.statusOk')}</p>
             </div>
           )}
@@ -131,7 +145,7 @@ export const CloudRepoCheckCard: React.FC<CloudRepoCheckCardProps> = ({
                       key={`${problem.kind}-${problem.objectKey ?? ''}-${index}`}
                       className="rounded-md border border-destructive/30 bg-destructive/5 p-2 text-xs"
                     >
-                      <div className="font-medium text-destructive">
+                      <div className="font-medium break-all text-destructive">
                         {t(`cloudStorage:repoCheck.problemKind.${problem.kind}`, {
                           defaultValue: problem.kind,
                         })}
@@ -142,11 +156,23 @@ export const CloudRepoCheckCard: React.FC<CloudRepoCheckCardProps> = ({
                         )}
                       </div>
                       {problem.objectKey && (
-                        <div className="mt-0.5 break-all font-mono text-muted-foreground">
+                        <div id={`cloud-check-object-${index}`} className="mt-0.5 break-all font-mono text-muted-foreground">
                           {problem.objectKey}
                         </div>
                       )}
-                      <div className="mt-0.5 leading-relaxed text-muted-foreground">{problem.detail}</div>
+                      <div className="mt-0.5 break-words leading-relaxed text-muted-foreground">{problem.detail}</div>
+                      {isRecoverableBackup(problem) && (
+                        <DsButton
+                          size="sm"
+                          variant="outline"
+                          className="mt-2"
+                          aria-describedby={`cloud-check-object-${index}`}
+                          disabled={busy}
+                          onClick={() => setPendingRecovery(problem)}
+                        >
+                          {t('cloudStorage:repoCheck.recover')}
+                        </DsButton>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -185,6 +211,27 @@ export const CloudRepoCheckCard: React.FC<CloudRepoCheckCardProps> = ({
           )}
         </div>
       )}
+      <DsAlertDialog
+        open={!!selected}
+        onOpenChange={open => { if (!open) setPendingRecovery(null); }}
+        title={t('cloudStorage:repoCheck.recoverTitle')}
+        description={t('cloudStorage:repoCheck.recoverHint')}
+        confirmText={t('cloudStorage:repoCheck.recover')}
+        confirmVariant="primary"
+        cancelText={t('common:actions.cancel')}
+        disabled={busy || !selected}
+        onConfirm={onRecover}
+      >
+        {selected && (
+          <div className="space-y-2 text-sm">
+            <p className="break-all font-mono text-xs">{selected.objectKey}</p>
+            <p className={selected.kind === 'orphanObject' ? 'font-medium text-foreground' : 'text-muted-foreground'}>
+              {t(selected.kind === 'orphanObject'
+                ? 'cloudStorage:repoCheck.noChecksumHint' : 'cloudStorage:repoCheck.hasChecksumHint')}
+            </p>
+          </div>
+        )}
+      </DsAlertDialog>
     </div>
   );
 };

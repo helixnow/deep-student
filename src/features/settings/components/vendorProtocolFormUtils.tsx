@@ -6,12 +6,13 @@ import type {
   GatewayProbeProtocol,
   GatewayProtocolProbeResult,
 } from '@/components/onboarding/byok/endpointProber';
-import type { ApiProtocol } from '@/types';
+import type { ApiProtocol, VendorConfig } from '@/types';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
 import {
   getAllowedProtocolsForProviderType,
   providerSupportsOpenAiResponses,
+  resolveOfficialNativeProtocol,
 } from '@/utils/providerProtocolRegistry';
 
 export type PromptCacheRoutingMode = 'auto' | 'on' | 'off';
@@ -30,13 +31,62 @@ export const PROBED_GATEWAY_PROTOCOLS: readonly GatewayProbeProtocol[] = [
 
 export const safeParseOrigin = (url?: string | null): string | null => {
   const trimmed = (url ?? '').trim();
-  if (!trimmed) return null;
+  // URL() also accepts incomplete input like "https:host" and opaque schemes.
+  if (!/^https?:\/\/[^/\\?#\s]/i.test(trimmed)) return null;
   try {
     return new URL(trimmed).origin;
   } catch {
     return null;
   }
 };
+
+// A saved mask is a reference to a secret at the *old* endpoint. Only its
+// field name (and position in the fallback pool) belongs in the new form.
+export function vendorCredentialChange(saved: VendorConfig, baseUrl: string) {
+  const origin = safeParseOrigin(baseUrl);
+  if (origin && origin === safeParseOrigin(saved.baseUrl)) return null;
+  const usesKey = saved.authMode !== 'none' && !saved.noApiKey;
+  const primary = usesKey && Boolean(saved.apiKey?.trim());
+  const backups = usesKey ? (saved.apiKeys ?? []).filter(key => key.trim()).length : 0;
+  const headers = Object.keys(saved.headers ?? {}).filter(name => name.trim() && saved.headers?.[name]?.trim());
+  return primary || backups || headers.length ? { origin, primary, backups, headers } : null;
+}
+
+// Both the quick editor and full editor must switch protocol and credentials
+// together. Path-only edits keep the current draft, including explicit omissions.
+export function vendorUrlChanges(
+  saved: VendorConfig,
+  draft: Partial<VendorConfig>,
+  baseUrl: string,
+): Partial<VendorConfig> {
+  const origin = safeParseOrigin(baseUrl);
+  if (origin && origin === safeParseOrigin(draft.baseUrl)) return { baseUrl };
+  if (origin && origin === safeParseOrigin(saved.baseUrl)) {
+    return {
+      baseUrl,
+      apiKey: saved.apiKey,
+      apiKeys: saved.apiKeys,
+      headers: saved.headers ?? {},
+      apiProtocol: saved.apiProtocol,
+      supportsOpenAIResponses: saved.supportsOpenAIResponses,
+    };
+  }
+  const change = vendorCredentialChange(saved, baseUrl);
+  const native = resolveOfficialNativeProtocol(baseUrl);
+  const provider = saved.providerType?.trim().toLowerCase();
+  const resetSupport = origin && (!provider || provider === 'custom' || provider === 'general')
+    && (draft.apiProtocol ?? saved.apiProtocol) !== 'openai_responses';
+  return {
+    baseUrl,
+    ...(native ? { apiProtocol: native } : {}),
+    ...(resetSupport ? { supportsOpenAIResponses: false } : {}),
+    apiKey: '',
+    apiKeys: Array<string>(change?.backups ?? 0).fill(''),
+    headers: Object.fromEntries((change?.headers ?? []).map(name => [name, ''])),
+  };
+}
+
+export const isEnteredCredential = (value?: string) => Boolean(value?.trim() && !/^\*+$/.test(value.trim()));
 
 export const resolveVendorSupportsOpenAIResponses = (args: {
   providerType?: string | null;

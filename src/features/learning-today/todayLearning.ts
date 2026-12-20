@@ -13,7 +13,11 @@ import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { learningPropsFromMetadata, localCalendarDate, readNoteLearningProps } from '@/features/notes/noteLearningProps';
 import { requestLearningHubQuickAccess } from '@/features/learning-hub/navigation/quickAccessRequest';
 
+export type LearningSource = 'cards' | 'mistakes' | 'notes';
+
 export interface TodayLearning {
+  /** Affected counts are last known values, or unavailable on first load. */
+  failed?: LearningSource[];
   cards: number;
   mistakes: number;
   notes: number;
@@ -21,6 +25,8 @@ export interface TodayLearning {
   /** 卡片 / 错题复习计划 / 笔记总数；读取失败时缺省（不能据此判断「新用户」） */
   cardsTotal?: number;
   plansTotal?: number;
+  /** Browser-local wake-up for the host's next learning step or midnight. */
+  planRefreshAt?: number;
   notesTotal?: number;
 }
 
@@ -31,41 +37,57 @@ async function countNotesStatus(now: Date): Promise<{
   const today = localCalendarDate(now);
   const due: TodayLearning['dueNotes'] = [];
   let total = 0;
-  let listedAnyPage = false;
-  for (let offset = 0; offset < 10_000; offset += 500) {
-    const page = await dstu.list('/', { typeFilter: 'note', offset, limit: 500 });
-    if (!page.ok) break;
-    listedAnyPage = true;
+  const pageSize = 500;
+  for (let offset = 0; ; offset += pageSize) {
+    const page = await dstu.list('/', { typeFilter: 'note', offset, limit: pageSize });
+    if (!page.ok) throw new Error('Unable to read notes');
     total += page.value.length;
     for (const node of page.value as DstuNode[]) {
       const { reviewDate } = readNoteLearningProps(learningPropsFromMetadata(node.metadata));
       if (reviewDate && reviewDate <= today) due.push({ id: node.id, name: node.name, reviewDate });
     }
-    if (page.value.length < 500) break;
+    if (page.value.length < pageSize) {
+      return { dueNotes: due.sort((a, b) => a.reviewDate.localeCompare(b.reviewDate)), notesTotal: total };
+    }
   }
-  return {
-    dueNotes: due.sort((a, b) => a.reviewDate.localeCompare(b.reviewDate)),
-    ...(listedAnyPage ? { notesTotal: total } : {}),
-  };
 }
 
-export async function loadTodayLearning(now = new Date()): Promise<TodayLearning> {
-  const [cardStats, planStats, notesStatus] = await Promise.all([
-    invoke<{ due?: number; total?: number }>('fsrs_get_stats').catch(() => null),
-    invoke<{ due_today?: number; total_plans?: number }>('review_plan_get_stats', { examId: null }).catch(() => null),
-    countNotesStatus(now).catch(() => ({ dueNotes: [] as TodayLearning['dueNotes'] })),
-  ]);
-  return {
-    cards: cardStats?.due ?? 0,
-    mistakes: planStats?.due_today ?? 0,
-    notes: notesStatus.dueNotes.length,
-    dueNotes: notesStatus.dueNotes,
-    ...(typeof cardStats?.total === 'number' ? { cardsTotal: cardStats.total } : {}),
-    ...(typeof planStats?.total_plans === 'number' ? { plansTotal: planStats.total_plans } : {}),
-    ...('notesTotal' in notesStatus && typeof notesStatus.notesTotal === 'number'
-      ? { notesTotal: notesStatus.notesTotal }
-      : {}),
-  };
+export async function loadTodayLearning(
+  now = new Date(),
+  previous?: TodayLearning,
+  retryOnly: boolean | 'mistakes' = false,
+): Promise<TodayLearning> {
+  const next: TodayLearning = previous ? { ...previous } : { cards: 0, mistakes: 0, notes: 0, dueNotes: [] };
+  const sources: LearningSource[] = retryOnly === 'mistakes' ? ['mistakes']
+    : retryOnly && previous ? previous.failed ?? [] : ['cards', 'mistakes', 'notes'];
+  const results = await Promise.allSettled(sources.map(async (source) => {
+    if (source === 'cards') {
+      const stats = await invoke<{ due?: number; total?: number }>('fsrs_get_stats');
+      if (typeof stats.due !== 'number') throw new Error('Missing card count');
+      next.cards = stats.due;
+      next.cardsTotal = stats.total;
+    } else if (source === 'mistakes') {
+      delete next.planRefreshAt;
+      const stats = await invoke<{ due_today?: number; total_plans?: number; next_refresh_in_ms?: number }>(
+        'review_plan_get_stats', { examId: null },
+      );
+      if (typeof stats.due_today !== 'number') throw new Error('Missing plan count');
+      next.mistakes = stats.due_today;
+      next.plansTotal = stats.total_plans;
+      const delay = stats.next_refresh_in_ms;
+      if (delay && delay > 0 && Number.isFinite(delay)) next.planRefreshAt = Date.now() + delay;
+    } else {
+      const notes = await countNotesStatus(now);
+      next.notes = notes.dueNotes.length;
+      next.dueNotes = notes.dueNotes;
+      next.notesTotal = notes.notesTotal;
+    }
+  }));
+  const failed = (previous?.failed ?? []).filter(source => !sources.includes(source));
+  failed.push(...sources.filter((_, index) => results[index].status === 'rejected'));
+  if (failed.length) next.failed = failed;
+  else delete next.failed;
+  return next;
 }
 
 /**
@@ -77,7 +99,7 @@ export function openDueNotesReview(openLearningHub?: () => void): void {
   // 学习中心已挂载时视图标签不会重读偏好：显式通知切到「近期复习」
   dispatchAppEvent(APP_EVENTS.LEARNING_HUB_NOTES_LEARNING_VIEW, { view: 'review' });
   // 访达按宿主分桶，改 default 桶在经典壳里不生效：交给挂载着的全屏访达在自己的桶里跳
-  requestLearningHubQuickAccess('notes');
+  requestLearningHubQuickAccess('notes', { dueNotesOnly: true });
   if (openLearningHub) openLearningHub();
   else dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'learning-hub' });
 }

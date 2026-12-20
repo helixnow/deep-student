@@ -1,3 +1,4 @@
+import { preferredScrollBehavior } from '@/styles/motion-springs';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIframeTextSelection } from '@/shared/selection';
 import { PdfSelectionActions } from '@/features/pdf/components/PdfSelectionActions';
@@ -450,7 +451,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       if (markIndex === bounded) mark.setAttribute('data-current', '');
       else mark.removeAttribute('data-current');
     });
-    marks[bounded].scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'center' });
+    marks[bounded].scrollIntoView({ behavior: smooth ? preferredScrollBehavior() : 'auto', block: 'center' });
     setFrameMatch({ current: bounded, total: marks.length });
   }, []);
 
@@ -553,8 +554,8 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
         return;
       }
       const document = iframeRef.current?.contentDocument;
-      if (fragment) document?.getElementById(fragment)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
-      else iframeRef.current?.contentWindow?.scrollTo({ top: 0, behavior: 'smooth' });
+      if (fragment) document?.getElementById(fragment)?.scrollIntoView({ block: 'start', behavior: preferredScrollBehavior() });
+      else iframeRef.current?.contentWindow?.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
       return;
     }
     pendingFragmentRef.current = fragment ?? null;
@@ -588,7 +589,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     } else if (direction < 0 && frameWindow.scrollY <= 2) {
       if (chapterIndex > 0) navigateToChapter(chapterIndex - 1);
     } else {
-      frameWindow.scrollBy({ top: direction * frameWindow.innerHeight * 0.88, behavior: 'smooth' });
+      frameWindow.scrollBy({ top: direction * frameWindow.innerHeight * 0.88, behavior: preferredScrollBehavior() });
     }
   }, [book, chapterIndex, navigateToChapter]);
 
@@ -692,11 +693,11 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
           break;
         case 'Home':
           event.preventDefault();
-          frameWindow.scrollTo({ top: 0, behavior: 'smooth' });
+          frameWindow.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
           break;
         case 'End':
           event.preventDefault();
-          frameWindow.scrollTo({ top: maxScroll, behavior: 'smooth' });
+          frameWindow.scrollTo({ top: maxScroll, behavior: preferredScrollBehavior() });
           break;
         default:
       }
@@ -772,7 +773,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       if (!frameWindow || !document) return;
       event.preventDefault();
       const maxScroll = Math.max(0, document.documentElement.scrollHeight - frameWindow.innerHeight);
-      frameWindow.scrollTo({ top: event.key === 'Home' ? 0 : maxScroll, behavior: 'smooth' });
+      frameWindow.scrollTo({ top: event.key === 'Home' ? 0 : maxScroll, behavior: preferredScrollBehavior() });
     }
   }, [pageBy]);
 

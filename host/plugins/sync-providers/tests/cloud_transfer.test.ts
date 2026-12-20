@@ -14,7 +14,8 @@ import { readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { createBackupCrypto } from '../../../platform/secrets/backup-crypto.ts';
+import { BackupCryptoError, createBackupCrypto } from '../../../platform/secrets/backup-crypto.ts';
+import { FileError } from '../../../platform/files/api.ts';
 import { finishDownloadedObject, nonEmptyPassword, prepareEncryptedUpload } from '../src/cloud_transfer.ts';
 import { runUploadCommand, type CloudProgress } from '../src/cloud_commands.ts';
 import { CloudStorageError } from '../src/errors.ts';
@@ -95,9 +96,40 @@ describe('cloud/mod.rs upload temp-file branches', () => {
     expect(error.value.error_type).toBe('Unknown');
     expect(error.message).toContain('加密备份失败');
   });
+
+  it('classifies an exhausted output volume as FileSystem and removes the temporary output', async () => {
+    const dir = await tempDir('upload-full-');
+    const path = join(dir, 'backup.zip');
+    await writeFile(path, 'local source');
+    const error = await failure(prepareEncryptedUpload({
+      ...backup, async encryptBackupFile() { throw new BackupCryptoError('disk full', 'write'); },
+    }, path, 'pw'));
+    expect(error.value.error_type).toBe('FileSystem');
+    expect(readdirSync(dir)).toEqual(['backup.zip']);
+    expect(await readFile(path, 'utf8')).toBe('local source');
+  });
 });
 
 describe('cloud/mod.rs download post-processing branches', () => {
+  it.each([
+    new BackupCryptoError('source unreachable', 'read'),
+    new BackupCryptoError('cannot flush output', 'write'),
+    new FileError('StorageFull', 'openWrite', 'output', 'quota exceeded'),
+  ])('classifies file I/O separately from invalid passwords (%s)', async fault => {
+    const dir = await tempDir('download-full-');
+    const path = join(dir, 'encrypted.zip');
+    const input = Buffer.from('DSBK encrypted object');
+    await writeFile(path, input);
+    const error = await failure(finishDownloadedObject(policy(path, {
+      encryptionPassword: 'pw',
+      backup: { ...backup, async decryptBackupFile() { throw fault; } },
+    })));
+    expect(error.value.error_type).toBe('FileSystem');
+    expect(error.message).not.toContain(SYNC_E2EE_WRONG_PASSWORD_CODE);
+    expect(readdirSync(dir)).toEqual(['encrypted.zip']);
+    expect(await readFile(path)).toEqual(input);
+  });
+
   it('reports FileSystem when the downloaded file cannot be opened', async () => {
     const dir = await tempDir('download-open-failure-');
     const error = await failure(finishDownloadedObject(policy(join(dir, 'absent.zip'))));

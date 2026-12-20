@@ -48,7 +48,7 @@ describe('P15 P2: BackupTab password validation & exclude-trash visibility UX', 
       />,
     );
 
-  it('shows green e2ee_export_note only when password has >= 8 trimmed chars, shows inline error when short, and keeps exclude-trash visible & disabled', () => {
+  it('shows a high-contrast e2ee_export_note only when password has >= 8 trimmed chars, shows inline error when short, and keeps exclude-trash visible & disabled', () => {
     renderTab();
 
     const passwordInput = screen.getByLabelText('data:governance.e2ee_password_label') as HTMLInputElement;
@@ -79,7 +79,8 @@ describe('P15 P2: BackupTab password validation & exclude-trash visibility UX', 
     fireEvent.change(passwordInput, { target: { value: '密码安全1234' } });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     const successNote = screen.getByText('data:governance.e2ee_export_note');
-    expect(successNote).toHaveClass('text-success');
+    expect(successNote).toHaveClass('text-foreground');
+    expect(successNote.querySelector('svg')).toHaveClass('text-success');
     expect(passwordInput).toHaveAttribute('aria-invalid', 'false');
     expect(screen.getByLabelText('data:governance.exclude_trash_label')).toBeDisabled();
     expect(screen.getByText('data:governance.exclude_trash_disabled_encrypted_hint')).toBeInTheDocument();

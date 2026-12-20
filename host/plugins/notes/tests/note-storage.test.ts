@@ -246,6 +246,34 @@ describe('note_storage_tests', () => {
     expect(relations.delete(db(), 'relation-a', invalid.revision)).toBe(true);
   });
 
+  it('only restores references invalidated by this trash operation when both ends are still valid', () => {
+    const owner = create(block('source', 'Source'), 'Source');
+    const target = create(block('target', 'Target'), 'Target');
+    for (const id of ['whole', 'block', 'self', 'old', 'legacy', 'missing-target', 'missing-owner']) {
+      relations.put(db(), null, {
+        id, note_id: id === 'self' ? target.id : owner.id, block_id: id === 'missing-owner' ? 'source' : null,
+        type: 'source', resource_id: target.resourceId,
+        locator: id === 'block' ? { type: 'block', value: 'target' } : { type: 'whole' }, expected_revision: null,
+      });
+    }
+    db().run("UPDATE note_learning_relations SET invalidated_at='2025-01-01T00:00:00Z' WHERE id='old'");
+    noteRepository.deleteNoteWithFolderItem(target.id, db());
+    const deleted = relations.get(db(), null, 'self')!;
+    expect(deleted.invalidated_at).toBeTruthy();
+    noteRepository.updateNote(owner.id, { content: block('different', 'No original block remaining') }, db());
+    db().run("UPDATE note_learning_relations SET locator_json='{}' WHERE id='legacy'");
+    db().run("UPDATE note_learning_relations SET locator_json=?1 WHERE id='missing-target'",
+      [JSON.stringify({ type: 'block', value: 'gone' })]);
+
+    noteRepository.restoreNote(target.id, db());
+    const rows = db().all<{ id: string }>(
+      'SELECT id FROM note_learning_relations WHERE invalidated_at IS NULL ORDER BY id');
+    expect(rows.map(row => row.id)).toEqual(['block', 'self', 'whole']);
+    expect(relations.get(db(), null, 'old')?.invalidated_at).toBe('2025-01-01T00:00:00Z');
+    expect(relations.get(db(), null, 'self')?.revision).toBe(Number(deleted.revision) + 1);
+    expect(() => relations.delete(db(), 'self', deleted.revision)).toThrow();
+  });
+
   it('contract_serializes_type_and_deserializes_flat_state_requests', async () => {
     const note = create('');
     const input = {

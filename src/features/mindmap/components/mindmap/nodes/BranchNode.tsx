@@ -2,7 +2,7 @@ import React, { useCallback, useContext, useRef, useState, useSyncExternalStore 
 import { Handle, Position, NodeProps, Node } from '@xyflow/react';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
-import { Plus, TreeStructure } from '@phosphor-icons/react';
+import { Minus, Plus, TreeStructure } from '@phosphor-icons/react';
 import { NodeContent } from './NodeContent';
 import { useNodeHeightObserver } from './useNodeHeightObserver';
 import { pickDefined } from './styleUtils';
@@ -739,20 +739,18 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
         ? `1px solid ${branchColor}`
         : themeBorder;
 
-  const resolvedLeafFontSize =
-    data.level >= 3 ? 12.5 : (nodeTheme?.fontSize ?? branchMetrics.fontSize);
+  const resolvedLeafFontSize = nodeTheme?.fontSize ?? branchMetrics.fontSize;
 
   const rootInlineStyle: React.CSSProperties = isUnderlineNode
     ? {
-        background: hasCustomBg ? data.style!.bgColor : 'transparent',
+        background: hasCustomBg ? data.style!.bgColor : 'var(--mm-leaf-surface, transparent)',
         color: themeFg,
         fontSize: `${resolvedLeafFontSize}px`,
         lineHeight: MM_NODE_LINE_HEIGHT_RATIO,
         ...(lockedFarHeight ? { minHeight: `${lockedFarHeight}px` } : {}),
         ...customStyle,
         border: 'none',
-        boxShadow: 'none',
-        borderRadius: hasCustomBg ? '6px' : '0px',
+        borderRadius: hasCustomBg ? '6px' : 'var(--mm-leaf-radius, 0px)',
         padding: hasCustomBg ? '4px 8px 5px 8px' : (nodeTheme?.padding || '4px 6px 5px'),
         borderBottom: '1.5px solid var(--mm-underline-color, var(--mm-border))',
         ...(underlineColor
@@ -859,7 +857,7 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
                 {data.childCount}
               </span>
             ) : (
-              <div className="w-1.5 h-1.5 rounded-full bg-[var(--mm-border-strong)] group-hover:bg-[var(--mm-text-secondary)] transition-colors motion-reduce:transition-none" />
+              <Minus size={12} weight="bold" aria-hidden="true" />
             )}
           </button>
         </div>

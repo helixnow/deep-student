@@ -26,6 +26,7 @@ import {
   getLocationStyle,
 } from '@/features/chat/skills/utils';
 import { isSkillDisabled } from '@/features/chat/skills/skillEnableStorage';
+import { resolveEffectiveTrustStatus } from '@/features/chat/skills/skillTrustStorage';
 import { SkillPackageSummary } from './SkillPackageSummary';
 
 export interface SkillDetailPreviewProps {
@@ -74,6 +75,7 @@ export const SkillDetailPreview: React.FC<SkillDetailPreviewProps> = ({
   const localizedName = getLocalizedSkillName(skill.id, skill.name, t);
   const localizedDescription = getLocalizedSkillDescription(skill.id, skill.description, t);
   const isDisabledSkill = isSkillDisabled(skill.id);
+  const canToggleDefault = isDefault || (!isDisabledSkill && resolveEffectiveTrustStatus(skill) !== 'untrusted');
   const isPluginReadOnly = skill.sourcePath.startsWith('plugin://');
   const slashTrigger =
     skill.userInvocable === false
@@ -98,14 +100,14 @@ export const SkillDetailPreview: React.FC<SkillDetailPreviewProps> = ({
         className="flex h-full w-full max-w-2xl flex-col border-l border-border/60 bg-background shadow-2xl"
       >
         {/* Header */}
-        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border/50 px-5 py-4">
-          <div className="min-w-0 flex-1 space-y-1.5">
+        <div className="flex shrink-0 flex-wrap items-start justify-between gap-2 border-b border-border/50 px-4 py-3 sm:px-5">
+          <div className="min-w-0 flex-[1_1_18rem] space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <Lightning size={16} className="shrink-0 text-primary" aria-hidden="true" />
               <h2
                 id="skill-detail-preview-title"
                 data-testid="skill-detail-name"
-                className="truncate text-base font-semibold text-foreground"
+                className="line-clamp-2 min-w-0 break-words text-base font-semibold text-foreground"
               >
                 {localizedName}
               </h2>
@@ -136,7 +138,7 @@ export const SkillDetailPreview: React.FC<SkillDetailPreviewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <code className="rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[11px] text-foreground/80">
+              <code className="min-w-0 break-all font-mono text-xs text-foreground/80">
                 {skill.id}
               </code>
               {skill.version && <span className="tabular-nums">v{skill.version}</span>}
@@ -152,8 +154,8 @@ export const SkillDetailPreview: React.FC<SkillDetailPreviewProps> = ({
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {onToggleDefault && (
+          <div className="ml-auto flex max-w-full flex-wrap items-center gap-1.5">
+            {onToggleDefault && canToggleDefault && (
               <DsButton
                 variant="outline"
                 size="sm"
@@ -209,13 +211,13 @@ export const SkillDetailPreview: React.FC<SkillDetailPreviewProps> = ({
             <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               {t('skills:preview.triggerHeading', { defaultValue: '触发方式与调用条件' })}
             </h3>
-            <div className="rounded-xl border border-border/40 bg-muted/20 p-3 space-y-2 text-xs">
+            <div className="space-y-2 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-muted-foreground">
                   {t('skills:preview.slashTrigger', { defaultValue: '斜杠触发命令' })}
                 </span>
                 {slashTrigger ? (
-                  <code className="inline-flex items-center gap-1 rounded bg-background px-2 py-0.5 font-mono text-xs text-primary border border-border/50">
+                  <code className="inline-flex min-w-0 max-w-full items-center gap-1 break-all font-mono text-xs text-primary">
                     <Terminal size={12} aria-hidden="true" />
                     {slashTrigger}
                   </code>
@@ -280,7 +282,7 @@ export const SkillDetailPreview: React.FC<SkillDetailPreviewProps> = ({
               onTrustChanged={onTrustChanged}
             />
             {allowedTools.length > 0 && (
-              <div className="rounded-xl border border-border/40 bg-muted/20 p-3 space-y-1.5">
+              <div className="space-y-1.5">
                 <div className="text-2xs font-semibold uppercase tracking-wider text-muted-foreground/80">
                   {t('skills:preview.allowedTools', { defaultValue: '声明工具权限 (allowed-tools)' })}
                 </div>

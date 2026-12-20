@@ -67,6 +67,7 @@ it('get_sync_status aggregates ordered databases and last sync time', async () =
       partial: false,
       errors: [],
       has_pending_changes: true,
+      has_local_sync_data: false,
       total_pending_changes: 2,
       total_synced_changes: 2,
       databases: [

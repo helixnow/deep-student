@@ -228,6 +228,29 @@ describe('persistent storage status & warning banner', () => {
     expect(dispatchEvent).toHaveBeenCalledTimes(3);
   });
 
+  it('follows the language chosen after launch and stops listening on dismissal', () => {
+    const { doc, storage } = createFakeDom('en-US');
+    const disconnect = vi.fn();
+    const observe = vi.fn();
+    let onLanguageChange!: () => void;
+    Object.assign(doc, { defaultView: {
+      MutationObserver: class {
+        constructor(notify: () => void) { onLanguageChange = notify; }
+        observe = observe;
+        disconnect = disconnect;
+      },
+    } });
+    const banner = mountPersistentStorageWarningBanner({ document: doc, storage })!;
+    expect(observe).toHaveBeenCalledWith(doc.documentElement, { attributeFilter: ['lang'] });
+    expect(banner.children[0]?.textContent).toContain('Persistent storage');
+    doc.documentElement.lang = 'zh-CN';
+    onLanguageChange();
+    expect(banner.children[0]?.textContent).toContain('持久化存储权限');
+    expect(banner.children[1]?.getAttribute('aria-label')).toBe('关闭持久化存储提醒');
+    (banner.children[1] as HTMLElement).click();
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
   it('adapts banner copy to English via documentElement.lang or navigator.language', () => {
     const { doc, storage } = createFakeDom('');
     vi.stubGlobal('navigator', { language: 'en-US' });

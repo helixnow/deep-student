@@ -13,11 +13,13 @@
 
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, act, cleanup } from '@testing-library/react';
+import { render, screen, act, cleanup, fireEvent } from '@testing-library/react';
 
 const saveTextAsNoteAndNotify = vi.fn();
 const appendTextToNoteAndNotify = vi.fn();
 const dstuList = vi.fn();
+const getMemoryConfig = vi.fn();
+const getBreadcrumbs = vi.fn();
 let isSmallScreen = false;
 
 vi.mock('../saveTextAsNote', () => ({
@@ -30,7 +32,10 @@ vi.mock('../appendTextToNote', () => ({
 
 vi.mock('@/dstu', () => ({
   dstu: { list: (...args: unknown[]) => dstuList(...args) },
+  folderApi: { getBreadcrumbs: (id: string) => getBreadcrumbs(id) },
 }));
+
+vi.mock('@/api/memoryApi', () => ({ getMemoryConfig: () => getMemoryConfig() }));
 
 vi.mock('@/hooks/useBreakpoint', () => ({
   useBreakpoint: () => ({ isSmallScreen }),
@@ -95,6 +100,8 @@ beforeEach(() => {
   appendTextToNoteAndNotify.mockReset();
   appendTextToNoteAndNotify.mockResolvedValue({ ok: true, noteId: 'note-5', title: '函数专题' });
   dstuList.mockReset();
+  getMemoryConfig.mockReset().mockResolvedValue({ memoryRootFolderId: null, memoryRootFolderTitle: null });
+  getBreadcrumbs.mockReset().mockResolvedValue({ ok: true, value: [{ id: 'mem', name: '记忆' }] });
   dstuList.mockResolvedValue({
     ok: true,
     value: [
@@ -232,6 +239,82 @@ describe('useSaveAsNoteFlow — append to an existing note', () => {
     );
     expect(saveTextAsNoteAndNotify).not.toHaveBeenCalled();
     expect(screen.queryByTestId('append-note-picker')).toBeNull();
+  });
+
+  it('blocks append until memory folders can be checked, then retries the same search', async () => {
+    getMemoryConfig.mockRejectedValueOnce(new Error('config unavailable'))
+      .mockResolvedValue({ memoryRootFolderId: 'mem', memoryRootFolderTitle: '记忆' });
+    dstuList.mockResolvedValue({
+      ok: true,
+      value: ['记忆/note_memory', '/记忆/个人/note_private', '课程/__system__/note_hidden', '课堂/note_ok']
+        .map(path => ({ type: 'note', name: '练习笔记', id: path.split('/').pop(), path })),
+    });
+    render(<Host />);
+    act(() => start({ content: '课堂摘录' }));
+    await openAppendStep();
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法读取记忆目录配置');
+    expect(screen.queryAllByRole('option')).toHaveLength(0);
+    expect(screen.getByRole('button', { name: '追加' })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter' });
+    expect(appendTextToNoteAndNotify).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    const option = await screen.findByRole('option');
+    expect(option).toHaveAttribute('data-note-id', 'note_ok');
+    expect(dstuList.mock.calls[1]).toEqual(dstuList.mock.calls[0]);
+    await act(async () => { fireEvent.doubleClick(option); });
+    expect(appendTextToNoteAndNotify).toHaveBeenCalledTimes(1);
+    expect(appendTextToNoteAndNotify.mock.calls[0][0].noteId).toBe('note_ok');
+  });
+
+  it('keeps looking for matches when memory notes fill the first page', async () => {
+    getMemoryConfig.mockResolvedValue({ memoryRootFolderId: 'mem', memoryRootFolderTitle: '记忆' });
+    const hidden = Array.from({ length: 51 }, (_, index) => ({
+      id: 'mem-' + index, type: 'note', name: '复习', path: '/记忆/note_' + index,
+    }));
+    const results = [...hidden, { id: 'visible', type: 'note', name: '复习清单', path: '/课程/visible' }];
+    dstuList.mockImplementation(async (_path, { offset, limit }) => ({
+      ok: true, value: results.slice(offset, offset + limit),
+    }));
+    render(<Host />);
+    act(() => start({ content: '原文' }));
+    await openAppendStep();
+    expect(await screen.findByRole('option')).toHaveAttribute('data-note-id', 'visible');
+    expect(dstuList.mock.calls.map(([, options]) => options.offset)).toEqual([0, 50]);
+  });
+
+  it('refreshes invalid targets on failure and keeps the same excerpt for the next choice', async () => {
+    appendTextToNoteAndNotify.mockResolvedValueOnce({ ok: false, error: '已移入记忆目录' });
+    render(<Host />);
+    act(() => start({ content: '原文' }));
+    await openAppendStep();
+    fireEvent.click(await screen.findByText('函数专题'));
+    dstuList.mockResolvedValue({ ok: true, value: [{ id: 'other', type: 'note', name: '新选择', path: '/other' }] });
+    fireEvent.click(screen.getByRole('button', { name: '追加' }));
+    const other = await screen.findByRole('option', { name: /新选择/ });
+    expect(screen.queryByText('函数专题')).toBeNull();
+    expect(screen.getByRole('button', { name: '追加' })).toBeDisabled();
+    await act(async () => { fireEvent.doubleClick(other); });
+    expect(appendTextToNoteAndNotify.mock.calls[1][0]).toMatchObject({ noteId: 'other', content: '原文' });
+  });
+
+  it('resolves a nested memory root before allowing ordinary notes under a namesake', async () => {
+    getMemoryConfig.mockResolvedValue({ memoryRootFolderId: 'mem', memoryRootFolderTitle: '记忆' });
+    getBreadcrumbs.mockResolvedValueOnce({ ok: false }).mockResolvedValue({
+      ok: true, value: [{ id: 'work', name: '工作' }, { id: 'mem', name: '记忆' }],
+    });
+    dstuList.mockResolvedValue({
+      ok: true,
+      value: ['/工作/记忆/个人/note_private', '课程/记忆/note_lesson'].map(path =>
+        ({ type: 'note', name: '练习笔记', id: path.split('/').pop(), path })),
+    });
+    render(<Host />);
+    act(() => start({ content: '课堂摘录' }));
+    await openAppendStep();
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法读取记忆目录配置');
+    expect(screen.queryAllByRole('option')).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByRole('option')).toHaveAttribute('data-note-id', 'note_lesson');
+    expect(getBreadcrumbs).toHaveBeenCalledWith('mem');
   });
 
   it('can go back to the create step without writing', async () => {

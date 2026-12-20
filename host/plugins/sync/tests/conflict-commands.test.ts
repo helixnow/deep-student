@@ -1,9 +1,12 @@
 import './local-runtime-fixture.ts';
 import { describe, expect, it, vi } from 'vitest';
 import { CommandError } from '../../../kernel/api.ts';
+import { JsonFloat, isJsonObject, stringifyJsonLossless } from '../../../platform/util/lossless-json.ts';
 import type { CoordinatedDatabaseName, StorageService } from '../../../platform/storage/api.ts';
 import { resolveRecordConflict, rollbackSyncSnapshotBatch } from '../src/conflict-commands.ts';
 import { getRecordConflictLocalData } from '../src/sync/conflict-coordinator.ts';
+import { countUnresolvedConflicts, listUnresolvedConflictRows } from '../repository/conflicts.ts';
+import { projectAnswerDecisions } from '../repository/answer-decisions.ts';
 import { snapshotRecordWithData } from '../repository/history.ts';
 import { getRecordData } from '../repository/record-data.ts';
 import { openTestDatabase, type TestDatabase } from './test-db.ts';
@@ -80,7 +83,361 @@ function seedConflict(db: TestDatabase, local: unknown, cloud: unknown): number[
   return [localId, Number(cloudInsert.lastInsertRowid)];
 }
 
+suite('learner history and numeric snapshots', () => {
+  function graded() {
+    const db = createDb();
+    db.exec(`
+      CREATE TABLE mastery_events(
+        id TEXT PRIMARY KEY, outcome TEXT, signal REAL, weight REAL CHECK(weight BETWEEN 0 AND 1),
+        item_id TEXT, updated_at TEXT
+      );
+      INSERT INTO mastery_events VALUES ('m','wrong',0,0.25,'{"value":1,"source":"1.0"}','2026-12-01T00:00:00Z');
+    `);
+    return db;
+  }
+
+  it('keeps SQLite numbers in the JSON wire format including exact integers', () => {
+    const db = graded();
+    snapshotRecordWithData(db, 'exact', 'policy_override', 'mastery_events', 'm',
+      { weight: new JsonFloat(1), signal: new JsonFloat(0.25), counter: 9007199254740993n });
+    expect(db.pluck('SELECT data_json FROM __sync_record_history')).toBe('{"weight":1.0,"signal":0.25,"counter":9007199254740993}');
+  });
+
+  it('rolls back a legacy float wrapper, preserves text and can undo the rollback', () => {
+    const db = graded();
+    const text = '{"value":1,"source":"1.0"}';
+    snapshotRecordWithData(db, 'legacy', 'conflict_resolve', 'mastery_events', 'm', {
+      id: 'm', outcome: 'correct', weight: { value: 1, source: '1.0' }, signal: { value: 0.75, source: '0.75' }, item_id: text,
+    });
+    const rebuild = vi.fn(() => { expect(db.pluck('SELECT outcome FROM mastery_events')).toBe('correct'); });
+    const rollback = rollbackSyncSnapshotBatch(storageFor(db), 'vfs', 'legacy', rebuild);
+    expect(rebuild).toHaveBeenCalledOnce();
+    expect(db.one('SELECT weight,signal,item_id FROM mastery_events')).toEqual({ weight: 1, signal: 0.75, item_id: text });
+    rollbackSyncSnapshotBatch(storageFor(db), 'vfs', rollback.undo_batch_id!);
+    expect(db.one('SELECT weight,signal,outcome FROM mastery_events')).toEqual({ weight: 0.25, signal: 0, outcome: 'wrong' });
+  });
+
+  it('rejects inconsistent legacy numbers without marking a rollback or altering events', () => {
+    const db = graded();
+    snapshotRecordWithData(db, 'bad', 'conflict_resolve', 'mastery_events', 'm', {
+      id: 'm', weight: { value: 1, source: '0.5' },
+    });
+    expect(() => rollbackSyncSnapshotBatch(storageFor(db), 'vfs', 'bad')).toThrow(/数值不一致/);
+    expect(db.pluck('SELECT rolled_back_at FROM __sync_record_history')).toBeNull();
+    expect(db.pluck('SELECT weight FROM mastery_events')).toBe(0.25);
+  });
+
+  it('keeps the conflict and event unchanged when recomputing mastery fails before commit', () => {
+    const db = graded();
+    const local = getRecordData(db, 'mastery_events', 'm', 'id');
+    if (!isJsonObject(local)) throw new Error('missing event');
+    const ids = [local, { ...local, outcome: 'correct', signal: new JsonFloat(1) }].map((row, i) => Number(db.run(
+      "INSERT INTO __sync_conflicts(table_name,record_id,side,data_json) VALUES('mastery_events','m',?1,?2)",
+      [i ? 'cloud' : 'local', stringifyJsonLossless(row)],
+    ).lastInsertRowid));
+    const commit = (recomputeMastery: () => void) => resolveRecordConflict(
+      storageFor(db), 'vfs', 'mastery_events', 'm', 'keep_cloud', null, ids, { recomputeMastery },
+    );
+    expect(() => commit(() => { throw new Error('state unavailable'); })).toThrow(/state unavailable/);
+    expect(db.pluck('SELECT outcome FROM mastery_events')).toBe('wrong');
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(2);
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_record_history')).toBe(0);
+    commit(() => { expect(db.pluck('SELECT outcome FROM mastery_events')).toBe('correct'); });
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(0);
+  });
+});
+
+suite('one decision for a disputed answer', () => {
+  const subId = 'as_1234567890';
+  const eventId = 'me_qbank_' + subId;
+  const at = '2026-09-15T05:02:00.000Z';
+  const later = '2026-09-15T05:03:00.000Z';
+
+  function disputed() {
+    const db = createDb();
+    db.exec(`
+      CREATE TABLE questions(
+        id TEXT PRIMARY KEY,content TEXT,attempt_count INTEGER,correct_count INTEGER,user_answer TEXT,is_correct INTEGER,
+        status TEXT,last_attempt_at TEXT,updated_at TEXT,deleted_at TEXT
+      );
+      CREATE TABLE answer_submissions(
+        id TEXT PRIMARY KEY,question_id TEXT,client_request_id TEXT,user_answer TEXT,is_correct INTEGER,
+        submitted_at TEXT,updated_at TEXT,deleted_at TEXT,UNIQUE(question_id,client_request_id)
+      );
+      CREATE TABLE mastery_events(
+        id TEXT PRIMARY KEY,source TEXT,item_id TEXT,concept_key TEXT,outcome TEXT,
+        signal REAL,weight REAL,created_at TEXT,updated_at TEXT,deleted_at TEXT
+      );
+      INSERT INTO questions VALUES ('q','1+1',1,0,'B',0,'review','${at}','${at}',NULL);
+      INSERT INTO answer_submissions VALUES ('${subId}','q','retry','B',0,'${at}',NULL,NULL);
+      INSERT INTO mastery_events VALUES ('${eventId}','qbank','q','math','wrong',0.0,1.0,'${at}','${at}',NULL);
+    `);
+    const ids: number[] = [];
+    function conflict(table: string, id: string, diff: Record<string, string | number | JsonFloat>) {
+      const local = getRecordData(db, table, id, 'id');
+      if (!isJsonObject(local)) throw new Error('missing ' + table);
+      for (const [side, data] of [['local', local], ['cloud', { ...local, ...diff }]] as const) {
+        ids.push(Number(db.run('INSERT INTO __sync_conflicts(table_name,record_id,side,data_json) VALUES (?1,?2,?3,?4)',
+          [table, id, side, stringifyJsonLossless(data)]).lastInsertRowid));
+      }
+    }
+    conflict('questions', 'q', { correct_count: 1, user_answer: 'A', is_correct: 1, status: 'in_progress' });
+    conflict('answer_submissions', subId, { user_answer: 'A', is_correct: 1 });
+    conflict('mastery_events', eventId, { signal: new JsonFloat(1), outcome: 'correct' });
+    const save = (resolution: string, baseline?: string, recomputeMastery?: () => void) =>
+      resolveRecordConflict(storageFor(db), 'vfs', 'questions', 'q', resolution, null, ids, {
+        expectedLocalDataJson: baseline, recomputeMastery,
+      });
+    const preview = () => {
+      const rows = projectAnswerDecisions(db, listUnresolvedConflictRows(db));
+      expect(rows.map(row => row.table_name)).toEqual(['questions', 'questions']);
+      const data = JSON.parse(rows.find(row => row.side === 'local')!.data_json);
+      expect(data.__sync_answer_decision.sort()).toEqual(ids.slice(2));
+      return data.__sync_answer_activity;
+    };
+    return { db, ids, save, preview };
+  }
+
+  it('counts all six snapshots once and rejects older clients or an incomplete decision', () => {
+    const { db, ids, preview } = disputed();
+    expect(countUnresolvedConflicts(db)).toEqual({ groups: 1, rows: 6 });
+    expect(preview()).toBeUndefined();
+    for (const [table, id, selected] of [
+      ['questions', 'q', ids.slice(0, 2)], ['questions', 'q', [...ids.slice(0, -1), 42]],
+      ['mastery_events', eventId, ids.slice(-2)], ['answer_submissions', subId, ids],
+    ] as const) {
+      expect(() => resolveRecordConflict(storageFor(db), 'vfs', table, id, 'keep_cloud', null, selected))
+        .toThrow(/E_SYNC_CONFLICT_CHANGED/);
+    }
+    expect(db.pluck('SELECT user_answer FROM questions')).toBe('B');
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_record_history')).toBe(0);
+    expect(countUnresolvedConflicts(db).rows).toBe(6);
+  });
+
+  it.each(['another writer', 'other concept', 'other request', 'unrelated content', 'different attempt count'])(
+    'does not hide snapshots for %s', kind => {
+      const { db } = disputed();
+      if (kind === 'another writer') db.run(`INSERT INTO __sync_conflicts(table_name,record_id,side,data_json)
+        SELECT table_name,record_id,side,data_json FROM __sync_conflicts WHERE table_name='mastery_events' AND side='cloud'`);
+      else {
+        const [table, key, value] = kind === 'other concept' ? ['mastery_events', 'concept_key', 'physics']
+          : kind === 'other request' ? ['answer_submissions', 'client_request_id', 'separate']
+          : kind === 'unrelated content' ? ['questions', 'content', '1+2'] : ['questions', 'attempt_count', 2];
+        db.run("UPDATE __sync_conflicts SET data_json=json_set(data_json,?1,?2) WHERE table_name=?3 AND side='cloud'",
+          ['$.' + key, value!, table!]);
+      }
+      expect(countUnresolvedConflicts(db).groups).toBe(3);
+      expect(projectAnswerDecisions(db, listUnresolvedConflictRows(db))).toEqual(listUnresolvedConflictRows(db));
+    });
+
+  it('commits the grade, submission and mastery together, and restores them together', () => {
+    const { db, save } = disputed();
+    expect(() => save('keep_cloud', undefined, () => { throw new Error('rebuild failed'); })).toThrow(/rebuild failed/);
+    expect(db.pluck('SELECT is_correct FROM answer_submissions')).toBe(0);
+    expect(countUnresolvedConflicts(db).rows).toBe(6);
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_record_history')).toBe(0);
+    save('keep_cloud');
+    expect(countUnresolvedConflicts(db).groups).toBe(0);
+    expect(db.pluck('SELECT correct_count FROM questions')).toBe(1);
+    expect(db.pluck('SELECT user_answer FROM answer_submissions')).toBe('A');
+    expect(db.pluck('SELECT outcome FROM mastery_events')).toBe('correct');
+    const batches = db.all<{ batch_id: string }>('SELECT DISTINCT batch_id FROM __sync_record_history');
+    expect(batches).toHaveLength(1);
+    expect(rollbackSyncSnapshotBatch(storageFor(db), 'vfs', batches[0]!.batch_id).restored).toBe(3);
+    expect(db.pluck('SELECT correct_count FROM questions')).toBe(0);
+    expect(db.pluck('SELECT user_answer FROM answer_submissions')).toBe('B');
+    expect(db.pluck('SELECT outcome FROM mastery_events')).toBe('wrong');
+  });
+
+  it('rechecks activity on confirmation and changes only the old verdict after continued practice', () => {
+    const { db, save, preview } = disputed();
+    db.exec(`
+      INSERT INTO answer_submissions VALUES ('second','q','fresh','A',1,'${later}',NULL,NULL);
+      UPDATE questions SET attempt_count=2, correct_count=1,user_answer='A',is_correct=1,
+        last_attempt_at='${later}',status='in_progress',updated_at='${later}';
+    `);
+    expect(() => save('keep_cloud')).toThrow(/E_SYNC_CONFLICT_CHANGED/);
+    const first = preview();
+    expect(first).toMatchObject({ mode: 'continued', attempts: 2, canUseCloud: true });
+    db.run("UPDATE questions SET content='1+1=?'");
+    expect(() => save('keep_cloud', first.baseline)).toThrow(/E_SYNC_CONFLICT_CHANGED/);
+    save('keep_cloud', preview().baseline);
+    expect(db.one('SELECT content,attempt_count,correct_count,status,last_attempt_at FROM questions')).toEqual({
+      content: '1+1=?', attempt_count: 2, correct_count: 2, status: 'in_progress', last_attempt_at: later,
+    });
+    expect(db.pluck('SELECT COUNT(*) FROM answer_submissions WHERE is_correct=1')).toBe(2);
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_record_history')).toBe(3);
+  });
+
+  it.each(['keep_local', 'keep_cloud'])('resolves a same-second reset with %s and releases the old request on undo', side => {
+    const { db, save, preview } = disputed();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-19T11:04:00.100Z'));
+    try {
+      db.exec(`
+        UPDATE questions SET status='new',attempt_count=0,correct_count=0,user_answer=NULL,is_correct=NULL,last_attempt_at=NULL;
+        DELETE FROM answer_submissions;
+        INSERT INTO __change_log(table_name,record_id,operation,changed_at)
+          VALUES ('answer_submissions','${subId}','DELETE','2026-12-19 11:04:00');
+      `);
+      const activity = preview();
+      expect(activity).toMatchObject({ mode: 'reset', attempts: 0, canUseCloud: true });
+      save(side, activity.baseline);
+      expect(countUnresolvedConflicts(db).rows).toBe(0);
+      if (side === 'keep_cloud') {
+        expect(db.pluck('SELECT updated_at FROM answer_submissions')).toBe('2026-12-19T11:04:01.000Z');
+        expect(db.pluck('SELECT outcome FROM mastery_events')).toBe('correct');
+        const batch = db.pluck<string>('SELECT batch_id FROM __sync_record_history LIMIT 1')!;
+        expect(rollbackSyncSnapshotBatch(storageFor(db), 'vfs', batch)).toMatchObject({ restored: 2, deleted: 1 });
+      }
+      expect(db.pluck('SELECT COUNT(*) FROM answer_submissions')).toBe(0);
+      expect(db.pluck('SELECT attempt_count FROM questions')).toBe(0);
+      expect(db.pluck('SELECT outcome FROM mastery_events')).toBe('wrong');
+    } finally { clock.mockRestore(); }
+  });
+});
+
+suite('question progress across devices', () => {
+  function attempted() {
+    const db = createDb();
+    db.exec(`
+      CREATE TABLE questions (
+        id TEXT PRIMARY KEY,content TEXT,user_answer TEXT,is_correct INTEGER,
+        attempt_count INTEGER,correct_count INTEGER,status TEXT,last_attempt_at TEXT,updated_at TEXT
+      );
+      CREATE TABLE answer_submissions (
+        id TEXT PRIMARY KEY,question_id TEXT,submitted_at TEXT,user_answer TEXT,
+        is_correct INTEGER,client_request_id TEXT,deleted_at TEXT
+      );
+      INSERT INTO questions VALUES ('q','1+1=?','A',1,2,2,'mastered','2026-08-20T12:00:01Z','2026-08-20T12:00:01Z');
+      INSERT INTO answer_submissions VALUES
+        ('first','q','2026-08-20T12:00:00Z','A',1,'shared',NULL),
+        ('here','q','2026-08-20T12:00:01Z','A',1,'local',NULL),
+        ('there','q','2026-08-20T12:00:02Z','B',0,'remote',NULL),
+        ('other','other','2026-08-20T12:00:03Z','D',0,'unrelated',NULL);
+    `);
+    const local = getRecordData(db, 'questions', 'q', 'id') as Record<string, unknown>;
+    const cloud = { ...local, user_answer: 'B', is_correct: 0, correct_count: 1, status: 'review', last_attempt_at: '2026-08-20T12:00:02Z' };
+    const ids = [local, cloud].map((row, i) => Number(db.run(
+      "INSERT INTO __sync_conflicts(table_name,record_id,side,data_json) VALUES('questions','q',?1,?2)",
+      [i ? 'cloud' : 'local', JSON.stringify(row)],
+    ).lastInsertRowid));
+    const read = () => getRecordConflictLocalData(storageFor(db), 'vfs', 'questions', 'q');
+    const save = (preview: ReturnType<typeof read>) => resolveRecordConflict(
+      storageFor(db), 'vfs', 'questions', 'q', 'merge_answers', preview.answer_merge_json!, ids,
+      { expectedLocalDataJson: preview.data_json },
+    );
+    return { db, read, save };
+  }
+
+  it('uses the shared attempt once and retains the latest graded answer without adding submission rows', () => {
+    const { db, read, save } = attempted();
+    const preview = read();
+    const expected = { attempt_count: 3, correct_count: 2, user_answer: 'B', is_correct: 0, status: 'review' };
+    expect(JSON.parse(preview.answer_merge_json!)).toMatchObject(expected);
+    save(preview);
+    expect(getRecordData(db, 'questions', 'q', 'id')).toMatchObject(expected);
+    expect(db.pluck("SELECT COUNT(*) FROM answer_submissions WHERE question_id='q'")).toBe(3);
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(0);
+    expect(db.pluck("SELECT COUNT(*) FROM __change_log WHERE table_name='questions' AND sync_version=0")).toBeGreaterThan(0);
+  });
+
+  it('allows real per-device edit times without treating the clock as a change to the question', () => {
+    const { db, read, save } = attempted();
+    db.exec("UPDATE __sync_conflicts SET data_json=json_set(data_json,'$.updated_at','2026-08-20T12:00:02.123456789+00:00') WHERE side='cloud'");
+    const preview = read();
+    expect(preview.answer_merge_json).toBeDefined();
+    save(preview);
+    expect(getRecordData(db, 'questions', 'q', 'id')).toMatchObject({ attempt_count: 3, correct_count: 2, status: 'review' });
+  });
+
+  it('compares absolute times when one device stores a non-UTC offset', () => {
+    const { db, read } = attempted();
+    db.exec("UPDATE answer_submissions SET submitted_at='2026-08-20T20:00:01+08:00' WHERE id='here'");
+    expect(JSON.parse(read().answer_merge_json!)).toMatchObject({ attempt_count: 3, user_answer: 'B' });
+  });
+
+  it.each([
+    "UPDATE answer_submissions SET submitted_at='invalid' WHERE id='first'",
+    "UPDATE answer_submissions SET submitted_at='2026-08-20T12:00:02Z' WHERE id='here'",
+    "UPDATE answer_submissions SET client_request_id=X'3132' WHERE id='here'",
+    "UPDATE answer_submissions SET is_correct=0 WHERE id='first'",
+    "UPDATE answer_submissions SET client_request_id='shared' WHERE id='here'",
+    "UPDATE answer_submissions SET deleted_at='2026-08-21' WHERE id='here'",
+    "UPDATE answer_submissions SET is_correct=NULL WHERE id='there'",
+    "UPDATE __sync_conflicts SET data_json=json_set(data_json,'$.content','另一道题') WHERE side='cloud'",
+    "UPDATE __sync_conflicts SET data_json=json_set(data_json,'$.attempt_count',0,'$.correct_count',0) WHERE side='cloud'",
+    "INSERT INTO __sync_conflicts(table_name,record_id,side,data_json) VALUES('answer_submissions','here','local','{}')",
+  ])('invalidates a stale answer preview after %s', sql => {
+    const { db, read, save } = attempted();
+    const before = read();
+    expect(before.answer_merge_json).toBeDefined();
+    db.exec(sql);
+    expect(read().answer_merge_json).toBeUndefined();
+    expect(() => save(before)).toThrow(/E_SYNC_MERGE_LOCAL_UPDATED/);
+    expect(db.pluck("SELECT COUNT(*) FROM __sync_conflicts WHERE table_name='questions' AND resolved_at IS NULL")).toBe(2);
+    expect(getRecordData(db, 'questions', 'q', 'id')).toMatchObject({ attempt_count: 2, correct_count: 2 });
+  });
+});
+
+suite('review schedule decisions', () => {
+  it.each(['keep_local', 'keep_cloud'])('retains the selected FSRS clock and the rollback clock (%s)', resolution => {
+    const db = createDb();
+    try {
+      db.exec(`
+        CREATE TABLE review_plans(id TEXT PRIMARY KEY, question_id TEXT UNIQUE, updated_at TEXT,
+          fsrs_plan_revision TEXT, fsrs_phase TEXT, fsrs_due_at INTEGER, total_correct INTEGER);
+        INSERT INTO review_plans VALUES ('plan','q','2026-12-05T00:00:00Z','2026-12-05T00:00:00Z','learning',1796429400000,1);
+      `);
+      const local = db.one<Record<string, string | number>>('SELECT * FROM review_plans');
+      const next = '2026-12-05T00:02:00Z';
+      const cloud = { ...local, updated_at: next, fsrs_plan_revision: next, fsrs_due_at: 1796429040000, total_correct: 0 };
+      const decide = (left: unknown, right: unknown) => {
+        const ids = [left, right].map((value, i) => Number(db.run(`
+          INSERT INTO __sync_conflicts(table_name,record_id,side,data_json) VALUES('review_plans','plan',?1,?2)`,
+        [i ? 'cloud' : 'local', JSON.stringify(value)]).lastInsertRowid));
+        resolveRecordConflict(storageFor(db), 'vfs', 'review_plans', 'plan', resolution, null, ids);
+      };
+      decide(local, cloud);
+      const check = (expected: typeof local) => {
+        const row = db.one<typeof local>('SELECT * FROM review_plans');
+        expect(row.fsrs_due_at).toBe(expected.fsrs_due_at);
+        expect(row.total_correct).toBe(expected.total_correct);
+        expect(row.updated_at).not.toBe(expected.updated_at);
+        expect(row.fsrs_plan_revision).toBe(row.updated_at);
+      };
+      check(resolution === 'keep_cloud' ? cloud : local);
+      if (resolution === 'keep_cloud') {
+        const batch = db.pluck<string>("SELECT batch_id FROM __sync_record_history WHERE table_name='review_plans'")!;
+        rollbackSyncSnapshotBatch(storageFor(db), 'vfs', batch);
+        check(local);
+      }
+      // An older client edited the schedule independently of its FSRS fields.
+      // Republishing that edit must not reactivate the stale sub-day deadline.
+      db.run("UPDATE review_plans SET fsrs_plan_revision='2026-10-03'");
+      const legacy = db.one<typeof local>('SELECT * FROM review_plans');
+      decide(legacy, { ...cloud, fsrs_plan_revision: '2026-10-03' });
+      expect(db.pluck('SELECT fsrs_plan_revision FROM review_plans')).toBe('2026-10-03');
+    } finally { db.raw.close(); }
+  });
+});
+
 suite('conflict commands', () => {
+  it('advances a keep-local decision past the remote clock for a non-id primary key', () => {
+    const db = createDb();
+    db.exec(`
+      CREATE TABLE vfs_anchor_edges(edge_id TEXT PRIMARY KEY, source_label TEXT, updated_at INTEGER);
+      INSERT INTO vfs_anchor_edges VALUES ('edge-1','Local',1700000000000);
+    `);
+    const ids = ['local', 'cloud'].map(side => Number(db.run(
+      `INSERT INTO __sync_conflicts (table_name,record_id,side,data_json) VALUES ('vfs_anchor_edges','edge-1',?1,?2)`,
+      [side, JSON.stringify({ edge_id: 'edge-1', source_label: side === 'local' ? 'Local' : 'Cloud',
+        updated_at: side === 'local' ? 1700000000000 : 1700100000000 })],
+    ).lastInsertRowid));
+    resolveRecordConflict(storageFor(db), 'vfs', 'vfs_anchor_edges', 'edge-1', 'keep_local', null, ids);
+    expect(db.pluck('SELECT source_label FROM vfs_anchor_edges')).toBe('Local');
+    expect(db.pluck('SELECT updated_at FROM vfs_anchor_edges')).toBeGreaterThan(1700100000000);
+  });
+
   it('resolve_record_conflict_keep_cloud_writes_business_row_and_marks_resolved', () => {
     const db = createDb();
     db.run(
@@ -563,6 +920,40 @@ suite('conflict commands', () => {
       withBaseline ? { expectedLocalDataJson: baseline } : undefined,
     )).toThrow('本地记录在合并期间已更新');
     expect(db.pluck("SELECT data FROM resources WHERE id = 'res-1'")).toBe(newer);
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(2);
+  });
+
+  it('rejects stale cloud overwrite and uses the live body for a copy even when the parent row did not change', () => {
+    const db = createDb();
+    db.exec(`
+      ALTER TABLE notes ADD COLUMN resource_id TEXT;
+      CREATE TABLE resources (id TEXT PRIMARY KEY, data TEXT);
+      INSERT INTO resources VALUES ('res-1', 'local');
+      INSERT INTO notes (id, title, resource_id) VALUES ('note-1', 'Local', 'res-1');
+    `);
+    const local = { ...(getRecordData(db, 'notes', 'note-1', 'id') as Record<string, unknown>), content_md: 'local' };
+    const ids = seedConflict(db, local, { ...local, title: 'Cloud', content_md: 'remote' });
+    db.run("UPDATE resources SET data = 'new edit' WHERE id = 'res-1'");
+    expect(() => resolveRecordConflict(storageFor(db), 'vfs', 'notes', 'note-1', 'keep_cloud', null, ids))
+      .toThrow('本地记录在冲突生成后已再次变化');
+    resolveRecordConflict(storageFor(db), 'vfs', 'notes', 'note-1', 'keep_both', null, ids);
+    expect(db.all('SELECT data FROM resources ORDER BY data')).toEqual([{ data: 'new edit' }, { data: 'remote' }]);
+  });
+
+  it('rolls back the entire decision instead of resolving a legacy conflict with a fabricated empty body', () => {
+    const db = createDb();
+    db.exec(`
+      ALTER TABLE notes ADD COLUMN resource_id TEXT;
+      CREATE TABLE resources (id TEXT PRIMARY KEY, data TEXT);
+      INSERT INTO resources VALUES ('res-1', 'local');
+      INSERT INTO notes (id, title, resource_id) VALUES ('note-1', 'Local', 'res-1');
+    `);
+    const local = getRecordData(db, 'notes', 'note-1', 'id');
+    const ids = seedConflict(db, local, { id: 'note-1', title: 'Cloud', resource_id: 'missing' });
+    expect(() => resolveRecordConflict(storageFor(db), 'vfs', 'notes', 'note-1', 'keep_both', null, ids))
+      .toThrow('缺少冲突笔记的正文资源');
+    expect(db.all('SELECT data FROM resources')).toEqual([{ data: 'local' }]);
+    expect(db.all('SELECT title FROM notes')).toEqual([{ title: 'Local' }]);
     expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(2);
   });
 

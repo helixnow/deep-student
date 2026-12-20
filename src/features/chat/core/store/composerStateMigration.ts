@@ -1,8 +1,11 @@
 import {
   COMPOSER_PANEL_KEYS,
   createDefaultPanelStates,
+  type AttachmentMeta,
   type PanelStates,
 } from '../types/common';
+import type { ContextRef } from '../../context/types';
+import type { Resource } from '../../resources/types';
 
 export interface RestoredComposerState {
   inputValue: string;
@@ -11,6 +14,49 @@ export interface RestoredComposerState {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The persisted draft owns refs, not upload or blob state. Show its files even while VFS loads. */
+export function restoreDraftFiles(refs: ContextRef[], liveAttachments: AttachmentMeta[]) {
+  const attachments = [...liveAttachments];
+  const represented = new Set(attachments.map((item) => item.resourceId));
+  const loading = new Map<ContextRef, AttachmentMeta>();
+  for (const ref of refs) {
+    if (ref.autoLoaded || ref.isSticky || represented.has(ref.resourceId)) continue;
+    if (ref.typeId !== 'file' && ref.typeId !== 'image' && ref.typeId !== 'textbook') continue;
+    // Legacy refs with no filename keep a removable, localized context chip.
+    if (typeof ref.displayName !== 'string' || !ref.displayName.trim()) continue;
+    const attachment: AttachmentMeta = {
+      id: `draft-${ref.resourceId}`,
+      name: ref.displayName,
+      type: ref.typeId === 'image' ? 'image' : 'document',
+      mimeType: ref.typeId === 'textbook' ? 'application/pdf' : 'application/octet-stream',
+      size: 0,
+      status: 'pending',
+      resourceId: ref.resourceId,
+      injectModes: ref.injectModes,
+    };
+    attachments.push(attachment);
+    represented.add(ref.resourceId);
+    loading.set(ref, attachment);
+  }
+  return { attachments, loading };
+}
+
+export async function resolveDraftFile(
+  attachment: AttachmentMeta,
+  resource: Resource,
+): Promise<AttachmentMeta> {
+  const { metadata, sourceId } = resource;
+  const file: AttachmentMeta = {
+    ...attachment,
+    sourceId,
+    mimeType: metadata?.mimeType || attachment.mimeType,
+    size: metadata?.size ?? 0,
+    status: 'ready',
+  };
+  const { fetchLibraryAttachmentProcessing } = await import('../../components/input-bar/libraryAttachmentProcessing');
+  return { ...file, ...await fetchLibraryAttachmentProcessing(file) };
 }
 
 /**

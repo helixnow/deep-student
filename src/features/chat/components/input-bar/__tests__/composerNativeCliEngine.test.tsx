@@ -20,7 +20,10 @@ import { CLI_ENGINE_ID_PREFIX, RuntimeModelSubmenuBody } from '../RuntimeModelSu
 import { ModelPicker } from '../ModelPicker';
 import { InputBarUI } from '../InputBarUI';
 import { InputBarV2 } from '../InputBarV2';
+import { resolveComposerRoute } from '../resolveComposerRoute';
 import { ExternalCliApprovalBar } from '../ExternalCliApprovalBar';
+import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { useMessageHandoff } from '../useMessageHandoff';
 import { useInputBarV2 } from '../useInputBarV2';
 import type { AgentMentionItem } from '../useModelMentionAutocomplete';
 import type { ModelInfo } from '../../../utils/parseModelMentions';
@@ -231,6 +234,78 @@ describe('T3-Code CLI Engine Picker & 100% Native Chat Turn Flow', () => {
       ],
       vendorConfigs: [{ id: 'deepseek', name: 'DeepSeek', providerType: 'deepseek' }],
       assignments: { model2_config_id: 'deepseek-v4' },
+    });
+  });
+
+  describe('study scope preview', () => {
+    it('uses explicit recipients before the session CLI and distinguishes coordination from a direct handoff', () => {
+      const sessionCli = INSTALLED_AGENTS[1];
+      expect(resolveComposerRoute([], [], sessionCli).isSessionCliEngineTurn).toBe(true);
+      expect(resolveComposerRoute([CODEX_MENTION_ITEM], [], sessionCli)).toMatchObject({
+        explicitExternalAgent: CODEX_MENTION_ITEM,
+        isSessionCliEngineTurn: false,
+        isSingleExternalFastPath: true,
+      });
+      expect(resolveComposerRoute([DEEPSTUDENT_MENTION_ITEM], [], sessionCli).isSingleExternalFastPath).toBe(false);
+      expect(resolveComposerRoute([CODEX_MENTION_ITEM], SAMPLE_MODELS, sessionCli)).toMatchObject({
+        isSingleExternalFastPath: false,
+        isMultiAgentCoordinatorRoute: true,
+      });
+    });
+
+    it('updates the recipient and permissions with a selection and drops the preview on removal', async () => {
+      const sessionId = 'scope-session';
+      const store = createChatStore(sessionId);
+      store.getState().setChatParams({ model2OverrideId: SAMPLE_MODELS[0].id });
+      store.setState({ authorityMode: 'ask' });
+      render(<InputBarV2 store={store} availableModels={SAMPLE_MODELS} />);
+      expect(screen.queryByTestId('composer-study-scope')).toBeNull();
+
+      act(() => store.getState().addContextRef({
+        resourceId: 'selection-1', typeId: 'selection', hash: 'excerpt', displayName: 'Biology p. 17',
+      }));
+      const chip = screen.getByTestId('composer-study-scope');
+      expect(chip).toHaveTextContent('deepseek-v4');
+      fireEvent.click(chip);
+      const details = screen.getByRole('dialog', { name: 'studyScope.title' });
+      expect(details).toHaveTextContent('Biology p. 17');
+      expect(details).toHaveTextContent('studyScope.ask');
+      expect(details).toHaveTextContent('studyScope.hints.model');
+      act(() => {
+        const mesh = useAgentMeshStore.getState();
+        mesh.setAgents(INSTALLED_AGENTS);
+        mesh.setSelectedCliForSession(sessionId, 'codex');
+        mesh.setSelectedCliModelForSession(sessionId, 'codex-mini');
+      });
+      expect(chip).toHaveTextContent('Codex');
+      expect(details).toHaveTextContent('codex-mini');
+      expect(details).toHaveTextContent('studyScope.hints.cli');
+      expect(details).not.toHaveTextContent('studyScope.ask');
+      expect(details).not.toHaveTextContent('deepseek-v4');
+      act(() => store.getState().removeContextRef('selection-1'));
+      expect(screen.queryByTestId('composer-study-scope')).toBeNull();
+      expect(screen.queryByRole('dialog', { name: 'studyScope.title' })).toBeNull();
+    });
+
+    it('shows only pages explicitly selected for the current session and tracks removals', () => {
+      const sessionId = 'scope-pages';
+      const store = createChatStore(sessionId);
+      render(<InputBarV2 store={store} availableModels={SAMPLE_MODELS} />);
+      const detail = { sourceId: 'file-1', sourceName: '教材 A', selectionId: 's1', pages: [2, 3, 7] };
+      const update = (targetSessionId: string) => {
+        document.dispatchEvent(new CustomEvent('pdf-page-refs:update', { detail: { ...detail, targetSessionId } }));
+      };
+      act(() => update('another-session'));
+      expect(screen.queryByTestId('composer-study-scope')).toBeNull();
+      act(() => update(sessionId));
+      fireEvent.click(screen.getByTestId('composer-study-scope'));
+      const details = screen.getByRole('dialog', { name: 'studyScope.title' });
+      expect(details).toHaveTextContent('教材 A');
+      expect(details).toHaveTextContent('studyScope.pageText');
+      act(() => {
+        document.dispatchEvent(new CustomEvent('pdf-page-refs:clear', { detail: { ...detail, targetSessionId: sessionId } }));
+      });
+      expect(screen.queryByTestId('composer-study-scope')).toBeNull();
     });
   });
 
@@ -585,6 +660,82 @@ describe('T3-Code CLI Engine Picker & 100% Native Chat Turn Flow', () => {
   });
 
   describe('3. 100% Native Chat Turn Submission, Rollback, Mirror Fallback & Abort', () => {
+    it('hands off only the paired selection as a reviewable CLI draft, without leaking other turns', async () => {
+      const sessionId = 'bio';
+      const store = createChatStore(sessionId);
+      const first = { resourceId: 'another-book', hash: 'old', typeId: 'selection', displayName: '讲义.pdf 第17页' };
+      const selected = { ...first, resourceId: 'book-b', hash: 'new' };
+      const messages = [
+        { id: 'old', role: 'user' as const, _meta: { contextSnapshot: { userRefs: [first], retrievalRefs: [] } } },
+        { id: 'ask', role: 'user' as const, _meta: { contextSnapshot: { userRefs: [selected], retrievalRefs: [first] } } },
+        { id: 'reply', role: 'assistant' as const },
+      ];
+      store.setState({
+        messageOrder: messages.map((m) => m.id),
+        messageMap: new Map(messages.map((m) => [m.id, { ...m, blockIds: [], timestamp: 1 }])),
+      });
+      const choose = vi.fn();
+      const startTurn = vi.fn(async (req) => ({
+        threadId: 'turn-1', nativeTimelineAttached: true,
+        thread: { threadId: 'turn-1', chatSessionId: req.chatSessionId, agentId: req.agentId, status: 'idle' as const },
+      }));
+      registerAgentMeshHostBridge({ startTurn });
+      const { result } = renderHook(() => {
+        useMessageHandoff({
+          store, sessionId, availableAgents: [CODEX_MENTION_ITEM], selectedAgents: [],
+          selectedModels: [], pageRefs: null, onSelectAgent: choose,
+        });
+        return useInputBarV2(store, {
+          getSelectedAgents: () => choose.mock.calls.map((args) => args[0]),
+          getSelectedModels: () => [],
+        });
+      });
+      const draft = {
+        handoff: { sessionId, messageId: 'reply', agentHandle: 'codex' }, content: '核对原句',
+      };
+      act(() => dispatchAppEvent(APP_EVENTS.CHAT_V2_SET_INPUT, {
+        ...draft, handoff: { ...draft.handoff, sessionId: 'chemistry' },
+      }));
+      expect(store.getState().inputValue).toBe('');
+      act(() => dispatchAppEvent(APP_EVENTS.CHAT_V2_SET_INPUT, draft));
+      expect(choose).toHaveBeenCalledWith(CODEX_MENTION_ITEM);
+      expect(store.getState().inputValue).toBe('核对原句');
+      expect(store.getState().pendingContextRefs).toEqual([selected]);
+      expect(startTurn).not.toHaveBeenCalled();
+      act(() => dispatchAppEvent(APP_EVENTS.CHAT_V2_SET_INPUT, { ...draft, content: '覆盖草稿' }));
+      expect(store.getState().inputValue).toBe('核对原句');
+
+      const { resourceStoreApi } = await import('../../../resources');
+      const read = vi.spyOn(resourceStoreApi, 'get').mockResolvedValue(null);
+      try {
+        await act(async () => { await result.current.sendMessage(); });
+        expect(startTurn).not.toHaveBeenCalled();
+        expect(store.getState().inputValue).toBe('核对原句');
+        expect(store.getState().pendingContextRefs).toEqual([selected]);
+        read.mockResolvedValue({
+          id: 'book-b', hash: 'new', type: 'retrieval', refCount: 1, createdAt: 1,
+          sourceId: 'pdf-b', data: JSON.stringify({
+            source: { kind: 'pdf', sourceId: 'pdf-b', title: '讲义.pdf', locator: 'page:17' },
+            text: 'NADPH provides reducing power.',
+          }),
+        });
+        startTurn.mockRejectedValueOnce(new Error('CLI disconnected'));
+        await act(async () => { await expect(result.current.sendMessage()).rejects.toThrow('CLI disconnected'); });
+        expect(store.getState().inputValue).toBe('核对原句');
+        expect(store.getState().pendingContextRefs).toEqual([selected]);
+        await act(async () => { await result.current.sendMessage(); });
+        expect(read.mock.calls.every(([id]) => id === 'book-b')).toBe(true);
+        const request = startTurn.mock.calls.at(-1)![0];
+        expect(request.prompt).toContain('NADPH provides reducing power.');
+        expect(request.prompt).toContain('[PDF@pdf-b:17]');
+        expect(request.userPrompt).not.toContain('NADPH');
+        expect(request.contextRefs).toEqual([selected]);
+        expect(store.getState().messageMap.get(request.userMessageId)?._meta?.contextSnapshot?.userRefs).toEqual([selected]);
+      } finally {
+        read.mockRestore();
+      }
+    });
+
     it('submits session CLI turn into native ChatStore (user + assistant bubbles, _meta, timelineMode=native_chat), mirrors mocked deltas, and dequeues next message on completion', async () => {
       useAgentMeshStore.getState().setAgents(INSTALLED_AGENTS);
       useAgentMeshStore.getState().setSelectedCliForSession('sess-native-1', 'codex');
@@ -693,7 +844,19 @@ describe('T3-Code CLI Engine Picker & 100% Native Chat Turn Flow', () => {
       });
     });
 
-    it('prefixes @codex on explicit 1-turn @agent mention, and routes explicit @deepstudent to built-in LLM even when sessionCli is set', async () => {
+    it.each([
+      { label: '@codex', item: CODEX_MENTION_ITEM },
+      {
+        label: '@本地选文助手',
+        item: {
+          ...CODEX_MENTION_ITEM,
+          name: '本地选文助手',
+          driverKind: 'custom' as const,
+          agentId: 'custom:tpl_123',
+          agentHandle: 'custom:tpl_123',
+        },
+      },
+    ])('displays $label, retains the routing ID, and lets @deepstudent override the session CLI', async ({ item, label }) => {
       useAgentMeshStore.getState().setAgents(INSTALLED_AGENTS);
       resolveChatReadinessMock.mockResolvedValue({ ok: true, code: 'READY', message: '', cta: 'OPEN_SETTINGS_MODELS' });
 
@@ -719,7 +882,7 @@ describe('T3-Code CLI Engine Picker & 100% Native Chat Turn Flow', () => {
       });
       store.getState().setSendCallback(llmSendCallback);
 
-      let activeAgents: AgentMentionItem[] = [CODEX_MENTION_ITEM];
+      let activeAgents: AgentMentionItem[] = [item];
       const { result } = renderHook(() =>
         useInputBarV2(store, {
           getSelectedSessionCli: () => INSTALLED_AGENTS[1], // session has claude, but explicit @codex wins!
@@ -738,14 +901,14 @@ describe('T3-Code CLI Engine Picker & 100% Native Chat Turn Flow', () => {
 
       expect(startTurnSpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          agentId: 'codex',
+          agentId: item.agentId,
           prompt: '检查死锁条件',
-          userPrompt: '@codex 检查死锁条件',
+          userPrompt: `${label} 检查死锁条件`,
           timelineMode: 'native_chat',
         }),
       );
       const firstUserMsgId = store.getState().messageOrder[0];
-      expect(store.getState().getMessageBlocks(firstUserMsgId)[0]?.content).toBe('@codex 检查死锁条件');
+      expect(store.getState().getMessageBlocks(firstUserMsgId)[0]?.content).toBe(`${label} 检查死锁条件`);
 
       // Reset session to idle (since nativeTimelineAttached: true expects Host stream_complete)
       act(() => {
@@ -791,6 +954,58 @@ describe('T3-Code CLI Engine Picker & 100% Native Chat Turn Flow', () => {
       expect(afterRollback.currentStreamingMessageId).toBeNull();
       expect(afterRollback.inputValue).toBe('未连接宿主时的草稿不应丢失');
       expect(showGlobalNotificationMock).toHaveBeenCalledWith('warning', expect.any(String));
+    });
+
+    it.each(['ordinary', 'native'])('keeps a new draft when the %s send fails', async (route) => {
+      const store = createChatStore('failed-' + route);
+      const file = (id: string) => ({
+        id, resourceId: id, name: 'same.txt', type: 'document' as const,
+        mimeType: 'text/plain', size: 4, status: 'ready' as const,
+      });
+      const first = { resourceId: 'first', hash: 'first', typeId: 'file' };
+      const next = { resourceId: 'next', hash: 'next', typeId: 'file' };
+      store.setState({ inputValue: 'first', attachments: [file('first')], pendingContextRefs: [first] });
+      const failAfterEditing = async () => {
+        if (route === 'native') store.getState().setInputValue('next');
+        store.getState().addAttachment(file('next'));
+        store.getState().addContextRef(next);
+        throw new Error('offline');
+      };
+      if (route === 'native') {
+        registerAgentMeshHostBridge({ startTurn: failAfterEditing });
+      } else {
+        resolveChatReadinessMock.mockResolvedValueOnce({ ok: true, code: 'READY', message: '', cta: 'OPEN_SETTINGS_MODELS' });
+        store.getState().setSendCallback(failAfterEditing);
+      }
+      const { result } = renderHook(() => useInputBarV2(store, {
+        getSelectedSessionCli: () => route === 'native' ? INSTALLED_AGENTS[0] : null,
+      }));
+
+      await act(async () => { await expect(result.current.sendMessage()).rejects.toThrow('offline'); });
+      expect(store.getState()).toMatchObject({
+        inputValue: route === 'native' ? 'next' : '',
+        attachments: [file('next')], pendingContextRefs: [next], messageOrder: [], sessionStatus: 'idle',
+      });
+    });
+
+    it('puts a third submission behind an idle queue still preparing the first turn', async () => {
+      resolveChatReadinessMock.mockResolvedValueOnce({ ok: true, code: 'READY', message: '', cta: 'OPEN_SETTINGS_MODELS' });
+      const store = createChatStore('busy-queue');
+      let finish!: () => void;
+      const preparing = new Promise<void>(resolve => { finish = resolve; });
+      const send = vi.fn(async (content: string) => { if (content === 'A') await preparing; });
+      store.getState().setSendCallback(send);
+      store.getState().enqueueMessage('A', [], []);
+      store.getState().enqueueMessage('B', [], []);
+      const first = store.getState().maybeDequeue();
+      store.getState().setInputValue('C');
+      const { result } = renderHook(() => useInputBarV2(store, { queueEnabled: true }));
+      await act(async () => { await result.current.sendMessage(); });
+      expect(send.mock.calls.map(([content]) => content)).toEqual(['A']);
+      expect(store.getState().queuedMessages.map(item => item.content)).toEqual(['B', 'C']);
+      finish();
+      await first;
+      store.getState().cancelDequeueBreather();
     });
 
     it('calls agentMeshHost.interruptTurn and resets streaming state cleanly on abortStream', async () => {
@@ -864,6 +1079,7 @@ describe('T3-Code CLI Engine Picker & 100% Native Chat Turn Flow', () => {
           threadId: 'thread-approval-1',
           toolName: 'bash',
           command: 'npm run test:unit',
+          targetPath: 'samples/notes.md',
           reason: '需要运行测试验证修复结果',
           requestedAt: Date.now(),
         },
@@ -880,6 +1096,7 @@ describe('T3-Code CLI Engine Picker & 100% Native Chat Turn Flow', () => {
       expect(bar).toHaveTextContent('Codex CLI');
       expect(screen.getByTestId('external-cli-approval-tool')).toHaveTextContent('bash');
       expect(screen.getByTestId('external-cli-approval-target')).toHaveTextContent('npm run test:unit');
+      expect(screen.getByTestId('external-cli-approval-target')).toHaveTextContent('samples/notes.md');
       expect(screen.getByTestId('external-cli-approval-reason')).toHaveTextContent('需要运行测试验证修复结果');
 
       fireEvent.click(screen.getByTestId('external-cli-approval-allow-once'));

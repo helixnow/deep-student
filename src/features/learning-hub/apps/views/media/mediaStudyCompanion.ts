@@ -47,6 +47,8 @@ export interface MediaStudyCompanionValue {
   onActiveTabChange: (tabId: string) => void;
   /** 分段控件可访问名 */
   ariaLabel: string;
+  /** Refresh the library after the player's final progress write settles. */
+  onProgressSettled?: () => void;
 }
 
 export const MediaStudyCompanionContext = createContext<MediaStudyCompanionValue | null>(null);

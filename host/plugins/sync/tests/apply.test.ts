@@ -57,6 +57,45 @@ function change(overrides: Partial<EngineChange>): EngineChange {
 }
 
 suite('apply downloaded changes', () => {
+  it.each([true, false])('retains the newest revision across out-of-order edits returning to the same value (existing=%s)', existing => {
+    const db = createTestDb();
+    if (existing) db.run("INSERT INTO test_records VALUES ('rec-1', 'done', '2026-01-01T00:00:00Z')");
+    const edit = (day: number, content: string) => {
+      const stamp = `2026-01-0${day}T00:00:00Z`;
+      return change({ operation: 'Update', source_device_id: 'same-writer', changed_at: stamp,
+        data: { id: 'rec-1', content, updated_at: stamp } });
+    };
+    const changes = dedupeDownloadedChanges([edit(4, 'done'), edit(3, 'open'), edit(2, 'done')]);
+    const result = applyDownloadedChanges(db, changes, { deviceId: 'local', allowSyncTestFixtureTables: true });
+    expect(result.failure_count).toBe(0);
+    expect(db.get('SELECT * FROM test_records')).toEqual({ id: 'rec-1', content: 'done', updated_at: '2026-01-04T00:00:00Z' });
+  });
+
+  it('preserves updates to business data named like row metadata in JSON columns', () => {
+    const db = createTestDb();
+    db.run(`INSERT INTO test_records VALUES ('rec-1', '{"updated_at":"old"}', '2026-01-01T00:00:00Z')`);
+    const result = applyDownloadedChanges(db, [change({ operation: 'Update',
+      data: { id: 'rec-1', content: '{"updated_at":"new"}', updated_at: '2026-01-02T00:00:00Z' } })],
+    { deviceId: 'local', allowSyncTestFixtureTables: true });
+    expect(result.success_count).toBe(1);
+    expect(db.pluck('SELECT content FROM test_records')).toBe('{"updated_at":"new"}');
+  });
+
+  it('identifies each remote author when several devices conflict in a single pull', () => {
+    const db = createTestDb();
+    const changes = ['first', 'second'].map(device => {
+      db.run("INSERT INTO test_records VALUES (?1, 'local', '2026-01-01T00:00:00Z')", [device]);
+      insertPendingLog(db, 'test_records', device);
+      return change({ operation: 'Update', record_id: device, source_device_id: device,
+        data: { id: device, content: 'remote', updated_at: '2026-01-02T00:00:00Z' } });
+    });
+    const result = applyDownloadedChangesWithConflictGuard(db, changes, { deviceId: 'local', allowSyncTestFixtureTables: true },
+      { policy: 'KeepLatest', localDeviceId: 'local', cloudDeviceId: 'first' });
+    expect(result.conflict.conflicts_saved).toBe(4);
+    expect(db.all(`SELECT record_id,winning_device_id FROM __sync_conflicts WHERE side='cloud' ORDER BY record_id`))
+      .toEqual([{ record_id: 'first', winning_device_id: 'first' }, { record_id: 'second', winning_device_id: 'second' }]);
+  });
+
   it('does not resurrect a delete when its full-width source sequence ties an upsert', () => {
     const db = createTestDb();
     const context = { deviceId: 'device-local', allowSyncTestFixtureTables: true };

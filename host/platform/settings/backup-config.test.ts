@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -134,6 +134,23 @@ it('test_cleanup_old_backups_no_op_when_under_limit', async () => {
   for (let i = 0; i < 2; i++) await writeFile(join(backupDir, `auto-backup-2026-02-0${i + 1}.zip`), 'content');
   await cleanupOldBackups(backupDir, 5);
   expect(await readdir(backupDir)).toHaveLength(2);
+});
+
+it('rotation pins the newly published archive and leaves manual ZIPs, symlinks and directories alone', async () => {
+  const dir = await tempDir();
+  const published = 'auto-backup-20261219-080000.zip';
+  const older = 'auto-backup-20261218-080000.zip';
+  const manual = 'auto-backup-my-study.zip';
+  const alias = 'auto-backup-20261217-080000.zip';
+  const folder = 'auto-backup-20261216-080000.zip';
+  for (const name of [published, older, manual]) await writeFile(join(dir, name), name);
+  await mkdir(join(dir, folder));
+  await symlink(join(dir, manual), join(dir, alias));
+  await utimes(join(dir, published), 1_000_000_000, 1_000_000_000);
+  await cleanupOldBackups(dir, 1, undefined, undefined, 'auto-backup-20261220-080000.zip');
+  expect((await readdir(dir)).sort()).toEqual([published, older, manual, alias, folder].sort());
+  await cleanupOldBackups(dir, 1, undefined, undefined, published);
+  expect((await readdir(dir)).sort()).toEqual([published, manual, alias, folder].sort());
 });
 
 it('test_cleanup_old_backups_ignores_non_auto_backups', async () => {

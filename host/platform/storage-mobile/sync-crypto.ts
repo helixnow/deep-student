@@ -26,17 +26,26 @@ export function createMobileSyncCrypto(files: FilesService, crypto: CryptoServic
   const deps = mobileDsbkDeps(crypto);
   async function session(password: string, params = defaults): Promise<FileCipherSession> {
     const secret = utf8Encode(password), salt = crypto.randomBytes(16);
-    let key: Uint8Array | undefined, disposed = false;
-    const derived = new Set<Uint8Array>();
+    let disposed = false;
+    // WebDAV may fetch the same device manifest repeatedly during one sync. Match
+    // desktop's per-session cache and share concurrent derivations for the same salt.
+    const derived = new Map<string, Promise<Uint8Array>>();
+    const material = new Set<Uint8Array>();
     const keyFor = async (s: Uint8Array, m: number, t: number, p: number) => {
       if (disposed) throw new Error('Cipher session has closed');
-      const isOwn = m === params.mCost && t === params.tCost && p === params.pCost && timingSafeEqual(s, salt);
-      if (isOwn && key) return key;
-      const material = await deriveMobileBackupKey(secret, s, m, t, p);
-      if (disposed) { material.fill(0); throw new Error('Cipher session has closed'); }
-      if (isOwn) key = material;
-      derived.add(material);
-      return material;
+      const id = `${toHex(s)}:${m}:${t}:${p}`;
+      const existing = derived.get(id);
+      if (existing) return existing;
+      const pending = deriveMobileBackupKey(secret, s, m, t, p).then(key => {
+        if (disposed) { key.fill(0); throw new Error('Cipher session has closed'); }
+        material.add(key);
+        return key;
+      }).catch(error => {
+        derived.delete(id);
+        throw error;
+      });
+      derived.set(id, pending);
+      return pending;
     };
     const enc = (input: ReadableStream<Uint8Array>, output: WritableStream<Uint8Array>) => encryptDsbkStream(input, output, { salt, m: params.mCost, t: params.tCost, p: params.pCost }, keyFor, deps);
     const dec = (input: ReadableStream<Uint8Array>, output: WritableStream<Uint8Array>) => decryptDsbkStream(input, output, keyFor, deps);
@@ -66,7 +75,7 @@ export function createMobileSyncCrypto(files: FilesService, crypto: CryptoServic
       encryptStream: enc, decryptStream: dec,
       encryptFile: (input, output) => transformFile(input, output, enc),
       decryptFile: (input, output) => transformFile(input, output, dec),
-      dispose() { disposed = true; secret.fill(0); for (const k of derived) k.fill(0); derived.clear(); },
+      dispose() { disposed = true; secret.fill(0); for (const k of material) k.fill(0); material.clear(); derived.clear(); },
     };
   }
   async function using<T>(password: string, run: (cipher: FileCipherSession) => Promise<T>) {

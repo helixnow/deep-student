@@ -1,6 +1,9 @@
 /** dstu/handlers.rs `dstu_update` (handlers.rs:1439-1660). */
 import { CommandError } from '../../../kernel/api.ts';
 import type { VfsDatabase } from '../api.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { loadExcludedSystemAndMemoryFolderIdsWithConn, loadItemFolderIdsMapWithConn } from '../repository/resource-scope.ts';
+import { isHiddenResourceTitle } from './tools/resource-scope.ts';
 import { updatedEvent, type DstuNode } from './dstu-types.ts';
 import type { NoteLeaseAuth } from '../../../../contracts/ipc/generated/_shared.ts';
 import { DstuFailure } from './dstu-error.ts';
@@ -33,6 +36,7 @@ export interface DstuUpdateArgs {
   content: string;
   resourceType: string;
   expectedUpdatedAtMs?: number | null;
+  appendToNote?: boolean | null;
   lease?: NoteLeaseAuth | null;
 }
 
@@ -222,6 +226,40 @@ function fetchUpdatedNode(deps: DstuUpdateDeps, resourceType: string, id: string
   return node;
 }
 
+function writeNote(conn: SqlExecutor, id: string, args: DstuUpdateArgs, webview: string) {
+  let expectedUpdatedAt: string | undefined;
+  if (args.appendToNote || args.expectedUpdatedAtMs != null) {
+    const current = getNoteWithConn(conn, id);
+    if (current === undefined) throw new Error(`Note not found: ${id}`);
+    if (args.appendToNote) {
+      const excluded = loadExcludedSystemAndMemoryFolderIdsWithConn(conn);
+      const folders = loadItemFolderIdsMapWithConn(conn, [id]).get(id) ?? [];
+      if (isHiddenResourceTitle(current.title) || folders.some((folderId) => excluded.has(folderId))) {
+        throw new CommandError('notes.append_target_unavailable');
+      }
+    }
+    const currentMs = parseRfc3339(current.updatedAt)?.millis ?? 0;
+    if (args.expectedUpdatedAtMs != null && currentMs > args.expectedUpdatedAtMs) {
+      throw new Error(
+        'CONFLICT(notes.conflict): The note has been updated elsewhere, please refresh. '
+        + `(expected=${args.expectedUpdatedAtMs}, actual=${currentMs})`,
+      );
+    }
+    expectedUpdatedAt = current.updatedAt;
+  }
+  const params = { content: args.content, expectedUpdatedAt };
+  return args.lease === null || args.lease === undefined
+    ? updateNoteWithConn(conn, id, params)
+    : authorizedNoteLeaseWrite(
+      conn,
+      args.lease,
+      webview,
+      notesLeaseRepository().now(),
+      true,
+      () => updateNoteWithConn(conn, id, params),
+    );
+}
+
 /** `dstu_update` (handlers.rs:1439-1660). `webview` feeds `NoteLeaseRepo::authorized`. */
 export function updateCommand(
   deps: DstuUpdateDeps,
@@ -241,31 +279,12 @@ export function updateCommand(
     switch (args.resourceType) {
       case 'notes':
       case 'note': {
-        const conn = deps.database.getConnSafe();
-        let expectedUpdatedAt: string | undefined;
-        if (args.expectedUpdatedAtMs !== null && args.expectedUpdatedAtMs !== undefined) {
-          const current = getNoteWithConn(conn, id);
-          if (current === undefined) throw new Error(`Note not found: ${id}`);
-          const currentMs = parseRfc3339(current.updatedAt)?.millis ?? 0;
-          if (currentMs > args.expectedUpdatedAtMs) {
-            throw new Error(
-              'CONFLICT(notes.conflict): The note has been updated elsewhere, please refresh. '
-              + `(expected=${args.expectedUpdatedAtMs}, actual=${currentMs})`,
-            );
-          }
-          expectedUpdatedAt = current.updatedAt;
-        }
-        const params = { content: args.content, expectedUpdatedAt };
-        const updated = args.lease === null || args.lease === undefined
-          ? updateNoteWithConn(conn, id, params)
-          : authorizedNoteLeaseWrite(
-            conn,
-            args.lease,
-            webview,
-            notesLeaseRepository().now(),
-            true,
-            () => updateNoteWithConn(conn, id, params),
-          );
+        const db = deps.database.getConnSafe();
+        // The target or its parent can enter memory without modifying the note timestamp.
+        // Check membership and write on the same transaction; ordinary edits remain permitted.
+        const updated = args.appendToNote
+          ? db.transaction((tx) => writeNote(tx, id, args, webview), { behavior: 'immediate' })
+          : writeNote(db, id, args, webview);
         node = noteToDstuNode(updated);
         break;
       }

@@ -505,11 +505,11 @@ export function useCrepeBlockMenu({
 
   useLayoutEffect(() => {
     if (blockMenuActive < 0) return;
-    const item = blockMenuElRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')[blockMenuActive];
+    const item = blockMenuElRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]')[blockMenuActive];
     if (!isCoarsePointer()) {
       item?.focus({ preventScroll: true });
     }
-    item?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    item?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [blockMenuActive]);
 
   // The programmatic mobile block menu lives outside the React tree; hand it this instance's rows.
@@ -530,6 +530,9 @@ export function useCrepeBlockMenu({
       if (event instanceof KeyboardEvent && isComposingKeyEvent(event)) return;
       if (!blockMenu) return;
       if (event instanceof KeyboardEvent) {
+        // 子菜单由 AppMenu 处理方向键、激活和返回，不能在捕获阶段执行父级命令。
+        if (event.key !== 'Tab' && event.target instanceof Element
+          && event.target.closest('.crepe-block-menu[data-app-menu-sub-content]')) return;
         if (event.key === 'Escape' || event.key === 'Tab') {
           event.preventDefault();
           event.stopPropagation();
@@ -538,11 +541,13 @@ export function useCrepeBlockMenu({
           return;
         }
         // 键盘导航：↑↓ 循环、Home/End 跳首尾、Enter 执行高亮项（未高亮时按原契约关闭菜单）
-        const communityRows = blockMenu.rows ?? [];
+        const rows = Array.from(blockMenuElRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
+        const isDisabled = (index: number) => rows[index].matches(':disabled, [aria-disabled="true"]');
         const navIndex = getNextCrepeBlockMenuIndex({
           key: event.key,
           activeIndex: blockMenuActiveRef.current,
-          itemCount: communityRows.length,
+          itemCount: rows.length,
+          isDisabled,
         });
         if (navIndex !== null) {
           event.preventDefault();
@@ -551,16 +556,11 @@ export function useCrepeBlockMenu({
           return;
         }
         if (event.key === 'Enter' && blockMenuActiveRef.current >= 0) {
+          const selected = rows[blockMenuActiveRef.current];
+          if (!selected || selected.hasAttribute('aria-haspopup')) return;
           event.preventDefault();
           event.stopPropagation();
-          const index = blockMenuActiveRef.current;
-          const selected = communityRows[index];
-          if (selected.row.disabled) {
-            if (selected.entry.origin === 'builtin') setBlockMenu(null);
-            return;
-          }
-          if (selected.entry.origin === 'builtin') selected.row.run(blockMenu.target.view);
-          else runContributedBlockMenuRow(selected);
+          selected.click();
           return;
         }
         // typeahead 先于 dismiss：单个可打印字符先尝试按 label 前缀命中
@@ -572,7 +572,7 @@ export function useCrepeBlockMenu({
           && !event.isComposing
         ) {
           const typeaheadIndex = findCrepeBlockMenuTypeaheadIndex(
-            communityRows.map(({ row }) => row.label),
+            rows.map((row, index) => isDisabled(index) ? '' : row.textContent ?? ''),
             event.key,
             blockMenuActiveRef.current,
           );
@@ -602,7 +602,7 @@ export function useCrepeBlockMenu({
       }
       setBlockMenu(null);
     },
-    [blockMenu, runContributedBlockMenuRow, setBlockMenu, setBlockMenuActiveIndex, viewRef],
+    [blockMenu, setBlockMenu, setBlockMenuActiveIndex, viewRef],
   );
 
   const handleGlobalBeforeInput = useCallback(

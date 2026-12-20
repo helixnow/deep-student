@@ -7,11 +7,12 @@
  * 次级操作收进溢出菜单（页面自身的 viewport 断点在窗口里恒为桌面，
  * 拿不到紧凑布局）。页面内滚动由 legacy 页面自含，窗口只做裁剪边界。
  */
-import React, { Suspense, useEffect } from 'react';
+import React, { Suspense, useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { AppWindowProps } from '../../core/types';
 import { WbSysFade, WbSysSkeleton } from './SystemWindowShared';
 import { useWbSysSize } from './useWbSysSize';
+import { setWindowDirty } from '../../core/windowCloseGuard';
 
 const SkillsManagementPage = React.lazy(() =>
   import('@/features/skills-management').then((m) => ({
@@ -22,6 +23,7 @@ const SkillsManagementPage = React.lazy(() =>
 const SkillsAppWindow: React.FC<AppWindowProps> = ({ windowId, onTitleChange }) => {
   const { t } = useTranslation('workbench');
   const { ref, sizeClass } = useWbSysSize();
+  const onDirtyChange = useCallback((dirty: boolean) => setWindowDirty(windowId, dirty), [windowId]);
 
   useEffect(() => {
     onTitleChange(t('workbench:apps.skills'));
@@ -38,6 +40,7 @@ const SkillsAppWindow: React.FC<AppWindowProps> = ({ windowId, onTitleChange }) 
           <SkillsManagementPage
             className="h-full"
             workbenchWindowId={windowId}
+            onDirtyChange={onDirtyChange}
             windowSizeClass={sizeClass}
           />
         </WbSysFade>

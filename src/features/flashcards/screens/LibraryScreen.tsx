@@ -3,7 +3,7 @@
  * 支持防抖即时搜索、状态筛选 chips、客户端排序、多选批量操作（shift 连选）、
  * 行内展开编辑与行内删除确认 —— 全部内联交互，无弹窗。
  */
-import React, { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   BracketsCurly,
@@ -81,7 +81,7 @@ import { buildDeckTree, flattenDeckTree } from '../library/deckTree';
 import { LibraryDeckFilter } from '../library/LibraryDeckFilter';
 import '../library/library.css';
 import { exportLibraryApkg, exportLibraryCsv } from '../library/exportLibrary';
-import { parseFlashcardsFromCsv } from '../library/csvFlashcards';
+import { countCsvCardsByDeck, parseFlashcardsFromCsv } from '../library/csvFlashcards';
 import {
   ImageOcclusionBuilderPanel,
   type ImageOcclusionBuilderSaveBridge,
@@ -102,6 +102,11 @@ interface PendingCsvImport {
   file?: File;
   rawText: string;
   fileName: string;
+  firstRowIsHeader: boolean;
+  frontColumn: number;
+  backColumn: number | null;
+  firstCard?: { front: string; back: string; tags: string[] };
+  unclosedQuoteLine?: number;
   cardCount: number;
   skippedRows: number;
   deckBuckets: Array<{ csvDeck: string; count: number }>;
@@ -158,6 +163,7 @@ const LibrarySearchBar: React.FC<LibrarySearchBarProps> = React.memo(({
   onSubmitSearch,
 }) => {
   const [draftSearch, setDraftSearch] = useState(storeQuery);
+  const [composing, setComposing] = useState(false);
   const prevStoreQueryRef = useRef(storeQuery);
   const userEditedRef = useRef(false);
 
@@ -170,19 +176,20 @@ const LibrarySearchBar: React.FC<LibrarySearchBarProps> = React.memo(({
   }, [storeQuery]);
 
   useEffect(() => {
-    if (!userEditedRef.current) return;
+    if (composing || !userEditedRef.current) return;
     if (draftSearch.trim() === storeQuery) {
       userEditedRef.current = false;
       return;
     }
     const timer = window.setTimeout(() => {
+      if (!userEditedRef.current) return;
       userEditedRef.current = false;
       React.startTransition(() => {
         void onSubmitSearch(draftSearch);
       });
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [draftSearch, storeQuery, onSubmitSearch]);
+  }, [composing, draftSearch, storeQuery, onSubmitSearch]);
 
   const handleSubmitNow = useCallback(() => {
     userEditedRef.current = false;
@@ -202,12 +209,14 @@ const LibrarySearchBar: React.FC<LibrarySearchBarProps> = React.memo(({
           aria-label={searchLabel}
           type="search"
           value={draftSearch}
+          onCompositionStart={() => setComposing(true)}
+          onCompositionEnd={() => setComposing(false)}
           onChange={(event) => {
             userEditedRef.current = true;
             setDraftSearch(event.target.value);
           }}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && !isComposingKeyEvent(event)) handleSubmitNow();
+            if (event.key === 'Enter' && !composing && !isComposingKeyEvent(event)) handleSubmitNow();
           }}
           placeholder={placeholder}
           className="h-9 pl-8 text-base sm:text-sm"
@@ -292,6 +301,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const query = useFlashcardsLibraryStore((state) => state.query);
   const loading = useFlashcardsLibraryStore((state) => state.loading);
   const loaded = useFlashcardsLibraryStore((state) => state.loaded);
+  // 数据已返回时，延迟渲染的列表仍可能是上一页（包括首屏的空数组）。
+  const listPending = !loaded || loading || deferredItems !== items;
   const loadError = useFlashcardsLibraryStore((state) => state.loadError);
   const actionError = useFlashcardsLibraryStore((state) => state.actionError);
   const busyCardId = useFlashcardsLibraryStore((state) => state.busyCardId);
@@ -364,10 +375,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const [composerSessionKey, setComposerSessionKey] = useState(0);
   const [customTemplates, setCustomTemplates] = useState<Array<{ id: string; name: string; note_type?: string }>>([]);
   const [pageJumpInput, setPageJumpInput] = useState(() => String(page));
-  const mobileFrontRef = useRef<HTMLTextAreaElement | null>(null);
-  const mobileBackRef = useRef<HTMLTextAreaElement | null>(null);
-  const desktopFrontRef = useRef<HTMLInputElement | null>(null);
-  const desktopBackRef = useRef<HTMLInputElement | null>(null);
+  const draftFrontRef = useRef<HTMLTextAreaElement | null>(null);
+  const draftBackRef = useRef<HTMLTextAreaElement | null>(null);
   const submittingDraftRef = useRef(false);
   const apkgFileInputRef = useRef<HTMLInputElement | null>(null);
   const csvFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -526,7 +535,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   // 数据刷新后修剪失效的选择 / 展开 / 删除确认目标（加载中或尚未首载完成时保留待恢复的展开目标）。
   useEffect(() => {
-    if (!loaded || loading) return;
+    if (listPending) return;
     const ids = new Set(items.map((item) => item.id));
     setSelectedIds((prev) => {
       const next = new Set(Array.from(prev).filter((id) => ids.has(id)));
@@ -563,7 +572,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     }
     setDeleteCandidateId((prev) => (prev && !ids.has(prev) ? null : prev));
     setLastAnchorId((prev) => (prev && !ids.has(prev) ? null : prev));
-  }, [items, loaded, loading]);
+  }, [items, listPending]);
 
   useEffect(() => {
     setPageJumpInput(String(page));
@@ -575,6 +584,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   const effectivePageSize = pageSize > 0 ? pageSize : FLASHCARDS_LIBRARY_PAGE_SIZE;
   const pageCount = Math.max(1, Math.ceil(total / effectivePageSize));
+  // With a larger page size, keep the selector available so users can switch back.
+  const showPageControls = pageCount > 1 || page > 1;
+  const showPagination = showPageControls || total > FLASHCARDS_LIBRARY_PAGE_SIZE_OPTIONS[0];
 
   const handlePageJumpSubmit = useCallback(() => {
     if (loading) return;
@@ -644,7 +656,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       {
         value: '',
         label: translate('library.import.csvTargetDeckDefault', {
-          defaultValue: 'Auto (use CSV deck column or current deck)',
+          defaultValue: 'Automatic',
         }),
       },
       ...namedDeckPaths.map((deckPath) => ({ value: deckPath, label: deckPath })),
@@ -951,9 +963,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   }, [draftFront, translate]);
 
   const handleSubmitDraft = useCallback(() => {
-    if (creating || submittingDraftRef.current) return;
-    const effectiveFront = draftFront || desktopFrontRef.current?.value || mobileFrontRef.current?.value || '';
-    const effectiveBack = draftBack || desktopBackRef.current?.value || mobileBackRef.current?.value || '';
+    if (creating || submittingDraftRef.current || draftMode === 'occlusion') return;
+    const effectiveFront = draftFront || draftFrontRef.current?.value || '';
+    const effectiveBack = draftBack || draftBackRef.current?.value || '';
     const effectiveValid = effectiveFront.trim().length > 0
       && (draftMode === 'cloze' ? hasValidCloze(effectiveFront) : effectiveBack.trim().length > 0);
     if (!effectiveValid) return;
@@ -1172,14 +1184,21 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     return Array.from(counts.entries()).map(([deck, count]) => ({ deck, count }));
   }, [pendingCsvImport, csvEffectiveFallbackDeck, translate]);
 
-  const runImportCsv = useCallback((input?: { file?: File; rawText?: string }) => {
+  const runImportCsv = useCallback((input: PendingCsvImport) => {
     if (importing) return;
     const fallbackDeck = csvEffectiveFallbackDeck;
     void importCsv({
       ...(fallbackDeck ? { targetDeck: fallbackDeck } : {}),
-      ...(input?.file ? { file: input.file } : {}),
-      ...(typeof input?.rawText === 'string' ? { rawText: input.rawText } : {}),
+      file: input.file,
+      rawText: input.rawText,
+      firstRowIsHeader: input.firstRowIsHeader,
     }).then((outcome) => {
+      if (outcome.status === 'failed' && outcome.savedCards) {
+        // 已经落库的行不应继续显示可重复提交的确认按钮。
+        setPendingCsvImport(null);
+        setImportPanelMode(null);
+        if (useMobileSingleScroll) resetScrollPosition();
+      }
       if (outcome.status === 'imported') {
         const message =
           outcome.skippedRows > 0
@@ -1198,56 +1217,69 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       }
       // canceled 静默；failed 已写入 actionError 由页内错误条呈现
     });
-  }, [importing, csvEffectiveFallbackDeck, importCsv, translate]);
+  }, [importing, csvEffectiveFallbackDeck, importCsv, translate, useMobileSingleScroll, resetScrollPosition]);
 
-  const stageCsvPreviewText = useCallback((rawText: string, fileName: string, file?: File) => {
-    const parsed = parseFlashcardsFromCsv(rawText);
-    if (parsed.cards.length === 0) {
-      // 无有效行时走原有错误上报流程，避免空白预览卡住用户
-      runImportCsv({ file, rawText });
-      return;
-    }
-    const bucketCounts = new Map<string, number>();
-    for (const card of parsed.cards) {
-      bucketCounts.set(card.deck, (bucketCounts.get(card.deck) ?? 0) + 1);
-    }
+  const stageCsvPreviewText = useCallback((rawText: string, fileName: string, file?: File, firstRowIsHeader?: boolean) => {
+    clearActionError();
+    const parsed = parseFlashcardsFromCsv(rawText, firstRowIsHeader);
+    const bucketCounts = countCsvCardsByDeck(parsed.cards);
     setPendingCsvImport({
       file,
       rawText,
       fileName,
-      cardCount: parsed.cards.length,
+      firstRowIsHeader: parsed.headerDetected,
+      firstCard: parsed.cards[0],
+      frontColumn: parsed.frontColumn,
+      backColumn: parsed.backColumn,
+      unclosedQuoteLine: parsed.unclosedQuoteLine,
+      cardCount: Array.from(bucketCounts.values()).reduce((sum, count) => sum + count, 0),
       skippedRows: parsed.skippedRows,
       deckBuckets: Array.from(bucketCounts.entries()).map(([csvDeck, count]) => ({ csvDeck, count })),
     });
-  }, [runImportCsv]);
+  }, [clearActionError]);
+
+  const csvReadRef = useRef(0);
+  // Closing or replacing the panel also invalidates an outstanding native file picker.
+  useLayoutEffect(() => () => { csvReadRef.current += 1; }, [importPanelMode]);
 
   const stageCsvPreviewFile = useCallback(async (file: File) => {
     if (importing) return;
+    const request = ++csvReadRef.current;
+    clearActionError();
+    setPendingCsvImport(null);
     try {
       const rawText = typeof (file as { text?: unknown }).text === 'function'
         ? await file.text()
         : await new Response(file).text();
+      if (request !== csvReadRef.current) return;
       stageCsvPreviewText(rawText, file.name || 'flashcards.csv', file);
     } catch (error: unknown) {
+      if (request !== csvReadRef.current) return;
       showGlobalNotification('error', getErrorMessage(error));
     }
-  }, [importing, stageCsvPreviewText]);
+  }, [clearActionError, importing, stageCsvPreviewText]);
 
   const pickCsvForPreview = useCallback(async () => {
     if (importing) return;
+    const request = ++csvReadRef.current;
     try {
       const { fileManager, extractFileName } = await import('@/utils/fileManager');
+      if (request !== csvReadRef.current) return;
       const path = await fileManager.pickSingleFile({
         title: translate('library.import.csvPickTitle'),
         filters: [{ name: 'CSV / TSV', extensions: ['csv', 'tsv', 'txt'] }],
       });
-      if (!path) return;
+      if (!path || request !== csvReadRef.current) return;
+      clearActionError();
+      setPendingCsvImport(null);
       const rawText = await fileManager.readTextFile(path);
+      if (request !== csvReadRef.current) return;
       stageCsvPreviewText(rawText, extractFileName(path) || path);
     } catch (error: unknown) {
+      if (request !== csvReadRef.current) return;
       showGlobalNotification('error', getErrorMessage(error));
     }
-  }, [importing, translate, stageCsvPreviewText]);
+  }, [clearActionError, importing, translate, stageCsvPreviewText]);
 
   const handleImportApkg = useCallback(() => {
     if (importing) return;
@@ -1264,12 +1296,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     setComposerOpen(false);
     setImportDragActive(false);
     setPendingCsvImport(null);
+    setApkgImportSummary(null);
+    if (useMobileSingleScroll) resetScrollPosition();
     setImportPanelMode((prev) => {
       if (prev === 'csv') return null;
       setCsvTargetDeck(deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : '');
       return 'csv';
     });
-  }, [importing, deckFilter]);
+  }, [importing, deckFilter, resetScrollPosition, useMobileSingleScroll]);
 
   const handleApkgFileChange = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -1292,13 +1326,13 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     event.stopPropagation();
     setImportDragActive(false);
     const file = event.dataTransfer.files?.[0];
-    if (!file || !importPanelMode) return;
+    if (importing || !file || !importPanelMode) return;
     if (importPanelMode === 'apkg') {
       runImportApkg(file);
     } else {
       void stageCsvPreviewFile(file);
     }
-  }, [importPanelMode, runImportApkg, stageCsvPreviewFile]);
+  }, [importing, importPanelMode, runImportApkg, stageCsvPreviewFile]);
 
   // 导出：有选中导出选中，否则导出整个卡片库
   const [exporting, setExporting] = useState(false);
@@ -1308,16 +1342,22 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     try {
       const outcome = await exportLibraryApkg(selectedCards, translate('library.export.deckName', { defaultValue: 'DeepStudent' }));
       if (outcome.status === 'exported') {
-        showGlobalNotification(
-          outcome.missingMedia > 0 ? 'warning' : 'success',
-          outcome.missingMedia > 0
-            ? translate('library.export.successMissingMedia', { count: outcome.count, missing: outcome.missingMedia, defaultValue: 'Exported {{count}} cards; {{missing}} media files were missing' })
-            : translate('library.export.success', { count: outcome.count, defaultValue: 'Exported {{count}} cards' }),
-        );
+        const count = translate('library.export.success', { count: outcome.count });
+        if (outcome.missingMedia > 0) {
+          showGlobalNotification('warning', translate('library.export.successMissingMedia', {
+            count: outcome.count, missing: outcome.missingMedia,
+          }));
+        } else {
+          showGlobalNotification('success', translate('library.export.progressHint'), count);
+        }
       } else if (outcome.status === 'empty') {
         showGlobalNotification('info', translate('library.export.empty', { defaultValue: 'The library has no cards yet' }));
       } else if (outcome.status === 'failed') {
-        showGlobalNotification('error', translate('library.export.failed', { defaultValue: 'Export failed' }));
+        showGlobalNotification(
+          'error',
+          translate(outcome.reason === 'incomplete' ? 'library.export.incomplete' : 'library.export.failed'),
+          outcome.reason === 'no-content' ? translate('library.export.noContent') : outcome.detail,
+        );
       }
     } catch (error: unknown) {
       console.error('[FlashcardsLibrary] export failed:', error);
@@ -1340,7 +1380,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       } else if (outcome.status === 'empty') {
         showGlobalNotification('info', translate('library.export.empty'));
       } else if (outcome.status === 'failed') {
-        showGlobalNotification('error', translate('library.export.failed'));
+        showGlobalNotification('error', translate(outcome.reason === 'incomplete' ? 'library.export.incomplete' : 'library.export.failed'));
       }
     } catch (error: unknown) {
       console.error('[FlashcardsLibrary] export csv failed:', error);
@@ -1381,14 +1421,13 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     setComposerOpen(false);
   }, [refresh]);
   const isOcclusionDraft = draftMode === 'occlusion';
+  const selecting = !composerOpen && selectedCards.length > 0;
   const mobileChrome = useFlashcardsMobileChrome({
-    title: t(
-      composerOpen
-        ? (isOcclusionDraft ? 'occlusion.modalTitle' : 'library.create.new')
-        : 'library.title',
-    ),
-    subtitle: composerOpen ? undefined : loading ? t('library.loading') : totalLabel,
-    onBack: composerOpen ? closeComposer : backToToday,
+    title: composerOpen
+      ? t(isOcclusionDraft ? 'occlusion.modalTitle' : 'library.create.new')
+      : selecting ? t('library.selectedCount', { count: selectedCards.length }) : t('library.title'),
+    subtitle: composerOpen || selecting ? undefined : listPending ? t('library.loading') : totalLabel,
+    onBack: composerOpen ? closeComposer : selecting ? clearSelection : backToToday,
     rightActions: composerOpen ? (
       <DsButton
         type="button"
@@ -1412,157 +1451,232 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         <FloppyDisk size={20} />
       </DsButton>
     ) : <>
-      <DsButton variant="ghost" size="icon" className="!min-h-11 !min-w-11" data-testid="fc-lib-new-card-mobile" aria-label={t('library.create.new')} onClick={openComposerWithDefaultDeck}>
-        <Plus size={20} />
-      </DsButton>
-      <AppMenu>
+      {selecting ? (
+        reviewTargets.length > 0 && (
+          <DsButton
+            variant="ghost" size="icon" className="!min-h-11 !min-w-11"
+            aria-label={t('library.bulkReview', { count: reviewTargets.length })}
+            disabled={rowBusy} onClick={handleBulkReview}
+          >
+            <Play size={18} weight="fill" />
+          </DsButton>
+        )
+      ) : (
+        <DsButton variant="ghost" size="icon" className="!min-h-11 !min-w-11" data-testid="fc-lib-new-card-mobile" aria-label={t('library.create.new')} onClick={openComposerWithDefaultDeck}>
+          <Plus size={20} />
+        </DsButton>
+      )}
+      <AppMenu onOpenChange={(open) => { if (!open) disarmBulkDelete(); }}>
         <AppMenuTrigger asChild>
           <DsButton variant="ghost" size="icon" className="!min-h-11 !min-w-11" aria-label={t('common:more')}><DotsThree size={22} /></DsButton>
         </AppMenuTrigger>
-        <AppMenuContent align="end" width={200}>
-          <AppMenuItem icon={<ImageSquare size={18} />} onClick={handleOpenOcclusionBuilder} data-testid="fc-lib-new-occlusion-mobile">{t('occlusion.newCardButton')}</AppMenuItem>
-          <AppMenuItem icon={<UploadSimple size={18} />} disabled={importing} onClick={handleImportApkg} data-testid="fc-lib-import-apkg-mobile">{t(importing ? 'library.import.running' : 'library.import.apkg')}</AppMenuItem>
-          <AppMenuItem icon={<UploadSimple size={18} />} disabled={importing} onClick={handleImportCsv} data-testid="fc-lib-import-csv-mobile">{t(importing ? 'library.import.running' : 'library.import.csv')}</AppMenuItem>
+        <AppMenuContent align="end" width={232}>
+          {selecting ? <>
+            {enqueueTargets.length > 0 && (
+              <AppMenuItem icon={<PlusCircle size={18} />} onClick={handleBulkEnqueue} disabled={rowBusy}>
+                {t('library.bulkEnqueue', { count: enqueueTargets.length })}
+              </AppMenuItem>
+            )}
+            {suspendTargets.length > 0 && (
+              <AppMenuItem icon={<Pause size={18} />} onClick={handleBulkSuspend} disabled={rowBusy}>
+                {t('library.bulkSuspend', { count: suspendTargets.length })}
+              </AppMenuItem>
+            )}
+            {resumeTargets.length > 0 && (
+              <AppMenuItem icon={<Play size={18} />} onClick={handleBulkResume} disabled={rowBusy}>
+                {t('library.bulkResume', { count: resumeTargets.length })}
+              </AppMenuItem>
+            )}
+          </> : <>
+            <AppMenuItem icon={<ImageSquare size={18} />} onClick={handleOpenOcclusionBuilder} data-testid="fc-lib-new-occlusion-mobile">{t('occlusion.newCardButton')}</AppMenuItem>
+            <AppMenuItem icon={<UploadSimple size={18} />} disabled={importing} onClick={handleImportApkg} data-testid="fc-lib-import-apkg-mobile">{t(importing ? 'library.import.running' : 'library.import.apkg')}</AppMenuItem>
+            <AppMenuItem icon={<UploadSimple size={18} />} disabled={importing} onClick={handleImportCsv} data-testid="fc-lib-import-csv-mobile">{t(importing ? 'library.import.running' : 'library.import.csv')}</AppMenuItem>
+          </>}
           <AppMenuItem icon={<DownloadSimple size={18} />} disabled={exporting} onClick={() => void handleExportApkg()} data-testid="fc-lib-export-apkg">{exportLabel}</AppMenuItem>
           <AppMenuItem icon={<DownloadSimple size={18} />} disabled={exporting} onClick={() => void handleExportCsv()} data-testid="fc-lib-export-csv-mobile">{exportCsvLabel}</AppMenuItem>
+          {selecting && <>
+            <AppMenuItem icon={<X size={18} />} onClick={clearSelection}>
+              {t('library.clearSelection')}
+            </AppMenuItem>
+            <AppMenuItem
+              icon={<Trash size={18} />} destructive disabled={rowBusy}
+              onClick={(event) => {
+                if (!bulkDeleteArmed) event.preventDefault();
+                handleBulkDelete();
+              }}
+            >
+              {t(bulkDeleteArmed ? 'library.bulkDeleteConfirm' : 'library.bulkDelete', { count: selectedCards.length })}
+            </AppMenuItem>
+          </>}
         </AppMenuContent>
       </AppMenu>
     </>,
-  }, [t, composerOpen, isOcclusionDraft, loading, totalLabel, closeComposer, backToToday, draftValid, creating, occlusionSaveBridge, handleSubmitDraft, openComposerWithDefaultDeck, handleOpenOcclusionBuilder, importing, handleImportApkg, handleImportCsv, exporting, handleExportApkg, handleExportCsv, exportLabel, exportCsvLabel]);
+  }, [t, composerOpen, isOcclusionDraft, listPending, totalLabel, closeComposer, backToToday, draftValid, creating, occlusionSaveBridge, handleSubmitDraft, openComposerWithDefaultDeck, handleOpenOcclusionBuilder, importing, handleImportApkg, handleImportCsv, exporting, handleExportApkg, handleExportCsv, exportLabel, exportCsvLabel, selectedCards, rowBusy, clearSelection, bulkDeleteArmed, disarmBulkDelete]);
 
-  // A phone composer is a subpage of the library: keep its draft/list state here,
-  // while the host owns the title, back and save action.
-  if (mobileChrome && composerOpen) {
-    return <ScrollArea applyDefaultViewportClassName={false} className="min-h-0 flex-1">
-      <div key={composerSessionKey} className="wb-fc-screen fc-lib-mobile-composer">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div
-            role="group"
-            aria-label={translate('library.create.typeLabel', { defaultValue: 'Card type' })}
-            className="flex h-9 w-full items-center gap-0.5 rounded-lg bg-muted/60 p-0.5 sm:inline-flex sm:w-auto"
+  const actionErrorBanner = actionError ? (
+    <div role="alert" className="wb-fc-banner flex items-center justify-between gap-3 text-destructive">
+      <span className="min-w-0 break-words text-destructive">{actionError}</span>
+      <DsButton
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={clearActionError}
+      >
+        {t('library.dismiss')}
+      </DsButton>
+    </div>
+  ) : null;
+  // 共用表单保留草稿、模板与多行内容，手机只将保存、返回移到宿主顶栏。
+  const composer = composerOpen ? (
+    <div
+      key={composerSessionKey}
+      className={mobileChrome ? 'wb-fc-screen fc-lib-mobile-composer' : 'fc-lib-composer'}
+      data-testid="fc-lib-composer"
+      onKeyDown={(event) => {
+        if (event.defaultPrevented || isComposingKeyEvent(event) || isOcclusionDraft) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeComposer();
+        } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (draftValid) handleSubmitDraft();
+        }
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="group"
+          aria-label={translate('library.create.typeLabel', { defaultValue: 'Card type' })}
+          className="fc-lib-types"
+        >
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-pressed={draftMode === 'basic'}
+            data-testid="fc-lib-create-mode-basic"
+            onClick={() => setDraftMode('basic')}
+            className={cn(
+              'h-8 flex-1 rounded-md px-3 text-sm font-medium sm:flex-initial',
+              coarseHitClassFor32,
+              draftMode === 'basic'
+                ? 'bg-card text-foreground shadow-sm hover:bg-card'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
           >
-            <DsButton
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-pressed={draftMode === 'basic'}
-              data-testid="fc-lib-create-mode-basic"
-              onClick={() => setDraftMode('basic')}
-              className={cn(
-                '!h-8 !min-h-0 flex-1 rounded-md px-3 text-sm font-medium whitespace-nowrap sm:flex-initial',
-                coarseHitClassFor32,
-                draftMode === 'basic'
-                  ? 'bg-card text-foreground shadow-sm hover:bg-card'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              {translate('library.create.typeBasic', { defaultValue: 'Basic (Q&A)' })}
-            </DsButton>
-            <DsButton
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-pressed={draftMode === 'cloze'}
-              data-testid="fc-lib-create-mode-cloze"
-              onClick={() => setDraftMode('cloze')}
-              className={cn(
-                '!h-8 !min-h-0 flex-1 rounded-md px-3 text-sm font-medium whitespace-nowrap sm:flex-initial',
-                coarseHitClassFor32,
-                draftMode === 'cloze'
-                  ? 'bg-card text-foreground shadow-sm hover:bg-card'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              {translate('library.create.typeCloze', { defaultValue: 'Cloze deletion' })}
-            </DsButton>
-            <DsButton
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-pressed={draftMode === 'occlusion'}
-              data-testid="fc-lib-create-mode-occlusion"
-              onClick={() => setDraftMode('occlusion')}
-              className={cn(
-                '!h-8 !min-h-0 flex-1 rounded-md px-3 text-sm font-medium whitespace-nowrap sm:flex-initial',
-                coarseHitClassFor32,
-                draftMode === 'occlusion'
-                  ? 'bg-card text-foreground shadow-sm hover:bg-card'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              {translate('library.create.typeOcclusion', { defaultValue: 'Image occlusion' })}
-            </DsButton>
-          </div>
-          {draftMode === 'cloze' ? (
-            <DsButton
-              type="button"
-              variant="ghost"
-              size="sm"
-              data-testid="fc-lib-create-insert-cloze"
-              onClick={() => handleInsertDraftCloze(mobileFrontRef.current)}
-              className={cn('!h-9 !min-h-0 gap-1.5 bg-foreground/[0.04] px-3 text-xs hover:bg-foreground/[0.08]', coarseHitClassFor32)}
-            >
-              <BracketsCurly size={14} aria-hidden="true" />
-              <span>
-                {translate('library.create.insertCloze', { defaultValue: 'Insert cloze' })}
-                {' '}
-                <code className="font-mono">{`{{c${nextClozeIndex(draftFront)}::...}}`}</code>
-              </span>
-            </DsButton>
-          ) : null}
+            {translate('library.create.typeBasic', { defaultValue: 'Basic (Q&A)' })}
+          </DsButton>
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-pressed={draftMode === 'cloze'}
+            data-testid="fc-lib-create-mode-cloze"
+            onClick={() => setDraftMode('cloze')}
+            className={cn(
+              'h-8 flex-1 rounded-md px-3 text-sm font-medium sm:flex-initial',
+              coarseHitClassFor32,
+              draftMode === 'cloze'
+                ? 'bg-card text-foreground shadow-sm hover:bg-card'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            {translate('library.create.typeCloze', { defaultValue: 'Cloze deletion' })}
+          </DsButton>
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-pressed={draftMode === 'occlusion'}
+            data-testid="fc-lib-create-mode-occlusion"
+            onClick={() => setDraftMode('occlusion')}
+            className={cn(
+              'h-8 flex-1 rounded-md px-3 text-sm font-medium sm:flex-initial',
+              coarseHitClassFor32,
+              draftMode === 'occlusion'
+                ? 'bg-card text-foreground shadow-sm hover:bg-card'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            {translate('library.create.typeOcclusion', { defaultValue: 'Image occlusion' })}
+          </DsButton>
         </div>
-        {draftMode === 'occlusion' ? (
-          <div data-testid="image-occlusion-builder-inline">
-            <ImageOcclusionBuilderPanel
-              initialDetail={occlusionDetail}
-              defaultDeckName={draftDeck.trim() || (deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined)}
-              deckSuggestions={namedDeckPaths}
-              hideHeader
-              hideFooterActions
-              onSaveBridgeChange={setOcclusionSaveBridge}
-              onSaved={handleOcclusionSaved}
+        {draftMode === 'cloze' ? (
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid="fc-lib-create-insert-cloze"
+            onClick={() => handleInsertDraftCloze(draftFrontRef.current)}
+            className={cn('!h-9 !min-h-0 gap-1.5 bg-foreground/[0.04] px-3 text-xs hover:bg-foreground/[0.08]', coarseHitClassFor32)}
+          >
+            <BracketsCurly size={14} aria-hidden="true" />
+            <span>
+              {translate('library.create.insertCloze', { defaultValue: 'Insert cloze' })}
+              {' '}
+              <code className="font-mono">{`{{c${nextClozeIndex(draftFront)}::...}}`}</code>
+            </span>
+          </DsButton>
+        ) : null}
+      </div>
+      {draftMode === 'occlusion' ? (
+        <div data-testid="image-occlusion-builder-inline">
+          <ImageOcclusionBuilderPanel
+            initialDetail={occlusionDetail}
+            defaultDeckName={draftDeck.trim() || (deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined)}
+            deckSuggestions={namedDeckPaths}
+            hideHeader
+            hideFooterActions={mobileChrome}
+            onCancel={closeComposer}
+            onSaveBridgeChange={setOcclusionSaveBridge}
+            onSaved={handleOcclusionSaved}
+          />
+        </div>
+      ) : (
+        <>
+          <label className="flex flex-col gap-2 text-sm font-medium">
+            {draftMode === 'cloze'
+              ? translate('library.create.clozeTextLabel', { defaultValue: 'Cloze text (with {{c1::...}})' })
+              : t('library.create.frontLabel')}
+            <textarea
+              ref={draftFrontRef}
+              data-testid="fc-lib-create-front"
+              autoFocus
+              rows={mobileChrome ? 5 : 3}
+              value={draftFront}
+              onChange={(event) => setDraftFront(event.target.value)}
+              placeholder={draftMode === 'cloze'
+                ? translate('library.create.clozeFrontPlaceholder', { defaultValue: 'Enter text, highlight a key term, and click Insert cloze for {{c1::...}}' })
+                : t('library.create.frontPlaceholder')}
+              className="w-full resize-y rounded-md border border-border bg-background p-3 text-base font-normal"
             />
-          </div>
-        ) : (
-          <>
-            <label className="flex flex-col gap-2 text-sm font-medium">
-              {draftMode === 'cloze'
-                ? translate('library.create.clozeTextLabel', { defaultValue: 'Cloze text (with {{c1::...}})' })
-                : t('library.create.frontLabel')}
-              <textarea
-                ref={mobileFrontRef}
-                autoFocus
-                rows={5}
-                value={draftFront}
-                onChange={(event) => setDraftFront(event.target.value)}
-                placeholder={draftMode === 'cloze'
-                  ? translate('library.create.clozeFrontPlaceholder', { defaultValue: 'Enter text, highlight a key term, and click Insert cloze for {{c1::...}}' })
-                  : t('library.create.frontPlaceholder')}
-                className="w-full resize-y rounded-md border border-border bg-background p-3 text-base font-normal"
-              />
-            </label>
-            {draftClozeInvalid ? (
-              <p role="status" className="flex items-center gap-1.5 text-xs text-warning">
-                <Warning size={13} aria-hidden="true" />
-                {t('session.invalidClozeEdit')}
-              </p>
-            ) : null}
-            <label className="flex flex-col gap-2 text-sm font-medium">
-              {draftMode === 'cloze'
-                ? translate('library.create.clozeExtraLabel', { defaultValue: 'Extra note (optional)' })
-                : t('library.create.backLabel')}
-              <textarea
-                ref={mobileBackRef}
-                rows={4}
-                value={draftBack}
-                onChange={(event) => setDraftBack(event.target.value)}
-                placeholder={draftMode === 'cloze'
-                  ? translate('library.create.clozeBackPlaceholder', { defaultValue: 'Explanation or source shown on back (optional)' })
-                  : t('library.create.backPlaceholder')}
-                className="w-full resize-y rounded-md border border-border bg-background p-3 text-base font-normal"
-              />
-            </label>
-            <label className="flex flex-col gap-2 text-sm font-medium">
+          </label>
+          {draftClozeInvalid ? (
+            <p role="status" className="flex items-center gap-1.5 text-xs text-warning">
+              <Warning size={13} aria-hidden="true" />
+              {t('session.invalidClozeEdit')}
+            </p>
+          ) : null}
+          <label className="flex flex-col gap-2 text-sm font-medium">
+            {draftMode === 'cloze'
+              ? translate('library.create.clozeExtraLabel', { defaultValue: 'Extra note (optional)' })
+              : t('library.create.backLabel')}
+            <textarea
+              ref={draftBackRef}
+              data-testid="fc-lib-create-back"
+              rows={mobileChrome ? 4 : 3}
+              value={draftBack}
+              onChange={(event) => setDraftBack(event.target.value)}
+              placeholder={draftMode === 'cloze'
+                ? translate('library.create.clozeBackPlaceholder', { defaultValue: 'Explanation or source shown on back (optional)' })
+                : t('library.create.backPlaceholder')}
+              className="w-full resize-y rounded-md border border-border bg-background p-3 text-base font-normal"
+            />
+          </label>
+          <div className="fc-lib-draft-fields">
+            <label className="flex min-w-0 flex-col gap-2 text-sm font-medium">
               {translate('library.editTags', { defaultValue: 'Tags (comma separated)' })}
               <Input
                 value={draftTags}
@@ -1572,9 +1686,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 className="h-11 text-base font-normal"
               />
             </label>
-            <label className="flex flex-col gap-2 text-sm font-medium">
+            <label className="flex min-w-0 flex-col gap-2 text-sm font-medium">
               {t('library.create.deckLabel')}
               <Input
+                data-testid="fc-lib-create-deck"
                 value={draftDeck}
                 onChange={(event) => setDraftDeck(event.target.value)}
                 list={`${filtersId}-deck-suggestions`}
@@ -1587,15 +1702,67 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 ))}
               </datalist>
             </label>
+            <div className="flex min-w-0 flex-col gap-2 text-sm font-medium">
+              {t('library.create.templateLabel')}
+              <AppSelect
+                data-testid="fc-lib-create-template"
+                ariaLabel={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
+                value={draftTemplateId}
+                onValueChange={setDraftTemplateId}
+                options={templateSelectOptions}
+                size="default"
+                variant="outline"
+                width={240}
+                align="start"
+                className="h-11 w-full border-border/60 text-sm font-normal"
+              />
+            </div>
+          </div>
+          {mobileChrome ? (
             <p className="text-xs text-muted-foreground">{t(creating ? 'library.create.saving' : 'library.create.hint')}</p>
-            {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
-          </>
-        )}
-      </div>
-    </ScrollArea>;
-  }
+          ) : (
+            <div className="fc-lib-composer-actions">
+              <DsButton
+                type="button"
+                variant="primary"
+                disabled={!draftValid || creating}
+                aria-keyshortcuts="Control+Enter Meta+Enter"
+                data-testid="fc-lib-create-save"
+                onClick={handleSubmitDraft}
+                title={draftValid ? undefined : translate('library.create.incomplete')}
+                className="wb-fcx-cta-primary fc-lib-create-cta text-sm"
+              >
+                {creating ? translate('library.create.saving') : translate('library.create.save')}
+                {!creating && <kbd className="wb-fc-keycap" aria-hidden="true">⌘/Ctrl+Enter</kbd>}
+              </DsButton>
+              <DsButton
+                type="button"
+                variant="ghost"
+                disabled={creating}
+                onClick={closeComposer}
+                className="text-sm"
+              >
+                {translate('common:cancel', { defaultValue: 'Cancel' })}
+              </DsButton>
+              <span className="fc-lib-composer-hint">{translate('library.create.hint')}</span>
+            </div>
+          )}
+        </>
+      )}
+      {!mobileChrome && actionErrorBanner}
+    </div>
+  ) : null;
 
-  const initialLoading = loading && !loaded;
+  if (mobileChrome && composerOpen) {
+    return (
+      <div className="flex h-full min-h-0 flex-col">
+        {actionErrorBanner && (
+          <div className="max-h-[30%] shrink-0 overflow-y-auto px-3 pt-2">{actionErrorBanner}</div>
+        )}
+        <ScrollArea applyDefaultViewportClassName={false} className="min-h-0 flex-1">{composer}</ScrollArea>
+      </div>
+    );
+  }
 
   // 两个队列分区共用同一行渲染（行为完全一致，仅容器视觉不同）。
   const renderCardRow = (card: AnkiLibraryCard) => (
@@ -1721,8 +1888,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         {t('library.retry')}
       </DsButton>
     </div>
-  ) : initialLoading ? (
-    <div aria-hidden="true">
+  ) : listPending && visibleItems.length === 0 ? (
+    <div role="status">
+      <span className="sr-only">{t('library.loading')}</span>
       {Array.from({ length: 6 }, (_, index) => (
         <div key={index} className="fc-lib-skeleton-row">
           <div className="fc-lib-skeleton" style={{ width: `${52 + (index % 3) * 14}%` }} />
@@ -1730,7 +1898,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </div>
       ))}
     </div>
-  ) : items.length === 0 ? (
+  ) : visibleItems.length === 0 ? (
     <div className="wb-fc-empty">
       <Stack size={28} className="text-muted-foreground/50" weight="duotone" />
       <p>{isFiltered ? translate('library.noMatches') : t('library.empty')}</p>
@@ -1749,21 +1917,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </p>
       )}
     </div>
-  ) : visibleItems.length === 0 ? (
-    <div className="wb-fc-empty">
-      <Stack size={28} className="text-muted-foreground/50" weight="duotone" />
-      <p>{translate('library.noMatches')}</p>
-      <DsButton
-        type="button"
-        variant="ghost"
-        size="sm"
-        onClick={handleClearFilters}
-      >
-        {translate('library.clearFilters')}
-      </DsButton>
-    </div>
   ) : (
-    <div className={loading ? 'fc-lib-list-dimmed' : undefined}>
+    <div aria-busy={listPending} className={listPending ? 'fc-lib-list-dimmed' : undefined}>
       <div className="fc-lib-list-head">
         <Checkbox
           checked={allVisibleSelected}
@@ -1867,7 +2022,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             aria-expanded={filtersOpen}
             aria-controls={filtersId}
             onClick={() => setFiltersOpen((open) => !open)}
-            className="relative min-h-[36px] min-w-[36px]"
+            className="relative min-h-[var(--touch-target-size)] min-w-[var(--touch-target-size)]"
           >
             <SlidersHorizontal size={18} />
             {statusFilter !== 'all' || deckFilter !== null || sortKey !== 'default' ? <span className="fc-lib-filter-dot" /> : null}
@@ -2000,7 +2155,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
       {importPanelMode ? (
         <div
-          className="fc-lib-composer"
+          className="fc-lib-composer fc-lib-import"
           data-testid="fc-lib-import-panel"
           role="region"
           aria-label={
@@ -2024,6 +2179,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 setPendingCsvImport(null);
                 setImportPanelMode(null);
               }}
+              disabled={importing}
               data-testid="fc-lib-import-panel-close"
               className="min-h-[32px] min-w-[32px]"
             >
@@ -2040,7 +2196,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 >
                   {translate('library.import.csvTargetDeckLabel', { defaultValue: 'Target deck' })}
                 </label>
-                <div className="flex flex-1 flex-wrap items-center gap-2">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                   <AppSelect
                     id="fc-lib-csv-target-deck-select"
                     data-testid="fc-lib-csv-target-deck-select"
@@ -2062,18 +2218,19 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                     variant="outline"
                     width={240}
                     align="start"
-                    className="w-auto max-w-full border-border text-sm font-normal"
+                    rootClassName="min-w-0 max-w-full flex-[1_1_14rem]"
+                    className="w-full min-w-0 border-border text-sm font-normal"
                   />
                   <Input
                     type="text"
                     data-testid="fc-lib-csv-target-deck-input"
                     aria-label={translate('library.import.csvTargetDeckCustom', { defaultValue: 'Custom target deck name' })}
                     placeholder={translate('library.import.csvTargetDeckPlaceholder', {
-                      defaultValue: 'Enter a new deck or leave blank to use selection above',
+                      defaultValue: 'New deck name (optional)',
                     })}
                     value={csvTargetDeck}
                     onChange={(event) => setCsvTargetDeck(event.target.value)}
-                    className="min-w-[200px] flex-1"
+                    className="fc-lib-csv-deck min-w-0 flex-[1_1_14rem]"
                   />
                 </div>
               </div>
@@ -2112,7 +2269,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             data-testid="fc-lib-import-dropzone"
             aria-busy={importing}
             className={cn(
-              'flex flex-col items-start justify-between gap-3 rounded-xl border border-dashed p-4 transition-colors sm:flex-row sm:items-center',
+              'fc-lib-dropzone flex flex-col items-start justify-between gap-3 rounded-lg border border-dashed p-4 transition-colors sm:flex-row sm:items-center',
               importDragActive
                 ? 'border-primary bg-primary/5'
                 : 'border-border/70 bg-muted/20',
@@ -2203,7 +2360,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           {importPanelMode === 'csv' && pendingCsvImport ? (
             <div
               data-testid="fc-lib-csv-confirm-banner"
-              className="flex flex-col gap-3 rounded-xl border border-primary/35 bg-primary/5 p-3 sm:flex-row sm:items-center sm:justify-between"
+              className="fc-lib-csv-preview [overflow-wrap:anywhere]"
+              aria-live="polite"
             >
               <div className="space-y-1 text-xs">
                 <p className="text-sm font-medium text-foreground">
@@ -2219,23 +2377,59 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                       })}`
                     : ''}
                 </p>
-                <p className="text-muted-foreground">
+                {pendingCsvImport.unclosedQuoteLine ? (
+                  <p role="alert" className="text-destructive">
+                    {translate('library.import.csvQuote', { line: pendingCsvImport.unclosedQuoteLine })}
+                  </p>
+                ) : (
+                  <>
+                    <label className="flex min-h-9 cursor-pointer items-center gap-2 [@media(pointer:coarse)]:min-h-11">
+                      <Checkbox
+                        data-testid="fc-lib-csv-header"
+                        checked={pendingCsvImport.firstRowIsHeader}
+                        disabled={importing}
+                        onCheckedChange={(checked) => stageCsvPreviewText(
+                          pendingCsvImport.rawText, pendingCsvImport.fileName, pendingCsvImport.file, checked === true,
+                        )}
+                      />
+                      {translate('library.import.csvHeader')}
+                    </label>
+                    {pendingCsvImport.firstCard ? (
+                      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+                        <dt className="text-muted-foreground">{translate('library.import.csvFront', { column: pendingCsvImport.frontColumn })}</dt>
+                        <dd className="max-h-20 overflow-auto whitespace-pre-wrap">{pendingCsvImport.firstCard.front}</dd>
+                        <dt className="text-muted-foreground">{translate('library.import.csvBack', { column: pendingCsvImport.backColumn ?? '—' })}</dt>
+                        <dd className="max-h-20 overflow-auto whitespace-pre-wrap">{pendingCsvImport.firstCard.back || '—'}</dd>
+                        {pendingCsvImport.firstCard.tags.length > 0 && (
+                          <>
+                            <dt className="text-muted-foreground">{translate('library.meta.tags')}</dt>
+                            <dd className="max-h-20 overflow-auto break-words">{pendingCsvImport.firstCard.tags.join(' · ')}</dd>
+                          </>
+                        )}
+                      </dl>
+                    ) : <p className="text-destructive">{translate('library.import.csvEmpty')}</p>}
+                  </>
+                )}
+                {pendingCsvImport.cardCount > 0 && <p className="text-muted-foreground">
                   {translate('library.import.csvConfirmTargetDecks', {
                     decks: pendingCsvDeckPreview
                       .map((item) => `${item.deck} (${item.count})`)
                       .join((i18n?.resolvedLanguage ?? i18n?.language ?? '').toLowerCase().startsWith('zh') ? '、' : ', '),
                     defaultValue: 'Target decks: {{decks}}',
                   })}
-                </p>
+                </p>}
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <DsButton
                   type="button"
                   variant="ghost"
                   size="sm"
                   disabled={importing}
                   data-testid="fc-lib-csv-cancel-btn"
-                  onClick={() => setPendingCsvImport(null)}
+                  onClick={() => {
+                    csvReadRef.current += 1;
+                    setPendingCsvImport(null);
+                  }}
                 >
                   {translate('common:cancel', { defaultValue: 'Cancel' })}
                 </DsButton>
@@ -2243,12 +2437,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   type="button"
                   variant="primary"
                   size="sm"
-                  disabled={importing}
+                  disabled={importing || pendingCsvImport.cardCount === 0}
                   data-testid="fc-lib-csv-confirm-btn"
-                  onClick={() => runImportCsv({
-                    file: pendingCsvImport.file,
-                    rawText: pendingCsvImport.rawText,
-                  })}
+                  onClick={() => runImportCsv(pendingCsvImport)}
                 >
                   {importing
                     ? translate('library.import.running')
@@ -2263,186 +2454,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </div>
       ) : null}
 
-      {composerOpen ? (
-        <div key={composerSessionKey} className="fc-lib-composer">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div
-              role="group"
-              aria-label={translate('library.create.typeLabel', { defaultValue: 'Card type' })}
-              className="inline-flex h-9 items-center gap-0.5 rounded-lg bg-muted/60 p-0.5"
-            >
-              <DsButton
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-pressed={draftMode === 'basic'}
-                data-testid="fc-lib-create-mode-basic"
-                onClick={() => setDraftMode('basic')}
-                className={cn(
-                  '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium whitespace-nowrap',
-                  coarseHitClassFor32,
-                  draftMode === 'basic'
-                    ? 'bg-card text-foreground shadow-sm hover:bg-card'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {translate('library.create.typeBasic', { defaultValue: 'Basic (Q&A)' })}
-              </DsButton>
-              <DsButton
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-pressed={draftMode === 'cloze'}
-                data-testid="fc-lib-create-mode-cloze"
-                onClick={() => setDraftMode('cloze')}
-                className={cn(
-                  '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium whitespace-nowrap',
-                  coarseHitClassFor32,
-                  draftMode === 'cloze'
-                    ? 'bg-card text-foreground shadow-sm hover:bg-card'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {translate('library.create.typeCloze', { defaultValue: 'Cloze deletion' })}
-              </DsButton>
-              <DsButton
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-pressed={draftMode === 'occlusion'}
-                data-testid="fc-lib-create-mode-occlusion"
-                onClick={() => setDraftMode('occlusion')}
-                className={cn(
-                  '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium whitespace-nowrap',
-                  coarseHitClassFor32,
-                  draftMode === 'occlusion'
-                    ? 'bg-card text-foreground shadow-sm hover:bg-card'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {translate('library.create.typeOcclusion', { defaultValue: 'Image occlusion' })}
-              </DsButton>
-            </div>
-            {draftMode === 'cloze' ? (
-              <DsButton
-                type="button"
-                variant="ghost"
-                size="sm"
-                data-testid="fc-lib-create-insert-cloze"
-                onClick={() => handleInsertDraftCloze(desktopFrontRef.current)}
-                className={cn('!h-9 !min-h-0 gap-1.5 bg-foreground/[0.04] px-3 text-xs hover:bg-foreground/[0.08]', coarseHitClassFor32)}
-              >
-                <BracketsCurly size={14} aria-hidden="true" />
-                <span>
-                  {translate('library.create.insertCloze', { defaultValue: 'Insert cloze' })}
-                  {' '}
-                  <code className="font-mono">{`{{c${nextClozeIndex(draftFront)}::...}}`}</code>
-                </span>
-              </DsButton>
-            ) : null}
-          </div>
-          {draftMode === 'occlusion' ? (
-            <div data-testid="image-occlusion-builder-inline">
-              <ImageOcclusionBuilderPanel
-                initialDetail={occlusionDetail}
-                defaultDeckName={draftDeck.trim() || (deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined)}
-                deckSuggestions={namedDeckPaths}
-                hideHeader
-                onSaveBridgeChange={setOcclusionSaveBridge}
-                onCancel={closeComposer}
-                onSaved={handleOcclusionSaved}
-              />
-            </div>
-          ) : (
-            <>
-              <Input
-                ref={desktopFrontRef}
-                aria-label={translate('library.create.frontLabel')}
-                value={draftFront}
-                onChange={(event) => setDraftFront(event.target.value)}
-                placeholder={draftMode === 'cloze'
-                  ? translate('library.create.clozeFrontPlaceholder', { defaultValue: 'Enter text, highlight a key term, and click Insert cloze for {{c1::...}}' })
-                  : translate('library.create.frontPlaceholder')}
-                className="h-10 text-base sm:text-sm"
-              />
-              {draftClozeInvalid ? (
-                <p role="status" className="flex items-center gap-1.5 text-xs text-warning">
-                  <Warning size={13} aria-hidden="true" />
-                  {t('session.invalidClozeEdit')}
-                </p>
-              ) : null}
-              <Input
-                ref={desktopBackRef}
-                aria-label={translate('library.create.backLabel')}
-                value={draftBack}
-                onChange={(event) => setDraftBack(event.target.value)}
-                placeholder={draftMode === 'cloze'
-                  ? translate('library.create.clozeBackPlaceholder', { defaultValue: 'Explanation or source shown on back (optional)' })
-                  : translate('library.create.backPlaceholder')}
-                className="h-10 text-base sm:text-sm"
-              />
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <Input
-                  aria-label={translate('library.editTags', { defaultValue: 'Tags (comma separated)' })}
-                  value={draftTags}
-                  onChange={(event) => setDraftTags(event.target.value)}
-                  placeholder={translate('library.create.tagsPlaceholder', { defaultValue: 'e.g. Calculus, Key concept' })}
-                  className="h-10 text-base sm:text-sm"
-                  data-testid="fc-lib-create-tags"
-                />
-                <Input
-                  aria-label={translate('library.create.deckLabel')}
-                  value={draftDeck}
-                  onChange={(event) => setDraftDeck(event.target.value)}
-                  list={`${filtersId}-deck-suggestions`}
-                  placeholder={translate('library.create.deckPlaceholder')}
-                  className="h-10 text-base sm:text-sm"
-                  data-testid="fc-lib-create-deck"
-                />
-                <AppSelect
-                  data-testid="fc-lib-create-template"
-                  ariaLabel={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
-                  value={draftTemplateId}
-                  onValueChange={setDraftTemplateId}
-                  options={templateSelectOptions}
-                  size="default"
-                  variant="outline"
-                  width={240}
-                  align="start"
-                  className="h-10 w-full border-border/60 text-sm font-normal"
-                />
-              </div>
-              <datalist id={`${filtersId}-deck-suggestions`}>
-                {namedDeckPaths.map((path) => (
-                  <option key={path} value={path} />
-                ))}
-              </datalist>
-              <div className="fc-lib-composer-actions">
-                <DsButton
-                  type="button"
-                  variant="primary"
-                  disabled={!draftValid || creating}
-                  onClick={handleSubmitDraft}
-                  title={draftValid ? undefined : translate('library.create.incomplete')}
-                  className="wb-fcx-cta-primary fc-lib-create-cta text-sm"
-                >
-                  {creating ? translate('library.create.saving') : translate('library.create.save')}
-                </DsButton>
-                <DsButton
-                  type="button"
-                  variant="ghost"
-                  disabled={creating}
-                  onClick={closeComposer}
-                  className="text-sm"
-                >
-                  {translate('common:cancel', { defaultValue: 'Cancel' })}
-                </DsButton>
-                <p className="fc-lib-composer-hint">{translate('library.create.hint')}</p>
-              </div>
-            </>
-          )}
-        </div>
-      ) : null}
+      {composer}
+      {!composerOpen && actionErrorBanner}
 
       <div id={filtersId} className="fc-lib-filters" hidden={isSmallScreen && !filtersOpen}>
         <div
@@ -2532,7 +2545,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             type="button"
             variant="default"
             size="sm"
-            disabled={rowBusy}
+            disabled={rowBusy || listPending}
             onClick={() => {
               const playable = scheduledItems.filter((c) => !c.suspended && c.stateId);
               if (playable.length > 0) {
@@ -2556,7 +2569,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             })}
           </DsButton>
         ) : null}
-        {visibleItems.length !== items.length ? (
+        {!listPending && visibleItems.length !== items.length ? (
           <span className="fc-lib-result-count font-mono tabular-nums">
             {translate('library.filteredCount', {
               shown: visibleItems.length,
@@ -2567,7 +2580,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       </div>
 
       <UiPresence
-        open={selectedCards.length > 0}
+        open={!mobileChrome && selectedCards.length > 0}
         inClass=""
         outClass=""
         exitMs={160}
@@ -2656,20 +2669,6 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           </DsButton>
       </UiPresence>
 
-      {actionError ? (
-        <div role="alert" className="wb-fc-banner flex items-center justify-between gap-3 text-destructive">
-          <span className="min-w-0 break-words">{actionError}</span>
-          <DsButton
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={clearActionError}
-          >
-            {t('library.dismiss')}
-          </DsButton>
-        </div>
-      ) : null}
-
       {useMobileSingleScroll ? (
         <div className="wb-fc-list flex-none">{listBody}</div>
       ) : (
@@ -2678,7 +2677,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </ScrollArea>
       )}
 
-      <footer
+      {showPagination && <footer
         aria-label={translate('library.pagination.label', { defaultValue: 'Pagination' })}
         className="fc-lib-pagination flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-border/40 pt-2 text-xs text-muted-foreground"
       >
@@ -2713,7 +2712,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        {showPageControls && <div className="flex flex-wrap items-center gap-1.5">
           <div className="flex items-center gap-1">
             <DsButton
               type="button"
@@ -2809,8 +2808,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               {translate('library.jumpPage.go', { defaultValue: 'Go' })}
             </DsButton>
           </form>
-        </div>
-      </footer>
+        </div>}
+      </footer>}
     </div>
   );
   return useMobileSingleScroll ? <ScrollArea applyDefaultViewportClassName={false} viewportRef={scrollViewportRef}>{content}</ScrollArea> : content;

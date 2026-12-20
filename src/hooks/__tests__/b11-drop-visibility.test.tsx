@@ -2,6 +2,7 @@ import React from 'react';
 import { act, renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTauriDragAndDrop } from '@/hooks/useTauriDragAndDrop';
+import { captureBrowserDrop } from '../../../web/shared/browserFileDrop';
 
 let nativeDragDropHandler: ((event: { payload: { type: string; paths?: string[] } }) => void) | null = null;
 
@@ -59,6 +60,23 @@ describe('B11 drop zone visibility inside workbench window layers', () => {
 
     await vi.waitFor(() => expect(onDropFiles).toHaveBeenCalledTimes(1));
     expect(invokeMock).toHaveBeenCalledWith('read_file_bytes', { path: '/tmp/opencode/notes.txt' });
+  });
+
+  it('does not acknowledge a staged retry for a different session reusing the composer', async () => {
+    const onDropFiles = vi.fn();
+    const dropZoneRef = dropZoneInWindowLayer('auto');
+    const { rerender } = renderHook((sessionId: string) => useTauriDragAndDrop({
+      sessionId, dropZoneRef, onDropFiles,
+    }), { initialProps: 'original' });
+    await act(async () => { await Promise.resolve(); });
+    const deliver = captureBrowserDrop();
+    rerender('other');
+    await act(async () => { await Promise.resolve(); });
+    const emit = () => nativeDragDropHandler?.({ payload: { type: 'drop', paths: ['/tmp/opencode/notes.txt'] } });
+    expect(deliver(emit)).toBe(false);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(captureBrowserDrop()(emit)).toBe(true);
+    await vi.waitFor(() => expect(onDropFiles).toHaveBeenCalledTimes(1));
   });
 
   it('still ignores drops when the zone itself has pointer events disabled', async () => {

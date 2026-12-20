@@ -40,6 +40,70 @@ describe('TodoQuickAdd deferred blur collapse (DEFECT-4)', () => {
     vi.useRealTimers();
   });
 
+  it.each([
+    ['Review Bayes theorem', 'Review Bayes theorem', true],
+    ['Study conditional ', 'Study conditional probability', true],
+    ['', '单词复习', false],
+  ] as const)('commits the visible composition before Add, including when the draft was "%s"', async (prefix, visible, emitsEnd) => {
+    const createItem = vi.fn(async (input: { title: string }) => ({ ...input, id: 'saved' }));
+    const original = useTodoStore.getState().createItem;
+    useTodoStore.setState({ createItem: createItem as never, inputDrafts: {} });
+    try {
+      render(<TodoQuickAdd />);
+      const input = screen.getByPlaceholderText('todo:actions.quickAddPlaceholder');
+      act(() => input.focus());
+      if (prefix) fireEvent.change(input, { target: { value: prefix } });
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { isComposing: true, inputType: 'insertCompositionText', target: { value: visible } });
+      fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+      expect(createItem).not.toHaveBeenCalled();
+      const add = screen.getByRole('button', { name: 'todo:actions.add' });
+      // Native pointer activation must be allowed to finish the IME edit before click.
+      expect(fireEvent.mouseDown(add)).toBe(true);
+      if (emitsEnd) fireEvent.compositionEnd(input);
+      act(() => add.focus());
+      await act(async () => { fireEvent.click(add); });
+      expect(createItem).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: visible }));
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue('');
+
+      fireEvent.input(input, { inputType: 'insertFromPaste', target: { value: '明天00:10交英语作业，提前15分钟提醒我' } });
+      const next = screen.getByRole('button', { name: 'todo:actions.add' });
+      expect(fireEvent.mouseDown(next)).toBe(false);
+      await act(async () => { fireEvent.click(next); });
+      expect(createItem).toHaveBeenNthCalledWith(2, expect.objectContaining({ title: '交英语作业', dueTime: '00:10' }));
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue('');
+    } finally {
+      useTodoStore.setState({ createItem: original, inputDrafts: {} });
+    }
+  });
+
+  it('keeps parsed fields and manually adjusted reminders consistent through submit', async () => {
+    const createItem = vi.fn(async () => ({ id: 'saved' }));
+    const original = useTodoStore.getState().createItem;
+    useTodoStore.setState({ createItem: createItem as never });
+    try {
+      render(<TodoQuickAdd />);
+      const input = screen.getByPlaceholderText('todo:actions.quickAddPlaceholder');
+      fireEvent.focus(input);
+      fireEvent.change(input, { target: { value: '2030-05-10 14:00 提醒我 预习 !高' } });
+      const date = screen.getByLabelText('todo:fields.dueDate');
+      expect(date).toHaveValue('2030-05-10');
+      expect(screen.getByRole('radio', { name: 'todo:priority.high' })).toHaveAttribute('aria-checked', 'true');
+      fireEvent.click(screen.getByRole('radio', { name: 'todo:priority.none' }));
+      fireEvent.change(date, { target: { value: '2030-05-11' } });
+      await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+      expect(createItem).toHaveBeenCalledWith(expect.objectContaining({
+        title: '预习', priority: 'none', dueDate: '2030-05-11', dueTime: '14:00', reminder: '2030-05-11T14:00',
+      }));
+      expect(input).toHaveFocus();
+      expect(date).toHaveValue('');
+    } finally {
+      useTodoStore.setState({ createItem: original });
+    }
+  });
+
   it('defers collapsing on blur so clicking a sprint button directly underneath is never swallowed', () => {
     const onSprintClick = vi.fn();
 

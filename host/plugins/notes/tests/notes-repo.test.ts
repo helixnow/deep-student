@@ -321,6 +321,67 @@ describe('note_repo', () => {
     });
   });
 
+  it('keeps purged note IDs unresolved while a title link finds the replacement in either arrival order', async () => {
+    await withNotes((_host, storage) => {
+      const conn = db(storage);
+      const original = createSimple(storage, '古文', '原文');
+      const source = createSimple(storage, '学习单', `直达 note://${original.id} 与 [[古文]]`);
+      noteRepository.purgeNote(original.id, conn);
+      const replacement = createSimple(storage, '古文', '新建');
+      const sameIdTitle = createSimple(storage, original.id, '与原 ID 同名');
+      const uriTitle = createSimple(storage, `note://${original.id}`, '与原 URI 同名');
+      const verify = () => {
+        expect(noteRepository.outgoingLinksFor(source.id, conn)).toMatchObject([
+          { linkType: 'noteref', targetId: null, targetTitle: original.id, resolved: false },
+          { linkType: 'wikilink', targetId: replacement.id, resolved: true },
+        ]);
+        expect(noteRepository.unresolvedLinks(50, conn).map((link) => link.targetTitle)).toEqual([original.id]);
+        expect(noteRepository.backlinksFor(replacement.id, conn)).toHaveLength(1);
+        expect(noteRepository.backlinksFor(sameIdTitle.id, conn)).toHaveLength(0);
+        expect(noteRepository.backlinksFor(uriTitle.id, conn)).toHaveLength(0);
+      };
+      verify();
+      // A peer can receive the replacement before the old owner's DELETE,
+      // which clears the pointer after the title trigger has already fired.
+      conn.run('UPDATE note_links SET target_id=NULL WHERE source_id=?1', [source.id]);
+      verify();
+      noteRepository.rebuildNoteLinks(1);
+      verify();
+    });
+  });
+
+  it('repairs old note:// pointers on a restored, already backfilled index without reassigning renamed title links', async () => {
+    await withNotes((_host, storage) => {
+      const conn = db(storage);
+      const lower = 'note_case123456';
+      const upper = 'note_CaSe123456';
+      noteRepository.createNoteWithConn(conn, { title: '古文', content: '原文' }, lower);
+      const content = `引用 [[note://${upper}#章节|大写]] 另见 note://${lower} 和 [[古文]]`;
+      const source = createSimple(storage, '收藏', content);
+      expect(noteRepository.backfillNoteLinksOnce(1)).toBe(true);
+      conn.run(`UPDATE note_links SET target_title='古文',target_title_norm='古文',target_id=?1
+        WHERE source_id=?2 AND link_type='noteref'`, [lower, source.id]);
+      conn.run(`UPDATE notes SET title='已改名' WHERE id=?1`, [lower]);
+      const replacement = createSimple(storage, '古文', '新目标');
+      const pending = () => conn.get('SELECT COUNT(*) AS n FROM __change_log WHERE sync_version=0');
+      const before = pending();
+      expect(backfillNoteLinksAtStartup()).toBe(false);
+      expect(pending()).toEqual(before);
+      expect(noteRepository.getNoteContent(source.id, conn)).toBe(content);
+      expect(noteRepository.outgoingLinksFor(source.id, conn)).toMatchObject([
+        { targetId: null, targetTitle: upper, heading: '章节', alias: '大写', resolved: false },
+        { targetId: lower, resolved: true },
+        { targetId: lower, resolved: true },
+      ]);
+      expect(noteRepository.backlinksFor(replacement.id, conn)).toHaveLength(0);
+      noteRepository.createNoteWithConn(conn, { title: '另一个目标', content: '后来者' }, upper);
+      expect(noteRepository.outgoingLinksFor(source.id, conn).map((link) => link.targetId)).toEqual([upper, lower, lower]);
+      expect(noteRepository.backlinksFor(upper, conn)).toMatchObject([{ sourceId: source.id, alias: '大写' }]);
+      expect(noteRepository.backlinksFor(lower, conn)).toHaveLength(2);
+      expect(noteRepository.unresolvedLinks(50, conn)).toHaveLength(0);
+    });
+  });
+
   it('test_rebuild_note_links_and_unlinked_mentions', async () => {
     await withNotes((_host, storage) => {
       const hub = createSimple(storage, '知识中枢', 'hub body');

@@ -5,12 +5,13 @@
  * 无外边框/阴影，继承 inputContainerRef 外壳样式。
  */
 
+import { useApprovalCountdown } from '../useApprovalCountdown';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { ShieldCheck, ShieldWarning, Clock, CaretDown, CaretUp, ChatCircleText, Check, X, Warning, Pause, Play } from '@phosphor-icons/react';
+import { ShieldCheck, ShieldWarning, Clock, CaretDown, CaretUp, ChatCircleText, Check, X, Warning } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ApprovalArguments } from '../ApprovalArguments';
 import { Badge } from '@/components/ui/shad/Badge';
 import { cn } from '@/lib/utils';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -19,7 +20,7 @@ import {
   getExternalToolProviderName,
   getReadableToolName,
 } from '@/features/chat/utils/toolDisplayName';
-import { getLocalizedApprovalDescription } from '@/features/chat/utils/approvalDescription';
+import { destructiveApprovalLabel, getLocalizedApprovalDescription } from '@/features/chat/utils/approvalDescription';
 import { AnkiCardUpdateDiff } from './AnkiCardUpdateDiff';
 import { sessionManager } from '../../core/session/sessionManager';
 import { resolveApprovalLocally } from '../../plugins/events/approval';
@@ -34,6 +35,7 @@ type ToolApprovalInteraction = (
   | Extract<BlockingInteraction, { kind: 'tool_approval' }>
   | PlaygroundToolApprovalInteraction
 ) & {
+  expiresAt?: number;
   confidentialityTaint?: string;
   batchSteps?: string[];
 };
@@ -86,7 +88,6 @@ interface BlockingApprovalBarProps {
 // 常量
 // ============================================================================
 
-const ARGS_TRUNCATE_THRESHOLD = 120;
 const HASH_PREVIEW_LENGTH = 8;
 
 const SENSITIVITY_COLORS: Record<string, string> = {
@@ -104,51 +105,20 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
   sessionId,
 }) => {
   const { t } = useTranslation(['chatV2', 'common']);
-  const [remainingSeconds, setRemainingSeconds] = useState(interaction.timeoutSeconds);
+  const remainingSeconds = useApprovalCountdown(interaction.toolCallId, interaction.timeoutSeconds, interaction.expiresAt);
   const [isResponding, setIsResponding] = useState(false);
   const [hasResponded, setHasResponded] = useState(false);
-  const [isArgsExpanded, setIsArgsExpanded] = useState(false);
+  const destructiveLabel = destructiveApprovalLabel(interaction.toolName);
+  const focusReject = interaction.sensitivity === 'high' || Boolean(destructiveLabel);
   const [isReasonOpen, setIsReasonOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
   // runtime scope 徽章墙对普通用户不可读，所有设备统一默认折叠为一行决策摘要
   // （沙箱状态 + rootId + cwd + 命令 + 风险 flags）+「详情」展开审计信息。
   const [isScopeExpanded, setIsScopeExpanded] = useState(false);
-  // a11y：倒计时暂停（WCAG 2.2.1 Timing Adjustable）——
-  // hover 暂停服务鼠标用户；键盘交互暂停服务键盘/屏幕阅读器用户（焦点离开审批栏后恢复）
-  const [hoverPaused, setHoverPaused] = useState(false);
-  const [interactPaused, setInteractPaused] = useState(false);
-  const [manualPaused, setManualPaused] = useState(false);
-  // a11y：sr-only live region 播报内容（出现/临近超时/暂停）
   const [liveMessage, setLiveMessage] = useState('');
   // 同步互斥锁：state 更新是异步的，快速双击会让两次点击都读到 isResponding=false，
   // 用 ref 在同一事件循环内立即拦截第二次提交（从遗留 ToolApprovalCard 收敛而来）
   const respondingRef = useRef(false);
-  // ★ L6：触屏没有 hover/键盘路径，触摸交互也能暂停倒计时；
-  // 触摸没有可靠的"离开"信号，用定时器兜底恢复
-  const touchPauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    return () => {
-      if (touchPauseTimerRef.current !== null) {
-        clearTimeout(touchPauseTimerRef.current);
-      }
-    };
-  }, []);
-  const isCountdownPaused = manualPaused || hoverPaused || interactPaused;
-
-  const handleToggleCountdownPause = useCallback(() => {
-    if (isCountdownPaused) {
-      setManualPaused(false);
-      setHoverPaused(false);
-      setInteractPaused(false);
-      if (touchPauseTimerRef.current !== null) {
-        clearTimeout(touchPauseTimerRef.current);
-        touchPauseTimerRef.current = null;
-      }
-    } else {
-      setManualPaused(true);
-    }
-  }, [isCountdownPaused]);
-
   const isResolved = Boolean(interaction.resolvedStatus);
   // 倒计时归零 = 后端权威超时已经（或即将）触发。前端不代发拒绝（否则超时会被
   // 误报为「用户拒绝」），只进入禁用等待态，由 tool_approval_request 的
@@ -238,8 +208,9 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
       interaction.description,
       t,
       desktopAction && !isResolved && desktopLabels?.observation === observation ? desktopLabels : undefined,
+      displayToolName,
     ),
-    [interaction.toolName, interaction.arguments, interaction.description, t, desktopAction, isResolved, desktopLabels, observation],
+    [interaction.toolName, interaction.arguments, interaction.description, t, desktopAction, isResolved, desktopLabels, observation, displayToolName],
   );
   const confidentialityTaint = useMemo(() => {
     const raw = interaction.confidentialityTaint;
@@ -254,12 +225,6 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
     return deriveFallbackBatchSteps(normalizedToolShort, interaction.arguments);
   }, [interaction.batchSteps, interaction.arguments, normalizedToolShort]);
 
-  // 参数 JSON 预览
-  const argsText = useMemo(
-    () => JSON.stringify(interaction.arguments, null, 2),
-    [interaction.arguments]
-  );
-  const needsTruncation = argsText.length > ARGS_TRUNCATE_THRESHOLD;
   const shellCommandLabel = useMemo(() => {
     if (!shellScope) return null;
     if (shellScope.commandPrefix?.startsWith('raw:')) {
@@ -287,20 +252,6 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
   // 折叠——桌面端此前恒展开导致审批卡被一长串用户读不懂的 chip 淹没。
   // 默认视图只保留决策所需：命令、风险标记、沙箱是否强制。
   const showScopeDetails = isScopeExpanded;
-
-  // 新请求到达时重置状态
-  useEffect(() => {
-    setRemainingSeconds(interaction.timeoutSeconds);
-    setHasResponded(false);
-    setIsResponding(false);
-    setIsReasonOpen(false);
-    setRejectReason('');
-    setHoverPaused(false);
-    setInteractPaused(false);
-    setManualPaused(false);
-    setIsScopeExpanded(false);
-    respondingRef.current = false;
-  }, [interaction.toolCallId, interaction.timeoutSeconds]);
 
   // 发送审批响应
   // customReason：用户在内联输入框填写的拒绝理由（仅拒绝路径使用）。
@@ -386,25 +337,12 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
     handleResponse('reject');
   }, [handleResponse]);
 
-  // 倒计时（用户与审批栏交互时暂停，见 isCountdownPaused）
-  // 归零后不在前端发送拒绝——后端 tokio timeout 是超时权威，会 emit
-  // approval_timeout，前端只负责展示「已超时」等待态（语义收敛，避免双通道竞态）
-  useEffect(() => {
-    if (hasResponded || isResolved || isCountdownPaused || remainingSeconds <= 0) return;
-
-    const timer = setTimeout(() => {
-      setRemainingSeconds(remainingSeconds - 1);
-    }, 1000);
-
-    return () => clearTimeout(timer);
-  }, [hasResponded, isResolved, isCountdownPaused, remainingSeconds]);
-
   // a11y 播报：审批请求出现时
   useEffect(() => {
     setLiveMessage(
       t('approval.aria.requested', {
         tool: displayToolName,
-        seconds: interaction.timeoutSeconds,
+        seconds: remainingSeconds,
       })
     );
     // 仅在新审批请求到达时播报一次
@@ -413,17 +351,10 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
 
   // a11y 播报：剩余 10 秒警告
   useEffect(() => {
-    if (remainingSeconds === 10 && !isCountdownPaused && !hasResponded && !isResolved) {
+    if (remainingSeconds === 10 && !hasResponded && !isResolved) {
       setLiveMessage(t('approval.aria.countdownWarning', { seconds: remainingSeconds }));
     }
-  }, [remainingSeconds, isCountdownPaused, hasResponded, isResolved, t]);
-
-  // a11y 播报：键盘交互或手动触发的暂停（hover 暂停不播报，避免鼠标划过刷屏）
-  useEffect(() => {
-    if (interactPaused || manualPaused) {
-      setLiveMessage(t('approval.aria.countdownPaused'));
-    }
-  }, [interactPaused, manualPaused, t]);
+  }, [remainingSeconds, hasResponded, isResolved, t]);
 
   // a11y 播报：本地倒计时归零，等待后端超时判定
   useEffect(() => {
@@ -464,29 +395,9 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
 
   return (
     <div
-      className="flex flex-col gap-1.5 px-3 py-2"
-      onMouseEnter={() => setHoverPaused(true)}
-      onMouseLeave={() => setHoverPaused(false)}
-      onKeyDownCapture={() => setInteractPaused(true)}
-      // ★ L6：触摸按下暂停倒计时（WCAG 2.2.1），15s 后自动恢复
-      onPointerDownCapture={(event) => {
-        if (event.pointerType !== 'touch') return;
-        setInteractPaused(true);
-        if (touchPauseTimerRef.current !== null) {
-          clearTimeout(touchPauseTimerRef.current);
-        }
-        touchPauseTimerRef.current = setTimeout(() => {
-          setInteractPaused(false);
-          touchPauseTimerRef.current = null;
-        }, 15000);
-      }}
-      onBlurCapture={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-          setInteractPaused(false);
-        }
-      }}
+      className="flex min-w-0 flex-col gap-2 px-3 py-2"
     >
-      {/* a11y：sr-only 状态播报区（出现 / 剩余 10 秒 / 已暂停） */}
+      {/* a11y：sr-only 状态播报区（出现 / 剩余 10 秒 / 已到期） */}
       <span className="sr-only" role="status" aria-live="polite">
         {liveMessage}
       </span>
@@ -514,59 +425,21 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
               role="timer"
               className={cn(
                 'flex items-center gap-1 text-xs shrink-0 transition-colors duration-150',
-                remainingSeconds <= 10 && !isCountdownPaused
+                remainingSeconds <= 10
                   ? 'font-medium text-warning'
                   : 'text-muted-foreground',
               )}
-              aria-label={
-                isCountdownPaused
-                  ? t('approval.aria.countdownPaused')
-                  : t('approval.aria.autoRejectCountdown', { seconds: remainingSeconds })
-              }
+              aria-label={t('approval.aria.autoRejectCountdown', { seconds: remainingSeconds })}
             >
               <Clock size={14} aria-hidden="true" />
               <span aria-hidden="true" className="tabular-nums">{remainingSeconds}s</span>
-              {isCountdownPaused && (
-                <span aria-hidden="true" className="text-2xs">
-                  {t('approval.countdownPaused')}
-                </span>
-              )}
             </div>
-            {interaction.timeoutSeconds > 0 && !hasResponded && (
-              <DsButton
-                type="button"
-                variant="ghost"
-                size="sm"
-                data-testid="approval-countdown-toggle"
-                disabled={isResponding}
-                aria-pressed={isCountdownPaused}
-                aria-label={
-                  isCountdownPaused
-                    ? t('approval.resumeCountdown')
-                    : t('approval.pauseCountdown')
-                }
-                onClick={handleToggleCountdownPause}
-                className="!h-auto gap-0.5 rounded border border-border/50 bg-background/70 px-1.5 py-0.5 text-2xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
-              >
-                {isCountdownPaused ? (
-                  <>
-                    <Play size={10} weight="fill" aria-hidden="true" />
-                    <span>{t('approval.resumeShort')}</span>
-                  </>
-                ) : (
-                  <>
-                    <Pause size={10} weight="fill" aria-hidden="true" />
-                    <span>{t('approval.pauseShort')}</span>
-                  </>
-                )}
-              </DsButton>
-            )}
           </div>
         )}
       </div>
 
-      <p className={cn('text-xs leading-relaxed text-foreground/90 whitespace-pre-line',
-        desktopAction && 'max-h-36 overflow-auto whitespace-pre-wrap break-words text-ui')}>
+      <p className={cn('min-w-0 text-ui leading-relaxed text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]',
+        desktopAction && 'max-h-36 overflow-auto')}>
         {localizedDescription}
       </p>
 
@@ -798,100 +671,67 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
       {/* P2 人机双写：anki 库卡更新的字段级 diff 预览（非 anki 工具时组件返回 null） */}
       <AnkiCardUpdateDiff toolName={interaction.toolName} arguments={interaction.arguments} />
 
-      {/* Row 2: 参数预览（可折叠） */}
-      {argsText !== '{}' && (
-        <div>
-          {(!desktopAction || isArgsExpanded) && <CustomScrollArea
-            orientation="both"
-            fullHeight={false}
-            className={cn('rounded bg-muted', isArgsExpanded ? 'max-h-40' : 'max-h-16')}
-            viewportClassName={isArgsExpanded ? 'max-h-40' : 'max-h-16'}
-          >
-            <pre className="px-2 py-1 text-xs font-mono text-muted-foreground">
-              {isArgsExpanded || !needsTruncation
-                ? argsText
-                : argsText.slice(0, ARGS_TRUNCATE_THRESHOLD) + ' …'}
-            </pre>
-          </CustomScrollArea>}
-          {(desktopAction || needsTruncation) && (
-            <DsButton
-              variant="ghost"
-              size="sm"
-              onClick={() => setIsArgsExpanded((prev) => !prev)}
-              className="mt-0.5 flex items-center gap-0.5 text-[11px] text-primary hover:underline [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
-            >
-              {isArgsExpanded ? (
-                <>
-                  <CaretUp size={10} />
-                  {t('approval.collapseArgs')}
-                </>
-              ) : (
-                <>
-                  <CaretDown size={10} />
-                  {t('approval.expandArgs')}
-                </>
-              )}
-            </DsButton>
-          )}
-        </div>
-      )}
-
-      {/* Row 3: 操作按钮 / 已决态反馈 */}
-      {resolution ? (
-        resolvedUserReason && (
-          <p className="truncate text-xs text-muted-foreground" title={resolvedUserReason}>
-            {t('approval.userReasonLabel')}: {resolvedUserReason}
-          </p>
-        )
-      ) : hasResponded ? (
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
-          <Clock size={13} aria-hidden="true" />
-          <span>{t('approval.resolution.pending')}</span>
-        </div>
-      ) : (
-      <div className="flex items-center gap-2">
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          {/* 拒绝：首次点击展开理由输入行，不立即发送 */}
-          <DsButton
-            variant="outline"
-            size="sm"
-            onClick={() => setIsReasonOpen((prev) => !prev)}
-            disabled={disabled}
-            data-testid={isSkillTrustRequest ? 'skill-trust-reject-btn' : undefined}
-            className="text-destructive hover:text-destructive/80 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
-          >
-            {isSkillTrustRequest ? t('approval.skillTrustReject') : t('approval.reject')}
-          </DsButton>
-
-          {/* 本会话允许（session only；无始终允许 / global persistent） */}
-          {!rememberDisabled && (
+      <ApprovalArguments key={interaction.toolCallId} args={interaction.arguments}>
+        {/* Row 3: 操作按钮 / 已决态反馈 */}
+        {resolution ? (
+          resolvedUserReason && (
+            <p className="truncate text-xs text-muted-foreground" title={resolvedUserReason}>
+              {t('approval.userReasonLabel')}: {resolvedUserReason}
+            </p>
+          )
+        ) : hasResponded ? (
+          <div className="flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
+            <Clock size={13} aria-hidden="true" />
+            <span>{t('approval.resolution.pending')}</span>
+          </div>
+        ) : (
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {/* 拒绝：首次点击展开理由输入行，不立即发送 */}
             <DsButton
               variant="outline"
               size="sm"
-              onClick={() => handleResponse('allow_session')}
+              autoFocus={focusReject}
+              onClick={() => setIsReasonOpen((prev) => !prev)}
               disabled={disabled}
-              className="text-success hover:text-success/80 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+              data-testid={isSkillTrustRequest ? 'skill-trust-reject-btn' : undefined}
+              className="[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
             >
-              {shellScope
-                ? t('approval.allowScope')
-                : t('approval.allowSession')}
+              {isSkillTrustRequest ? t('approval.skillTrustReject') : t('approval.reject')}
             </DsButton>
-          )}
 
-          {/* 本次允许 */}
-          <DsButton
-            size="sm"
-            onClick={() => handleResponse('approve')}
-            disabled={disabled}
-            autoFocus
-            data-testid={isSkillTrustRequest ? 'skill-trust-approve-btn' : undefined}
-            className="bg-success text-success-foreground [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
-          >
-            {isSkillTrustRequest ? t('approval.skillTrustApprove') : t('approval.approve')}
-          </DsButton>
-        </div>
-      </div>
-      )}
+            {/* 本会话允许（session only；无始终允许 / global persistent） */}
+            {!rememberDisabled && (
+              <DsButton
+                variant="outline"
+                size="sm"
+                onClick={() => handleResponse('allow_session')}
+                disabled={disabled}
+                className="text-success hover:text-success/80 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+              >
+                {shellScope
+                  ? t('approval.allowScope')
+                  : t('approval.allowSession')}
+              </DsButton>
+            )}
+
+            {/* 本次允许 */}
+            <DsButton
+              size="sm"
+              onClick={() => handleResponse('approve')}
+              disabled={disabled}
+              variant={destructiveLabel ? 'danger' : 'default'}
+              autoFocus={!focusReject}
+              data-testid={isSkillTrustRequest ? 'skill-trust-approve-btn' : undefined}
+              className={cn(
+                !destructiveLabel && 'bg-success text-success-foreground',
+                '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
+              )}
+            >
+              {isSkillTrustRequest ? t('approval.skillTrustApprove') : t(destructiveLabel ?? 'approval.approve')}
+            </DsButton>
+          </div>
+        )}
+      </ApprovalArguments>
 
       {/* Row 4: 拒绝理由输入（内联展开，非模态） */}
       {isReasonOpen && !disabled && (

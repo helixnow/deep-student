@@ -127,7 +127,9 @@ function pdfAssets(repo: string): Plugin[] {
   // Root frontend plugin and mobile Vite have separate (nominal Rollup) type identities.
   return viteStaticCopy({
     targets: [
-      { src: normalizePath(join(pdfjs, 'build/pdf.worker.min.mjs')), dest: '' },
+      // Older Android WebViews lack ArrayBuffer.transferToFixedLength. Without the
+      // bundled polyfills the worker reports a page count, then paints blank pages.
+      { src: normalizePath(join(pdfjs, 'legacy/build/pdf.worker.min.mjs')), dest: '' },
       { src: kept.map(glob => `${cmaps}/${glob}`), dest: 'cmaps' },
       { src: normalizePath(join(pdfjs, 'standard_fonts')), dest: '' },
       { src: [`${wasm}/*.wasm`, `${wasm}/LICENSE*`], dest: 'wasm' },

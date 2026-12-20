@@ -17,8 +17,10 @@
   overflow: hidden;
   overflow-wrap: anywhere;
   font-family: var(--notes-font-family, inherit);
+
   /* The touch keyboard zoom guard in ios-safe-area.css sets every textarea to
      its parent's size. Keep its 16px minimum without flattening the title. */
+  /* stylelint-disable-next-line declaration-no-important -- Match the global iOS textarea zoom guard above. */
   font-size: max(16px, var(--notes-doc-title-size, calc(32px * var(--font-size-scale, 1)))) !important;
   font-weight: var(--notes-doc-title-weight, 650);
   line-height: var(--notes-doc-title-lh, 1.25);
@@ -186,19 +188,6 @@
   outline-offset: -2px;
 }
 
-.notes-breadcrumb-current {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  max-width: 100%;
-  padding: 2px 5px;
-  border: 1px solid transparent;
-  border-radius: var(--notes-radius-control, 5px);
-  color: hsl(var(--foreground));
-  font-weight: 500;
-}
-
 .notes-breadcrumb-sep {
   flex-shrink: 0;
   color: hsl(var(--muted-foreground) / 45%);
@@ -247,6 +236,27 @@
   margin: 0 0 4px -7px;
   opacity: 0;
   transition: opacity 150ms ease;
+}
+
+/* 桌面端路径短时，与标题操作共享一行。空间不足则由 flex 自然换行。 */
+@media (hover: hover) and (pointer: fine) {
+  @container notes-shell (width > 640px) {
+    .notes-document-header:has(.notes-document-breadcrumbs-row + .notes-document-affordances) {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .notes-document-breadcrumbs-row {
+      min-width: 0;
+      max-width: 100%;
+      margin-inline-end: auto;
+    }
+
+    .notes-document-breadcrumbs-row + .notes-document-affordances {
+      margin-inline-start: 8px;
+    }
+  }
 }
 
 .notes-document-header:hover .notes-document-affordances,

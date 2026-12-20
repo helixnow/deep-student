@@ -310,18 +310,18 @@ export async function setup(host: TauriAdapterHost): Promise<void> {
 
     // 同时注入回调（同步操作，不阻塞）
     host.store.setSaveCallback(() => host.saveSession());
-    host.store.setRetryCallback((messageId, modelOverride) =>
-      host.executeRetry(messageId, modelOverride)
+    host.store.setRetryCallback((...args) =>
+      host.executeRetry(...args)
     );
     host.store.setDeleteCallback((messageId) =>
       host.executeDelete(messageId)
     );
     // 🆕 P1-2: 支持传递新的上下文引用
-    host.store.setEditAndResendCallback((messageId, newContent, newContextRefs) =>
-      host.executeEditAndResend(messageId, newContent, newContextRefs)
+    host.store.setEditAndResendCallback((...args) =>
+      host.executeEditAndResend(...args)
     );
-    host.store.setSendCallback((content, attachments, userMessageId, assistantMessageId) =>
-      host.executeSendMessage(content, attachments, userMessageId, assistantMessageId)
+    host.store.setSendCallback((...args) =>
+      host.executeSendMessage(...args)
     );
     host.store.setWakeSessionCallback((content, assistantMessageId) =>
       host.executeWakeSession(content, assistantMessageId)
@@ -518,6 +518,7 @@ export async function cleanup(host: TauriAdapterHost): Promise<void> {
   host.setupGeneration += 1;
   host.cancelScheduledFullHistoryLoad?.();
   host.cancelScheduledFullHistoryLoad = null;
+  host.fullHistoryLoadInFlight = null;
   host.fullHistoryLoadComplete = false;
   host.historyWindowStartOffset = 0;
   host.lastLoadedSessionInfo = null;

@@ -8,6 +8,8 @@ import type { ReviewHistory, ReviewPlan } from '../../vfs-repos/api.ts';
 
 export interface ProcessReviewResult {
   plan: ReviewPlan;
+  /** 本次评分同时更新题目状态时返回，用于本轮重练。 */
+  question_updated_at?: string;
   passed: boolean;
   new_interval: number;
   next_review_date: string;

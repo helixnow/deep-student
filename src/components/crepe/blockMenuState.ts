@@ -1,3 +1,25 @@
+import { isListItem, type BlockTarget } from './blockTarget';
+
+/** 块柄可能指向光标之外。只在捕获的各块格式一致时标示当前格式。 */
+export function currentCrepeBlockKind(target: BlockTarget): string | undefined {
+  const parentName = target.doc.resolve(target.pos).parent.type.name;
+  const kind = (node: BlockTarget['nodes'][number]) => {
+    if (isListItem(node)) {
+      if (node.attrs.checked != null) return 'task-list';
+      return parentName === 'ordered_list' || parentName === 'orderedList' ? 'ordered-list' : 'bullet-list';
+    }
+    switch (node.type.name) {
+      case 'heading': return `heading-${node.attrs.level}`;
+      case 'blockquote': return 'quote';
+      case 'code_block':
+      case 'codeBlock': return 'code-block';
+      default: return node.type.name;
+    }
+  };
+  const first = target.nodes[0] && kind(target.nodes[0]);
+  return target.nodes.every(node => kind(node) === first) ? first : undefined;
+}
+
 export interface BlockMenuKeyContext {
   key: string;
   editorTarget: boolean;
@@ -28,6 +50,7 @@ export interface BlockMenuNavContext {
   /** 当前高亮索引，-1 表示尚未高亮任何项 */
   activeIndex: number;
   itemCount: number;
+  isDisabled?: (index: number) => boolean;
 }
 
 /**
@@ -37,18 +60,16 @@ export interface BlockMenuNavContext {
 export function getNextCrepeBlockMenuIndex(context: BlockMenuNavContext): number | null {
   const { key, activeIndex, itemCount } = context;
   if (itemCount <= 0) return null;
-  switch (key) {
-    case 'ArrowDown':
-      return activeIndex < 0 ? 0 : (activeIndex + 1) % itemCount;
-    case 'ArrowUp':
-      return activeIndex < 0 ? itemCount - 1 : (activeIndex - 1 + itemCount) % itemCount;
-    case 'Home':
-      return 0;
-    case 'End':
-      return itemCount - 1;
-    default:
-      return null;
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key)) return null;
+  const direction = key === 'ArrowUp' || key === 'End' ? -1 : 1;
+  let index = activeIndex < 0 || key === 'Home' || key === 'End'
+    ? direction > 0 ? 0 : itemCount - 1
+    : (activeIndex + direction + itemCount) % itemCount;
+  for (let step = 0; step < itemCount; step += 1) {
+    if (!context.isDisabled?.(index)) return index;
+    index = (index + direction + itemCount) % itemCount;
   }
+  return null;
 }
 
 /**

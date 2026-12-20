@@ -82,6 +82,46 @@ beforeEach(() => {
 });
 
 describe('PdfAnnotationsPanel academic comments and semantic color tags', () => {
+  const props = { fileName: 'Attention.pdf', resourcePath: '/论文/tb_attn',
+    onSelectHighlight: vi.fn(), onRemoveHighlight: vi.fn(), onUpdateHighlightComment: vi.fn() };
+
+  it('preserves each unsaved comment across switches and reopens a failed draft beside the previous comment', () => {
+    render(<PdfAnnotationsPanel {...props} highlights={SAMPLE_HIGHLIGHTS} failedComments={new Map([['hl-1', '失败的修改']])} />);
+    fireEvent.click(screen.getByRole('button', { name: 'pdf:annotations.reopen_draft' }));
+    expect(screen.getByText(SAMPLE_HIGHLIGHTS[0]!.comment!)).toBeTruthy();
+    fireEvent.change(screen.getByDisplayValue('失败的修改'), { target: { value: '重写第一条' } });
+    fireEvent.click(screen.getByRole('button', { name: '添加批注笔记' }));
+    fireEvent.change(screen.getByPlaceholderText('记录批注想法…'), { target: { value: '第二条' } });
+    fireEvent.click(screen.getByRole('button', { name: '编辑批注笔记' }));
+    expect(screen.getByDisplayValue('重写第一条')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '添加批注笔记' }));
+    expect(screen.getByDisplayValue('第二条')).toBeTruthy();
+  });
+
+  it('keeps unfinished text during an outline visit and drops it only on explicit cancellation', () => {
+    const drafts = new Map<string, string>();
+    const panel = <PdfAnnotationsPanel {...props} highlights={SAMPLE_HIGHLIGHTS} commentDrafts={drafts} />;
+    const { rerender } = render(panel);
+    const start = () => fireEvent.click(screen.getByRole('button', { name: '添加批注笔记' }));
+    start();
+    fireEvent.change(screen.getByPlaceholderText('记录批注想法…'), { target: { value: '还没写完' } });
+    rerender(<div>大纲</div>);
+    rerender(panel);
+    start();
+    expect(screen.getByDisplayValue('还没写完')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(drafts.size).toBe(0);
+    expect(props.onUpdateHighlightComment).not.toHaveBeenCalled();
+  });
+
+  it('removes a stale filter when the final highlight of that color disappears', () => {
+    const { rerender } = render(<PdfAnnotationsPanel {...props} highlights={SAMPLE_HIGHLIGHTS} />);
+    fireEvent.click(screen.getByRole('button', { name: '核心结论' }));
+    expect(screen.queryByText(SAMPLE_HIGHLIGHTS[1]!.text)).toBeNull();
+    rerender(<PdfAnnotationsPanel {...props} highlights={[SAMPLE_HIGHLIGHTS[1]!]} />);
+    expect(screen.getByText(SAMPLE_HIGHLIGHTS[1]!.text)).toBeTruthy();
+  });
+
   it('renders semantic color chips, displays comments, and filters by comment text', () => {
     render(
       <PdfAnnotationsPanel

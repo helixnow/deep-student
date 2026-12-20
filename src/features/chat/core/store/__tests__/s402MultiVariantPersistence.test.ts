@@ -20,8 +20,10 @@ describe('S4-02 multi-variant regenerate, switch, and reload hydration', () => {
         messages: [
           { id: 'msg_mwvfrh4p_p4776u_0', sessionId: 'sess_s402_fe', role: 'user', blockIds: ['blk_u'], timestamp: 100 },
           { id: msgId, sessionId: 'sess_s402_fe', role: 'assistant', blockIds: ['blk_v1'], timestamp: 200, _meta: { modelId: 'DeepSeek-V3' } },
+          { id: 'msg_later', sessionId: 'sess_s402_fe', role: 'user', blockIds: ['blk_later'], timestamp: 300 },
         ],
         blocks: [
+          { id: 'blk_later', messageId: 'msg_later', type: 'content', status: 'success', content: 'later question' },
           { id: 'blk_u', messageId: 'msg_mwvfrh4p_p4776u_0', type: 'content', status: 'success', content: 'prompt' },
           { id: 'blk_v1', messageId: msgId, type: 'content', status: 'success', content: 'v1 answer' },
         ],
@@ -32,7 +34,7 @@ describe('S4-02 multi-variant regenerate, switch, and reload hydration', () => {
         switchCalls.push([mId, vId]);
       });
 
-      let resolveRetry!: (res: { success: boolean; messageId: string; newVariantId: string }) => void;
+      let resolveRetry!: (res: { success: boolean; messageId: string; newVariantId: string; deletedMessageIds: string[] }) => void;
       store.getState().setRetryCallback(
         () =>
           new Promise((resolve) => {
@@ -63,8 +65,12 @@ describe('S4-02 multi-variant regenerate, switch, and reload hydration', () => {
       store.getState().updateBlockContent('blk_v2', 'v2 answer');
 
       // Retry IPC resolves with real backend variant ID
-      resolveRetry({ success: true, messageId: msgId, newVariantId: 'var_real_v2' });
+      expect(store.getState().messageOrder).toContain('msg_later');
+      resolveRetry({ success: true, messageId: msgId, newVariantId: 'var_real_v2', deletedMessageIds: [msgId, 'msg_later'] });
       await retryPromise;
+      expect(store.getState().messageOrder).not.toContain('msg_later');
+      expect(store.getState().messageMap.has('msg_later')).toBe(false);
+      expect(store.getState().blocks.has('blk_later')).toBe(false);
       await vi.advanceTimersByTimeAsync(500);
 
       // Deferred switch sync now fires cleanly once SQLite has var_v1!

@@ -18,7 +18,7 @@ export interface PageRefChipsProps {
   className?: string;
 }
 
-function formatPageRanges(
+export function formatPageRanges(
   pages: number[],
   t: (key: string, options?: Record<string, unknown>) => string,
 ): string {
@@ -61,15 +61,24 @@ export const PageRefChips: React.FC<PageRefChipsProps> = memo(
       >
         <div
           className={cn(
-            'inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium',
+            'inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium',
             'border-border/40 bg-muted/70 text-foreground'
           )}
           title={`${pageRefs.sourceName} ${label}`}
         >
           <BookOpen size={12} weight="bold" className="shrink-0" />
-          <span className="max-w-[120px] truncate">{pageRefs.sourceName}</span>
+          <span className="min-w-0 max-w-[120px] truncate">{pageRefs.sourceName}</span>
           <span className="opacity-60">·</span>
-          <span className="whitespace-nowrap">{label}</span>
+          {pageRefs.pages.length === 1 ? (
+            <span className="shrink-0 tabular-nums">{label}</span>
+          ) : (
+            <>
+              <span className="shrink-0 tabular-nums sm:hidden">
+                {t('chatV2:pageRef.selectedCount', { count: pageRefs.pages.length })}
+              </span>
+              <span className="hidden min-w-0 truncate tabular-nums sm:inline">{label}</span>
+            </>
+          )}
           {!disabled && (
             <DsButton
               variant="ghost"

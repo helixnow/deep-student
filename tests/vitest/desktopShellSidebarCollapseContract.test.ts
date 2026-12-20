@@ -18,9 +18,9 @@ describe('desktop shell sidebar collapse contract', () => {
     expect(appSource).toContain(": !isSmallScreen && leftPanelCollapsed ? 0 : desktopSidebarPresentationWidth;");
     expect(appSource).not.toContain("currentView !== 'settings' && leftPanelCollapsed ? 0 : shellSidebarWidth");
     expect(appSource).toContain("'--shell-navigation-width': `${desktopNavigationWidth}px`");
-    // 工作台模式不再渲染 desktop-shell-titlebar（窗口拖拽/Win 三键由 Workbench
-    // StatusBar 接管），因此不存在 workbench-chrome 变体类
-    expect(appSource).toContain('{!isSmallScreen && !workbenchActive && (');
+    // Windows 窄窗保留窗控，但主侧栏和拖动柄只属于经典桌面的宽布局。
+    expect(appSource).toMatch(/\{!isSmallScreen && !workbenchActive \? \(\s*<div\s+className="desktop-shell-sidebar-track t-resize"/);
+    expect(appSource).toMatch(/\{!isSmallScreen && !workbenchActive && !leftPanelCollapsed \? \(\s*<DesktopSidebarResizeHandle/);
     expect(appSource).not.toContain('desktop-shell-titlebar--workbench-chrome');
     expect(appSource).toContain("width: 'var(--shell-navigation-width)'");
     expect(appCssSource).toContain('.desktop-shell-sidebar-track');

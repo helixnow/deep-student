@@ -1,6 +1,6 @@
 // 「它存了什么 / 清空它的数据」 for a workshop plugin (F20): what its UI half keeps in `ctx.ui.storage`
 // (local keys under `ds:plugin:<id>:`, the only plugin storage the app can enumerate), and a way to clear it.
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Trash } from '@phosphor-icons/react';
 
@@ -47,58 +47,87 @@ function formatSize(bytes: number): string {
 export function PluginDataSection({ pluginId, name }: { pluginId: string; name: string }) {
   const { t } = useTranslation('plugin_manager');
   const workshop = usePluginManagerWorkshop();
-  const [localData, setLocalData] = useState(() => pluginStoredData(pluginId));
+  const [localData, setLocalData] = useState<PluginStoredData | null>(null);
+  const [readState, setReadState] = useState<'loading' | 'failed' | 'ready'>('loading');
+  const [attempt, setAttempt] = useState(0);
   const [hostData, setHostData] = useState<{ readonly keys: readonly string[]; readonly bytes: number } | null>(null);
   const [clearing, setClearing] = useState(false);
   const [cleared, setCleared] = useState(false);
   const [clearError, setClearError] = useState<string | null>(null);
   // Two-step inline confirmation (no window.confirm): first click asks, second click clears.
   const [confirming, setConfirming] = useState(false);
+  const warningId = useId();
+  const clearButton = useRef<HTMLButtonElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const restoreAfterCancel = useRef(false);
+  const cancelClear = () => {
+    restoreAfterCancel.current = true;
+    setConfirming(false);
+  };
+  useLayoutEffect(() => {
+    if (confirming) cancelButton.current?.focus();
+    else if (restoreAfterCancel.current) {
+      restoreAfterCancel.current = false;
+      clearButton.current?.focus();
+    }
+  }, [confirming]);
 
   useEffect(() => {
-    setLocalData(pluginStoredData(pluginId));
+    const storage = localStore();
+    let local: PluginStoredData | null = null;
+    try { if (storage) local = pluginStoredData(pluginId, storage); } catch { /* Keep the host readable. */ }
+    setLocalData(local);
+    setReadState(workshop?.storedData ? 'loading' : local ? 'ready' : 'failed');
     setHostData(null);
-    setCleared(false);
-    setClearError(null);
     setConfirming(false);
     if (!workshop?.storedData) return undefined;
     let cancelled = false;
     void workshop.storedData(pluginId)
-      .then((next) => { if (!cancelled) setHostData(next); })
-      .catch(() => { if (!cancelled) setHostData(null); });
+      .then((next) => { if (!cancelled) { setHostData(next); setReadState(local ? 'ready' : 'failed'); } })
+      .catch(() => { if (!cancelled) setReadState('failed'); });
     return () => { cancelled = true; };
-  }, [pluginId, workshop]);
+  }, [pluginId, workshop, attempt]);
 
   const data = useMemo(() => ({
-    keys: Array.from(new Set([...localData.keys, ...(hostData?.keys ?? [])])).sort(),
-    bytes: localData.bytes + (hostData?.bytes ?? 0),
+    keys: Array.from(new Set([...(localData?.keys ?? []), ...(hostData?.keys ?? [])])).sort(),
+    bytes: (localData?.bytes ?? 0) + (hostData?.bytes ?? 0),
   }), [localData, hostData]);
 
-  const clear = useCallback(() => {
+  const clear = useCallback(async () => {
     setConfirming(false);
-    setClearError(null);
-    clearPluginStoredData(pluginId);
-    setLocalData(pluginStoredData(pluginId));
-    if (!workshop?.clearStoredData) {
-      setHostData(null);
-      setCleared(true);
-      return;
-    }
     setClearing(true);
-    void workshop.clearStoredData(pluginId)
-      .then(async () => {
-        setHostData(workshop.storedData ? await workshop.storedData(pluginId) : null);
-        setCleared(true);
-      })
-      .catch((error) => {
-        const raw = error instanceof Error ? error.message : String(error);
-        setClearError(workshop.describeError ? workshop.describeError(raw) : raw);
-      })
-      .finally(() => { setClearing(false); });
-  }, [pluginId, workshop]);
+    setCleared(false);
+    setClearError(null);
+    try {
+      const storage = localStore();
+      if (!storage) throw new Error(t('workshop.dataUnavailable'));
+      clearPluginStoredData(pluginId, storage);
+      await workshop?.clearStoredData?.(pluginId);
+      setCleared(true);
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      setClearError(workshop?.describeError?.(raw) ?? t('workshop.dataClearFailed'));
+    } finally {
+      // The clear may have succeeded even if the subsequent read fails.
+      // Drop the old list and use the same read-only retry as initial load.
+      setLocalData(null);
+      setHostData(null);
+      setReadState('loading');
+      setClearing(false);
+      setAttempt(n => n + 1);
+    }
+  }, [pluginId, workshop, t]);
 
   return (
-    <div className="space-y-2" data-testid="plugin-detail-data">
+    <div className="space-y-2" data-testid="plugin-detail-data" aria-busy={clearing || readState === 'loading'}>
+      {readState === 'loading' && <p className="text-sm text-muted-foreground" role="status">{t('workshop.dataLoading')}</p>}
+      {readState === 'failed' && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+          {cleared ? t('workshop.dataReadAfterClearFailed') :
+            t(!localData && !hostData ? 'workshop.dataUnavailable' : localData ? 'workshop.dataHostFailed' : 'workshop.dataLocalFailed')}
+          <DsButton size="sm" variant="outline" onClick={() => setAttempt(n => n + 1)}>{t('common:actions.retry')}</DsButton>
+        </div>
+      )}
       {data.keys.length ? (
         <>
           <p className="text-sm text-foreground/80">{t('workshop.dataItems', { count: data.keys.length, size: formatSize(data.bytes) })}</p>
@@ -106,21 +135,30 @@ export function PluginDataSection({ pluginId, name }: { pluginId: string; name: 
             {data.keys.slice(0, 12).join(', ')}{data.keys.length > 12 ? ' …' : ''}
           </p>
           {confirming ? (
-            <div className="flex flex-wrap items-center gap-2" data-testid="plugin-detail-data-confirm">
-              <p className="text-xs text-foreground/80">{t('workshop.dataClearConfirm', { name })}</p>
-              <DsButton variant="danger" size="sm" disabled={clearing} className="gap-1.5" data-testid="plugin-detail-data-clear-confirm" onClick={clear}>
-                <Trash className="size-4" aria-hidden="true" />{t('workshop.dataClear')}
+            <div
+              className="flex flex-wrap items-center gap-2"
+              data-testid="plugin-detail-data-confirm"
+              onKeyDown={event => {
+                if (event.key !== 'Escape') return;
+                event.stopPropagation();
+                event.preventDefault();
+                cancelClear();
+              }}
+            >
+              <p id={warningId} className="text-xs text-foreground/80">{t('workshop.dataClearConfirm', { name })}</p>
+              <DsButton ref={cancelButton} aria-describedby={warningId} variant="default" size="sm" disabled={clearing || readState !== 'ready'} onClick={cancelClear}>{t('common:cancel', { defaultValue: '取消' })}</DsButton>
+              <DsButton aria-describedby={warningId} variant="danger" size="sm" disabled={clearing || readState !== 'ready'} className="gap-1.5" data-testid="plugin-detail-data-clear-confirm" onClick={clear}>
+                <Trash className="size-4" aria-hidden="true" />{t('workshop.dataClearAction')}
               </DsButton>
-              <DsButton variant="default" size="sm" disabled={clearing} onClick={() => setConfirming(false)}>{t('common:cancel', { defaultValue: '取消' })}</DsButton>
             </div>
           ) : (
-            <DsButton variant="outline" size="sm" disabled={clearing} className="gap-1.5 !text-destructive" data-testid="plugin-detail-data-clear" onClick={() => setConfirming(true)}>
+            <DsButton ref={clearButton} variant="outline" size="sm" disabled={clearing || readState !== 'ready'} className="gap-1.5 !text-destructive" data-testid="plugin-detail-data-clear" onClick={() => setConfirming(true)}>
               <Trash className="size-4" aria-hidden="true" />{t('workshop.dataClear')}
             </DsButton>
           )}
         </>
-      ) : <p className="text-xs text-muted-foreground">{t(cleared ? 'workshop.dataCleared' : 'workshop.dataEmpty')}</p>}
-      {clearError ? <p className="text-xs text-destructive" data-testid="plugin-detail-data-error">{clearError}</p> : null}
+      ) : readState === 'ready' && <p className="text-xs text-muted-foreground">{t(cleared ? 'workshop.dataCleared' : 'workshop.dataEmpty')}</p>}
+      {clearError ? <p role="alert" className="text-xs text-destructive" data-testid="plugin-detail-data-error">{clearError}</p> : null}
     </div>
   );
 }

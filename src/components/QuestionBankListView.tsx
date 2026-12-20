@@ -1525,10 +1525,10 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
           <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             <ListChecks size={13} className="flex-shrink-0 text-primary" aria-hidden="true" />
             <span className="font-medium text-foreground">
-              {group.label || t('practice:questionBank.groupFallbackLabel', { defaultValue: '题组' })}
+              {group.label || t('practice:questionBank.structure.groupFallback', { defaultValue: '题组' })}
             </span>
             <span className="tabular-nums">
-              {t('practice:questionBank.groupQuestionCount', {
+              {t('practice:questionBank.structure.questionCount', {
                 count: memberIds.length,
                 defaultValue: '{{count}} 道子题',
               })}

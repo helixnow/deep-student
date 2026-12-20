@@ -17,6 +17,7 @@ export type MergeResult = [value: JsonValue, wasMerged: boolean, isConflict: boo
 export interface LearnerProfileMerger {
   /** 两侧均匹配画像 JSON 形状时返回合并后的 JSON；否则返回 `null`。 */
   mergeProfileJsonForSync(localJson: string, remoteJson: string): string | null;
+  isAutomaticProfileHistory?(body: string, history: string): boolean;
 }
 
 type FieldMergeStrategy = 'TagSetUnion' | 'MaxValue' | 'BooleanOr' | 'LearnerProfileData';

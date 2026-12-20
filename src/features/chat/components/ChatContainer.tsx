@@ -15,6 +15,7 @@ import { TodayReviewHint, useTodayReviewHintAvailability } from '@/features/lear
 
 import React, { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import type { StoreApi } from 'zustand';
+import type { ChatSearchTarget } from '@/features/chat/navigation/pendingChatNavigation';
 import type { ChatStore } from '../core/types';
 import { useStore } from 'zustand';
 import { useTranslation } from 'react-i18next';
@@ -63,6 +64,7 @@ import { isStoreSubagentSession } from '../core/subagentSession';
 const renderEmptyTodayReviewHint = () => <TodayReviewHint embedded />;
 
 export interface ChatContainerProps {
+  searchTarget?: ChatSearchTarget;
   /** 会话 ID */
   sessionId: string;
   /** 自定义类名 */
@@ -71,6 +73,8 @@ export interface ChatContainerProps {
   emptyStateGroupName?: string | null;
   /** 是否显示输入框 */
   showInputBar?: boolean;
+  /** 创建下一会话期间，旧会话仍可见，但不能接收新输入。 */
+  sessionPending?: boolean;
   /** 🆕 2026-01-20: 点击 Worker Agent 查看输出的回调（用于切换到对应会话） */
   onViewAgentSession?: (agentSessionId: string) => void;
   /** 🆕 强制显示空态（用于空态预览） */
@@ -147,9 +151,11 @@ const ChatSkeleton: React.FC = () => (
  */
 export const ChatContainer: React.FC<ChatContainerProps> = ({
   sessionId,
+  searchTarget,
   className,
   emptyStateGroupName = null,
   showInputBar = true,
+  sessionPending = false,
   onViewAgentSession,
   forceEmptyPreview = false,
 }) => {
@@ -286,13 +292,13 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
 
   const handoffReturnViewLabel = useMemo(() => {
     const viewLabels: Partial<Record<CurrentView, string>> = {
-      'learning-hub': t('chatV2:handoffReturn.views.learningHub', { defaultValue: '学习资源' }),
-      'pdf-reader': t('chatV2:handoffReturn.views.pdfReader', { defaultValue: 'PDF 阅读' }),
+      'learning-hub': t('common:library.title'),
+      'pdf-reader': t('common:navigation.pdf_reader'),
       flashcards: t('chatV2:handoffReturn.views.flashcards', { defaultValue: '闪卡复习' }),
       media: t('chatV2:handoffReturn.views.media', { defaultValue: '音视频学习' }),
-      todo: t('chatV2:handoffReturn.views.todo', { defaultValue: '待办' }),
+      todo: t('common:navigation.todo'),
       'task-dashboard': t('chatV2:handoffReturn.views.taskDashboard', { defaultValue: '制卡任务台' }),
-      dashboard: t('chatV2:handoffReturn.views.dashboard', { defaultValue: '学习概览' }),
+      dashboard: t('common:navigation.dashboard'),
     };
     return handoffReturnView ? viewLabels[handoffReturnView] ?? null : null;
   }, [handoffReturnView, t]);
@@ -359,6 +365,7 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
       ) : null}
       <MessageList
         store={store}
+        searchTarget={displayedSessionId === sessionId ? searchTarget : undefined}
         emptyStateGroupName={resolvedEmptyStateGroupName}
         forceEmptyPreview={forceEmptyPreview}
         emptyStateCardAvailable={shouldUseEmptyComposerLayout && reviewHintAvailability.hasContent}
@@ -375,18 +382,22 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
     </div>
   ) : null;
 
+  // Pointer blocking alone leaves the previous editor reachable by Tab and Enter.
+  const composerPending = sessionPending || isSwitchingToUnloaded;
   const renderInputBar = (
     className?: string,
     motionState: 'empty' | 'docked' = 'docked',
     autoFocusOnMount = false
   ) => effectiveShowInputBar ? (
     <div
+      aria-disabled={composerPending || undefined}
+      {...(composerPending ? ({ inert: '' } as React.HTMLAttributes<HTMLDivElement>) : {})}
       className={cn(
         'chat-composer-motion-frame',
         motionState === 'empty'
           ? 'chat-composer-motion-frame--empty'
           : 'chat-composer-motion-frame--docked',
-        isSwitchingToUnloaded && 'pointer-events-none opacity-50'
+        composerPending && 'pointer-events-none opacity-50'
       )}
     >
       <div className="w-full">

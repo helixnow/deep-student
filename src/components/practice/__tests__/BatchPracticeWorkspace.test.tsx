@@ -251,6 +251,170 @@ it('flushes the latest answer before one whole-paper submission and keeps pendin
   ).toHaveLength(1);
 });
 
+it.each([true, false])('checks for an existing attempt (%s) before retrying submission', async (alreadySubmitted) => {
+  let saved = draft();
+  let retry = false;
+  let completed = alreadySubmitted;
+  const calls: string[] = [];
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') {
+      if (!args.submitted) return saved;
+      calls.push('check');
+      if (retry && completed) return submittedAttempt('correct', { answers: saved.answers });
+      throw new Error('not submitted');
+    }
+    if (command === 'qbank_save_practice') {
+      saved = { ...saved, ...args.request, revision: saved.revision + 1 };
+      return saved;
+    }
+    if (command === 'qbank_submit_practice') {
+      calls.push('submit');
+      if (!retry) throw new Error('offline');
+      completed = true;
+      return submittedAttempt('correct', { answers: saved.answers });
+    }
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  fireEvent.click(screen.getByRole('radio', { name: /Option beta/ }));
+  fireEvent.click(screen.getByRole('button', { name: '交卷' }));
+  await screen.findByRole('dialog');
+  fireEvent.click(screen.getAllByRole('button', { name: '交卷' }).at(-1)!);
+  await screen.findByText('offline');
+  expect(saved.answers).toEqual({ q1: 'B' });
+  expect(calls).toEqual(['submit', 'check']);
+  retry = true;
+  fireEvent.click(screen.getByRole('button', { name: '重新交卷' }));
+  await screen.findByText('正确 1 题');
+  // The results view also reconciles once after subscribing to grading events.
+  expect(calls).toEqual(alreadySubmitted
+    ? ['submit', 'check', 'check', 'check']
+    : ['submit', 'check', 'check', 'submit', 'check']);
+});
+
+it.each([true, false])('coordinates back and submit during slow save (success=%s)', async (success) => {
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const onBack = vi.fn();
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return draft();
+    if (command === 'qbank_save_practice') {
+      await pending;
+      if (!success) throw new Error('unavailable');
+      return { ...draft(), ...args.request, revision: 2 };
+    }
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={onBack} />);
+  await screen.findByText('First question');
+  fireEvent.click(screen.getByRole('radio', { name: /Option alpha/ }));
+  const back = screen.getByRole('button', { name: '返回' });
+  const submit = screen.getByRole('button', { name: '交卷' });
+  fireEvent.click(back);
+  fireEvent.click(back);
+  expect(submit).toBeDisabled();
+  fireEvent.click(submit);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  await act(async () => { finish(); });
+  expect(onBack).toHaveBeenCalledTimes(success ? 1 : 0);
+  expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === 'qbank_submit_practice')).toBe(false);
+  if (!success) {
+    expect(submit).toBeEnabled();
+    expect(back).toBeEnabled();
+    expect(screen.getByRole('radio', { name: /Option alpha/ })).toBeChecked();
+  }
+});
+
+it('shows the committed score and protects a late local answer without retrying the missing draft', async () => {
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const onBack = vi.fn();
+  const onDirtyChange = vi.fn();
+  const deadline = Date.now() + 60_000;
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') {
+      return args.submitted
+        ? submittedAttempt('unanswered')
+        : { ...draft(), deadline: new Date(deadline).toISOString() };
+    }
+    if (command === 'qbank_save_practice') {
+      await waiting;
+      throw new Error('Practice draft not found');
+    }
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={onBack} onDirtyChange={onDirtyChange} />);
+  await screen.findByText('First question');
+  fireEvent.click(screen.getByRole('radio', { name: /Option alpha/ }));
+  fireEvent.click(screen.getByRole('button', { name: '返回' }));
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline + 5000);
+  try {
+    await act(async () => { release(); });
+  } finally {
+    clock.mockRestore();
+  }
+  expect(await screen.findByRole('button', { name: '查看本地答案' })).toBeEnabled();
+  expect(screen.queryByRole('button', { name: '重新交卷' })).toBeNull();
+  expect(screen.queryByRole('radio')).toBeNull();
+  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+  expect(onBack).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: '返回' }));
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog).toHaveTextContent('第 1 题');
+  expect(dialog).toHaveTextContent('A');
+  fireEvent.click(screen.getByRole('button', { name: '留在此页' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: '返回' })).toBeEnabled());
+  expect(onBack).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: '返回' }));
+  fireEvent.click(await screen.findByRole('button', { name: '放弃本地改动并离开' }));
+  await waitFor(() => expect(onBack).toHaveBeenCalledTimes(1));
+  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === 'qbank_save_practice')).toHaveLength(1);
+  expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === 'qbank_submit_practice')).toBe(false);
+});
+
+it('moves on after a 1.3s save despite a stopwatch tick', async () => {
+  const saves: PracticeDraft[] = [];
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return draft();
+    if (command === 'qbank_save_practice') {
+      saves.push(args.request);
+      await new Promise(resolve => setTimeout(resolve, 1300));
+      return { ...draft(), ...args.request, revision: 2 };
+    }
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  fireEvent.click(screen.getByRole('radio', { name: /Option beta/ }));
+  fireEvent.click(screen.getByRole('button', { name: /下一题/ }));
+  await screen.findByText('Second question', {}, { timeout: 2200 });
+  expect(saves).toMatchObject([{ current_index: 1, answers: { q1: 'B' } }]);
+});
+
+it('traps narrow answer sheet focus and restores it on close or navigation', async () => {
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return draft();
+    if (command === 'qbank_save_practice') return { ...draft(), ...args.request, revision: 2 };
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  const trigger = screen.getByRole('button', { name: '答题卡' });
+  fireEvent.click(trigger);
+  const drawer = screen.getByRole('dialog', { name: '答题卡' });
+  expect(drawer.contains(document.activeElement)).toBe(true);
+  const workspace = trigger.closest('[data-practice-shortcuts]') as HTMLElement;
+  expect(workspace.inert).toBe(true);
+  expect(workspace.contains(drawer)).toBe(false);
+  for (const key of ['b', '2', 'ArrowRight']) fireEvent.keyDown(document.activeElement!, { key });
+  expect(screen.getByRole('radio', { name: /Option beta/ })).not.toBeChecked();
+  expect(screen.getByText('First question')).toBeInTheDocument();
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  expect(workspace.inert).toBe(false);
+  expect(trigger).toHaveFocus();
+  fireEvent.click(trigger);
+  fireEvent.click(screen.getByRole('button', { name: i18n.t('practice:answerSheet.jumpTo', { index: 2 }) }));
+  await screen.findByText('Second question');
+  expect(document.activeElement).toHaveTextContent('Second question');
+});
+
 it('keeps favorites independent from this round marks and answer drafts', async () => {
   let saved = draft();
   mocks.invoke.mockImplementation(async (command, args) => {
@@ -1046,3 +1210,30 @@ it('normalizes mixed-case image roles and gates shared material answer images un
   expect(requestedIds).not.toContain('m-img-s');
 });
 
+
+it('offers missing answers at the end and confirms before submitting a completed draft', async () => {
+  let saved = draft();
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return saved;
+    if (command === 'qbank_save_practice') {
+      saved = { ...saved, ...args.request, revision: saved.revision + 1 };
+      return saved;
+    }
+    return null;
+  });
+  render(<BatchPracticeWorkspace practiceId={saved.id} onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  fireEvent.click(screen.getByRole('button', { name: '下一题' }));
+  await screen.findByText('Second question');
+  fireEvent.click(screen.getByRole('radio', { name: /Option beta/ }));
+  fireEvent.click(screen.getByRole('button', { name: '补答漏题' }));
+  await screen.findByText('First question');
+  expect(saved.answers).toEqual({ q2: 'B' });
+  fireEvent.click(screen.getByRole('radio', { name: /Option alpha/ }));
+  fireEvent.click(screen.getByRole('button', { name: '下一题' }));
+  await screen.findByText('Second question');
+  expect(screen.getByRole('radio', { name: /Option beta/ })).toBeChecked();
+  fireEvent.click(screen.getByRole('button', { name: '检查并交卷' }));
+  expect(await screen.findByRole('dialog')).toHaveTextContent('未答 0 题');
+  expect(mocks.invoke.mock.calls.some(([command]) => command === 'qbank_submit_practice')).toBe(false);
+});

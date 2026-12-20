@@ -22,6 +22,7 @@ import {
 import { renderProceduralTextCoverDataUrl } from '../../utils/proceduralTextCover';
 import { cn } from '@/lib/utils';
 import { coarseHitClassFor36 } from '@/components/ui/coarseHit';
+import { useFocusTrap } from '@/hooks/useFocusTrap';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { Z_INDEX } from '@/config/zIndex';
@@ -71,7 +72,9 @@ export interface FinderQuickLookProps {
 
 export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps) {
   const { t, i18n } = useTranslation(['learningHub', 'common']);
-  const cardRef = useRef<HTMLDivElement>(null);
+  // 取消预览时回到来源文件；打开时由目标窗口接管焦点。
+  const opening = useRef(false);
+  const cardRef = useFocusTrap<HTMLDivElement>(true, { restoreFocus: () => !opening.current });
 
   // 空格 / Esc 关闭：capture 层拦截，避免同一按键再触发列表清选或页面滚动
   useEventRegistry(
@@ -87,6 +90,7 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
           if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
             return;
           }
+          if (keyEvent.key === ' ' && target?.closest?.('button, a[href], select, [role="button"], [role="slider"]')) return;
           keyEvent.preventDefault();
           keyEvent.stopPropagation();
           onClose();
@@ -202,6 +206,7 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
     >
       <div
         ref={cardRef}
+        tabIndex={-1}
         data-wb-blur-surface
         className={cn(
           'flex w-[min(420px,calc(100vw-2rem))] max-h-[min(70vh,560px)] flex-col overflow-hidden',
@@ -299,7 +304,10 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
             <DsButton
               variant="default"
               size="sm"
-              onClick={() => onOpen(item)}
+              onClick={() => {
+                opening.current = true;
+                onOpen(item);
+              }}
             >
               <ArrowSquareOut size={14} className="mr-1.5" />
               {t('learningHub:finder.quickLook.open')}

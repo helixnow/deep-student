@@ -16,7 +16,7 @@ import { collectHealth, describeFailures } from '../support/diagnostics.ts';
 import { startFakeLlm, type FakeLlm } from '../support/fake-llm.ts';
 import { configureFakeModel } from '../support/llm-config.ts';
 import { passFirstRun, waitForBridge } from '../support/onboarding.ts';
-import { navigateSettingsTab } from '../support/renderer.ts';
+import { clickDock, navigateSettingsTab } from '../support/renderer.ts';
 
 const focused = (page: Page) => page.locator('[data-wb-window][data-focused="true"]');
 
@@ -49,7 +49,7 @@ test.describe.serial('⑰ Super-agent inbox delivery (V01-02)', () => {
   test('启用 Super-agent in Settings › 自动化 turns the resident Super session on', async () => {
     const { page } = app;
     await app.mark('super-enable');
-    await page.getByTestId('wb-dock-item-settings').click();
+    await clickDock(page, 'wb-dock-item-settings');
     await expect(focused(page).locator('[data-wb-settings-active-tab]').first()).toBeVisible();
     const toggle = focused(page).getByRole('switch', { name: '启用 Super-agent', exact: true });
     await expect.poll(async () => {

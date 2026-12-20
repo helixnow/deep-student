@@ -27,10 +27,12 @@ import {
   Columns,
   type Icon,
 } from '@phosphor-icons/react';
+import { AppMenuSub, AppMenuSubContent, AppMenuSubLevelProvider, AppMenuSubTrigger } from '@/components/ui/app-menu/AppMenu';
 import { canExecuteCrepeCommand, LAYOUT_COMMANDS, isLayoutCommand } from './commandRegistry';
 import { layoutCommandLabel } from './commandMenus';
 import { officialBlockMenuEntries, type BlockMenuContributionRow } from './blockMenuContributions';
 import type { CrepeBlockTurnInto } from './blockMenuCommands';
+import { currentCrepeBlockKind, findCrepeBlockMenuTypeaheadIndex } from './blockMenuState';
 import type { BlockTarget } from './blockTarget';
 import type { CrepeBlockActionsHost } from './types';
 
@@ -160,6 +162,34 @@ export interface CrepeBlockMenuProps {
   onRunContributedRow: (item: BlockMenuContributionRow) => void;
 }
 
+// 只按官方槽位分段。社区命令沿用自己的顺序和回调，即使 id 与内置命令相同。
+function groupDesktopBlockRows(rows: readonly BlockMenuContributionRow[]) {
+  const groups: { id: string; items: BlockMenuContributionRow[] }[] = [];
+  for (const item of rows) {
+    const { entry } = item;
+    const id = entry.origin === 'builtin' ? entry.id : '';
+    const previous = groups.at(-1);
+    if ((id === 'block:turn-into' || id === 'block:layout') && previous?.id === id) {
+      previous.items.push(item);
+    } else {
+      groups.push({ id, items: [item] });
+    }
+  }
+  return groups;
+}
+
+function handleSubmenuTypeahead(event: React.KeyboardEvent<HTMLDivElement>) {
+  if (event.key.length !== 1 || event.metaKey || event.ctrlKey || event.altKey || event.nativeEvent.isComposing) return;
+  const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[data-block-command]:enabled'));
+  const index = findCrepeBlockMenuTypeaheadIndex(
+    buttons.map((button) => button.textContent ?? ''), event.key, buttons.indexOf(document.activeElement as HTMLButtonElement),
+  );
+  if (index === null) return;
+  event.preventDefault();
+  event.stopPropagation();
+  buttons[index].focus();
+}
+
 /**
  * Portal 到 body：编辑器可能位于带 transform 的移动端滑动轨道内，
  * position:fixed 会相对轨道定位导致菜单错位（外点关闭仍按 .crepe-block-menu 类判定，不受影响）。
@@ -174,6 +204,50 @@ export const CrepeBlockMenu: React.FC<CrepeBlockMenuProps> = ({
   onRunContributedRow,
 }) => {
   if (!blockMenu) return null;
+  const currentKind = currentCrepeBlockKind(blockMenu.target);
+  const groups = groupDesktopBlockRows(blockMenu.rows ?? []);
+  const renderAction = ({ entry, row }: BlockMenuContributionRow, rootIndex?: number) => {
+    const action = row.id as BlockMenuAction;
+    const builtin = entry.origin === 'builtin';
+    const blockedReason = builtin ? identityActionBlockedReason(action, blockMenu.target) : undefined;
+    const disabled = row.disabled || Boolean(blockedReason);
+    const ActionIcon = BLOCK_MENU_ICONS[action] ?? Columns;
+    const RowIcon = row.icon;
+    const isActive = blockMenuActive === rootIndex;
+    return (
+      <button
+        key={row.id}
+        type="button"
+        role="menuitem"
+        tabIndex={isActive ? 0 : -1}
+        data-active={isActive || undefined}
+        aria-current={(builtin && currentKind === action) || undefined}
+        data-block-command={builtin ? action : undefined}
+        data-command={builtin ? undefined : row.id}
+        data-destructive={(builtin ? action === 'delete' : row.destructive) || undefined}
+        disabled={disabled}
+        title={blockedReason}
+        onMouseMove={(event) => {
+          // 键盘滚动下方的静止指针不应改变待执行命令。
+          if (disabled || isActive) return;
+          if (rootIndex !== undefined) onActiveIndexChange(rootIndex);
+          else event.currentTarget.focus({ preventScroll: true });
+        }}
+        onClick={() => {
+          if (disabled) return;
+          if (builtin) row.run(blockMenu.target.view);
+          else onRunContributedRow({ entry, row });
+        }}
+      >
+        {builtin ? <ActionIcon className="crepe-block-menu__icon" size={16} aria-hidden="true" /> : (
+          <span className="crepe-block-menu__icon" aria-hidden="true">
+            {RowIcon && <RowIcon size={16} />}
+          </span>
+        )}
+        <span className="crepe-block-menu__text">{builtin ? getBlockMenuActionLabel(action) : row.label}</span>
+      </button>
+    );
+  };
 
   return (
     <>
@@ -186,82 +260,49 @@ export const CrepeBlockMenu: React.FC<CrepeBlockMenuProps> = ({
           aria-label={i18next.t('notes:blockMenu.label', 'Block actions')}
           style={{ left: blockMenu.x, top: blockMenu.y }}
         >
-          <div className="crepe-block-menu__label">
-            {i18next.t('notes:blockMenu.turnInto', 'Turn into')}
-          </div>
-          {(blockMenu.rows ?? []).map(({ entry, row }, index) => {
-            if (entry.origin !== 'builtin') {
-              const RowIcon = row.icon;
+          <AppMenuSubLevelProvider hoverDelay={220}>
+            {groups.map(({ id, items }, index) => {
+              const { entry, row } = items[0];
+              const layout = id === 'block:layout';
+              const group = layout || id === 'block:turn-into';
+              const title = layout
+                ? i18next.t('notes:layout.label', 'Page layout')
+                : i18next.t('notes:blockMenu.turnInto', 'Turn into');
+              const Icon = layout ? Columns : BLOCK_MENU_ICONS[currentKind as BlockMenuAction] ?? TextT;
+              const active = blockMenuActive === index;
               return (
                 <React.Fragment key={`${entry.owner}:${entry.id}:${row.id}:${index}`}>
-                  <div className="crepe-block-menu__separator" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    tabIndex={blockMenuActive === index ? 0 : -1}
-                    data-active={blockMenuActive === index || undefined}
-                    data-command={row.id}
-                    data-destructive={row.destructive || undefined}
-                    disabled={row.disabled === true}
-                    onMouseEnter={() => onActiveIndexChange(index)}
-                    onClick={() => onRunContributedRow({ entry, row })}
-                  >
-                    <span className="crepe-block-menu__icon" aria-hidden="true">
-                      {RowIcon && <RowIcon size={16} />}
-                    </span>
-                    <span className="crepe-block-menu__text">{row.label}</span>
-                  </button>
-                </React.Fragment>
-              );
-            }
-
-            const action = row.id as BlockMenuAction;
-            const isActive = blockMenuActive === index;
-            const blockedReason = identityActionBlockedReason(action, blockMenu.target);
-            const ActionIcon = BLOCK_MENU_ICONS[action] ?? Columns;
-
-            const button = (
-              <button
-                key={action}
-                type="button"
-                role="menuitem"
-                tabIndex={isActive ? 0 : -1}
-                data-active={isActive || undefined}
-                data-block-command={action}
-                data-destructive={action === 'delete' || undefined}
-                disabled={
-                  (action !== 'copy-block-link'
-                    && action !== 'move-to-note'
-                    && !canExecuteCrepeCommand(blockMenu.target.view, action, { target: blockMenu.target }))
-                  || Boolean(blockedReason)
-                }
-                title={blockedReason}
-                onMouseEnter={() => onActiveIndexChange(index)}
-                onClick={() => {
-                  if (!row.disabled) row.run(blockMenu.target.view);
-                }}
-              >
-                <ActionIcon className="crepe-block-menu__icon" size={16} aria-hidden="true" />
-                <span className="crepe-block-menu__text">{getBlockMenuActionLabel(action)}</span>
-              </button>
-            );
-
-            // 分组：turn-into → 块操作 → 页面布局
-            if (action === 'duplicate' || action === LAYOUT_COMMANDS[0]) {
-              return (
-                <React.Fragment key={action}>
-                  <div className="crepe-block-menu__separator" />
-                  {action !== 'duplicate' && (
-                    <div className="crepe-block-menu__label">
-                      {i18next.t('notes:layout.label', '页面布局')}
-                    </div>
+                  {(layout || row.id === 'duplicate' || entry.origin !== 'builtin') && (
+                    <div className="crepe-block-menu__separator" role="separator" />
                   )}
-                  {button}
+                  {group ? (
+                    <AppMenuSub>
+                      <AppMenuSubTrigger
+                        className="crepe-block-menu__group"
+                        data-block-group={id}
+                        data-active={active || undefined}
+                        tabIndex={active ? 0 : -1}
+                        icon={<Icon className="crepe-block-menu__icon" size={16} aria-hidden="true" />}
+                        onFocus={() => { if (!active) onActiveIndexChange(index); }}
+                        onMouseMove={() => { if (!active) onActiveIndexChange(index); }}
+                      >
+                        {title}
+                      </AppMenuSubTrigger>
+                      <AppMenuSubContent
+                        className="crepe-block-menu"
+                        aria-label={title}
+                        backLabel={i18next.t('common:back', 'Back')}
+                        onKeyDown={handleSubmenuTypeahead}
+                      >
+                        <div className="crepe-block-menu__label">{title}</div>
+                        {items.map((item) => renderAction(item))}
+                      </AppMenuSubContent>
+                    </AppMenuSub>
+                  ) : renderAction(items[0], index)}
                 </React.Fragment>
               );
-            }
-            return button;
-          })}
+            })}
+          </AppMenuSubLevelProvider>
         </div>,
         document.body,
       )}

@@ -32,7 +32,8 @@ vi.mock('../ComposerResourcePicker', () => ({
     <div role="dialog">{store.getState().sessionId}</div>,
 }));
 
-vi.mock('../useInputBarV2', () => ({
+vi.mock('../useInputBarV2', async importOriginal => ({
+  ...await importOriginal<typeof import('../useInputBarV2')>(),
   useInputBarV2: (store: any) => ({
     canSend: true,
     canAbort: false,

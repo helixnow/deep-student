@@ -75,17 +75,22 @@ function state(conn: SqlExecutor, id: string) {
 }
 
 // TEMP objects belong to the caller's connection. Their rows also roll back with the real transaction.
-function traceWrites(conn: SqlExecutor) {
+function traceWrites(conn: SqlExecutor, mode: 'grade' | 'analyze' = 'analyze') {
   conn.exec(`CREATE TEMP TABLE wp165_trace(stage TEXT, feedback TEXT, score INTEGER,
     graded_at TEXT, updated_at TEXT, sync_status TEXT, hash TEXT)`);
-  for (const [stage, column] of [['ai', 'ai_feedback'], ['mark', 'sync_status'], ['hash', 'content_hash']]) {
+  // Verdict edits set both columns in one UPDATE. A single trigger counts statements
+  // without depending on SQLite's order for multiple triggers on the same UPDATE.
+  const syncWrites = mode === 'grade'
+    ? [['verdict', 'sync_status, content_hash']]
+    : [['mark', 'sync_status'], ['hash', 'content_hash']];
+  for (const [stage, column] of [['ai', 'ai_feedback'], ...syncWrites]) {
     conn.exec(`CREATE TEMP TRIGGER wp165_trace_${stage} AFTER UPDATE OF ${column} ON questions
       BEGIN INSERT INTO wp165_trace VALUES ('${stage}', NEW.ai_feedback, NEW.ai_score,
         NEW.ai_graded_at, NEW.updated_at, NEW.sync_status, NEW.content_hash); END`);
   }
 }
 
-it.each(['grade', 'analyze'] as const)('registered %s writes through the owner in AI → mark → hash order', async mode => {
+it.each(['grade', 'analyze'] as const)('registered %s writes feedback before the owner updates sync state and hash', async mode => {
   const f = await fixture();
   try {
     const { question, submissionId } = await f.seed();
@@ -95,18 +100,18 @@ it.each(['grade', 'analyze'] as const)('registered %s writes through the owner i
     const ownerHash = f.questionHost.questions.updateContentHash(f.db, question.id);
     f.db.run("UPDATE questions SET content_hash='stale',sync_status='synced' WHERE id=?1", [question.id]);
     const before = state(f.db, question.id);
-    traceWrites(f.db);
+    traceWrites(f.db, mode);
     const streamId = `wp165-success-${mode}`;
     const response = await f.invoke(question, submissionId, mode, streamId);
     const after = state(f.db, question.id);
     const trace = f.db.all<{ stage: string; graded_at: string; updated_at: string }>('SELECT * FROM wp165_trace ORDER BY rowid');
     f.records.push({ mode, before, response, after, trace, ownerHash });
-    expect(trace.map(row => row.stage)).toEqual(['ai', 'mark', 'hash']);
+    expect(trace.map(row => row.stage)).toEqual(mode === 'grade' ? ['ai', 'verdict'] : ['ai', 'mark', 'hash']);
     expect(trace[0]).toMatchObject({ feedback, score: mode === 'grade' ? 92 : 37, sync_status: 'synced', hash: 'stale' });
     expect(trace[0]!.graded_at).not.toBe(oldTime);
     expect(trace[0]!.updated_at).toBe(trace[0]!.graded_at);
-    expect(trace[1]).toMatchObject({ sync_status: 'modified', hash: 'stale' });
-    expect(trace[2]).toMatchObject({ sync_status: 'modified', hash: ownerHash });
+    if (mode === 'analyze') expect(trace[1]).toMatchObject({ sync_status: 'modified', hash: 'stale' });
+    expect(trace.at(-1)).toMatchObject({ sync_status: 'modified', hash: ownerHash });
     expect(after.question).toMatchObject({ ai_feedback: feedback, ai_score: mode === 'grade' ? 92 : 37,
       ai_graded_at: trace[0]!.graded_at, explanation: null, content_hash: ownerHash, structured_data: structured });
     expect(response).toMatchObject({ feedback, explanation_written: false, verdict: mode === 'grade' ? 'correct' : null,

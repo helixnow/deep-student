@@ -51,6 +51,41 @@ describe('todo reminder notifications', () => {
 
   afterEach(() => {
     stopReminderScheduler();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    mocks.send.mockResolvedValue(true);
+  });
+
+  it('does not mark denied attempts as sent, even after 100 seconds', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 20, 12, 0));
+    const item = { id: 'ti_permission', title: '核对考场', reminder: reminderAgo(0), status: 'pending' };
+    mocks.listReminderItems.mockResolvedValue([item]);
+    mocks.send.mockResolvedValue(false);
+    initReminderScheduler();
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(mocks.send).toHaveBeenCalled();
+    expect(localStorage.getItem('todo-reminders-fired-v1') ?? '').not.toContain(item.id);
+    mocks.send.mockClear().mockResolvedValue(true);
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('todo-reminders-fired-v1')).toContain(item.id);
+  });
+
+  it('retains confirmed delivery in memory when storage is full', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 20, 12, 0));
+    mocks.listReminderItems.mockResolvedValue([
+      { id: 'ti_full', title: '复习错题', reminder: reminderAgo(0), status: 'pending' },
+    ]);
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === 'todo-reminders-fired-v1') throw new Error('quota');
+      setItem.call(this, key, value);
+    });
+    initReminderScheduler();
+    await vi.advanceTimersByTimeAsync(125_000);
+    expect(mocks.send).toHaveBeenCalledTimes(1);
   });
 
   it('tags a due reminder with its todo and opens that todo when the notification is tapped', async () => {
@@ -80,6 +115,9 @@ describe('todo reminder notifications', () => {
       { force: true, target: 'todo:ti_old' },
     ));
     stopReminderScheduler();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    mocks.send.mockResolvedValue(true);
 
     localStorage.clear();
     mocks.send.mockClear();

@@ -127,6 +127,8 @@ export interface DownloadCommandOptions {
   backup: BackupCrypto;
   versionId: string | null | undefined;
   localDir: string;
+  /** Host-allocated path for the immediate cloud import flow only. */
+  importDestination?: string;
   allowPlaintextHistory: boolean | null | undefined;
   encryptionPassword: string | null | undefined;
   operationId: string;
@@ -147,6 +149,7 @@ export async function runDownloadCommand(options: DownloadCommandOptions): Promi
     (done, total) => progress.transferring(
       options.operationId, 'download', '正在下载备份...', done, total,
     ),
+    options.importDestination,
   );
 
   await finishDownloadedObject({

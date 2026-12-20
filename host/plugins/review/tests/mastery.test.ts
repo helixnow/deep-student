@@ -71,6 +71,66 @@ it('remote_tombstones_rebuild_zero_state_and_remove_weak_point', async () => {
   expect(svc.getState(concept)).toMatchObject({ total: 0, wrongCount: 0 });
   expect(removals).toContain(concept);
 });
+it('restores question subjects from the answer snapshot, including revisions and legacy fallback', async () => {
+  const { db, svc } = await setup();
+  db.exec(`
+    CREATE TABLE questions (id TEXT PRIMARY KEY, tags TEXT);
+    CREATE TABLE answer_submissions (id TEXT PRIMARY KEY, question_id TEXT, question_snapshot_json TEXT);
+    INSERT INTO questions VALUES ('q1', '["配方","subject:新科目"]'), ('q2', '["归纳","subject:语文"]');
+    INSERT INTO answer_submissions VALUES
+      ('as_1', 'q1', '{"tags":["配方","subject:数学"]}'),
+      ('as_2', 'q2', 'invalid old data');
+  `);
+  svc.recordQbankAnswerWithConn(db, 'as_1', 'q1', ['配方'], false);
+  svc.recordQbankAnswerWithConn(db, 'as_2', 'q2', ['归纳'], false);
+  svc.recordQbankAnswerWithConn(db, 'as_3', 'q3', ['物理/惯性'], false);
+  db.run('UPDATE mastery_states SET subject = NULL');
+  svc.recomputeAllStatesWithConn(db);
+  expect(getMasteryMeta(db, '配方')?.subject).toBe('数学');
+  expect(getMasteryMeta(db, '归纳')?.subject).toBe('语文');
+  expect(getMasteryMeta(db, '物理/惯性')?.subject).toBe('物理');
+  svc.recordQbankVerdictCorrectionWithConn(db, 'as_1', 'q1', ['配方'], true);
+  db.run('UPDATE mastery_states SET subject = NULL');
+  svc.recomputeAllStatesWithConn(db);
+  expect(getMasteryMeta(db, '配方')?.subject).toBe('数学');
+  expect(svc.getState('配方')).toMatchObject({ total: 1, wrongCount: 0 });
+});
+it('ignores withdrawn answer snapshots for both initial and regraded events without dropping evidence', async () => {
+  const { db, svc } = await setup();
+  db.exec(`
+    CREATE TABLE questions (id TEXT PRIMARY KEY, tags TEXT, deleted_at TEXT);
+    CREATE TABLE answer_submissions (id TEXT PRIMARY KEY, question_id TEXT, question_snapshot_json TEXT, deleted_at TEXT);
+    INSERT INTO questions VALUES ('q1', '["配方","subject:数学"]', NULL), ('q2', '["归纳","subject:语文"]', NULL),
+      ('q3', '["惯性","subject:旧课"]', '2026-10-03');
+    INSERT INTO answer_submissions VALUES
+      ('as_1', 'q1', '{"tags":["配方","subject:无效"]}', '2026-10-03'),
+      ('as_2', 'q2', '{"tags":["归纳","subject:无效"]}', '2026-10-03'),
+      ('as_3', 'q3', '{"tags":["惯性","subject:物理"]}', NULL);
+  `);
+  svc.recordQbankAnswerWithConn(db, 'as_1', 'q1', ['配方'], false);
+  svc.recordQbankAnswerWithConn(db, 'as_2', 'q2', ['归纳'], false);
+  svc.recordQbankVerdictCorrectionWithConn(db, 'as_2', 'q2', ['归纳'], true);
+  svc.recordQbankAnswerWithConn(db, 'as_3', 'q3', ['惯性'], true);
+  svc.recomputeAllStatesWithConn(db);
+  expect(getMasteryMeta(db, '配方')?.subject).toBe('数学');
+  expect(getMasteryMeta(db, '归纳')?.subject).toBe('语文');
+  expect(getMasteryMeta(db, '惯性')?.subject).toBe('物理');
+  expect(svc.getState('配方')).toMatchObject({ total: 1, wrongCount: 1 });
+  expect(svc.getState('归纳')).toMatchObject({ total: 1, wrongCount: 0 });
+});
+it('restores missing FSRS subjects once the separate card store arrives, preserving known subjects', async () => {
+  const { db, svc, storage } = await setup();
+  svc.recordFsrsRatingForLog('remote', 'card_1', ['经度'], 1);
+  svc.recordFsrsRatingForLog('known', 'card_2', ['句法', 'subject:英语'], 1);
+  svc.recomputeAllStatesWithConn(db);
+  const cards = storage.database('mistakes');
+  cards.exec(`CREATE TABLE anki_cards(id TEXT PRIMARY KEY, tags_json TEXT, deleted_at TEXT);
+    INSERT INTO anki_cards VALUES ('card_1','["经度","subject:地理"]', NULL),
+    ('card_2','["句法","subject:已变更"]', NULL);`);
+  svc.syncAllLearnerProfiles();
+  expect(getMasteryMeta(db, '经度')?.subject).toBe('地理');
+  expect(getMasteryMeta(db, '句法')?.subject).toBe('英语');
+});
 it('fsrs_rating_signals_are_differentiated', async () => {
   const { db, svc } = await setup(); const t0 = Date.now();
   [1, 2, 3, 4].forEach((rating, i) => { time(t0 + (i + 1) * 120000); expect(svc.recordFsrsRating(`card_sig_${rating}`, ['微积分'], rating)).not.toBeNull(); });

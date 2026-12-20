@@ -162,6 +162,24 @@ function errorMessage(fn: () => unknown): string {
 
 // ---------------------------------------------------------------- scheduler core
 
+it('keeps a single resource page in the due queue without copying text into card fields', () => {
+  const { db, service } = setup();
+  insertTaskAndCard(db, 'doc-page', 'task-page', 'card-page');
+  service.enqueueCards(['card-page']);
+  const due = (options: string) => {
+    db.run("UPDATE document_tasks SET anki_generation_options_json = ?1 WHERE id = 'task-page'", [options]);
+    return service.getDue(1)[0]!;
+  };
+  const source = { kind: 'resource', id: 'file_bio', page: 17, quote: 'NADPH' };
+  const card = due(JSON.stringify({ source_ref: source }));
+  expect(card.sourcePage).toBe(17);
+  expect(card.extraFields).toEqual({});
+  for (const patch of [{ page: 0 }, { page: '17' }, { id: '' }, { kind: 'note' }]) {
+    expect(due(JSON.stringify({ source_ref: { ...source, ...patch } }))).not.toHaveProperty('sourcePage');
+  }
+  expect(due('{')).not.toHaveProperty('sourcePage');
+});
+
 it('new_good_enters_learning_ten_minutes', () => {
   const before = blankNewCard();
   const now = 1_700_000_000_000;

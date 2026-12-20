@@ -80,7 +80,10 @@ const computeStructuralExcludedRanges = (content: string): Range[] => {
  * 对未闭合的 markdown 标记进行自动闭合。
  * 仅在流式期间调用（静态已完成消息通常标记已配对，但本函数是幂等的）。
  */
-export const sanitizeDanglingMarkdown = (content: string): { text: string; touched: boolean } => {
+export const sanitizeDanglingMarkdown = (
+  content: string,
+  { preservePartialLinks = false } = {},
+): { text: string; touched: boolean } => {
   let text = content;
   let touched = false;
 
@@ -102,7 +105,7 @@ export const sanitizeDanglingMarkdown = (content: string): { text: string; touch
   const preExcluded = computeExcludedRanges(text);
   const linkMatch = text.match(/!?\[[^\]\n]*$/);
   if (
-    linkMatch &&
+    !preservePartialLinks && linkMatch &&
     linkMatch.index !== undefined &&
     !isIndexExcluded(linkMatch.index, preExcluded)
   ) {

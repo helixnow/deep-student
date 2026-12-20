@@ -7,7 +7,7 @@
  *   第一行单行不折行并列展示到期指标（如「闪卡 5 · 错题 1 · 待办 3」），
  *   紧跟 h-9（36px）干练冲刺主按钮，消除三行松散换行与左下角大块死白。
  */
-import React, { useEffect, useSyncExternalStore } from 'react';
+import React, { useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Brain, Cards, ListChecks, Notebook, Play, WarningDiamond } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
@@ -19,6 +19,8 @@ import {
   openTodayReviewTarget,
   refreshTodayLearning,
   subscribeTodayLearning,
+  TodayLoadFailure,
+  useTodayFailures,
   useTodayTodoCount,
   type TodayLearning,
 } from '@/features/learning-today';
@@ -53,7 +55,7 @@ const safeGetTodayLearningSnapshot: typeof getTodayLearningSnapshot =
     ? getTodayLearningSnapshot
     : () => EMPTY_TODAY_LEARNING;
 
-const useResolvedTodayTodoCount: (external?: number) => number =
+const useResolvedTodayTodoCount: typeof useTodayTodoCount =
   typeof useTodayTodoCount === 'function' ? useTodayTodoCount : (external) => external ?? 0;
 
 export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
@@ -70,20 +72,15 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
     safeGetTodayLearningSnapshot,
   );
   const { readiness: sprintReadiness } = useSprintLauncherSnapshot();
-  const resolvedTodoDue = useResolvedTodayTodoCount(todoDueCount);
-
-  useEffect(() => {
-    if (typeof refreshTodayLearning === 'function') {
-      void refreshTodayLearning();
-    }
-  }, []);
+  const { failed, retry, reportTodoFailure } = useTodayFailures(today.failed, refreshTodayLearning);
+  const resolvedTodoDue = useResolvedTodayTodoCount(todoDueCount, reportTodoFailure);
 
   const hasSprintTargets = today.cards > 0 || today.mistakes > 0;
   const onlyNotesDue = !hasSprintTargets && today.notes > 0;
   const reviewDueTotal = today.cards + today.mistakes + today.notes;
   const totalDue = reviewDueTotal + resolvedTodoDue;
 
-  if (inTodayTodoView ? totalDue <= 0 : reviewDueTotal <= 0) {
+  if (!failed.length && (inTodayTodoView ? totalDue <= 0 : reviewDueTotal <= 0)) {
     return null;
   }
 
@@ -172,6 +169,7 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
         className,
       )}
     >
+      <TodayLoadFailure failed={failed} retry={retry} />
       <div className="flex flex-col gap-1.5 @[520px]/today-summary:flex-row @[520px]/today-summary:items-center @[520px]/today-summary:justify-between @[520px]/today-summary:gap-3">
         <div
           data-testid="today-summary-metrics-row"

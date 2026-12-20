@@ -14,7 +14,7 @@
 table[data-ds-has-col-widths='true'] {
   table-layout: fixed;
   width: var(--ds-table-total-width, 100%);
-  min-width: 100%;
+  min-width: var(--ds-table-min-width, 100%);
 }
 
 table[data-ds-has-col-widths='true'] :is(th, td) {
@@ -53,6 +53,17 @@ table[data-ds-has-col-widths='true'] :is(th, td) {
   border-radius: 1px;
   background-color: transparent;
   transition: background-color 120ms ease;
+}
+
+.ds-table-col-resizer:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .ds-table-col-resizer:focus-visible {
+    outline-color: Highlight;
+  }
 }
 
 .ds-table-col-resizer:hover::after,

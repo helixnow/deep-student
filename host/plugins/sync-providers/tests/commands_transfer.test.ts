@@ -221,6 +221,34 @@ describe('cloud sync write command guard lifecycle', () => {
     }
   });
 
+  it('reclaims only unclaimed temporary imports, preserving the user download and other attempts', async () => {
+    const server = await davWithManifest(false);
+    const fixture = await createCommandHost({ env: { DEVICE_ID }, guard: guardSpy([]) });
+    const localDir = await tempDir('chosen-download-');
+    const config = webdavConfig(server.endpoint);
+    const download = (forImport?: boolean) => fixture.host.invoke<{ localPath: string }>(
+      'cloud_sync_download', { config, localDir, ...(forImport ? { forImport } : {}) });
+    const release = (path: string) => fixture.host.invoke('cloud_sync_release_transfer', { path });
+    try {
+      const explicit = await download();
+      const first = await download(true);
+      const other = await download(true);
+      expect(explicit.localPath).toBe(join(localDir, 'v1.zip'));
+      expect(first.localPath).not.toBe(other.localPath);
+      expect(first.localPath.startsWith(join(fixture.host.app.dataDir, 'backups', 'cloud-downloads', 'recovered-'))).toBe(true);
+      expect(await release(explicit.localPath)).toBe(false);
+      expect(await release(first.localPath)).toBe(true);
+      expect(await release(first.localPath)).toBe(false);
+      await expect(readFile(first.localPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(explicit.localPath)).toEqual(PAYLOAD);
+      expect(await readFile(other.localPath)).toEqual(PAYLOAD);
+      expect(await release(other.localPath)).toBe(true);
+    } finally {
+      await fixture.dispose();
+      await server.close();
+    }
+  });
+
   it('keeps unknown provider TypeErrors as kernel panics, not Unknown AppErrors', async () => {
     const fixture = await createCommandHost({
       env: { DEVICE_ID },
@@ -372,6 +400,136 @@ describe('cloud sync write command guard lifecycle', () => {
       expect(thrown).toMatchObject({ error_type: 'Configuration' });
       expect((thrown as { message: string }).message)
         .toContain(SYNC_E2EE_PASSWORD_REQUIRED_CODE);
+    } finally {
+      await fixture.dispose();
+      await server.close();
+    }
+  });
+});
+
+describe('read-only recovery outside published history', () => {
+  const objectKey = 'backups/lost.zip';
+  const stage = 'manifests/prior.json.tmp-ab123';
+  const timestamp = '2025-04-06T12:00:00Z';
+  function manifest(checksum = sha256(PAYLOAD), id = 'lost') {
+    return JSON.stringify({
+      version: 1, latest: id, updatedAt: timestamp,
+      versions: [{ id, deviceId: DEVICE_ID, timestamp, size: PAYLOAD.byteLength, checksum }],
+    });
+  }
+  const empty = JSON.stringify({ version: 1, updatedAt: timestamp, versions: [] });
+
+  it('rejects invalid paths before hydration or acquiring an operation slot', async () => {
+    const log: string[] = [];
+    const fixture = await createCommandHost({ guard: guardSpy(log) });
+    try {
+      for (const key of [
+        '', 'manifest.json', 'backups/.zip', 'backups//id.zip', 'backups/../id.zip',
+        'backups/id.zip\n', 'backups/abc%2Fdef.zip', 'backups/a.ZIP', 'BACKUPS/id.zip',
+        'backups/' + 'a'.repeat(129) + '.zip',
+      ]) {
+        await expect(fixture.host.invoke('cloud_sync_recover_object', { config: {}, objectKey: key }))
+          .rejects.toMatchObject({ details: { code: 'E_CLOUD_RECOVERY_INVALID_KEY' } });
+      }
+      expect(fixture.hydrateCalls).toHaveLength(0);
+      expect(log).toEqual([]);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('recovers matching staging evidence into unique local paths without publishing a version', async () => {
+    const server = await spawnStatefulDav({
+      root: ROOT, objects: { [ROOT + '/' + objectKey]: PAYLOAD, [ROOT + '/' + stage]: manifest() },
+    });
+    const log: string[] = [];
+    const fixture = await createCommandHost({ guard: guardSpy(log) });
+    const config = webdavConfig(server.endpoint);
+    try {
+      const before = new Map(server.state.objects);
+      const recover = () => fixture.host.invoke<{localPath: string; manifestChecksumVerified: boolean}>(
+        'cloud_sync_recover_object', { config, objectKey },
+      );
+      const first = await recover();
+      const second = await recover();
+      expect(first.localPath).not.toBe(second.localPath);
+      for (const result of [first, second]) {
+        expect(result.manifestChecksumVerified).toBe(true);
+        expect(result.localPath.startsWith(join(fixture.host.app.dataDir, 'backups', 'cloud-downloads', 'recovered-'))).toBe(true);
+        expect(await readFile(result.localPath)).toEqual(PAYLOAD);
+        expect(await fixture.host.invoke('cloud_sync_release_transfer', { path: result.localPath })).toBe(true);
+        await expect(readFile(result.localPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+      expect(server.state.objects).toEqual(before);
+      expect(log).toEqual(['acquire:restore', 'release:restore', 'acquire:restore', 'release:restore']);
+      await expect(fixture.host.invoke('cloud_sync_list_versions', { config })).resolves.toEqual([]);
+    } finally {
+      await fixture.dispose();
+      await server.close();
+    }
+  });
+
+  it('permits an authenticated encrypted object without a matching index and reports its source as unverified', async () => {
+    const fixture = await createCommandHost({ guard: guardSpy([]) });
+    const key = 'backups/' + 'A'.repeat(128) + '.zip';
+    const password = 'test-recovery-password';
+    const encrypted = await fixture.backup.encryptBackup(PAYLOAD, password);
+    const server = await spawnStatefulDav({ root: ROOT, objects: { [ROOT + '/' + key]: encrypted } });
+    try {
+      const result = await fixture.host.invoke<{localPath: string; manifestChecksumVerified: boolean}>(
+        'cloud_sync_recover_object', { config: webdavConfig(server.endpoint, password), objectKey: key },
+      );
+      expect(result.manifestChecksumVerified).toBe(false);
+      expect(await readFile(result.localPath)).toEqual(PAYLOAD);
+    } finally {
+      await fixture.dispose();
+      await server.close();
+    }
+  });
+
+  it.each([
+    { name: 'active index', indexes: { 'manifest.json': manifest() }, code: 'USE_HISTORY' },
+    { name: 'active backup alias', indexes: { 'manifest.json.bak': manifest() }, code: 'USE_HISTORY' },
+    { name: 'plain object without proof', indexes: {}, code: 'UNVERIFIED_PLAINTEXT' },
+    { name: 'unrelated key', indexes: { 'manifests/other.tmp': manifest() }, code: 'UNVERIFIED_PLAINTEXT' },
+    { name: 'divergent aliases', indexes: { [stage]: manifest(), [stage+'b']: manifest('a'.repeat(64)) }, code: 'UNCONFIRMED' },
+    { name: 'mismatched digest', indexes: { [stage]: manifest('a'.repeat(64)) }, code: 'UNCONFIRMED' },
+    { name: 'invalid alias ID', indexes: { [stage]: manifest(undefined, '../manifest.json') }, code: 'UNCONFIRMED' },
+    { name: 'legacy corruption hidden by a backup', indexes: { 'manifest.json': '{', 'manifest.json.bak': empty }, code: 'UNCONFIRMED' },
+    { name: 'bad published index with stage', indexes: { 'manifests/prior.json': '{', [stage]: empty }, code: 'UNCONFIRMED' },
+  ])('rejects $name', async ({ indexes, code }) => {
+    const objects: Record<string, string | Uint8Array> = { [ROOT + '/' + objectKey]: PAYLOAD };
+    for (const [name, value] of Object.entries(indexes)) objects[ROOT + '/' + name] = value;
+    const server = await spawnStatefulDav({ root: ROOT, objects });
+    const fixture = await createCommandHost({ guard: guardSpy([]) });
+    try {
+      await expect(fixture.host.invoke('cloud_sync_recover_object', { config: webdavConfig(server.endpoint), objectKey }))
+        .rejects.toMatchObject({ details: { code: 'E_CLOUD_RECOVERY_' + code } });
+    } finally {
+      await fixture.dispose();
+      await server.close();
+    }
+  });
+
+  it.each(['prior-location', 'changed-generation', 'changed-root'])('rechecks account binding (%s)', async change => {
+    const server = await spawnStatefulDav({
+      root: ROOT, objects: { [ROOT + '/' + objectKey]: PAYLOAD, [ROOT + '/' + stage]: manifest() },
+    });
+    let generation = 1n;
+    let hydrated = false;
+    const fixture = await createCommandHost({
+      guard: guardSpy([]),
+      credentialGeneration: async () => generation,
+      hydrate: config => {
+        if (change === 'prior-location' || (hydrated && change === 'changed-root')) config.root = 'other';
+        if (hydrated && change === 'changed-generation') generation++;
+        hydrated = true;
+      },
+    });
+    try {
+      await expect(fixture.host.invoke('cloud_sync_recover_object', { config: webdavConfig(server.endpoint), objectKey }))
+        .rejects.toMatchObject({ details: { code: 'E_CLOUD_RECOVERY_UNCONFIRMED' } });
+      expect(fixture.hydrateCalls).toHaveLength(change === 'prior-location' ? 1 : 2);
     } finally {
       await fixture.dispose();
       await server.close();

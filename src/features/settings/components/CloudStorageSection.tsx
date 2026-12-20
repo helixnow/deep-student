@@ -1,13 +1,15 @@
 /**
  * 云存储配置面板（壳层组件）
  *
- * 支持 WebDAV；桌面端还支持 S3 兼容存储与实验性 FTP。Android 仅 WebDAV。
+ * 支持 WebDAV，按当前平台的能力显示 S3 兼容存储与实验性 FTP。
  * 逻辑与子视图已拆分为 `./cloud-sync/` 模块。
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { WarningCircle } from '@phosphor-icons/react';
+import { DsButton } from '@/components/ui/DsButton';
+import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { GroupTitle } from './settingsTabPrimitives';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -37,6 +39,7 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
 }) => {
   const { t, i18n } = useTranslation(['cloudStorage', 'common', 'data', 'sync']);
   const [pairingRevision, setPairingRevision] = useState(0);
+  const [discardDraftOpen, setDiscardDraftOpen] = useState(false);
   const [opProgress, setOpProgress] = useState<SyncOpProgress | null>(null);
   const onPairingApplied = () => {
     onConfigChanged?.();
@@ -62,7 +65,10 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
   );
 
   const handlePairingRunSync = useCallback(
-    async (direction: 'upload' | 'download' | 'bidirectional'): Promise<boolean> => {
+    async (
+      direction: 'initialize_empty' | 'download' | 'bidirectional',
+      confirmedTarget?: cloudApi.SafeCloudStorageConfig,
+    ): Promise<boolean> => {
       let acquiredSyncLock = false;
       let finalProgress: ReturnType<typeof createFailedSyncProgress> | null = null;
       try {
@@ -71,6 +77,10 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
           showGlobalNotification('warning', t('cloudStorage:errors.saveBeforeUpload'));
           return false;
         }
+        if ((direction === 'initialize_empty' || confirmedTarget) && (
+          !confirmedTarget || useGlobalSyncStore.getState().hasUnsavedCloudDraft ||
+          !cloudApi.matchesCloudDestination(resolved, confirmedTarget)
+        )) throw new Error(t('data:governance.initialize_target_changed'));
         if (!useGlobalSyncStore.getState().beginSync('cloud-pairing')) {
           showGlobalNotification(
             'warning',
@@ -79,7 +89,7 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
           return false;
         }
         acquiredSyncLock = true;
-        if (direction !== 'upload' && typeof DataGovernanceApi?.detectPruneGap === 'function') {
+        if (direction !== 'initialize_empty' && typeof DataGovernanceApi?.detectPruneGap === 'function') {
           const gap = await DataGovernanceApi.detectPruneGap(resolved);
           if (gap?.has_gap) {
             throw new Error(
@@ -93,7 +103,7 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
         }
         const strategy = useGlobalSyncStore?.getState?.()?.syncStrategy ?? 'keep_latest';
         const result = await DataGovernanceApi.runSyncWithProgress(direction, resolved, strategy);
-        if (!result.success) {
+        if (!result.success || result.error_message || (result.skipped_changes ?? 0) > 0 || (result.conflicts_detected ?? 0) > 0) {
           const rawErr =
             result.error_message || t('sync:messages.syncFailed', { defaultValue: '同步失败' });
           const localized = localizeCloudStorageError(rawErr, t, i18n?.language);
@@ -135,21 +145,32 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
 
   const backup = useCloudBackupRestore({
     t,
+    pairingRevision,
+    getConfigRevision: cfg.getConfigRevision,
+    historyState: cfg.historyState,
     hasSavedConfig: cfg.hasSavedConfig,
     configPhase: cfg.configPhase,
     connectionStatus: cfg.connectionStatus,
     encryptionPassword: cfg.encryptionPassword,
     encryptionPasswordConfigured: cfg.credentialStatus.encryptionPasswordConfigured,
+    credentialGeneration: cfg.credentialStatus.generation,
     syncStatus: cfg.syncStatus,
     versions: cfg.versions,
     latestIncrementalSyncAt,
     buildConfig: () => cfg.buildConfig(),
     localizeCloudError: cfg.localizeCloudError,
+    onAccessError: cfg.handleAccessError,
+    accessPaused: Boolean(cfg.accessIssue),
     refreshStatus: cfg.refreshStatus,
     opProgress,
     setOpProgress,
   });
 
+  const reloadConfig = () => {
+    setDiscardDraftOpen(false);
+    cfg.resetForm();
+    setPairingRevision(value => value + 1);
+  };
   const configValid = cfg.isConfigValid();
   const hasExistingRemoteDataset =
     Boolean(cfg.syncStatus && (cfg.syncStatus.cloudVersionCount > 0 || cfg.syncStatus.latestVersion))
@@ -216,6 +237,30 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
         </div>
       )}
 
+      {(cfg.accessIssue || cfg.needsCredentialReview) && (
+        <div
+          role="alert"
+          data-testid="cloud-access-issue"
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm"
+        >
+          <WarningCircle size={18} className="shrink-0 text-warning" aria-hidden />
+          <p className="min-w-0 flex-1 basis-56 leading-relaxed">
+            {cfg.accessIssue === 'interrupted'
+              ? t('cloudStorage:errors.publicationIncomplete')
+              : cfg.accessIssue === 'stale'
+                ? t('cloudStorage:messages.reloadRequired')
+                : t('cloudStorage:errors.credentialTargetChanged')}
+          </p>
+          {cfg.accessIssue && (
+            <DsButton
+              variant="outline" size="sm"
+              onClick={() => cfg.hasUserEdited ? setDiscardDraftOpen(true) : reloadConfig()}
+            >
+              {t('cloudStorage:actions.reloadConfig')}
+            </DsButton>
+          )}
+        </div>
+      )}
       <ProviderConfigTabs
         provider={cfg.provider}
         setProvider={cfg.setProvider}
@@ -239,6 +284,8 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
       />
 
       <EncryptionAndPhaseSection
+        accessIssue={cfg.accessIssue}
+        credentialState={cfg.accessIssue ? 'unavailable' : cfg.credentialState}
         credentialStatus={cfg.credentialStatus}
         encryptionPassword={cfg.encryptionPassword}
         setEncryptionPassword={cfg.setEncryptionPassword}
@@ -249,10 +296,11 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
         connectionStatus={cfg.connectionStatus}
         draftTestError={cfg.draftTestError}
         hasSavedConfig={cfg.hasSavedConfig}
+        sameAccount={cfg.sameAccount}
         testing={cfg.testing}
         saving={cfg.saving}
         configPhase={cfg.configPhase}
-        configValid={configValid}
+        configValid={configValid && cfg.credentialState !== 'checking'}
         disabledValidationReasons={cfg.disabledValidationReasons}
         onTestConnection={() => void cfg.testConnection()}
         onSaveConfig={() => void cfg.saveConfig()}
@@ -260,6 +308,8 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
       />
 
       <SyncStatusAndHistoryCard
+        credentialState={cfg.accessIssue ? 'unavailable' : cfg.credentialState}
+        historyErrorCode={cfg.historyErrorCode}
         syncStatus={cfg.syncStatus}
         effectiveDeviceLastSyncTime={backup.effectiveDeviceLastSyncTime}
         downloading={backup.downloading}
@@ -273,7 +323,11 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
         showHistory={backup.showHistory}
         setShowHistory={backup.setShowHistory}
         versions={cfg.versions}
+        historyState={cfg.historyState}
+        historyRoot={cfg.root}
+        retryHistory={() => void cfg.refreshStatus()}
         currentDeviceId={backup.currentDeviceId}
+        deletingVersionId={backup.deletingVersionId}
         confirmingDeleteVersionId={backup.confirmingDeleteVersionId}
         setConfirmingDeleteVersionId={backup.setConfirmingDeleteVersionId}
         setPendingDeleteVersionId={backup.setPendingDeleteVersionId}
@@ -281,53 +335,80 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
         handleDeleteVersion={backup.handleDeleteVersion}
       />
 
+      {backup.unremovedVersions.length > 0 && (
+        <p className="text-sm break-words text-foreground" role="alert">
+          {t('cloudStorage:messages.unremovedVersion', {
+            version: backup.unremovedVersions.join(i18n?.language?.startsWith('zh') ? '、' : ', '),
+          })}
+        </p>
+      )}
       <CloudRepoCheckCard
         syncStatus={cfg.syncStatus}
+        deleting={backup.deletingVersionId !== null}
         repoChecking={backup.repoChecking}
         uploading={backup.uploading}
         downloading={backup.downloading}
         connectionStatus={cfg.connectionStatus}
         repoCheckError={backup.repoCheckError}
         repoCheckReport={backup.repoCheckReport}
+        pendingRecovery={backup.pendingRecovery}
+        setPendingRecovery={backup.setPendingRecovery}
+        onRecover={backup.handleRecover}
         onRunRepoCheck={() => void backup.handleRepoCheck()}
       />
     </div>
   );
 
   const dialogs = (
-    <CloudConfirmDialogs
-      uploadConfirmOpen={backup.uploadConfirmOpen}
-      setUploadConfirmOpen={backup.setUploadConfirmOpen}
-      uploading={backup.uploading}
-      handleBackupAndUpload={backup.handleBackupAndUpload}
-      restoreConfirmOpen={backup.restoreConfirmOpen}
-      setRestoreConfirmOpen={backup.setRestoreConfirmOpen}
-      pendingRestoreVersionId={backup.pendingRestoreVersionId}
-      pendingRestoreVersion={pendingRestoreVersion}
-      handleRestore={backup.handleRestore}
-      clearConfirmOpen={cfg.clearConfirmOpen}
-      setClearConfirmOpen={cfg.setClearConfirmOpen}
-      clearConfig={cfg.clearConfig}
-      disableEncryptionConfirmOpen={cfg.disableEncryptionConfirmOpen}
-      setDisableEncryptionConfirmOpen={cfg.setDisableEncryptionConfirmOpen}
-      disableEncryption={cfg.disableEncryption}
-      deleteConfirmOpen={backup.deleteConfirmOpen}
-      setDeleteConfirmOpen={backup.setDeleteConfirmOpen}
-      handleDeleteVersion={backup.handleDeleteVersion}
-      showInsecureFtpWarning={cfg.showInsecureFtpWarning}
-      setShowInsecureFtpWarning={cfg.setShowInsecureFtpWarning}
-      handleConfirmInsecureFtpSave={cfg.handleConfirmInsecureFtpSave}
-      showInsecureWebdavWarning={cfg.showInsecureWebdavWarning}
-      setShowInsecureWebdavWarning={cfg.setShowInsecureWebdavWarning}
-      handleConfirmInsecureWebdavSave={cfg.handleConfirmInsecureWebdavSave}
-      showInsecureS3Warning={cfg.showInsecureS3Warning}
-      setShowInsecureS3Warning={cfg.setShowInsecureS3Warning}
-      handleConfirmInsecureS3Save={cfg.handleConfirmInsecureS3Save}
-      shortPasswordConfirm={cfg.shortPasswordConfirm}
-      setShortPasswordConfirm={cfg.setShortPasswordConfirm}
-      doSaveConfig={cfg.doSaveConfig}
-      doTestConnection={cfg.doTestConnection}
-    />
+    <>
+      <DsAlertDialog
+        open={discardDraftOpen}
+        onOpenChange={setDiscardDraftOpen}
+        title={t('cloudStorage:messages.discardDraftTitle')}
+        description={t('cloudStorage:messages.discardDraftDescription')}
+        confirmText={t('cloudStorage:actions.discardAndReload')}
+        cancelText={t('cloudStorage:actions.keepDraft')}
+        confirmVariant="warning"
+        onConfirm={reloadConfig}
+      />
+      <CloudConfirmDialogs
+        historyRoot={cfg.root}
+        pendingDeleteVersion={cfg.versions.find(item => item.id === backup.pendingDeleteVersionId)}
+        uploadConfirmOpen={backup.uploadConfirmOpen}
+        encryptedUpload={cfg.credentialStatus.encryptionPasswordConfigured || Boolean(cfg.encryptionPassword.trim())}
+        setUploadConfirmOpen={backup.setUploadConfirmOpen}
+        uploading={backup.uploading}
+        handleBackupAndUpload={backup.handleBackupAndUpload}
+        restoreConfirmOpen={backup.restoreConfirmOpen}
+        downloadAction={backup.downloadAction}
+        setRestoreConfirmOpen={backup.setRestoreConfirmOpen}
+        pendingRestoreVersionId={backup.pendingRestoreVersionId}
+        pendingRestoreVersion={pendingRestoreVersion}
+        handleRestore={backup.handleRestore}
+        clearConfirmOpen={cfg.clearConfirmOpen}
+        setClearConfirmOpen={cfg.setClearConfirmOpen}
+        clearConfig={cfg.clearConfig}
+        disableEncryptionConfirmOpen={cfg.disableEncryptionConfirmOpen}
+        setDisableEncryptionConfirmOpen={cfg.setDisableEncryptionConfirmOpen}
+        disableEncryption={cfg.disableEncryption}
+        deleteConfirmOpen={backup.deleteConfirmOpen}
+        setDeleteConfirmOpen={backup.setDeleteConfirmOpen}
+        handleDeleteVersion={backup.handleDeleteVersion}
+        showInsecureFtpWarning={cfg.showInsecureFtpWarning}
+        setShowInsecureFtpWarning={cfg.setShowInsecureFtpWarning}
+        handleConfirmInsecureFtpSave={cfg.handleConfirmInsecureFtpSave}
+        showInsecureWebdavWarning={cfg.showInsecureWebdavWarning}
+        setShowInsecureWebdavWarning={cfg.setShowInsecureWebdavWarning}
+        handleConfirmInsecureWebdavSave={cfg.handleConfirmInsecureWebdavSave}
+        showInsecureS3Warning={cfg.showInsecureS3Warning}
+        setShowInsecureS3Warning={cfg.setShowInsecureS3Warning}
+        handleConfirmInsecureS3Save={cfg.handleConfirmInsecureS3Save}
+        shortPasswordConfirm={cfg.shortPasswordConfirm}
+        setShortPasswordConfirm={cfg.setShortPasswordConfirm}
+        doSaveConfig={cfg.doSaveConfig}
+        doTestConnection={cfg.doTestConnection}
+      />
+    </>
   );
 
   if (isDialog) {

@@ -18,11 +18,12 @@ import { Input } from '@/components/ui/shad/Input';
 import { TouchTarget } from '@/components/ui/TouchTarget';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
-import { dstu, type DstuNode } from '@/dstu';
+import { dstu, folderApi, type DstuNode } from '@/dstu';
+import { isInternalMemoryVfsNode } from '../../../contracts/memory-vfs';
 import { cn } from '@/lib/utils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
-/** 列表条数上限：选择器只服务「找到要积累的那篇」，不做全量分页 */
+/** 可选笔记上限，记忆和系统目录不占名额。 */
 export const APPEND_NOTE_LIST_LIMIT = 50;
 /** 搜索防抖 */
 const SEARCH_DEBOUNCE_MS = 200;
@@ -41,7 +42,7 @@ export interface AppendToNotePickerProps {
   onBack: () => void;
   /** 关闭整个流程 */
   onCancel: () => void;
-  onConfirm: (note: AppendTargetNote) => void;
+  onConfirm: (note: AppendTargetNote) => void | Promise<boolean | undefined>;
   /** 是否正在保存追加，防止重复提交 */
   isSaving?: boolean;
 }
@@ -72,35 +73,68 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
   const load = useCallback(async (search: string) => {
     const seq = ++requestSeqRef.current;
     setIsLoading(true);
+    setSelectedId(null);
+    setNotes([]);
     setError(null);
     const keyword = search.trim();
-    const result = await dstu.list('/', {
+    const readPage = (offset: number) => dstu.list('/', {
       typeFilter: 'note',
       search: keyword || undefined,
       limit: APPEND_NOTE_LIST_LIMIT,
+      offset,
       sortBy: 'updatedAt',
       sortOrder: 'desc',
     });
+    const result = await readPage(0);
     // 只认最后一次请求，丢弃慢返回的旧关键词结果
     if (seq !== requestSeqRef.current) return;
     if (result.ok) {
       // 记忆笔记（AI 长期记忆）与内部目录不作为追加目标：学习内容追加进去会污染记忆
-      const memoryRoot = await import('@/api/memoryApi')
-        .then(({ getMemoryConfig }) => getMemoryConfig())
-        .then((config) => config.memoryRootFolderTitle?.trim() || null)
-        .catch(() => null);
+      // null 表示未配置，undefined 表示无法确认。只比较完整前缀，允许其他目录下的同名文件夹。
+      const memoryPath = await import('@/api/memoryApi')
+        .then(async ({ getMemoryConfig }) => {
+          const config = await getMemoryConfig();
+          const rootId = config.memoryRootFolderId;
+          if (rootId === null) return null;
+          if (!rootId || !config.memoryRootFolderTitle?.trim()) return undefined;
+          const crumbs = await folderApi.getBreadcrumbs(rootId);
+          if (!crumbs.ok || crumbs.value.at(-1)?.id !== rootId) return undefined;
+          return crumbs.value.map(({ name }) => name.trim());
+        })
+        .catch(() => undefined);
       if (seq !== requestSeqRef.current) return;
-      setNotes(result.value.filter((node) => {
-        if (node.type !== 'note') return false;
-        const top = (node.path ?? '').split('/')[0]?.trim();
-        return top !== '__system__' && !(memoryRoot && top === memoryRoot && node.path.includes('/'));
-      }));
+      if (memoryPath === undefined) {
+        setError(t('chatV2:selectionToolbar.appendToNoteConfigError', '无法读取记忆目录配置，暂时无法确认哪些笔记可以追加。'));
+      } else {
+        const eligible = new Map<string, DstuNode>();
+        let offset = 0;
+        let page = result.value;
+        for (;;) {
+          for (const node of page) {
+            if (node.type !== 'note' || isInternalMemoryVfsNode(node)) continue;
+            const folders = (node.path ?? '').split('/').filter(Boolean).slice(0, -1);
+            if (memoryPath?.every((name, i) => folders[i]?.trim() === name)) continue;
+            eligible.set(node.id, node);
+            if (eligible.size === APPEND_NOTE_LIST_LIMIT) break;
+          }
+          if (eligible.size === APPEND_NOTE_LIST_LIMIT || page.length < APPEND_NOTE_LIST_LIMIT) break;
+          offset += page.length;
+          const next = await readPage(offset);
+          if (seq !== requestSeqRef.current) return;
+          if (!next.ok) {
+            setError(next.error.toUserMessage());
+            setIsLoading(false);
+            return;
+          }
+          page = next.value;
+        }
+        setNotes([...eligible.values()]);
+      }
     } else {
-      setNotes([]);
       setError(result.error.toUserMessage());
     }
     setIsLoading(false);
-  }, []);
+  }, [t]);
 
   // 打开时重置；关键词变化防抖后重新查询（首次打开立即查）
   const openedRef = useRef(false);
@@ -113,7 +147,6 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
     const first = !openedRef.current;
     openedRef.current = true;
     if (first) {
-      setSelectedId(null);
       void load(query);
       return;
     }
@@ -130,12 +163,14 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
     }, BACK_PRIORITY.overlay);
   }, [open, inline, onBack]);
 
-  const selected = notes.find((note) => note.id === selectedId) ?? null;
+  const selected = isLoading ? null : notes.find((note) => note.id === selectedId) ?? null;
 
-  const handleConfirm = useCallback(() => {
-    if (!selected || isSaving) return;
-    onConfirm({ id: selected.id, name: selected.name });
-  }, [isSaving, selected, onConfirm]);
+  const handleConfirm = async (note = selected) => {
+    if (!note || isSaving || isLoading || !notes.includes(note)) return;
+    const seq = requestSeqRef.current;
+    const saved = await onConfirm({ id: note.id, name: note.name });
+    if (saved === false && seq === requestSeqRef.current) void load(query);
+  };
 
   const formatDate = (ms: number) => {
     if (!Number.isFinite(ms) || ms <= 0) return '';
@@ -151,7 +186,16 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
       <Input
         type="search"
         value={query}
-        onChange={(e) => setQuery(e.target.value)}
+        onChange={(e) => {
+          if (e.target.value === query) return;
+          // Invalidate the selection and in-flight request before debounce.
+          requestSeqRef.current++;
+          setNotes([]);
+          setSelectedId(null);
+          setIsLoading(true);
+          setError(null);
+          setQuery(e.target.value);
+        }}
         placeholder={t('chatV2:selectionToolbar.appendToNoteSearchPlaceholder', '搜索笔记标题或内容')}
         aria-label={t('chatV2:selectionToolbar.appendToNoteSearchPlaceholder', '搜索笔记标题或内容')}
         autoFocus={!inline}
@@ -162,7 +206,8 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
           }
         }}
       />
-      {!query.trim() && (
+      {selected && <p className="truncate px-1 pt-2 text-xs" role="status" title={selected.name}>{selected.name}</p>}
+      {!selected && !query.trim() && (
         <div className="px-1 pt-2 text-xs text-muted-foreground">
           {t('chatV2:selectionToolbar.appendToNoteRecent', '最近编辑')}
         </div>
@@ -170,17 +215,21 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
     </div>
   );
 
-  const listBody = isLoading && notes.length === 0 ? (
-    <div className="flex items-center justify-center h-32 px-5">
-      <CircleNotch size={20} className="animate-spin text-muted-foreground" />
+  const listBody = isLoading ? (
+    <div className="flex items-center justify-center h-32 px-5" role="status" aria-busy="true">
+      <CircleNotch size={20} className="motion-safe:animate-spin text-muted-foreground" aria-hidden="true" />
+      <span className="sr-only">{t('common:loading')}</span>
     </div>
   ) : error ? (
-    <div className="flex items-center justify-center h-32 px-5 text-sm text-destructive text-center">
-      {error}
+    <div className="flex flex-col items-center justify-center gap-2 min-h-32 px-5 text-sm text-center">
+      <p role="alert" className="text-destructive">{error}</p>
+      <DsButton variant="outline" size="sm" onClick={() => void load(query)}>{t('common:retry')}</DsButton>
     </div>
   ) : notes.length === 0 ? (
-    <div className="flex items-center justify-center h-32 px-5 text-sm text-muted-foreground text-center">
-      {t('chatV2:selectionToolbar.appendToNoteEmpty', '没有找到笔记')}
+    <div role="status" className="flex items-center justify-center min-h-12 break-words px-5 text-sm text-muted-foreground text-center [overflow-wrap:anywhere]">
+      {query.trim()
+        ? t('chatV2:selectionToolbar.appendToNoteNoMatch', { query: query.trim() })
+        : t('chatV2:selectionToolbar.appendToNoteEmpty', '没有找到笔记')}
     </div>
   ) : (
     <div
@@ -208,12 +257,12 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
                 !isSelected && 'hover:bg-[var(--interactive-hover)]',
               )}
               onClick={() => setSelectedId(note.id)}
-              onDoubleClick={() => { if (!isSaving) onConfirm({ id: note.id, name: note.name }); }}
+              onDoubleClick={() => handleConfirm(note)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   if (isSelected) {
-                    if (!isSaving) onConfirm({ id: note.id, name: note.name });
+                    handleConfirm(note);
                   } else {
                     setSelectedId(note.id);
                   }
@@ -294,7 +343,7 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
           <DsButton variant="ghost" size="sm" onClick={onCancel} disabled={isSaving} className="px-4">
             {t('common:cancel')}
           </DsButton>
-          <DsButton variant="primary" size="sm" onClick={handleConfirm} disabled={!selected || isSaving} className="px-4">
+          <DsButton variant="primary" size="sm" onClick={() => handleConfirm()} disabled={!selected || isSaving} className="px-4">
             {confirmLabel}
           </DsButton>
         </div>
@@ -329,7 +378,7 @@ export const AppendToNotePicker: React.FC<AppendToNotePickerProps> = ({
           <DsButton variant="ghost" size="sm" onClick={onCancel} disabled={isSaving}>
             {t('common:cancel')}
           </DsButton>
-          <DsButton variant="primary" size="sm" onClick={handleConfirm} disabled={!selected || isSaving}>
+          <DsButton variant="primary" size="sm" onClick={() => handleConfirm()} disabled={!selected || isSaving}>
             {confirmLabel}
           </DsButton>
         </DsDialogFooter>

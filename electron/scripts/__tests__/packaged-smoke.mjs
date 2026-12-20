@@ -248,6 +248,12 @@ async function configureFakeModel(page, baseUrl) {
   });
   const assignments = await invoke(page, 'get_model_assignments');
   await invoke(page, 'save_model_assignments', { assignments: { ...assignments, model2_config_id: 'smoke-model' } });
+  // Chat may already be mounted on first run. Publish the same updates as Settings.
+  const detail = { vendors: await invoke(page, 'get_vendor_configs'), modelProfiles: await invoke(page, 'get_model_profiles') };
+  await page.evaluate((data) => {
+    window.dispatchEvent(new CustomEvent('api_configurations_changed', { detail: data }));
+    window.dispatchEvent(new CustomEvent('model_assignments_changed'));
+  }, detail);
 }
 
 async function main() {
@@ -325,9 +331,14 @@ async function main() {
 
     // 4. LLM：经 UI 发送一条消息，假 LLM 流式回复完整渲染。
     await configureFakeModel(page, llm.baseUrl);
-    await page.getByTestId('wb-dock-item-chat').click({ timeout: 15_000 });
-    const input = page.getByTestId('input-bar-v2-textarea').first();
+    const input = page.locator('[data-wb-window][data-focused="true"]').getByTestId('input-bar-v2-textarea');
+    if (!(await input.isVisible())) {
+      const hotzone = page.getByTestId('wb-dock-hotzone');
+      if (await hotzone.isVisible()) await hotzone.hover();
+      await page.getByTestId('wb-dock-item-chat').click({ timeout: 15_000 });
+    }
     await input.waitFor({ state: 'visible', timeout: 30_000 });
+    await page.getByTestId('chat-missing-api-key-banner').waitFor({ state: 'hidden' });
     await input.fill('你好，打包冒烟');
     await page.getByTestId('btn-send').first().click();
     await page.getByText(REPLY_TEXT).first().waitFor({ state: 'visible', timeout: 60_000 });

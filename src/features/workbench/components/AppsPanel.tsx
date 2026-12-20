@@ -20,6 +20,7 @@ import {
   MagnifyingGlass,
   X,
 } from '@phosphor-icons/react';
+import { renderHighlightedText } from '@/shared/renderHighlightedText';
 import { DsButton } from '@/components/ui/DsButton';
 import { useImeSafeControlledValue } from '@/components/ui/shad/useImeSafeControlledValue';
 import { cn } from '../../../lib/utils';
@@ -27,9 +28,8 @@ import { appRegistry } from '../core/appRegistry';
 import { useWindowStore } from '../core/windowStore';
 import { workbenchBus } from '../core/workbenchBus';
 import type { AppDefinition } from '../core/types';
-import { useCommandPaletteSafe } from '@/command-palette/CommandPaletteProvider';
-import { formatShortcut } from '@/command-palette/registry/shortcutUtils';
-import type { Command } from '@/command-palette/registry/types';
+import { formatShortcut, shortcutManager, useCommandPaletteSafe, type Command } from '@/command-palette';
+import { SearchFeedback } from '@/components/SearchFeedback';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import {
   CONTENT_SEARCH_MIN_CHARS,
@@ -180,7 +180,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
 
   const [query, setQuery] = useState('');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -277,10 +277,10 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
         closeAppsPanel();
         openDstuInWorkbench(node);
       },
-      openChat: (sessionId) => {
+      openChat: (sessionId, target) => {
         skipFocusReturnRef.current = true;
         closeAppsPanel();
-        openChatInWorkbench(sessionId);
+        openChatInWorkbench(sessionId, target);
       },
       untitledSessionTitle: t('workbench:appsPanel.untitledChat', '未命名会话'),
     }),
@@ -288,12 +288,12 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   );
 
   const dstuProvider = useMemo(() => createDstuProvider(host), [host]);
-  const chatProvider = useMemo(() => createChatProvider(host), [host]);
+  const chatProvider = useMemo(() => createChatProvider(host, 'messages'), [host]);
 
   const dstuState = useAbortableDebouncedQuery(
     query,
     open && searching,
-    (q, signal) => dstuProvider.search(q, signal),
+    dstuProvider.search,
     {
       debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
       minChars: CONTENT_SEARCH_MIN_CHARS,
@@ -304,7 +304,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   const chatState = useAbortableDebouncedQuery(
     query,
     open && searching,
-    (q, signal) => chatProvider.search(q, signal),
+    chatProvider.search,
     {
       debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
       minChars: chatProvider.minChars,
@@ -349,7 +349,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
         title: command.name,
         subtitle: command.description,
         score: 0.95,
-        shortcut: command.shortcut,
+        shortcut: shortcutManager.getShortcut(command.id),
         open: () => {
           void host.openCommand(command.id);
         },
@@ -377,14 +377,9 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
     ];
   }, [appItems, itemsByKind, searching]);
 
+  // 分组异步到达时，选择跟随条目，避免同一索引变成另一条命令。
+  const activeIndex = Math.max(0, items.findIndex((item) => item.id === selectedId));
   const loading = dstuState.loading || chatState.loading;
-  const loadingByKind = {
-    app: false,
-    command: false,
-    dstu: dstuState.loading,
-    chat: chatState.loading,
-  };
-
   // 开合：退场动画 + 重置搜索
   useEffect(() => {
     if (open) {
@@ -394,7 +389,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
       }
       setRendered(true);
       setQuery('');
-      setActiveIndex(0);
+      setSelectedId(null);
       return undefined;
     }
     if (!rendered) return undefined;
@@ -402,7 +397,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
       exitTimerRef.current = null;
       setRendered(false);
       setQuery('');
-      setActiveIndex(0);
+      setSelectedId(null);
     }, APPS_PANEL_EXIT_MS);
     return () => {
       if (exitTimerRef.current) {
@@ -481,7 +476,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
       if (e.shiftKey) {
         if (!inside || active === first) {
           e.preventDefault();
-          last.focus({ preventScroll: true });
+          last.focus();
         }
       } else if (!inside || active === last) {
         e.preventDefault();
@@ -521,30 +516,31 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   }, [open]);
 
   useEffect(() => {
-    setActiveIndex((i) => {
-      if (items.length === 0) return 0;
-      return Math.min(i, items.length - 1);
-    });
-  }, [items]);
-
-  useEffect(() => {
     if (!open || !rendered || !isKeyboardNavRef.current) return;
-    isKeyboardNavRef.current = false;
     const el = listRef.current?.querySelector<HTMLElement>(
       `[data-wb-apps-index="${activeIndex}"]`,
     );
+    // 搜索框用 aria-activedescendant 导航；Tab 进入按钮后，Enter 会触发实际焦点。
+    if (document.activeElement !== searchRef.current) el?.focus({ preventScroll: true });
     el?.scrollIntoView({ block: 'nearest' });
-  }, [activeIndex, open, rendered, viewMode, items]);
+  }, [activeIndex, open, rendered, viewMode, selectedId]);
 
   useEffect(() => {
+    isKeyboardNavRef.current = false;
     if (listRef.current) {
       listRef.current.scrollTop = 0;
     }
-  }, [query, viewMode]);
+  }, [query]);
+
+  const switchView = (mode: ViewMode) => {
+    // 网格与列表的行高不同，切换后把原选项带回视区。
+    isKeyboardNavRef.current = true;
+    setViewMode(mode);
+  };
 
   const handleClearSearch = useCallback(() => {
     setQuery('');
-    setActiveIndex(0);
+    setSelectedId(null);
     searchRef.current?.focus({ preventScroll: true });
   }, []);
 
@@ -552,7 +548,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
     value: query,
     onChange: (e) => {
       setQuery(e.target.value);
-      setActiveIndex(0);
+      setSelectedId(null);
     },
   });
 
@@ -590,57 +586,29 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
     const targetIsSearch = e.target === searchRef.current;
     const gridNav = !searching && viewMode === 'grid';
 
-    if (e.key === 'ArrowDown') {
+    const targetIsResult = (e.target as HTMLElement).closest('[data-wb-apps-index]');
+    // 视图切换、清除等按钮只响应自己的键盘操作。
+    if (!targetIsSearch && !targetIsResult && e.target !== e.currentTarget) return;
+    const moveTo = (index: number) => {
       e.preventDefault();
+      const next = wrapIndex(index, items.length);
       isKeyboardNavRef.current = true;
-      if (gridNav) {
-        const cols = getGridColumnCount(listRef.current?.querySelector('.wb-apps-grid') ?? null);
-        setActiveIndex((i) => wrapIndex(i + cols, items.length));
-      } else {
-        setActiveIndex((i) => wrapIndex(i + 1, items.length));
+      setSelectedId(items[next].id);
+      if (targetIsResult) {
+        document.getElementById(itemOptionId(items[next]))?.focus({ preventScroll: true });
       }
+    };
+
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      const step = gridNav ? getGridColumnCount(listRef.current?.querySelector('.wb-apps-grid') ?? null) : 1;
+      moveTo(activeIndex + (e.key === 'ArrowDown' ? step : -step));
       return;
     }
-    if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      isKeyboardNavRef.current = true;
-      if (gridNav) {
-        const cols = getGridColumnCount(listRef.current?.querySelector('.wb-apps-grid') ?? null);
-        setActiveIndex((i) => wrapIndex(i - cols, items.length));
-      } else {
-        setActiveIndex((i) => wrapIndex(i - 1, items.length));
-      }
-      return;
-    }
-    if (e.key === 'ArrowRight') {
-      if (targetIsSearch) return;
-      if (!gridNav) return;
-      e.preventDefault();
-      isKeyboardNavRef.current = true;
-      setActiveIndex((i) => wrapIndex(i + 1, items.length));
-      return;
-    }
-    if (e.key === 'ArrowLeft') {
-      if (targetIsSearch) return;
-      if (!gridNav) return;
-      e.preventDefault();
-      isKeyboardNavRef.current = true;
-      setActiveIndex((i) => wrapIndex(i - 1, items.length));
-      return;
-    }
-    if (e.key === 'Home') {
-      if (targetIsSearch) return;
-      e.preventDefault();
-      isKeyboardNavRef.current = true;
-      setActiveIndex(0);
-      return;
-    }
-    if (e.key === 'End') {
-      if (targetIsSearch) return;
-      e.preventDefault();
-      isKeyboardNavRef.current = true;
-      setActiveIndex(items.length - 1);
-      return;
+    if (!targetIsSearch) {
+      if (gridNav && e.key === 'ArrowRight') return moveTo(activeIndex + 1);
+      if (gridNav && e.key === 'ArrowLeft') return moveTo(activeIndex - 1);
+      if (e.key === 'Home') return moveTo(0);
+      if (e.key === 'End') return moveTo(items.length - 1);
     }
     if (e.key === 'Enter') {
       const target = e.target as HTMLElement | null;
@@ -700,7 +668,13 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
           data-wb-apps-kind={item.kind}
           aria-selected={active}
           onClick={() => activateItem(item)}
-          onMouseEnter={() => setActiveIndex(index)}
+          onFocus={() => setSelectedId(item.id)}
+          onMouseMove={() => {
+            // 键盘焦点在结果行时，滚动产生的指针事件不能改选；点击仍直接打开该行。
+            if (active || document.activeElement?.hasAttribute('data-wb-apps-index')) return;
+            isKeyboardNavRef.current = false;
+            setSelectedId(item.id);
+          }}
         >
           <span className="wb-apps-item-icon" aria-hidden>
             {item.kind === 'app' && typeId && hasWorkbenchAppIcon(typeId) ? (
@@ -717,7 +691,9 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
             <span className="wb-apps-command-text">
               <span className="wb-apps-item-name">{item.title}</span>
               {item.subtitle && (
-                <span className="wb-apps-command-desc">{item.subtitle}</span>
+                <span className="wb-apps-command-desc">
+                  {item.kind === 'chat' ? renderHighlightedText(item.subtitle, query) : item.subtitle}
+                </span>
               )}
             </span>
           )}
@@ -737,7 +713,9 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
     return { kind, sectionItems, start };
   });
 
-  const showEmpty = searching && items.length === 0 && !loading;
+  const failures = [...dstuState.failures, ...chatState.failures];
+  const shortQuery = searching && query.trim().length < CONTENT_SEARCH_MIN_CHARS;
+  const showEmpty = searching && items.length === 0 && !loading && !failures.length && !shortQuery;
   const showContentLoading = searching && contentSearchReady && loading && items.length === 0;
 
   return (
@@ -758,6 +736,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
       <div
         ref={dialogRef}
         className="wb-glass wb-glass-highlight wb-glass-lens wb-glass-rim wb-apps-panel"
+        data-command-palette
         role="dialog"
         aria-modal="true"
         aria-label={t('workbench:appsPanel.title')}
@@ -800,7 +779,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
                 aria-pressed={viewMode === 'grid'}
                 aria-label={t('workbench:appsPanel.gridView')}
                 data-testid="wb-apps-view-grid"
-                onClick={() => setViewMode('grid')}
+                onClick={() => switchView('grid')}
               >
                 <GridFour size={15} weight="bold" />
               </button>
@@ -810,7 +789,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
                 aria-pressed={viewMode === 'list'}
                 aria-label={t('workbench:appsPanel.listView')}
                 data-testid="wb-apps-view-list"
-                onClick={() => setViewMode('list')}
+                onClick={() => switchView('list')}
               >
                 <List size={15} weight="bold" />
               </button>
@@ -827,6 +806,16 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
           trackOffsetBottom={12}
           trackOffsetRight={4}
         >
+          <SearchFeedback
+            shortQuery={shortQuery}
+            failures={failures}
+            loading={loading}
+            onRetry={() => {
+              searchRef.current?.focus();
+              if (dstuState.failures.length) dstuState.retry();
+              if (chatState.failures.length) chatState.retry();
+            }}
+          />
           {showContentLoading ? (
             <div className="wb-apps-loading" data-testid="wb-apps-loading" role="status">
               {t('workbench:appsPanel.searching')}
@@ -883,29 +872,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
               aria-label={t('workbench:appsPanel.title')}
             >
               {sectionBlocks.map(({ kind, sectionItems, start }) => {
-                if (sectionItems.length === 0) {
-                  if (
-                    (kind === 'dstu' || kind === 'chat') &&
-                    contentSearchReady &&
-                    loadingByKind[kind]
-                  ) {
-                    return (
-                      <React.Fragment key={kind}>
-                        <div className="wb-apps-section" role="presentation">
-                          {sectionLabel(kind)}
-                        </div>
-                        <div
-                          className="wb-apps-section-loading"
-                          data-testid={`wb-apps-loading-${kind}`}
-                          role="status"
-                        >
-                          {t('workbench:appsPanel.searching')}
-                        </div>
-                      </React.Fragment>
-                    );
-                  }
-                  return null;
-                }
+                if (sectionItems.length === 0) return null;
                 return (
                   <React.Fragment key={kind}>
                     <div className="wb-apps-section" role="presentation">

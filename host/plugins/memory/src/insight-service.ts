@@ -106,12 +106,16 @@ export function renderInsightRevisionContent(revision: {
   return out;
 }
 
+type RefreshProjection = (id: string, card: InsightCard | null, refreshJobId: string | null) => void;
+
 export class InsightService {
   private readonly db: InsightDatabase;
   private readonly resources: MemoryResourceWriter;
-  constructor(db: InsightDatabase, resources: MemoryResourceWriter) {
+  private readonly refreshProjection?: RefreshProjection;
+  constructor(db: InsightDatabase, resources: MemoryResourceWriter, refreshProjection?: RefreshProjection) {
     this.db = db;
     this.resources = resources;
+    this.refreshProjection = refreshProjection;
   }
 
   /** Rust `validate_draft`. */
@@ -224,7 +228,7 @@ export class InsightService {
 
   /** Rust `correct`: a new revision plus the corrected event (derived review payload). */
   correct(insightId: string, input: InsightCorrectInput): InsightCard {
-    this.db.transaction(tx => {
+    const refreshJobId = this.db.transaction(tx => {
       if (getInsightCard(tx, insightId) === null) {
         fail('NotFound', `灵感卡不存在: ${insightId}`);
       }
@@ -240,11 +244,13 @@ export class InsightService {
         payloadJson: derived.length === 0 ? null
           : JSON.stringify({ derived_principles: derived }),
       });
-      enqueueWithConn(tx, 'srs_projection', `srs:${insightId}`,
-        JSON.stringify({ insight_id: insightId }));
+      return enqueueWithConn(tx, 'srs_projection', `srs:${insightId}`,
+        JSON.stringify({ insight_id: insightId, refresh_only: true }));
     });
     const card = getInsightCard(this.db, insightId);
     if (card === null) fail('NotFound', '灵感卡不存在');
+    // Never drain a pre-existing initial confirmation or another worker's lease.
+    if (refreshJobId) this.refreshProjection?.(insightId, card, refreshJobId);
     return card;
   }
 
@@ -285,9 +291,16 @@ export class InsightService {
     }
   }
 
-  /** Rust `delete`: tombstone only (history stays physically intact). */
+  /** Hide the generated SRS card through the durable queue. Keep its history. */
   delete(insightId: string): void {
-    this.db.transaction(tx => { softDeleteInsightCard(tx, insightId); });
+    const deleted = this.db.transaction(tx => {
+      if (getInsightCard(tx, insightId) === null) return false;
+      softDeleteInsightCard(tx, insightId);
+      enqueueWithConn(tx, 'srs_projection', `srs:${insightId}`,
+        JSON.stringify({ insight_id: insightId, refresh_only: true }));
+      return true;
+    });
+    if (deleted) this.refreshProjection?.(insightId, null, null);
   }
 
   /** Rust `record_feedback`: three-ledger columns stay separate. */

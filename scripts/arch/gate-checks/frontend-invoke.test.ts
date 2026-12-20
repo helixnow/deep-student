@@ -137,11 +137,16 @@ invoke('mobile_save_document', bytes, { headers: { 'x-file-name': 'export.pdf' }
 invoke('mobile_save_document', { path: stagedPath, fileName: 'export.srt' });
 invoke('mobile_save_document', { path: stagedPath, filename: 'export.srt' });
 invoke('plugin:notification|notify', { title, body, target });
+invoke('plugin:notification|open_settings');
+invoke('plugin:notification|dismiss_todo', { target });
+invoke('plugin:notification|dismiss_todo', {});
+invoke('review_plan_get_calendar_data', { startDate, endDate, examId, timezone });
 invoke('mobile_set_pomodoro_alarm', { title, body });`;
     const sites = scanFile('src/android.ts', text);
     expect(rules(judge(sites, loadCommandContracts(repo)))).toEqual([
       ['unknown-arg', 'mobile_save_document', 'filename'],
       ['missing-required', 'mobile_save_document', 'fileName'],
+      ['missing-required', 'plugin:notification|dismiss_todo', 'target'],
       ['missing-required', 'mobile_set_pomodoro_alarm', 'deadline'],
     ]);
   });

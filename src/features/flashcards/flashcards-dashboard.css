@@ -526,23 +526,38 @@ span.wb-fcx-deck-toggle {
   gap: 6px;
 }
 
+.wb-fcx-heat-body {
+  --day-size: 10px;
+  --day-gap: 3px;
+  --month-row: 18px;
+
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: start;
+  gap: 6px;
+}
+
+@media (pointer: coarse) {
+  .wb-fcx-heat-body { --day-size: 24px; }
+}
+
 .wb-fcx-heatmap {
   padding-bottom: 4px;
 }
 
 .wb-fcx-heatmap-inner {
-  display: inline-flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: max-content;
+  width: max-content;
+  padding-right: 16px;
 }
 
-.wb-fcx-heat-months {
+.wb-fcx-heat-months,
+.wb-fcx-heat-grid {
   display: grid;
-  grid-template-columns: repeat(53, 13px);
-  height: 14px;
-  margin-left: 24px;
+  grid-template-columns: repeat(53, var(--day-size));
+  gap: var(--day-gap);
 }
+
+.wb-fcx-heat-months { height: var(--month-row); }
 
 .wb-fcx-heat-month {
   grid-row: 1;
@@ -553,19 +568,15 @@ span.wb-fcx-deck-toggle {
   color: hsl(var(--muted-foreground));
 }
 
-.wb-fcx-heat-body {
-  display: flex;
-  align-items: flex-start;
-  gap: 4px;
+.wb-fcx-heat-weekdays,
+.wb-fcx-heat-week {
+  display: grid;
+  grid-template-rows: repeat(7, var(--day-size));
+  gap: var(--day-gap);
+  align-items: center;
 }
 
-.wb-fcx-heat-weekdays {
-  display: grid;
-  grid-template-rows: repeat(7, 10px);
-  gap: 3px;
-  width: 20px;
-  flex-shrink: 0;
-}
+.wb-fcx-heat-weekdays { padding-top: var(--month-row); }
 
 .wb-fcx-heat-weekday {
   font-size: 11px;
@@ -574,22 +585,21 @@ span.wb-fcx-deck-toggle {
   white-space: nowrap;
 }
 
-.wb-fcx-heat-grid {
-  display: flex;
-  gap: 3px;
-}
-
-.wb-fcx-heat-week {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.wb-fcx-heat-cell {
-  width: 10px;
-  height: 10px;
+.wb-fcx-heat-cell[data-level],
+.wb-fcx-heat-cell[data-future] {
+  width: var(--day-size, 10px);
+  height: var(--day-size, 10px);
+  min-height: 0;
+  padding: 0;
+  border: 0;
   border-radius: 2.5px;
   background: color-mix(in hsl, hsl(var(--muted)) 58%, transparent 42%);
+}
+
+.wb-fcx-heat-cell:is(:focus-visible, [aria-pressed="true"]) {
+  outline: 2px solid hsl(var(--foreground));
+  outline-offset: -1px;
+  box-shadow: none;
 }
 
 .wb-fcx-heat-cell[data-level='1'] { background: hsl(var(--wb-fcx-heat) / 30%); }
@@ -911,12 +921,6 @@ span.wb-fcx-deck-toggle {
   stroke: hsl(var(--foreground) / 50%);
   stroke-width: 1.25;
   stroke-dasharray: 4 4;
-}
-
-.wb-fcx-memory-target-label {
-  fill: hsl(var(--foreground) / 72%);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
 }
 
 .wb-fcx-memory-path {

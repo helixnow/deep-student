@@ -7,7 +7,7 @@
  * 前端「保留本地」对 cloud-only 组放开。本文件锁定新行为：
  *
  * 1. cloud-only 组必须正常渲染（local 侧显示"无"+ 人话说明这是云端单侧冲突，
- *    cloud 侧显示 null payload），不得因缺失 local 快照而崩溃或整组消失；
+ *    cloud 侧将 null 标记显示为「已删除」），不得因缺失 local 快照而崩溃或整组消失；
  * 2. 「采用云端」按钮可用，点击后以正确的 expectedConflictIds（仅 cloud 行 id）
  *    调用 resolve API；
  * 3. 「保留本地」按钮对 cloud-only 组**可点**（语义 = 驳回云端败方 DELETE/覆盖、
@@ -37,6 +37,7 @@ const mockUnifiedConfirm = vi.hoisted(() => vi.fn(() => true));
 vi.mock('@/api/dataGovernance', () => ({
   listRecordConflicts: mockListRecordConflicts,
   countRecordConflicts: mockCountRecordConflicts,
+  listSyncSnapshotBatches: vi.fn(async () => []),
   resolveRecordConflict: mockResolveRecordConflict,
   purgeResolvedConflicts: mockPurgeResolvedConflicts,
 }));
@@ -113,7 +114,7 @@ beforeEach(() => {
 // ============================================================================
 
 describe('cloud-only DELETE 冲突组渲染', () => {
-  it('渲染冲突组：local 侧显示占位"无"+ 云端单侧冲突说明，cloud 侧显示 null payload', async () => {
+  it('渲染冲突组：本地无快照且有单侧冲突说明，云端明确标记已删除', async () => {
     render(<RecordConflictsPanel />);
 
     await waitFor(() => {
@@ -123,8 +124,9 @@ describe('cloud-only DELETE 冲突组渲染', () => {
     expect(screen.getByText('data:governance.none')).toBeInTheDocument();
     // 人话空状态：说明这是云端单侧冲突、保留本地 = 驳回云端变更
     expect(screen.getByText('data:governance.conflict_cloud_only_hint')).toBeInTheDocument();
-    // cloud 侧 data_json='null' 原样可见（tryFormatJson('null') === 'null'）
-    expect(screen.getByText('null')).toBeInTheDocument();
+    // 同一组里，缺少本地快照与云端明确删除是两种不同状态。
+    expect(screen.getByText('data:governance.conflict_deleted')).toBeVisible();
+    expect(screen.queryByText('null')).not.toBeInTheDocument();
   });
 
   it('标题计数把 cloud-only 组计为一个未解决组', async () => {

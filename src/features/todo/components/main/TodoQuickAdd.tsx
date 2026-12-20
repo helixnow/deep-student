@@ -10,20 +10,22 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Bell, Brain, Calendar, Plus, Repeat, Tag, Tray, X } from '@phosphor-icons/react';
+import { Bell, Brain, Calendar, CaretDown, Plus, Repeat, Tag, Tray, X } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Input } from '@/components/ui/shad/Input';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { useTodoSubmission } from './useTodoSubmission';
 import { useTodoStore } from '../../stores/useTodoStore';
-import type { TodoPriority } from '../../types';
+import type { TodoItem, TodoPriority } from '../../types';
 import { PRIORITY_CONFIG, repeatRuleLabel, serializeRepeatRule } from '../../types';
 import {
   normalizeQuickAddInput,
   parseQuickAddInput,
   type QuickAddTokenType,
 } from '../../quickAddParser';
+import { reminderFromDue } from './detail/quickOptions';
 import { formatDueDateLabel } from './dueDateLabel';
 import '../../styles/todo-motion.css';
 
@@ -39,25 +41,24 @@ const ParsedChip: React.FC<{
 }> = ({ icon, label, tone = 'primary', className, removeLabel, onRemove }) => (
   <span
     className={cn(
-      'ui-rise-in inline-flex flex-shrink-0 items-center gap-1 whitespace-nowrap rounded-full py-0.5 pl-2 text-xs',
+      'ui-rise-in inline-flex max-w-full flex-shrink-0 items-center gap-1 whitespace-nowrap rounded-full py-0.5 pl-2 text-xs',
       onRemove ? 'pr-1' : 'pr-2',
       tone === 'primary' ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground',
       className,
     )}
   >
     {icon}
-    {label}
+    <span className="min-w-0 truncate">{label}</span>
     {onRemove && (
       <DsButton
         type="button"
         variant="ghost"
         size="sm"
         iconOnly
-        tabIndex={-1}
-        aria-label={removeLabel}
+        aria-label={typeof label === 'string' ? `${removeLabel} ${label}` : removeLabel}
         title={removeLabel}
         onClick={onRemove}
-        className="!h-4 !w-4 !min-h-0 !min-w-0 rounded-full !p-0 opacity-60 transition-opacity hover:bg-foreground/10 hover:opacity-100 [@media(pointer:coarse)]:!p-3.5 [@media(pointer:coarse)]:-m-3.5 [@media(pointer:coarse)]:box-content"
+        className="!h-4 !w-4 !min-h-0 !min-w-0 shrink-0 rounded-full !p-0 opacity-60 transition-opacity hover:bg-foreground/10 hover:opacity-100 [@media(pointer:coarse)]:!size-[var(--touch-target-size)] [@media(pointer:coarse)]:-my-1 [@media(pointer:coarse)]:-ml-2 [@media(pointer:coarse)]:-mr-1"
       >
         <X size={9} weight="bold" />
       </DsButton>
@@ -65,13 +66,93 @@ const ParsedChip: React.FC<{
   </span>
 );
 
+type QuickAddReceipt = {
+  item: TodoItem;
+  count: number;
+  status: 'saved' | 'undoing' | 'undone';
+};
+
+/** 仅展示宿主确认的结果。窄屏让位给标题和完整时间，点开可核对长标题及实际清单。 */
+const SavedTaskReceipt: React.FC<{
+  receipt: QuickAddReceipt;
+  listName?: string;
+  disabled: boolean;
+  onUndo: () => void;
+}> = ({ receipt: { item, count, status }, listName, disabled, onUndo }) => {
+  const { t, i18n } = useTranslation(['todo']);
+  const reminderDate = item.reminder?.slice(0, 10);
+  const undone = status === 'undone';
+  return (
+    <div className="flex min-w-0 items-start gap-2 px-4 pb-2 sm:pl-[3.1rem] sm:pr-6">
+      <div role="status" className="min-w-0 flex-1 text-sm">
+        <details className="group" key={undone ? 'undone' : 'added'}>
+          <summary
+            onMouseDown={(e) => e.preventDefault()}
+            className="flex min-h-[var(--button-height-sm)] cursor-pointer list-none flex-col justify-center rounded focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+          >
+            <span className="flex min-w-0 items-center gap-x-1.5 group-open:flex-wrap">
+              <span className="shrink-0 text-xs font-medium text-[color:hsl(var(--success))]">
+                {undone ? t('todo:quickAdd.undone') : (
+                  <>
+                    <span aria-hidden className="sm:hidden">{t('todo:quickAdd.added')}</span>
+                    <span data-testid="todo-quickadd-streak" className="sr-only sm:not-sr-only">
+                      {t('todo:quickAdd.addedStreak', { count })}
+                    </span>
+                  </>
+                )}
+              </span>
+              <span className="min-w-0 truncate group-open:order-last group-open:basis-full group-open:whitespace-normal group-open:[overflow-wrap:anywhere]">
+                {item.title}
+              </span>
+              <CaretDown size={12} aria-hidden className="shrink-0 text-muted-foreground group-open:ml-auto group-open:rotate-180" />
+            </span>
+            {!undone && (item.dueDate || item.reminder) && (
+              <span className="flex flex-wrap gap-x-2 text-xs tabular-nums text-muted-foreground">
+                {item.dueDate && (
+                  <span className="inline-flex items-center gap-1">
+                    <Calendar size={13} aria-hidden />
+                    <span className="sr-only">{t('todo:fields.dueDate')}</span>
+                    {formatDueDateLabel(item.dueDate, t, i18n.language)} {item.dueTime}
+                  </span>
+                )}
+                {item.reminder && (
+                  <span className="inline-flex items-center gap-1">
+                    <Bell size={13} aria-hidden />
+                    <span className="sr-only">{t('todo:fields.reminder')}</span>
+                    {reminderDate && reminderDate !== item.dueDate && formatDueDateLabel(reminderDate, t, i18n.language)} {item.reminder.slice(11, 16)}
+                  </span>
+                )}
+              </span>
+            )}
+          </summary>
+          <span className="flex items-center gap-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+            <Tray size={13} className="shrink-0" aria-hidden />
+            {listName}
+          </span>
+        </details>
+      </div>
+      {!undone && (
+        <DsButton
+          variant="ghost"
+          size="sm"
+          className="shrink-0 text-primary"
+          disabled={disabled || status === 'undoing'}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onUndo}
+        >
+          {t('todo:notifications.undo')}
+        </DsButton>
+      )}
+    </div>
+  );
+};
+
 export const TodoQuickAdd: React.FC<{
   /** 智能视图（如「今日」）内使用：无明确日期时的默认截止日 */
   defaultDueDate?: string;
 }> = ({ defaultDueDate }) => {
   const { t, i18n } = useTranslation(['todo']);
-  const createItem = useTodoStore((s) => s.createItem);
-  const updateItem = useTodoStore((s) => s.updateItem);
+  const inputRef = useRef<HTMLInputElement>(null);
   const activeListId = useTodoStore((s) => s.activeListId);
   const lists = useTodoStore((s) => s.lists);
   const quickAddPreset = useTodoStore((s) => s.quickAddPreset);
@@ -79,24 +160,56 @@ export const TodoQuickAdd: React.FC<{
   // 智能视图下 activeListId 为空，落到默认清单（收件箱）
   const targetListId =
     activeListId ?? (lists.find((l) => l.isDefault) || lists[0])?.id ?? null;
-  const [title, setTitle] = useState('');
-  const [priority, setPriority] = useState<TodoPriority>('none');
-  const [dueDate, setDueDate] = useState('');
-  const [isExpanded, setIsExpanded] = useState(false);
-  /** 本条录入中用户显式移除了智能视图默认截止日 chip */
-  const [suppressDefaultDue, setSuppressDefaultDue] = useState(false);
+  const { draft, patch, submit, isSubmitting, failures } = useTodoSubmission(`list:${targetListId}`, {
+    inputRef,
+    onSaved: showReceipt,
+  });
+  const { title, priority, dueDate, suppressDefaultDue } = draft;
+  const [isExpanded, setIsExpanded] = useState(() => Boolean(title || dueDate || priority !== 'none'));
+  const [isComposing, setIsComposing] = useState(false);
   /** 添加成功微动效（加号弹跳转绿），animation key 触发重播 */
   const [addedFlash, setAddedFlash] = useState(0);
-  /** 单次聚焦会话内连续添加条数（失焦或按 Esc 收起时归零） */
-  const [streakAddedCount, setStreakAddedCount] = useState(0);
-  /** 弱网防连点：在途提交锁，防止双击「添加」或连按 Enter 创建重复待办 */
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const submittingRef = useRef(false);
+  const [receipt, setReceipt] = useState<QuickAddReceipt | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const blurCollapseTimerRef = useRef<number | null>(null);
-  const draftRef = useRef({ title, priority, dueDate });
-  draftRef.current = { title, priority, dueDate };
+  const draftRef = useRef({ title, priority, dueDate, suppressDefaultDue, targetListId, defaultDueDate });
+  draftRef.current = { title, priority, dueDate, suppressDefaultDue, targetListId, defaultDueDate };
+
+  useEffect(() => {
+    setReceipt(null);
+  }, [targetListId, defaultDueDate]);
+
+  function showReceipt(item: TodoItem) {
+    if (!containerRef.current?.contains(document.activeElement) ||
+        draftRef.current.targetListId !== targetListId || draftRef.current.defaultDueDate !== defaultDueDate) return;
+    setReceipt((previous) => ({
+      item,
+      count: (previous?.count ?? 0) + (previous?.status === 'undoing' ? 0 : 1),
+      status: 'saved',
+    }));
+    setAddedFlash((n) => n + 1);
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      flashTimerRef.current = null;
+      setAddedFlash(0);
+    }, 400);
+  }
+
+  async function undoAdd() {
+    if (receipt?.status !== 'saved') return;
+    inputRef.current?.focus({ preventScroll: true });
+    const pending: QuickAddReceipt = { ...receipt, status: 'undoing' };
+    setReceipt(pending);
+    try {
+      await useTodoStore.getState().deleteItem(receipt.item.id, { undoCreation: true });
+      // 学生可能已经提交了下一项，早先撤销的结果不能覆盖新的回执。
+      setReceipt((current) => current === pending ? { ...pending, count: pending.count - 1, status: 'undone' } : current);
+    } catch {
+      // Store 已回滚并显示错误，保留原回执以便重试。
+      setReceipt((current) => current === pending ? receipt : current);
+    }
+  }
 
   const cancelPendingBlurCollapse = useCallback(() => {
     if (blurCollapseTimerRef.current !== null) {
@@ -107,6 +220,12 @@ export const TodoQuickAdd: React.FC<{
 
   // 自然语言解析（如「明天交作业 !高」），结果以 chip 预览，提交时应用
   const parsed = useMemo(() => parseQuickAddInput(title), [title]);
+  // 输入、表单和提交共用一份结果。手动改期时，随任务生成的提醒也要跟随日期。
+  const finalDueDate = dueDate || parsed.dueDate || (suppressDefaultDue ? undefined : defaultDueDate);
+  const finalPriority = priority !== 'none' ? priority : (parsed.priority ?? 'none');
+  const reminder = parsed.reminder && finalDueDate
+    ? reminderFromDue(finalDueDate, parsed.dueTime, parsed.reminderOffsetMinutes ?? 0)
+    : parsed.reminder;
 
   // ~清单 / @清单 token：按标题匹配现有清单（忽略首尾空白与大小写）。
   // 匹配不到时保持当前清单，chip 以淡态提示未命中（token 仍可点 × 还原判断）
@@ -119,11 +238,11 @@ export const TodoQuickAdd: React.FC<{
   useEffect(() => {
     if (!quickAddPreset) return;
     cancelPendingBlurCollapse();
-    setDueDate(quickAddPreset.dueDate ?? '');
+    patch({ dueDate: quickAddPreset.dueDate ?? '' });
     setIsExpanded(true);
-    document.querySelector<HTMLInputElement>('[data-todo-quick-add]')?.focus();
+    inputRef.current?.focus();
     clearQuickAddPreset(quickAddPreset.requestId);
-  }, [cancelPendingBlurCollapse, clearQuickAddPreset, quickAddPreset]);
+  }, [cancelPendingBlurCollapse, clearQuickAddPreset, quickAddPreset, patch]);
 
   useEffect(() => {
     return () => {
@@ -137,17 +256,17 @@ export const TodoQuickAdd: React.FC<{
   // 按 token 在原文中的位置精确剥离（而非字符串 replace）：
   // 同词多次出现时不会误删前面的普通文本，全角 token（＃标签/！ｐ１）也能正确移除
   const removeTokenSpans = useCallback(
-    (spans: Array<{ start: number; end: number }>) => {
+    (spans: Array<{ start: number; end: number }>, refocus = true) => {
       if (spans.length === 0) return;
       let next = title;
       for (const s of [...spans].sort((a, b) => b.start - a.start)) {
         next = `${next.slice(0, s.start)} ${next.slice(s.end)}`;
       }
-      setTitle(next.replace(/\s{2,}/g, ' ').trim());
-      // 移除后焦点回到输入框，连续编辑不中断
-      document.querySelector<HTMLInputElement>('[data-todo-quick-add]')?.focus();
+      patch({ title: next.replace(/\s{2,}/g, ' ').trim() });
+      // 手工选择优先级或日期时保留控件焦点，避免打断方向键操作和唤起软键盘。
+      if (refocus) inputRef.current?.focus();
     },
-    [title],
+    [title, patch],
   );
 
   const removeTokensOfTypes = useCallback(
@@ -158,59 +277,39 @@ export const TodoQuickAdd: React.FC<{
   );
 
   const handleSubmit = useCallback(async () => {
-    if (submittingRef.current) return;
+    if (isSubmitting) return;
     if (!title.trim() || !targetListId) return;
     // 手动设置的字段优先于自然语言解析结果
     const finalTitle = (parsed.title || title).trim();
-    const finalDueDate =
-      dueDate || parsed.dueDate || (suppressDefaultDue ? undefined : defaultDueDate);
-    const finalPriority = priority !== 'none' ? priority : (parsed.priority ?? 'none');
     if (!finalTitle) return;
-    submittingRef.current = true;
-    setIsSubmitting(true);
-    try {
-      const created = await createItem({
-        // ~清单/@清单 命中现有清单时直接建到目标清单
+    // Hand off this entry before awaiting storage. Late replies must never clear the next draft.
+    patch({ title: '', priority: 'none', dueDate: '', suppressDefaultDue: false });
+    inputRef.current?.focus();
+    await submit({
+      estimatedPomodoros: parsed.estimatedPomodoros,
+      input: {
         todoListId: resolvedList?.id ?? targetListId,
         title: finalTitle,
         priority: finalPriority,
         dueDate: finalDueDate || undefined,
         dueTime: parsed.dueTime,
-        reminder: parsed.reminder,
+        reminder,
         tags: parsed.tags,
         repeatJson: parsed.repeat ? serializeRepeatRule(parsed.repeat) : undefined,
-      });
-      // 时长语法（如「预计30分钟」）→ 预估番茄数。创建命令不收该字段，
-      // 补一笔 update 持久化（失败由 store 弹错，不阻塞连续录入）
-      if (parsed.estimatedPomodoros) {
-        void updateItem({ id: created.id, estimatedPomodoros: parsed.estimatedPomodoros });
-      }
-      setTitle('');
-      setPriority('none');
-      setDueDate('');
-      setSuppressDefaultDue(false);
-      // 保持展开与焦点：Enter 连续添加；Esc 收起。
-      // 点「添加」按钮提交时焦点在按钮上，这里统一拉回输入框
-      document.querySelector<HTMLInputElement>('[data-todo-quick-add]')?.focus();
-      setStreakAddedCount((n) => n + 1);
-      setAddedFlash((n) => n + 1);
-      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
-      flashTimerRef.current = window.setTimeout(() => {
-        flashTimerRef.current = null;
-        setAddedFlash(0);
-      }, 400);
-    } catch {
-      // error handled in store
-    } finally {
-      submittingRef.current = false;
-      setIsSubmitting(false);
-    }
-  }, [title, parsed, priority, dueDate, suppressDefaultDue, defaultDueDate, targetListId, resolvedList, createItem, updateItem]);
+      },
+    }, (current) => {
+      if (!containerRef.current || current.title || current.dueDate || current.priority !== 'none' ||
+          current.suppressDefaultDue || draftRef.current.targetListId !== targetListId ||
+          draftRef.current.defaultDueDate !== defaultDueDate) return false;
+      patch({ title, priority, dueDate, suppressDefaultDue });
+      return true;
+    });
+  }, [title, parsed, finalPriority, finalDueDate, reminder, priority, dueDate, suppressDefaultDue, defaultDueDate, targetListId, resolvedList, submit, isSubmitting, patch]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       // IME 组词中的 Enter/Esc 属于输入法交互（兼容 Safari/WebKit keyCode 229），不触发提交/收起
-      if (isComposingKeyEvent(e)) return;
+      if (isComposing || isComposingKeyEvent(e)) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         void handleSubmit();
@@ -218,22 +317,24 @@ export const TodoQuickAdd: React.FC<{
         e.preventDefault();
         cancelPendingBlurCollapse();
         setIsExpanded(false);
-        setStreakAddedCount(0);
+        setReceipt(null);
         e.currentTarget.blur();
       }
     },
-    [cancelPendingBlurCollapse, handleSubmit],
+    [cancelPendingBlurCollapse, handleSubmit, isComposing],
   );
 
   if (!targetListId) return null;
 
-  const showDefaultDueChip =
-    Boolean(defaultDueDate) && !dueDate && !parsed.dueDate && !suppressDefaultDue;
   const hasChips =
     title.trim() &&
-    (parsed.dueDate || parsed.dueTime || parsed.priority || parsed.repeat ||
-      parsed.reminder || (parsed.tags?.length ?? 0) > 0 || showDefaultDueChip ||
-      parsed.listName || parsed.estimatedPomodoros);
+    (finalDueDate || finalPriority !== 'none' || parsed.repeat || reminder ||
+      (parsed.tags?.length ?? 0) > 0 || parsed.listName || parsed.estimatedPomodoros);
+
+  const clearDate = (refocus: boolean) => {
+    patch({ dueDate: '', suppressDefaultDue: true });
+    removeTokenSpans(parsed.tokens.filter((tk) => tk.type === 'date' || tk.type === 'time'), refocus);
+  };
 
   return (
     <div
@@ -249,7 +350,7 @@ export const TodoQuickAdd: React.FC<{
             if (containerRef.current?.contains(document.activeElement)) {
               return;
             }
-            setStreakAddedCount(0);
+            setReceipt(null);
             if (
               !draftRef.current.title.trim() &&
               draftRef.current.priority === 'none' &&
@@ -272,8 +373,15 @@ export const TodoQuickAdd: React.FC<{
           )}
         />
         <Input
+          ref={inputRef}
           value={title}
-          onChange={(e) => setTitle(e.target.value)}
+          onCompositionStart={() => setIsComposing(true)}
+          onCompositionEnd={() => setIsComposing(false)}
+          onBlur={() => setIsComposing(false)}
+          onChange={(e) => {
+            setIsComposing(false);
+            patch({ title: e.target.value });
+          }}
           onKeyDown={handleKeyDown}
           onFocus={() => setIsExpanded(true)}
           placeholder={t('todo:actions.quickAddPlaceholder')}
@@ -291,31 +399,20 @@ export const TodoQuickAdd: React.FC<{
         )}
         {/* 手机端把解析结果换到下一行，避免 chips 与输入框/提交按钮互相挤压。 */}
         {hasChips && (
-          <div className="scrollbar-none order-4 flex w-full min-w-0 flex-wrap items-center gap-1.5 pl-[1.65rem] sm:order-none sm:w-auto sm:max-w-[45%] sm:flex-shrink sm:flex-nowrap sm:overflow-x-auto sm:pl-0">
-            {/* 智能视图默认截止日提示（如「今日」视图默认落到今天），可移除 */}
-            {showDefaultDueChip && defaultDueDate && (
-              <ParsedChip
-                tone="muted"
-                icon={<Calendar size={11} />}
-                label={formatDueDateLabel(defaultDueDate, t, i18n.language)}
-                removeLabel={removeChipLabel}
-                onRemove={() => setSuppressDefaultDue(true)}
-              />
-            )}
-            {parsed.dueDate && !dueDate && (
+          <div className={cn(
+            'scrollbar-none order-4 flex w-full min-w-0 items-center gap-1.5 sm:order-none sm:w-auto sm:max-w-[45%] sm:flex-shrink sm:flex-nowrap sm:overflow-x-auto sm:pl-0',
+            // 连记时保持一行，别让下一项的标签把刚保存的时间和撤销挤到键盘下。
+            receipt ? '-my-1 flex-nowrap overflow-x-auto py-1' : 'flex-wrap',
+          )}>
+            {finalDueDate && (
               <ParsedChip
                 icon={<Calendar size={11} />}
-                label={
-                  <>
-                    {formatDueDateLabel(parsed.dueDate, t, i18n.language)}
-                    {parsed.dueTime ? ` ${parsed.dueTime}` : ''}
-                  </>
-                }
+                label={`${formatDueDateLabel(finalDueDate, t, i18n.language)}${parsed.dueTime ? ` ${parsed.dueTime}` : ''}`}
                 removeLabel={removeChipLabel}
                 onRemove={
-                  parsed.dateToken || parsed.timeToken
-                    ? () => removeTokensOfTypes('date', 'time')
-                    : undefined
+                  parsed.repeat && !parsed.dateToken && !parsed.timeToken && !dueDate
+                    ? undefined
+                    : () => clearDate(true)
                 }
               />
             )}
@@ -327,10 +424,10 @@ export const TodoQuickAdd: React.FC<{
                 onRemove={parsed.repeatToken ? () => removeTokensOfTypes('repeat') : undefined}
               />
             )}
-            {parsed.reminder && (
+            {reminder && (
               <ParsedChip
                 icon={<Bell size={11} />}
-                label={parsed.reminder.slice(11, 16)}
+                label={reminder.slice(0, 10) === finalDueDate ? reminder.slice(11, 16) : reminder.slice(5, 16).replace('T', ' ')}
                 removeLabel={removeChipLabel}
                 onRemove={
                   parsed.reminderToken ? () => removeTokensOfTypes('reminder') : undefined
@@ -356,15 +453,16 @@ export const TodoQuickAdd: React.FC<{
                 }
               />
             ))}
-            {parsed.priority && priority === 'none' && (
+            {finalPriority !== 'none' && (
               <ParsedChip
                 tone="muted"
-                label={t(PRIORITY_CONFIG[parsed.priority].labelKey)}
-                className={PRIORITY_CONFIG[parsed.priority].color}
+                label={t(PRIORITY_CONFIG[finalPriority].labelKey)}
+                className={PRIORITY_CONFIG[finalPriority].color}
                 removeLabel={removeChipLabel}
-                onRemove={
-                  parsed.priorityToken ? () => removeTokensOfTypes('priority') : undefined
-                }
+                onRemove={() => {
+                  patch({ priority: 'none' });
+                  removeTokensOfTypes('priority');
+                }}
               />
             )}
             {parsed.listName && (
@@ -391,11 +489,14 @@ export const TodoQuickAdd: React.FC<{
             )}
           </div>
         )}
-        {title.trim() && (
+        {(title.trim() || isComposing || isSubmitting) && (
           <DsButton
-            variant="shell"
+            variant="primary"
             size="sm"
             disabled={isSubmitting}
+            // Gboard 可能把最后一个英文单词保留为组字。此时让浏览器先结束组字，
+            // Input 将完整文本交回表单，再由 click 提交。普通录入始终保留键盘焦点。
+            onMouseDown={(e) => { if (!isComposing) e.preventDefault(); }}
             onClick={handleSubmit}
             className="order-3 h-7 flex-shrink-0 text-xs transition-[transform,background-color,border-color,color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100 sm:order-none"
           >
@@ -404,17 +505,31 @@ export const TodoQuickAdd: React.FC<{
         )}
       </div>
 
+      {receipt && (
+        <SavedTaskReceipt
+          key={receipt.item.id}
+          receipt={receipt}
+          listName={lists.find((list) => list.id === receipt.item.todoListId)?.title}
+          disabled={isSubmitting}
+          onUndo={undoAdd}
+        />
+      )}
+      {failures}
       {isExpanded && (
-        <div className="flex flex-wrap items-center gap-2.5 pb-2.5 pl-[2.6rem] pr-4 sm:pl-[3.1rem] sm:pr-6">
+        <div className="flex flex-wrap items-center gap-2 px-4 pb-2 sm:pl-[3.1rem] sm:pr-6">
           <SegmentedControl<TodoPriority>
             ariaLabel={t('todo:fields.priority')}
-            value={priority}
-            onValueChange={setPriority}
+            value={finalPriority}
+            onValueChange={(next) => {
+              patch({ priority: next });
+              removeTokenSpans(parsed.tokens.filter((tk) => tk.type === 'priority'), false);
+            }}
             size="compact"
-            itemClassName="!h-auto !px-2 !py-0.5 text-xs font-medium"
+            className="max-w-full overflow-x-auto"
+            itemClassName="!h-auto !px-2 !py-0.5 text-xs font-medium [@media(pointer:coarse)]:!min-w-[var(--touch-target-size)]"
             options={(['none', 'low', 'medium', 'high', 'urgent'] as TodoPriority[]).map((p) => {
               const config = PRIORITY_CONFIG[p];
-              const isActive = priority === p;
+              const isActive = finalPriority === p;
               return {
                 value: p,
                 title: t(config.labelKey),
@@ -425,25 +540,23 @@ export const TodoQuickAdd: React.FC<{
             })}
           />
 
-          <div className="flex items-center gap-1.5 rounded-md bg-foreground/[0.035] px-2 py-1 transition-colors hover:bg-foreground/[0.06]">
+          <div className="flex max-w-full items-center gap-1.5 rounded-md px-2 transition-colors hover:bg-foreground/[0.06]">
             <Calendar size={13} className="text-muted-foreground" />
             <Input
               type="date"
-              value={dueDate}
-              onChange={(e) => setDueDate(e.target.value)}
-              className="h-auto min-h-0 w-auto cursor-pointer border-0 bg-transparent p-0 text-xs shadow-none focus-visible:ring-0 [@media(pointer:coarse)]:text-base"
+              aria-label={t('todo:fields.dueDate')}
+              value={finalDueDate ?? ''}
+              onChange={(e) => {
+                if (!e.target.value) {
+                  clearDate(false);
+                  return;
+                }
+                patch({ dueDate: e.target.value });
+                removeTokenSpans(parsed.tokens.filter((tk) => tk.type === 'date'), false);
+              }}
+              className="h-auto min-h-0 w-auto min-w-0 cursor-pointer border-0 !bg-transparent !p-0 text-xs shadow-none focus-visible:ring-0 [@media(pointer:coarse)]:text-base"
             />
           </div>
-
-          {streakAddedCount > 0 && (
-            <span
-              data-testid="todo-quickadd-streak"
-              aria-live="polite"
-              className="ui-rise-in motion-reduce:animate-none inline-flex items-center rounded-full border border-[color:hsl(var(--success))]/25 bg-[color:hsl(var(--success))]/10 px-2 py-0.5 font-mono text-2xs font-medium tabular-nums text-[color:hsl(var(--success))]"
-            >
-              {t('todo:quickAdd.addedStreak', { count: streakAddedCount })}
-            </span>
-          )}
 
           <span className="ml-auto hidden font-mono text-2xs text-muted-foreground/55 sm:inline [@media(pointer:coarse)]:hidden">
             {t('todo:quickAdd.continuousHint')}

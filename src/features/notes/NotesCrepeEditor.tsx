@@ -342,6 +342,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const [isFindReplaceOpen, setIsFindReplaceOpen] = useState(false);
   const [findReadFirst, setFindReadFirst] = useState(false);
   const [findInitialQuery, setFindInitialQuery] = useState('');
+  const [findInitialMatch, setFindInitialMatch] = useState<NotesFindQuery['match']>();
   const [charCount, setCharCount] = useState<number | undefined>(undefined);
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -420,7 +421,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const {
     bumpDocumentRevision,
     cancelDebounce,
+    closingNoteRef,
     contentRef,
+    discardDraftForDelete,
     documentRevisionRef,
     draftByNoteRef,
     flushNoteDraftRef,
@@ -505,6 +508,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     setTemplateMenuOpen(false);
     setIsFindReplaceOpen(false);
     setFindInitialQuery('');
+    setFindInitialMatch(undefined);
     setFindReadFirst(false);
     setInlineCopilotOpen(false);
     setInlineCopilotContext({ selectedText: '' });
@@ -643,6 +647,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       ? selection.doc.textBetween(range.from, range.to, '\n').trim() : '';
     setFindReadFirst(false);
     setFindInitialQuery(text.includes('\n') ? '' : text);
+    setFindInitialMatch(undefined);
     activateAuxiliaryBar('findReplace');
   }, [activateAuxiliaryBar, resolveSelectionEditorState]);
 
@@ -775,6 +780,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   }, [noteId]);
 
   const handleRichEditorChange = useCallback((nextMarkdown: string) => {
+    // A late serializer event from the hidden rich editor must not overwrite
+    // the source editor's draft (including its exact trailing newlines).
+    if (sourceModeRef.current) return;
     scheduleTocMarkdownSync(nextMarkdown, false);
     handleSaveChange(nextMarkdown);
   }, [scheduleTocMarkdownSync, handleSaveChange]);
@@ -832,7 +840,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
             await materialize();
           }
           if (isUnmountedRef.current || currentRenderedNoteRef.current !== (noteId ?? null)) return;
+          const saved = noteId ? lastSavedMapRef.current.get(noteId) : undefined;
           const snapshot =
+            (!isWindowed && !isCurrentNoteDirty() ? saved : undefined) ??
             fullMarkdownForReporting(editorApi, contentRef.current || initialCharSourceRef.current) ??
             editorApi?.getMarkdown?.() ??
             contentRef.current ??
@@ -911,6 +921,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     noteId,
     contentRef,
     draftByNoteRef,
+    lastSavedMapRef,
     isCurrentNoteDirty,
     isUnmountedRef,
     setIsDirty,
@@ -1389,13 +1400,14 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   // ── 查找、定位、Wikilink 与拖放监听 ──
   useEffect(() => {
     if (!isActive || !noteId) return;
-    const showQuery = ({ query, readFirst }: NotesFindQuery) => {
+    const showQuery = ({ query, readFirst, match }: NotesFindQuery) => {
       if (sourceModeRef.current) {
         openSourceSearchWithQuery(query);
         return;
       }
       setFindReadFirst(Boolean(readFirst));
       setFindInitialQuery(query);
+      setFindInitialMatch(match);
       activateAuxiliaryBar('findReplace');
     };
     const onFindQuery = (event: Event) => {
@@ -1637,6 +1649,26 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           ? (draftByNoteRef.current.get(noteId) ?? contentRef.current)
           : api.getMarkdown()
       ),
+      prepareToClose: () => {
+        const closing = noteId ? { noteId, pending: saveTimerRef.current !== null || unsavedDocChangeRef.current } : null;
+        closingNoteRef.current = closing;
+        cancelDebounce();
+        return {
+          discard: () => {
+            if (!noteId || closingNoteRef.current !== closing || currentRenderedNoteRef.current !== noteId || inFlightSaveRef.current) return false;
+            closingNoteRef.current = null;
+            discardDraftForDelete(noteId);
+            return true;
+          },
+          resume: (restartPending = true) => {
+            if (closingNoteRef.current !== closing) return;
+            closingNoteRef.current = null;
+            if (restartPending && closing?.pending && noteId && currentRenderedNoteRef.current === noteId && !isUnmountedRef.current) {
+              void flushNoteDraftRef.current(noteId).catch(() => {});
+            }
+          },
+        };
+      },
       flushPendingSave: async () => {
         const targetNoteId = noteId;
         if (!targetNoteId || currentRenderedNoteRef.current !== targetNoteId) throw new Error(t('notes:fullDocument.errors.stale_editor'));
@@ -1710,9 +1742,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     onEditorApiReady?.(sharedApi);
   }, [
     noteId, extendEditorApi, onEditorReady, onEditorApiReady, t,
-    retainFailedDraft, queueSave, cancelDebounce, setIsDirty,
+    retainFailedDraft, queueSave, cancelDebounce, setIsDirty, inFlightSaveRef, discardDraftForDelete,
     contentRef, draftByNoteRef, lastSavedMapRef, pendingSaveQueueRef,
-    unsavedDocChangeRef, saveTimerRef, flushNoteDraftRef, isUnmountedRef,
+    unsavedDocChangeRef, saveTimerRef, closingNoteRef, flushNoteDraftRef, isUnmountedRef,
     documentRevisionRef, projectingFullViewRef, projectedMarkdownRef, fullViewMaterializedRef,
   ]);
 
@@ -1870,6 +1902,35 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   }, [editorApi, noteId, hostInstanceId, acrWindowId, contentRef, isCurrentNoteDirty, cancelDebounce, pendingSaveQueueRef, inFlightSaveRef, lockedNotesRef, invalidNotesRef, privilegedFlushRef, t]);
 
   // ── 窗口化滚动加载、大纲滚动跟随与移动端工具条收起 ──
+  // Android adjustResize can leave the selection underneath a fixed toolbar after
+  // rotation. Scroll the editor viewport only, not the whole app or its drawers.
+  useEffect(() => {
+    const viewport = scrollViewportRef.current;
+    if (!viewport || !showMobileToolbar || typeof ResizeObserver === 'undefined') return;
+    const revealCaret = () => {
+      const field = document.activeElement;
+      if (!(field instanceof HTMLElement) || !viewport.contains(field)) return;
+      const range = window.getSelection();
+      const caret = field.matches('.notes-document-title')
+        ? field.getBoundingClientRect()
+        : range?.rangeCount && field.contains(range.focusNode)
+          ? range.getRangeAt(0).getBoundingClientRect() : null;
+      if (!caret?.height) return;
+      const box = viewport.getBoundingClientRect();
+      const bar = document.querySelector<HTMLElement>('.mobile-editor-toolbar:not([data-collapsed])');
+      const bottom = Math.min(box.bottom, bar?.offsetHeight ? bar.getBoundingClientRect().top : box.bottom);
+      const top = Math.max(box.top, 0);
+      if (bottom - top < caret.height) return;
+      if (caret.bottom > bottom) viewport.scrollTop += caret.bottom - bottom + 4;
+      else if (caret.top < top) viewport.scrollTop -= top - caret.top + 4;
+    };
+    const observer = new ResizeObserver(revealCaret);
+    observer.observe(viewport);
+    const toolbar = document.querySelector('.mobile-editor-toolbar');
+    if (toolbar) observer.observe(toolbar);
+    return () => observer.disconnect();
+  }, [showMobileToolbar, noteId]);
+
   const captureViewportMetrics = useCallback(() => {
     const viewport = scrollViewportRef.current;
     if (!viewport) return null;
@@ -2625,6 +2686,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
               onClose={handleFindReplaceClose}
               readOnly={effectiveReadOnly}
               initialQuery={findInitialQuery}
+              initialMatch={findInitialMatch}
               readFirst={findReadFirst}
               hideCloseButton={hideFindClose}
             />
@@ -2699,18 +2761,28 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           </div></div>
         )}
         {save.recoveryDraft && save.recoveryDraft.noteId === noteId && showBanner('recovery-draft') && (
-          <div role="alert" className="notes-banner" data-tone="warning"><div className="notes-column notes-banner-row">
-            <span className="flex-1">{save.recoveryDraft.error}</span>
-            <DsButton variant="ghost" size="sm" onClick={() => { void save.copyRecoveryDraft(); }}>{t('notes:editor.copy_retained_draft', '复制保留草稿')}</DsButton>
-            <DsButton variant="ghost" size="sm" onClick={() => { void save.saveRecoveryAs(); }}>{t('notes:host.save_draft_as_note', '草稿另存为笔记')}</DsButton>
-            <DsButton variant="ghost" size="sm" disabled={effectiveReadOnly || save.isSaving} onClick={() => { void save.handleManualSave().catch(() => {}); }}>{t('notes:editor.retry_current_draft', '重试保存当前正文')}</DsButton>
-            <DsButton variant="ghost" size="sm" disabled={effectiveReadOnly || save.isSaving} onClick={() => { void save.restoreRecoveryDraft(); }}>{t('notes:editor.restore_retained_draft', '恢复保留草稿并保存')}</DsButton>
-            {save.recoveryDraft.previousMarkdown !== undefined && <>
-              <DsButton variant="ghost" size="sm" onClick={() => { void save.copyRecoveryDraft(true); }}>{t('notes:editor.copy_previous_draft', '复制操作前草稿')}</DsButton>
-              <DsButton variant="ghost" size="sm" disabled={effectiveReadOnly || save.isSaving} onClick={() => { void save.restoreRecoveryDraft(true); }}>{t('notes:editor.restore_previous_draft', '恢复操作前草稿')}</DsButton>
-            </>}
-            <DsButton variant="ghost" size="sm" onClick={() => { void save.discardRecoveryDraft(); }}>{t('notes:editor.discard_retained_draft', '丢弃保留草稿')}</DsButton>
-          </div></div>
+          <div role="alert" className="notes-banner max-h-[45dvh] overflow-y-auto" data-tone="warning">
+            <div className="notes-column">
+              <div className="line-clamp-2 break-words">{save.recoveryDraft.error}</div>
+              <div className="flex flex-wrap items-center gap-1">
+                <DsButton variant="ghost" size="sm" onClick={() => { void save.copyRecoveryDraft(); }}>{t('notes:editor.copy_retained_draft', '复制保留草稿')}</DsButton>
+                <DsButton variant="ghost" size="sm" onClick={() => { void save.saveRecoveryAs(); }}>{t('notes:host.save_draft_as_note', '草稿另存为笔记')}</DsButton>
+              </div>
+              <details>
+                <summary className="cursor-pointer py-2">{t('notes:host.draft_actions')}</summary>
+                <p className="line-clamp-3 whitespace-pre-wrap break-words">{save.recoveryDraft.markdown}</p>
+                <div className="flex flex-wrap items-center gap-1">
+                  <DsButton variant="ghost" size="sm" disabled={effectiveReadOnly || save.isSaving} onClick={() => { void save.handleManualSave().catch(() => {}); }}>{t('notes:editor.retry_current_draft', '重试保存当前正文')}</DsButton>
+                  <DsButton variant="ghost" size="sm" disabled={effectiveReadOnly || save.isSaving} onClick={() => { void save.restoreRecoveryDraft(); }}>{t('notes:editor.restore_retained_draft', '恢复保留草稿并保存')}</DsButton>
+                  {save.recoveryDraft.previousMarkdown !== undefined && <>
+                    <DsButton variant="ghost" size="sm" onClick={() => { void save.copyRecoveryDraft(true); }}>{t('notes:editor.copy_previous_draft', '复制操作前草稿')}</DsButton>
+                    <DsButton variant="ghost" size="sm" disabled={effectiveReadOnly || save.isSaving} onClick={() => { void save.restoreRecoveryDraft(true); }}>{t('notes:editor.restore_previous_draft', '恢复操作前草稿')}</DsButton>
+                  </>}
+                  <DsButton variant="ghost" size="sm" onClick={() => { void save.discardRecoveryDraft(); }}>{t('notes:editor.discard_retained_draft', '丢弃保留草稿')}</DsButton>
+                </div>
+              </details>
+            </div>
+          </div>
         )}
         {(aiPersistenceError || aiRecoveryOptions.length > 0) && showBanner('ai-recovery') && (
           <div role="alert" className="notes-banner" data-tone="warning"><div className="notes-column notes-banner-row">
@@ -2782,6 +2854,24 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
             }}
             data-studying={activeRecallOpen || isFindReplaceOpen || undefined}
             ref={attachEditorSurfaceRefs}
+            onPointerDownCapture={(event) => {
+              // Milkdown's task label calls view.focus() before toggling. For a tap
+              // while reading, dispatch the same transaction without opening the IME.
+              if (effectiveReadOnly || event.pointerType !== 'touch' || !event.isPrimary) return;
+              const target = event.target;
+              if (!(target instanceof Element)) return;
+              const item = target.closest('.label-wrapper')?.closest('.milkdown-list-item-block');
+              const parent = item?.parentElement;
+              if (!parent || !item) return;
+              const view = editorApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx);
+              if (!view?.editable || view.hasFocus() || !view.dom.contains(item)) return;
+              const pos = view.posAtDOM(parent, Array.prototype.indexOf.call(parent.childNodes, item));
+              const checked = view.state.doc.nodeAt(pos)?.attrs.checked;
+              if (typeof checked !== 'boolean') return;
+              event.preventDefault();
+              event.stopPropagation();
+              view.dispatch(view.state.tr.setNodeAttribute(pos, 'checked', !checked));
+            }}
             onFocusCapture={(event) => {
               if (isFindReplaceOpen && findReadFirst && !effectiveReadOnly &&
                 event.target.matches('.ProseMirror, .notes-document-title')) {

@@ -102,12 +102,9 @@ export default function MistakeRedoOverlay({
         aria-modal="true"
         aria-label={t('learningHub:mistakeBook.redoSet.title')}
         tabIndex={-1}
-        className="flex h-full w-full flex-col overflow-hidden bg-background pt-[var(--mobile-safe-area-top)] outline-none sm:h-[min(860px,calc(100dvh-6rem))] sm:w-[min(1100px,calc(100vw-3rem))] sm:rounded-lg sm:border sm:pt-0"
+        className="relative flex h-full w-full flex-col overflow-hidden bg-background pt-[var(--mobile-safe-area-top)] outline-none sm:h-[min(860px,calc(100dvh-6rem))] sm:w-[min(1100px,calc(100vw-3rem))] sm:rounded-lg sm:border sm:pt-0"
       >
-        <div className="flex items-center gap-2 border-b px-4 py-1.5">
-          <h2 className="min-w-0 flex-1 truncate text-sm font-medium">
-            {t('learningHub:mistakeBook.redoSet.title')}
-          </h2>
+        <div className="absolute left-1 top-[var(--mobile-safe-area-top,0px)] z-10 flex h-12 items-center sm:top-0">
           <DsButton
             variant="ghost"
             size="icon"
@@ -116,7 +113,7 @@ export default function MistakeRedoOverlay({
             title={t('common:close')}
             onClick={() => void close()}
           >
-            <X size={16} />
+            <X size={18} />
           </DsButton>
         </div>
         <div className="min-h-0 flex-1">

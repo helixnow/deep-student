@@ -2,7 +2,8 @@ import { fs } from '../src/local-runtime.ts';
 import { dirname } from '../../../platform/util/path.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import type { CoordinatedDatabaseName, DatabaseHandle, StorageService } from '../../../platform/storage/api.ts';
-import type { SyncSnapshotBatchRow } from '../api.ts';
+import { listRestoredSourceRows } from '../repository/restored-source.ts';
+import type { DataGovernanceListRestoredSyncRecordsCommandArgs, RestoredSyncRecord, SyncSnapshotBatchRow } from '../api.ts';
 import { sqliteTableExists, purgeResolvedConflicts as purgeConflicts } from '../repository/conflicts.ts';
 import { listBatches } from '../repository/history.ts';
 import { nowEpochNanos, toRfc3339 } from '../../../platform/time/index.ts';
@@ -48,6 +49,25 @@ export function listSyncSnapshotBatches(storage: StorageService, limit?: number 
   }
   rows.sort((left, right) => compareUtf8(right.batch_id, left.batch_id));
   return rows.slice(0, perDbLimit);
+}
+
+export function listRestoredSyncRecords(
+  storage: StorageService, args: DataGovernanceListRestoredSyncRecordsCommandArgs,
+): RestoredSyncRecord[] {
+  const name = databases.find(candidate => candidate === args.databaseName);
+  if (!name || typeof args.batchId !== 'string' || !args.batchId) throw new CommandError('无效的备份记录来源');
+  const offset = args.offset ?? 0;
+  const limit = args.limit ?? 50;
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new CommandError('无效的备份记录分页');
+  }
+  if (!fs.existsSync(storage.pathOf(name))) return [];
+  const db = open(storage, name);
+  try {
+    return listRestoredSourceRows(db, args.batchId, offset, Math.min(200, limit));
+  } finally {
+    storage.close(db);
+  }
 }
 
 /** commands_sync.rs:5011-5049. SQL failures per database are counted as zero. */

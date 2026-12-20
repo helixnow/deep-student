@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { fetchQuestionImageContent } from '../questionImageLoader';
 import i18n from '@/i18n';
 import { fileManager } from '@/utils/fileManager';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -57,11 +58,8 @@ function blobDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-async function attachment(id: string, mime?: string): Promise<string> {
-  const result = await invoke<{ found: boolean; content: string | null }>(
-    'vfs_get_attachment_content',
-    { attachmentId: id },
-  );
+async function attachment(id: string, mime?: string, hash?: string): Promise<string> {
+  const result = await fetchQuestionImageContent(id, hash);
   if (!result.found || !result.content)
     throw new Error(i18n.t('practice:batch.imageMissing') + ` (${id})`);
   return `data:${mime || 'image/png'};base64,${result.content}`;
@@ -433,7 +431,7 @@ export async function buildPaperDocxSpec(
       }
     } else if (section.kind === 'image') {
       if (shouldSkipPaperImage(section.image.role, options)) continue;
-      const data = await attachment(section.image.id, section.image.mime);
+      const data = await attachment(section.image.id, section.image.mime, section.image.hash);
       const alt = section.image.name?.trim();
       blocks.push({ type: 'image', data, ...(alt ? { alt } : {}) });
     } else {
@@ -461,7 +459,7 @@ export async function preparePaperBlocks(
       if (shouldSkipPaperImage(section.image.role, options)) continue;
       blocks.push({
         kind: 'image',
-        image: await attachment(section.image.id, section.image.mime),
+        image: await attachment(section.image.id, section.image.mime, section.image.hash),
         width: 450,
       });
     } else blocks.push(...(await markdownBlocks(section.text)));

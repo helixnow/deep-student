@@ -357,6 +357,7 @@
     "closeWindow": "Close window",
     "windows": "Windows",
     "minimized": "Minimized",
+    "moreApps": "More apps and windows",
     "newWindow": "New Window",
     "noWindows": "No windows",
     "running": "Running",
@@ -372,6 +373,8 @@
     "newTranslation": "New translation",
     "search": "Search",
     "loadFailed": "Unable to load content",
+    "createFailed": "Couldn’t create the item",
+    "retryCreate": "Try creating again",
     "noMatches": "No matching content",
     "tryAnotherSearch": "Try another search",
     "empty": "Nothing here yet",
@@ -394,10 +397,21 @@
     "itemCount": "{{count}} items",
     "itemCount_one": "{{count}} item",
     "openHint": "Double-click or press Enter to open",
-    "retry": "Retry",
+    "retry": "Refresh list",
     "untitled": "Untitled"
   },
   "resourceWorkspace": {
+    "firstUse": {
+      "essay": "No essay reviews yet",
+      "translation": "No translations yet",
+      "exam": "No question sets yet"
+    },
+    "firstStep": {
+      "essay": "Start a review and paste your essay to get a score and suggestions.",
+      "translation": "Start a translation, enter your text and choose a target language.",
+      "exam": "Create a set to import a paper or add questions by hand."
+    },
+    "showAll": "Show all items",
     "selectTitle": "Select an item",
     "selectHint": "Choose one from the sidebar, or create a new item to begin.",
     "hideSidebar": "Hide sidebar",
@@ -1093,6 +1107,7 @@
     "acrNoDomainEvents": "(no recent update events)"
   },
   "notesWorkspace": {
+    "discardUnavailable": "The save state changed. Committed changes cannot be discarded. Check this tab before closing.",
     "title": "Notes",
     "emptyPane": "Select a note or mind map",
     "empty": {
@@ -1165,6 +1180,13 @@
     },
     "searchOverlay": {
       "bodyGroup": "Content matches",
+      "expandMatches": "Show matches in this note",
+      "previewHint": "↑↓ Select · Alt+↓ Preview · Enter Open · Esc Back",
+      "collapseMatches": "Collapse matches",
+      "previewCount_one": "{{count}} match in this note",
+      "previewCount_other": "{{count}} matches in this note",
+      "previewEmpty": "No exact matches in the saved text.",
+      "previewFailed": "Preview unavailable. Open the note to search.",
       "title": "Search notes",
       "quickOpen": "Quick open",
       "fullText": "Search content",
@@ -1454,6 +1476,13 @@
     "savedToSpace": "Saved to study space",
     "savedAsNote": "Saved as study note",
     "saveFailed": "Failed to save to space: {{message}}",
+    "canvas": "Canvas",
+    "previewSize": "Preview width",
+    "fullView": "Full view",
+    "splitView": "Return to split view",
+    "chatAnswer": "Chat response",
+    "canvasInfo": "Canvas details",
+    "messageId": "Message ID",
     "pinnedCanvas": "Pinned study canvas",
     "rendererUnavailable": "Interactive renderer is not ready yet",
     "createStarterCanvas": "New HTML Canvas",
@@ -1486,6 +1515,8 @@
   },
   "pomodoro": {
     "modes": {
+      "focusPaused": "Focus paused",
+      "breakPaused": "{{phase}} paused",
       "focusing": "Focusing",
       "shortBreak": "Short break",
       "longBreak": "Long break",
@@ -1501,6 +1532,9 @@
       "stop": "Stop",
       "finish": "Finish",
       "finishEarly": "Finish early & record",
+      "endPreview": "End preview",
+      "finishEarlyLabel": "Finish early",
+      "previewNote": "Sessions under 1 minute don’t count as a pomodoro",
       "finishEarlyShort": "End preview (<1 min, not counted)",
       "finishEarlyShortHint": "Sessions under 1 minute end as a short preview without logging a full pomodoro",
       "skipPhase": "Skip phase",

@@ -276,8 +276,10 @@ export interface BackupInfoResponse {
   size: number;
   /** 备份类型 */
   backup_type: BackupType;
-  /** 完整槽恢复点或仅用于检查/导出的部分归档（旧后端可能缺失）。 */
-  recovery_kind?: 'disaster_recovery' | 'partial_archive';
+  /** 完整恢复点、部分归档或文件存在性/长度检查失败的副本。旧后端可能缺失。 */
+  recovery_kind?: 'disaster_recovery' | 'partial_archive' | 'damaged';
+  /** 归档明确缺失卡片引用的媒体或媒体无法读取。 */
+  anki_media_missing?: boolean;
   /** 是否满足完整槽恢复契约（旧后端可能缺失）。 */
   restorable?: boolean;
   /** 包含的数据库列表 */
@@ -446,8 +448,26 @@ export function formatCompressionRatio(ratio: number): string {
 
 // ==================== 同步相关类型 ====================
 
+/** 初始化需要指定空目标并由用户确认。同步结果仍按实际传输方向回报。 */
+export type SyncRequestDirection = 'upload' | 'download' | 'bidirectional' | 'initialize_empty';
+export type SyncProgressDirection = SyncRequestDirection | 'upload_missing';
+
+export interface MissingRecordsPreview {
+  preview_id: string | null;
+  candidate_count: number;
+  tables: { database_name: string; table_name: string; count: number }[];
+  skipped_existing: number;
+  skipped_dependencies: number;
+  skipped_ambiguous: number;
+}
+
 /** 同步状态响应 */
 export interface SyncStatusResponse {
+  /** 旧版宿主不返回降级信息。部分失败时计数只覆盖已读出的数据库。 */
+  partial?: boolean;
+  errors?: string[];
+  /** 本机存在可同步的学习记录。旧版宿主不返回此项。 */
+  has_local_sync_data?: boolean;
   /** 是否有待同步的变更 */
   has_pending_changes: boolean;
   /** 待同步变更总数 */
@@ -464,6 +484,8 @@ export interface SyncStatusResponse {
 
 /** 数据库同步状态响应 */
 export interface DatabaseSyncStatusResponse {
+  knowledge?: 'known' | 'unknown';
+  error?: string | null;
   /** 数据库 ID */
   id: string;
   /** 是否有变更日志表 */
@@ -474,6 +496,15 @@ export interface DatabaseSyncStatusResponse {
   synced_changes: number;
   /** 上次同步时间 */
   last_sync_at: string | null;
+}
+
+/** 未读到日志时，宿主为兼容旧端返回的 0 不能当成已同步。 */
+export function hasKnownSyncCounts(db: DatabaseSyncStatusResponse): boolean {
+  return db.has_change_log && db.knowledge !== 'unknown' && !db.error;
+}
+
+export function hasCompleteSyncStatus(status: SyncStatusResponse): boolean {
+  return !status.partial && !!status.databases?.length && status.databases.every(hasKnownSyncCounts);
 }
 
 /** 冲突检测响应 */
@@ -674,6 +705,13 @@ export type DashboardTab =
  * - resources.db — 已废弃的兼容期资源数据库，仅读不写
  */
 export type DatabaseId = 'vfs' | 'chat_v2' | 'mistakes' | 'llm_usage';
+
+/** 未知表保留原名，便于跨版本排查。 */
+export function getSyncTableDisplayName(tableName: string, t: DataGovernanceTFn): string {
+  const key = `data:governance.conflict_table_names.${tableName}`;
+  const translated = t(key, { defaultValue: tableName });
+  return translated === key ? tableName : translated;
+}
 
 /** 获取数据库显示名称（i18n），未知 id 返回原值 */
 export function getDatabaseDisplayName(id: DatabaseId | string, t: DataGovernanceTFn): string {

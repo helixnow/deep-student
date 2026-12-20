@@ -22,6 +22,7 @@ import {
   WORKSHOP_SESSION_TITLE_READY_EVENT,
 } from '@/features/plugin-workshop';
 import { ChatSessionSurface } from './ChatSessionSurface';
+import { useChatTitlebarSlot } from './useChatTitlebarSlot';
 
 function extractPayloadTitle(payload: unknown): string {
   if (!payload || typeof payload !== 'object') return '';
@@ -57,6 +58,7 @@ function isGenericUntitledChatTitle(title: string, fallback: string): boolean {
 }
 
 export const ChatSessionWindow: React.FC<AppWindowProps> = ({
+  windowId,
   instanceKey,
   launchPayload,
   isActive,
@@ -66,6 +68,7 @@ export const ChatSessionWindow: React.FC<AppWindowProps> = ({
   onTitleChange,
 }) => {
   const { t, i18n } = useTranslation(['workbench', 'plugin_manager']);
+  const titlebarTarget = useChatTitlebarSlot(windowId);
   const sessionId = instanceKey;
   const resolvedLanguage = i18n?.resolvedLanguage ?? i18n?.language;
   const isZh = (resolvedLanguage ?? 'zh-CN').toLowerCase().startsWith('zh');
@@ -209,6 +212,7 @@ export const ChatSessionWindow: React.FC<AppWindowProps> = ({
     >
       <ChatSessionSurface
         sessionId={sessionId}
+        titlebarTarget={titlebarTarget}
         isActive={isActive}
         isVisible={isVisible}
         isSuspended={isSuspended}

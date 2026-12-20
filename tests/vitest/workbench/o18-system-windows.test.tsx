@@ -72,17 +72,11 @@ vi.mock('@/features/anki-tasks/AnkiTasksApp', () => ({
   AnkiTasksApp: () => <div data-testid="mock-task-dashboard" />,
 }));
 
-vi.mock('@/features/pomodoro', async () => {
-  const { formatFocusDisplay, formatFocusTooltip } = await import(
-    '@/features/pomodoro/utils/focusDuration'
-  );
-  return {
-    PomodoroPanel: () => <div data-testid="mock-pomodoro-panel" />,
-    formatFocusDisplay,
-    formatFocusTooltip,
-    setAndroidBackgroundCompletion: vi.fn(),
-  };
-});
+vi.mock('@/features/pomodoro', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/pomodoro')>(),
+  PomodoroPanel: () => <div data-testid="mock-pomodoro-panel" />,
+  setAndroidBackgroundCompletion: vi.fn(),
+}));
 
 vi.mock('@/features/sandbox/components/SandboxWorkbenchSurface', () => {
   const Surface = ({ className, ownerKey }: { className?: string; ownerKey?: string }) => (
@@ -135,7 +129,7 @@ import {
 } from '@/features/workbench/apps/system/ankiTaskSource';
 import { refreshFlashcardsDueCount } from '@/features/workbench/apps/system/flashcardsDueSource';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
-import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
+import { usePomodoroStore } from '@/features/pomodoro';
 import { DEFAULT_POMODORO_SETTINGS } from '@/features/pomodoro/types';
 import PomodoroAppWindow from '@/features/workbench/apps/system/PomodoroAppWindow';
 import TaskDashboardAppWindow from '@/features/workbench/apps/system/TaskDashboardAppWindow';
@@ -301,6 +295,9 @@ describe('O18 TodoAppWindow', () => {
 // ============================================================================
 
 describe('O18 PomodoroAppWindow 计时视觉', () => {
+  // 主视图恢复可见后，窗口在下一帧检查用户是否已主动转移焦点。
+  const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
   beforeEach(() => {
     usePomodoroStore.setState({
       mode: 'idle',
@@ -369,7 +366,11 @@ describe('O18 PomodoroAppWindow 计时视觉', () => {
     const root = container.querySelector('.wb-sys-pomo')!;
     expect(root).toHaveAttribute('data-status', 'paused');
     expect(root).toHaveAttribute('data-anim', 'off');
-    expect(screen.getByText('已暂停')).toBeInTheDocument();
+    expect(screen.getByText('专注已暂停')).toBeVisible();
+    expect(screen.queryByText('已暂停')).not.toBeInTheDocument();
+    expect(screen.queryByText('专注中')).not.toBeInTheDocument();
+    expect(screen.getByRole('timer', { name: '专注已暂停 05:00' })).toBeInTheDocument();
+    expect(props.onTitleChange).toHaveBeenLastCalledWith('专注已暂停 · 番茄钟');
   });
 
   it('正计时专注：副标签为正计时；严格模式运行显示严格徽章', () => {
@@ -430,6 +431,7 @@ describe('O18 PomodoroAppWindow 计时视觉', () => {
     // 退回主视图：子视图进入退场（aria-hidden），焦点归还统计按钮
     expect(panel).toHaveAttribute('data-active', 'false');
     expect(panel).toHaveAttribute('aria-hidden', 'true');
+    await act(nextFrame);
     expect(document.activeElement).toBe(strip);
   });
 
@@ -454,7 +456,23 @@ describe('O18 PomodoroAppWindow 计时视觉', () => {
     // 退回主视图：子视图进入退场（aria-hidden），焦点归还设置按钮
     expect(panel).toHaveAttribute('data-active', 'false');
     expect(panel).toHaveAttribute('aria-hidden', 'true');
+    await act(nextFrame);
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it('子视图关闭后，用户已转到其他控件时不抢回焦点', async () => {
+    render(<><PomodoroAppWindow {...makeProps()} /><button type="button">其他窗口</button></>);
+    fireEvent.click(screen.getByRole('button', { name: '番茄钟设置' }));
+    const panel = screen.getByRole('region', { name: '番茄钟设置' });
+    expect(panel).toHaveFocus();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(panel).toHaveAttribute('aria-hidden', 'true');
+    const other = screen.getByRole('button', { name: '其他窗口' });
+    other.focus();
+    expect(other).toHaveFocus();
+    await act(nextFrame);
+    expect(other).toHaveFocus();
   });
 
   it('周期圆点：按长休息间隔渲染，已完成填充、当前工作颗标记', () => {

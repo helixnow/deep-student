@@ -419,7 +419,7 @@ describe('qbank_practice.rs', () => {
               recordQbankVerdictCorrectionWithConn: () => ({}),
               syncLearnerProfile: () => undefined,
             }) },
-            tx, essay.id, sid, true);
+            tx, essay, sid, true);
         } catch (error) { failure = error; }
         expect(failure).toBeInstanceOf(Error);
         expect((failure as Error).message).toContain('disk write failed');
@@ -598,13 +598,44 @@ describe('qbank_practice.rs', () => {
         request: { question_id: question.id, params: { answer: 'B' }, record_history: false },
       });
       const attempt = await f.host.invoke('qbank_submit_practice', { id: draft.id, revision: 2 }) as PracticeAttempt;
-      expect(attempt.results[0]).toMatchObject({ status: 'correct', is_correct: true });
+      expect(attempt.results[0]).toMatchObject({
+        status: 'correct', is_correct: true, submission_id: null, source_available: false,
+      });
+      expect(f.db.get('SELECT answer, user_answer, attempt_count, correct_count FROM questions WHERE id=?1',
+        [question.id])).toMatchObject({ answer: 'B', user_answer: null, attempt_count: 0, correct_count: 0 });
+      expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions WHERE question_id=?1', [question.id])).toBe(0);
 
       await f.host.invoke('qbank_delete_question', { questionId: question.id });
       const deleted = await f.host.invoke('qbank_submit_practice', { id: second.id, revision: 2 }) as PracticeAttempt;
       expect(deleted.results[0]).toMatchObject({
         status: 'correct', is_correct: true, submission_id: null, source_available: false,
       });
+    } finally { await f.dispose(); }
+  });
+
+  it('only writes the original mark to an unchanged question, even when a later manual verdict differs', async () => {
+    const f = await fixture();
+    try {
+      const question = await f.host.invoke('qbank_create_question', { params: params() }) as Question;
+      const draft = await createPractice(f.host, [question.id]);
+      await f.host.invoke('qbank_save_practice', {
+        request: { id: draft.id, revision: 1, answers: { [question.id]: 'A' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 1 },
+      });
+      await f.host.invoke('qbank_toggle_favorite', { questionId: question.id });
+      const submitted = await f.host.invoke('qbank_submit_practice', { id: draft.id, revision: 2 }) as PracticeAttempt;
+      expect(submitted.results[0]).toMatchObject({ status: 'correct', source_available: true });
+      await f.host.invoke('qbank_update_question', {
+        request: { question_id: question.id, params: { content: 'Changed on a second device' }, record_history: false },
+      });
+      const before = await f.host.invoke('qbank_get_question', { questionId: question.id });
+      const result = await f.host.invoke('qbank_grade_practice_manually', {
+        id: draft.id, questionId: question.id, correct: false,
+      }) as PracticeAttempt;
+      expect(result.results[0]).toMatchObject({ is_correct: false, source_available: false });
+      expect(await f.host.invoke('qbank_get_question', { questionId: question.id })).toEqual(before);
+      expect(f.db.pluck('SELECT is_correct FROM answer_submissions WHERE id=?1',
+        [submitted.results[0]!.submission_id!])).toBe(1);
     } finally { await f.dispose(); }
   });
 

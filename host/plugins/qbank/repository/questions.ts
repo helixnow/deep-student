@@ -532,20 +532,20 @@ function rowToSubmission(row: SubmissionRow): AnswerSubmission {
 
 export function getSubmissions(db: SqlExecutor, questionId: string, limit: number): AnswerSubmission[] {
   return db.all<SubmissionRow>(`SELECT id, question_id, user_answer, is_correct, grading_method, submitted_at
-    FROM answer_submissions WHERE question_id = ?1 ORDER BY submitted_at DESC LIMIT ?2`, [questionId, limit])
+    FROM answer_submissions WHERE question_id = ?1 AND deleted_at IS NULL ORDER BY submitted_at DESC LIMIT ?2`, [questionId, limit])
     .map(rowToSubmission);
 }
 
 export function getSubmissionByClientRequest(db: SqlExecutor, questionId: string, clientRequestId: string): AnswerSubmission | null {
   const row = db.get<SubmissionRow>(`SELECT id, question_id, user_answer, is_correct, grading_method, submitted_at
-    FROM answer_submissions WHERE question_id = ?1 AND client_request_id = ?2
+    FROM answer_submissions WHERE question_id = ?1 AND client_request_id = ?2 AND deleted_at IS NULL
     ORDER BY submitted_at DESC LIMIT 1`, [questionId, clientRequestId]);
   return row ? rowToSubmission(row) : null;
 }
 
 export function getSubmissionById(db: SqlExecutor, submissionId: string): AnswerSubmission | null {
   const row = db.get<SubmissionRow>(`SELECT id, question_id, user_answer, is_correct, grading_method, submitted_at
-    FROM answer_submissions WHERE id = ?1`, [submissionId]);
+    FROM answer_submissions WHERE id = ?1 AND deleted_at IS NULL`, [submissionId]);
   return row ? rowToSubmission(row) : null;
 }
 
@@ -580,7 +580,7 @@ export function submissionSnapshots(db: SqlExecutor, submissionId: string):
   try {
     const row = db.get<{ question_snapshot_json: string | null; material_snapshot_json: string | null }>(
       `SELECT question_snapshot_json, material_snapshot_json
-       FROM answer_submissions WHERE id = ?1`, [submissionId]);
+       FROM answer_submissions WHERE id = ?1 AND deleted_at IS NULL`, [submissionId]);
     if (row === undefined) return [null, null];
     return [row.question_snapshot_json ?? null, row.material_snapshot_json ?? null];
   } catch {
@@ -647,13 +647,13 @@ export function dailyProgressRows(db: SqlExecutor, examId: string, date: string)
       SELECT s.question_id AS question_id, CASE WHEN s.is_correct = 1 THEN 1 ELSE 0 END AS correct
       FROM answer_submissions s
       INNER JOIN questions q ON q.id = s.question_id
-      WHERE q.exam_id = ?1 AND q.deleted_at IS NULL AND DATE(s.submitted_at, 'localtime') = ?2
+      WHERE q.exam_id = ?1 AND q.deleted_at IS NULL AND s.deleted_at IS NULL AND DATE(s.submitted_at, 'localtime') = ?2
       UNION ALL
       SELECT q.id AS question_id, CASE WHEN q.is_correct = 1 THEN 1 ELSE 0 END AS correct
       FROM questions q
       WHERE q.exam_id = ?1 AND q.deleted_at IS NULL AND q.last_attempt_at IS NOT NULL
         AND DATE(q.last_attempt_at, 'localtime') = ?2
-        AND NOT EXISTS (SELECT 1 FROM answer_submissions s2 WHERE s2.question_id = q.id)
+        AND NOT EXISTS (SELECT 1 FROM answer_submissions s2 WHERE s2.question_id = q.id AND s2.deleted_at IS NULL)
     ) GROUP BY question_id`, [examId, date]);
   return { ids: rows.map(row => row.question_id), correct: rows.filter(row => row.correct === 1).length };
 }

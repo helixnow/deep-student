@@ -58,7 +58,10 @@ describe('ReviewSession — answer before revealing', () => {
     expect(screen.getByRole('button', { name: /核对答案/ })).toBeInTheDocument();
     reveal();
     expect(screen.getByTestId('review-verdict').textContent).toContain('你选了 A，正确是 B');
-    expect(screen.getByTestId('review-options').querySelector('[data-wrong]')?.textContent).toContain('4');
+    const wrong = screen.getByTestId('review-options').querySelector('[data-wrong]');
+    expect(wrong?.textContent).toContain('4');
+    expect(wrong).toBeDisabled();
+    expect(wrong).toHaveClass('disabled:!opacity-100');
     expect(screen.getByRole('button', { name: /重来/ })).toHaveAttribute('data-suggested', 'true');
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
@@ -99,6 +102,7 @@ describe('ReviewSession — answer before revealing', () => {
     fireEvent.click(option('A\\.\\s*x'));
     reveal();
     expect(screen.getByTestId('review-options').querySelectorAll('[data-correct]')).toHaveLength(0);
+    expect(screen.getByTestId('review-options').querySelector('[data-wrong]')).toBeNull();
     expect(screen.queryByTestId('review-verdict')).toBeNull();
   });
 

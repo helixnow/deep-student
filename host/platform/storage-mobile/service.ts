@@ -90,6 +90,7 @@ export class MobileStorageService implements StorageService {
     onLateError: error => this.log('error', `${error.message}: ${errorText(error.cause)}`),
   });
   private maintenanceActive = false;
+  get inMaintenance(): boolean { return this.maintenanceActive; }
   private readonly maintenance = new Set<DatabaseName>();
   private startupReport: MigrationReport | null = null;
   private coreRecovery?: StartupCoreRecovery;

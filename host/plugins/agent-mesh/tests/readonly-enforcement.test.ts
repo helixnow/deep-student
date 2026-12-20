@@ -202,10 +202,19 @@ describe('end-to-end mesh_delegate_agent(readOnly: true) enforcement', () => {
       dispose() {},
     };
 
+    // Git/FS preflight may still be running when startTurn returns. A decision before
+    // approval_requested is correctly rejected, leaving the fake adapter waiting forever.
+    let signalApproval!: (threadId: string) => void;
+    const approvalReady = new Promise<string>((resolve) => { signalApproval = resolve; });
     const orchestrator = new MeshOrchestrator({
       inMemoryDb: true,
       adapters,
       bridgeServer,
+      emitEvent(event) {
+        if (event.type === 'approval_requested' && event.approval.requestId === 'req-write-1') {
+          signalApproval(event.threadId);
+        }
+      },
     });
 
     try {
@@ -218,13 +227,14 @@ describe('end-to-end mesh_delegate_agent(readOnly: true) enforcement', () => {
         prompt: 'Edit src/app.ts',
         readOnly: false,
       });
-      await new Promise((r) => setTimeout(r, 25));
-      await orchestrator.respondApproval({
+      expect(await approvalReady).toBe(writeTurn.threadId);
+      const receipt = await orchestrator.respondApproval({
         threadId: writeTurn.threadId,
         requestId: 'req-write-1',
         approved: true,
         scope: 'session',
       });
+      expect(receipt.delivered).toBe(true);
       await orchestrator.waitForThreadIdle(writeTurn.threadId);
       expect(issuedScopes[0]?.readOnly).toBe(false);
 

@@ -4,7 +4,7 @@
  *
  * 实现使用 F4 平台模块 `host/platform/time`（chrono 0.4 兼容）。
  */
-import { now, toRfc3339 } from '../../../platform/time/index.ts';
+import { now, parseFlexibleTimestampMillis, toRfc3339 } from '../../../platform/time/index.ts';
 
 export interface UtcInstant {
   readonly nanos: bigint;
@@ -22,4 +22,12 @@ export function utcNow(): UtcInstant {
 /** Rust `(now + Duration::nanoseconds(delta)).to_rfc3339()`。 */
 export function rfcNanosAfter(instant: UtcInstant, delta: bigint): string {
   return toRfc3339(instant.nanos + delta);
+}
+
+/** The previous state may have come from a faster clock or a just-confirmed
+ * restoration. Sync compares milliseconds. Advance only the write stamp,
+ * never the rating instant, elapsed time, or scheduling inputs. */
+export function nextReviewStamp(instant: UtcInstant, previous: string): string {
+  const floor = parseFlexibleTimestampMillis(previous);
+  return floor !== null && floor >= instant.ms ? toRfc3339(BigInt(floor + 1) * 1_000_000n) : instant.rfc;
 }

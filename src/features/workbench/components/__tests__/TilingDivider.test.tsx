@@ -47,10 +47,28 @@ describe('TilingDivider stacking & foreground occlusion (S5-05)', () => {
     expect(divider).toHaveAttribute('tabindex', '0');
   });
 
+  it('keeps the exposed portion below a floating window between the two tiles', () => {
+    const left = makeWin({ id: 'left', displayMode: 'tiled-left', zIndex: 10 });
+    const right = makeWin({ id: 'right', displayMode: 'tiled-right', zIndex: 12 });
+    const middle = makeWin({ id: 'middle', displayMode: 'floating', zIndex: 11,
+      frame: { x: 460, y: 100, w: 300, h: 440 } });
+    useWindowStore.setState({ windows: { left, right, middle } });
+    render(<TilingDivider leftId="left" rightId="right" margin={8} />);
+    const divider = screen.getByRole('separator');
+    expect(Number(divider.style.zIndex)).toBeLessThan(middle.zIndex);
+    expect(divider.style.pointerEvents).toBe('auto');
+    expect(divider).toHaveAttribute('tabindex', '0');
+    expect(screen.getByTestId('wb-tiling-restore-button')).toBeDisabled();
+    expect(screen.getByTestId('wb-tiling-restore-button')).toHaveAttribute('tabindex', '-1');
+    act(() => useWindowStore.setState({ windows: { left, right, middle: { ...middle, minimized: true } } }));
+    expect(divider.style.zIndex).toBe('12');
+    expect(screen.getByTestId('wb-tiling-restore-button')).toBeEnabled();
+  });
+
   it('drops pointer events and marks aria-hidden when a non-minimized foreground window has higher zIndex', () => {
     const left = makeWin({ id: 'left', displayMode: 'tiled-left', zIndex: 10 });
     const right = makeWin({ id: 'right', displayMode: 'tiled-right', zIndex: 12 });
-    const modal = makeWin({ id: 'modal', displayMode: 'floating', zIndex: 25 });
+    const modal = makeWin({ id: 'modal', displayMode: 'floating', zIndex: 25, frame: { x: 0, y: 0, w: 1200, h: 800 } });
     act(() => {
       useWindowStore.setState({
         windows: { left, right, modal },
@@ -75,6 +93,19 @@ describe('TilingDivider stacking & foreground occlusion (S5-05)', () => {
     });
     expect(divider.style.pointerEvents).toBe('auto');
     expect(divider).not.toHaveAttribute('aria-hidden');
+  });
+
+  it('keeps the exposed divider usable above a background maximized window and beside a partial float', () => {
+    const left = makeWin({ id: 'left', displayMode: 'tiled-left', zIndex: 12 });
+    const right = makeWin({ id: 'right', displayMode: 'tiled-right', zIndex: 13 });
+    const bg = makeWin({ id: 'bg', displayMode: 'maximized', zIndex: 11 });
+    const front = makeWin({ id: 'front', displayMode: 'floating', zIndex: 14 });
+    useWindowStore.setState({ windows: { left, right, bg, front } });
+    render(<TilingDivider leftId="left" rightId="right" margin={8} />);
+    expect(screen.getByRole('separator')).toHaveAttribute('tabindex', '0');
+    expect(screen.getByTestId('wb-tiling-restore-button')).toBeEnabled();
+    act(() => useWindowStore.setState({ windows: { left, right, bg: { ...bg, zIndex: 15 } } }));
+    expect(screen.getByTestId('wb-tiling-restore-button')).toBeDisabled();
   });
 
   it('disables pointer events when a non-minimized window is maximized over the tiled pair', () => {

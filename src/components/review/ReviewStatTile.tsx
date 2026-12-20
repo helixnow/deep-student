@@ -39,8 +39,8 @@ export const ReviewStatTile: React.FC<ReviewStatTileProps> = ({
     )}
   >
     <div className="flex items-center justify-between gap-2">
-      <span className="truncate text-xs text-muted-foreground">{label}</span>
-      <span className={cn('shrink-0 opacity-75', color)}>{icon}</span>
+      <span className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">{label}</span>
+      <span className={cn('hidden shrink-0 opacity-75 min-[380px]:inline', color)}>{icon}</span>
     </div>
     <div className="flex items-baseline justify-between gap-2 min-w-0">
       <p className={cn('text-base font-mono font-semibold leading-none tabular-nums', color)}>{value}</p>

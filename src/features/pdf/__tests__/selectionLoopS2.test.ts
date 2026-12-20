@@ -48,7 +48,7 @@ vi.mock('@/utils/chatApi', () => ({
   enqueueAnkiLibraryCard: mocks.enqueueAnkiLibraryCard,
 }));
 
-vi.mock('@/features/flashcards', () => ({
+vi.mock('@/events/flashcards', () => ({
   requestFlashcardsDueRefresh: mocks.requestFlashcardsDueRefresh,
 }));
 
@@ -178,6 +178,37 @@ describe('Gap S2-A: 1-Click Append to Active Note with View & Undo', () => {
 });
 
 describe('Gap S2-B: Quick Card (Local) zero-LLM flashcard creation with pdfref:// origin', () => {
+  it('leaves the question blank for prose and keeps the complete answer including line breaks', () => {
+    for (const text of ['NADPH 为卡尔文循环提供还原力。', 'NADPH 为卡尔文循环提供还原力。\nATP 提供能量。']) {
+      const draft = buildQuickCardDraft({ text, documentTitle: 'photosynthesis.pdf', page: 17 });
+      expect(draft.front).toBe('');
+      expect(draft.back).toBe(text);
+    }
+  });
+
+  it('recovers a lost review receipt without creating a second local card or review entry', async () => {
+    const queue = new Set<string>();
+    mocks.saveAnkiCards.mockResolvedValueOnce({ savedIds: ['card_saved'] });
+    mocks.enqueueAnkiLibraryCard.mockImplementationOnce(async (id: string) => {
+      queue.add(id);
+      throw new Error('lost receipt after write');
+    }).mockImplementationOnce(async (id: string) => {
+      if (queue.has(id)) return { enqueued: 0 };
+      throw new Error('unexpected card id');
+    });
+    const result = await createQuickLocalCard({
+      mode: 'basic', front: '什么物质提供还原力？', back: 'NADPH', sourceText: 'NADPH',
+    }, fakeT);
+    expect(result).toMatchObject({ ok: true, cardId: 'card_saved' });
+    expect(mocks.showGlobalNotification.mock.calls.map(([kind]) => kind)).toEqual(['warning']);
+    expect(mocks.requestFlashcardsDueRefresh).not.toHaveBeenCalled();
+    await mocks.showGlobalNotification.mock.calls[0][3].action.onClick();
+    expect(mocks.saveAnkiCards).toHaveBeenCalledOnce();
+    expect(mocks.enqueueAnkiLibraryCard.mock.calls).toEqual([['card_saved'], ['card_saved']]);
+    expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledOnce();
+    expect(mocks.showGlobalNotification.mock.calls.map(([kind]) => kind)).toEqual(['warning', 'success']);
+  });
+
   it('prefills valid Basic and Cloze drafts locally and wraps selections into numbered clozes', () => {
     const draft = buildQuickCardDraft({
       text: 'Self-Attention: relates different positions of a single sequence',
@@ -242,6 +273,35 @@ describe('Gap S2-B: Quick Card (Local) zero-LLM flashcard creation with pdfref:/
     expect(mocks.enqueueAnkiLibraryCard).toHaveBeenCalledWith('card_local_1');
     expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(1);
     expect(mocks.upsertAnchorEdges).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the PDF backlink and retries only the saved card when review is unavailable', async () => {
+    mocks.saveAnkiCards.mockResolvedValueOnce({ savedIds: ['card_pending'] });
+    mocks.enqueueAnkiLibraryCard.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ enqueued: 1 });
+    const result = await createQuickLocalCard(
+      {
+        mode: 'basic',
+        front: 'What is d_k?',
+        back: '64',
+        sourceText: 'd_k = 64',
+        sourceId: 'file_arxiv_1',
+        documentTitle: 'Attention.pdf',
+        page: 5,
+      },
+      fakeT,
+    );
+
+    expect(result).toMatchObject({ ok: true, cardId: 'card_pending' });
+    expect(mocks.upsertAnchorEdges).toHaveBeenCalledOnce();
+    expect(mocks.showGlobalNotification.mock.calls.map(([kind]) => kind)).toEqual(['warning']);
+    expect(mocks.requestFlashcardsDueRefresh).not.toHaveBeenCalled();
+
+    await mocks.showGlobalNotification.mock.calls[0][3].action.onClick();
+    expect(mocks.saveAnkiCards).toHaveBeenCalledOnce();
+    expect(mocks.upsertAnchorEdges).toHaveBeenCalledOnce();
+    expect(mocks.enqueueAnkiLibraryCard.mock.calls).toEqual([['card_pending'], ['card_pending']]);
+    expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledOnce();
+    expect(mocks.showGlobalNotification.mock.calls.map(([kind]) => kind)).toEqual(['warning', 'success']);
   });
 
   it('validates and persists Cloze cards locally', async () => {

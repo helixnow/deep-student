@@ -200,7 +200,7 @@ interface FinderState {
   /** 当前路径 */
   currentPath: FinderPath;
   /** 历史记录栈 */
-  history: FinderPath[];
+  history: Array<FinderPath & { searchQuery?: string }>;
   /** 当前历史索引 */
   historyIndex: number;
   
@@ -294,7 +294,7 @@ interface FinderState {
    */
   refresh: (opts?: { silent?: boolean }) => Promise<void>;
   /** 查询指定路径的内容，不改变全局路径或列表状态。 */
-  queryItemsForPath: (path: FinderPath) => Promise<QueryItemsForPathResult>;
+  queryItemsForPath: (path: FinderPath, isCurrent?: () => boolean) => Promise<QueryItemsForPathResult>;
   /** 加载目录内容 */
   loadItems: (opts?: { silent?: boolean }) => Promise<void>;
   
@@ -528,6 +528,37 @@ function getDefaultStorage(): PersistStorageLike | null {
 
 export type FinderStoreApi = ReturnType<typeof createFinderStore>;
 
+// 只在离开时写入当前历史项。搜索词不进入路径、面包屑或持久化偏好。
+function saveFinderHistory(state: FinderState, truncateForward = false) {
+  const { history, historyIndex, searchQuery, currentPath } = state;
+  const saved = history.slice(0, truncateForward ? historyIndex + 1 : undefined);
+  saved[historyIndex] = searchQuery ? { ...currentPath, searchQuery } : currentPath;
+  return saved;
+}
+
+function moveInFinderHistory(state: FinderState, step: -1 | 1): Partial<FinderState> | FinderState {
+  const historyIndex = state.historyIndex + step;
+  const entry = state.history[historyIndex];
+  if (!entry) return state;
+  const { searchQuery = '', ...currentPath } = entry;
+  const changed = currentPath.folderId !== state.currentPath.folderId
+    || currentPath.viewKind !== state.currentPath.viewKind
+    || currentPath.typeFilter !== state.currentPath.typeFilter
+    || searchQuery !== state.searchQuery;
+  return {
+    history: saveFinderHistory(state),
+    historyIndex,
+    currentPath,
+    selectedIds: new Set<string>(),
+    lastSelectedId: null,
+    searchQuery,
+    isSearching: Boolean(searchQuery.trim()),
+    searchMeta: null,
+    ...(changed ? { items: [], isLoading: Boolean(searchQuery.trim()) } : {}),
+    _currentRequestId: state._currentRequestId + 1,
+  };
+}
+
 export function createFinderStore(bucketId: string) {
   const initialPreferences = resolveInitialViewPreferences(bucketId, getDefaultStorage());
 
@@ -571,13 +602,13 @@ export function createFinderStore(bucketId: string) {
       
       // Actions
       navigateTo: (path: FinderPath) => {
-        const { currentPath: prevPath, history, historyIndex, _currentRequestId } = get();
+        const { currentPath: prevPath, _currentRequestId } = get();
         const pathChanged =
           path.folderId !== prevPath.folderId ||
           path.viewKind !== prevPath.viewKind ||
           path.typeFilter !== prevPath.typeFilter;
         // 截断历史记录，添加新路径
-        let newHistory = history.slice(0, historyIndex + 1);
+        let newHistory = saveFinderHistory(get(), true);
         newHistory.push(path);
         
         // ★ 如果超过上限，移除最旧的记录，防止内存无限增长
@@ -674,52 +705,9 @@ export function createFinderStore(bucketId: string) {
         get().navigateTo(newPath);
       },
       
-      goBack: () => {
-        const { currentPath: prevPath, historyIndex, history, _currentRequestId } = get();
-        if (historyIndex > 0) {
-          const newIndex = historyIndex - 1;
-          const nextPath = history[newIndex];
-          const pathChanged =
-            nextPath.folderId !== prevPath.folderId ||
-            nextPath.viewKind !== prevPath.viewKind ||
-            nextPath.typeFilter !== prevPath.typeFilter;
-          set({
-            historyIndex: newIndex,
-            currentPath: nextPath,
-            selectedIds: new Set(),
-            lastSelectedId: null,
-            searchQuery: '',
-            isSearching: false,
-            searchMeta: null,
-            ...(pathChanged ? { items: [] } : {}),
-            _currentRequestId: _currentRequestId + 1,
-          });
-        }
-      },
-      
-      goForward: () => {
-        const { currentPath: prevPath, historyIndex, history, _currentRequestId } = get();
-        if (historyIndex < history.length - 1) {
-          const newIndex = historyIndex + 1;
-          const nextPath = history[newIndex];
-          const pathChanged =
-            nextPath.folderId !== prevPath.folderId ||
-            nextPath.viewKind !== prevPath.viewKind ||
-            nextPath.typeFilter !== prevPath.typeFilter;
-          set({
-            historyIndex: newIndex,
-            currentPath: nextPath,
-            selectedIds: new Set(),
-            lastSelectedId: null,
-            searchQuery: '',
-            isSearching: false,
-            searchMeta: null,
-            ...(pathChanged ? { items: [] } : {}),
-            _currentRequestId: _currentRequestId + 1,
-          });
-        }
-      },
-      
+      goBack: () => set((state) => moveInFinderHistory(state, -1)),
+      goForward: () => set((state) => moveInFinderHistory(state, 1)),
+
       // ★ 2026-01-15: 设置当前路径但不添加历史记录（用于外部同步）
       // 解决 NavigationContext 和 finderStore 两个历史栈互相干扰导致的循环问题
       setCurrentPathWithoutHistory: async (folderId: string | null) => {
@@ -969,7 +957,7 @@ export function createFinderStore(bucketId: string) {
           const { selectedIds, lastSelectedId, items: previousItems } = get();
           const truncated = currentPath.viewKind === 'trash'
             ? resultsTruncated
-            : isResultTruncated(result.value.length, effectiveLimit);
+            : options.limit != null && isResultTruncated(result.value.length, effectiveLimit);
           const searchMeta = { truncated, limit: effectiveLimit };
 
           // 列表无差异时尽量跳过写入；仅同步 searchMeta / loading 收尾
@@ -1026,7 +1014,7 @@ export function createFinderStore(bucketId: string) {
         }
       },
       
-      queryItemsForPath: async (path) => {
+      queryItemsForPath: async (path, isCurrent) => {
         const { sortBy, sortOrder } = get();
         const options = getDstuListOptionsForPath(path, sortBy, sortOrder);
 
@@ -1075,6 +1063,20 @@ export function createFinderStore(bucketId: string) {
               ? visibleTrash.filter((item) => item.type === path.typeFilter)
               : visibleTrash,
           };
+        }
+
+        // “全部笔记”会在前端按复习日或掌握状态分组。须和今日学习一样读取所有页，
+        // 否则默认的前 50 条会把较早的笔记（包括子文件夹内的笔记）排除在外。
+        if (path.viewKind === 'folder' && path.typeFilter === 'note' && path.folderId === null) {
+          const notes: DstuNode[] = [];
+          const limit = 500;
+          for (let offset = 0; ; offset += limit) {
+            const page = await dstu.list('/', { ...options, offset, limit });
+            if (!page.ok) return page;
+            if (isCurrent && !isCurrent()) return { ok: true, value: [] };
+            notes.push(...page.value.filter(item => !isInternalMemoryVfsNode(item)));
+            if (page.value.length < limit) return { ok: true, value: notes };
+          }
         }
 
         const result = path.viewKind === 'favorites'
@@ -1129,7 +1131,7 @@ export function createFinderStore(bucketId: string) {
         };
 
         const { currentPath, queryItemsForPath } = get();
-        const result = await queryItemsForPath(currentPath);
+        const result = await queryItemsForPath(currentPath, () => get()._currentRequestId === requestId);
 
         // 查询期间若已有更新请求，成功和失败结果都必须丢弃。旧实现只在成功
         // 分支检查，导致迟到的失败会清空新视图列表并覆盖其 loading / error。

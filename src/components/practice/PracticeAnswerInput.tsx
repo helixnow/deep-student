@@ -117,9 +117,9 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
                 key={option.key}
                 className={cn(
                   'ui-press group flex min-h-[var(--touch-target-size)] cursor-pointer items-start gap-3 rounded-xl border px-4 py-3 transition-[background-color,border-color,box-shadow,transform] duration-150 motion-reduce:transition-none',
-                  'focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-1',
+                  'has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring has-[:focus-visible]:ring-offset-1',
                   checked
-                    ? 'border-primary/60 bg-primary/[0.08] shadow-soft'
+                    ? 'border-primary/60 bg-primary/[0.08]'
                     : 'border-border/45 bg-card/60 hover:border-border/80 hover:bg-foreground/[0.03]',
                 )}
               >

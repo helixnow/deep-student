@@ -36,7 +36,6 @@ import {
 // 🚀 性能优化：ChatV2Page 改为懒加载，见 lazyComponents.tsx
 // NT-1: NoteEditorPortal（白板远程桌面模式遗留，恒 return null）已随死渲染路径移除
 // 🚀 性能优化：TreeDragTest, PdfReader, LearningHubPage 改为懒加载
-import { LearningHubNavigationProvider } from './features/learning-hub';
 import { setActiveOpenResourceHandler } from './dstu/openResource';
 import { pageLifecycleTracker } from './debug-panel/services/pageLifecycleTracker';
 import 'overlayscrollbars/overlayscrollbars.css';

@@ -2,6 +2,8 @@ import React from 'react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { CommandPaletteProvider, useCommandPalette } from '../CommandPaletteProvider';
+import { addTypedEventListener } from '@/events';
+import { MENU_COMMAND_PALETTE_EVENT, menuAccelerator } from '@/menu';
 import { commandRegistry } from '../registry/commandRegistry';
 import { notifyWorkbenchHostChanged, setWorkbenchHostBridge } from '@/shared/workbenchHost';
 import { useWorkbenchShortcuts } from '@/features/workbench/hooks/useWorkbenchShortcuts';
@@ -59,6 +61,26 @@ describe('CommandPaletteProvider workbench commands & Settings Ctrl+K capture (S
     closeAppsPanel();
   });
 
+  it('opens the palette directly from the macOS menu independently of keyboard bindings', () => {
+    expect(menuAccelerator('mod+k')).toBe('CmdOrCtrl+K');
+    expect(menuAccelerator('mod+shift+p')).toBe('CmdOrCtrl+Shift+P');
+    expect(menuAccelerator(undefined)).toBeNull();
+    const opened = vi.fn();
+    const dispose = addTypedEventListener('workbench:open-apps-panel', opened);
+    try {
+      render(
+        <CommandPaletteProvider currentView="chat-v2" workbenchActive navigate={vi.fn()}
+          toggleTheme={vi.fn()} isDarkMode={false} switchLanguage={vi.fn()}>
+          <Probe />
+        </CommandPaletteProvider>,
+      );
+      window.dispatchEvent(new CustomEvent(MENU_COMMAND_PALETTE_EVENT));
+      expect(opened).toHaveBeenCalledOnce();
+    } finally {
+      dispose();
+    }
+  });
+
   it('triggers toggleWorkbenchAppsPanel on Ctrl+K even when Settings child calls stopPropagation inside an input', () => {
     const toggleAppsPanel = vi.fn();
     setWorkbenchHostBridge({
@@ -101,10 +123,9 @@ describe('CommandPaletteProvider workbench commands & Settings Ctrl+K capture (S
   it('registers tileLeft, tileRight, restoreFloating, and expose while workbenchActive and dispatches window events', () => {
     const observed: string[] = [];
     const dispatchedActions: string[] = [];
-    const onCmd = (ev: Event) => {
-      dispatchedActions.push((ev as CustomEvent<{ action?: string }>).detail?.action ?? '');
-    };
-    window.addEventListener('workbench:window-command', onCmd);
+    const dispose = addTypedEventListener<{ action?: string }>('workbench:window-command', detail => {
+      dispatchedActions.push(detail?.action ?? '');
+    });
 
     try {
       const { unmount } = render(
@@ -132,7 +153,7 @@ describe('CommandPaletteProvider workbench commands & Settings Ctrl+K capture (S
       unmount();
       expect(commandRegistry.getAll().some((cmd) => cmd.id === 'workbench.tile-left')).toBe(false);
     } finally {
-      window.removeEventListener('workbench:window-command', onCmd);
+      dispose();
     }
   });
 
@@ -175,6 +196,12 @@ describe('CommandPaletteProvider workbench commands & Settings Ctrl+K capture (S
 
     const settingsInput = screen.getByTestId('settings-window-input');
     settingsInput.focus();
+
+    const dialog = settingsInput.parentElement!;
+    dialog.setAttribute('aria-modal', 'true');
+    fireEvent.keyDown(settingsInput, { key: 'k', code: 'KeyK', ctrlKey: true });
+    expect(isAppsPanelOpen()).toBe(false);
+    dialog.removeAttribute('aria-modal');
 
     fireEvent.keyDown(settingsInput, { key: 'k', code: 'KeyK', ctrlKey: true });
     expect(isAppsPanelOpen()).toBe(true);

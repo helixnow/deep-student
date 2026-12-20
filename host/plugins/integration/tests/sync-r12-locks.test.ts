@@ -99,6 +99,13 @@ it('whole_file_download_path_fails_closed_on_half_package', async () => {
   expect(readFileOrNull(join(localDir, `${uploaded.version.id}.zip`))).toBeNull();
   expect(readFileOrNull(join(localDir, `.${uploaded.version.id}.zip.part`))).toBeNull();
 
+  const previous = join(localDir, `${uploaded.version.id}.zip`);
+  writeFileSync(previous, 'prior download');
+  await expect(host.invoke('cloud_sync_download', {
+    config, versionId: uploaded.version.id, localDir,
+  })).rejects.toThrow(/65540.*20000.*保留本地原文件.*重试整包下载/);
+  expect(readFileSync(previous, 'utf8')).toBe('prior download');
+
   // 云端恢复正常后重试成功，字节逐位一致。
   dav.files.set(objectKey, { data: payload, lastModified: new Date() });
   const downloaded = await host.invoke('cloud_sync_download', {
@@ -267,7 +274,7 @@ it('r12_source_lock_delta_upload_has_zero_production_wiring', async () => {
   expect(apiWithoutReexports()).not.toContain('publishVerifiedStaging');
 });
 
-it('source_lock_backup_lease_has_zero_production_wiring', async () => {
+it('whole ZIP publication never acquires a backup-v2 repository or record lease', async () => {
   const { host, dav } = await setupCloudHost();
   const zipPath = temporaryFile('backup.zip', Buffer.from('PK\u0003\u0004backup-lease'));
 
@@ -277,6 +284,10 @@ it('source_lock_backup_lease_has_zero_production_wiring', async () => {
   expect(keys.filter(key => key.includes('backup-v2/locks/'))).toEqual([]);
   expect(keys.filter(key => key.includes('data_governance/locks/sync-target'))).toEqual([]);
   expect(keys.some(key => key.startsWith(joinPath(dav.root, 'backups/')))).toBe(true);
+  // The final directory is insufficient evidence: a wrongly acquired lock may
+  // already have been released. Check every read and write made by the command.
+  expect(dav.requests.filter(key => /\/(backup-v2|data_governance)\/locks\//.test(key))).toEqual([]);
+  expect(dav.requests.some(key => key.includes('/backup-locks/'))).toBe(true);
 
   // sync_r12_backup_lease.rs:369-470 source lock over every Host production source file.
   expect(productionFileCount()).toBeGreaterThan(50);
@@ -288,12 +299,100 @@ it('source_lock_backup_lease_has_zero_production_wiring', async () => {
   expect(upload).toContain('acquireBackupRepoLease');
   expect(upload).not.toContain("'data_governance/locks/sync-target'");
   expect(apiWithoutReexports()).not.toMatch(/backup_lease|BACKUP_LEASE_HELD|acquireBackupRepoLease/);
-  // Allowed: the lease module, its shared core (lease.ts), the unwired delta primitives and api.ts.
+  // A whole ZIP now needs a per-index lease for cloned profiles. The shared
+  // module is allowed, but the backup-v2 repository primitive remains unwired.
   const allowed = new Set([
     `${SP}/api.ts`, `${SP}/src/backup_lease.ts`, `${SP}/src/lease.ts`,
     `${SP}/src/delta_gc.ts`, `${SP}/src/delta_restore.ts`, `${SP}/src/delta_upload.ts`,
   ]);
-  expect(filesMentioning('backup_lease', 'BACKUP_LEASE_HELD', 'acquireBackupRepoLease').filter(file => !allowed.has(file))).toEqual([]);
+  expect(filesMentioning('BACKUP_LEASE_HELD', 'acquireBackupRepoLease', 'BACKUP_LEASE_SPEC')
+    .filter(file => !allowed.has(file))).toEqual([]);
+  expect(filesMentioning('backup_lease').filter(file => !allowed.has(file))).toEqual([SYNC_MANAGER]);
+  expect(readSource(SYNC_MANAGER)).toContain('acquireBackupManifestLease');
+});
+
+it('overlapping commands serialize cloned profiles and permit an independent writer', async () => {
+  const { host, dav } = await setupCloudHost();
+  const { host: clone } = await setupCloudHost();
+  const { host: other } = await setupCloudHost(null, 'l22-other-device');
+  const config = davConfig(dav.endpoint);
+  const device = await host.invoke('cloud_sync_get_device_id') as string;
+  expect(await clone.invoke('cloud_sync_get_device_id')).toBe(device);
+  expect(await other.invoke('cloud_sync_get_device_id')).not.toBe(device);
+  const index = joinPath(dav.root, `manifests/${deviceIdShortHash(device)}.json`);
+  const upload = (client: TestHost, name: string) => client.invoke('cloud_sync_upload', {
+    config, zipPath: temporaryFile('backup.zip', Buffer.from(name)),
+  }) as Promise<{ version: { id: string } }>;
+  const base = await upload(host, 'original');
+  // Hold the response to the real HTTP staging PUT. The initial writer owns
+  // the lease and has yet to finish comparing/publishing the final index.
+  let notify!: (ack: () => void) => void;
+  const staged = new Promise<() => void>(resolve => { notify = resolve; });
+  dav.afterPut = (key, ack) => {
+    if (!key.startsWith(`${index}.tmp-`)) return ack();
+    delete dav.afterPut;
+    notify(ack);
+  };
+  const first = upload(host, 'first');
+  const release = await Promise.race([staged, first.then(() => { throw new Error('no staged index'); })]);
+  try {
+    expect([...dav.files.keys()].filter(key => key.includes('/backup-locks/'))).toHaveLength(1);
+    await expect(upload(clone, 'rejected')).rejects.toThrow('E_BACKUP_LEASE_HELD');
+    await expect(clone.invoke('cloud_sync_delete_version', { config, versionId: base.version.id }))
+      .rejects.toThrow('E_BACKUP_LEASE_HELD');
+    await upload(other, 'peer');
+  } finally { release(); await first; }
+  await upload(clone, 'retry');
+  expect([...dav.files.keys()].filter(key => key.includes('/backup-locks/'))).toEqual([]);
+  const items = await other.invoke('cloud_sync_list_versions', { config }) as Array<{ id: string }>;
+  expect(items).toHaveLength(4);
+  const bodies = items.map(({ id }) => dav.files.get(joinPath(dav.root, `backups/${id}.zip`))?.data.toString());
+  expect(bodies.sort()).toEqual(['first', 'original', 'peer', 'retry']);
+  expect([...dav.files.keys()].filter(key => key.includes('/backups/'))).toHaveLength(4);
+});
+
+it('a lost final verification returns an actionable command code without a successful progress event', async () => {
+  const { host, dav } = await setupCloudHost();
+  const config = davConfig(dav.endpoint);
+  const device = await host.invoke('cloud_sync_get_device_id') as string;
+  const index = joinPath(dav.root, `manifests/${deviceIdShortHash(device)}.json`);
+  dav.afterPut = (key, acknowledge) => {
+    if (key === index) dav.failGetKeys.add(key);
+    acknowledge();
+  };
+  const payload = Buffer.from('committed before a read timeout');
+  await expect(host.invoke('cloud_sync_upload', {
+    config, zipPath: temporaryFile('backup.zip', payload),
+  })).rejects.toMatchObject({
+    details: { code: 'E_VERIFIED_PUBLISH_UNCONFIRMED' },
+    message: expect.stringMatching(/E_VERIFIED_PUBLISH_UNCONFIRMED.*500.*刷新历史/),
+  });
+  const progress = host.eventsNamed('cloud-sync-progress') as Array<{ stage: string }>;
+  expect(progress.some(event => event.stage === 'transferring')).toBe(true);
+  expect(progress.some(event => event.stage === 'done')).toBe(false);
+  dav.failGetKeys.clear();
+  const versions = await host.invoke('cloud_sync_list_versions', { config }) as Array<{ id: string }>;
+  expect(versions).toHaveLength(1);
+  expect(dav.files.get(joinPath(dav.root, `backups/${versions[0]!.id}.zip`))?.data).toEqual(payload);
+  expect([...dav.files.keys()].some(key => key.startsWith(`${index}.tmp-`))).toBe(true);
+});
+
+it('a conditional conflict reaches the command boundary and keeps the peer ZIP visible', async () => {
+  const { host, dav } = await setupCloudHost();
+  const config = davConfig(dav.endpoint);
+  const device = await host.invoke('cloud_sync_get_device_id') as string;
+  const index = joinPath(dav.root, `manifests/${deviceIdShortHash(device)}.json`);
+  dav.beforeConditionalCreate = key => {
+    if (key === index) seedCloudVersion(dav, device, 'peer-commit', Buffer.from('peer'));
+  };
+  await expect(host.invoke('cloud_sync_upload', {
+    config, zipPath: temporaryFile('backup.zip', Buffer.from('current')),
+  })).rejects.toMatchObject({
+    error_type: 'Conflict', details: { code: 'E_VERIFIED_PUBLISH_CONFLICT' },
+    message: expect.stringContaining('E_VERIFIED_PUBLISH_CONFLICT'),
+  });
+  expect(await host.invoke('cloud_sync_list_versions', { config })).toEqual([expect.objectContaining({ id: 'peer-commit' })]);
+  expect([...dav.files.keys()].filter(key => key.includes('/backups/'))).toEqual([joinPath(dav.root, 'backups/peer-commit.zip')]);
 });
 
 it('new_upload_object_name_contains_no_time_or_device', async () => {
@@ -379,14 +478,15 @@ it('legacy_style_reader_can_fetch_new_object_by_manifest_id', async () => {
   expect(readFileSync(downloaded.localPath)).toEqual(payload);
 });
 
-it('legacy_device_manifest_migrates_on_save', async () => {
+it('new saves keep a raw-name writer authoritative for its own additions and deletions', async () => {
   const { host, dav } = await setupCloudHost();
   const config = davConfig(dav.endpoint);
   const deviceId = await host.invoke('cloud_sync_get_device_id') as string;
   const versionId = '20260115-120000-123-device-abcd1234';
   const payload = Buffer.from('migrate-me');
   dav.files.set(joinPath(dav.root, `backups/${versionId}.zip`), { data: payload, lastModified: new Date() });
-  dav.files.set(joinPath(dav.root, `manifests/${deviceId}.json`), {
+  const legacyKey = joinPath(dav.root, `manifests/${deviceId}.json`);
+  dav.files.set(legacyKey, {
     data: Buffer.from(JSON.stringify({
       version: 1,
       latest: versionId,
@@ -404,18 +504,138 @@ it('legacy_device_manifest_migrates_on_save', async () => {
 
   const status = await host.invoke('cloud_sync_get_status', { config }) as { lastSyncTime?: string | null };
   expect(status.lastSyncTime).toBeTruthy();
+  const before = dav.files.get(legacyKey)!;
+  const list = async () => (await host.invoke('cloud_sync_list_versions', { config }) as Array<{ id: string }>)
+    .map(item => item.id).sort();
+  const download = async (id: string) => {
+    const result = await host.invoke('cloud_sync_download', {
+      config, versionId: id, localDir: temporaryDir('legacy-read'),
+    }) as { localPath: string };
+    return readFileSync(result.localPath);
+  };
+  await expect(host.invoke('cloud_sync_delete_version', { config, versionId }))
+    .rejects.toThrow('E_CLOUD_LEGACY_VERSION_READ_ONLY');
+  expect(await download(versionId)).toEqual(payload);
 
   const zipPath = temporaryFile('backup.zip', Buffer.from('after-migrate'));
   const uploaded = await host.invoke('cloud_sync_upload', { config, zipPath }) as { version: { id: string } };
 
-  expect(dav.files.has(joinPath(dav.root, `manifests/${deviceId}.json`))).toBe(false);
+  // Unconditionally deleting the raw key can erase a concurrent legacy PUT.
+  // Copying its versions into the new key resurrects subsequent old-client
+  // deletions. Both clients must retain ownership of their own history.
+  expect(dav.files.get(legacyKey)).toEqual(before);
   const migratedKey = joinPath(dav.root, `manifests/${deviceIdShortHash(deviceId)}.json`);
   const migrated = dav.files.get(migratedKey);
   expect(migrated).toBeDefined();
   const parsed = JSON.parse(Buffer.from(migrated!.data).toString('utf8')) as { versions: Array<{ id: string }> };
   const ids = parsed.versions.map(version => version.id);
-  expect(ids).toContain(versionId);
-  expect(ids).toContain(uploaded.version.id);
+  expect(ids).toEqual([uploaded.version.id]);
+  expect(await list()).toEqual([versionId, uploaded.version.id].sort());
+  expect(await download(versionId)).toEqual(payload);
+  expect(await download(uploaded.version.id)).toEqual(Buffer.from('after-migrate'));
+
+  const added = 'legacy-added';
+  const addedBytes = Buffer.from('old-client-addition');
+  const legacy = JSON.parse(before.data.toString('utf8'));
+  legacy.versions.unshift({ ...legacy.versions[0], id: added, size: addedBytes.length, checksum: sha256Hex(addedBytes) });
+  legacy.latest = added;
+  dav.files.set(joinPath(dav.root, `backups/${added}.zip`), { data: addedBytes, lastModified: new Date() });
+  dav.files.set(legacyKey, { data: Buffer.from(JSON.stringify(legacy)), lastModified: new Date() });
+  expect(await list()).toEqual([versionId, uploaded.version.id, added].sort());
+  expect(await download(added)).toEqual(addedBytes);
+
+  legacy.versions.pop();
+  dav.files.set(legacyKey, { data: Buffer.from(JSON.stringify(legacy)), lastModified: new Date() });
+  dav.files.delete(joinPath(dav.root, `backups/${versionId}.zip`));
+  expect(await list()).toEqual([uploaded.version.id, added].sort());
+  expect(await host.invoke('cloud_sync_get_status', { config })).toMatchObject({ cloudVersionCount: 2 });
+  await host.invoke('cloud_sync_upload', { config, zipPath });
+  expect(await list()).not.toContain(versionId);
+  expect(await download(added)).toEqual(addedBytes);
+});
+
+it('a raw client replacing its history during staging cannot resurrect the displaced ZIP', async () => {
+  const { host, dav } = await setupCloudHost();
+  const config = davConfig(dav.endpoint);
+  const device = await host.invoke('cloud_sync_get_device_id') as string;
+  const modern = joinPath(dav.root, `manifests/${deviceIdShortHash(device)}.json`);
+  const legacy = joinPath(dav.root, `manifests/${device}.json`);
+  seedCloudVersion(dav, device, 'old', Buffer.from('old bytes'), undefined, legacy);
+  dav.afterPut = (key, ack) => {
+    if (key.startsWith(`${modern}.tmp-`)) {
+      delete dav.afterPut;
+      seedCloudVersion(dav, device, 'added', Buffer.from('added bytes'), undefined, legacy);
+      dav.files.delete(joinPath(dav.root, 'backups/old.zip'));
+    }
+    ack();
+  };
+  const result = await host.invoke('cloud_sync_upload', {
+    config, zipPath: temporaryFile('backup.zip', Buffer.from('current')),
+  }) as { version: { id: string } };
+  expect(dav.afterPut).toBeUndefined();
+  const listed = await host.invoke('cloud_sync_list_versions', { config }) as Array<{ id: string }>;
+  expect(listed.map(v => v.id).sort()).toEqual(['added', result.version.id].sort());
+});
+
+it('shared aliases de-duplicate, and a foreign raw name cannot be overwritten by a hash collision', async () => {
+  const { host, dav } = await setupCloudHost();
+  const config = davConfig(dav.endpoint);
+  const device = await host.invoke('cloud_sync_get_device_id') as string;
+  const hash = deviceIdShortHash(device);
+  const modern = joinPath(dav.root, `manifests/${hash}.json`);
+  const legacy = joinPath(dav.root, `manifests/${device}.json`);
+  seedCloudVersion(dav, device, 'shared', Buffer.from('shared bytes'));
+  const shared = dav.files.get(modern)!;
+  dav.files.set(legacy, shared);
+  expect(await host.invoke('cloud_sync_list_versions', { config })).toHaveLength(1);
+  await expect(host.invoke('cloud_sync_delete_version', { config, versionId: 'shared' }))
+    .rejects.toThrow('E_CLOUD_LEGACY_VERSION_READ_ONLY');
+  expect(dav.files.get(modern)).toEqual(shared);
+  expect(dav.files.get(legacy)).toEqual(shared);
+  expect(dav.files.get(joinPath(dav.root, 'backups/shared.zip'))?.data.toString()).toBe('shared bytes');
+
+  seedCloudVersion(dav, hash, 'foreign', Buffer.from('foreign bytes'), undefined, modern);
+  const foreign = dav.files.get(modern)!;
+  await expect(host.invoke('cloud_sync_upload', {
+    config, zipPath: temporaryFile('backup.zip', Buffer.from('collision')),
+  })).rejects.toThrow('E_CLOUD_MANIFEST_CONFLICT');
+  expect(dav.files.get(modern)).toEqual(foreign);
+  expect(dav.files.get(legacy)).toEqual(shared);
+  expect([...dav.files.keys()].filter(key => key.includes('/backups/'))).toHaveLength(2);
+});
+
+it('pre-existing shared histories hide a physically removed ZIP without erasing the diagnostic index', async () => {
+  const { host, dav } = await setupCloudHost();
+  const config = davConfig(dav.endpoint);
+  const device = await host.invoke('cloud_sync_get_device_id') as string;
+  const modern = joinPath(dav.root, `manifests/${deviceIdShortHash(device)}.json`);
+  const legacy = joinPath(dav.root, `manifests/${device}.json`);
+  const key = joinPath(dav.root, 'backups/shared.zip');
+  const list = () => host.invoke('cloud_sync_list_versions', { config });
+  seedCloudVersion(dav, device, 'shared', Buffer.from('old shared ZIP'));
+  const saved = dav.files.get(key)!;
+  const modernIndex = dav.files.get(modern)!;
+  // A raw-only writer has removed its entry. A transient permission error
+  // on the ZIP cannot be interpreted as evidence that its file was removed.
+  dav.files.set(legacy, {
+    data: Buffer.from(JSON.stringify({ version: 1, versions: [], updatedAt: '2026-01-16T12:00:00Z' })),
+    lastModified: new Date(),
+  });
+  dav.denyStatKeys.add(key);
+  await expect(list()).rejects.toThrow(/403|权限|拒绝/);
+  dav.denyStatKeys.clear();
+  expect(await list()).toHaveLength(1);
+  dav.files.delete(key);
+  expect(await list()).toEqual([]);
+  expect(await host.invoke('cloud_sync_get_status', { config })).toMatchObject({ cloudVersionCount: 0 });
+  expect(dav.files.get(modern)).toEqual(modernIndex);
+  await host.invoke('cloud_sync_upload', {
+    config, zipPath: temporaryFile('backup.zip', Buffer.from('next')),
+  });
+  expect(await list()).toHaveLength(1);
+  // Repairing the missing file alone is sufficient to recover the item.
+  dav.files.set(key, saved);
+  expect(await list()).toHaveLength(2);
 });
 
 it('new_marker_created_by_device_is_short_hash', async () => {
@@ -749,14 +969,20 @@ it('r12_markerless_plain_zip_can_start_new_encrypted_chain', async () => {
 // ------------------------------------------------------------------ helpers
 
 interface DavFile { data: Buffer; lastModified: Date }
-interface FakeDav { endpoint: string; root: string; files: Map<string, DavFile>; failGetKeys: Set<string> }
+interface FakeDav {
+  endpoint: string; root: string; files: Map<string, DavFile>; failGetKeys: Set<string>;
+  denyStatKeys: Set<string>;
+  requests: string[];
+  afterPut?: (key: string, acknowledge: () => void) => void;
+  beforeConditionalCreate?: (key: string) => void;
+}
 
 interface TestCredentials {
   webdavPassword: string | null;
   encryptionPassword: string | null;
 }
 
-async function setupCloudHost(encryptionPassword: string | null = null): Promise<{
+async function setupCloudHost(encryptionPassword: string | null = null, deviceId = 'l22-cloud-device'): Promise<{
   host: TestHost;
   dav: FakeDav;
   credentials: TestCredentials;
@@ -770,11 +996,11 @@ async function setupCloudHost(encryptionPassword: string | null = null): Promise
       secrets: {
         backup: backupCrypto,
         openStore() {
-          return { async getCloudCredentials() { return { ...credentials }; } };
+          return { async getStagedCloudCredentialsRecord() { return null; }, async getCloudCredentials() { return { ...credentials }; } };
         },
       },
       backup: backupServiceStub(() => credentials),
-      paths: testPaths(temporaryDir('device-id'), 'l22-cloud-device'),
+      paths: testPaths(temporaryDir('device-id'), deviceId),
     },
   });
   hosts.push(host);
@@ -829,12 +1055,13 @@ function seedCloudVersion(
   versionId: string,
   data: Uint8Array,
   timestamp = '2026-01-15T12:00:00Z',
+  manifestKey = joinPath(dav.root, `manifests/${deviceIdShortHash(deviceId)}.json`),
 ): void {
   dav.files.set(joinPath(dav.root, `backups/${versionId}.zip`), {
     data: Buffer.from(data),
     lastModified: new Date(timestamp),
   });
-  dav.files.set(joinPath(dav.root, `manifests/${deviceIdShortHash(deviceId)}.json`), {
+  dav.files.set(manifestKey, {
     data: Buffer.from(JSON.stringify({
       version: 1,
       latest: versionId,
@@ -874,6 +1101,7 @@ async function startDav(): Promise<FakeDav> {
   const dirs = new Set<string>(['/']);
   const failGetKeys = new Set<string>();
   const root = '/dav/deep-student-sync';
+  const dav: FakeDav = { endpoint: '', root, files, failGetKeys, denyStatKeys: new Set(), requests: [] };
 
   const server = createServer((request, response) => {
     const chunks: Buffer[] = [];
@@ -883,6 +1111,7 @@ async function startDav(): Promise<FakeDav> {
       const pathname = decodeURIComponent(new URL(request.url ?? '/', 'http://dav.local').pathname);
       const key = pathname.replace(/\/+$/, '') || '/';
       const body = Buffer.concat(chunks);
+      dav.requests.push(key);
 
       if (method === 'MKCOL') {
         addDirectory(key);
@@ -890,9 +1119,15 @@ async function startDav(): Promise<FakeDav> {
         return;
       }
       if (method === 'PUT') {
+        if (dav.beforeConditionalCreate && request.headers['if-none-match'] === '*') {
+          dav.beforeConditionalCreate(key);
+          if (files.has(key)) { response.writeHead(412).end(); return; }
+        }
         addDirectory(parentOf(key));
         files.set(key, { data: body, lastModified: new Date() });
-        response.writeHead(201).end();
+        const acknowledge = () => { response.writeHead(201).end(); };
+        if (dav.afterPut) dav.afterPut(key, acknowledge);
+        else acknowledge();
         return;
       }
       if (method === 'GET') {
@@ -940,6 +1175,7 @@ async function startDav(): Promise<FakeDav> {
         return;
       }
       if (method === 'PROPFIND') {
+        if (dav.denyStatKeys.has(key)) { response.writeHead(403).end(); return; }
         const rawDepth = request.headers.depth;
         const xml = propfindXml(key, Array.isArray(rawDepth) ? rawDepth[0] ?? '0' : rawDepth ?? '0');
         if (xml === null) {
@@ -959,7 +1195,8 @@ async function startDav(): Promise<FakeDav> {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   servers.push(server);
   const address = server.address() as AddressInfo;
-  return { endpoint: `http://127.0.0.1:${address.port}/dav/`, root, files, failGetKeys };
+  dav.endpoint = `http://127.0.0.1:${address.port}/dav/`;
+  return dav;
 
   function addDirectory(path: string): void {
     if (!path || path === '/') { dirs.add('/'); return; }

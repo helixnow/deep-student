@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MobileHeaderProvider, useSetMobileDrawerOpen } from '@/components/layout/MobileHeaderContext';
 import { Z_INDEX } from '@/config/zIndex';
 
@@ -8,6 +8,9 @@ const mocks = vi.hoisted(() => ({
   isTouchPrimary: false,
   isCompactViewport: false,
   isSmallScreen: false,
+  keyboardShown: false,
+  currentView: 'chat-v2',
+  composerDockHeight: null as string | null,
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -33,14 +36,15 @@ vi.mock('@/hooks/useBreakpoint', () => ({
 
 vi.mock('@/hooks/useKeyboardHeight', () => ({
   useKeyboardInset: () => 0,
+  useIsKeyboardShown: () => mocks.keyboardShown,
 }));
 
 vi.mock('@/hooks/useComposerDockHeight', () => ({
-  useComposerDockHeight: () => null,
+  useComposerDockHeight: () => mocks.composerDockHeight,
 }));
 
 vi.mock('@/stores/viewStore', () => ({
-  useViewStore: (selector: (s: { currentView: string }) => unknown) => selector({ currentView: 'chat-v2' }),
+  useViewStore: (selector: (s: { currentView: string }) => unknown) => selector({ currentView: mocks.currentView }),
 }));
 
 vi.mock('@/features/workbench/core/windowStore', () => ({
@@ -76,10 +80,16 @@ describe('Pomodoro floating pill occlusion & running Stop regression fixes', () 
     mocks.isTouchPrimary = false;
     mocks.isCompactViewport = false;
     mocks.isSmallScreen = false;
+    mocks.keyboardShown = false;
+    mocks.currentView = 'chat-v2';
+    mocks.composerDockHeight = null;
     usePomodoroStore.setState({
       mode: 'work',
       status: 'running',
       timeLeft: 1400, // 100s elapsed (>10s -> requires 2-step confirm)
+      phaseEndsAt: Date.now() + 1400_000,
+      phaseStartedAt: null,
+      sessionCountUp: false,
       sessionDuration: 1500,
       phaseExtraSeconds: 0,
       sessionStartTime: new Date().toISOString(),
@@ -92,6 +102,43 @@ describe('Pomodoro floating pill occlusion & running Stop regression fixes', () 
 
   afterEach(() => {
     cleanup();
+  });
+
+  it('only reserves a kept-alive composer’s height while chat is visible', () => {
+    mocks.isCompactViewport = true;
+    mocks.composerDockHeight = '415px';
+    const { rerender } = render(<GlobalPomodoroWidget />);
+    const pill = screen.getByTestId('global-pomodoro-pill');
+    expect(pill.style.bottom).toContain('415px');
+
+    mocks.currentView = 'learning-hub';
+    rerender(<GlobalPomodoroWidget />);
+    expect(pill.style.bottom).toContain('96px');
+    expect(pill.style.bottom).toContain('--keyboard-inset');
+
+    mocks.currentView = 'chat-v2';
+    rerender(<GlobalPomodoroWidget />);
+    expect(pill.style.bottom).toContain('415px');
+  });
+
+  it('releases a temporary resize offset after the keyboard and composer settle', async () => {
+    mocks.isCompactViewport = true;
+    mocks.composerDockHeight = '415px';
+    const { rerender } = render(<GlobalPomodoroWidget />);
+    const pill = screen.getByTestId('global-pomodoro-pill');
+    vi.spyOn(pill, 'getBoundingClientRect').mockReturnValue(new DOMRect(172, 150, 124, 48));
+    let top = -109;
+    Object.defineProperties(pill, {
+      offsetTop: { get: () => top },
+      offsetHeight: { value: 48 },
+    });
+    fireEvent(window, new Event('resize'));
+    await waitFor(() => expect(pill.style.transform).toContain('translateY(133px)'));
+
+    top = 26;
+    mocks.composerDockHeight = '280px';
+    rerender(<GlobalPomodoroWidget />);
+    await waitFor(() => expect(pill.style.transform).not.toContain('translateY'));
   });
 
   it('hides floating pill when mobile navigation drawer opens and keeps z-index below drawer/inputBar', async () => {
@@ -136,6 +183,73 @@ describe('Pomodoro floating pill occlusion & running Stop regression fixes', () 
     await waitFor(() => {
       expect(screen.queryByTestId('global-pomodoro-pill')).toBeNull();
     });
+  });
+
+  it('only lets paused controls yield to quick add while the keyboard is up and tools are closed', () => {
+    mocks.isSmallScreen = true;
+    usePomodoroStore.setState({ status: 'paused', phaseEndsAt: null });
+    const { container, rerender } = render(<PomodoroPanel />);
+    const collapsible = () => container.querySelector('[data-collapse-on-quick-add]');
+    expect(collapsible()).toBeNull();
+    mocks.keyboardShown = true;
+    rerender(<PomodoroPanel />);
+    expect(collapsible()).toContainElement(screen.getByTestId('pomodoro-mobile-secondary-bar'));
+    const more = screen.getByRole('button', { name: /更多操作|pomodoro.controls.more|More actions/i });
+    expect(collapsible()).not.toContainElement(more);
+    fireEvent.click(more);
+    expect(collapsible()).toBeNull();
+    fireEvent.click(more);
+    expect(collapsible()).not.toBeNull();
+  });
+
+  it('toggles mobile tools during focus without taking away phase controls', () => {
+    mocks.isSmallScreen = true;
+    mocks.keyboardShown = true;
+    const { container } = render(<PomodoroPanel />);
+    expect(container.querySelector('[data-collapse-on-quick-add]')).toBeNull();
+    const more = screen.getByRole('button', { name: /更多操作|pomodoro.controls.more|More actions/i });
+    expect(more).toHaveAttribute('aria-expanded', 'false');
+    const count = screen.getByTestId('pomodoro-mobile-secondary-bar').querySelectorAll('button').length;
+    fireEvent.click(more);
+    expect(more).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('pomodoro-mobile-secondary-bar').querySelectorAll('button').length).toBeGreaterThan(count);
+    fireEvent.click(more);
+    expect(more).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByTestId('pomodoro-mobile-secondary-bar').querySelectorAll('button')).toHaveLength(count);
+    expect(screen.getByTestId('pomodoro-stop-btn')).toBeVisible();
+  });
+
+  it.each(['panel', 'pill'])('clears the %s stop confirmation when switching to another task', async (surface) => {
+    mocks.isSmallScreen = true;
+    mocks.isTouchPrimary = true;
+    render(surface === 'panel' ? <PomodoroPanel /> : <GlobalPomodoroWidget />);
+    const prefix = surface === 'panel' ? 'pomodoro' : 'pomodoro-pill';
+    // The floating controls enter from opacity 0. Wait for a visible target before clicking.
+    await waitFor(() => expect(screen.getByTestId(`${prefix}-stop-btn`)).toBeVisible());
+    fireEvent.click(screen.getByTestId(`${prefix}-stop-btn`));
+    expect(screen.getByTestId(`${prefix}-stop-confirm-btn`)).toBeVisible();
+
+    act(() => usePomodoroStore.getState().start('task-2', '新任务'));
+    expect(screen.queryByTestId(`${prefix}-stop-confirm-btn`)).toBeNull();
+    expect(screen.getByTestId(`${prefix}-stop-btn`)).toBeVisible();
+    expect(usePomodoroStore.getState()).toMatchObject({
+      mode: 'work', status: 'running', currentTaskId: 'task-2',
+    });
+  });
+
+  it('keeps the mobile primary controls outside the scrollable tools when time runs low', () => {
+    mocks.isSmallScreen = true;
+    usePomodoroStore.setState({ timeLeft: 121 });
+    render(<PomodoroPanel />);
+    const more = screen.getByRole('button', { name: /更多操作|pomodoro.controls.more|More actions/i });
+    const tools = screen.getByTestId('pomodoro-mobile-secondary-bar');
+    const initialCount = tools.querySelectorAll('button').length;
+    act(() => usePomodoroStore.setState({ timeLeft: 120 }));
+    expect(tools.querySelectorAll('button')).toHaveLength(initialCount);
+    expect(tools.closest('.overflow-y-auto')).toBeTruthy();
+    expect(more.closest('.overflow-y-auto')).toBeNull();
+    fireEvent.click(more);
+    expect(screen.getAllByRole('button', { name: /pomodoro.controls.extendTitle|延长当前阶段|Extend current phase/i })).toHaveLength(2);
   });
 
   it('wraps mobile PomodoroPanel secondary controls cleanly and stops running timer on confirm', () => {

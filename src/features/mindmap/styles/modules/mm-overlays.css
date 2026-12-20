@@ -53,14 +53,18 @@
   }
 }
 
-/* 内容区同时存在搜索条或关联线提示时，格式条自动下移至 56px 避让，零重叠 */
-.mm-content-stage:has(.mm-search-popover) > .mm-format-dock,
+/* 查找时保留可用画布，避免两行搜索框遮挡浮动格式条。 */
+.mm-content-stage:has(.mm-search-popover) > .mm-format-dock {
+  display: none;
+}
+
 .mm-content-stage:has(.mm-association-hint) > .mm-format-dock {
   top: 56px;
 }
 
 /* --- 局部搜索条（内容区右上分区，z-index 高于 FormatDock） --- */
 .mm-search-popover {
+  flex-wrap: wrap;
   position: absolute;
   top: 12px;
   right: 12px;
@@ -433,4 +437,98 @@
   color: var(--mm-text-muted);
   font-size: 11px;
   text-align: left;
+}
+
+/* Keep self-assessment in the same position as the user reveals successive blanks. */
+.mm-recite-panel {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.mm-recite-status-bar > * {
+  flex-shrink: 0;
+}
+
+.mm-grade-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 38px;
+  padding-inline: 12px 6px;
+  border-top: 1px solid var(--mm-border);
+  background: color-mix(in srgb, var(--mm-warning) 5%, var(--mm-bg-elevated));
+  font-size: 12px;
+}
+
+.mm-grade-answer {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.mm-grade-row .mm-grade-choice {
+  flex: none;
+  min-height: 28px;
+  padding-inline: 9px;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--mm-text);
+  border: 1px solid var(--mm-border);
+  background: var(--mm-bg-elevated);
+  border-radius: var(--mm-radius-row);
+}
+
+.mm-grade-choice[data-grade="recall"] { --grade-tone: var(--mm-mastery-mastered); }
+.mm-grade-choice[data-grade="miss"] { --grade-tone: var(--mm-warning); }
+
+.mm-grade-choice svg { color: var(--grade-tone); }
+
+.mm-grade-row .mm-grade-choice[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--grade-tone) 15%, var(--mm-bg-elevated));
+  border-color: var(--grade-tone);
+  font-weight: 600;
+}
+
+@media (width <= 767px), (pointer: coarse) {
+  .mm-grade-row {
+    min-height: 52px;
+    padding-inline: 8px;
+  }
+
+  .mm-grade-row .mm-grade-choice {
+    min-height: 44px;
+    padding-inline: 6px;
+  }
+  .mm-grade-row .mm-grade-cards { min-width: 44px; }
+}
+
+.mm-search-path {
+  flex: 0 0 100%;
+  min-width: 0;
+  padding: 5px 4px 4px;
+  border-top: 1px solid var(--mm-border);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--mm-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+@media (width <= 767px), (pointer: coarse) {
+  .mm-search-close { order: 1; }
+  .mm-search-options { order: 2; }
+
+  .mm-search-results {
+    order: 3;
+    margin-inline-start: auto;
+  }
+  .mm-search-path { order: 4; }
+  .mm-search-popover .mm-search-input { flex-basis: calc(100% - 84px); }
+  .mm-search-popover .mm-search-options .ds-btn::after { content: none; }
 }

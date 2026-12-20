@@ -30,6 +30,8 @@ import {
   type MeshThreadStatus,
   type MeshToolCallItem,
   type PeerExchangeRecord,
+  approvalDelivered,
+  type ApprovalReceipt,
   type RespondApprovalRequest,
   type RevertCheckpointRequest,
   type RevertCheckpointResult,
@@ -520,7 +522,7 @@ function adaptHostCallerToBridge(
       startTurn: (input) => call('startTurn', input) as ReturnType<NonNullable<AgentMeshHostBridge['startTurn']>>,
       steerTurn: (input) => call('steerTurn', input) as Promise<{ ok?: boolean } | void>,
       interruptTurn: (input) => call('interruptTurn', input) as Promise<{ ok?: boolean } | void>,
-      respondApproval: (input) => call('respondApproval', input) as Promise<{ ok?: boolean } | void>,
+      respondApproval: (input) => call('respondApproval', input) as Promise<ApprovalReceipt>,
       setHumanControlled: (input) => call('setHumanControlled', input) as Promise<{ ok?: boolean } | void>,
       getSessionSnapshot: (sid) => call('getSessionSnapshot', sid) as Promise<AgentMeshSessionSnapshot | null>,
       getCheckpointDiff: (input) => call('getCheckpointDiff', input) as Promise<MeshDiffSummary | null>,
@@ -731,41 +733,15 @@ export async function interruptTurn(input: InterruptExternalTurnRequest): Promis
 }
 
 export async function respondApproval(input: RespondApprovalRequest): Promise<boolean> {
-  const store = useAgentMeshStore.getState();
-  const thread = store.threads[input.threadId];
-  const prevPendingApproval = thread?.pendingApproval ?? null;
-  const prevStatus = thread?.status;
-  const didOptimisticPatch = Boolean(
-    thread && thread.pendingApproval?.requestId === input.requestId,
-  );
-  if (didOptimisticPatch && thread) {
-    const nextStatus: MeshThreadStatus =
-      input.decision === 'deny'
-        ? 'running'
-        : thread.childSubagents.some((c) => c.status === 'running') || thread.activeBgTaskCount > 0
-          ? 'waiting_children'
-          : 'running';
-    store.patchThread(input.threadId, {
-      pendingApproval: null,
-      status: nextStatus,
-    });
-  }
-
-  if (!activeBridge?.respondApproval) {
-    return false;
-  }
-  try {
-    await activeBridge.respondApproval(input);
-    return true;
-  } catch (err) {
-    if (didOptimisticPatch && prevStatus !== undefined) {
-      useAgentMeshStore.getState().patchThread(input.threadId, {
-        pendingApproval: prevPendingApproval,
-        status: prevStatus,
-      });
-    }
-    throw err;
-  }
+  const { threadId, requestId, decision } = input;
+  const pending = useAgentMeshStore.getState().threads[threadId]?.pendingApproval;
+  // The standalone composer can be given an approval directly, without a store projection.
+  if (!activeBridge?.respondApproval || (pending && pending.requestId !== requestId)) return false;
+  const receipt = await activeBridge.respondApproval(input);
+  if (!approvalDelivered(receipt, threadId)) return false;
+  // The event projector ignores this receipt if a newer request has arrived in the meantime.
+  applyAgentMeshBackendEvent({ type: 'approval_resolved', threadId, requestId, decision });
+  return true;
 }
 
 export async function setHumanControlled(input: SetHumanControlledRequest): Promise<boolean> {

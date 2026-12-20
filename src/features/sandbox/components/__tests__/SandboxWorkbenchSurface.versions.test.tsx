@@ -57,6 +57,24 @@ describe('SandboxWorkbenchSurface Pinned Artifact Versions & Save Actions', () =
     });
   });
 
+  it('leaves closing to the host even while the title bar is attaching or detaching', () => {
+    const ownerKey = 'sandbox:chat:titlebar';
+    pinArtifactToCanvas({
+      kind: 'html', language: 'html', title: '课表', content: '<p>复习</p>',
+      sessionId: 'titlebar', groupId: 'group',
+    }, ownerKey);
+    const toolbar = document.createElement('div');
+    const { container, rerender } = render(<SandboxWorkbenchSurface embedded ownerKey={ownerKey} />);
+    expect(screen.getByTestId('sandbox-close')).toBeInTheDocument();
+    rerender(<SandboxWorkbenchSurface embedded ownerKey={ownerKey} toolbarHost={toolbar} />);
+    expect(toolbar.querySelector('[data-testid="sandbox-artifact-header"]')).not.toBeNull();
+    expect(toolbar.querySelector('[data-testid="sandbox-close"]')).toBeNull();
+    expect(container.querySelector('[data-testid="sandbox-artifact-header"]')).toBeNull();
+    rerender(<SandboxWorkbenchSurface embedded ownerKey={ownerKey} toolbarHost={null} />);
+    expect(toolbar.childElementCount).toBe(0);
+    expect(screen.queryByTestId('sandbox-close')).toBeNull();
+  });
+
   it('renders v1/v2 font-mono tabular-nums capsules, switches preview content across versions, syncs widget status dot, and contains zero emojis', () => {
     const ownerKey = 'sandbox:chat:sess_ver';
     const v1Html = '<div class="ds-box">Version One Content</div>';
@@ -262,11 +280,19 @@ describe('SandboxWorkbenchSurface Pinned Artifact Versions & Save Actions', () =
     expect(activeGenUi?.kind).toBe('generative-ui');
     expect(activeGenUi?.title).toBe('傅里叶频谱指标');
 
+    const toggleFullView = vi.fn();
     const { container: surfaceContainer } = render(
-      <SandboxWorkbenchSurface embedded ownerKey="sandbox:chat:sess_e2e" />,
+      <SandboxWorkbenchSurface embedded ownerKey="sandbox:chat:sess_e2e" onToggleFullView={toggleFullView} />,
     );
     expect(screen.getByTestId('sandbox-custom-artifact-generative-ui')).toHaveTextContent('440 Hz');
     expect(EMOJI_PATTERN.test(surfaceContainer.textContent ?? '')).toBe(false);
+    expect(screen.queryByTestId('sandbox-version-pills')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('sandbox-inspector-panel')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('sandbox-toggle-full-view'));
+    expect(toggleFullView).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByTestId('sandbox-canvas-info'));
+    expect(screen.getByTestId('sandbox-inspector-panel')).toBeVisible();
+    expect(screen.getByTestId('sandbox-custom-artifact-generative-ui')).toHaveTextContent('440 Hz');
     sessionManager.setCurrentSessionId(null);
   });
 });

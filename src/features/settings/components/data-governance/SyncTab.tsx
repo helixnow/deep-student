@@ -31,6 +31,7 @@ import { copyTextToClipboard } from "@/utils/clipboardUtils";
 import { showGlobalNotification } from "@/components/UnifiedNotification";
 
 import { DsButton } from "@/components/ui/DsButton";
+import { DsAlertDialog } from "@/components/ui/DsDialog";
 import { CustomScrollArea } from "@/components/custom-scroll-area";
 import { Badge } from "@/components/ui/shad/Badge";
 import * as syncStatusStore from "@/stores/syncStatusStore";
@@ -61,7 +62,8 @@ import {
 } from "./localizeCloudError";
 import { RecordConflictsPanel } from "./RecordConflictsPanel";
 import { SyncQuarantinePanel } from "./SyncQuarantinePanel";
-import { UnsyncedItemsPanel } from "./UnsyncedItemsPanel";
+import { UnsyncedItemsPanel, type VerifiedRecordRoot } from "./UnsyncedItemsPanel";
+import { MissingRecordsRecovery } from "./MissingRecordsRecovery";
 import { UnsyncedPendingUploadsProvider } from "./unsyncedPendingUploadsContext";
 import { SyncIndicator } from "./SyncIndicator";
 import { settingsQuietTableRowClassName } from "../SettingsCommon";
@@ -69,19 +71,23 @@ import { GroupTitle, SwitchRow } from "../settingsTabPrimitives";
 import { DataGovernanceApi } from "@/api/dataGovernance";
 import type {
   SyncStatusResponse,
+  SyncProgressDirection,
   ConflictDetectionResponse,
   SyncProgress,
   MergeStrategy,
 } from "@/types/dataGovernance";
 import {
   getDatabaseDisplayName,
+  getSyncTableDisplayName,
+  hasCompleteSyncStatus,
+  hasKnownSyncCounts,
   getSyncPhaseName,
   formatBytes,
   formatSpeed,
   formatEta,
   formatTimestamp,
 } from "@/types/dataGovernance";
-import type { StorageProvider } from "@/utils/cloudStorageApi";
+import type { SafeCloudStorageConfig, StorageProvider } from "@/utils/cloudStorageApi";
 
 /** [R09-ux] 已知引擎错误类别 → 人话 i18n key（静态映射以兼容类型化 i18n） */
 const syncErrorHumanKeys = {
@@ -197,8 +203,10 @@ export interface SyncTabProps {
   onSetCloudSettingsEditorOpen: (open: boolean) => void;
   onCloudConfigChanged: () => void;
   onRunSync: (
-    direction: "upload" | "download" | "bidirectional",
+    direction: SyncProgressDirection,
     strategy: MergeStrategy,
+    confirmedTarget?: SafeCloudStorageConfig,
+    previewId?: string,
   ) => void | boolean | Promise<void | boolean>;
   onRetrySync?: () => void;
   onViewAuditLog?: () => void;
@@ -259,6 +267,9 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   const { t, i18n } = useTranslation(["data", "common", "sync", "cloudStorage"]);
   const [cloudEditorMounted, setCloudEditorMounted] = React.useState(showCloudSettingsEditor);
   const [quarantineCount, setQuarantineCount] = React.useState(0);
+  const [recordRoot, setRecordRoot] = React.useState<VerifiedRecordRoot | null>(null);
+  const emptyRoot = recordRoot?.state === "empty" ? recordRoot.target : null;
+  const [confirmRoot, setConfirmRoot] = React.useState<SafeCloudStorageConfig | null>(null);
   const [liveRecordConflictGroups, setLiveRecordConflictGroups] = React.useState(0);
   const [conflictPanelJumpSignal, setConflictPanelJumpSignal] = React.useState(0);
   const syncErrorPanelRef = React.useRef<HTMLDivElement | null>(null);
@@ -277,10 +288,6 @@ export const SyncTab: React.FC<SyncTabProps> = ({
 
   const handleJumpToConflicts = React.useCallback(() => {
     setConflictPanelJumpSignal((n) => n + 1);
-    const el = document.getElementById("record-conflicts-panel");
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
   }, []);
 
   React.useEffect(() => {
@@ -410,6 +417,10 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   }, [onRefresh]);
 
   const syncDatabases = syncStatus?.databases ?? [];
+  const statusKnown = syncStatus !== null && hasCompleteSyncStatus(syncStatus);
+  const statusNotice = syncStatus && syncDatabases.length > 0
+    ? t("data:governance.presync_partial")
+    : loading ? t("common:status.loading") : t("data:governance.presync_unknown");
   const latestSyncAt = React.useMemo(
     () => resolveLatestSyncTimestamp(syncStatus),
     [syncStatus]
@@ -561,7 +572,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
           </div>
           <div className="flex items-center gap-2">
             <div className="text-2xl font-semibold tabular-nums text-foreground">
-              {syncStatus?.total_pending_changes ?? 0}
+              {statusKnown ? syncStatus.total_pending_changes : "—"}
             </div>
             <DsButton
               type="button"
@@ -585,7 +596,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
             {t("data:governance.synced_changes")}
           </div>
           <div className="text-2xl font-semibold tabular-nums text-foreground">
-            {syncStatus?.total_synced_changes ?? 0}
+            {statusKnown ? syncStatus.total_synced_changes : "—"}
           </div>
         </div>
 
@@ -666,7 +677,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
           {(() => {
             const pendingDbs = syncDatabases.filter((d) => d.pending_changes > 0);
             if (pendingDbs.length === 0) {
-              return <div className="text-muted-foreground">{t("sync:pendingBreakdown.empty")}</div>;
+              return <div className="text-muted-foreground">{statusKnown ? t("sync:pendingBreakdown.empty") : statusNotice}</div>;
             }
             return (
               <div className="grid grid-cols-1 gap-2 @[560px]/sync:grid-cols-2">
@@ -713,19 +724,25 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                           className="mt-1.5 space-y-1 border-t border-border/40 px-1 pt-1.5"
                         >
                           {dbTables.length > 0 ? (
-                            dbTables.map((tbl) => (
+                            dbTables.map((tbl) => {
+                              const tableLabel = getSyncTableDisplayName(tbl.table_name, t);
+                              return (
                               <div
                                 key={tbl.table_name}
-                                className="flex items-center justify-between font-mono text-2xs text-muted-foreground"
+                                className="flex items-center justify-between gap-2 text-2xs text-muted-foreground"
                               >
-                                <span>{tbl.table_name}</span>
-                                <span className="tabular-nums">
+                                <span className="min-w-0 break-words">
+                                  {tableLabel !== tbl.table_name && <span>{tableLabel} · </span>}
+                                  <span className="break-all font-mono">{tbl.table_name}</span>
+                                </span>
+                                <span className="shrink-0 tabular-nums">
                                   {t("sync:pendingBreakdown.tableCount", {
                                     count: tbl.count,
                                   })}
                                 </span>
                               </div>
-                            ))
+                              );
+                            })
                           ) : (
                             <div className="text-2xs text-muted-foreground">
                               {t("sync:unsynced.tableOperationHint")}
@@ -752,13 +769,17 @@ export const SyncTab: React.FC<SyncTabProps> = ({
           <div className="font-medium text-foreground">
             {t("data:governance.presync_summary_title")}
           </div>
-          <p>
-            {t("data:governance.presync_summary_desc", {
-              databases: syncDatabases.length || 4,
-              pending: syncStatus?.total_pending_changes ?? 0,
-              synced: syncStatus?.total_synced_changes ?? 0,
-            })}
-          </p>
+          {statusKnown ? (
+            <p>
+              {t("data:governance.presync_summary_desc", {
+                databases: syncDatabases.length,
+                pending: syncStatus.total_pending_changes,
+                synced: syncStatus.total_synced_changes,
+              })}
+            </p>
+          ) : (
+            <p role="status" className="text-foreground">{statusNotice}</p>
+          )}
           {syncDatabases.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {syncDatabases.map((db) => (
@@ -767,7 +788,9 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   className="inline-flex items-center gap-1 rounded-md border border-border/50 bg-background/70 px-2 py-0.5 text-2xs text-foreground"
                 >
                   <span>{getDatabaseDisplayName(db.id, t)}</span>
-                  {db.pending_changes > 0 ? (
+                  {!hasKnownSyncCounts(db) ? (
+                    <span className="text-warning">{t("data:governance.sync_count_unknown")}</span>
+                  ) : db.pending_changes > 0 ? (
                     <span className="rounded bg-warning/15 px-1 font-medium tabular-nums text-warning">
                       +{db.pending_changes}
                     </span>
@@ -778,7 +801,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
               ))}
             </div>
           )}
-          {cloudSyncConfigured && latestSyncAt === null && (
+          {cloudSyncConfigured && statusKnown && latestSyncAt === null && (
             <div
               data-testid="sync-first-connect-merge-notice"
               className="rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-foreground"
@@ -786,6 +809,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
               {t("data:governance.presync_first_sync_notice")}
             </div>
           )}
+          <p>{t("data:governance.presync_scope")}</p>
           <p className="text-2xs text-muted-foreground/85">
             {t("data:governance.presync_local_only_note")}
           </p>
@@ -868,7 +892,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                     )}
                   </TableCell>
                   <TableCell className="py-3">
-                    {db.pending_changes > 0 ? (
+                    {!hasKnownSyncCounts(db) ? "—" : db.pending_changes > 0 ? (
                       <Badge
                         variant="secondary"
                         className="rounded-sm font-normal"
@@ -881,7 +905,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   </TableCell>
                   <TableCell className="py-3">
                     <span className="text-muted-foreground/70">
-                      {db.synced_changes}
+                      {hasKnownSyncCounts(db) ? db.synced_changes : "—"}
                     </span>
                   </TableCell>
                 </TableRow>
@@ -928,7 +952,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 <div className="min-w-0">
                   <dt className="text-caption text-muted-foreground">{t("data:governance.pending")}</dt>
                   <dd className="mt-1">
-                    {db.pending_changes > 0 ? (
+                    {!hasKnownSyncCounts(db) ? "—" : db.pending_changes > 0 ? (
                       <Badge variant="secondary" className="rounded-sm font-normal">
                         {db.pending_changes}
                       </Badge>
@@ -939,7 +963,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 </div>
                 <div className="min-w-0">
                   <dt className="text-caption text-muted-foreground">{t("data:governance.synced")}</dt>
-                  <dd className="mt-1 text-muted-foreground/70">{db.synced_changes}</dd>
+                  <dd className="mt-1 text-muted-foreground/70">{hasKnownSyncCounts(db) ? db.synced_changes : "—"}</dd>
                 </div>
               </dl>
             </div>
@@ -1026,8 +1050,8 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 <span className="font-medium text-foreground">
                   {t("data:governance.cloud_sync_root")}
                 </span>
-                <span className="ml-2 font-mono">
-                  {cloudSyncSummary?.root ?? "-"}
+                <span className="ml-2 font-mono break-all">
+                  {cloudSyncSummary ? cloudSyncSummary.root || "deep-student-sync" : "-"}
                 </span>
               </div>
 
@@ -1106,6 +1130,41 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                     })}
                   </DsButton>
                 )}
+              </div>
+            )}
+
+            {emptyRoot && syncStatus?.has_local_sync_data && (
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border p-3">
+                <div className="min-w-0 flex-1 basis-56 space-y-1">
+                  <p className="text-sm font-medium">{t("data:governance.initialize_empty_title")}</p>
+                  <p className="text-xs text-muted-foreground">{t("data:governance.initialize_empty_hint")}</p>
+                </div>
+                <DsButton
+                  variant="outline"
+                  size="sm"
+                  disabled={loading || syncRunning || hasUnsavedCloudDraft}
+                  onClick={() => setConfirmRoot(emptyRoot)}
+                >
+                  {t("data:governance.initialize_empty_action")}
+                </DsButton>
+                <DsAlertDialog
+                  open={confirmRoot === emptyRoot}
+                  onOpenChange={(open) => { if (!open) setConfirmRoot(null); }}
+                  title={t("data:governance.initialize_empty_confirm")}
+                  description={t("data:governance.initialize_empty_desc", {
+                    provider: emptyRoot.provider,
+                    root: emptyRoot.root || "deep-student-sync",
+                  })}
+                  confirmText={t("data:governance.initialize_empty_submit")}
+                  cancelText={t("common:actions.cancel")}
+                  confirmVariant="warning"
+                  disabled={loading || syncRunning || hasUnsavedCloudDraft}
+                  onConfirm={() => {
+                    if (confirmRoot !== emptyRoot || hasUnsavedCloudDraft || loading || syncRunning) return;
+                    setConfirmRoot(null);
+                    void onRunSync("initialize_empty", syncStrategy, emptyRoot);
+                  }}
+                />
               </div>
             )}
 
@@ -1331,6 +1390,14 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 </span>
               </div>
             )}
+            {recordRoot?.state === "populated" && syncStatus?.has_local_sync_data && (
+              <MissingRecordsRecovery
+                target={recordRoot.target}
+                disabled={loading || syncRunning || hasUnsavedCloudDraft}
+                onConfirm={(previewId) =>
+                  onRunSync("upload_missing", syncStrategy, recordRoot.target, previewId)}
+              />
+            )}
           </div>
         )}
 
@@ -1357,7 +1424,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
           onCloudConfigChanged();
           onRefresh();
         }}
-        onRunSync={(direction) => onRunSync(direction, syncStrategy)}
+        onRunSync={(direction, target) => onRunSync(direction, syncStrategy, target)}
       />
 
       {/* 冲突信息（区分纯清单版本差异与真实记录级冲突；不再暴露已停用的批量清单级覆盖按钮） */}
@@ -1441,6 +1508,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
 
       {/* 记录级冲突面板（__sync_conflicts 表） */}
       <RecordConflictsPanel
+        localDeviceId={syncStatus?.device_id}
         refreshSignal={conflictRefreshSignal}
         onCountChange={setLiveRecordConflictGroups}
         focusSignal={conflictPanelJumpSignal}
@@ -1449,10 +1517,11 @@ export const SyncTab: React.FC<SyncTabProps> = ({
       {/* [R11-unsynced-ui] 未同步文件清单常驻面板（仅挂载行） */}
       <UnsyncedPendingUploadsProvider value={true}>
         <UnsyncedItemsPanel
-          refreshSignal={`${conflictRefreshSignal}:${cloudSyncConfigured ? "1" : "0"}`}
+          refreshSignal={`${conflictRefreshSignal}:${cloudSyncConfigured ? "1" : "0"}:${syncStatus?.last_sync_at ?? ""}`}
+          onRecordRootChange={setRecordRoot}
           onRunSync={
             cloudSyncConfigured
-              ? () => onRunSync("bidirectional", syncStrategy)
+              ? () => handleRunSyncGuarded("bidirectional")
               : undefined
           }
         />

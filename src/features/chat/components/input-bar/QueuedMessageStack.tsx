@@ -6,6 +6,7 @@ import type { StoreApi } from 'zustand';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import type { ChatStore } from '../../core/types/store';
+import { globalSessionDraftLru } from './composerDraftAndPaste';
 import { QueuedMessageBubble } from './QueuedMessageBubble';
 import { QueueErrorBar } from './QueueErrorBar';
 import type { QueuedMessage } from '../../core/types/queue';
@@ -39,8 +40,9 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
   const {
     sessionId,
     queuedMessages,
+    unsentDrafts,
+    queueDraftSaveFailed,
     removeQueued,
-    swapQueueWithDraft,
     recallToDraft,
     promoteQueued,
     markSteered,
@@ -53,8 +55,9 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
     useShallow((s) => ({
       sessionId: s.sessionId,
       queuedMessages: s.queuedMessages ?? EMPTY_QUEUE,
+      unsentDrafts: s.unsentDrafts ?? EMPTY_QUEUE,
+      queueDraftSaveFailed: s.queueDraftSaveFailed,
       removeQueued: s.removeQueued,
-      swapQueueWithDraft: s.swapQueueWithDraft,
       recallToDraft: s.recallToDraft,
       promoteQueued: s.promoteQueued,
       markSteered: s.markSteered,
@@ -72,10 +75,13 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
 
   const handleClick = useCallback((id: string) => {
     const state = store.getState();
-    const draftEmpty = !state.inputValue.trim() && state.attachments.length === 0;
-    if (draftEmpty) recallToDraft(id);
-    else swapQueueWithDraft(id);
-  }, [store, recallToDraft, swapQueueWithDraft]);
+    const pills = state.sessionId ? globalSessionDraftLru.getDraft(state.sessionId)?.pastedPills : undefined;
+    if (state.inputValue || state.attachments.length || state.pendingContextRefs?.some(ref => !ref.isSticky) || pills?.length) {
+      showGlobalNotification('info', i18n.t('chatV2:queue.bubble.draftOccupied'));
+      return;
+    }
+    recallToDraft(id);
+  }, [store, recallToDraft]);
 
   const handleSteer = useCallback(async (id: string) => {
     const currentSessionId = store.getState().sessionId;
@@ -83,33 +89,45 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
       useAgentMeshStore.getState(),
       currentSessionId,
     );
+    const queuedItem = store.getState().queuedMessages.find((q) => q.id === id);
+    if (!queuedItem || queuedItem.status === 'steering') return;
+    if (queuedItem.status === 'failed' && (!queuedItem.failedSteerThreadId ||
+        queuedItem.failedSteerThreadId !== currentExternalThread?.threadId)) return;
     if (currentExternalThread) {
-      const queuedItem = (store.getState().queuedMessages ?? []).find((q) => q.id === id);
-      if (queuedItem) {
-        try {
-          const ok = await steerTurn({
-            threadId: currentExternalThread.threadId,
-            chatSessionId: currentSessionId || currentExternalThread.chatSessionId,
-            text: queuedItem.content,
-            priority: 'correction',
-          });
-          if (ok === true) {
-            markSteered?.(id);
-            removeQueued(id);
-          } else {
-            showGlobalNotification(
-              'error',
-              i18n.t(
-                'agentMesh:routing.hostUnavailable',
-                '外部智能体宿主桥接未就绪，请在桌面端启用多智能体插件',
-              ),
-            );
-          }
-        } catch (err) {
-          showGlobalNotification('error', getErrorMessage(err));
-        }
+      if (queuedItem.attachments.length || queuedItem.contextRefs.length) {
+        showGlobalNotification('info', i18n.t('chatV2:queue.bubble.textOnlySteer'));
         return;
       }
+      // Reserve the item before invoking the bridge. A second click or an idle
+      // transition during the await must not deliver the same message again.
+      const setSteering = (error?: string) => {
+        store.setState((state) => ({
+          queuedMessages: state.queuedMessages.map((item) => item.id !== id ? item : {
+            ...item,
+            status: error === undefined ? 'steering' : 'failed',
+            error,
+            failedSteerThreadId: currentExternalThread.threadId,
+          }),
+        }));
+      };
+      setSteering();
+      try {
+        const ok = await steerTurn({
+          threadId: currentExternalThread.threadId,
+          chatSessionId: currentSessionId || currentExternalThread.chatSessionId,
+          text: queuedItem.content,
+          priority: 'correction',
+        });
+        if (ok === true) {
+          removeQueued(id);
+          if (store.getState().sessionStatus === 'idle') void maybeDequeue?.();
+        } else {
+          setSteering(i18n.t('chatV2:queue.error.guidanceNotSent'));
+        }
+      } catch (err) {
+        setSteering(getErrorMessage(err) || i18n.t('chatV2:queue.error.guidanceNotSent'));
+      }
+      return;
     }
 
     // Mark as steered first so the flag survives the promote → dequeue chain
@@ -129,15 +147,21 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
     }
   }, [markSteered, promoteQueued, removeQueued, abortStream, store, maybeDequeue]);
 
-  if (queuedMessages.length === 0) return null;
+  if (!queuedMessages.length && !unsentDrafts.length) return null;
 
   const failed = queuedMessages.find((q) => q.status === 'failed');
 
   return (
-    <div className="flex flex-col gap-1.5 mb-2" data-testid="queued-message-stack">
+    <div className="chat-queued-messages mb-2 flex flex-col gap-1.5" data-testid="queued-message-stack">
+      {queueDraftSaveFailed && (
+        <p role="alert" className="text-xs text-danger">{i18n.t('chatV2:queue.bubble.saveFailed')}</p>
+      )}
       {failed && (
         <QueueErrorBar
           failedItem={failed}
+          onRetrySteer={failed.failedSteerThreadId && failed.failedSteerThreadId === activeExternalThread?.threadId
+            ? () => void handleSteer(failed.id)
+            : undefined}
           onRetry={() => {
             retryFailed(failed.id);
             if (store.getState().sessionStatus === 'idle') {
@@ -153,11 +177,12 @@ export const QueuedMessageStack: React.FC<Props> = React.memo(({ store, allowSte
           onClearAll={() => clearQueue()}
         />
       )}
-      {queuedMessages.map((item) => (
+      {[...queuedMessages, ...unsentDrafts].map((item) => (
         <QueuedMessageBubble
           key={item.id}
           item={item}
           allowSteer={effectiveAllowSteer && item.status === 'pending'}
+          textOnly={Boolean(activeExternalThread && (item.attachments.length || item.contextRefs.length))}
           onClick={() => handleClick(item.id)}
           onSteer={() => void handleSteer(item.id)}
           onDelete={() => {

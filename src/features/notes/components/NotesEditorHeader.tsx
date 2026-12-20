@@ -13,6 +13,7 @@ import { coarseHitClassForBadge16, coarseHitClassFor32 } from '@/components/ui/c
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { registerContentDirtyChecker, registerContentSaveHandler } from '@/features/workbench/apps/content/contentDirtyRegistry';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import { isAndroidMobileShell } from '@/utils/platform';
 import { cn } from '@/utils/cn';
 import { springSnap, motionSafe } from '@/styles/motion-springs';
 import { useTagSuggestions } from '../hooks/useTagSuggestions';
@@ -27,6 +28,25 @@ import {
   validateNoteTag,
 } from '../noteInputLimits';
 import './NotesEditorHeader.css';
+
+// A title is committed on blur, unlike body text. Keep its pending edit across Android
+// WebView recreation without renaming the note (or rewriting its links) on every key.
+function pendingTitle(noteId: string, baseline: string, edit?: string): string | undefined {
+    if (!isAndroidMobileShell()) return;
+    const key = 'notes:pending-title:' + noteId;
+    try {
+        if (edit !== undefined) {
+            if (!edit.trim() || edit.trim() === baseline.trim()) localStorage.removeItem(key);
+            else localStorage.setItem(key, JSON.stringify({ baseline, edit }));
+            return;
+        }
+        const raw = localStorage.getItem(key);
+        if (!raw) return;
+        const saved = JSON.parse(raw);
+        // Never let an old draft replace a title renamed on another device.
+        if (saved.baseline === baseline && typeof saved.edit === 'string') return sanitizeNoteTitleInput(saved.edit);
+    } catch { /* Storage unavailable: the in-memory editor still commits on blur. */ }
+}
 
 export type NotesSaveStatus = 'saved' | 'saving' | 'unsaved' | 'failed' | 'conflict';
 
@@ -140,6 +160,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     const lastCommittedTitleRef = useRef<string | null>(null);
     const queuedTargetTitleRef = useRef<string | null>(null);
     const titleCommitChainRef = useRef<Promise<void>>(Promise.resolve());
+    const inFlightTitleRef = useRef<Promise<void> | null>(null);
 
     const appearance = useNoteAppearance(noteId);
     const appearanceTitleId = useId();
@@ -174,7 +195,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             // A click, paste or Enter may already have moved the caret before
             // this first frame. Never select the user's newly typed title.
             if (document.activeElement === title || isEditingRef.current || titleCommittedRef.current ||
-                document.activeElement?.closest('.ProseMirror, [role="search"]')) return;
+                document.activeElement?.closest('.ProseMirror, [role="search"], [data-notes-tabstrip] [role="tab"]:focus-visible')) return;
             title.focus({ preventScroll: true });
             title.select();
         });
@@ -251,7 +272,11 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             if (!capturedCallback) return;
             try {
                 await capturedCallback(trimmedTitle);
-                titleCommittedRef.current = true;
+                if (titleInputValueRef.current.trim() === trimmedTitle && activeNoteIdRef.current === noteId) {
+                    pendingTitle(noteId, trimmedTitle, '');
+                    titleCommittedRef.current = true;
+                    titleDirtyRef.current = false;
+                }
             } catch (error) {
                 lastCommittedTitleRef.current = null;
                 queuedTargetTitleRef.current = null;
@@ -259,7 +284,10 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                 throw error;
             }
         });
-        titleCommitChainRef.current = next.catch(() => {});
+        inFlightTitleRef.current = next;
+        titleCommitChainRef.current = next.catch(() => {}).finally(() => {
+            if (inFlightTitleRef.current === next) inFlightTitleRef.current = null;
+        });
         return next;
     };
 
@@ -271,6 +299,9 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     useEffect(() => {
         if (!noteId || readOnly) return;
         return registerContentSaveHandler('note', noteId, async () => {
+            // Tapping "attach" blurs the title before the click. Wait for that rename,
+            // including its metadata refresh, before reading the resource for chat.
+            if (inFlightTitleRef.current) await inFlightTitleRef.current;
             if (!titleDirtyRef.current) return;
             const trimmed = titleInputValueRef.current.trim();
             if (!trimmed) {
@@ -301,7 +332,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
 
     // First-class DSTU Breadcrumbs
     const breadcrumbs = breadcrumbsProp ?? [];
-    const showBreadcrumbs = breadcrumbs.length > 0;
+    const showBreadcrumbs = breadcrumbs.length > 1 || breadcrumbs[0]?.type === 'folder';
     const shouldCollapseBreadcrumbs = breadcrumbs.length > 4;
     const collapsedBreadcrumbs = shouldCollapseBreadcrumbs ? breadcrumbs.slice(1, -2) : [];
     const collapsedPathLabel = collapsedBreadcrumbs.map((item) => item.title).join(' / ');
@@ -376,6 +407,17 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         noteSnapshotsRef.current.set(noteId, { ...prev, ...overrides });
     };
 
+    useEffect(() => {
+        if (!noteId || readOnly || isEditingRef.current || !displayTitle) return;
+        const recovered = pendingTitle(noteId, displayTitle);
+        if (!recovered) return;
+        titleInputValueRef.current = recovered;
+        isEditingRef.current = true;
+        setTitleInput(recovered);
+        setIsEditing(true);
+        showGlobalNotification('info', t('notes:host.recovered_title'));
+    }, [noteId, displayTitle, readOnly, t]);
+
     const handleTitleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
         if (readOnly) return;
         // 标题输入期间仅更新本地显示与草稿通知，不在 120ms 停顿时触发 onTitleChange，
@@ -394,6 +436,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             escaped: false,
             onTitleChange: onTitleChangeRef.current,
         });
+        if (noteId && !isTitleComposingRef.current) pendingTitle(noteId, displayTitle, nextValue);
         onTitleDraftChange?.(nextValue);
     };
 
@@ -468,6 +511,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         } else if (e.key === 'Escape') {
             // Esc 还原为已保存标题并退出编辑（blur 提交由 escapeRevertRef 短路）
             e.preventDefault();
+            if (noteId) pendingTitle(noteId, displayTitle, '');
             escapeRevertRef.current = true;
             pendingTitleRef.current = null;
             queuedTargetTitleRef.current = null;
@@ -715,13 +759,13 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             </span>
         );
         if (isCurrent) {
+            // 标题紧接在路径下方，当前页只为屏幕阅读器保留，避免长标题重复换行。
             return (
                 <span
-                    className="notes-breadcrumb-current"
+                    className="notes-breadcrumb-current sr-only"
                     aria-current="page"
                     title={item.title}
                 >
-                    {icon}
                     {label}
                 </span>
             );
@@ -842,10 +886,10 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                     const isCurrent = tailIndex === tail.length - 1 && item.type === 'note';
                                     return (
                                         <React.Fragment key={`${item.type}:${item.id}`}>
-                                            <CaretRight
+                                            {!isCurrent && <CaretRight
                                                 className="notes-breadcrumb-sep h-3 w-3 shrink-0"
                                                 aria-hidden="true"
-                                            />
+                                            />}
                                             {renderBreadcrumbNode(item, isCurrent)}
                                         </React.Fragment>
                                     );
@@ -856,7 +900,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                 const isCurrent = index === breadcrumbs.length - 1 && item.type === 'note';
                                 return (
                                     <React.Fragment key={`${item.type}:${item.id}`}>
-                                        {index > 0 && (
+                                        {index > 0 && !isCurrent && (
                                             <CaretRight
                                                 className="notes-breadcrumb-sep h-3 w-3 shrink-0"
                                                 aria-hidden="true"
@@ -1054,6 +1098,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                         escaped: false,
                         onTitleChange: onTitleChangeRef.current,
                     });
+                    if (noteId) pendingTitle(noteId, displayTitle, nextValue);
                     onTitleDraftChange?.(nextValue);
                 }}
                 placeholder={t('notes:common.untitled')}

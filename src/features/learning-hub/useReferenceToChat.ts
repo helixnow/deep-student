@@ -301,7 +301,9 @@ export function useReferenceToChat(): UseReferenceToChatReturn {
           isCurrentChatModelMultimodal(),
           fetchLibraryAttachmentProcessing({ mimeType: realMimeType, name: displayName, sourceId }),
         ]);
-        const injectModes = buildDefaultInjectModes(mediaType, { multimodal: isMultimodal });
+        const injectModes = buildDefaultInjectModes(mediaType, {
+          multimodal: isMultimodal, readyModes: processingPatch?.processingStatus?.readyModes,
+        });
         const previewUrl = typeof metadata?.previewUrl === 'string' ? metadata.previewUrl : undefined;
 
         const contextRef: ContextRef = {
@@ -326,6 +328,8 @@ export function useReferenceToChat(): UseReferenceToChatReturn {
           ...(previewUrl ? { previewUrl } : {}),
           ...(injectModes ? { injectModes } : {}),
           ...(processingPatch ?? {}),
+          ...(mediaType === 'pdf' && processingPatch?.status === 'processing'
+            ? { autoSelectPdfMode: true } : {}),
         };
         store.getState().addAttachment(attachmentMeta);
         window.dispatchEvent(new CustomEvent('CHAT_V2_OPEN_ATTACHMENT_PANEL'));

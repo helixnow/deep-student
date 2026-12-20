@@ -152,6 +152,23 @@ describe('TranslateWorkbench S3-11 Round 5 P1 fixes', () => {
     mocks.translate.mockReset();
   });
 
+  it('keeps IME input in the translation editor and saves edits without retranslating', async () => {
+    const session = makeSession({ translatedText: '初稿' });
+    const onSessionSave = vi.fn().mockResolvedValue(undefined);
+    render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'translation:target_section.edit' }));
+    const edit = screen.getByRole('textbox', { name: 'translation:target_section.edit' });
+    fireEvent.change(edit, { target: { value: '手动修改的译文' } });
+    fireEvent.keyDown(edit, { key: 'Escape', isComposing: true });
+    fireEvent.keyDown(edit, { key: 'Enter', ctrlKey: true, keyCode: 229 });
+    expect(edit).toHaveFocus();
+    expect(edit).toHaveValue('手动修改的译文');
+    await act(async () => { fireEvent.keyDown(edit, { key: 'Enter', ctrlKey: true }); });
+    expect(onSessionSave).toHaveBeenCalledWith(expect.objectContaining({ translatedText: '手动修改的译文' }));
+    expect(mocks.translate).not.toHaveBeenCalled();
+    expect(edit).not.toBeInTheDocument();
+  });
+
   it('normalizes formality values and bounds version history to 5 entries', () => {
     expect(normalizeTranslationFormality('formal')).toBe('formal');
     expect(normalizeTranslationFormality('casual')).toBe('casual');

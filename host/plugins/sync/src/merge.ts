@@ -87,6 +87,17 @@ function versionsEqual(left: number | bigint, right: number | bigint): boolean {
   return typeof left === typeof right ? left === right : BigInt(left) === BigInt(right);
 }
 
+/** A retired peer cannot upgrade its last manifest. Only accept a known,
+ * backwards-readable row shape. Older readers must still reject newer writers. */
+function canReadRowSchema(database: string, local: number, remote: number): boolean {
+  if (local === remote) return true;
+  // V20261219 adds triggers for an existing table. V20261202 adds local
+  // compaction state (chat) or a nullable, omitted-on-legacy folder ID (VFS).
+  return (database === 'mistakes' && local === 20261219 && remote === 20261201)
+    || (database === 'chat_v2' && local === 20261202 && remote === 20261201)
+    || (database === 'vfs' && local === 20261202 && remote === 20261129);
+}
+
 /** sync/mod.rs:1097-1179. Database names sort by Rust String Ord (UTF-8 bytes). */
 export function detectConflicts(localManifest: SyncManifest, cloudManifest: SyncManifest): ConflictDetectionResult {
   const result = emptyConflictDetection();
@@ -97,7 +108,7 @@ export function detectConflicts(localManifest: SyncManifest, cloudManifest: Sync
     const local = Object.hasOwn(localManifest.databases, databaseName) ? localManifest.databases[databaseName]! : undefined;
     const cloud = Object.hasOwn(cloudManifest.databases, databaseName) ? cloudManifest.databases[databaseName]! : undefined;
     if (local && cloud) {
-      if (local.schema_version !== cloud.schema_version) {
+      if (!canReadRowSchema(databaseName, local.schema_version, cloud.schema_version)) {
         result.database_conflicts.push({
           database_name: databaseName,
           conflict_type: 'SchemaMismatch',

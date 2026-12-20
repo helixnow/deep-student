@@ -1,11 +1,12 @@
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { copyFile, lstat, mkdir, open, readdir, rm, stat } from 'node:fs/promises';
 import type { AssetTypeInfo, AssetScanResponse } from '../api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import { ioMessage, isPathWithin } from './io.ts';
+import { verifyRestoredFile } from './restore-files.ts';
 
-import { catalog, type AssetType } from './asset-catalog.ts';
-export { catalog, type AssetType };
+import { catalog, isSensitiveFile, type AssetType } from './asset-catalog.ts';
+export { catalog, isSensitiveFile, type AssetType };
 export function assetTypes(): AssetTypeInfo[] {
   return catalog.map(([id, name, priority]) => ({ id, name, relative_path: id, priority }));
 }
@@ -14,15 +15,6 @@ export function defaultAssetBackupConfig() {
     max_file_size: 500 * 1024 * 1024, max_total_size: 10 * 1024 * 1024 * 1024,
     skip_symlinks: true, skip_sensitive_files: true, preserve_directory_structure: true,
     allowed_extensions: [] as string[], excluded_extensions: [] as string[] };
-}
-export function isSensitiveFile(path: string): boolean {
-  const name = basename(path).toLowerCase();
-  if (!name) return false;
-  const patterns = ['.env', 'credentials', '.pem', '.key', '.p12', '.pfx', 'secret', 'password', 'token', '.htpasswd',
-    '.ssh', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', '.aws', '.npmrc', '.pypirc', 'auth.json', 'secrets.json', 'config.json'];
-  if (patterns.some(pattern => name.includes(pattern))) return true;
-  const lower = path.toLowerCase();
-  return ['/.ssh/', '\\.ssh\\', '/secrets/', '\\secrets\\', '/credentials/', '\\credentials\\'].some(part => lower.includes(part));
 }
 export async function scanAssets(root: string, requested?: string[] | null): Promise<AssetScanResponse> {
   let types = requested?.filter(type => catalog.some(([id]) => id === type)) ?? [];
@@ -61,7 +53,10 @@ export async function scanAssets(root: string, requested?: string[] | null): Pro
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { basename as pathBasename, extname, join as joinPath } from 'node:path';
-import { pathIsAtOrBelow, persistentDomainRegistry, type AssetBackupResult, type BackedUpAsset } from './manifest.ts';
+import {
+  isWorkspaceDatabaseOrSidecar, pathIsAtOrBelow, persistentDomainRegistry,
+  type AssetBackupResult, type BackedUpAsset,
+} from './manifest.ts';
 import type { AssetVerifyErrorResponse } from '../api.ts';
 
 export interface AssetBackupOptions {
@@ -154,7 +149,8 @@ async function walk(current: string, destBase: string, srcBase: string, assetTyp
       continue;
     }
     if (!linkMetadata.isFile()) throw new Error(`配置无效: 资产条目不是普通文件或目录: ${path}`);
-    if (assetType === 'workspaces' && ['.db', '-wal', '-shm'].some(suffix => path.endsWith(suffix))) continue;
+    const relative = path.slice(srcBase.length).replace(/^[\\/]/, '').replace(/\\/g, '/');
+    if (assetType === 'workspaces' && isWorkspaceDatabaseOrSidecar(`workspaces/${relative}`)) continue;
     const size = linkMetadata.size;
     const reason = skipReason(path, size, config);
     if (reason !== null) {
@@ -167,7 +163,6 @@ async function walk(current: string, destBase: string, srcBase: string, assetTyp
     if (nextTotal > config.max_total_size) {
       throw new Error(`超出总大小限制: 当前 ${nextTotal} 字节，限制 ${config.max_total_size} 字节`);
     }
-    const relative = path.slice(srcBase.length).replace(/^[\\/]/, '').replace(/\\/g, '/');
     const dest = join(destBase, relative);
     await mkdir(join(dest, '..'), { recursive: true });
     await copyFile(path, dest);
@@ -228,7 +223,7 @@ export async function verifyAssets(backupDir: string, assets: readonly BackedUpA
     }
     if (asset.checksum) {
       const actual = await sha256ExactAsync(path, asset.size);
-      if (actual !== asset.checksum) {
+      if (actual !== asset.checksum.toLowerCase()) {
         errors.push({
           path: asset.relative_path, error_type: 'checksum_mismatch',
           message: `校验和不匹配: expected=${asset.checksum}, actual=${actual}`,
@@ -338,6 +333,13 @@ export function assetRequiresExplicitTrust(asset: BackedUpAsset): boolean {
       || pathIsAtOrBelow(asset.original_path, spec.restore_target)));
 }
 
+async function copyRestoredAsset(source: string, destination: string, asset: BackedUpAsset): Promise<void> {
+  await copyFileWithRetry(source, destination);
+  await verifyRestoredFile(`asset-root:${asset.asset_type}`, {
+    path: asset.relative_path, size: asset.size, sha256: asset.checksum ?? null,
+  }, destination);
+}
+
 export async function restoreAssets(
   backupDir: string,
   appDataDir: string,
@@ -348,7 +350,7 @@ export async function restoreAssets(
     if (asset.is_directory) continue;
     const source = safeExistingFileUnderRoot(backupDir, asset.relative_path);
     const destination = await prepareAssetDestination(appDataDir, asset.original_path);
-    await copyFileWithRetry(source, destination);
+    await copyRestoredAsset(source, destination, asset);
     restored += 1;
   }
   return restored;
@@ -371,7 +373,7 @@ export async function restoreAssetsWithProgress(
     let destination: string;
     try { destination = await prepareAssetDestination(appDataDir, asset.original_path); }
     catch { throw new AssetRestoreError('资产目标路径非法'); }
-    await copyFileWithRetry(source, destination);
+    await copyRestoredAsset(source, destination, asset);
     restored += 1;
     if (!onProgress(restored, total)) throw new AssetRestoreError('用户取消恢复（资产阶段）', true);
   }

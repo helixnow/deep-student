@@ -397,13 +397,13 @@ export const DockItem = React.forwardRef<HTMLDivElement, DockItemProps>(
         return;
       }
       if (current.length === 1 || isSingletonWorkspace) {
-        // 有到期角标时：热启动也进入 due 复习，而不是只 focus/minimize
+        // 从原文切回复习时保留当前卡和正反面。没有进行中的会话时仍打开到期队列。
         if (dueBadgeCount > 0) {
           void workbenchBus.activate({
             typeId,
             instanceKey: '',
             action: 'startReview',
-            payload: duePayload,
+            payload: { ...duePayload, resumeIfActive: true },
             fallbackLaunch: {
               typeId,
               reason: 'dock',

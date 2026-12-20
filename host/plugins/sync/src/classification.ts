@@ -44,6 +44,18 @@ export function rowSyncTables(): TableClassification[] {
   );
 }
 
+/** Never expose a local-only table through conflict, replay or V5 plugin handling. */
+export function isProtectedSyncTable(database: string | null | undefined, tableName: string): boolean {
+  const table = rustTrim(tableName);
+  if (table === 'refinery_schema_history' || table.startsWith('sqlite_') || table.startsWith('__')) return true;
+  const owners = syncClassificationRegistry().filter(entry => entry.table_name === table);
+  if (owners.length > 0) {
+    return !owners.some(entry => entry.category === 'RowSync' && (database == null || entry.database === database));
+  }
+  // V5 accepts unregistered provider/plugin tables. FTS shadows belong to the local index.
+  return database != null && isExcludedFromChecksum(database, table);
+}
+
 /**
  * `TableClassification::change_log_trigger_exempt`。
  *

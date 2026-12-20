@@ -12,7 +12,6 @@ const { invokeMock, dispatchMock, notifyMock, speakMock, stopTtsMock, replayAudi
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
-vi.mock('@/hooks/useEventRegistry', () => ({ useEventRegistry: vi.fn() }));
 vi.mock('@/components/anki/AnkiTemplateCardFace', () => ({
   AnkiTemplateCardFace: () => <div data-testid="card-face" />,
 }));
@@ -35,6 +34,10 @@ vi.mock('@/events', async (importOriginal) => ({
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
+      if (key === 'review.previousCardFeedback') return `上一张${opts?.feedback}`;
+      if (key === 'review.undoNudgeRated') return `已评：${opts?.rating}`;
+      if (key === 'session.deferredSiblings') return `下个学习日恢复常规复习 ${opts?.count} 张`;
+      if (key === 'review.ratedRemaining') return `已评 ${opts?.rated} · 剩 ${opts?.left}`;
       const table: Record<string, string> = {
         'card.noBack': '无背面',
         'card.untitled': '无正面',
@@ -64,6 +67,7 @@ vi.mock('react-i18next', () => ({
 
 import { ReviewSessionScreen } from '../screens/ReviewSessionScreen';
 import { SessionSummary } from '../review/SessionSummary';
+import { UndoNudge } from '../review/UndoNudge';
 import {
   FSRS_DUE_REFRESH_EVENT,
   useFsrsReviewStore,
@@ -135,6 +139,113 @@ describe('ReviewSessionScreen TTS, audio replay, rescue flows, and mobile editin
     expect(replayBtn).toBeInTheDocument();
     fireEvent.click(replayBtn);
     expect(replayAudioMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { saved: null, actual: 200, next: 'b', notice: 'session.ratedElsewhere' },
+    { saved: 200, actual: null, next: 'a', notice: 'session.reviewRestored' },
+  ])('shows the question and a localized $notice notice after a concurrent change', async ({ saved, actual, next, notice }) => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'fsrs_rate') throw {
+        error_type: 'Conflict',
+        details: { errorCode: 'fsrs_review_state_changed', cardStateId: 'a', lastReviewMs: actual },
+      };
+      return null;
+    });
+    seedSession([
+      { id: 'a', ankiCardId: 'one', front: '同名题', back: '第一张', lastReviewMs: saved },
+      { id: 'b', ankiCardId: 'two', front: '同名题', back: '第二张', lastReviewMs: null },
+    ], { flipped: true, sessionMode: 'batch' });
+    render(<ReviewSessionScreen />);
+    fireEvent.click(screen.getByRole('button', { name: '良好' }));
+    await waitFor(() => expect(notifyMock).toHaveBeenCalledWith('info', notice));
+    const state = useFsrsReviewStore.getState();
+    expect(state.queue[state.queueIndex].id).toBe(next);
+    expect(state.flipped).toBe(false);
+    expect(screen.queryByRole('button', { name: '良好' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps a requeued card distinct from the previous card and never replays a restored rating', () => {
+    const { rerender } = render(
+      <UndoNudge receiptId="restored" currentCardId="b" ratedCardId="a" rating={4} />,
+    );
+    expect(screen.queryByTestId('fc-undo-nudge')).toBeNull();
+    rerender(<UndoNudge receiptId="retry" currentCardId="b" ratedCardId="b" rating={1} />);
+    expect(screen.getByTestId('fc-undo-nudge')).toHaveTextContent(/^已评：重来$/);
+    rerender(<UndoNudge receiptId="retry" currentCardId="c" ratedCardId="b" rating={1} />);
+    expect(screen.getByTestId('fc-undo-nudge')).toHaveTextContent('上一张已评：重来');
+    rerender(<UndoNudge receiptId="retry" currentCardId="c" ratedCardId="b" rating={1} flipped />);
+    expect(screen.queryByTestId('fc-undo-nudge')).toBeNull();
+    rerender(<UndoNudge receiptId="restored" currentCardId="b" ratedCardId="a" rating={4} />);
+    expect(screen.queryByTestId('fc-undo-nudge')).toBeNull();
+  });
+
+  it('explains only siblings removed from the pending queue and clears the notice on undo', async () => {
+    const cards = ['past', 'c1', 'next', 'c2', 'manual', 'paused'].map((id) => ({
+      id, ankiCardId: `anki-${id}`, front: id, back: id, suspended: id === 'paused', buried: id === 'manual',
+    }));
+    seedSession(cards, { sessionMode: 'batch', queueIndex: 1, flipped: true });
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'fsrs_rate') return {
+        logId: args?.clientOpId, dueMs: Date.now() + 86_400_000, scheduledDays: 1,
+        cardState: { id: args?.cardStateId, state: 2, suspended: false, lastReviewMs: Date.now() },
+        buriedSiblings: args?.cardStateId === 'c1' ? ['past', 'c2', 'manual', 'paused', 'outside'] : [],
+      };
+      if (cmd === 'fsrs_undo_last_review') return {
+        changed: true, undoneLogId: args?.expectedLogId, state: { id: args?.cardStateId, suspended: false, lastReviewMs: null },
+      };
+      if (cmd === 'fsrs_get_stats') return { due: 0 };
+      return null;
+    });
+    render(<ReviewSessionScreen />);
+    const state = useFsrsReviewStore.getState;
+    const message = '下个学习日恢复常规复习 1 张';
+    await act(async () => { await state().rate(4); });
+    const nudge = screen.getByTestId('fc-undo-nudge');
+    expect(nudge).toHaveAttribute('role', 'status');
+    expect(nudge).toHaveTextContent('上一张已评：简单');
+    expect(nudge).toHaveTextContent(message);
+    expect(screen.getByText('已评 1 · 剩 1')).toBeInTheDocument();
+    await act(async () => { state().flip(); await state().rate(4); });
+    expect(screen.getByText('本轮复习完成')).toBeInTheDocument();
+    expect(screen.getByText(message)).toHaveAttribute('role', 'status');
+    await act(async () => { await state().undoLastReview(); await state().undoLastReview(); });
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
+    const sibling = state().queue.find(c => c.id === 'c2');
+    expect(sibling?.buried).toBe(false);
+    expect(sibling?.deferredByLogId).toBeUndefined();
+  });
+
+  it('keeps the completed session count past the undo limit and clears it when a new batch opens', () => {
+    const current = { id: 'reviewed', front: '已评分', back: '甲' };
+    const deferred = { id: 'c2', front: '第二空', back: '乙', buried: true, deferredByLogId: 'older-log' };
+    seedSession([current, deferred], {
+      sessionMode: 'batch', queueIndex: 2, sessionRatedCount: 21,
+      lastReview: { logId: 'recent-log', cardStateId: 'reviewed', queueIndex: 0 },
+    });
+    render(<ReviewSessionScreen />);
+    expect(screen.getByText('下个学习日恢复常规复习 1 张')).toHaveAttribute('role', 'status');
+    act(() => {
+      useFsrsReviewStore.getState().endSession();
+      seedSession([current], { sessionMode: 'batch' });
+    });
+    expect(screen.queryByText(/下个学习日/)).not.toBeInTheDocument();
+  });
+
+  it('does not announce a sibling delay when the scheduler leaves every card available', async () => {
+    seedSession([
+      { id: 'c1', front: '第一空', back: '甲' },
+      { id: 'c2', front: '第二空', back: '乙' },
+    ], { flipped: true, sessionMode: 'batch' });
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'fsrs_rate' ? {
+      logId: 'log-no-delay', dueMs: Date.now() + 86_400_000, scheduledDays: 1, buriedSiblings: [],
+      cardState: { id: 'c1', state: 2, suspended: false, lastReviewMs: Date.now() },
+    } : null);
+    render(<ReviewSessionScreen />);
+    await act(async () => { await useFsrsReviewStore.getState().rate(4); });
+    expect(screen.getByTestId('fc-undo-nudge')).not.toHaveTextContent('下个学习日');
+    expect(screen.getByText('已评 1 · 剩 1')).toBeInTheDocument();
   });
 
   it('records sessionAgainCardIds, dispatches FSRS_DUE_REFRESH_EVENT, and exposes Ask AI + Edit in UndoNudge', async () => {
@@ -309,6 +420,30 @@ describe('ReviewSessionScreen TTS, audio replay, rescue flows, and mobile editin
       expect(state.lastReview).toBeNull();
       expect(state.queue[state.queueIndex]?.id).toBe('state-prev');
     });
+  });
+
+  it('expires a saved undo on visibility change after the tab slept through its deadline', async () => {
+    const reviewedAtMs = Date.now();
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'fsrs_get_last_undoable_review'
+        ? { reviewLogId: 'log-expiring', cardStateId: 'state-prev', ankiCardId: 'anki-prev', rating: 3, reviewedAtMs }
+        : null,
+    );
+    seedSession([{ id: 'state-next', ankiCardId: 'anki-next', front: '当前卡片', back: '当前背面' }]);
+    render(<ReviewSessionScreen />);
+    expect(await screen.findByTestId('fc-persisted-undo-banner')).toBeVisible();
+
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(reviewedAtMs + 31 * 60 * 1000);
+    try {
+      fireEvent(document, new Event('visibilitychange'));
+      expect(screen.queryByTestId('fc-persisted-undo-banner')).not.toBeInTheDocument();
+      const state = useFsrsReviewStore.getState();
+      expect(state.lastReview).toBeNull();
+      expect(state.reviewHistory.some(entry => entry.logId === 'log-expiring')).toBe(false);
+      expect(state.queue[state.queueIndex]?.id).toBe('state-next');
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('degrades gracefully without surfacing an error when fsrs_get_last_undoable_review fails', async () => {

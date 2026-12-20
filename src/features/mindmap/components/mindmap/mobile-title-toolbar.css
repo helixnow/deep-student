@@ -1,0 +1,66 @@
+/* 编辑期间仅保留正文和输入动作，避免小地图、缩放和退出中的选中工具条抢占点击。 */
+.mm-canvas-edit-host:not(.mm-touch-editing) > .mm-title-toolbar,
+.mm-touch-editing .mm-canvas-controls,
+.mm-touch-editing .mm-canvas-minimap,
+.mm-touch-editing .mm-canvas-touch-actions,
+.mm-touch-editing .mm-mobile-node-toolbar:not(.mm-title-toolbar) {
+  display: none;
+}
+
+.mm-mobile-node-toolbar.mm-title-toolbar {
+  bottom: var(--keyboard-inset, 0);
+  animation: none;
+}
+
+.mm-mobile-node-toolbar .mm-mobile-toolbar-row {
+  padding-inline: max(6px, env(safe-area-inset-left, 0px)) max(6px, env(safe-area-inset-right, 0px));
+}
+
+.mm-mobile-node-toolbar .mm-mobile-toolbar-btn {
+  min-width: var(--touch-target-size, 44px);
+  min-height: 48px;
+  height: auto;
+  padding: 4px 2px;
+  gap: 3px;
+  font-size: var(--font-size-sm);
+  touch-action: manipulation;
+}
+
+.mm-title-toolbar .mm-mobile-toolbar-row {
+  width: min(100%, 540px);
+  align-self: center;
+}
+
+.mm-title-toolbar .mm-mobile-toolbar-btn.is-active {
+  border-radius: var(--mm-radius-row, 6px);
+  color: var(--mm-primary);
+  background: var(--mm-primary-soft);
+}
+
+.mm-title-editor-wrap .mm-title-editor-mirror,
+.mm-title-editor-wrap .mm-title-editor-input,
+.mm-node-text {
+  overflow-wrap: anywhere;
+}
+
+.mm-touch-editing .mm-title-editor-wrap {
+  overflow: hidden;
+}
+
+.mm-touch-editing .mm-title-editor-input {
+  overflow-y: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+
+@media (orientation: landscape) {
+  .mm-title-toolbar .mm-mobile-toolbar-btn {
+    flex-direction: row;
+    gap: 6px;
+    min-height: var(--touch-target-size, 44px);
+  }
+
+  .mm-title-toolbar .mm-mobile-toolbar-row {
+    padding-block: 2px;
+  }
+}

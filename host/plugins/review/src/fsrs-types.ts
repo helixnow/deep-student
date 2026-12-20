@@ -50,6 +50,7 @@ export interface FsrsEnqueuedCard {
 }
 
 export interface FsrsDueCard extends FsrsCardState {
+  sourcePage?: number;
   front: string;
   back: string;
   tags: string[];
@@ -268,6 +269,7 @@ export interface FsrsDueForecastDay { date: string; count: number }
 
 export interface FsrsReviewStatistics {
   model?: 'fsrs-7';
+  learningReviewsToday: number;
   generatedAtMs: number;
   dayStartMs: number;
   days: number;

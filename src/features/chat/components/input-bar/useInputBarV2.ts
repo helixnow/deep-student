@@ -8,6 +8,7 @@
 import { useCallback, useMemo, useRef } from 'react';
 import { useStore, type StoreApi } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
+import { resolveComposerRoute } from './resolveComposerRoute';
 import type { ChatStore } from '../../core/types/store';
 import { COMPOSER_PANEL_KEYS, type AttachmentMeta, type PanelStates, type PdfProcessingStatus } from '../../core/types/common';
 import { QUEUE_HARD_CAP } from '../../core/types/queue';
@@ -30,6 +31,7 @@ import {
 import { keepsTurnsWithoutChatModel, resolveChatReadiness, triggerOpenSettingsModels } from '../../readiness/readinessGate';
 import { clearComposerDraft } from './composerDraftStorage';
 import { generateId } from '../../core/store/createChatStore';
+import { consumeSubmittedContext } from '../../core/store/attachmentBlobUtils';
 import { resetBridgeState } from '../../core/middleware/eventBridge';
 import {
   agentMeshHost,
@@ -44,7 +46,7 @@ import {
   type DetectedMeshAgent,
   type MeshThreadState,
 } from '@/features/agent-mesh';
-import type { AgentMentionItem } from './useModelMentionAutocomplete';
+import { agentMentionLabel, type AgentMentionItem } from './useModelMentionAutocomplete';
 
 let sessionDraftLruClearer: ((sessionId: string) => void) | null = null;
 
@@ -77,7 +79,7 @@ export interface UseInputBarV2Options {
   /** ★ 构建 PDF 页码引用标签字符串（如 [PDF@sourceId:1][PDF@sourceId:3]） */
   buildPdfRefTags?: () => string;
   /** ★ 获取「选择此页」抽取的页面正文快照（发送时自动注入 <selection> 上下文） */
-  getSelectedPagesContext?: () => {
+  getSelectedPagesContext?: (external?: boolean) => {
     sourceId: string;
     sourceName: string;
     locator: string;
@@ -219,10 +221,12 @@ export function useInputBarV2(
     // 队列模式：sessionStatus 为 streaming 时也允许（会走 enqueue 分支）；
     // 若处于 aborting 过渡态且未开启队列，允许走后续抢占/发送恢复路径而不丢弃草稿
     const isAbortingTransition = state.sessionStatus === 'aborting';
-    const willEnqueue =
-      state.sessionStatus === 'streaming' ||
-      (isAbortingTransition && queueEnabled);
-    if (willEnqueue) {
+    // During asynchronous queue preparation the session can still be idle.
+    // A new submission must stay behind the item already being delivered.
+    const shouldQueue = (s: ChatStore) =>
+      s.sessionStatus === 'streaming' || s.dequeuing ||
+      (queueEnabled && (s.sessionStatus === 'aborting' || s.queuedMessages?.length > 0));
+    if (shouldQueue(state)) {
       // 队列守卫：必须启用（或外部 CLI 回合运行中支持排队/引导）且未满
       if ((!queueEnabled && !liveExternalBeforeGuard) || (state.queuedMessages?.length ?? 0) >= QUEUE_HARD_CAP) {
         console.warn('[useInputBarV2] Cannot enqueue: queue disabled or full');
@@ -262,13 +266,8 @@ export function useInputBarV2(
       useAgentMeshStore.getState(),
       state.sessionId,
     );
-    const isDirectSingleExternalTurn =
-      (precheckAgents.length === 1 &&
-        precheckAgents[0].isExternalCli &&
-        precheckModels.length === 0) ||
-      (precheckAgents.length === 0 &&
-        precheckModels.length === 0 &&
-        Boolean(precheckSessionCli));
+    const { isSingleExternalFastPath: isDirectSingleExternalTurn } =
+      resolveComposerRoute(precheckAgents, precheckModels, precheckSessionCli);
     const isQueueForRunningExternal =
       Boolean(liveExternalThread) &&
       precheckAgents.length === 0 &&
@@ -302,6 +301,16 @@ export function useInputBarV2(
       }
     }
 
+    // While the composer still shows the draft, never submit edits made
+    // after the click. Leave the new version intact for review.
+    const draftChanged = () => {
+      const current = store.getState();
+      if (current.inputValue === state.inputValue && current.attachments === state.attachments &&
+          current.pendingContextRefs === state.pendingContextRefs) return false;
+      showGlobalNotification('info', i18n.t('chatV2:inputBar.sendGuard.draftChanged'));
+      return true;
+    };
+    if (draftChanged()) return;
     const latestState = store.getState();
     const currentAttachments = latestState.attachments;
     const effectiveAttachments = currentAttachments;
@@ -494,7 +503,7 @@ export function useInputBarV2(
     // 如果用户选中了 PDF 页码，在消息末尾追加引用标签，并将所选页面的正文快照静默挂入本轮上下文
     let finalContent = content;
     const pdfRefTags = opts?.buildPdfRefTags?.() || '';
-    const selectedPagesSnapshot = pdfRefTags ? opts?.getSelectedPagesContext?.() ?? null : null;
+
     if (pdfRefTags) {
       finalContent = content ? `${content}\n${pdfRefTags}` : pdfRefTags;
     }
@@ -502,26 +511,17 @@ export function useInputBarV2(
     // ========== 智能体 @agent / 会话 CLI 引擎路由决策 ==========
     const selectedAgents = opts?.getSelectedAgents ? opts.getSelectedAgents() : [];
     const sessionCli = resolveEffectiveSessionCli(opts, latestState.sessionId);
-    const explicitExternalAgent =
-      selectedAgents.length === 1 &&
-      selectedAgents[0].isExternalCli &&
-      (!selectedModels || selectedModels.length === 0)
-        ? selectedAgents[0]
-        : null;
-    const isSessionCliEngineTurn =
-      selectedAgents.length === 0 &&
-      (!selectedModels || selectedModels.length === 0) &&
-      Boolean(sessionCli);
-    const isSingleExternalFastPath = Boolean(explicitExternalAgent) || isSessionCliEngineTurn;
-    const isMultiAgentCoordinatorRoute =
-      selectedAgents.length >= 2 ||
-      (selectedAgents.length === 1 &&
-        selectedAgents[0].isExternalCli &&
-        Boolean(selectedModels && selectedModels.length > 0));
-    const isSwarmBroadcastFastPath =
-      selectedAgents.length === 1 &&
-      selectedAgents[0].driverKind === 'swarm_broadcast' &&
-      (!selectedModels || selectedModels.length === 0);
+    const {
+      explicitExternalAgent,
+      isSessionCliEngineTurn,
+      isSingleExternalFastPath,
+      isMultiAgentCoordinatorRoute,
+      isSwarmBroadcastFastPath,
+    } = resolveComposerRoute(selectedAgents, selectedModels, sessionCli);
+
+    const selectedPagesSnapshot = pdfRefTags
+      ? opts?.getSelectedPagesContext?.(isSingleExternalFastPath) ?? null
+      : null;
 
     if (isMultiAgentCoordinatorRoute) {
       const handles = selectedAgents.map((agent) => `@${agent.agentHandle}`).join(', ');
@@ -535,12 +535,74 @@ export function useInputBarV2(
     // 内容检查
     if (!finalContent && allAttachments.length === 0) return;
 
+    // Resolve immutable selections before clearing the draft. Other files, tools and chat history
+    // belong to the local chat and are not implicitly forwarded to an external process.
+    let externalSelections: Awaited<ReturnType<typeof import('../../context/messageSelections').prepareCliSelections>> | undefined;
+    if (isSingleExternalFastPath && !shouldQueue(latestState) && (pdfRefTags || pendingContextRefs?.some(r => r.typeId === 'selection'))) {
+      try {
+        if (pdfRefTags && !selectedPagesSnapshot?.text) throw new Error('Missing PDF selection');
+        const { prepareCliSelections } = await import('../../context/messageSelections');
+        externalSelections = await prepareCliSelections(pendingContextRefs ?? [], selectedPagesSnapshot);
+      } catch {
+        showGlobalNotification('warning', i18n.t('agentMesh:handoff.missing'));
+        return;
+      }
+      const current = store.getState();
+      if (draftChanged() || current.sessionId !== latestState.sessionId ||
+          current.pendingContextRefs !== latestState.pendingContextRefs || current.sessionStatus !== latestState.sessionStatus ||
+          (opts?.buildPdfRefTags?.() ?? '') !== pdfRefTags) return;
+    }
+
+    if (selectedPagesSnapshot?.text && !isSingleExternalFastPath && !isSwarmBroadcastFastPath) {
+      try {
+        const { createSelectionRef } = await import('@/features/chat/context/selectionRef');
+        const pageRef = await createSelectionRef({
+          text: selectedPagesSnapshot.text,
+          source: {
+            kind: 'pdf',
+            sourceId: selectedPagesSnapshot.sourceId || undefined,
+            locator: selectedPagesSnapshot.locator,
+            pagesContext: true,
+            title: selectedPagesSnapshot.sourceName,
+          },
+        });
+        if (draftChanged()) return;
+        latestState.addContextRef(pageRef);
+      } catch (error) {
+        showGlobalNotification('error', i18n.t('chatV2:selectionRef.failed'), getErrorMessage(error));
+        return;
+      }
+    }
+
     // 正文已拷贝到 finalContent。先清草稿（sessionStorage + 内存 LRU）+ 乐观清空输入框：
     // 1) 避免异步 prep 期间 debounce 又把正文写回 sessionStorage
     // 2) 首条消息 empty→docked remount 或页面刷新时不会把已发送内容恢复进输入框
-    // sendMessageWithIds 仍会再清一次（attachments / sticky refs），此处只提前清文本。
-    const previousInput = latestState.inputValue;
-    const previousAttachments = [...currentAttachments];
+    // 附件和引用在本地提交时按发送前的快照清理。
+    const submitted = store.getState();
+    const willEnqueue = shouldQueue(submitted);
+    if (willEnqueue && (submitted.queuedMessages?.length ?? 0) >= QUEUE_HARD_CAP) {
+      showGlobalNotification('warning', i18n.t('chatV2:queue.fullTooltip'));
+      return;
+    }
+    const releaseSubmittedContext = () => {
+      store.setState(consumeSubmittedContext(store.getState(), submitted));
+    };
+    const restoreUnsentDraft = () => {
+      const current = store.getState();
+      // Failures after local commit already have a message and retry controls.
+      if (current.messageOrder?.some(id => !submitted.messageMap?.has(id) && current.messageMap?.get(id)?.role === 'user')) return;
+      if (current.inputValue !== '' || current.attachments !== submitted.attachments ||
+          current.pendingContextRefs !== submitted.pendingContextRefs) {
+        if (current.retainUnsentDraft) {
+          current.retainUnsentDraft(finalContent, allAttachments,
+            submitted.pendingContextRefs.filter(ref => !ref.isSticky && !ref.autoLoaded));
+        } else {
+          releaseSubmittedContext();
+        }
+      } else if (current.sessionStatus === 'idle' || current.sessionStatus === 'aborting') {
+        current.setInputValue(submitted.inputValue);
+      }
+    };
     clearComposerDraft(latestState.sessionId);
     opts?.onClearDraft?.(latestState.sessionId);
     if (latestState.sessionId) {
@@ -558,7 +620,7 @@ export function useInputBarV2(
           priority: 'correction',
           mentions: ['all'],
         });
-        latestState.clearAttachments();
+        releaseSubmittedContext();
         if (pdfRefTags && opts?.clearPdfPageRefs) {
           opts.clearPdfPageRefs();
         }
@@ -578,11 +640,10 @@ export function useInputBarV2(
         typeof latestState.enqueueMessage === 'function' &&
         (latestState.queuedMessages?.length ?? 0) < QUEUE_HARD_CAP
       ) {
-        const nonStickyRefs = (latestState.pendingContextRefs ?? []).filter(
+        const nonStickyRefs = (store.getState().pendingContextRefs ?? []).filter(
           (r) => r.isSticky !== true,
         );
         latestState.enqueueMessage(finalContent, allAttachments, nonStickyRefs);
-        latestState.clearAttachments();
         if (pdfRefTags && opts?.clearPdfPageRefs) {
           opts.clearPdfPageRefs();
         }
@@ -598,9 +659,7 @@ export function useInputBarV2(
           ? explicitExternalAgent.name || resolveAgentDisplayName(targetAgentId)
           : resolveAgentDisplayName(sessionCli!.id, sessionCli!.name);
         const displayUserContent = explicitExternalAgent
-          ? finalContent
-            ? `@${explicitExternalAgent.agentHandle} ${finalContent}`
-            : `@${explicitExternalAgent.agentHandle}`
+          ? [`@${agentMentionLabel(explicitExternalAgent)}`, finalContent].filter(Boolean).join(' ')
           : finalContent;
 
         const targetSessionId = latestState.sessionId || 'default';
@@ -626,11 +685,14 @@ export function useInputBarV2(
         const createdUserBlockIds: string[] = [];
 
         if (typeof latestBeforeCommit.sendMessageWithIds === 'function') {
+          // The native placeholder is reversible until the host accepts the turn.
+          // Keep the original previews and references available for rollback.
           await latestBeforeCommit.sendMessageWithIds(
             displayUserContent,
             readyAttachments,
             userMessageId,
             assistantMessageId,
+            pendingContextRefs ?? [],
           );
           createdNativeMessages = true;
 
@@ -643,6 +705,16 @@ export function useInputBarV2(
             const createdAssistant = postCommitState.messageMap.get(assistantMessageId);
             if (createdAssistant) {
               const nextMap = new Map(postCommitState.messageMap);
+              if (createdUser) {
+                const userRefs = externalSelections?.refs ?? [];
+                nextMap.set(userMessageId, {
+                  ...createdUser,
+                  _meta: {
+                    ...createdUser._meta,
+                    contextSnapshot: userRefs.length ? { userRefs, retrievalRefs: [] } : undefined,
+                  },
+                });
+              }
               nextMap.set(assistantMessageId, {
                 ...createdAssistant,
                 _meta: {
@@ -656,7 +728,7 @@ export function useInputBarV2(
           }
         }
 
-        const rollbackNativeTurn = (restoreDraft: boolean) => {
+        const rollbackNativeTurn = () => {
           if (createdNativeMessages) {
             store.setState((s) => {
               const nextMap = s.messageMap instanceof Map ? new Map(s.messageMap) : s.messageMap;
@@ -677,12 +749,8 @@ export function useInputBarV2(
                 ...(Array.isArray(nextOrder) ? { messageOrder: nextOrder } : {}),
                 sessionStatus: 'idle' as const,
                 currentStreamingMessageId: null,
-                ...(restoreDraft ? { attachments: previousAttachments } : {}),
               };
             });
-          }
-          if (restoreDraft) {
-            store.getState().setInputValue(previousInput);
           }
         };
 
@@ -693,8 +761,8 @@ export function useInputBarV2(
             binding = await agentMeshHost.getWorkspaceBinding(latestState.sessionId);
           }
           const cwd = binding?.rootPath ?? '';
-          const promptForExternal = selectedPagesSnapshot?.text
-            ? `<study_context source="${selectedPagesSnapshot.sourceName}" locator="${selectedPagesSnapshot.locator}">\n${selectedPagesSnapshot.text}\n</study_context>\n\n${finalContent}`
+          const promptForExternal = externalSelections?.text
+            ? `${externalSelections.text}\n\n${finalContent}`
             : finalContent;
 
           resetBridgeState(targetSessionId);
@@ -717,15 +785,16 @@ export function useInputBarV2(
             isolatedBranch: binding?.isolatedBranch,
             pdfRefTags: pdfRefTags || undefined,
             pdfContext: selectedPagesSnapshot,
-            contextRefs: pendingContextRefs ?? undefined,
+            contextRefs: externalSelections?.refs,
           });
         } catch (startErr) {
-          rollbackNativeTurn(true);
+          rollbackNativeTurn();
           throw startErr;
         }
 
         if (!startedThread && !isAgentMeshHostConnected()) {
-          rollbackNativeTurn(true);
+          rollbackNativeTurn();
+          restoreUnsentDraft();
           showGlobalNotification(
             'warning',
             i18n.t(
@@ -867,28 +936,12 @@ export function useInputBarV2(
           }
         }
 
-        if (!createdNativeMessages) {
-          latestState.clearAttachments();
-        }
+        releaseSubmittedContext();
         if (pdfRefTags && opts?.clearPdfPageRefs) {
           opts.clearPdfPageRefs();
         }
         opts?.clearSelectedAgents?.();
         return;
-      }
-
-      if (selectedPagesSnapshot?.text) {
-        const { selectionToChat } = await import('@/features/chat/context/selectionRef');
-        await selectionToChat({
-          text: selectedPagesSnapshot.text,
-          source: {
-            kind: 'pdf',
-            sourceId: selectedPagesSnapshot.sourceId || undefined,
-            locator: selectedPagesSnapshot.locator,
-            title: selectedPagesSnapshot.sourceName,
-          },
-          silent: true,
-        });
       }
 
       // 路由：streaming 时入队；aborting 过渡态优先走队首抢占（若 store 尚未回到 idle）；idle 时直发
@@ -901,13 +954,16 @@ export function useInputBarV2(
         (latestBeforeCommit.queuedMessages?.length ?? 0) < QUEUE_HARD_CAP;
 
       if (willEnqueue || shouldEnqueueForAborting) {
-        // 入队：将当前 pending contextRefs（非 sticky）随消息一起快照入队，
-        // 但保留 pendingContextRefs 不清除 —— 用户还在为后续消息组合上下文。
+        // 入队时移交本条附件和一次性引用，固定引用仍归会话所有。
         const nonStickyRefs = (latestBeforeCommit.pendingContextRefs ?? []).filter(
           (r) => r.isSticky !== true
         );
         latestBeforeCommit.enqueueMessage(finalContent, allAttachments, nonStickyRefs);
-        latestBeforeCommit.clearAttachments();
+        // A failed item may have been recalled while idle. There won't be a
+        // status change to resume the remaining queue after this submission.
+        if (latestBeforeCommit.sessionStatus === 'idle') {
+          void latestBeforeCommit.maybeDequeue();
+        }
         if (shouldEnqueueForAborting) {
           const postQueue = store.getState().queuedMessages ?? [];
           const tail = postQueue[postQueue.length - 1];
@@ -917,7 +973,7 @@ export function useInputBarV2(
           }
         }
       } else {
-        // 直发：sendMessage 内部会再清空 attachments/contextRefs（保留 sticky）
+        // 直发只消费提交时的内容，准备期间可以继续写下一条。
         await latestBeforeCommit.sendMessage(finalContent, allAttachments);
       }
 
@@ -933,15 +989,7 @@ export function useInputBarV2(
       opts?.clearSelectedAgents?.();
     } catch (error: unknown) {
       console.error('[useInputBarV2] Send message failed:', error);
-      // 本地回合尚未提交时恢复正文，便于重试；已 commit 则保持空输入
-      const latest = store.getState();
-      if (
-        (latest.sessionStatus === 'idle' || latest.sessionStatus === 'aborting') &&
-        !latest.inputValue.trim() &&
-        previousInput
-      ) {
-        latest.setInputValue(previousInput);
-      }
+      restoreUnsentDraft();
       throw error;
     }
     }

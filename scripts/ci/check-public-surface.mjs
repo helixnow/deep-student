@@ -83,12 +83,16 @@ export const ALLOWED_DOCS_FILES = new Set([
   'docs/README-BUILD.md',
   'docs/THIRD_PARTY_LICENSES.md',
   'docs/WEBUI-AND-PWA.md',
+  'docs/frontend/README.md',
+  'docs/frontend/components.md',
+  'docs/frontend/design-tokens.md',
+  'docs/frontend/patterns.md',
+  'docs/frontend/ui-review-checklist.md',
 ]);
 
 export const ALLOWED_DOCS_PREFIXES = [
   'docs/assets/readme/',
   'docs/community/',
-  'docs/frontend/',
   'docs/plugins/',
   'docs/user-guide/',
 ];

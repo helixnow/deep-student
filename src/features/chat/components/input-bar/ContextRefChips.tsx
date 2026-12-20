@@ -4,6 +4,7 @@
  * 显示 pendingContextRefs 中非附件类型的上下文引用，统一单槽位 h-7 rounded-lg text-xs 芯片尺寸。
  */
 
+import { ComposerResourceName } from './ComposerResourceName';
 import React, { memo, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X, FileText, BookOpen, ClipboardText, Translate, PencilSimple, Folder, Lightning, Quotes } from '@phosphor-icons/react';
@@ -11,11 +12,15 @@ import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassForBadge16 } from '@/components/ui/coarseHit';
 import type { ContextRef } from '../../resources/types';
+import type { AttachmentMeta } from '../../core/types/common';
+import { dispatchContextRefPreview } from '../../utils/contextRefPreview';
+import { SelectionRefButton } from '../SelectionRefButton';
 
 export interface ContextRefChipsProps {
   refs: ContextRef[];
+  attachments?: AttachmentMeta[];
   onRemove: (resourceId: string) => void;
-  onClearAll: () => void;
+  onClearAll: (resourceIds: string[]) => void;
   disabled?: boolean;
   className?: string;
 }
@@ -35,17 +40,12 @@ const TYPE_ICONS: Readonly<Record<string, React.ElementType>> = {
 export const getTypeIcon = (typeId: string): React.ElementType =>
   Object.hasOwn(TYPE_ICONS, typeId) ? TYPE_ICONS[typeId] : FileText;
 
-const TRANSLATED_TYPE_IDS = new Set(['note', 'textbook', 'exam', 'essay', 'translation', 'folder', 'skill', 'selection']);
+const TRANSLATED_TYPE_IDS = new Set(['note', 'textbook', 'exam', 'essay', 'translation', 'folder', 'skill', 'selection', 'file', 'image']);
 
 export const getTypeLabelKey = (typeId: string): string =>
   TRANSLATED_TYPE_IDS.has(typeId) ? `chatV2:contextRef.type.${typeId}` : typeId;
 
-const ATTACHMENT_VISUALIZED_TYPES = new Set(['note', 'textbook', 'exam', 'essay', 'translation', 'image', 'file', 'mindmap', 'todo']);
 const SKILL_VISUALIZED_TYPES = new Set(['skill', 'skill_instruction']);
-
-function isVisualizedElsewhere(typeId: string): boolean {
-  return ATTACHMENT_VISUALIZED_TYPES.has(typeId) || SKILL_VISUALIZED_TYPES.has(typeId);
-}
 
 const NEUTRAL_CHIP_COLOR_CLASS = 'bg-muted/70 text-foreground border-border/40';
 
@@ -60,12 +60,14 @@ function isInternalResourceId(value: string | undefined): boolean {
 export const getTypeColorClass = (_typeId: string): string => NEUTRAL_CHIP_COLOR_CLASS;
 
 export const ContextRefChips: React.FC<ContextRefChipsProps> = memo(
-  ({ refs, onRemove, onClearAll, disabled = false, className }) => {
+  ({ refs, attachments = [], onRemove, onClearAll, disabled = false, className }) => {
     const { t } = useTranslation(['chatV2', 'common']);
 
     const displayRefs = useMemo(() => {
-      return refs.filter((ref) => !isVisualizedElsewhere(ref.typeId) && !ref.autoLoaded);
-    }, [refs]);
+      const attached = new Set(attachments.map((item) => item.resourceId));
+      return refs.filter((ref) => !attached.has(ref.resourceId)
+        && !SKILL_VISUALIZED_TYPES.has(ref.typeId) && !ref.autoLoaded);
+    }, [refs, attachments]);
 
     if (displayRefs.length === 0) {
       return null;
@@ -89,20 +91,33 @@ export const ContextRefChips: React.FC<ContextRefChipsProps> = memo(
               : fallbackTypeLabel;
           const colorClass = getTypeColorClass(ref.typeId);
           const isSticky = ref.isSticky;
+          const isSelection = ref.typeId === 'selection';
 
           return (
             <div
               key={`${ref.resourceId}-${ref.hash}`}
               className={cn(
-                'context-ref-chip inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium',
+                'context-ref-chip inline-flex min-w-0 max-w-full items-center rounded-lg border text-xs font-medium',
+                isSelection ? 'gap-0.5' : 'h-7 gap-1.5 px-2.5',
                 'transition-colors duration-150 cursor-default',
                 colorClass,
                 isSticky && 'shadow-sm ring-1 ring-background/50'
               )}
               title={label}
             >
-              <Icon size={12} weight="bold" className="shrink-0" />
-              <span className="max-w-[200px] truncate">{label}</span>
+              {isSelection ? (
+                <SelectionRefButton
+                  draft
+                  label={label}
+                  title={`${fallbackTypeLabel}: ${label}`}
+                  onClick={() => dispatchContextRefPreview(ref)}
+                />
+              ) : (
+                <>
+                  <Icon size={12} weight="bold" className="shrink-0" />
+                  <span className="min-w-0 max-w-[200px]"><ComposerResourceName name={label} /></span>
+                </>
+              )}
               {!disabled && (
                 <DsButton
                   variant="ghost"
@@ -110,13 +125,15 @@ export const ContextRefChips: React.FC<ContextRefChipsProps> = memo(
                   iconOnly
                   onClick={() => onRemove(ref.resourceId)}
                   className={cn(
-                    'ml-0.5 -mr-1 h-4 w-4 rounded p-0 opacity-60 hover:bg-[var(--interactive-hover)] hover:opacity-100 relative',
-                    coarseHitClassForBadge16,
+                    'relative shrink-0 rounded p-0 opacity-60 hover:bg-[var(--interactive-hover)] hover:opacity-100',
+                    isSelection
+                      ? 'lg:h-7 lg:w-7'
+                      : cn('ml-0.5 -mr-1 h-4 w-4', coarseHitClassForBadge16),
                   )}
                   aria-label={t('chatV2:common.removeNamed', { name: label })}
                   title={t('common:actions.remove')}
                 >
-                  <X size={10} weight="bold" />
+                  <X size={isSelection ? 13 : 10} weight="bold" />
                 </DsButton>
               )}
             </div>
@@ -127,7 +144,7 @@ export const ContextRefChips: React.FC<ContextRefChipsProps> = memo(
           <DsButton
             variant="ghost"
             size="sm"
-            onClick={() => onClearAll()}
+            onClick={() => onClearAll(displayRefs.map((ref) => ref.resourceId))}
             className="h-7 rounded-lg px-2 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
             title={t('chatV2:contextRef.clearAll')}
           >

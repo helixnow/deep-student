@@ -896,9 +896,16 @@
     "boundHere": "现在可以在这个对话里修改『{{name}}』了：直接说要改什么。",
     "bindExplain": "『{{name}}』是在另一个对话里做的。要在这里改，先点一下：",
     "dataLabel": "它存了什么",
+    "dataLoading": "正在读取插件数据…",
+    "dataUnavailable": "无法读取插件数据。",
+    "dataReadAfterClearFailed": "已清空，但未能读取最新数据。重试只会刷新列表。",
+    "dataClearFailed": "未能清空全部数据。请查看最新列表后再试。",
+    "dataHostFailed": "宿主数据读取失败，目前仅统计本机数据。",
+    "dataLocalFailed": "本机数据读取失败，目前仅统计宿主数据。",
     "dataEmpty": "它还没有存任何数据。",
     "dataItems": "{{count}} 项，共 {{size}}",
     "dataClear": "清空它的数据",
+    "dataClearAction": "确认清空",
     "dataClearConfirm": "确定清空『{{name}}』存的全部数据吗？清空后不能恢复。",
     "dataCleared": "已清空。它下次打开时生效。"
   }

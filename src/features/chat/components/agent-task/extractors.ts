@@ -220,6 +220,7 @@ export function isChangeProducingTool(toolName: string): boolean {
     ['file_write', 'file_create', 'file_append', 'file_patch', 'file_delete'].includes(short) ||
     short === 'workspace_artifact_write' ||
     short === 'workspace_file_write' ||
+    short === 'workspace_file_edit' ||
     short === 'workspace_file_move' ||
     short === 'workspace_file_delete' ||
     short === 'workspace_change_revert' ||
@@ -244,6 +245,7 @@ export function isRuntimeTool(toolName: string): boolean {
     short === 'workspace_file_read' ||
     short === 'workspace_artifact_write' ||
     short === 'workspace_file_write' ||
+    short === 'workspace_file_edit' ||
     short === 'workspace_file_move' ||
     short === 'workspace_file_delete' ||
     short === 'workspace_change_revert' ||

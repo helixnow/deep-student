@@ -2,7 +2,7 @@
  * Chat V2 - 队列变更动作（A3/A4/A5）
  *
  * 实现输入消息队列的所有 mutation：入队、移除、清空、提升、重试、回拢、交换。
- * 所有动作均为纯状态变更，无副作用，由 InputBarV2 在阻塞期内触发。
+ * 入队接管附件预览，取回时交还给输入框，送达或移除后释放。
  */
 
 import type { GetState, SetState, ChatStoreState } from './types';
@@ -10,6 +10,7 @@ import type { QueuedMessage } from '../types/queue';
 import { QUEUE_HARD_CAP, QUEUE_DEQUEUE_BREATHER_MS, readBlockingInteraction } from '../types/queue';
 import type { AttachmentMeta } from '../types/common';
 import type { ContextRef } from '../../context/types';
+import { revokeAttachmentBlobUrls } from './attachmentBlobUtils';
 
 // ============================================================================
 // 类型定义
@@ -22,6 +23,8 @@ export interface QueueActions {
     attachments: AttachmentMeta[],
     contextRefs: ContextRef[],
   ) => void;
+
+  retainUnsentDraft: (content: string, attachments: AttachmentMeta[], contextRefs: ContextRef[]) => void;
 
   /** 按 id 移除队列项；找不到则 no-op */
   removeQueued: (id: string) => void;
@@ -108,16 +111,40 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
         createdAt: Date.now(),
         status: 'pending',
       };
-      set((s) => ({ queuedMessages: [...(s as ChatStoreState).queuedMessages, item] }));
+      // Move only the submitted items. clearAttachments would revoke the previews
+      // needed by recall, and would leave non-file references on the next draft.
+      set((s) => ({
+        queuedMessages: [...s.queuedMessages, item],
+        attachments: s.attachments.filter(a => !attachments.includes(a)),
+        pendingContextRefs: s.pendingContextRefs.filter(ref => ref.isSticky || !contextRefs.includes(ref)),
+        pendingContextRefsDirty: s.pendingContextRefsDirty || contextRefs.length > 0,
+      }));
+    },
+
+    retainUnsentDraft: (content, attachments, contextRefs) => {
+      const draft: QueuedMessage = {
+        id: genQueuedId(), content, attachments, contextRefs, createdAt: Date.now(), status: 'draft',
+      };
+      set((s) => ({
+        unsentDrafts: [...s.unsentDrafts, draft],
+        attachments: s.attachments.filter(a => !attachments.includes(a)),
+        pendingContextRefs: s.pendingContextRefs.filter(ref => ref.isSticky || !contextRefs.includes(ref)),
+        pendingContextRefsDirty: s.pendingContextRefsDirty || contextRefs.length > 0,
+      }));
     },
 
     removeQueued: (id) => {
+      const item = getState().queuedMessages.find(q => q.id === id) ?? getState().unsentDrafts?.find(q => q.id === id);
+      if (!item) return;
+      revokeAttachmentBlobUrls(item.attachments);
       set((s) => ({
-        queuedMessages: (s as ChatStoreState).queuedMessages.filter((q) => q.id !== id),
+        queuedMessages: s.queuedMessages.filter((q) => q.id !== id),
+        unsentDrafts: s.unsentDrafts?.filter((q) => q.id !== id) ?? [],
       }));
     },
 
     clearQueue: () => {
+      getState().queuedMessages.forEach(item => revokeAttachmentBlobUrls(item.attachments));
       set({ queuedMessages: [] });
     },
 
@@ -137,9 +164,8 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       set((s) => ({
         queuedMessages: (s as ChatStoreState).queuedMessages.map((q) => {
           if (q.id !== id) return q;
-          // 通过解构剥离 error 字段，避免遗留 undefined own-property
-          const { error: _err, ...rest } = q;
-          void _err;
+          // Only explicit ordinary retries re-enter automatic delivery.
+          const { error: _err, failedSteerThreadId: _thread, ...rest } = q;
           return { ...rest, status: 'pending' as const };
         }),
       }));
@@ -148,13 +174,20 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
     recallToDraft: (id) => {
       set((s) => {
         const state = s as ChatStoreState;
-        const item = state.queuedMessages.find((q) => q.id === id);
+        const item = state.queuedMessages.find((q) => q.id === id) ?? state.unsentDrafts?.find(q => q.id === id);
         if (!item) return {};
+        const sticky = state.pendingContextRefs.filter(ref => ref.isSticky);
         return {
           queuedMessages: state.queuedMessages.filter((q) => q.id !== id),
+          unsentDrafts: state.unsentDrafts?.filter(q => q.id !== id) ?? [],
           inputValue: item.content,
+          inputValueDirty: true,
           attachments: item.attachments,
-          pendingContextRefs: item.contextRefs,
+          pendingContextRefs: [
+            ...sticky,
+            ...item.contextRefs.filter(ref => !sticky.some(current => current.resourceId === ref.resourceId)),
+          ],
+          pendingContextRefsDirty: true,
         };
       });
     },
@@ -164,7 +197,7 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
         const state = s as ChatStoreState;
         const item = state.queuedMessages.find((q) => q.id === id);
         if (!item) return {};
-        const draftEmpty = !state.inputValue.trim() && state.attachments.length === 0;
+        const draftEmpty = !state.inputValue.trim() && !state.attachments.length && !state.pendingContextRefs.length;
         const without = state.queuedMessages.filter((q) => q.id !== id);
         const nextQueue: QueuedMessage[] = draftEmpty
           ? without
@@ -199,7 +232,7 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
     maybeDequeue: async () => {
       // Read state at entry; sendMessage is wired onto the store by createChatStore.
       const s0 = getState() as ChatStoreState & {
-        sendMessage?: (content: string, attachments: AttachmentMeta[]) => Promise<void>;
+        sendMessage?: (content: string, attachments: AttachmentMeta[], queuedRefs: ContextRef[]) => Promise<void>;
         updateMessageMeta?: (messageId: string, meta: { steered?: boolean }) => void;
       };
 
@@ -207,51 +240,28 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       if (disposed) return;
       if (s0.sessionStatus !== 'idle') return;
       if (s0.queuedMessages.length === 0) return;
-      if (s0.dequeuing) return;
+      if (s0.dequeuing || s0.preparingQueuedMessage) return;
       if (readBlockingInteraction(s0) !== null) return;
       if (s0.queuedMessages.some((q) => q.status === 'failed')) return;
+      if (s0.queuedMessages[0].status !== 'pending') return;
 
       // Defensive: if sendMessage is not wired yet (mid-init / teardown), bail
       // BEFORE removing the head item — otherwise we'd silently drop messages.
       if (typeof s0.sendMessage !== 'function') return;
 
       const [head, ...rest] = s0.queuedMessages;
-      set({ queuedMessages: rest, dequeuing: true });
+      set({ queuedMessages: rest, preparingQueuedMessage: head, dequeuing: true });
 
-      // 300ms breather: clears dequeuing flag for race-prevention + visual gap.
-      // After clearing, re-trigger maybeDequeue — covers the case where the
-      // stream finished within the breather (idle transition fired but our
-      // own `dequeuing=true` blocked the subscription's nudge).
-      // 🔧 P0：timer 记录到闭包并支持取消（destroy 后不得再写 store / 再触发出队）
-      if (dequeueBreatherTimer !== null) clearTimeout(dequeueBreatherTimer);
-      dequeueBreatherTimer = setTimeout(() => {
-        dequeueBreatherTimer = null;
-        if (disposed) return;
-        set({ dequeuing: false });
-        // Fire-and-forget; the guard will short-circuit if no longer applicable.
-        const cur = getState() as ChatStoreState & {
-          maybeDequeue?: () => Promise<void>;
-        };
-        if (typeof cur.maybeDequeue === 'function') {
-          void cur.maybeDequeue();
-        }
-      }, QUEUE_DEQUEUE_BREATHER_MS);
-
-      // 🔧 修复：出队发送必须使用入队时快照的 contextRefs。
-      // send 链路（sendMessageWithIds / TauriAdapter sendCallback）从 store 的
-      // pendingContextRefs 读取上下文引用，而非队列项快照 —— 若不替换：
-      // 1) 用户在流式期间修改了草稿引用，队列项会被错误地附上新引用（串扰）；
-      // 2) 首条出队后 sendMessageWithIds 清空非 sticky 引用，后续队列项全部丢失引用。
-      // 发送期间临时替换为快照（保留 sticky），发送后恢复用户正在组合的草稿引用。
-      const preDequeue = getState() as ChatStoreState;
-      const draftRefs = preDequeue.pendingContextRefs;
-      const draftRefsDirty = preDequeue.pendingContextRefsDirty;
-      const stickyRefs = draftRefs.filter((r) => r.isSticky === true);
-      const snapshotRefs = head.contextRefs.filter((r) => r.isSticky !== true);
-      set({ pendingContextRefs: [...stickyRefs, ...snapshotRefs] });
-
+      // 队列提交只读取本轮快照和会话固定引用，异步准备期间也不占用输入框。
+      const queuedRefs = head.contextRefs.filter((ref) => !ref.isSticky);
+      const stickyRefs = s0.pendingContextRefs.filter(ref =>
+        ref.isSticky && !queuedRefs.some(queued => queued.resourceId === ref.resourceId));
       try {
-        await s0.sendMessage(head.content, head.attachments);
+        await s0.sendMessage(head.content, head.attachments, [...stickyRefs, ...queuedRefs]);
+        revokeAttachmentBlobUrls(head.attachments);
+        if (disposed) return;
+        // An alternate send callback may not use sendMessageWithIds.
+        if (getState().preparingQueuedMessage === head) set({ preparingQueuedMessage: null });
         // Propagate the steered flag to the freshly-created user message so the
         // chat UI can render the「已引导对话」badge above it.
         // We locate the user message by scanning the message order tail —
@@ -268,28 +278,50 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
           }
         }
       } catch (err) {
+        if (disposed) {
+          revokeAttachmentBlobUrls(head.attachments);
+          return;
+        }
+        if (!getState().preparingQueuedMessage) {
+          // The local turn already exists. Retrying belongs to that message;
+          // keep later items manual instead of sending through the failure.
+          revokeAttachmentBlobUrls(head.attachments);
+          set(cur => ({
+            unsentDrafts: [
+              ...cur.unsentDrafts,
+              ...cur.queuedMessages.map(item => ({ ...item, status: 'draft' as const })),
+            ],
+            queuedMessages: [],
+          }));
+          return;
+        }
         const errorMsg = err instanceof Error ? err.message : String(err);
         set((cur) => ({
+          preparingQueuedMessage: null,
           queuedMessages: [
             { ...head, status: 'failed' as const, error: errorMsg },
             ...(cur as ChatStoreState).queuedMessages,
           ],
         }));
       } finally {
-        // 恢复用户草稿引用（发送路径只消费快照；用户在流式期间组合的引用不受影响）。
-        // 若用户在发送窗口内显式修改了引用（dirty=true），尊重其修改、跳过恢复。
-        const cur = getState() as ChatStoreState;
-        if (!cur.pendingContextRefsDirty) {
-          set({
-            pendingContextRefs: draftRefs,
-            pendingContextRefsDirty: draftRefsDirty,
-          });
+        // The visual gap starts only after preparation settles. An earlier idle
+        // transition may have been ignored while this item owned the queue.
+        if (!disposed) {
+          dequeueBreatherTimer = setTimeout(() => {
+            dequeueBreatherTimer = null;
+            if (disposed) return;
+            set({ dequeuing: false });
+            void getState().maybeDequeue?.();
+          }, QUEUE_DEQUEUE_BREATHER_MS);
         }
       }
     },
 
     cancelDequeueBreather: () => {
+      if (disposed) return;
       disposed = true;
+      getState().queuedMessages.forEach(item => revokeAttachmentBlobUrls(item.attachments));
+      getState().unsentDrafts?.forEach(item => revokeAttachmentBlobUrls(item.attachments));
       if (dequeueBreatherTimer !== null) {
         clearTimeout(dequeueBreatherTimer);
         dequeueBreatherTimer = null;

@@ -86,7 +86,7 @@ export async function executeChatAnkiStatus(
   const counts = computeTaskCounts(tasks);
   const snapshot = deriveStatusSnapshot(tasks, cards);
   const projection = tasks.length > 0
-    ? projectChatankiWorkflow(tasks, cards, null, 0)
+    ? projectChatankiWorkflow(tasks, cards, null, 0, 'tool')
     : null;
 
   const store = ctx.chatBlocks ?? null;

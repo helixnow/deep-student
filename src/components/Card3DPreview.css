@@ -58,6 +58,13 @@
   box-shadow: 0 2px 8px hsl(var(--shadow-base) / 8%);
 }
 
+/* 手指滑到卡面首尾后，下一次滑动应能继续浏览外层会话或产物列表。 */
+@media (pointer: coarse) {
+  .card-3d-flat-item {
+    overscroll-behavior-y: auto;
+  }
+}
+
 .card-3d-flat-item:focus-visible {
   outline: 2px solid hsl(var(--primary) / 50%);
   outline-offset: -2px;
@@ -170,6 +177,14 @@
   .card-3d-flat-fade {
     height: 36px;
   }
+}
+
+/* 聊天正文和产物面板都有自己的滚动视口。卡面按内容增高，
+   避免单卡在首尾截住滚轮或触摸滑动。脚注和公式仍由原 iframe 处理。 */
+.chat-v2-anki-cards-block .chat-card3d-compact .card-3d-flat-item,
+[data-slot="agent-task-panel"] .card-3d-flat-item {
+  max-height: none;
+  overflow: clip;
 }
 
 @media (prefers-reduced-motion: reduce) {

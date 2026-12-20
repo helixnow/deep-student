@@ -64,7 +64,7 @@ import { addManualTag, getSessionTags, getTagsForSessions, listAllTags, rebuildC
   removeTag, searchContent, searchSessions } from '../repository/search.ts';
 import { countSessionMessages, loadSessionMessagesWindow, messageSummary } from '../repository/messages.ts';
 import { loadRagScope, saveRagScope } from '../repository/session-state.ts';
-import { loadSessionFull, loadSessionTail } from '../repository/load-session.ts';
+import { loadSessionFull, loadSessionTail, projectImagePreviews } from '../repository/load-session.ts';
 import { toWireBlock } from '../repository/blocks.ts';
 import { errorText, type ChatLogger } from './logger.ts';
 import { chatLocalFs } from './local-fs.ts';
@@ -83,10 +83,10 @@ export function registerChatCompactionCommand(ctx: Context, database: import('..
 /** send_message.rs:919/1268: registered only when the real L03 execute entry and VFS owners are provided. */
 export function registerChatRetryCommands(ctx: Context, deps: RetryCommandDeps): void {
   ctx.commands.register<Args<'chat_v2_retry_message'>>('chat_v2_retry_message', (a, call) => asyncCommandResult(() =>
-    retryMessageAction(deps, a.sessionId, a.messageId, a.options ?? null, call.source)));
+    retryMessageAction(deps, a.sessionId, a.messageId, a.options ?? null, call.source, a.expectedFollowingIds)));
   ctx.commands.register<Args<'chat_v2_edit_and_resend'>>('chat_v2_edit_and_resend', (a, call) => asyncCommandResult(() =>
     editAndResendAction(deps, a.sessionId, a.messageId, a.newContent, a.newContextRefs ?? null,
-      a.newPathMap ?? null, a.options ?? null, call.source)));
+      a.newPathMap ?? null, a.options ?? null, call.source, a.expectedFollowingIds)));
 }
 
 /** send_message.rs:461/717: registered only when L03 publishes `execute`; the invoking window is the emit target. */
@@ -577,6 +577,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
       const response = tailLimit !== null && tailLimit > 0
         ? loadSessionTail(db(), a.sessionId, tailLimit, log)
         : loadSessionFull(db(), a.sessionId, log);
+      projectImagePreviews(response.messages);
       if (authorityModeFromMetadata(response.session.metadata) !== 'craft') {
         response.session = setAuthorityModeAction(db(), a.sessionId, 'craft');
       }
@@ -673,6 +674,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
       const offset = a.offset ?? 0;
       const limit = Math.min(Math.max(a.limit ?? DEFAULT_PAGE_LIMIT, 1), MAX_PAGE_LIMIT);
       const window = loadSessionMessagesWindow(db(), a.sessionId, offset, limit, null, log);
+      projectImagePreviews(window.messages);
       const consumed = Math.min(offset + window.messages.length, 0xffff_ffff);
       const nextOffset = window.messages.length > 0 && consumed < window.total ? consumed : null;
       return {

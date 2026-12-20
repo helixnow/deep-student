@@ -547,7 +547,13 @@
     "no_api_key_short": "未配置 API 密钥",
     "api_key_configured_short": "已配置 API 密钥",
     "connection_not_configured": "未配置连接",
-    "edit_form_api_key_hint": "API 密钥不在此表单编辑：保存后返回详情页，展开「连接配置」即可录入或修改。",
+    "edit_form_api_key_hint": "只需修改 API 密钥时，可在详情页展开「连接配置」。",
+    "changed_endpoint": "请为 {{origin}} 重新输入要使用的凭据。保存前仍使用原连接。",
+    "complete_address": "请输入包含 http:// 或 https:// 的完整接口地址。",
+    "reenter_credentials": "请补全新地址的凭据，不能用星号代替。",
+    "backup_key": "备用 API 密钥 {{index}}",
+    "omit_credential": "新地址不使用此项",
+    "header_value": "请求头 {{name}} 的值",
     "connection_summary_tap_to_edit": "点按修改",
     "no_api_key_hint": "添加 API 密钥后才能启用此提供商。",
     "model_list_desc": "共 {{count}} 个模型",
@@ -567,7 +573,8 @@
     "select_model_to_edit": "选择要编辑的模型",
     "reorder_failed": "重新排序失败",
     "api_key_configured": "API Key 已配置",
-    "fetch_models_button": "获取模型列表",
+    "fetch_models_button": "从供应商导入",
+    "collapse_model_import": "收起导入",
     "codex_oauth": {
       "title": "ChatGPT 账号",
       "status": {
@@ -678,6 +685,7 @@
   },
   "vendor_model_fetcher": {
     "fetch_button": "获取模型列表",
+    "refresh": "刷新列表",
     "fetching": "正在获取…",
     "fetch_success": "成功获取 {{count}} 个模型",
     "fetch_failed": "获取模型列表失败: {{error}}",
@@ -702,7 +710,8 @@
     "add_failed": "添加模型失败: {{error}}",
     "search_placeholder_empty": "获取模型列表后即可搜索...",
     "add_all_new": "全部添加 ({{count}})",
-    "click_fetch": "点击上方按钮获取可用模型列表",
+    "click_fetch": "选择需要的模型，添加到当前供应商。",
+    "empty_result": "供应商没有返回可用模型。",
     "need_config": "请先配置接口地址和 API Key"
   },
   "vendor_modal": {
@@ -2038,6 +2047,7 @@
     }
   },
   "mcp_danger": {
+    "disable_now": "立即关闭",
     "title": "危险区：MCP 危险模式",
     "description": "默认情况下，MCP stdio 启动必须经过批准配置门（command / args / env / cwd / framing 必须与已保存的服务器条目完全一致）。开启\"危险模式\"后，任何网页或插件里的 JavaScript 都能调用 mcp_stdio_start 在你电脑上启动任意进程，等价于 PowerShell 的 Bypass 策略。仅在排障时短期开启，用毕请立即关闭。",
     "unapproved_toggle": "允许未批准的 MCP stdio 启动",
@@ -2316,7 +2326,7 @@
     "builtin_cannot_delete": "内置免费配置不可删除",
     "api_in_use_cannot_delete": "该API配置正在被使用，无法删除",
     "confirm_delete_api": "确定要删除这个API配置吗？",
-    "confirm_delete_api_with_assignments": "该配置仍被 {{count}} 个功能使用，继续删除将清空这些指派，是否继续？",
+    "confirm_delete_api_with_assignments": "有 {{count}} 个功能正在使用此配置。删除后需要为这些功能重新选择模型。",
     "api_deleted": "API配置已删除",
     "delete": "删除",
     "cannot_delete": "不可删除",
@@ -2408,7 +2418,7 @@
     "unknown_version": "未知",
     "check_package_manager_failed": "检测包管理器环境失败: {{error}}",
     "policy_saved": "MCP 安全策略已保存",
-    "policy_save_failed": "保存MCP安全策略失败: {{error}}",
+    "policy_save_failed": "MCP 安全策略可能未全部保存。已保留本次修改，请再次保存。",
     "reconnected": "已重新连接前端 MCP 客户端",
     "frontend_connect_failed": "前端 MCP 连接失败",
     "retry_connect": "重试连接",
@@ -2429,10 +2439,10 @@
     "advertise_all_hint": "启用后所有工具对 AI 可见",
     "whitelist_label": "白名单",
     "blacklist_label": "黑名单",
-    "timeout_label": "超时时间",
-    "rate_limit_label": "速率限制",
-    "cache_max_label": "缓存上限",
-    "cache_ttl_label": "缓存有效期"
+    "timeout_label": "请求超时 (ms)",
+    "rate_limit_label": "速率限制 (req/s)",
+    "cache_max_label": "缓存最大条数",
+    "cache_ttl_label": "缓存 TTL (ms)"
   },
   "mcp_test_steps": {
     "spawn_process": "启动进程…",
@@ -2671,6 +2681,7 @@
     "strategy_hint": "策略（该引擎生效，默认回退default）"
   },
   "mcp_policy": {
+    "invalid_integer": "请输入不小于 {{min}} 的有效整数。",
     "advertise_all": "向模型暴露全部工具（不推荐）",
     "whitelist_mode_hint": "关闭时使用白名单模式，只允许指定的安全工具",
     "whitelist_label": "允许的工具 (白名单)",
@@ -2682,6 +2693,12 @@
     "cache_ttl_label": "缓存 TTL (ms)"
   },
   "mcp_server_edit": {
+    "env_name": "第 {{index}} 个环境变量名称",
+    "env_value": "第 {{index}} 个环境变量 {{name}} 的值",
+    "env_remove": "移除第 {{index}} 个环境变量 {{name}}",
+    "env_name_required": "请输入环境变量名称。",
+    "env_name_duplicate": "环境变量名称重复，请换一个名称。",
+    "env_invalid": "请先修正空白或重复的环境变量名称。",
     "server_name": "服务器名称",
     "server_name_placeholder": "输入服务器名称",
     "namespace": "命名空间",
@@ -2926,6 +2943,7 @@
     "stdio_local_process": "Stdio (Local Process)"
   },
   "mcp_errors": {
+    "form_unsupported": "图形表单仅支持一台服务器和可编辑的配置字段。已保留原文，请继续在 JSON 中编辑。",
     "json_parse_error": "JSON 解析错误：",
     "json_format_error": "JSON 格式错误：",
     "invalid_json_structure": "无效的 JSON 结构，请使用 mcpServers 格式"
@@ -3060,14 +3078,14 @@
   },
   "data_governance": {
     "backup_tiers": {
-      "core_label": "核心数据（必选推荐）",
+      "core_label": "核心数据（推荐）",
       "core_desc": "聊天记录、学习文件库目录、闪卡与错题记录及系统设置",
-      "important_label": "重要数据（推荐勾选）",
-      "important_desc": "包含核心数据，并附带 AI 用量统计与笔记图片附件",
+      "important_label": "重要数据",
+      "important_desc": "仅添加 AI 用量统计库。聊天和笔记需要另选核心层。",
       "rebuildable_label": "可重建数据（按需勾选）",
-      "rebuildable_desc": "包含核心与重要数据，并附带知识库检索索引（丢失后可重新生成）",
+      "rebuildable_desc": "此层不添加数据库。检索索引可在恢复后重建。",
       "large_assets_label": "大型媒体文件（体积较大）",
-      "large_assets_desc": "包含以上全部内容，并附带图片、文档、音视频等大体积学习资料"
+      "large_assets_desc": "此层不添加数据库。导出的文件取决于下方资产类型。"
     },
     "asset_types": {
       "images": "图片",
@@ -3347,6 +3365,7 @@
     "generic_vlm": "通用多模态模型，适合简单文档识别（备用）"
   },
   "a11y": {
+    "delete_dimension": "删除 {{dimension}} 维索引（{{modality}}）",
     "close": "关闭",
     "edit": "编辑",
     "delete": "删除",

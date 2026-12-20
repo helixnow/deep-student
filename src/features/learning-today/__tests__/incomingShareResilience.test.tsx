@@ -6,12 +6,14 @@ const {
   stageIncomingFileMock,
   retryIncomingShareMock,
   finishIncomingShareMock,
+  dstuGetMock,
   dstuDeleteMock,
 } = vi.hoisted(() => ({
   stageIncomingFileMock: vi.fn(),
   retryIncomingShareMock: vi.fn(),
   finishIncomingShareMock: vi.fn(async () => {}),
-  dstuDeleteMock: vi.fn(async () => ({ ok: true, value: undefined })),
+  dstuGetMock: vi.fn(),
+  dstuDeleteMock: vi.fn(async (_path: string) => ({ ok: true, value: undefined })),
 }));
 
 vi.mock('@/dstu', async (importOriginal) => {
@@ -20,7 +22,8 @@ vi.mock('@/dstu', async (importOriginal) => {
     ...actual,
     dstu: {
       ...actual.dstu,
-      delete: (...args: unknown[]) => dstuDeleteMock(...args),
+      get: dstuGetMock,
+      delete: dstuDeleteMock,
     },
   };
 });
@@ -42,10 +45,12 @@ import { IncomingShareSheet } from '../../../../mobile/src/shell/incoming-share'
 describe('IncomingShareSheet mobile resilience & error boundary', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    stageIncomingFileMock.mockReset();
+    dstuGetMock.mockReset();
     localStorage.clear();
   });
 
-  it('renders multi-file attachments in a bounded scrollable list with filename truncation and unified daily study note copy', () => {
+  it('renders multi-file attachments in a bounded scrollable list with complete wrapping filenames and unified daily study note copy', () => {
     const files = Array.from({ length: 8 }, (_, idx) => ({
       id: `f-${idx}`,
       name: `very_long_academic_paper_attachment_filename_section_${idx + 1}_2026_final_revised.pdf`,
@@ -71,11 +76,53 @@ describe('IncomingShareSheet mobile resilience & error boundary', () => {
     expect(listEl.className).toContain('overflow-y-auto');
     expect(listEl.className).toContain('overscroll-contain');
 
-    const firstFileItem = screen.getByTitle(files[0].name);
-    expect(firstFileItem.className).toContain('truncate');
+    for (const file of files) {
+      const item = screen.getByTitle(file.name);
+      expect(listEl).toContainElement(item);
+      expect(item.textContent).toBe(file.name);
+      expect(item).toHaveClass('[overflow-wrap:anywhere]');
+      expect(item).not.toHaveClass('truncate');
+    }
     expect(
       screen.getByRole('button', { name: /追加到今日学习笔记/ }),
     ).toBeInTheDocument();
+  });
+
+  it('announces the current file and skips imported attachments when resuming', async () => {
+    const key = 'dstu-incoming-share:share-resume';
+    const progress = {
+      nodes: { first: { id: 'saved', name: 'saved.pdf', type: 'file' } }, attached: [],
+    };
+    localStorage.setItem(key, JSON.stringify(progress));
+    // Each attempt checks the saved file again in case it was deleted between attempts.
+    dstuGetMock.mockResolvedValue({ ok: true, value: progress.nodes.first });
+    const onDone = vi.fn();
+    let fail!: (reason: Error) => void;
+    stageIncomingFileMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+    const files = [
+      { id: 'first', name: 'saved.pdf', mime: 'application/pdf', uri: 'content://share/first' },
+      { id: 'second', name: 'next.pdf', mime: 'application/pdf', uri: 'content://share/second' },
+    ];
+    render(<IncomingShareSheet share={{ id: 'share-resume', receivedAt: 1700000000000, files }}
+      onRetry={vi.fn()} onDone={onDone} />);
+    const save = screen.getByRole('button', { name: '存入资料库' });
+    fireEvent.click(save);
+    expect(save).toBeDisabled();
+    expect(dstuGetMock).toHaveBeenCalledWith('/saved');
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('正在导入第 2 份，共 2 份 · next.pdf'));
+    fail(new Error('空间不足'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('空间不足');
+    expect(save).toBeEnabled();
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(progress);
+    stageIncomingFileMock.mockRejectedValueOnce(new Error('第二份仍无法读取'));
+    fireEvent.click(save);
+    await screen.findByText('第二份仍无法读取');
+    expect(screen.getByRole('alert')).toHaveTextContent('第二份仍无法读取');
+    expect(dstuGetMock.mock.calls.map(([path]) => path)).toEqual(['/saved', '/saved']);
+    expect(stageIncomingFileMock.mock.calls.map(([file]) => file.id)).toEqual(['second', 'second']);
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(progress);
+    expect(finishIncomingShareMock).not.toHaveBeenCalled();
+    expect(onDone).not.toHaveBeenCalled();
   });
 
   it('extracts structured non-Error rejection messages via getErrorMessage instead of [object Object]', async () => {
@@ -141,7 +188,7 @@ describe('IncomingShareSheet mobile resilience & error boundary', () => {
     }
   });
 
-  it('cleans up orphaned staged VFS attachment nodes on cancel without blocking dismissal if delete fails', async () => {
+  it('keeps the share until interrupted cleanup is retried, and only retries orphaned files still present', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const onDone = vi.fn();
     try {
@@ -178,9 +225,20 @@ describe('IncomingShareSheet mobile resilience & error boundary', () => {
       const closeButtons = screen.getAllByRole('button', { name: '关闭' });
       fireEvent.click(closeButtons[closeButtons.length - 1]);
 
-      await waitFor(() => {
-        expect(onDone).toHaveBeenCalledTimes(1);
-      });
+      expect(await screen.findByRole('alert')).toHaveTextContent('slide2.pdf');
+      expect(onDone).not.toHaveBeenCalled();
+      expect(finishIncomingShareMock).not.toHaveBeenCalled();
+      const key = 'dstu-incoming-share:share-cancel-orphans';
+      const pending = JSON.parse(localStorage.getItem(key)!);
+      expect(Object.keys(pending.nodes).sort()).toEqual(['f-2', 'f-attached']);
+      expect(screen.getByRole('button', { name: '保留并关闭' })).toBeEnabled();
+      fireEvent.click(screen.getByRole('button', { name: '重试清理' }));
+      await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+      expect(dstuDeleteMock.mock.calls.map(([path]) => path)).toEqual([
+        '/file_orphan_1', '/file_orphan_2', '/file_orphan_2',
+      ]);
+      expect(finishIncomingShareMock).toHaveBeenCalledTimes(1);
+      expect(localStorage.getItem(key)).toBeNull();
       expect(dstuDeleteMock).toHaveBeenCalledWith('/file_orphan_1');
       expect(dstuDeleteMock).toHaveBeenCalledWith('/file_orphan_2');
       expect(dstuDeleteMock).not.toHaveBeenCalledWith('/file_consumed');

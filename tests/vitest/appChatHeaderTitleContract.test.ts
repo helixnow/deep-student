@@ -79,9 +79,12 @@ describe('app chat header title contract', () => {
     expect(appSource).toContain('const handleDesktopTitlebarMouseDown = useCallback((event: React.MouseEvent<HTMLElement>) => {');
     expect(appSource).toContain("const dragExclusionTarget = (event.target as HTMLElement).closest('[data-no-drag]');");
     expect(appSource).toContain('void startDragging(event);');
-    // 工作台模式整个 titlebar 不渲染（拖拽由 wb-menubar 接管），
-    // 因此 onMouseDown 无需再按 workbenchActive 分流
-    expect(appSource).toContain('{!isSmallScreen && !workbenchActive && (');
+    // Windows 无边框窄窗仍需可拖动的标题栏，工作台由自己的菜单栏接管。
+    expect(chromeSource).toContain('const windowsFrame = isWindows() && !isWebUiShell();');
+    expect(chromeSource).toContain('const showTitlebar = !workbenchActive && (!isSmallScreen || windowsFrame);');
+    expect(chromeSource).toMatch(/\{showTitlebar && \(\s*<header\s+data-shell-layer="window-chrome"/);
+    expect(chromeSource).toContain('{windowsFrame && <WindowControls />}');
+    expect(chromeSource).toContain('paddingTop: showTitlebar ? `${shellTitlebarOccupiedHeight}px` : 0');
     expect(appSource).toContain('onMouseDown={handleDesktopTitlebarMouseDown}');
     expect(appSource).toContain('onMouseDown={handleHeaderHotzoneMouseDown}');
     expect(appSource).toContain('onMouseMove={handleHeaderHotzoneMouseMove}');

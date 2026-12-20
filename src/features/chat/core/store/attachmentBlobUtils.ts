@@ -9,6 +9,8 @@
  * set({ attachments: [] }) 调用点复用。
  */
 
+import type { ChatStore } from '../types/store';
+
 interface AttachmentWithPreview {
   previewUrl?: string;
 }
@@ -23,4 +25,16 @@ export function revokeAttachmentBlobUrls(attachments: readonly AttachmentWithPre
       }
     }
   }
+}
+
+type DraftContext = Pick<ChatStore, 'attachments' | 'pendingContextRefs' | 'pendingContextRefsDirty'>;
+
+/** Keep edits made during a send, even when the new file or reference has the same name or ID. */
+export function consumeSubmittedContext(current: DraftContext, submitted: Pick<DraftContext, 'attachments' | 'pendingContextRefs'>) {
+  revokeAttachmentBlobUrls(current.attachments.filter(item => submitted.attachments.includes(item)));
+  return {
+    attachments: current.attachments.filter(item => !submitted.attachments.includes(item)),
+    pendingContextRefs: current.pendingContextRefs.filter(ref => ref.isSticky || !submitted.pendingContextRefs.includes(ref)),
+    pendingContextRefsDirty: current.pendingContextRefs !== submitted.pendingContextRefs && current.pendingContextRefsDirty,
+  };
 }

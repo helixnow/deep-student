@@ -18,46 +18,55 @@ export interface FtpListEntry {
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
-/**
- * suppaftp `ListParser::parse_mlsx` (list.rs:96): split on `;`, read the facts, then
- * take the last token as the name. Missing facts keep the defaults (file, 0, epoch).
- */
+/** MLSD facts end at the first "; " separator. All subsequent characters,
+ * including spaces and semicolons, belong to the remote file name. */
 export function parseMlsxLine(line: string): FtpListEntry | null {
-  const tokens = line.split(';');
+  const separator = line.indexOf('; ');
+  if (separator <= 0) return null;
+  const tokens = line.slice(0, separator).split(';');
+  let name = line.slice(separator + 2);
+  if (!name) return null;
   let isDir = false;
   let size = 0;
   let modified = 0;
   for (const token of tokens) {
     const equals = token.indexOf('=');
-    if (equals < 0) continue;
+    if (equals <= 0) return null;
     const key = token.slice(0, equals).toLowerCase();
+    if (/\s/.test(key)) return null;
     const value = token.slice(equals + 1);
     if (key === 'type') {
       const normalized = value.toLowerCase();
       if (normalized === 'dir') isDir = true;
+      else if (normalized === 'cdir' || normalized === 'pdir') {
+        isDir = true;
+        name = normalized === 'cdir' ? '.' : '..';
+      }
       else if (normalized === 'file') isDir = false;
       else if (normalized === 'link') isDir = false;
       else return null;
     } else if (key === 'size') {
       if (!/^\d+$/.test(value)) return null;
       size = Number(value);
+      if (!Number.isSafeInteger(size)) return null;
     } else if (key === 'modify') {
       const parsed = parseMlsxDateTime(value);
       if (parsed === null) return null;
-      // suppaftp projects chrono timestamp() (whole seconds) into SystemTime;
-      // negative seconds cast to u64 overflow checked_add and fall back to epoch.
+      // RFC 3659 permits fractional seconds. Retain subsecond precision
+      // without changing chrono's existing leap-second/epoch projection.
       const timestampMillis = (parsed.epochNanos - BigInt(parsed.nanos)) / 1_000_000n;
-      modified = timestampMillis < 0n ? 0 : Number(timestampMillis);
+      const milliseconds = Math.floor((parsed.nanos % 1_000_000_000) / 1_000_000);
+      modified = timestampMillis < 0n ? 0 : Number(timestampMillis) + milliseconds;
     }
   }
-  return { name: tokens[tokens.length - 1]!.trimStart(), isDir, size, modified };
+  return { name, isDir, size, modified };
 }
 
 /** Decode the existing compact UTC syntax through the shared chrono primitive. */
 function parseMlsxDateTime(value: string): ParsedDateTime | null {
-  const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(value);
+  const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\.\d+)?$/.exec(value);
   if (!match) return null;
-  return parseRfc3339(`${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}Z`);
+  return parseRfc3339(`${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${match[7] ?? ''}Z`);
 }
 
 /** Compact UTC timestamp reduced to epoch milliseconds for MDTM. */
@@ -122,13 +131,8 @@ export function parseDosTime(value: string): number | null {
   return Date.UTC(year, Number(match[1]) - 1, Number(match[2]), hour, Number(match[5]));
 }
 
-/**
- * ftp.rs:367 `parse_list_entry`: MLSD first, then the generic LIST parser.
- *
- * NOTE: `suppaftp::File::from_mlsx_line` accepts *any* line (the name becomes the whole
- * line), so a LIST fallback line is parsed as an MLSD entry with size 0 and epoch mtime.
- * That is what the Rust code does; see the migration report for this inherited bug.
- */
+/** Recognize MLSD facts first, then the POSIX and DOS LIST formats. Unknown
+ * formats are rejected so callers never mistake an unreadable listing for an empty root. */
 export function parseListEntry(line: string): FtpListEntry | null {
   return parseMlsxLine(line) ?? parsePosixLine(line) ?? parseDosLine(line);
 }

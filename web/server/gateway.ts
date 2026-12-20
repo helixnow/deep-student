@@ -221,6 +221,7 @@ export interface WebGatewayOptions {
 interface ConnectedTab {
   readonly id: string;
   readonly ws: WebSocketConnection;
+  retired: boolean;
 }
 
 interface PreparedExport {
@@ -1271,6 +1272,15 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
         log(`[web-host] Host restart failed: ${error instanceof Error ? error.message : String(error)}`);
       })
       .finally(() => {
+        // Also retire the previous session if the replacement failed partway through.
+        // A suspended page may receive the reload notification late. Its socket
+        // must never forward another command into the newly restored library.
+        for (const tab of tabs.values()) {
+          if (tab.retired) continue;
+          tab.retired = true;
+          screencastSubscriptions.delete(tab.id);
+          runtime.webviewGone(tab.id, 'window-closed');
+        }
         restartInFlight = null;
       });
     return restartInFlight;
@@ -1322,9 +1332,14 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
       await restartHost();
     },
     attachWebSocket(ws: WebSocketConnection) {
+      if (restartInFlight || shuttingDown) {
+        ws.close(1012, 'Host restarting');
+        return;
+      }
       const tab: ConnectedTab = {
         id: `web-${tabSeq++}`,
         ws,
+        retired: false,
       };
       tabs.set(tab.id, tab);
 
@@ -1336,7 +1351,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
           log(`[ws:${tab.id}] malformed wire frame: ${error instanceof Error ? error.message : String(error)}`);
           return;
         }
-        if (typeof decoded === 'object' && decoded !== null && !Array.isArray(decoded)) {
+        if (!tab.retired && !restartInFlight && typeof decoded === 'object' && decoded !== null && !Array.isArray(decoded)) {
           const ctrl = decoded as Record<string, unknown>;
           if (ctrl.type === 'browser:screencast-subscribe') {
             const sid = typeof ctrl.browserSessionId === 'string' && ctrl.browserSessionId.trim() !== ''
@@ -1389,6 +1404,15 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
         }
         const msg = checked.message;
         if (msg.type === 'invoke') {
+          if (tab.retired || restartInFlight) {
+            sendToTab(tab, {
+              type: 'result',
+              callbackId: msg.error,
+              otherId: msg.callback,
+              body: ShellRuntime.encodeBody('WebUI Host restarted. Reload this page before retrying.'),
+            });
+            return;
+          }
           // Keep the canonical main capability identity, but give each connection its own
           // resource/pending-invoke domain and reply route (callback ids are tab-local).
           runtime.handleWebviewInvoke(virtualMainWindow as never, tab.id, msg, `${options.localOrigin}/`, 'main');
@@ -1402,7 +1426,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
       ws.onClose(() => {
         screencastSubscriptions.delete(tab.id);
         tabs.delete(tab.id);
-        runtime.webviewGone(tab.id, 'window-closed');
+        if (!tab.retired) runtime.webviewGone(tab.id, 'window-closed');
       });
     },
 

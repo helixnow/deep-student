@@ -27,7 +27,7 @@ async function boot() {
     plugins: [backup, cloudCommands],
     provide: {
       settings: { get: (key: string) => stored.get(key) ?? null, save },
-      secrets: {},
+      secrets: { openStore: () => ({ getCloudCredentials: async () => null, getStagedCloudCredentialsRecord: async () => null }) },
       storage: CloudConfigTestStorage,
     },
   });

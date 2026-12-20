@@ -76,12 +76,13 @@ try {
   status = await invoke(page, 'plugin:host|status', {}, 60_000);
   save(join(root, 'host-status.json'), status);
   await snapshot('boot-landing', async () => {
-    await page.getByRole('button', { name: /I have read and agree|我已阅读并同意/ }).waitFor({ timeout: 30_000 });
+    await page.getByTestId('user-agreement-consent-checkbox').waitFor({ timeout: 30_000 });
   });
   await snapshot('onboarding:accept', async () => {
     // Fresh test identity: use the visible production first-run button. Its
     // save_setting invoke stays in the trace; no preseeded acceptance or DOM bypass.
-    await page.getByRole('button', { name: /I have read and agree|我已阅读并同意/ }).click();
+    await page.getByTestId('user-agreement-consent-checkbox').check();
+    await page.getByTestId('user-agreement-agree-continue').click();
     await page.locator('[data-view-layer-shell], [data-wb-desktop]').first().waitFor({ timeout: 30_000 });
   });
   await snapshot('onboarding:browse', async () => {

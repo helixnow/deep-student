@@ -68,8 +68,9 @@ export const OptionButton: React.FC<OptionButtonProps> = React.memo(({
         // 答错：轻微 shake
         isWrong && 'border-destructive/35 bg-destructive/[0.05] qbank-anim-shake',
         isPendingVerdict && 'border-primary/45 bg-primary/[0.06]',
-        isSubmitted && !isSelected && !isThisCorrect && 'border-border/35 bg-card/30 opacity-50',
-        'disabled:cursor-default'
+        isSubmitted && !isSelected && !isThisCorrect && 'border-border/35 bg-card/30',
+        // DsButton 同时带 disabled:opacity-40/50，按生成的 CSS 顺序会覆盖普通 opacity-100。
+        'disabled:!opacity-100 disabled:cursor-default'
       )}
     >
       <div className="flex w-full items-start gap-3 px-4 py-3 text-left">
@@ -80,34 +81,22 @@ export const OptionButton: React.FC<OptionButtonProps> = React.memo(({
           !isSubmitted && !isSelected && 'border-border/60 bg-background/80 text-muted-foreground group-hover:border-border',
           // 选中 - 主题色填充
           !isSubmitted && isSelected && 'border-primary bg-primary text-primary-foreground',
-          // 正确 - 绿色填充 + 对勾弹入
+          // 正确 - 绿色填充，保留选项字母
           showCorrect && 'border-success bg-success text-success-foreground qbank-anim-pop',
           // 错误 - 红色填充
           isWrong && 'border-destructive bg-destructive text-destructive-foreground',
           isPendingVerdict && 'border-primary bg-primary text-primary-foreground',
           // 已提交非选中非正确
-          isSubmitted && !isSelected && !isThisCorrect && 'border-border/40 bg-background/50 text-muted-foreground/50'
+          isSubmitted && !isSelected && !isThisCorrect && 'border-border/40 bg-background/50 text-muted-foreground'
         )}>
-          {showCorrect ? (
-            <Check size={13} weight="bold" />
-          ) : isWrong ? (
-            <X size={13} />
-          ) : (
-            optionKey
-          )}
+          {optionKey}
         </div>
 
         {/* 选项内容 */}
         <div className="flex-1 min-w-0 pt-0.5">
           <LatexText
             content={content}
-            className={cn(
-              'text-sm leading-relaxed [&_.katex]:leading-normal',
-              !isSubmitted && 'text-foreground',
-              showCorrect && 'text-success',
-              isWrong && 'text-destructive',
-              isSubmitted && !isSelected && !isThisCorrect && 'text-foreground/50'
-            )}
+            className="text-sm leading-relaxed text-foreground [&_.katex]:leading-normal"
           />
         </div>
 
@@ -118,14 +107,16 @@ export const OptionButton: React.FC<OptionButtonProps> = React.memo(({
           </kbd>
         )}
 
-        {/* 状态文字 - 简洁风格：简洁文字标识 */}
+        {/* 图标与文字在同一侧，不遮挡选项字母。 */}
         {showCorrect && (
-          <span className="flex-shrink-0 text-xs text-success ui-rise-in">
+          <span className="flex-shrink-0 inline-flex items-center gap-1 text-xs text-success ui-rise-in">
+            <Check size={14} weight="bold" aria-hidden="true" />
             {t('editor.correct')}
           </span>
         )}
         {isWrong && (
-          <span className="flex-shrink-0 text-xs text-destructive ui-rise-in">
+          <span className="flex-shrink-0 inline-flex items-center gap-1 text-xs text-destructive ui-rise-in">
+            <X size={14} weight="bold" aria-hidden="true" />
             {t('editor.wrong')}
           </span>
         )}

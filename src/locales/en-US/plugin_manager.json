@@ -896,9 +896,16 @@
     "boundHere": "You can change “{{name}}” in this chat now: just say what to change.",
     "bindExplain": "“{{name}}” was made in another chat. To change it here, click first:",
     "dataLabel": "What it stores",
+    "dataLoading": "Reading plugin data…",
+    "dataUnavailable": "Could not read plugin data.",
+    "dataReadAfterClearFailed": "Data cleared, but the updated list could not be loaded. Retrying only refreshes the list.",
+    "dataClearFailed": "Some data could not be cleared. Check the updated list and try again.",
+    "dataHostFailed": "Could not read host data. Only local data is shown.",
+    "dataLocalFailed": "Could not read local data. Only host data is shown.",
     "dataEmpty": "It has not stored anything yet.",
     "dataItems": "{{count}} items, {{size}} in total",
     "dataClear": "Clear its data",
+    "dataClearAction": "Confirm clear",
     "dataClearConfirm": "Clear all data stored by “{{name}}”? This cannot be undone.",
     "dataCleared": "Cleared. Takes effect the next time it opens."
   }

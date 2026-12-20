@@ -988,6 +988,17 @@
           "optional": false
         },
         {
+          "key": "expectedFollowingIds",
+          "rustName": "expected_following_ids",
+          "schema": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "optional": true
+        },
+        {
           "key": "newContent",
           "rustName": "new_content",
           "schema": {
@@ -2855,6 +2866,17 @@
             "type": "string"
           },
           "optional": false
+        },
+        {
+          "key": "expectedFollowingIds",
+          "rustName": "expected_following_ids",
+          "schema": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "optional": true
         },
         {
           "key": "options",

@@ -4,12 +4,24 @@ import {
   collectPageSearchMatches,
   createSearchProgressThrottle,
   normalizePdfLigatures,
+  pdfSearchExcerpt,
 } from '../pdfSearch';
 
 describe('collectPageSearchMatches', () => {
   it('returns no matches for empty query or empty items', () => {
     expect(collectPageSearchMatches([], 'foo').matchCount).toBe(0);
     expect(collectPageSearchMatches([{ str: 'foo' }], '').matchCount).toBe(0);
+  });
+
+  it('keeps original case and line context for each excerpt, including split items', () => {
+    const { text, offsets } = collectPageSearchMatches([
+      { str: '产生 NA' }, { str: 'DPH', hasEOL: true }, { str: 'Nadph 携带还原力' },
+    ], 'nadph');
+    expect(offsets.map(offset => pdfSearchExcerpt(text, offset, 5))).toEqual([
+      { before: '产生 ', match: 'NADPH', after: '' },
+      { before: '', match: 'Nadph', after: ' 携带还原力' },
+    ]);
+    expect(pdfSearchExcerpt(text, offsets[0]!, 11).match).toBe('NADPH Nadph');
   });
 
   it('finds matches that span item boundaries (no artificial separators)', () => {

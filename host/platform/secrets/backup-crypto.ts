@@ -228,7 +228,7 @@ async function fillChunk(fh: import('node:fs/promises').FileHandle, size: number
     try {
       ({ bytesRead } = await fh.read(buf, filled, size - filled, null));
     } catch (error) {
-      throw new BackupCryptoError(`读取数据失败: ${ioMessage(error)}`);
+      throw new BackupCryptoError(`读取数据失败: ${ioMessage(error)}`, 'read');
     }
     if (bytesRead === 0) break;
     filled += bytesRead;
@@ -242,21 +242,21 @@ async function encryptFileWithKey(input: string, output: string, salt: Uint8Arra
   try {
     inFh = await open(input, 'r');
   } catch (error) {
-    throw new BackupCryptoError(`打开待加密文件失败: ${ioMessage(error)}`);
+    throw new BackupCryptoError(`打开待加密文件失败: ${ioMessage(error)}`, 'read');
   }
   try {
     let outFh;
     try {
       outFh = await open(output, 'w');
     } catch (error) {
-      throw new BackupCryptoError(`创建加密输出文件失败: ${ioMessage(error)}`);
+      throw new BackupCryptoError(`创建加密输出文件失败: ${ioMessage(error)}`, 'write');
     }
     try {
       const header = Buffer.concat([DSBK_MAGIC, Buffer.from([V2]), u32le(m), u32le(t), u32le(p), salt, prefix, u32le(STREAM_PLAINTEXT_CHUNK)]);
       try {
         await writeAll(outFh, header);
       } catch (error) {
-        throw new BackupCryptoError(`写入加密头部失败: ${ioMessage(error)}`);
+        throw new BackupCryptoError(`写入加密头部失败: ${ioMessage(error)}`, 'write');
       }
       let counter = 0;
       let current = await fillChunk(inFh, STREAM_PLAINTEXT_CHUNK);
@@ -267,7 +267,7 @@ async function encryptFileWithKey(input: string, output: string, salt: Uint8Arra
         try {
           await writeAll(outFh, ct);
         } catch (error) {
-          throw new BackupCryptoError(`写入密文失败: ${ioMessage(error)}`);
+          throw new BackupCryptoError(`写入密文失败: ${ioMessage(error)}`, 'write');
         }
         current.fill(0);
         if (isFinal) break;
@@ -288,7 +288,7 @@ async function decryptFileWithKeyProvider(input: string, output: string, keyFor:
   try {
     fh = await open(input, 'r');
   } catch (error) {
-    throw new BackupCryptoError(`打开加密文件失败: ${ioMessage(error)}`);
+    throw new BackupCryptoError(`打开加密文件失败: ${ioMessage(error)}`, 'read');
   }
   try {
     const head = await fillChunk(fh, 5);
@@ -300,13 +300,13 @@ async function decryptFileWithKeyProvider(input: string, output: string, keyFor:
       try {
         data = await readFile(input);
       } catch (error) {
-        throw new BackupCryptoError(`读取加密备份失败: ${ioMessage(error)}`);
+        throw new BackupCryptoError(`读取加密备份失败: ${ioMessage(error)}`, 'read');
       }
       const pt = await decryptBackupWithKeyProvider(data, keyFor);
       try {
         await writeFile(output, pt);
       } catch (error) {
-        throw new BackupCryptoError(`创建解密输出失败: ${ioMessage(error)}`);
+        throw new BackupCryptoError(`创建解密输出失败: ${ioMessage(error)}`, 'write');
       } finally {
         pt.fill(0);
       }
@@ -332,7 +332,7 @@ async function decryptFileWithKeyProvider(input: string, output: string, keyFor:
     try {
       out = await open(output, 'w');
     } catch (error) {
-      throw new BackupCryptoError(`创建解密输出失败: ${ioMessage(error)}`);
+      throw new BackupCryptoError(`创建解密输出失败: ${ioMessage(error)}`, 'write');
     }
     try {
       let counter = 0;
@@ -346,7 +346,7 @@ async function decryptFileWithKeyProvider(input: string, output: string, keyFor:
         try {
           await writeAll(out, pt);
         } catch (error) {
-          throw new BackupCryptoError(`写入解密输出失败: ${ioMessage(error)}`);
+          throw new BackupCryptoError(`写入解密输出失败: ${ioMessage(error)}`, 'write');
         } finally {
           pt.fill(0);
         }

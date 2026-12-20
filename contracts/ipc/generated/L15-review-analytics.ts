@@ -136,6 +136,7 @@ export type FsrsDueCard = {
   text?: string | null;
   templateId?: string | null;
   extraFields: { [key: string]: string };
+  sourcePage?: number;
   images: string[];
   isErrorCard: boolean;
   errorContent?: string | null;
@@ -289,6 +290,7 @@ export type FsrsRetentionStats = {
 export type FsrsReviewStatistics = {
   model?: "fsrs-7";
   scheduledForecast?: FsrsDueForecastDay[];
+  learningReviewsToday?: number;
   generatedAtMs: number;
   dayStartMs: number;
   days: number;
@@ -623,6 +625,7 @@ export type ModelInfo = {
 };
 /** dstu_qbank::review_plan_service::ProcessReviewResult */
 export type ProcessReviewResult = {
+  question_updated_at?: string;
   plan: ReviewPlan;
   passed: boolean;
   new_interval: number;
@@ -703,6 +706,7 @@ export type ReviewStats = {
   graduated_count: number;
   suspended_count: number;
   due_today: number;
+  next_refresh_in_ms?: number;
   overdue_count: number;
   difficult_count: number;
   total_reviews: number;
@@ -1259,6 +1263,7 @@ export interface Commands {
       startDate?: string | null;
       endDate?: string | null;
       examId?: string | null;
+      timezone?: string;
     };
     result: CalendarHeatmapData[];
     error: string;
@@ -1323,6 +1328,8 @@ export interface Commands {
       quality: number;
       userAnswer?: string | null;
       timeSpentSeconds?: number | null;
+      expectedUpdatedAt?: string | null;
+      expectedQuestionUpdatedAt?: string | null;
     };
     result: ProcessReviewResult;
     error: string;

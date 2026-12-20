@@ -18,6 +18,7 @@ import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence'
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import type { ModelInfo } from '../../utils/parseModelMentions';
 import {
+  agentMentionLabel,
   isAgentMentionItem,
   isBrowserTabMentionItem,
   type AgentMentionItem,
@@ -370,10 +371,12 @@ export const ModelMentionPopover: React.FC<ModelMentionPopoverProps> = ({
 
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="font-medium truncate">@{agent.agentHandle}</span>
-                        <span className="text-xs text-muted-foreground truncate">
-                          {agent.name}
-                        </span>
+                        <span className="font-medium truncate">@{agentMentionLabel(agent)}</span>
+                        {agentMentionLabel(agent) !== agent.name && (
+                          <span className="text-xs text-muted-foreground truncate">
+                            {agent.name}
+                          </span>
+                        )}
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 text-2xs text-muted-foreground">
                         <span

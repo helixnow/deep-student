@@ -1,5 +1,20 @@
 import { useEffect, useRef } from 'react';
 
+// 组合控件（语言选择等）只有当前 tabIndex >= 0 的项能作为循环边界。
+export function getTabbableElements(container: HTMLElement): HTMLElement[] {
+  const canMeasureLayout = container.ownerDocument.documentElement.getClientRects().length > 0;
+  const candidates = container.querySelectorAll<HTMLElement>(
+    'button, input, textarea, select, a[href], [tabindex]',
+  );
+  return Array.from(candidates).filter((element) =>
+    element.tabIndex >= 0 &&
+    !element.matches(':disabled, input[type="hidden"]') &&
+    !element.closest('[inert], [aria-hidden="true"], [hidden]') &&
+    getComputedStyle(element).visibility !== 'hidden' &&
+    (!canMeasureLayout || element.getClientRects().length > 0),
+  );
+}
+
 export interface UseFocusTrapOptions {
   /**
    * 激活时把焦点移入容器（默认 true）。
@@ -11,7 +26,7 @@ export interface UseFocusTrapOptions {
    * 仅当原元素仍在文档中，且当前焦点仍位于容器内（或已丢到 body）时归还，
    * 避免抢走用户主动点到别处的焦点。
    */
-  restoreFocus?: boolean;
+  restoreFocus?: boolean | (() => boolean);
 }
 
 /**
@@ -35,40 +50,13 @@ export function useFocusTrap<T extends HTMLElement = HTMLDivElement>(
 
     const container = containerRef.current;
     const initialFocus = optionsRef.current?.initialFocus !== false;
-    const restoreFocus = optionsRef.current?.restoreFocus !== false;
-    // jsdom and other layout-less environments report zero rects for every
-    // element, so only treat layout as a visibility signal when it is measurable.
-    const canMeasureLayout = document.documentElement.getClientRects().length > 0;
     const previousFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-    // 获取容器内所有可聚焦的元素
-    const getFocusableElements = (): HTMLElement[] => {
-      const focusableSelectors = [
-        'button:not([disabled])',
-        'input:not([disabled])',
-        'textarea:not([disabled])', 
-        'select:not([disabled])',
-        'a[href]',
-        '[tabindex]:not([tabindex="-1"])'
-      ].join(', ');
-      
-      return Array.from(container.querySelectorAll(focusableSelectors))
-        .filter(el => {
-          const element = el as HTMLElement;
-          // 确保元素可见且可交互
-          return element.tabIndex >= 0 &&
-                 !element.matches(':disabled') &&
-                 !element.closest('[inert], [aria-hidden="true"]') &&
-                 getComputedStyle(element).visibility !== 'hidden' &&
-                 (!canMeasureLayout || element.getClientRects().length > 0);
-        }) as HTMLElement[];
-    };
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Tab' || e.defaultPrevented) return;
 
-      const focusableElements = getFocusableElements();
+      const focusableElements = getTabbableElements(container);
       if (focusableElements.length === 0) {
         // 容器内无可聚焦元素：焦点留在容器本身，不让 Tab 穿透
         e.preventDefault();
@@ -97,7 +85,7 @@ export function useFocusTrap<T extends HTMLElement = HTMLDivElement>(
 
     // 初始聚焦到第一个可聚焦元素（焦点已在容器内时不抢，保住 autoFocus）
     if (initialFocus && !container.contains(document.activeElement)) {
-      const focusableElements = getFocusableElements();
+      const focusableElements = getTabbableElements(container);
       if (focusableElements.length > 0) {
         focusableElements[0].focus();
       } else {
@@ -108,7 +96,9 @@ export function useFocusTrap<T extends HTMLElement = HTMLDivElement>(
     container.addEventListener('keydown', handleKeyDown);
     return () => {
       container.removeEventListener('keydown', handleKeyDown);
-      if (!restoreFocus || !previousFocus || !previousFocus.isConnected) return;
+      const restoreFocus = optionsRef.current?.restoreFocus;
+      if (!previousFocus?.isConnected || restoreFocus === false) return;
+      if (typeof restoreFocus === 'function' && !restoreFocus()) return;
       // 焦点仍在（正被卸载的）容器内或已丢到 body 时才归还
       const active = document.activeElement;
       if (!active || active === document.body || container.contains(active)) {

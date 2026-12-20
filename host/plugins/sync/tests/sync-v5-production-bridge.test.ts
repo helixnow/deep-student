@@ -2,7 +2,7 @@ import './local-runtime-fixture.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import type { PairingSettings } from '../src/device-pairing.ts';
 import { SyncV5RuntimeCoordinator, DeduplicatedIntervalTree, pairAndBootstrapDeviceV5, storageWithV5Ranges } from '../src/v5-runtime-bridge.ts';
@@ -96,7 +96,7 @@ function productionContext(f: ReturnType<typeof setup>, db: TestDatabase, stateD
     backup: { hydrateCloudConfig: vi.fn(), syncCommandPorts: () => ({ limiter: { tryAcquire: () => ({ release: vi.fn() }) }, saveSyncAudit: vi.fn(), loadHydratedCloudConfig: async () => ({ provider: 's3' }) }) },
     paths: { deviceId: async () => 'production' }, reflect: { get: (name: string) => name === 'settings' ? settings({ 'cloud_sync.v5_root': root }).store : undefined },
     syncProvider: { createStorage: async () => f.storage, setCancelToken: vi.fn(), clearCancelToken: vi.fn(), isSyncCancelled: () => false },
-    storage: { database: (name: string) => databases.get(name),
+    storage: { locations: { activeDir: dirname(path) }, database: (name: string) => databases.get(name),
       pathOf: (name: string) => name === 'vfs' ? path : `${path}.${name}`, openFile: (file: string) => reopen(file), close },
     sync: { markSyncedWithTimestamp: (target: TestDatabase, ids: number[]) => { for (const id of ids) target.run('UPDATE __change_log SET sync_version=1 WHERE id=?', [id]); } },
     logger: () => ({ warn: vi.fn() }),
@@ -114,6 +114,36 @@ function localLogs(db: TestDatabase): void {
 const productionPorts = { tombstones: {}, workspaceCoordinator: null } as LocalSyncCommandPorts;
 
 describe('Sync V5 production SQLite/Host bridge', () => {
+  it('retains the remote V5 delete clock on legacy trigger echoes and their dependent rows', async () => {
+    const f = setup(), writer = f.device('writer'), reader = f.device('reader');
+    f.advance(Date.parse('2026-01-01T00:00:00Z'));
+    await writer.sync.publishChangesToV5Cloud([change('parent')]);
+    await reader.sync.pullAndApplyFromV5Cloud();
+    reader.db.exec(`
+      PRAGMA foreign_keys=ON;
+      CREATE TABLE child(id TEXT PRIMARY KEY, parent TEXT REFERENCES notes(id) ON DELETE CASCADE);
+      INSERT INTO child VALUES('child','parent');
+      CREATE TABLE __change_log(id INTEGER PRIMARY KEY AUTOINCREMENT,table_name TEXT,record_id TEXT,
+        operation TEXT,changed_at TEXT DEFAULT '2027-05-05 10:20:09',sync_version INTEGER DEFAULT 0);
+      CREATE TRIGGER parent_removed AFTER DELETE ON notes BEGIN
+        INSERT INTO __change_log(table_name,record_id,operation) VALUES ('notes',OLD.id,'DELETE'); END;
+      CREATE TRIGGER child_removed AFTER DELETE ON child BEGIN
+        INSERT INTO __change_log(table_name,record_id,operation) VALUES ('child',OLD.id,'DELETE'); END;
+    `);
+    f.advance(Date.parse('2026-01-02T00:00:00Z'));
+    await writer.sync.publishChangesToV5Cloud([change('parent', null, 'vfs', 'notes', 'Delete')]);
+    f.advance(Date.parse('2026-01-04T00:00:00Z'));
+    await reader.sync.pullAndApplyFromV5Cloud();
+    const clock = reader.db.pluck("SELECT floor_deleted_hlc FROM __sync_row_meta WHERE table_name='notes' AND record_id='parent'");
+    expect(clock).toBeTruthy();
+    expect(reader.db.all("SELECT record_id,changed_at FROM __change_log WHERE operation='DELETE' AND sync_version>0 ORDER BY id"))
+      .toEqual([{ record_id: 'child', changed_at: clock }, { record_id: 'parent', changed_at: clock }]);
+    expect(reader.db.all('SELECT record_id,source_device_id,source_seq FROM __sync_delete_versions ORDER BY record_id')).toEqual([
+      { record_id: 'child', source_device_id: 'writer', source_seq: 2 },
+      { record_id: 'parent', source_device_id: 'writer', source_seq: 2 },
+    ]);
+  });
+
   it('pulls a legacy composite payload, quarantines an ambiguous delete, and applies the next row', async () => {
     const f = setup(), a = f.device('legacy'), b = f.device('upgraded');
     for (const { db } of [a, b]) {
@@ -1873,6 +1903,16 @@ describe('Sync V5 production SQLite/Host bridge', () => {
     f.advance(9000);
     await b.sync.publishChangesToV5Cloud([change('r', { title: 'known', future: 'restored' }, 'vfs', 'notes', 'Update')]);
     expect(b.db.one<{ col_hlc: string }>("SELECT col_hlc FROM __sync_v5_column_versions WHERE col_name='future'")).toEqual(original);
+  });
+
+  it('quarantines a remote delete of a backup-only table and keeps local study time intact', async () => {
+    const f = setup(), a = f.device('A'), b = f.device('B');
+    for (const db of [a.db, b.db]) db.exec('CREATE TABLE study_time_daily(date TEXT PRIMARY KEY,seconds INTEGER,updated_at INTEGER)');
+    b.db.run("INSERT INTO study_time_daily VALUES('2026-01-01',2400,1)");
+    await a.sync.publishChangesToV5Cloud([change('2026-01-01', null, 'vfs', 'study_time_daily', 'Delete')]);
+    expect(await b.sync.pullAndApplyFromV5Cloud()).toMatchObject({ applied: 0 });
+    expect(b.db.pluck('SELECT count(*) FROM __sync_quarantine_records')).toBe(1);
+    expect(b.db.pluck('SELECT seconds FROM study_time_daily')).toBe(2400);
   });
 
   it('quarantines unknown tables and replays after schema installation without redownloading', async () => {

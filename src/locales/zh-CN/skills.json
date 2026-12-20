@@ -12,6 +12,12 @@
     "toolLoaded": "工具调用加载",
     "toolLoadedBadge": "工具已加载"
   },
+  "attribution": {
+    "runtimeSource": "本轮注入"
+  },
+  "trust": {
+    "untrusted_hint": "请先信任该技能后再激活"
+  },
   "bundles": {
     "activate": "激活组合 {{name}}",
     "delete": "删除组合 {{name}}",
@@ -83,6 +89,7 @@
     "count_one": "{{count}} 项",
     "searchPlaceholder": "搜索技能...",
     "refresh": "刷新技能列表",
+    "clearFilters": "清除搜索和筛选",
     "noResults": "未找到匹配的技能",
     "empty": "暂无可用技能",
     "loading": "加载技能中...",
@@ -304,6 +311,24 @@
     "default_abbr": "默认",
     "unset_default": "取消默认",
     "enable": "启用",
+    "filters": {
+      "filter": "筛选",
+      "source": "来源",
+      "status": "状态",
+      "all": "全部状态",
+      "enabled": "已启用",
+      "disabled": "已停用",
+      "pending": "待信任",
+      "defaults": "默认技能",
+      "no_results": "没有匹配的技能",
+      "hint": "试试技能名称、作者或 ID，或清除当前筛选条件。",
+      "clear": "清除搜索和筛选",
+      "review": "查看权限",
+      "enabled_notice": "已启用「{{name}}」",
+      "disabled_notice": "已停用「{{name}}」",
+      "undo": "撤销",
+      "search": "搜索名称、作者或 ID"
+    },
     "categories": {
       "aria_label": "技能场景分类",
       "learning": "学习精选",
@@ -315,6 +340,16 @@
       "hidden_in_tab": "当前分类下未找到匹配项，另有 {{count}} 个技能位于其他分类",
       "switch_to_all": "查看全部匹配技能"
     }
+  },
+  "preview": {
+    "triggerHeading": "触发方式与调用条件",
+    "slashTrigger": "斜杠触发命令",
+    "slashDisabled": "已禁用斜杠触发",
+    "autoInvoke": "自动触发策略",
+    "autoInvokeEnabled": "允许自动发现与手动绑定",
+    "permissionsHeading": "来源与权限摘要",
+    "allowedTools": "声明工具权限 (allowed-tools)",
+    "readOnlyBadge": "只读预览"
   },
   "editor": {
     "tab_basic": "基本信息",
@@ -348,7 +383,8 @@
     "content_placeholder": "编写技能的详细指令...",
     "content_hint": "使用 Markdown 格式编写技能指令",
     "new_skill": "新建技能",
-    "unsaved_changes_confirm": "有未保存的更改，确定要放弃吗？",
+    "unsaved_changes_confirm": "丢弃后，未保存的技能内容将无法恢复。",
+    "discard_title": "放弃对「{{name}}」的编辑？",
     "tab_tools": "绑定工具",
     "embedded_tools": "内嵌工具",
     "add_tool": "添加工具",

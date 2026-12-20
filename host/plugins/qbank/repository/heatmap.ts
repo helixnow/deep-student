@@ -73,7 +73,7 @@ export const ESSAYS_CREATED_SQL =
 export const QUESTIONS_ANSWERED_SQL =
   `SELECT DATE(submitted_at, 'localtime') as date, COUNT(*) as count
    FROM answer_submissions
-   WHERE DATE(submitted_at, 'localtime') >= ?1 AND DATE(submitted_at, 'localtime') <= ?2
+   WHERE deleted_at IS NULL AND DATE(submitted_at, 'localtime') >= ?1 AND DATE(submitted_at, 'localtime') <= ?2
    GROUP BY DATE(submitted_at, 'localtime')`;
 
 export const STUDY_SECONDS_SQL =

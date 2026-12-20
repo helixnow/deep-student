@@ -23,6 +23,26 @@ function Host({ notes, onOpen }: { notes: DstuNode[]; onOpen: (note: DstuNode) =
 }
 
 describe('Finder notes learning views', () => {
+  it('keeps the Today range separate from the normal seven-day review', () => {
+    const notes = ['2026-09-30', '2026-10-01', '2026-10-02', '2026-10-08', '2026-10-09']
+      .map((date) => note(date, date, { study_review_date: date }));
+    const onIncludeUpcoming = vi.fn();
+    const props = { notes, onIncludeUpcoming, now: new Date('2026-10-01T23:59:59'), onOpen: vi.fn() };
+    const { rerender } = render(<NoteLearningViews {...props} view="due" />);
+    expect(screen.getByRole('heading', { name: '今日待复习（含逾期） · 2' })).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /复习完成/ })).toHaveLength(2);
+    expect(screen.getByRole('button', { name: /2026-09-30/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /2026-10-01/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /2026-10-02/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '包含未来 7 天' }));
+    expect(onIncludeUpcoming).toHaveBeenCalledOnce();
+    rerender(<NoteLearningViews {...props} view="review" />);
+    expect(screen.getAllByRole('button', { name: /复习完成/ })).toHaveLength(4);
+    expect(screen.getByRole('button', { name: /2026-10-08/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /2026-10-09/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: '包含未来 7 天' })).toBeNull();
+  });
+
   it('switches projections of the same list, shows chips, remembers the view and opens notes', () => {
     const onOpen = vi.fn();
     const notes = [note('a', '微积分', { study_course: '高数', study_mastery: 'learning', study_review_date: '2026-09-20' }),

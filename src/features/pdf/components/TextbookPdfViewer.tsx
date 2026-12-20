@@ -98,7 +98,7 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
   }, [isActive, activatedDocIdentity, docIdentity]);
   const isViewerActivated = isActive || activatedDocIdentity === docIdentity;
 
-  const [numPages, setNumPages] = useState<number | null>(null);
+  const [loadedDocument, setLoadedDocument] = useState<{ url: string; pages: number } | null>(null);
   const [pageNumber, setPageNumber] = useState<number>(1);
 
   const viewerCommandsRef = useRef<{ jumpToPage: (pageIndex: number) => void } | null>(null);
@@ -152,6 +152,8 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
     return '';
   }, [file, fileBlob, filePath]);
 
+  // 同一预览窗口会复用；新 PDF 加载期间不能拿上一本的页数提前确认引用跳转。
+  const numPages = loadedDocument?.url === viewerUrl ? loadedDocument.pages : null;
 
   // 渲染追踪
   usePdfRenderTracker('TextbookPdfViewer', {
@@ -184,11 +186,10 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
       clearPendingFocus(request.requestId);
       return;
     }
-    const matchesPath = request.path ? (request.path === resourcePath || request.path === filePath) : true;
-    const matchesName = request.name ? request.name === fileName : true;
-    if (!matchesPath && !matchesName) {
-      return;
-    }
+    // 不同课程可以有同名讲义，只有缺少路径时才退回文件名。
+    if (request.path) {
+      if (request.path !== resourcePath && request.path !== filePath) return;
+    } else if (request.name && request.name !== fileName) return;
     if (!viewerCommandsRef.current) {
       return;
     }
@@ -212,15 +213,13 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
   }, [filePath, fileName, resourcePath, numPages, clearPendingFocus]);
 
   useEffect(() => {
-    if (focusRequest) {
-      pendingFocusRef.current = focusRequest;
-      tryHandlePendingFocus();
-    }
-  }, [focusRequest, tryHandlePendingFocus]);
+    pendingFocusRef.current = focusRequest ?? null;
+  }, [focusRequest]);
 
+  // 注册命令时可能已消费过请求。文档加载只重查未处理的请求，避免重复定位和回执。
   useEffect(() => {
     tryHandlePendingFocus();
-  }, [filePath, fileName, resourcePath, numPages, tryHandlePendingFocus]);
+  }, [focusRequest, tryHandlePendingFocus]);
 
   // 切换页面勾选状态
   const togglePageSelection = useCallback((page: number) => {
@@ -257,11 +256,8 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
   }, [onProgressChange]);
 
   const handleViewerDocumentLoad = useCallback((pages: number) => {
-    setNumPages(pages);
-    setTimeout(() => {
-      tryHandlePendingFocus();
-    }, 0);
-  }, [tryHandlePendingFocus]);
+    setLoadedDocument({ url: viewerUrl, pages });
+  }, [viewerUrl]);
 
   const handleRegisterViewerCommands = useCallback((commands: { jumpToPage: (pageIndex: number) => void }) => {
     viewerCommandsRef.current = commands;

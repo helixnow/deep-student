@@ -14,6 +14,7 @@ export const MAX_TREE_DEPTH = 500;
 interface SubtreeStats {
   /** 全部后代数 */
   count: number;
+  leaves: number;
   /** 最深后代的相对层数（无子节点为 0） */
   height: number;
 }
@@ -50,12 +51,14 @@ function subtreeStats(root: MindMapNode): SubtreeStats | undefined {
     const node = order[i];
     let count = 0;
     let height = 0;
+    let leaves = 0;
     for (const child of node.children ?? []) {
       const stats = subtreeStatsCache.get(child)!;
       count += 1 + stats.count;
+      leaves += stats.leaves;
       height = Math.max(height, 1 + stats.height);
     }
-    subtreeStatsCache.set(node, { count, height });
+    subtreeStatsCache.set(node, { count, height, leaves: leaves || 1 });
   }
   return subtreeStatsCache.get(root);
 }
@@ -132,4 +135,9 @@ export function countAllDescendants(node: MindMapNode, depth: number = 0): numbe
 export function isTreeDepthExceeded(root: MindMapNode): boolean {
   const stats = subtreeStats(root);
   return stats ? stats.height > MAX_TREE_DEPTH : true;
+}
+
+/** 折叠不改变导图的固有叶数。异常非树结构按单个分支占位。 */
+export function countSubtreeLeaves(node: MindMapNode): number {
+  return subtreeStats(node)?.leaves ?? 1;
 }

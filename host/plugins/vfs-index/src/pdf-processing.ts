@@ -22,6 +22,21 @@ function readOptionalPage(reader: JsonReader): number | bigint | undefined {
 }
 
 function readProgressPercent(reader: JsonReader): number {
+  // Earlier Android WebViews persisted the rawJSON shim's object inside
+  // a stringify replacer. Accept only its exact shape and a single f32 token.
+  if (reader.peekKind() === 'object') {
+    reader.beginObject('legacy progress percent');
+    if (reader.nextKey() !== 'rawJSON') throw reader.error('invalid percent');
+    const token = new JsonReader(reader.readString());
+    if (reader.nextKey() !== null) throw reader.error('invalid percent');
+    const percent = readPercentNumber(token);
+    token.end();
+    return percent;
+  }
+  return readPercentNumber(reader);
+}
+
+function readPercentNumber(reader: JsonReader): number {
   const parsed = reader.readNumber('f32');
   if (parsed.kind === 'f64') return Math.fround(parsed.value);
   // serde's integer visitor casts straight to f32. Round the integer to 24
@@ -197,12 +212,15 @@ function serdeF32Token(value: number): string {
 
 /** Persist serde's JSON numeric tokens: exact usize atoms and the f32 `percent` spelling. */
 export function serializeProcessingProgress(progress: ProcessingProgress): string {
-  const json = JSON as typeof JSON & { rawJSON(value: string): unknown };
-  return JSON.stringify(processingProgressSnapshot(progress), (key, value: unknown) => {
-    if (typeof value === 'bigint') return json.rawJSON(value.toString());
-    if (key === 'percent' && typeof value === 'number') return json.rawJSON(serdeF32Token(value));
-    return value;
+  // A stringify replacer's return value skips toJSON on older WebViews.
+  // Only the top-level numeric fields need exact serde spelling.
+  const fields = Object.entries(processingProgressSnapshot(progress)).map(([key, value]) => {
+    const token = typeof value === 'bigint' ? value.toString()
+      : key === 'percent' && typeof value === 'number' ? serdeF32Token(value)
+      : JSON.stringify(value);
+    return JSON.stringify(key) + ':' + token;
   });
+  return '{' + fields.join(',') + '}';
 }
 export function imageExtensionForMime(mime: string): string {
   switch (rustTrim(mime).replace(/[A-Z]/g, c => c.toLowerCase())) {

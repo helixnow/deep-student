@@ -168,7 +168,7 @@ const STARTUP_FAIL_CLOSE: ReadonlyArray<readonly [DatabaseName, string]> = [
 
 export class Operations {
   private readonly ctx: Context;
-  private startupBlocked: string[] = [];
+  private blockedUntilRestart: string[] = [];
   private readonly startupLeases: MaintenanceLease[] = [];
   private readonly adoptedStartup = new Set<DatabaseName>();
 
@@ -179,12 +179,15 @@ export class Operations {
   /** 是否有操作正在等待或执行。 */
   get busy(): boolean { return activeOperation !== null || waitingOperations > 0; }
 
+  /** The settings database stays closed between restore cutover and Host restart. */
+  get cloudSettingsBlocked(): boolean { return this.blockedUntilRestart.includes('main'); }
+
   current(): DataGovernanceOperationSnapshot | null {
     return activeOperation === null ? null : { ...activeOperation };
   }
 
   blockedComponents(): string[] {
-    return [...new Set([...this.startupBlocked, ...blockedComponents])];
+    return [...new Set([...this.blockedUntilRestart, ...blockedComponents])];
   }
 
   /**
@@ -195,13 +198,15 @@ export class Operations {
     for (const [name] of STARTUP_FAIL_CLOSE) {
       if (!names.includes(name)) continue;
       this.adoptedStartup.add(name);
-      this.markStartupBlocked(name);
+      this.markBlockedUntilRestart(name);
     }
   }
 
-  private markStartupBlocked(name: DatabaseName): void {
-    for (const component of BLOCKED_COMPONENT[name] ?? []) {
-      if (!this.startupBlocked.includes(component)) this.startupBlocked.push(component);
+  /** Report only barriers this Host keeps after an operation (including a committed restore). */
+  markBlockedUntilRestart(name: DatabaseName | 'workspaces'): void {
+    const components = name === 'workspaces' ? ['workspaces'] : BLOCKED_COMPONENT[name] ?? [];
+    for (const component of components) {
+      if (!this.blockedUntilRestart.includes(component)) this.blockedUntilRestart.push(component);
     }
   }
 
@@ -215,13 +220,13 @@ export class Operations {
         try { this.startupLeases.push(await this.ctx.storage.enterMaintenance([name])); }
         catch (error) { throw new Error(`无法建立完整数据治理维护屏障: ${label}: ${messageOf(error)}`); }
       }
-      this.markStartupBlocked(name);
+      this.markBlockedUntilRestart(name);
     }
     const workspace = this.ctx.reflect.get('agentWorkspace') as WorkspaceMaintenance | undefined;
     if (workspace !== undefined && typeof workspace.enterMaintenanceMode === 'function') {
       try { await workspace.enterMaintenanceMode(); }
       catch (error) { throw new Error(`无法建立完整数据治理维护屏障: 工作区: ${messageOf(error)}`); }
-      this.startupBlocked.push('workspaces');
+      this.markBlockedUntilRestart('workspaces');
     }
   }
 

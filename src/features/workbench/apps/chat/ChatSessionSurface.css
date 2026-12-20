@@ -99,22 +99,17 @@
   transition: none;
 }
 
-/* ==== 4. 沙箱工作台侧板（原内联 tailwind 收编，暗色阴影分档） ========
- * z-index 为窗口自身 stacking context 内的局部层级（全局刻度见 --wb-z-*）：
- * 侧板(20) 盖住展开按钮(10)，二者互斥渲染时也保持稳定层序。
- */
+/* 仅浮层使用入场动画。分栏的边界始终与标题栏分隔线对齐。 */
 .wb-chat-sandbox-panel {
-  z-index: 20;
-  border-left: 1px solid var(--shell-inspector-border, hsl(var(--border)));
   background: hsl(var(--background));
-  box-shadow: -12px 0 32px hsl(var(--shadow-base, 222 47% 11%) / 0.12);
+}
+
+.wb-chat-sandbox-overlay {
+  z-index: 20;
+
   /* 入场：右缘滑入 + 淡入（仅 transform/opacity；O1 token 带兜底） */
   animation: wb-chat-sandbox-in var(--wb-motion-quick, 150ms)
     var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1)) both;
-}
-
-:root.dark .wb-chat-sandbox-panel {
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.45);
 }
 
 @keyframes wb-chat-sandbox-in {
@@ -129,7 +124,7 @@
   }
 }
 
-/* 展开按钮：与窗口玻璃语言一致的浮起小面；focus-visible 走 O1 焦点环 */
+/* 无工作台标题栏的独立渲染面保留展开入口。 */
 .wb-chat-sandbox-expand {
   z-index: 10;
   border: 1px solid hsl(var(--border) / 0.8);

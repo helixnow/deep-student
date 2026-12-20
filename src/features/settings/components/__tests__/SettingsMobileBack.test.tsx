@@ -10,7 +10,7 @@ import type { VendorConfig } from '@/types';
 import type { useMcpEditorSection } from '../McpEditorSection';
 import type { useSettingsVendorState } from '../useSettingsVendorState';
 import type { createMcpServerOps } from '../mcp-editor/mcpServerOps';
-import { Settings } from '../Settings';
+import { Settings, WorkbenchSettings } from '../Settings';
 
 const captured = vi.hoisted(() => ({
   headerBack: null as (() => void) | null,
@@ -103,6 +103,23 @@ async function mountSettings() {
 }
 const expectPosition = (position: string) => waitFor(() =>
   expect(screen.getByTestId('mobile-screen')).toHaveAttribute('data-position', position));
+
+it('reports edits and reverts from the settings hook to its hosting workbench window', async () => {
+  useSettingsShellStore.setState({ activeTab: 'mcp' });
+  kernel = new UiKernel();
+  await kernel.install(settingsPlugin, { origin: 'builtin' });
+  const report = vi.fn();
+  view = render(<UiKernelProvider kernel={kernel}>
+    <WorkbenchSettings onBack={() => {}} onDraftDirtyChange={report} />
+  </UiKernelProvider>);
+
+  act(() => captured.mcp!.handleOpenMcpPolicy());
+  const initial = captured.mcp!.mcpPolicyModal;
+  act(() => captured.mcp!.setMcpPolicyModal({ ...initial, timeoutMs: initial.timeoutMs + 1000 }));
+  await waitFor(() => expect(report).toHaveBeenLastCalledWith(true));
+  act(() => captured.mcp!.setMcpPolicyModal(initial));
+  await waitFor(() => expect(report).toHaveBeenLastCalledWith(false));
+});
 
 describe('Settings mobile header back cleanup', () => {
   it('opens MCP preview, returns via the mobile header, then opens preview again', async () => {

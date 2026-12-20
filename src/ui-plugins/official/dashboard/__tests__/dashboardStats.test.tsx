@@ -68,10 +68,10 @@ const broken = defineUiPlugin({
   },
 });
 
-let SOTADashboard: typeof import('@/components/SOTADashboardLite').SOTADashboard;
+let SOTADashboard: typeof import('@/app/components/dashboard/SOTADashboardLite').SOTADashboard;
 
 beforeAll(async () => {
-  ({ SOTADashboard } = await import('@/components/SOTADashboardLite'));
+  ({ SOTADashboard } = await import('@/app/components/dashboard/SOTADashboardLite'));
 }, 30_000);
 
 afterEach(() => cleanup());

@@ -103,6 +103,7 @@ export function useNoteSaveEngine({
   onExternalContentSyncRef.current = onExternalContentSync;
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closingNoteRef = useRef<{ noteId: string; pending: boolean } | null>(null);
   const draftPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const contentChangedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -588,6 +589,9 @@ export function useNoteSaveEngine({
           : 'saved';
 
   const isPureReserialization = useCallback((targetNoteId: string, raw: string, markdown: string): boolean => {
+    // Crepe appends a terminal paragraph on focus, even before the normalizer
+    // is ready. Match the dirty/close checks, but never normalize source edits.
+    if (raw && normalizeComparableNoteMarkdown(raw) === normalizeComparableNoteMarkdown(markdown)) return true;
     const api = lifecycleApiRef.current;
     if (!api?.normalizeMarkdown || !raw) return false;
     let cached = normalizedBaselineRef.current;
@@ -630,6 +634,12 @@ export function useNoteSaveEngine({
       }
       if (sourceModeRef?.current) {
         onCharCountChange(countNoteChars(markdown));
+      }
+      // Crepe may serialize the last keystroke after the close question opens.
+      // Keep the newest draft above, but don't restart the delayed write.
+      if (noteId && closingNoteRef.current?.noteId === noteId) {
+        closingNoteRef.current.pending = true;
+        return;
       }
       cancelDebounce();
       saveTimerRef.current = setTimeout(() => { queueSave(markdown, noteId).catch(() => {}); }, AUTO_SAVE_DEBOUNCE_MS);
@@ -1076,7 +1086,7 @@ export function useNoteSaveEngine({
   return {
     lastSaved, isSaving, isDirty, setIsDirty, saveError, setSaveError, saveStatus,
     recoveryDraft, setRecoveryDraft, recoveredDrafts, draftPersistenceError,
-    saveTimerRef, contentRef, noteIdRef, pendingSaveQueueRef, inFlightSaveRef,
+    saveTimerRef, closingNoteRef, contentRef, noteIdRef, pendingSaveQueueRef, inFlightSaveRef,
     draftByNoteRef, lastSavedMapRef, unsavedDocChangeRef, flushNoteDraftRef,
     isUnmountedRef, isComposingRef, lockedNotesRef, invalidNotesRef, privilegedFlushRef,
     projectingFullViewRef, projectedMarkdownRef, fullViewMaterializedRef,

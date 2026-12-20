@@ -6,86 +6,86 @@
 
 /* ── Empty pane (no open tab) ───────────────────────────────────────── */
 
-.nes-empty-pane {
+.nes-empty-pane.notes-empty-pane {
   height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px 16px;
-}
-
-/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
-.nes-empty-pane__inner {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 16px;
-  max-width: 320px;
-  text-align: center;
+  overflow: auto;
+  padding: 24px 16px;
+  container-type: inline-size;
 }
 
-/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
-.nes-empty-pane__icon {
-  color: hsl(var(--muted-foreground) / 50%);
-  line-height: 0;
-}
-
-/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
-.nes-empty-pane__title {
-  margin: 0;
-  font-size: var(--font-size-md);
-  font-weight: 500;
-  line-height: 1.4;
-  color: hsl(var(--foreground) / 88%);
-  text-wrap: balance;
-}
-
-/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
-.nes-empty-pane__actions {
+/* stylelint-disable selector-class-pattern -- BEM */
+.nes-empty-pane__inner {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 12px;
+  width: min(100%, 352px);
+  margin-block: auto;
 }
 
-/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
-.nes-empty-pane__hints {
+.nes-empty-pane__actions,
+.nes-recents {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 10px 14px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  color: hsl(var(--muted-foreground));
-  font-size: var(--font-size-xs);
-  line-height: 1.4;
+  flex-direction: column;
+  gap: 2px;
+}
+/* stylelint-enable selector-class-pattern */
+
+.nes-recents {
+  border-top: 1px solid hsl(var(--border) / 65%);
+  padding-top: 12px;
 }
 
-/* stylelint-disable-next-line selector-class-pattern -- BEM 子元素修饰符与历史契约一致 */
-.nes-empty-pane__hint {
-  display: inline-flex;
+.nes-empty-pane .nes-launch-row {
+  display: flex;
   align-items: center;
-  gap: 5px;
+  justify-content: flex-start;
+  gap: 10px;
+  width: 100%;
+  height: auto;
+  min-height: 36px;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: hsl(var(--foreground));
+  font-size: var(--font-size-ui);
+  font-weight: 450;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-.nes-kbd {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 1.4em;
-  height: 18px;
-  padding: 0 5px;
-  border: 1px solid hsl(var(--border));
-  border-radius: var(--notes-radius-control);
-  background: hsl(var(--muted) / 40%);
+.nes-empty-pane .nes-launch-row:is(:hover, :focus-visible) {
+  background: hsl(var(--accent));
+}
+
+.nes-launch-row svg,
+.nes-launch-row kbd {
+  flex-shrink: 0;
   color: hsl(var(--muted-foreground));
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: var(--font-size-2xs);
-  font-weight: 500;
-  line-height: 1;
+}
+
+.nes-launch-row kbd {
+  margin-inline-start: auto;
+  font: 400 var(--font-size-xs) var(--font-mono, monospace);
+}
+
+@media (pointer: coarse) {
+  .nes-empty-pane .nes-launch-row {
+    min-height: 44px;
+  }
+
+  .nes-launch-row kbd {
+    display: none;
+  }
+}
+
+@container (width < 260px) {
+  .nes-launch-row kbd {
+    display: none;
+  }
 }
 
 /* ── Shared secondary action button ─────────────────────────────────── */

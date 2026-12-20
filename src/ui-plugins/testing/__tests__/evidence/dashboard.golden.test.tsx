@@ -10,7 +10,7 @@
  */
 import { createHash } from 'node:crypto';
 import React from 'react';
-import { act, cleanup, fireEvent, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getCtInvokeCalls, resetCtInvokeHandlers, setCtInvokeHandlers, type CtInvokeHandler } from '../../../../../tests/ct/mocks/tauri-core-mock';
 import { serializeDom } from '../../dom-snapshot';
@@ -33,6 +33,7 @@ const LOADED: Record<string, CtInvokeHandler> = {
   }),
   fsrs_get_stats: () => ({ due: 5, total: 120 }),
   review_plan_get_stats: () => ({ due_today: 3, total_plans: 40 }),
+  dstu_list: () => [],
   todo_list_today: () => [{ id: 'todo-1' }, { id: 'todo-2' }],
   list_document_sessions: () => [{ activeTasks: 2 }, { activeTasks: 0 }],
   mastery_get_overview: () => ({
@@ -57,6 +58,7 @@ const EMPTY: Record<string, CtInvokeHandler> = {
   get_enhanced_statistics: () => ({ basic_stats: { total_mistakes: 0, tag_stats: {} }, recent_additions: 0, quality_score: 0, image_stats: { total_files: 0 }, monthly_trend: [] }),
   fsrs_get_stats: () => ({ due: 0, total: 0 }),
   review_plan_get_stats: () => ({ due_today: 0, total_plans: 0 }),
+  dstu_list: () => [],
   todo_list_today: () => [],
   list_document_sessions: () => [],
   mastery_get_overview: () => ({ conceptCount: 0, weakCount: 0, avgScore: 0, weakest: [] }),
@@ -284,13 +286,23 @@ describe('FE-B8 evidence: dashboard', () => {
         flashcardsScreen: fsrs.useFsrsReviewStore.getState().screen,
       });
 
-      const trace = async (click: () => void): Promise<Record<string, unknown>> => {
+      const trace = async (button: HTMLButtonElement): Promise<Record<string, unknown>> => {
         const before = new Set(document.querySelectorAll('[role=dialog]'));
         const stateBefore = probe();
         navigations.length = 0;
         downloads.length = 0;
         setCtInvokeHandlers(LOADED);
-        const events = await traceEvents(async () => { click(); await settleBody(); });
+        const events = await traceEvents(async () => {
+          fireEvent.click(button);
+          // A weekly report refetches on every open. The DOM can look stable while
+          // its trigger is still busy and the dialog has not mounted yet.
+          if (button.disabled) {
+            await waitFor(() => {
+              if (button.isConnected) expect(button).toBeEnabled();
+            }, { timeout: 10_000 });
+          }
+          await settleBody();
+        });
         const result: Record<string, unknown> = { navigations: [...navigations], events, ipc: shapes() };
         const stateAfter = probe();
         const changed = Object.keys(stateAfter).filter((key) => stateAfter[key] !== stateBefore[key]);
@@ -317,23 +329,23 @@ describe('FE-B8 evidence: dashboard', () => {
         const target = pageButtons()[index];
         if (!target || `${index}:${accessibleName(target)}` !== key) throw new Error(`dashboard button ${key} moved during the walk`);
         if (target.disabled) { actions[key] = { disabled: true }; continue; }
-        const result = await trace(() => fireEvent.click(target));
+        const result = await trace(target);
         if (result.dialog) {
           // One level down: every button of the dialog the action opened, each from a fresh open.
           const inner = dialogButtons().map((button, i) => `${i}:${accessibleName(button)}`);
           const innerActions: Record<string, unknown> = {};
           for (const [i, innerKey] of inner.entries()) {
             if (!document.querySelector('[role=dialog]')) {
-              await trace(() => fireEvent.click(pageButtons()[index]!));
+              await trace(pageButtons()[index]!);
             }
             const button = dialogButtons()[i];
             if (!button || `${i}:${accessibleName(button)}` !== innerKey) throw new Error(`dialog button ${innerKey} moved`);
-            innerActions[innerKey] = button.disabled ? { disabled: true } : await trace(() => fireEvent.click(button));
+            innerActions[innerKey] = button.disabled ? { disabled: true } : await trace(button);
             await closeDialogs();
           }
           result.dialogActions = innerActions;
           result.dialogClosesOnEscape = await (async () => {
-            await trace(() => fireEvent.click(pageButtons()[index]!));
+            await trace(pageButtons()[index]!);
             return closeDialogs();
           })();
         }

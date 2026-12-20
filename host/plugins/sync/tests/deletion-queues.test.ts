@@ -11,12 +11,84 @@ import type { AsyncTombstoneWriter } from '../src/tombstone-needs.ts';
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+it('leaves blocked releases pending and cancels a reused answer image without publishing it', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-queue-reused-')); roots.push(root);
+  const storage = createStorageService({ baseDir: root, dataLocalDir: root });
+  const db = storage.database('vfs');
+  const hash = 'a'.repeat(64);
+  db.exec(`CREATE TABLE __blob_deletion_queue (hash TEXT PRIMARY KEY, relative_path TEXT, size INTEGER, deleted_at TEXT, retry_count INTEGER);
+    CREATE TABLE __file_deletion_journal (entity_key TEXT, state TEXT, target_kind TEXT, cancelled_at TEXT, last_error TEXT);
+    CREATE TABLE blobs(hash TEXT PRIMARY KEY, ref_count INTEGER);
+    CREATE TABLE review_history(id TEXT, user_answer TEXT);
+    CREATE TRIGGER published AFTER DELETE ON __blob_deletion_queue BEGIN
+      UPDATE __file_deletion_journal SET state='published' WHERE entity_key=OLD.hash AND state='ready';
+    END;`);
+  db.run("INSERT INTO __blob_deletion_queue VALUES (?, NULL, 42,'2026-01-01T09:00:00Z',0)", [hash]);
+  db.run("INSERT INTO __file_deletion_journal VALUES (?, 'ready','blob',NULL,NULL)", [hash]);
+  const codec = await createPayloadCodec(undefined, null);
+  const cloud = {} as CloudStorage;
+  const options = { deviceId: 'device', codec, tombstones: {} as AsyncTombstoneWriter,
+    logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } };
+  try {
+    await expect(drainDeletionQueue(storage, cloud, 'blob', {
+      ...options, beforePublish: async () => { throw new Error('peer has unpublished changes'); },
+    })).rejects.toThrow('peer has unpublished changes');
+    expect(db.pluck('SELECT retry_count FROM __blob_deletion_queue')).toBe(0);
+    expect(db.pluck('SELECT state FROM __file_deletion_journal')).toBe('ready');
+    db.run("INSERT INTO review_history VALUES ('r', ?)", [JSON.stringify({ type: 'image_answer', images: [{ hash }] })]);
+    await expect(drainDeletionQueue(storage, cloud, 'blob', options)).resolves.toBe(0);
+    expect(db.pluck('SELECT state FROM __file_deletion_journal')).toBe('cancelled');
+    expect(db.all('SELECT * FROM __blob_deletion_queue')).toEqual([]);
+  } finally { codec.dispose(); storage.dispose(); }
+});
+it.each(['acknowledged', 'lost reply', 'retained revision'])('only acknowledges the asset deletion actually sent: %s', async scenario => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-queue-recreated-')); roots.push(root);
+  const storage = createStorageService({ baseDir: root, dataLocalDir: root });
+  const db = storage.database('vfs');
+  const key = 'active/notes_assets/_global/week/插图.png';
+  const first = '2026-01-01T02:14:03.012Z', next = '2026-01-01T02:14:03.045Z';
+  db.exec(`CREATE TABLE __asset_deletion_queue (key TEXT PRIMARY KEY, size INTEGER, deleted_at TEXT, retry_count INTEGER);
+    CREATE TABLE __file_deletion_journal (entity_key TEXT, state TEXT, target_kind TEXT, cancelled_at TEXT, last_error TEXT);
+    CREATE TRIGGER published AFTER DELETE ON __asset_deletion_queue BEGIN
+      UPDATE __file_deletion_journal SET state='published' WHERE entity_key=OLD.key AND state='ready';
+    END;`);
+  db.run("INSERT INTO __asset_deletion_queue VALUES (?, 12, ?, 0)", [key, first]);
+  db.run("INSERT INTO __file_deletion_journal VALUES (?, 'ready', 'asset', NULL, NULL)", [key]);
+  const publish = vi.fn(async () => {
+    db.run('UPDATE __asset_deletion_queue SET deleted_at=? WHERE key=?', [next, key]);
+    if (scenario === 'lost reply') throw new Error('reply lost');
+  });
+  const cloud = { get: async () => Buffer.from('{"format_version":4,"min_client":4}'), listOutcome: async () => ({ files: [], truncated: false }) } as unknown as CloudStorage;
+  const codec = await createPayloadCodec(undefined, null);
+  try {
+    const result = drainDeletionQueue(storage, cloud, 'asset', {
+      deviceId: 'device', codec, logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      retainedNoteAssets: () => new Set(scenario === 'retained revision' ? [key] : []),
+      tombstones: {
+        downloadAssetTombstonesForDevice: async () => ({ entries: {}, updated_at: '' }),
+        uploadAssetTombstones: publish, pruneTombstones: () => 0,
+      } as unknown as AsyncTombstoneWriter,
+    });
+    if (scenario === 'retained revision') {
+      await expect(result).resolves.toBe(0);
+      expect(publish).not.toHaveBeenCalled();
+      expect(db.pluck('SELECT count(*) FROM __asset_deletion_queue')).toBe(0);
+      expect(db.pluck('SELECT state FROM __file_deletion_journal')).toBe('cancelled');
+    } else {
+      if (scenario === 'lost reply') await expect(result).rejects.toThrow('reply lost');
+      else await expect(result).resolves.toBe(1);
+      expect(db.all('SELECT deleted_at, retry_count FROM __asset_deletion_queue')).toEqual([{ deleted_at: next, retry_count: 0 }]);
+      expect(db.pluck('SELECT state FROM __file_deletion_journal')).toBe('ready');
+    }
+  } finally { codec.dispose(); storage.dispose(); }
+});
 it.each(['blob', 'asset', 'workspace'] as const)('deletion_queues_never_permanently_abandon_failed_entries: %s', async kind => {
   const root = mkdtempSync(join(tmpdir(), 'sync-queue-')); roots.push(root);
   const storage = createStorageService({ baseDir: root, dataLocalDir: root });
   const db = storage.database(kind === 'workspace' ? 'chat_v2' : 'vfs');
   const idColumn = kind === 'blob' ? 'hash' : kind === 'asset' ? 'key' : 'workspace_id';
   const table = `__${kind}_deletion_queue`;
+  if (kind === 'blob') db.exec('CREATE TABLE blobs(hash TEXT PRIMARY KEY, ref_count INTEGER)');
   db.exec(`CREATE TABLE ${table} (${idColumn} TEXT PRIMARY KEY, relative_path TEXT, size INTEGER, deleted_at TEXT, retry_count INTEGER)`);
   db.run(`INSERT INTO ${table} VALUES ('item', NULL, -1, '2026-01-01T00:00:00Z', 999)`);
   const publish = vi.fn(async () => { throw new Error('offline'); });

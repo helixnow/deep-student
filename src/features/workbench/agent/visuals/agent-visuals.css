@@ -1,6 +1,8 @@
+@import '../../../../shared/styles/agent-highlight-tokens.css';
+
 /**
  * ACR 视觉原语样式 — R1-10 / R3-03 / ACR 4.1（美术升级轮）
- * 窗口光环 / AgentStrip / 实体 flash / Dock 角标。见 docs/dev/acr/DESIGN.md §4.2。
+ * 窗口光环 / AgentStrip / Dock 角标。实体高亮见 shared/styles/agent-flash.css。见 docs/dev/acr/DESIGN.md §4.2。
  *
  * 纪律（不可破）：
  * - 一切动画只动 transform / opacity（渐变、box-shadow 均静态 paint 一次，动 opacity 淡入淡出）；
@@ -16,24 +18,12 @@
  */
 
 :root {
-  /* ---- ACR 4.1 统一身份色（双色微光；随主题/暗色自动翻转） ---- */
-  --acr-a: var(--primary);
-  --acr-b: var(--info, 210 90% 55%);
-
-  /* ---- 缓动 token ---- */
-  --acr-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --acr-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 
   /* ---- 时长阶梯 ---- */
   /* 光环 / Strip 点 / AI caret 呼吸周期（全系统统一节奏） */
   --acr-breathe-ms: 2200ms;
   --acr-halo-breathe-ms: var(--acr-breathe-ms); /* 兼容旧引用 */
-
-  /* 实体 flash：DESIGN §4.2 区间 600–900ms，取中位 */
-  --acr-flash-ms: 750ms;
-
-  /* reduced-motion 下静态高亮保留时长（JS 兜底清理对齐） */
-  --acr-flash-static-ms: 400ms;
 
   /* 一次性入场（点火/滑入/角标） */
   --acr-enter-ms: 340ms;
@@ -406,42 +396,6 @@
 }
 
 /* ==========================================================================
- * 实体 flash（R3-02：::before + opacity，避免 background 整行重绘）
- * ACR 4.1：双色渐变 tint + 「闪-驻-隐」双段曲线（更有落点感，仍只动 opacity）
- * ========================================================================== */
-
-[data-agent-flash] {
-  position: relative;
-  isolation: isolate;
-}
-
-[data-agent-flash]::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  z-index: 0;
-  background: linear-gradient(105deg, hsl(var(--acr-a) / 34%), hsl(var(--acr-b) / 28%));
-  animation: acr-flash-fade var(--acr-flash-ms) var(--acr-ease-out) forwards;
-}
-
-@keyframes acr-flash-fade {
-  0% {
-    opacity: 1;
-  }
-
-  /* 快速收到半亮后缓慢释放：闪-驻-隐 */
-  30% {
-    opacity: 0.55;
-  }
-
-  100% {
-    opacity: 0;
-  }
-}
-
-/* ==========================================================================
  * ACR 4.0：Dock 后台完成角标（agent 在非聚焦窗完成 run → 绿点；聚焦后清除）
  * ACR 4.1：弹性入场（scale+opacity，keyframe 内建轻微过冲）
  * ========================================================================== */
@@ -506,11 +460,6 @@
     opacity: 0;
   }
 
-  [data-agent-flash]::before {
-    animation: none;
-    opacity: 0.72;
-  }
-
   /* ACR 4.0：Dock 角标直接显示，不淡入 */
   .wb-dock-agent-badge {
     animation: none;
@@ -520,7 +469,7 @@
 }
 
 /* ==========================================================================
- * forced-colors：光环/条/flash 不依赖自定义色
+ * forced-colors：光环/条 不依赖自定义色
  * ========================================================================== */
 
 @media (forced-colors: active) {
@@ -608,14 +557,5 @@
   .acr-agent-strip-dot[data-state='paused'],
   .acr-agent-strip-dot[data-state='aborted'] {
     background: GrayText;
-  }
-
-  [data-agent-flash]::before {
-    animation: none;
-    opacity: 0;
-  }
-
-  [data-agent-flash] {
-    outline: 2px solid Highlight;
   }
 }

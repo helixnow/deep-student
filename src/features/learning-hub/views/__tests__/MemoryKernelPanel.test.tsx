@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryKernelPanel } from '../MemoryKernelPanel';
 import { MemoryView } from '../MemoryView';
 import * as memoryApi from '@/api/memoryApi';
+import * as core from '@tauri-apps/api/core';
 
 vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: vi.fn(),
@@ -117,6 +118,31 @@ describe('MemoryKernelPanel & MemoryView toolbar', () => {
     });
   });
 
+  it('formats mastery evidence and resolves recent question titles when expanded', async () => {
+    const invoke = vi.spyOn(core, 'invoke').mockImplementation(async (command, args) => {
+      if (command === 'qbank_get_question' && (args as { questionId: string }).questionId === 'q_1') {
+        return { content: '求矩阵的特征值' };
+      }
+      return null;
+    });
+    vi.spyOn(memoryApi, 'inspectMemoryKernel').mockResolvedValue({
+      ...mockView,
+      learnerProfile: { ...mockView.learnerProfile, weak_points: [{
+        ...mockView.learnerProfile.weak_points[0], source: 'mastery',
+        error_pattern: '[mastery] score=0.42 total=4 wrongs=3; concept=特征值分解; recent wrongs: q_1@2026-12-05, q_old@2026-12-03',
+      }] },
+    });
+    render(<MemoryKernelPanel />);
+    const details = await screen.findByRole('button', { name: '最近错题' });
+    expect(screen.getByText('掌握度 42% · 作答 4 次，答错 3 次')).toBeTruthy();
+    expect(invoke).not.toHaveBeenCalledWith('qbank_get_question', expect.anything());
+    fireEvent.click(details);
+    expect(await screen.findByText('求矩阵的特征值')).toBeTruthy();
+    expect(screen.getByText('暂时无法查看原题')).toBeTruthy();
+    expect(screen.queryByText(/\[mastery\]|q_old/)).toBeNull();
+    expect(details).toHaveAttribute('aria-expanded', 'true');
+  });
+
   it('defaults to a single-line collapsed summary strip when no custom rules or study goals exist, and expands on click', async () => {
     vi.spyOn(memoryApi, 'inspectMemoryKernel').mockResolvedValue({
       ...mockView,
@@ -228,6 +254,119 @@ describe('MemoryKernelPanel & MemoryView toolbar', () => {
       vi.advanceTimersByTime(5000);
     });
     expect(screen.queryByTestId('memory-kernel-undo-rule')).toBeNull();
+  });
+
+  it('excludes reserved paths and hidden descendants in search as well as in the list', async () => {
+    vi.spyOn(memoryApi, 'getMemoryConfig').mockResolvedValue({
+      memoryRootFolderId: 'folder-mem-1', memoryRootFolderTitle: '记忆',
+      autoExtractFrequency: 'balanced', autoCreateSubfolders: false, defaultCategory: '', privacyMode: false,
+    });
+    vi.spyOn(memoryApi, 'listMemory').mockResolvedValue([]);
+    vi.spyOn(memoryApi, 'inspectMemoryKernel').mockResolvedValue(mockView);
+    vi.spyOn(memoryApi, 'searchMemory').mockResolvedValue(
+      ['课程', '__system__', '课程/__system__', '__system__/内部'].map((folderPath, index) => ({
+        noteId: String(index), noteTitle: '笔记标题' + index, folderPath, chunkText: '摘要' + index, score: 1,
+      })),
+    );
+    render(<MemoryView />);
+    const input = await screen.findByRole('searchbox');
+    fireEvent.change(input, { target: { value: '笔记' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('笔记标题0');
+    expect(screen.queryByText(/笔记标题[123]|摘要[123]/)).not.toBeInTheDocument();
+  });
+
+  it('binds results to the submitted query and drops late responses after cancellation', async () => {
+    vi.spyOn(memoryApi, 'getMemoryConfig').mockResolvedValue({
+      memoryRootFolderId: 'folder-mem-1', memoryRootFolderTitle: '记忆',
+      autoExtractFrequency: 'balanced', autoCreateSubfolders: false, defaultCategory: '', privacyMode: false,
+    });
+    vi.spyOn(memoryApi, 'listMemory').mockResolvedValue([]);
+    vi.spyOn(memoryApi, 'inspectMemoryKernel').mockResolvedValue(mockView);
+    const first = [{ noteId: 'a', noteTitle: '甲资料', folderPath: '', chunkText: '结果', score: 1 }];
+    let finish!: (value: typeof first) => void;
+    const search = vi.spyOn(memoryApi, 'searchMemory')
+      .mockResolvedValueOnce(first)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockRejectedValueOnce(new Error('unavailable'))
+      .mockResolvedValueOnce([]);
+    render(<MemoryView />);
+    const input = await screen.findByRole('searchbox');
+    const enter = (text: string) => {
+      fireEvent.change(input, { target: { value: text } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+    };
+    enter('甲');
+    const summary = await screen.findByTestId('memory-search-summary');
+    fireEvent.change(input, { target: { value: '乙' } });
+    expect(summary).toHaveTextContent('甲');
+    expect(summary).not.toHaveTextContent('乙');
+    enter('乙');
+    fireEvent.keyDown(input, { key: 'Escape' });
+    await act(async () => finish(first));
+    expect(input).toHaveValue('');
+    expect(screen.queryByTestId('memory-search-summary')).toBeNull();
+    enter('丙');
+    const retry = await screen.findByRole('button', { name: '重试' });
+    fireEvent.change(input, { target: { value: '丁' } });
+    fireEvent.click(retry);
+    expect(search).toHaveBeenLastCalledWith('丙', 20);
+    await waitFor(() => expect(retry).not.toBeInTheDocument());
+  });
+
+  it.each([
+    { first: true, last: true },
+    { first: false, last: true },
+    { first: false, last: false },
+  ])('advances by raw rows across hidden memory folders %o', async ({ first, last }) => {
+    vi.spyOn(memoryApi, 'getMemoryConfig').mockResolvedValue({
+      memoryRootFolderId: 'mem', memoryRootFolderTitle: '记忆',
+      autoExtractFrequency: 'balanced', autoCreateSubfolders: false, defaultCategory: '', privacyMode: false,
+    });
+    vi.spyOn(memoryApi, 'inspectMemoryKernel').mockResolvedValue(mockView);
+    const rows: memoryApi.MemoryListItem[] = Array.from({ length: 204 }, (_, i) => ({
+      id: `note_${i}`, title: `标题${i}`, updatedAt: '2026-01-01', hits: 0, isImportant: false, isStale: false,
+      memoryType: 'fact', memoryPurpose: 'memorized',
+      folderPath: (first && i === 0) || (last && i === 203) ? '课程'
+        : i < 102 ? '__system__' : i < 151 ? '__system__/内部' : '课程/__system__',
+    }));
+    const list = vi.spyOn(memoryApi, 'listMemory')
+      .mockImplementation(async (_, limit = 100, offset = 0) => rows.slice(offset, offset + limit));
+    render(<MemoryView />);
+    if (first) {
+      fireEvent.click(await screen.findByRole('button', { name: '加载更多' }));
+      expect(screen.getAllByText('标题0')).toHaveLength(1);
+    }
+    expect(await screen.findByText(last ? '标题203' : '暂无记忆')).toBeInTheDocument();
+    expect(list.mock.calls.map((args) => args[2])).toEqual([0, 100, 200]);
+    expect(screen.queryAllByText(/^标题\d+$/)).toHaveLength(Number(first) + Number(last));
+    expect(screen.queryByRole('button', { name: '加载更多' })).toBeNull();
+  });
+
+  it('keeps a pending search on same-root refresh and discards it after switching roots', async () => {
+    let root = 'A';
+    vi.spyOn(memoryApi, 'getMemoryConfig').mockImplementation(async () => ({
+      memoryRootFolderId: root, memoryRootFolderTitle: root,
+      autoExtractFrequency: 'balanced', autoCreateSubfolders: false, defaultCategory: '', privacyMode: false,
+    }));
+    vi.spyOn(memoryApi, 'listMemory').mockResolvedValue([]);
+    vi.spyOn(memoryApi, 'inspectMemoryKernel').mockResolvedValue(mockView);
+    const results = [{ noteId: 'a', noteTitle: '目录甲资料', folderPath: '', chunkText: '结果', score: 1 }];
+    let finish!: (value: typeof results) => void;
+    vi.spyOn(memoryApi, 'searchMemory').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    render(<MemoryView />);
+    const input = await screen.findByRole('searchbox');
+    fireEvent.change(input, { target: { value: '甲' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    const refresh = () => act(async () => { window.dispatchEvent(new Event('memory-config-changed')); });
+    await refresh();
+    expect(input).toHaveValue('甲');
+    root = 'B';
+    await refresh();
+    await act(async () => finish(results));
+    expect(input).toHaveValue('');
+    expect(screen.queryByText('目录甲资料')).toBeNull();
+    expect(screen.queryByTestId('memory-search-summary')).toBeNull();
   });
 
   it('renders MemoryView top toolbar as a single non-wrapping row with primary 新建 button and AppMenu overflow', async () => {

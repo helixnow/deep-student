@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import postcss, { type Rule } from 'postcss';
 import { describe, expect, it } from 'vitest';
 
 import { buildCardFaceCss, CARD_FACE_DARK_CSS, CARD_FACE_STAGE_CSS } from '../cardFaceStyles';
@@ -28,6 +29,30 @@ describe('buildCardFaceCss surfaceColor（移动端 WebView iframe 白底修复�
     const css = buildCardFaceCss('', { darkMode: true, surfaceColor: 'rgb(23, 23, 23)' });
     expect(css).toContain('color-scheme: dark');
     expect(css).toContain('html, body { background: rgb(23, 23, 23); }');
+  });
+});
+
+describe('内联卡片滚动', () => {
+  it.each([
+    '[data-slot="agent-task-panel"] .card-3d-flat-item',
+    '.chat-v2-anki-cards-block .chat-card3d-compact .card-3d-flat-item',
+  ])('单卡不截获桌面滚轮和移动端纵向手势（%s）', (selector) => {
+    const css = readFileSync(resolve(process.cwd(), 'src/components/Card3DPreview.css'), 'utf8');
+    const rules: Rule[] = [];
+    postcss.parse(css).walkRules((rule) => {
+      if (rule.selectors.includes(selector)) rules.push(rule);
+    });
+    expect(rules).toHaveLength(1);
+    expect(rules[0].parent?.type).toBe('root');
+    expect(rules[0].nodes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ prop: 'max-height', value: 'none' }),
+      expect.objectContaining({ prop: 'overflow', value: 'clip' }),
+    ]));
+  });
+
+  it('内联卡面允许纵向滚动传递到所在会话，固定复习舞台保留原策略', () => {
+    expect(buildCardFaceCss('')).toContain('html, body { overscroll-behavior-y: auto; }');
+    expect(buildCardFaceCss('', { stage: true })).not.toContain('overscroll-behavior-y: auto');
   });
 });
 

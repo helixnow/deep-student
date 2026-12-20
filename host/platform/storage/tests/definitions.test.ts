@@ -326,6 +326,32 @@ describe('migration/chat_v2.rs', () => {
 
 describe('migration/mistakes.rs', () => {
   const set = sets.mistakes;
+  it('backfills existing FSRS-7 memory once and logs edits and cascade deletes', () => {
+    const db = memory();
+    try {
+      db.exec(`
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE __change_log (table_name TEXT, record_id TEXT, operation TEXT, changed_at TEXT);
+        CREATE TABLE fsrs_review_logs (id TEXT PRIMARY KEY, created_at TEXT, review_ms INTEGER);
+        INSERT INTO fsrs_review_logs VALUES ('old', '2026-11-30T16:00:00Z', 1796054400000), ('new', NULL, 1796054401000);
+        ${def('mistakes', 20261129).sql}
+        INSERT INTO fsrs7_log_memory VALUES ('old', 3.13768);
+      `);
+      const upgrade = def('mistakes', 20261219).sql;
+      db.exec(upgrade);
+      db.exec(upgrade);
+      expect(db.all('SELECT * FROM __change_log')).toEqual([{
+        table_name: 'fsrs7_log_memory', record_id: 'old', operation: 'INSERT', changed_at: '2026-11-30T16:00:00Z',
+      }]);
+      db.exec(`
+        INSERT INTO fsrs7_log_memory VALUES ('new', 2.5);
+        UPDATE fsrs7_log_memory SET stability_fast = 3.5 WHERE log_id = 'new';
+        DELETE FROM fsrs_review_logs WHERE id = 'new';
+      `);
+      expect(db.all("SELECT operation FROM __change_log WHERE record_id = 'new' ORDER BY rowid"))
+        .toEqual([{ operation: 'INSERT' }, { operation: 'UPDATE' }, { operation: 'DELETE' }]);
+    } finally { db.close(); }
+  });
   it('test_migration_set_structure', () => {
     expect(set.databaseName).toBe('mistakes');
     expect(set.count()).toBeGreaterThanOrEqual(4);
@@ -389,7 +415,8 @@ describe('migration/mistakes.rs', () => {
     expect(check(20261129, 'fsrs7_log_memory', true).expectedTables).toEqual(['fsrs7_log_memory']);
     expect(check(20261130, 'sync_conflicts', true).expectedTables).toEqual(['__sync_conflicts']);
     expect(check(20261201, 'structured_sync_record_ids', true).expectedTables).toContain('review_session_mistakes');
-    expect(set.latestVersion()).toBe(20261201);
+    expect(check(20261219, 'fsrs7_memory_sync', true).expectedTables).toContain('fsrs7_log_memory');
+    expect(set.latestVersion()).toBe(20261219);
   });
 });
 

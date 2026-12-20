@@ -22,6 +22,7 @@ export interface VoiceInputControllerDeps {
   createRecorderSession?: (options: {
     onLevel: (level: number) => void;
     pcmWav?: boolean;
+    signal?: AbortSignal;
   }) => Promise<VoiceRecorderSession>;
 }
 
@@ -94,19 +95,18 @@ function getSeverityForCode(code: string): 'warning' | 'error' {
 export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) {
   let config = normalizeRuntimeConfig(deps.config);
   let state = createInitialState(config);
-  let recorderSession: VoiceRecorderSession | null = null;
+  let recording: {
+    session: VoiceRecorderSession;
+    target: VoiceInputTarget | null;
+    config: VoiceInputRuntimeConfig;
+    provider: VoiceInputProvider;
+  } | null = null;
   let elapsedIntervalId: number | null = null;
   let timeoutId: number | null = null;
   let recordingStartedAt = 0;
-  let holdHotkeyActive = false;
-  // 同步重入标志：startRecording 在 await getUserMedia 期间 phase 仍为 'idle'，
-  // 仅靠 phase 守卫无法阻止两次近同时触发（命令面板事件 + 热键 / 快速双击），
-  // 否则第二次会覆盖 recorderSession，导致第一个 MediaStream/AudioContext 永不释放（麦克风泄漏）。
-  let startingRecording = false;
-  // 启动操作代际（2026-09-07 审阅 N08）：权限等待期间（await createRecorderSession）
-  // 的取消/松键/失焦使代际失效；迟到的授权成功必须立即释放刚取得的 recorder
-  // 资源并放弃，而不是在用户已停止意图之后进入 recording。
-  let startGeneration = 0;
+  let heldKeys: Set<string> | null = null;
+  // 请求权限时尚未录音。保留本次请求，避免重入并让取消传递到采集层。
+  let pendingStart: AbortController | null = null;
   const listeners = new Set<() => void>();
 
   const emit = () => {
@@ -131,8 +131,10 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
 
   const resetToIdle = (errorCode: string | null = state.errorCode) => {
     clearTimers();
+    heldKeys = null;
     setState({
       phase: 'idle',
+      awaitingMicrophone: false,
       elapsedMs: 0,
       level: 0,
       errorCode,
@@ -144,9 +146,9 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
     deps.notifications?.show(getSeverityForCode(code), code);
   };
 
-  const getProvider = () => {
+  const getProvider = (settings: VoiceInputRuntimeConfig) => {
     const providerId =
-      config.assignedModel.status === 'ready' ? config.assignedModel.providerId : undefined;
+      settings.assignedModel.status === 'ready' ? settings.assignedModel.providerId : undefined;
     return providerId ? deps.getProvider?.(providerId) ?? null : null;
   };
   const getTarget = () => deps.getActiveTarget?.() ?? null;
@@ -167,25 +169,28 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
 
     return !(getTarget()?.ownsNode?.(target) ?? false);
   };
-  const getModelResolutionCode = (): VoiceInputAssignedModelStatus | null =>
-    config.assignedModel.status === 'ready' ? null : config.assignedModel.status;
+  const getModelResolutionCode = (settings: VoiceInputRuntimeConfig): VoiceInputAssignedModelStatus | null =>
+    settings.assignedModel.status === 'ready' ? null : settings.assignedModel.status;
 
-  const applyTranscript = async (payload: RecordedAudioPayload) => {
-    const target = getTarget();
+  const applyTranscript = async (
+    payload: RecordedAudioPayload,
+    target: VoiceInputTarget | null,
+    settings = config,
+    provider = getProvider(settings)
+  ) => {
     if (!target) {
       notify('no-active-target');
       resetToIdle('no-active-target');
       return;
     }
 
-    const modelResolutionCode = getModelResolutionCode();
+    const modelResolutionCode = getModelResolutionCode(settings);
     if (modelResolutionCode) {
       notify(modelResolutionCode);
       resetToIdle(modelResolutionCode);
       return;
     }
 
-    const provider = getProvider();
     if (!provider) {
       notify('provider-unavailable');
       resetToIdle('provider-unavailable');
@@ -198,11 +203,11 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
       const result = await provider.transcribeOnce({
         blob: payload.blob,
         mimeType: payload.mimeType,
-        providerId: config.assignedModel.providerId!,
-        model: config.assignedModel.model!,
-        configId: config.assignedModel.configId,
-        language: config.language,
-        prompt: buildVoiceInputPrompt(config),
+        providerId: settings.assignedModel.providerId!,
+        model: settings.assignedModel.model!,
+        configId: settings.assignedModel.configId,
+        language: settings.language,
+        prompt: buildVoiceInputPrompt(settings),
         durationMs: payload.durationMs,
       });
       const transcript = result.text?.trim() ?? '';
@@ -218,9 +223,16 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
         model: result.model,
         language: result.language,
         durationMs: result.durationMs ?? payload.durationMs,
+      }).catch(() => {
+        // 历史保存失败时仍可插入或手动复制本次转写。
       });
 
-      await target.insertTranscript(transcript, config.insertMode);
+      if (getTarget() !== target) {
+        deps.notifications?.show('info', 'target-changed', { transcript });
+        resetToIdle('target-changed');
+        return;
+      }
+      await target.insertTranscript(transcript, settings.insertMode);
       resetToIdle(null);
     } catch (error) {
       const code = getErrorCode(error);
@@ -230,49 +242,51 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
   };
 
   const startRecording = async () => {
-    if (state.phase !== 'idle' || startingRecording) {
+    if (state.phase !== 'idle' || pendingStart) {
       return;
     }
 
     // 开始录音前先校验 ASR 模型与 Provider 是否就绪，未配置时立即提示并阻止空录，
     // 避免用户说完整段话松手才报错导致语音丢失。
-    const modelResolutionCode = getModelResolutionCode();
+    const modelResolutionCode = getModelResolutionCode(config);
     if (modelResolutionCode) {
       notify(modelResolutionCode);
       resetToIdle(modelResolutionCode);
       return;
     }
 
-    const provider = getProvider();
+    const provider = getProvider(config);
     if (!provider) {
       notify('provider-unavailable');
       resetToIdle('provider-unavailable');
       return;
     }
 
-    startingRecording = true;
-    const generation = ++startGeneration;
-    const assignment = config.assignedModel;
+    const request = new AbortController();
+    pendingStart = request;
+    // 在权限请求前确定输入目标和转写服务。配置变更只作用于下一次录音。
+    const target = getTarget();
+    const settings = config;
+    const assignment = settings.assignedModel;
     const deepseekAsr = assignment.status === 'ready' && assignment.providerId === 'deepseek'
       && assignment.model === 'deepseek-asr';
+    setState({ awaitingMicrophone: true, errorCode: null });
     try {
       const session = await (deps.createRecorderSession ?? startBrowserVoiceRecording)({
-        onLevel: (level) => setState({ level }),
+        signal: request.signal,
+        onLevel: (level) => {
+          if (!request.signal.aborted) setState({ level });
+        },
         ...(deepseekAsr ? { pcmWav: true } : {}),
       });
-      if (generation !== startGeneration) {
-        // 等待期间用户已取消/松键/失焦：立即释放迟到资源（麦克风/AudioContext），
-        // 不进入 recording。
-        try {
-          await session.cancel();
-        } catch {
-          // best effort：资源释放失败不应掩盖用户意图
-        }
+      if (request.signal.aborted) {
+        await session.cancel();
         return;
       }
-      recorderSession = session;
+      pendingStart = null;
+      recording = { session, target, config: settings, provider };
       recordingStartedAt = Date.now();
-      setState({ phase: 'recording', elapsedMs: 0, level: 0, errorCode: null });
+      setState({ phase: 'recording', awaitingMicrophone: false, elapsedMs: 0, level: 0, errorCode: null });
 
       elapsedIntervalId = window.setInterval(() => {
         setState({ elapsedMs: Date.now() - recordingStartedAt });
@@ -281,34 +295,35 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
       timeoutId = window.setTimeout(() => {
         deps.notifications?.show('warning', 'timeout');
         void stopRecording();
-      }, deepseekAsr ? Math.min(config.maxDurationMs, 120_000) : config.maxDurationMs);
+      }, deepseekAsr ? Math.min(settings.maxDurationMs, 120_000) : settings.maxDurationMs);
     } catch (error) {
+      // 取消后迟到的拒绝也不能覆盖用户已经发起的下一次录音。
+      if (request.signal.aborted) return;
+      pendingStart = null;
       const code = getErrorCode(error);
       notify(code);
       resetToIdle(code);
-    } finally {
-      startingRecording = false;
     }
   };
 
   const stopRecording = async () => {
-    if (!recorderSession) {
+    if (!recording) {
       return;
     }
 
-    const currentSession = recorderSession;
-    recorderSession = null;
+    const { session, target, config: settings, provider } = recording;
+    recording = null;
     clearTimers();
     setState({ phase: 'transcribing', level: 0, errorCode: null });
 
     try {
-      const payload = await currentSession.stop();
+      const payload = await session.stop();
       if (!payload) {
         deps.notifications?.show('warning', 'empty-transcript');
         resetToIdle('empty-transcript');
         return;
       }
-      await applyTranscript(payload);
+      await applyTranscript(payload, target, settings, provider);
     } catch (error) {
       const code = getErrorCode(error);
       notify(code);
@@ -332,7 +347,7 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
       setState({ hotkey: config.hotkey });
     },
     async applyTranscript(payload: RecordedAudioPayload) {
-      await applyTranscript(payload);
+      await applyTranscript(payload, getTarget());
     },
     async toggleRecording() {
       if (state.phase === 'recording') {
@@ -351,29 +366,38 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
     async stopHoldRecording() {
       if (state.phase === 'recording') {
         await stopRecording();
-      } else if (startingRecording) {
-        // 权限等待期间松键 = 取消本次启动（hold 语义：键已松开就不再开录）
-        startGeneration += 1;
+      } else if (pendingStart) {
+        await this.cancelRecording();
       }
     },
     async cancelRecording() {
-      // 权限等待期间取消：使在途启动代际失效，迟到的授权成功会自取消并释放资源
-      startGeneration += 1;
-      if (!recorderSession) {
+      heldKeys = null;
+      if (pendingStart) {
+        pendingStart.abort();
+        pendingStart = null;
+        resetToIdle(null);
+        return;
+      }
+      if (!recording) {
         return;
       }
 
-      const currentSession = recorderSession;
-      recorderSession = null;
+      const { session } = recording;
+      recording = null;
       clearTimers();
-      holdHotkeyActive = false;
       try {
-        await currentSession.cancel();
+        await session.cancel();
       } finally {
         resetToIdle(null);
       }
     },
     handleHotkeyKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape' && (pendingStart || recording)) {
+        event.preventDefault();
+        event.stopPropagation();
+        void this.cancelRecording();
+        return;
+      }
       if (eventTargetsUnrelatedEditable(event)) {
         return;
       }
@@ -399,11 +423,11 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
         return;
       }
 
-      if (event.repeat || holdHotkeyActive) {
+      if (event.repeat || heldKeys) {
         event.preventDefault();
         return;
       }
-      if (state.phase !== 'idle') {
+      if (state.phase !== 'idle' || pendingStart) {
         event.preventDefault();
         event.stopPropagation();
         return;
@@ -411,11 +435,19 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
 
       event.preventDefault();
       event.stopPropagation();
-      holdHotkeyActive = true;
+      heldKeys = new Set([event.code || event.key]);
+      if (event.shiftKey) heldKeys.add('Shift');
+      if (event.ctrlKey) heldKeys.add('Control');
+      if (event.metaKey) heldKeys.add('Meta');
+      if (event.altKey) heldKeys.add('Alt');
       void this.startHoldRecording();
     },
     handleHotkeyKeyUp(event: KeyboardEvent) {
-      if (eventTargetsUnrelatedEditable(event)) {
+      if (heldKeys?.has(event.code || event.key) || heldKeys?.has(event.key)) {
+        heldKeys = null;
+        event.preventDefault();
+        event.stopPropagation();
+        void this.stopHoldRecording();
         return;
       }
 
@@ -427,24 +459,11 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
         }
         return;
       }
-
-      const shortcut = buildShortcutString(event);
-      if (!holdHotkeyActive || normalizeShortcut(shortcut ?? '') !== normalizeShortcut(config.hotkey)) {
-        return;
-      }
-
-      event.preventDefault();
-      event.stopPropagation();
-      holdHotkeyActive = false;
-      void this.stopHoldRecording();
     },
     handleWindowBlur() {
-      holdHotkeyActive = false;
-      if (state.phase === 'recording') {
+      heldKeys = null;
+      if (recording || pendingStart) {
         void this.cancelRecording();
-      } else if (startingRecording) {
-        // 失焦时权限等待中的启动一并取消
-        startGeneration += 1;
       }
     },
   };

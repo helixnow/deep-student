@@ -44,14 +44,14 @@ import {
   releaseApplySavepoint,
   rollbackAndReleaseApplySavepoint,
   setDefaultNoteHistory,
-  suppressEchoChangeLog,
 } from './apply-shared.ts';
-import { applySingleChange } from './apply-record.ts';
+import { applySingleChange, suppressDownloadedEcho } from './apply-record.ts';
 import { orderedChangesForApply } from './apply-order.ts';
 import { ensureQuarantineTable } from './apply-quarantine.ts';
 import { buildForeignKeyChildMap, collectForeignKeyViolationSet, fkBatchCheckTables, validateNoNewFkViolations } from './apply-fk.ts';
-import { changeLogMaxId, recomputeDerivedRefCountsIfRelevant } from './apply-refcounts.ts';
-import { buildDownloadIdAliases, persistIdAliases, remapChangeWithAliases } from './apply-id-aliases.ts';
+import { changeLogMaxId, recomputeDerivedRefCountsIfRelevant, withBlobDeleteGuard } from './apply-refcounts.ts';
+import { persistIdAliases, prepareDownloadAliases, prepareIndependentFileSplit, remapChangeWithAliases } from './apply-id-aliases.ts';
+import { checkPendingFilePurges } from './file-purge-conflict.ts';
 
 export interface ForceExactHooks {
   preflight?(tx: SqlExecutor): void;
@@ -74,23 +74,28 @@ export function applyDownloadedChangesForceExactWithHooks(
       transactionStarted = true;
       hooks.preflight?.(tx);
       ensureQuarantineTable(tx);
-      const aliases = buildDownloadIdAliases(tx, changes);
+      const { candidates, purgeParents, fileOwners, aliases } = prepareDownloadAliases(tx, changes);
+      checkPendingFilePurges(tx, changes, aliases);
       const childMap = buildForeignKeyChildMap(tx);
       const fkTables = fkBatchCheckTables(changes, childMap);
       const fkBaseline = collectForeignKeyViolationSet(tx, fkTables);
 
-      orderedChangesForApply(changes).forEach((change, index) => {
+      const batchContext = withBlobDeleteGuard(tx, candidates, context);
+      orderedChangesForApply(candidates, purgeParents, aliases).forEach((change, index) => {
         const savepoint = beginApplySavepoint(tx, index);
         try {
           const idColumn = context.idColumnMap?.get(change.table_name) ?? 'id';
-          const remapped = remapChangeWithAliases(tx, change, idColumn, aliases);
+          const split = prepareIndependentFileSplit(tx, change, aliases, purgeParents.get(change));
+          const remapped = remapChangeWithAliases(tx, change, idColumn, split?.aliases ?? aliases, fileOwners);
           const preLogMax = remapped.suppress_change_log === true ? changeLogMaxId(tx) : null;
-          const applied = applySingleChange(tx, remapped, idColumn, true, false, context);
+          const applied = applySingleChange(tx, remapped, idColumn, true, false, batchContext);
+          if (applied) split?.finish();
           if (preLogMax !== null) {
-            suppressEchoChangeLog(tx, Math.floor(Date.now() / 1000), preLogMax);
+            suppressDownloadedEcho(tx, preLogMax, remapped, context.deviceId);
           }
           validateNoNewFkViolations(tx, fkBaseline, fkTables);
           releaseApplySavepoint(tx, savepoint);
+          split?.afterRelease();
           if (applied) {
             result.success_count += 1;
             result.applied_keys.add(keyOf(remapped.table_name, remapped.record_id));

@@ -374,6 +374,12 @@
    让用户上翻看历史时也能直观看到底部流式输出正在推进。
    ============================================================================ */
 
+/* A long-press toolbar can open directly under the floating jump control. */
+.chat-v2 [data-slot="message-list"]:has([data-slot="message-touch-action-bar"][data-open="true"])
+  [data-slot="message-list-scroll-to-bottom"] {
+  display: none;
+}
+
 .chat-v2 .chat-scroll-bottom-ring,
 .chat-scroll-bottom-ring {
   --scroll-ring-progress: 0;
@@ -432,3 +438,13 @@
    prefers-reduced-motion 兜底扫射已收敛到 motion.css（单一来源，
    无 !important，靠源序与特异性被各文件点名规则覆盖），此处不再重复。
    ============================================================================ */
+
+@media (pointer: coarse) and (max-height: 200px) {
+  body:has(.chat-v2 textarea:focus) [data-mobile-shell='header'] {
+    display: none;
+  }
+
+  .chat-v2:has(textarea:focus) {
+    overflow-y: auto;
+  }
+}

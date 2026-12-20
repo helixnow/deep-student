@@ -52,6 +52,10 @@ export function eventPlugin(): BuiltinPlugin {
     emit: (input, ctx) => {
       const event = eventName(input);
       const payload = payloadJson(input);
+      if (event === 'menu://configure' && ctx.webviewLabel === 'main' && ctx.windowLabel === 'main') {
+        ctx.runtime.configureMenu?.(raw(input, 'payload'));
+        return null;
+      }
       ctx.runtime.emitJs(event, payload, null);
       forwardToHost(ctx, event, payload, { kind: 'Any' });
       return null;

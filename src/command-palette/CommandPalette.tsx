@@ -36,6 +36,8 @@ import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { renderHighlightedText } from '@/shared/renderHighlightedText';
+export { renderHighlightedText } from '@/shared/renderHighlightedText';
 import { useCommandPalette } from './CommandPaletteProvider';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import type { Command, CommandCategory, CommandView, DependencyResolver } from './registry/types';
@@ -48,6 +50,7 @@ import { CATEGORY_CONFIG, CATEGORY_LABELS } from './registry/types';
 import { commandRegistry } from './registry/commandRegistry';
 import { commandHistory } from './registry/commandHistory';
 import { commandFavorites } from './registry/commandFavorites';
+import { SearchFeedback } from '@/components/SearchFeedback';
 import { shortcutManager } from './registry/shortcutManager';
 import { formatShortcut } from './registry/shortcutUtils';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
@@ -231,74 +234,6 @@ export function scorePaletteTextMatch(
   return 20;
 }
 
-/** 安全渲染大小写不敏感子串高亮（无 dangerouslySetInnerHTML，保留原生 <mark> 语义） */
-export function renderHighlightedText(text: string, query: string): React.ReactNode {
-  const trimmed = query.trim();
-  if (!text || !trimmed) return text;
-
-  const lowerText = text.toLowerCase();
-  const lowerQuery = trimmed.toLowerCase();
-  const spans: Array<{ start: number; end: number }> = [];
-
-  let cursor = 0;
-  while (cursor < lowerText.length) {
-    const idx = lowerText.indexOf(lowerQuery, cursor);
-    if (idx === -1) break;
-    spans.push({ start: idx, end: idx + lowerQuery.length });
-    cursor = idx + lowerQuery.length;
-  }
-
-  if (spans.length === 0) {
-    const tokens = Array.from(new Set(lowerQuery.split(/\s+/).filter(Boolean)))
-      .sort((a, b) => b.length - a.length);
-    if (tokens.length > 1) {
-      const occupied = new Uint8Array(text.length);
-      for (const token of tokens) {
-        let pos = 0;
-        while (pos < lowerText.length) {
-          const idx = lowerText.indexOf(token, pos);
-          if (idx === -1) break;
-          let overlaps = false;
-          for (let i = idx; i < idx + token.length; i += 1) {
-            if (occupied[i]) {
-              overlaps = true;
-              break;
-            }
-          }
-          if (!overlaps) {
-            spans.push({ start: idx, end: idx + token.length });
-            for (let i = idx; i < idx + token.length; i += 1) {
-              occupied[i] = 1;
-            }
-          }
-          pos = idx + token.length;
-        }
-      }
-      spans.sort((a, b) => a.start - b.start);
-    }
-  }
-
-  if (spans.length === 0) return text;
-
-  const parts: React.ReactNode[] = [];
-  let lastEnd = 0;
-  for (const span of spans) {
-    if (span.start > lastEnd) {
-      parts.push(text.slice(lastEnd, span.start));
-    }
-    parts.push(
-      <mark key={`${span.start}-${span.end}`} className="command-palette-highlight">
-        {text.slice(span.start, span.end)}
-      </mark>,
-    );
-    lastEnd = span.end;
-  }
-  if (lastEnd < text.length) {
-    parts.push(text.slice(lastEnd));
-  }
-  return parts;
-}
-
 export function CommandPalette() {
   const { t } = useTranslation(['command_palette', 'common']);
   // 移动端没有物理键盘：快捷键徽章与键盘操作提示只在桌面显示
@@ -321,7 +256,7 @@ export function CommandPalette() {
 
   const [query, setQuery] = useState('');
   const [selectedScope, setSelectedScope] = useState<PaletteScope>('all');
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('search');
   const [favoritesVersion, setFavoritesVersion] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -395,10 +330,14 @@ export function CommandPalette() {
     flashcardResults = [],
     sessionResults = [],
     loading: resourceLoading,
+    failures = [],
+    retry,
   } = useResourceSearch(
     searchTerm,
     resourceSearchEnabled,
+    sessionSearchOnly ? 'sessions' : effectiveScope === 'files' || effectiveScope === 'flashcards' ? effectiveScope : 'all',
   );
+  const shortQuery = resourceSearchEnabled && !sessionSearchOnly && effectiveScope === 'all' && searchTerm.length < 2;
   const isResourceSearching = resourceSearchEnabled && Boolean(resourceLoading);
 
   // 将资源结果转为即时命令（不进入注册表，执行时直接调用 execute），并按匹配强度组内稳定排序
@@ -454,12 +393,16 @@ export function CommandPalette() {
       const name = item.title || t('workbench:appsPanel.untitledChat', t('command_palette:untitled', '未命名会话'));
       return {
         command: {
-          id: `${RESOURCE_COMMAND_PREFIX}session.${item.sessionId}`,
+          id: `${RESOURCE_COMMAND_PREFIX}session.${item.sessionId}${item.messageId ? `.${item.messageId}` : ''}`,
           name,
           description: item.snippet,
           category: 'chat' as const,
           icon: ChatCenteredText,
-          execute: (d: DependencyResolver) => { openSessionFromPalette(d, item.sessionId); },
+          execute: (d: DependencyResolver) => {
+            openSessionFromPalette(d, item.sessionId, item.messageId
+              ? { messageId: item.messageId, query: searchTerm }
+              : undefined);
+          },
         },
         score: scorePaletteTextMatch(name, item.snippet, searchTerm),
         index,
@@ -575,20 +518,15 @@ export function CommandPalette() {
     return result;
   }, [groupedCommands]);
 
-  // 结果列表缩短时（如取消收藏末项或异步结果收窄）钳制 selectedIndex，避免高亮落空
-  useEffect(() => {
-    setSelectedIndex((prev) => {
-      if (flatCommands.length === 0) return 0;
-      return Math.min(prev, flatCommands.length - 1);
-    });
-  }, [flatCommands.length]);
-  
+  // 分组可按命中分重新排序，显式选中后跟随命令 ID。
+  const selectedIndex = Math.max(0, flatCommands.findIndex((item) => item.id === selectedId));
+
   // 打开时聚焦输入框并重置状态
   useEffect(() => {
     if (!isOpen) return;
     setQuery('');
     setSelectedScope('all');
-    setSelectedIndex(0);
+    setSelectedId(null);
     setViewMode('search');
     // 延迟聚焦，等待动画完成；清理时取消——否则打开后一帧内按 Esc，
     // 过期 rAF 会把焦点抢回正在退场/已卸载的输入框，焦点最终掉回 body
@@ -676,7 +614,7 @@ export function CommandPalette() {
   const handleClearSearch = useCallback(() => {
     setQuery('');
     setSelectedScope('all');
-    setSelectedIndex(0);
+    setSelectedId(null);
     inputRef.current?.focus();
   }, []);
 
@@ -685,7 +623,7 @@ export function CommandPalette() {
     setQuery((prev) => stripPaletteQueryPrefix(prev));
     setSelectedScope(nextScope);
     setViewMode('search');
-    setSelectedIndex(0);
+    setSelectedId(null);
     inputRef.current?.focus();
   }, []);
 
@@ -703,7 +641,7 @@ export function CommandPalette() {
   // 从最近/收藏空态切回全部命令视图
   const handleBrowseAll = useCallback(() => {
     setViewMode('search');
-    setSelectedIndex(0);
+    setSelectedId(null);
     inputRef.current?.focus();
   }, []);
   
@@ -720,9 +658,7 @@ export function CommandPalette() {
         block: 'nearest',
       });
     }
-    // 重置标记
-    isKeyboardNavRef.current = false;
-  }, [selectedIndex]);
+  }, [selectedIndex, selectedId]);
 
   // 搜索词、范围或视图模式切换时复位列表滚动位置
   useEffect(() => {
@@ -796,18 +732,14 @@ export function CommandPalette() {
         e.preventDefault();
         if (flatCommands.length === 0) break;
         isKeyboardNavRef.current = true;
-        setSelectedIndex((prev) => 
-          prev < flatCommands.length - 1 ? prev + 1 : 0
-        );
+        setSelectedId(flatCommands[(selectedIndex + 1 + flatCommands.length) % flatCommands.length].id);
         break;
         
       case 'ArrowUp':
         e.preventDefault();
         if (flatCommands.length === 0) break;
         isKeyboardNavRef.current = true;
-        setSelectedIndex((prev) => 
-          prev > 0 ? prev - 1 : flatCommands.length - 1
-        );
+        setSelectedId(flatCommands[(selectedIndex - 1 + flatCommands.length) % flatCommands.length].id);
         break;
         
       case 'Enter':
@@ -845,7 +777,7 @@ export function CommandPalette() {
     value: query,
     onChange: (e) => {
       setQuery(e.target.value);
-      setSelectedIndex(0);
+      setSelectedId(null);
       if (e.target.value) {
         setViewMode('search');
       }
@@ -870,6 +802,7 @@ export function CommandPalette() {
   return (
     <div 
       className="command-palette-backdrop"
+      data-command-palette
       onClick={handleBackdropClick}
       role="dialog"
       aria-modal="true"
@@ -945,7 +878,7 @@ export function CommandPalette() {
               )}
               onClick={() => {
                 setViewMode(viewMode === 'recent' ? 'search' : 'recent');
-                setSelectedIndex(0);
+                setSelectedId(null);
               }}
               title={t('command_palette:mode_recent')}
               aria-label={t('command_palette:mode_recent')}
@@ -961,7 +894,7 @@ export function CommandPalette() {
               )}
               onClick={() => {
                 setViewMode(viewMode === 'favorites' ? 'search' : 'favorites');
-                setSelectedIndex(0);
+                setSelectedId(null);
               }}
               title={t('command_palette:mode_favorites')}
               aria-label={t('command_palette:mode_favorites')}
@@ -1018,6 +951,12 @@ export function CommandPalette() {
           </div>
         )}
         
+        <SearchFeedback
+          shortQuery={shortQuery}
+          failures={failures}
+          loading={isResourceSearching}
+          onRetry={() => { inputRef.current?.focus(); retry(); }}
+        />
         {/* 命令列表 */}
         <CustomScrollArea
           className="command-palette-scroll-area"
@@ -1043,7 +982,7 @@ export function CommandPalette() {
               >
                 {t('command_palette:resource_searching')}
               </div>
-            ) : sessionSearchOnly && searchTerm.length < 2 ? (
+            ) : failures.length || shortQuery ? null : sessionSearchOnly && !searchTerm ? (
               <div
                 className="command-palette-empty"
                 role="status"
@@ -1186,7 +1125,11 @@ export function CommandPalette() {
                             !isEnabled && 'command-palette-item-disabled'
                           )}
                           onClick={() => isEnabled && handleCommandClick(command)}
-                          onMouseEnter={() => setSelectedIndex(flatIndex)}
+                          onMouseMove={() => {
+                            // 键盘滚动会使静止指针下方换行，mouseenter 会覆盖键盘选择。
+                            isKeyboardNavRef.current = false;
+                            if (!isSelected) setSelectedId(command.id);
+                          }}
                           role="option"
                           aria-selected={isSelected}
                           aria-disabled={!isEnabled}
@@ -1198,7 +1141,7 @@ export function CommandPalette() {
                                 {highlightNeedle ? renderHighlightedText(displayName, highlightNeedle) : displayName}
                               </span>
                               {displayDescription && (
-                                <span className="command-palette-item-description">
+                                <span className="command-palette-item-description" data-chat-snippet={category === 'sessions' || undefined}>
                                   {highlightNeedle
                                     ? renderHighlightedText(displayDescription, highlightNeedle)
                                     : displayDescription}

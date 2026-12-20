@@ -22,7 +22,7 @@ vi.mock('@/dstu/api', () => ({
 }));
 
 vi.mock('@/shared/result', () => ({ reportError: vi.fn() }));
-vi.mock('@/i18n', () => ({ default: { language: 'en-US' } }));
+vi.mock('@/i18n', () => ({ default: { language: 'en-US', t: (key: string) => key } }));
 
 import { useFinderStore } from '../finderStore';
 
@@ -61,6 +61,56 @@ describe('finderStore result handling', () => {
       isLoading: false,
       error: null,
     });
+  });
+
+  it('loads notes beyond the first page before publishing the smart folder', async () => {
+    const notes = Array.from({ length: 514 }, (_, index) => ({
+      ...node('n' + index, 10),
+      type: 'note' as const,
+      metadata: index >= 512 ? { props: { study_review_date: '2026-12-01' } } : {},
+    }));
+    const tail = deferred<{ ok: boolean; value: DstuNode[] }>();
+    apiMocks.list.mockResolvedValueOnce({ ok: true, value: notes.slice(0, 500) })
+      .mockReturnValueOnce(tail.promise);
+    useFinderStore.setState({ currentPath: { viewKind: 'folder', typeFilter: 'note', folderId: null, breadcrumbs: [] } });
+    const pending = useFinderStore.getState().loadItems();
+    await Promise.resolve();
+    expect(useFinderStore.getState()).toMatchObject({ isLoading: true, items: [] });
+    tail.resolve({ ok: true, value: notes.slice(500) });
+    await pending;
+    expect(apiMocks.list).toHaveBeenLastCalledWith('/', expect.objectContaining({
+      typeFilter: 'note', limit: 500, offset: 500,
+    }));
+    const { items, isLoading } = useFinderStore.getState();
+    expect(isLoading).toBe(false);
+    expect(items).toHaveLength(514);
+    expect(items.filter(item => item.metadata?.props)).toHaveLength(2);
+    expect(items.find(item => item.id === 'n513')?.metadata).toMatchObject({
+      props: { study_review_date: '2026-12-01' },
+    });
+  });
+
+  it('reports second-page errors without publishing a partial review list', async () => {
+    apiMocks.list
+      .mockResolvedValueOnce({ ok: true, value: Array.from({ length: 500 }, (_, i) => node('n' + i, i)) })
+      .mockResolvedValueOnce({ ok: false, error: { message: 'Page unavailable' } });
+    useFinderStore.setState({ currentPath: { viewKind: 'folder', typeFilter: 'note', folderId: null, breadcrumbs: [] } });
+    await useFinderStore.getState().loadItems();
+    expect(useFinderStore.getState()).toMatchObject({ isLoading: false, items: [], error: 'Page unavailable' });
+  });
+
+  it('abandons old note pages when the user switches to a physical folder', async () => {
+    const oldPage = deferred<{ ok: boolean; value: DstuNode[] }>();
+    apiMocks.list.mockReturnValueOnce(oldPage.promise)
+      .mockResolvedValueOnce({ ok: true, value: [node('inFolder', 10)] });
+    useFinderStore.setState({ currentPath: { viewKind: 'folder', typeFilter: 'note', folderId: null, breadcrumbs: [] } });
+    const pending = useFinderStore.getState().loadItems();
+    useFinderStore.setState({ currentPath: { viewKind: 'folder', typeFilter: null, folderId: 'folder_1', breadcrumbs: [] } });
+    await useFinderStore.getState().loadItems();
+    oldPage.resolve({ ok: true, value: Array.from({ length: 500 }, (_, i) => node('old' + i, i)) });
+    await pending;
+    expect(apiMocks.list).toHaveBeenCalledTimes(2);
+    expect(useFinderStore.getState().items.map(item => item.id)).toEqual(['inFolder']);
   });
 
   it('updates the matched sentence and target when consecutive queries hit the same note', async () => {

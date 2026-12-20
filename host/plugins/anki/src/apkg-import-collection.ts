@@ -17,7 +17,6 @@ import {
   listModernFields,
   listModernNotetypes,
   listTableColumns,
-  notesTableHasDataColumn,
   prepareReadOnlyCollection,
   readCollectionCrt,
   readLegacyCollectionMetadata,
@@ -214,6 +213,8 @@ interface PendingCardRow {
 interface PendingNoteGroup {
   modelId: number;
   noteId: number;
+  guid: string;
+  fieldNames: string;
   rawTags: string;
   rawFields: string;
   collapseClozeOrds: boolean;
@@ -383,7 +384,7 @@ export function parseCollectionDatabase(
         .every((column) => cardsColumnSet.has(column));
       let hasCardData = false;
       if (hasSchedColumns) hasCardData = cardsTableHasColumn(db, 'data');
-      const hasNoteData = notesTableHasDataColumn(db);
+      const noteColumns = new Set(listTableColumns(db, 'notes').map(col => col.name));
 
       const cards: ParsedCard[] = [];
       let materializedBytes = 0;
@@ -394,7 +395,8 @@ export function parseCollectionDatabase(
       const iterator = iterateLegacyCollectionCards(db, {
         hasSchedColumns,
         hasCardData,
-        hasNoteData,
+        hasNoteData: noteColumns.has('data'),
+        hasNoteGuid: noteColumns.has('guid'),
       });
       try {
         for (const rawRow of iterator) {
@@ -432,7 +434,10 @@ export function parseCollectionDatabase(
             const scope = parseNoteCardScope(noteData);
             const collapseClozeOrds = model.modelType === 1
               && (scope === 'card' ? false : scope === 'note' ? true : model.collapseClozeOrds);
+            const guid = readRowText(row, 'note_guid');
             currentGroup = {
+              guid: /^[!-~]{1,128}$/.test(guid) ? guid : '',
+              fieldNames: JSON.stringify(Array.from(model.fieldsByOrd.values())),
               modelId,
               noteId,
               rawTags,
@@ -475,7 +480,8 @@ export function parseCollectionDatabase(
 
           const group = currentGroup!;
           // 预算估算逐行进行（与旧行为一致，保守计费；去重跳过的行也已计入）。
-          materializedBytes += validateAndEstimateCard(model, group.rawTags, group.rawFields);
+          materializedBytes += validateAndEstimateCard(model, group.rawTags, group.rawFields)
+            + byteLen(group.fieldNames) + byteLen(group.guid);
           if (materializedBytes > maxMaterializedCardBytes) {
             throw limitError(
               `APKG materialized card data exceeds the ${maxMaterializedCardBytes} byte limit`,
@@ -608,6 +614,12 @@ function flushNoteGroup(
       logger,
     );
     card.extraFields.AnkiCardScope = group.collapseClozeOrds ? 'note' : 'card';
+    // Anki 可在导入时分配新数据库行号。保留原始笔记 GUID、字段顺序以及反向卡身份。
+    if (group.guid) {
+      card.extraFields._anki_guid = group.guid;
+      card.extraFields._anki_fields = group.fieldNames;
+      if (swapFrontBack) card.extraFields._anki_reversed = '1';
+    }
     const deckName = deckNameById.get(row.deckId);
     if (deckName !== undefined && deckName !== '') {
       card.extraFields._deck = deckName;

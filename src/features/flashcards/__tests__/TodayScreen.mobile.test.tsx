@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { invokeMock } = vi.hoisted(() => ({
@@ -33,7 +33,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { TodayScreen } from '../screens/TodayScreen';
-import { useFsrsReviewStore, type ReviewCard } from '../store/fsrsReviewStore';
+import { PERSISTED_UNDO_WINDOW_MS, useFsrsReviewStore, type ReviewCard } from '../store/fsrsReviewStore';
 
 const CARDS: ReviewCard[] = [
   { id: 'state-a', ankiCardId: 'anki-a', front: '卡片 A', back: '答案 A' },
@@ -74,6 +74,67 @@ describe('TodayScreen mobile one-handed review entry', () => {
       error: null,
       errorKind: null,
     });
+  });
+
+  it('retires a restored undo receipt when its 30-minute window closes on screen', async () => {
+    vi.useFakeTimers();
+    try {
+      const receipt = {
+        logId: 'last-log', cardStateId: 'state-a', queueIndex: 0, persisted: true,
+        reviewedAtMs: Date.now() - PERSISTED_UNDO_WINDOW_MS + 1_000,
+      };
+      useFsrsReviewStore.setState({ lastReview: receipt, reviewHistory: [receipt] });
+      await act(async () => { render(<TodayScreen />); });
+      expect(screen.getByTestId('fc-today-persisted-undo')).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(screen.queryByTestId('fc-today-persisted-undo')).toBeNull();
+      expect(useFsrsReviewStore.getState().lastReview).toBeNull();
+      expect(useFsrsReviewStore.getState().reviewHistory).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reopens a same-day learning step without leaving Today', async () => {
+    vi.useFakeTimers();
+    try {
+      const startsAt = Date.now();
+      invokeMock.mockImplementation(async (cmd) => {
+        const due = Date.now() - startsAt >= 60_000 ? 1 : 0;
+        if (cmd === 'fsrs_get_due') return CARDS.slice(0, due);
+        if (cmd === 'fsrs_get_stats') return {
+          total: 1, due, learningWaiting: 1 - due, dueLearning: due,
+          newCount: 0, learning: 1, review: 0, relearning: 0, suspended: 0, currentStreak: 1, reviewsToday: 1,
+        };
+        if (cmd === 'list_anki_library_cards') return { total: 1, decks: [] };
+        return null;
+      });
+      await act(async () => { render(<TodayScreen />); });
+      expect(screen.queryByTestId('fc-today-start-review')).toBeNull();
+      expect(document.querySelector('[data-state="done"]')).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(screen.getByTestId('fc-today-start-review')).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('offers the first card directly once the library is confirmed empty', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'fsrs_get_due') return [];
+      if (cmd === 'fsrs_get_stats') return {
+        total: 0, due: 0, reviewsToday: 0, currentStreak: 0,
+        newCount: 0, learning: 0, review: 0, relearning: 0, suspended: 0,
+      };
+      if (cmd === 'list_anki_library_cards') return { total: 0, decks: [] };
+      return null;
+    });
+    const create = vi.fn();
+    render(<TodayScreen onQuickNewCard={create} />);
+    fireEvent.click(await screen.findByTestId('fc-today-first-card'));
+    expect(create).toHaveBeenCalledOnce();
+    expect(screen.queryByText('待复习')).toBeNull();
+    expect(screen.getByRole('button', { name: '打开卡片库' })).toBeEnabled();
   });
 
   it('keeps the primary Start Review CTA visible on mobile chrome and starts due session', async () => {

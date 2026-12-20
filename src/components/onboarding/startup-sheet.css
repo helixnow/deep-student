@@ -1,0 +1,20 @@
+/* In landscape the fixed header and footer alone can fill the WebView.
+   Keep the entire sheet, including its actions, in one native scroll area. */
+@media (max-height: 520px) {
+  .startup-sheet[role='dialog'] {
+    display: block;
+    max-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .startup-sheet .startup-sheet-content {
+    display: block;
+  }
+
+  /* The dialog now owns scrolling. A swipe on the body or footer must reach it. */
+  .startup-sheet-content > .overscroll-contain,
+  .startup-sheet > .overscroll-contain {
+    overscroll-behavior-y: auto;
+  }
+}

@@ -10,7 +10,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+
 vi.mock('@/utils/cloudStorageApi', () => ({
+  getDeviceId: vi.fn(async () => 'current-device'),
   loadStoredCloudStorageConfigWithCredentials: vi.fn(),
   getCredentialStatus: vi.fn(),
 }));
@@ -23,6 +27,7 @@ vi.mock('@/api/dataGovernance', () => ({
 }));
 
 import {
+  __resetSyncStrategyHydrationForTests,
   classifyAutoSyncSkip,
   createAutoSyncScheduler,
   performAutoSyncOnce,
@@ -259,7 +264,52 @@ describe('createAutoSyncScheduler', () => {
 describe('performAutoSyncOnce', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    useGlobalSyncStore.setState({ isSyncing: false, source: null });
+    __resetSyncStrategyHydrationForTests();
+    invoke.mockResolvedValue(null);
+    useGlobalSyncStore.setState({ isSyncing: false, source: null, syncStrategy: 'keep_latest', hasUnsavedCloudDraft: false });
+  });
+
+  it('loads the saved manual resolution policy before the first background run', async () => {
+    mockLoadConfig.mockResolvedValue(webdavConfig);
+    mockCredentialStatus.mockResolvedValue(allCredentialsConfigured);
+    mockDetectPruneGap.mockResolvedValue({ has_gap: false } as never);
+    mockRunSync.mockResolvedValue({ success: true } as never);
+    invoke.mockResolvedValueOnce('manual');
+    await expect(performAutoSyncOnce()).resolves.toBe('success');
+    expect(invoke).toHaveBeenCalledWith('get_setting', { key: 'sync.merge_strategy' });
+    expect(mockRunSync).toHaveBeenCalledWith('bidirectional', webdavConfig, 'manual');
+  });
+
+  it('honors an explicit strategy change during the cloud preflight', async () => {
+    mockLoadConfig.mockResolvedValue(webdavConfig);
+    mockCredentialStatus.mockResolvedValue(allCredentialsConfigured);
+    mockDetectPruneGap.mockImplementationOnce(async () => {
+      useGlobalSyncStore.getState().setSyncStrategy('keep_local');
+      return { has_gap: false } as never;
+    });
+    mockRunSync.mockResolvedValue({ success: true } as never);
+    await expect(performAutoSyncOnce()).resolves.toBe('success');
+    expect(mockRunSync).toHaveBeenCalledWith('bidirectional', webdavConfig, 'keep_local');
+  });
+
+  it.each(['disable', 'edit cloud settings'])('stops before the write when the user chooses to %s during preflight', async action => {
+    const previous = useAutoSyncStore.getState();
+    try {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+      mockLoadConfig.mockResolvedValue(webdavConfig);
+      mockCredentialStatus.mockResolvedValue(allCredentialsConfigured);
+      mockDetectPruneGap.mockImplementationOnce(async () => {
+        if (action === 'disable') useAutoSyncStore.getState().setEnabled(false);
+        else useGlobalSyncStore.getState().setHasUnsavedCloudDraft(true);
+        return { has_gap: false } as never;
+      });
+      await expect(performAutoSyncOnce()).resolves.toBe('skipped_unconfigured');
+      expect(mockRunSync).not.toHaveBeenCalled();
+      expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
+    } finally {
+      useGlobalSyncStore.getState().setHasUnsavedCloudDraft(false);
+      useAutoSyncStore.setState(previous);
+    }
   });
 
   it('skips (fail-close) when no cloud config exists', async () => {
@@ -269,6 +319,35 @@ describe('performAutoSyncOnce', () => {
     expect(mockCredentialStatus).not.toHaveBeenCalled();
     expect(mockRunSync).not.toHaveBeenCalled();
     expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
+  });
+
+  it('stops a browser with a pre-restore device ID before it reads the restored cloud target', async () => {
+    const previous = useAutoSyncStore.getState();
+    try {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'before-restore' });
+      await expect(performAutoSyncOnce()).resolves.toBe('skipped_unconfigured');
+      expect(mockLoadConfig).not.toHaveBeenCalled();
+      expect(mockRunSync).not.toHaveBeenCalled();
+      expect(useAutoSyncStore.getState().enabled).toBe(false);
+      expect(JSON.parse(localStorage.getItem('dstu-auto-sync')!).state.enabled).toBe(false);
+    } finally {
+      useAutoSyncStore.setState(previous);
+    }
+  });
+
+  it('binds already enabled schedules on upgrade without changing the interval', async () => {
+    const previous = useAutoSyncStore.getState();
+    try {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: undefined, intervalPreset: '6h' });
+      mockLoadConfig.mockResolvedValue(null);
+      await performAutoSyncOnce();
+      await useAutoSyncStore.persist.rehydrate();
+      expect(useAutoSyncStore.getState()).toMatchObject({
+        enabled: true, enabledForDevice: 'current-device', intervalPreset: '6h',
+      });
+    } finally {
+      useAutoSyncStore.setState(previous);
+    }
   });
 
   it('skips (fail-close) when credentials for the active provider are missing', async () => {

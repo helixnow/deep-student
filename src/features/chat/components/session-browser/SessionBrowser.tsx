@@ -4,6 +4,7 @@
  * 类似 简洁 Gallery View 的极简设计风格
  */
 
+import type { ChatSearchTarget } from '@/features/chat/navigation/pendingChatNavigation';
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { DsButton } from '@/components/ui/DsButton';
 import { useTranslation } from 'react-i18next';
@@ -21,7 +22,6 @@ import {
   Folder,
   CaretDown,
   Tag,
-  FileText,
   CircleNotch,
   DownloadSimple,
 } from '@phosphor-icons/react';
@@ -81,13 +81,13 @@ interface SessionBrowserProps {
   /** 是否加载中 */
   isLoading?: boolean;
   /** 选择会话 */
-  onSelectSession: (sessionId: string) => void;
+  onSelectSession: (sessionId: string, target?: ChatSearchTarget) => void;
   /** 删除会话 */
   onDeleteSession: (sessionId: string) => void;
   /** 创建新会话 */
   onCreateSession: () => void;
   /** 重命名会话 */
-  onRenameSession?: (sessionId: string, newTitle: string) => void;
+  onRenameSession?: (sessionId: string, newTitle: string) => void | Promise<boolean | void>;
   /** 额外的 className */
   className?: string;
   /** 嵌入模式：不显示头部，由父组件控制顶栏（用于移动端） */
@@ -141,16 +141,20 @@ const groupSessionsByTime = (sessions: SessionItem[]): Map<TimeGroup, SessionIte
 // 会话卡片组件 (Clean Style)
 // ============================================================================
 
+interface SessionEdit {
+  id: string;
+  title: string;
+  status: 'editing' | 'saving' | 'error';
+}
+
 interface SessionCardProps {
   session: SessionItem;
-  isEditing: boolean;
-  /** 编辑中的标题（仅编辑态卡片传实际值，非编辑卡片传空串以避免重命名时全网格重渲） */
-  editingTitle: string;
+  edit?: SessionEdit;
   tags?: string[];
   onSelect: (sessionId: string) => void;
   onDelete: (sessionId: string) => void;
   onStartEdit?: (session: SessionItem) => void;
-  onSaveEdit: (sessionId: string) => void;
+  onSaveEdit: (edit: SessionEdit) => void;
   onCancelEdit: () => void;
   onEditTitleChange: (value: string) => void;
   onAddTag?: (sessionId: string, tag: string) => void;
@@ -160,8 +164,7 @@ interface SessionCardProps {
 // 🚀 性能：React.memo + 稳定回调，避免任一卡片状态变化时全网格重渲
 const SessionCard: React.FC<SessionCardProps> = React.memo(({
   session,
-  isEditing,
-  editingTitle,
+  edit,
   tags,
   onSelect,
   onDelete,
@@ -173,6 +176,16 @@ const SessionCard: React.FC<SessionCardProps> = React.memo(({
   onRemoveTag,
 }) => {
   const { t, i18n } = useTranslation(['chatV2', 'common']);
+  const isEditing = Boolean(edit);
+  const saving = edit?.status === 'saving';
+  const titleButton = useRef<HTMLButtonElement>(null);
+  const wasEditing = useRef(false);
+  useEffect(() => {
+    if (wasEditing.current && !isEditing && document.activeElement === document.body) {
+      titleButton.current?.focus({ preventScroll: true });
+    }
+    wasEditing.current = isEditing;
+  }, [isEditing]);
   const fallbackTitle = t('page.untitled');
   const sessionTitle = getSessionTitleText(session.title, fallbackTitle);
   // 🚀 性能：按 session 引用缓存任务摘要，避免每次渲染重新解析 metadata
@@ -248,10 +261,6 @@ const SessionCard: React.FC<SessionCardProps> = React.memo(({
     [onStartEdit, resetDeleteConfirmation, session]
   );
 
-  const handleSaveEdit = useCallback(() => {
-    onSaveEdit(session.id);
-  }, [onSaveEdit, session.id]);
-
   const handleAddTag = useCallback(
     (tag: string) => onAddTag?.(session.id, tag),
     [onAddTag, session.id]
@@ -291,78 +300,76 @@ const SessionCard: React.FC<SessionCardProps> = React.memo(({
       onMouseLeave={resetDeleteConfirmation}
       className={cn(
         'group relative flex flex-col justify-between',
-        'p-3 sm:p-3.5 min-h-[120px] sm:min-h-[140px]',
-        'rounded-lg border border-transparent',
-        'hover:bg-[var(--interactive-hover)] hover:border-border/40 transition-colors',
-        'cursor-pointer'
+        'min-w-0 p-3 pb-1 sm:p-3.5 sm:pb-2 min-h-[120px] sm:min-h-[140px]',
+        'rounded-xl border border-border/50 focus-within:border-primary/50',
+        'hover:bg-muted/30 hover:border-border transition-colors',
+        !isEditing && 'cursor-pointer'
       )}
     >
-      {/* 操作按钮 - 悬停显示 (右上角);触屏无 hover → 常显并放大触控目标 */}
-      {!isEditing && (
-        <div
-          className={cn(
-            'absolute top-2 right-2 flex gap-0.5 transition-opacity z-10',
-            isTouchPrimary ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
-          )}
-        >
-          {Boolean(onStartEdit) && (
-            <DsButton variant="ghost" size="icon" iconOnly onClick={handleEditClick} aria-label={t('page.renameSession')} title={t('page.renameSession')} className={isTouchPrimary ? '!h-11 !w-11' : '!h-7 !w-7'}>
-              <PencilSimple size={isTouchPrimary ? 16 : 14} />
-            </DsButton>
-          )}
-          <DsButton variant="ghost" size="icon" iconOnly onClick={handleExportClick} disabled={exporting} aria-label={t('browser.exportSession')} title={t('browser.exportSession')} className={isTouchPrimary ? '!h-11 !w-11' : '!h-7 !w-7'}>
-            {exporting ? <CircleNotch size={isTouchPrimary ? 16 : 14} className="animate-spin" /> : <DownloadSimple size={isTouchPrimary ? 16 : 14} />}
-          </DsButton>
-          <DsButton variant="ghost" size="icon" iconOnly onClick={handleDeleteClick} className={cn(isTouchPrimary ? '!h-11 !w-11' : '!h-7 !w-7', confirmingDelete ? 'text-danger bg-danger/10' : 'hover:text-danger hover:bg-danger/10')} aria-label={confirmingDelete ? t('common:confirm_delete') : t('page.deleteSession')} title={confirmingDelete ? t('common:confirm_delete') : t('page.deleteSession')}>
-            {confirmingDelete ? <Trash size={isTouchPrimary ? 16 : 14} /> : <X size={isTouchPrimary ? 16 : 14} />}
-          </DsButton>
-        </div>
-      )}
-
       {/* 顶部内容：图标 + 标题 */}
       <div className="flex-1 min-h-0">
-        {isEditing ? (
-          <div className="flex items-center gap-1.5 h-full" onClick={(e) => e.stopPropagation()}>
+        {edit ? (
+          <div className="flex flex-col gap-1.5" onClick={(e) => e.stopPropagation()}>
             <Input
               type="text"
-              value={editingTitle}
+              value={edit.title}
+              readOnly={saving}
+              aria-label={t('page.sessionNamePlaceholder')}
+              aria-invalid={edit.status === 'error'}
+              enterKeyHint="done"
               onChange={(e) => onEditTitleChange(e.target.value)}
               onFocus={(e) => e.currentTarget.select()}
               onKeyDown={(e) => {
                 // IME 安全：中文输入法组合期间的 Enter/Escape 只作用于候选词
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Enter') {
+                if (e.key === 'Enter' || e.key === 'Escape') {
                   e.preventDefault();
-                  handleSaveEdit();
+                  e.stopPropagation();
+                }
+                if (saving || e.repeat) return;
+                if (e.key === 'Enter') {
+                  onSaveEdit(edit);
                 } else if (e.key === 'Escape') {
                   onCancelEdit();
                 }
               }}
               autoFocus
-              // 📱 16px 输入契约：coarse 指针下防 iOS 聚焦自动放大 + 44px 触控高度
-              className="flex-1 h-8 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+              className="min-w-0 h-8 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-base"
               placeholder={t('page.sessionNamePlaceholder')}
             />
-            <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); handleSaveEdit(); }} className="text-success hover:bg-success/10 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11" aria-label={t('page.saveSessionName')} title={t('page.saveSessionName')}>
-              <Check size={16} />
-            </DsButton>
-            <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); onCancelEdit(); }} className="[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11" aria-label={t('page.cancelEdit')} title={t('page.cancelEdit')}>
-              <X size={16} />
-            </DsButton>
+            <div className="flex items-center justify-end gap-1.5" aria-busy={saving}>
+              {edit.status === 'error' && (
+                <span className="mr-auto text-xs text-danger" role="alert">{t('page.renameFailed')}</span>
+              )}
+              <DsButton variant="ghost" size="sm" disabled={saving} onClick={onCancelEdit}>
+                {t('page.cancelEdit')}
+              </DsButton>
+              <DsButton variant="default" size="sm" disabled={saving || !edit.title.trim()} onClick={() => onSaveEdit(edit)} className="text-primary">
+                {saving ? <CircleNotch size={15} className="animate-spin" /> : <Check size={15} />}
+                {t('page.saveSessionName')}
+              </DsButton>
+            </div>
           </div>
         ) : (
           <div className="flex flex-col gap-1.5">
             {/* 标题 */}
-            <h3 className={cn(
-                "text-sm font-medium text-foreground line-clamp-2 leading-relaxed group-hover:text-primary transition-colors",
-                // 触屏操作按钮常显（右上角约 112px 宽），标题预留空间避免被遮挡
-                isTouchPrimary && "pr-28",
-                sessionTitle === fallbackTitle && "text-muted-foreground italic"
-            )}>
-              {sessionTitle}
+            <h3>
+              <DsButton variant="nav"
+                type="button"
+                ref={titleButton}
+                data-session-open={session.id}
+                title={sessionTitle}
+                className={cn(
+                  'w-full !whitespace-normal !min-h-0 !p-0 text-left text-sm font-medium text-foreground leading-relaxed rounded-sm hover:bg-transparent hover:text-primary focus-visible:ring-2 focus-visible:ring-primary',
+                  sessionTitle === fallbackTitle && 'text-muted-foreground italic',
+                )}
+                onClick={(event) => { event.stopPropagation(); onSelect(session.id); }}
+              >
+                <span className="line-clamp-2 [overflow-wrap:anywhere]">{sessionTitle}</span>
+              </DsButton>
             </h3>
             {session.groupName && (
-              <span className="inline-flex w-fit text-2xs px-1.5 py-0.5 rounded bg-muted/50 text-muted-foreground">
+              <span className="inline-block w-fit max-w-full truncate text-2xs px-1.5 py-0.5 rounded bg-muted/50 text-muted-foreground">
                 {session.groupName}
               </span>
             )}
@@ -386,7 +393,7 @@ const SessionCard: React.FC<SessionCardProps> = React.memo(({
             )}
             {/* 简介 */}
             {session.description && (
-              <p className="text-xs text-muted-foreground line-clamp-2 leading-relaxed">
+              <p className="text-xs text-muted-foreground line-clamp-2 leading-relaxed [overflow-wrap:anywhere]">
                 {session.description}
               </p>
             )}
@@ -403,12 +410,32 @@ const SessionCard: React.FC<SessionCardProps> = React.memo(({
         )}
       </div>
 
-      {/* 底部属性：时间 */}
-      <div className="mt-auto pt-2">
-        <div className="flex items-center text-xs text-muted-foreground/60">
+      {/* 操作和时间共用底行，悬浮时不遮标题、不改变行高。 */}
+      <div className="mt-auto pt-1 flex items-center justify-between gap-1">
+        <div className="flex items-center text-xs text-muted-foreground">
           <Clock size={12} className="mr-1" />
           {formatTime(session.updatedAt)}
         </div>
+        {!isEditing && (
+          <div
+            className={cn(
+              'flex gap-0.5 transition-opacity',
+              isTouchPrimary ? 'opacity-100' : 'opacity-0 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
+            )}
+          >
+            {Boolean(onStartEdit) && (
+              <DsButton variant="ghost" size="icon" iconOnly onClick={handleEditClick} aria-label={t('page.renameSession')} title={t('page.renameSession')} className={isTouchPrimary ? '!h-11 !w-11' : '!h-7 !w-7'}>
+                <PencilSimple size={isTouchPrimary ? 16 : 14} />
+              </DsButton>
+            )}
+            <DsButton variant="ghost" size="icon" iconOnly onClick={handleExportClick} disabled={exporting} aria-label={t('browser.exportSession')} title={t('browser.exportSession')} className={isTouchPrimary ? '!h-11 !w-11' : '!h-7 !w-7'}>
+              {exporting ? <CircleNotch size={isTouchPrimary ? 16 : 14} className="animate-spin" /> : <DownloadSimple size={isTouchPrimary ? 16 : 14} />}
+            </DsButton>
+            <DsButton variant="ghost" size="icon" iconOnly onClick={handleDeleteClick} className={cn(isTouchPrimary ? '!h-11 !w-11' : '!h-7 !w-7', confirmingDelete ? 'text-danger bg-danger/10' : 'hover:text-danger hover:bg-danger/10')} aria-label={confirmingDelete ? t('common:confirm_delete') : t('page.deleteSession')} title={confirmingDelete ? t('common:confirm_delete') : t('page.deleteSession')}>
+              <Trash size={isTouchPrimary ? 16 : 14} weight={confirmingDelete ? 'fill' : 'regular'} />
+            </DsButton>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -467,7 +494,42 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
 
   // 搜索模式：标题 / 内容
   const [searchMode, setSearchMode] = useState<SearchMode>('title');
-  const contentSearch = useContentSearch(300);
+  const query = searchQuery.trim();
+  const contentMode = searchMode === 'content';
+  const browsing = !contentMode || !query;
+  const contentSearch = useContentSearch(contentMode ? query : '');
+  const searchInput = useRef<HTMLInputElement>(null);
+  const clearSearch = () => {
+    setSearchQuery('');
+    searchInput.current?.focus();
+  };
+  const handleHistoryKeys = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 ||
+        event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    const target = event.target;
+    const fromSearch = target === searchInput.current;
+    if (!(target instanceof HTMLElement) || (!fromSearch && !target.hasAttribute('data-session-open'))) return;
+    if (event.key === 'Escape' && (!fromSearch || searchQuery)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (fromSearch) clearSearch();
+      else searchInput.current?.focus();
+      return;
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' &&
+        !(fromSearch && event.key === 'Enter' && query)) return;
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-session-open]'));
+    const index = buttons.indexOf(target);
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Enter') {
+      if (!event.repeat) buttons[0]?.click();
+    } else if (event.key === 'ArrowUp' && index <= 0) {
+      searchInput.current?.focus();
+    } else {
+      buttons[index + (event.key === 'ArrowUp' ? -1 : 1)]?.focus();
+    }
+  };
 
   // 标题模式下的会话元信息搜索（chat_v2_search_sessions，命中标题/描述/标签），
   // 补充纯前端的标题子串过滤
@@ -487,24 +549,9 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- sessionIdsKey 已稳定追踪 sessions 变化
   }, [sessionIdsKey]);
 
-  // 搜索模式同步
-  useEffect(() => {
-    if (searchMode === 'content') {
-      contentSearch.search(searchQuery);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- contentSearch.search 是稳定引用
-  }, [searchQuery, searchMode]);
-
-  // 编辑状态
-  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
-  const [editingTitle, setEditingTitle] = useState('');
-  // 🚀 性能：镜像 editingTitle 到 ref，让 handleSaveEdit 不依赖 editingTitle，
-  // 保持回调稳定（否则重命名时每键都会使全部卡片的 memo 失效）
-  const editingTitleRef = useRef('');
-
-  const handleEditTitleChange = useCallback((value: string) => {
-    editingTitleRef.current = value;
-    setEditingTitle(value);
+  const [edit, setEdit] = useState<SessionEdit>();
+  const handleEditTitleChange = useCallback((title: string) => {
+    setEdit((current) => current && { ...current, title, status: 'editing' });
   }, []);
 
   // 分组模式状态
@@ -515,8 +562,15 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
   // 分组折叠状态（key = groupId 或 '__ungrouped__'）
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
 
-  const toggleGroupCollapse = useCallback((groupId: string) => {
-    setCollapsedGroups((prev) => {
+  // 搜索临时展开命中分组，清空后恢复用户原来的折叠选择。
+  const [searchCollapsed, setSearchCollapsed] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    setSearchCollapsed((prev) => prev.size ? new Set() : prev);
+  }, [query]);
+  const visibleCollapsed = query ? searchCollapsed : collapsedGroups;
+  const toggleGroupCollapse = (groupId: string) => {
+    const update = query ? setSearchCollapsed : setCollapsedGroups;
+    update((prev) => {
       const next = new Set(prev);
       if (next.has(groupId)) {
         next.delete(groupId);
@@ -525,7 +579,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
       }
       return next;
     });
-  }, []);
+  };
 
   // 时间分组标签
   const timeGroupLabels: Record<TimeGroup, string> = useMemo(() => ({
@@ -543,9 +597,9 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
     // 标题搜索（仅标题模式）：
     // 前端标题子串过滤即时响应，chat_v2_search_sessions 的结果（命中描述/标签）异步补充
     if (searchMode === 'title' && searchQuery.trim()) {
-      const query = searchQuery.toLowerCase();
+      const term = searchQuery.trim().toLowerCase();
       const titleMatched = filtered.filter((s) =>
-        (s.title || '').toLowerCase().includes(query)
+        (s.title || '').toLowerCase().includes(term)
       );
 
       const seenIds = new Set(titleMatched.map((s) => s.id));
@@ -629,100 +683,140 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
   // 计算过滤后的数量
   const filteredCount = filteredSessions.length;
 
-  // 开始编辑
   const handleStartEdit = useCallback((session: SessionItem) => {
-    const initialTitle = getSessionTitleText(session.title, '');
-    setEditingSessionId(session.id);
-    editingTitleRef.current = initialTitle;
-    setEditingTitle(initialTitle);
+    setEdit({ id: session.id, title: getSessionTitleText(session.title, ''), status: 'editing' });
   }, []);
+  const handleCancelEdit = useCallback(() => setEdit(undefined), []);
+  const handleSaveEdit = useCallback(async (draft: SessionEdit) => {
+    const title = draft.title.trim();
+    if (!title || !onRenameSession || draft.status === 'saving') return;
+    const pending: SessionEdit = { ...draft, status: 'saving' };
+    setEdit(pending);
+    let saved = false;
+    try {
+      saved = (await onRenameSession(draft.id, title)) !== false;
+    } catch (error) {
+      console.error('[SessionBrowser] Rename failed', error);
+    }
+    // 切换到另一条会话编辑后，前一次保存不得关闭新编辑框。
+    setEdit((current) => {
+      if (current !== pending) return current;
+      return saved ? undefined : { ...draft, status: 'error' };
+    });
+  }, [onRenameSession]);
 
-  // 保存编辑（读 ref 而非 state，保持回调稳定）
-  const handleSaveEdit = useCallback(
-    (sessionId: string) => {
-      const trimmedTitle = editingTitleRef.current.trim();
-      if (trimmedTitle && onRenameSession) {
-        onRenameSession(sessionId, trimmedTitle);
-      }
-      setEditingSessionId(null);
-      editingTitleRef.current = '';
-      setEditingTitle('');
-    },
-    [onRenameSession]
+  const renderCard = (session: SessionItem) => (
+    <SessionCard
+      key={session.id}
+      session={session}
+      edit={edit?.id === session.id ? edit : undefined}
+      tags={sessionTags.tagsBySession.get(session.id)}
+      onSelect={onSelectSession}
+      onDelete={onDeleteSession}
+      onStartEdit={onRenameSession ? handleStartEdit : undefined}
+      onSaveEdit={handleSaveEdit}
+      onCancelEdit={handleCancelEdit}
+      onEditTitleChange={handleEditTitleChange}
+      onAddTag={sessionTags.addTag}
+      onRemoveTag={sessionTags.removeTag}
+    />
   );
 
-  // 取消编辑
-  const handleCancelEdit = useCallback(() => {
-    setEditingSessionId(null);
-    editingTitleRef.current = '';
-    setEditingTitle('');
-  }, []);
+  const placeholder = contentMode ? t('search.contentPlaceholder') : t('page.searchPlaceholder');
+  const searchField = (
+    <div className={embeddedMode ? 'relative flex-1 min-w-0' : 'relative w-48 md:w-56'}>
+      <MagnifyingGlass size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+      <Input
+        ref={searchInput}
+        type="search"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        placeholder={embeddedMode ? t('common:search') : placeholder}
+        aria-label={placeholder}
+        enterKeyHint="search"
+        className="w-full h-9 pl-9 pr-11 [&::-webkit-search-cancel-button]:appearance-none [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-base"
+      />
+      {searchQuery && (
+        <DsButton variant="nav" type="button" onClick={clearSearch} aria-label={t('page.clearSearch')}
+          className="absolute inset-y-0 right-0 !w-11 !p-0 !min-h-0 !rounded-md flex items-center !justify-center text-muted-foreground hover:text-foreground">
+          <X size={16} />
+        </DsButton>
+      )}
+    </div>
+  );
+  const groupModes = browsing && (
+    <div className="flex items-center h-9 [@media(pointer:coarse)]:h-12 rounded-lg bg-muted/50 p-0.5">
+      {([
+        ['time', CalendarBlank, t('browser.groupByTime'), t('browser.time')],
+        ['group', Stack, t('browser.groupByGroup'), t('page.groups')],
+        ['workspace', Folder, t('browser.groupByWorkspace'), t('workspace.title')],
+      ] as const).map(([mode, Icon, label, shortLabel]) => (
+        <DsButton
+          key={mode}
+          variant="nav"
+          onClick={() => setGroupMode(mode)}
+          aria-pressed={groupMode === mode}
+          aria-label={label}
+          title={label}
+          className={cn(
+            '!w-auto flex-1 sm:flex-initial !min-h-0 h-full !justify-center !gap-1.5 !px-1.5 sm:!px-2.5 !rounded-md text-xs font-medium',
+            groupMode === mode ? '!bg-background shadow-sm !text-foreground' : 'text-muted-foreground',
+          )}
+        >
+          <Icon size={14} />
+          <span className="truncate">{embeddedMode ? shortLabel : label}</span>
+        </DsButton>
+      ))}
+    </div>
+  );
+  const searchModes = (
+    <div className="shrink-0 flex items-center h-9 [@media(pointer:coarse)]:h-12 rounded-lg bg-muted/50 p-0.5">
+      {(['title', 'content'] as const).map((mode) => (
+        <DsButton variant="nav"
+          key={mode}
+          type="button"
+          aria-pressed={searchMode === mode}
+          onClick={() => setSearchMode(mode)}
+          className={cn(
+            'flex !w-auto !min-h-0 items-center !justify-center !px-2 h-full !rounded-md text-xs font-medium transition-colors [@media(pointer:coarse)]:min-w-[var(--touch-target-size)]',
+            searchMode === mode ? '!bg-background shadow-sm !text-foreground' : 'text-muted-foreground hover:text-foreground',
+          )}
+        >
+          {mode === 'content' ? t('search.contentMode') : t('search.titleMode')}
+        </DsButton>
+      ))}
+    </div>
+  );
 
   return (
-    <div className={cn('flex flex-col h-full bg-background/50', className)}>
+    <div onKeyDown={handleHistoryKeys} className={cn('flex flex-col h-full bg-background/50', className)}>
       {/* 顶部工具栏 - 简洁风格，响应式布局（嵌入模式下不显示） */}
       {!embeddedMode && (
         <div className="flex-shrink-0 border-b border-border/40 bg-background/95 backdrop-blur-sm px-3 sm:px-6 sticky top-0 z-20">
           {/* 主行：标题、操作按钮 */}
-          <div className="flex items-center h-12 sm:h-14 gap-2 sm:gap-4">
+          <div className="flex flex-wrap items-center min-h-14 py-2 gap-2 sm:gap-3">
             {/* 标题 */}
-            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <h1 className="text-sm sm:text-base font-medium text-foreground whitespace-nowrap">
                 {t('browser.title')}
               </h1>
-              <span className="text-xs px-1.5 py-0.5 rounded-md bg-muted/50 text-muted-foreground shrink-0">
+              {browsing && <span className="text-xs px-1.5 py-0.5 rounded-md bg-muted/50 text-muted-foreground shrink-0">
                 {filteredCount}
-              </span>
+              </span>}
             </div>
 
-            {/* 分组模式滑块切换 */}
-            {(
-              <div className="relative flex items-center h-8 [@media(pointer:coarse)]:h-11 rounded-lg bg-muted/50 p-0.5">
-                <button
-                  onClick={() => setGroupMode('time')}
-                  className={cn(
-                    'relative z-10 flex items-center gap-1.5 px-3 h-full rounded-md text-xs font-medium transition-colors',
-                    groupMode === 'time' ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground/70'
-                  )}
-                  title={t('browser.groupByTime')}
-                >
-                  <CalendarBlank size={14} />
-                  <span className="hidden sm:inline">{t('browser.groupByTime')}</span>
-                </button>
-                <button
-                  onClick={() => setGroupMode('group')}
-                  className={cn(
-                    'relative z-10 flex items-center gap-1.5 px-3 h-full rounded-md text-xs font-medium transition-colors',
-                    groupMode === 'group' ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground/70'
-                  )}
-                  title={t('browser.groupByGroup')}
-                >
-                  <Stack size={14} />
-                  <span className="hidden sm:inline">{t('browser.groupByGroup')}</span>
-                </button>
-                <button
-                  onClick={() => setGroupMode('workspace')}
-                  className={cn(
-                    'relative z-10 flex items-center gap-1.5 px-3 h-full rounded-md text-xs font-medium transition-colors',
-                    groupMode === 'workspace' ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground/70'
-                  )}
-                  title={t('browser.groupByWorkspace')}
-                >
-                  <Folder size={14} />
-                  <span className="hidden sm:inline">{t('browser.groupByWorkspace')}</span>
-                </button>
-              </div>
-            )}
+            {groupModes}
 
             <div className="flex-1 min-w-0" />
 
             {/* 标签过滤按钮 */}
-            {sessionTags.allTags.length > 0 && (
+            {browsing && sessionTags.allTags.length > 0 && (
               <DsButton
                 variant={showTagFilter || sessionTags.selectedFilterTags.size > 0 ? 'default' : 'ghost'}
                 size="sm"
                 onClick={() => setShowTagFilter(!showTagFilter)}
-                className={cn('shrink-0 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11', sessionTags.selectedFilterTags.size > 0 && 'text-primary')}
+                aria-label={t('tags.filterTitle')}
+                className={cn('shrink-0 min-w-[var(--touch-target-size)]', sessionTags.selectedFilterTags.size > 0 && 'text-primary')}
               >
                 <Tag size={14} />
                 {sessionTags.selectedFilterTags.size > 0 && (
@@ -732,42 +826,9 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
             )}
 
             {/* 桌面端搜索框 + 模式切换 */}
-            <div className="hidden sm:flex items-center gap-1">
-              <div className="relative flex items-center h-8 [@media(pointer:coarse)]:h-11 rounded-lg bg-muted/50 p-0.5">
-                <button
-                  onClick={() => setSearchMode('title')}
-                  className={cn(
-                    'relative z-10 flex items-center gap-1 px-2 h-full rounded-md text-2xs font-medium transition-colors',
-                    searchMode === 'title' ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground/70'
-                  )}
-                  title={t('search.titleMode')}
-                >
-                  <MagnifyingGlass size={12} />
-                  <span>{t('search.titleMode')}</span>
-                </button>
-                <button
-                  onClick={() => setSearchMode('content')}
-                  className={cn(
-                    'relative z-10 flex items-center gap-1 px-2 h-full rounded-md text-2xs font-medium transition-colors',
-                    searchMode === 'content' ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground/70'
-                  )}
-                  title={t('search.contentMode')}
-                >
-                  <FileText size={12} />
-                  <span>{t('search.contentMode')}</span>
-                </button>
-              </div>
-              <div className="relative w-48 md:w-56">
-                <MagnifyingGlass size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
-                <Input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={searchMode === 'content' ? t('search.contentPlaceholder') : t('page.searchPlaceholder')}
-                  // 📱 16px 输入契约：coarse 指针下防 iOS 聚焦自动放大 + 44px 触控高度
-                  className="w-full h-9 pl-9 pr-3 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
-                />
-              </div>
+            <div className="hidden sm:flex items-center gap-1.5">
+              {searchModes}
+              {searchField}
             </div>
 
             {/* 导入迁移快照 */}
@@ -795,33 +856,10 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
       {embeddedMode && (
         <div className="flex-shrink-0 border-b border-border/35 px-3 py-2 flex flex-col gap-1.5 sm:flex-row sm:items-center">
           <div className="flex items-center gap-1.5 flex-1 min-w-0">
-            <div className="relative flex-1 min-w-0">
-              <MagnifyingGlass size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
-              <Input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={searchMode === 'content' ? t('search.contentPlaceholder') : t('page.searchPlaceholder')}
-                // 16px 输入契约：coarse 指针下防 iOS 聚焦自动放大；44px 触控高度
-                className="w-full h-9 pl-9 pr-3 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
-              />
-            </div>
-            {/* 标题/内容搜索模式切换（补齐移动端与桌面的功能对等） */}
-            <button
-              type="button"
-              onClick={() => setSearchMode(searchMode === 'title' ? 'content' : 'title')}
-              className={cn(
-                'shrink-0 h-9 min-w-9 px-2.5 rounded-md text-2xs font-medium transition-colors inline-flex items-center justify-center [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11',
-                searchMode === 'content' ? 'bg-primary/10 text-primary' : 'bg-muted/30 text-muted-foreground'
-              )}
-              title={searchMode === 'content' ? t('search.contentMode') : t('search.titleMode')}
-              aria-label={searchMode === 'content' ? t('search.contentMode') : t('search.titleMode')}
-              aria-pressed={searchMode === 'content'}
-            >
-              {searchMode === 'content' ? <FileText size={16} /> : <MagnifyingGlass size={16} />}
-            </button>
+            {searchField}
+            {searchModes}
             {/* 标签过滤入口（补齐移动端与桌面的功能对等） */}
-            {sessionTags.allTags.length > 0 && (
+            {browsing && sessionTags.allTags.length > 0 && (
               <DsButton
                 variant={showTagFilter || sessionTags.selectedFilterTags.size > 0 ? 'default' : 'ghost'}
                 size="sm"
@@ -837,56 +875,12 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
               </DsButton>
             )}
           </div>
-          {/* 分组滑块：窄屏整行等宽，sm+ 并入单行 */}
-          <div className="relative flex items-stretch h-9 [@media(pointer:coarse)]:h-11 sm:shrink-0 rounded-lg bg-muted/50 p-0.5">
-            <button
-              type="button"
-              onClick={() => setGroupMode('time')}
-              className={cn(
-                'relative z-10 flex flex-1 sm:flex-initial sm:px-2.5 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors min-w-0',
-                groupMode === 'time' ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground'
-              )}
-              title={t('browser.groupByTime')}
-              aria-label={t('browser.groupByTime')}
-              aria-pressed={groupMode === 'time'}
-            >
-              <CalendarBlank size={14} className="shrink-0" />
-              <span className="truncate">{t('browser.groupByTime')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setGroupMode('group')}
-              className={cn(
-                'relative z-10 flex flex-1 sm:flex-initial sm:px-2.5 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors min-w-0',
-                groupMode === 'group' ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground'
-              )}
-              title={t('browser.groupByGroup')}
-              aria-label={t('browser.groupByGroup')}
-              aria-pressed={groupMode === 'group'}
-            >
-              <Stack size={14} className="shrink-0" />
-              <span className="truncate">{t('browser.groupByGroup')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setGroupMode('workspace')}
-              className={cn(
-                'relative z-10 flex flex-1 sm:flex-initial sm:px-2.5 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors min-w-0',
-                groupMode === 'workspace' ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground'
-              )}
-              title={t('browser.groupByWorkspace')}
-              aria-label={t('browser.groupByWorkspace')}
-              aria-pressed={groupMode === 'workspace'}
-            >
-              <Folder size={14} className="shrink-0" />
-              <span className="truncate">{t('browser.groupByWorkspace')}</span>
-            </button>
-          </div>
+          {groupModes}
         </div>
       )}
 
       {/* 标签过滤面板 */}
-      {showTagFilter && sessionTags.allTags.length > 0 && (
+      {browsing && showTagFilter && sessionTags.allTags.length > 0 && (
         <div className="flex-shrink-0 border-b border-border/40 px-3 sm:px-6 py-3">
           <TagFilterPanel
             allTags={sessionTags.allTags}
@@ -900,12 +894,22 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
       {/* 内容区域 */}
       <CustomScrollArea className="min-h-0 flex-1" viewportClassName={cn("p-3 sm:p-6", embeddedMode && "pb-20")}>
         {/* 内容搜索结果 */}
-        {searchMode === 'content' && searchQuery.trim().length >= 2 ? (
+        {sessionSearch.error && (
+          <div role="alert" className="flex items-center justify-center gap-2 py-2 text-sm text-muted-foreground">
+            {t('search.metadataSearchFailed')}
+            <DsButton variant="ghost" size="sm" onClick={sessionSearch.retry}>
+              {t('error.retry')}
+            </DsButton>
+          </div>
+        )}
+        {!browsing ? (
           <SearchResultList
+            key={query}
+            sessions={sessions}
             results={contentSearch.results}
             loading={contentSearch.loading}
             error={contentSearch.error}
-            query={searchQuery}
+            query={query}
             onRetry={contentSearch.retry}
             onSelectResult={onSelectSession}
           />
@@ -916,7 +920,12 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
               <SessionCardSkeleton key={i} />
             ))}
           </div>
-        ) : filteredCount === 0 ? (
+        ) : filteredCount === 0 && sessionSearch.loading ? (
+          <div role="status" className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
+            <CircleNotch size={18} className="animate-spin" />
+            {t('search.searching')}
+          </div>
+        ) : filteredCount === 0 && sessionSearch.error ? null : filteredCount === 0 ? (
           // 空状态 - 简洁风格简洁设计（搜索或标签过滤导致的空结果不应提示"暂无会话"）
           (() => {
             const hasActiveFilter = Boolean(searchQuery.trim()) || sessionTags.selectedFilterTags.size > 0;
@@ -934,7 +943,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
                     : t('page.selectOrCreate')}
                 </span>
                 {!hasActiveFilter && (
-                  <DsButton variant="ghost" size="sm" onClick={onCreateSession} className="text-primary hover:underline [@media(pointer:coarse)]:!min-h-11">
+                  <DsButton variant="ghost" size="sm" onClick={onCreateSession} className="text-primary hover:underline">
                     {t('page.createFirst')}
                   </DsButton>
                 )}
@@ -953,7 +962,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
                   <div key={timeGroup}>
                     {/* 分组标题 - 极简风格 */}
                     <div className="mb-4 flex items-center gap-2 group/header">
-                      <span className="text-sm font-medium text-muted-foreground/80 group-hover/header:text-foreground transition-colors">
+                      <span className="min-w-0 truncate text-sm font-medium text-muted-foreground group-hover/header:text-foreground transition-colors">
                         {timeGroupLabels[timeGroup]}
                       </span>
                       <span className="text-xs font-mono tabular-nums px-1.5 py-0.5 rounded bg-muted/50 text-muted-foreground/60">
@@ -964,23 +973,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
 
                     {/* 会话卡片网格 */}
                     <div className={sessionGridClass(embeddedMode)}>
-                      {timeSessions.map((session) => (
-                        <SessionCard
-                          key={session.id}
-                          session={session}
-                          isEditing={editingSessionId === session.id}
-                          editingTitle={editingSessionId === session.id ? editingTitle : ''}
-                          tags={sessionTags.tagsBySession.get(session.id)}
-                          onSelect={onSelectSession}
-                          onDelete={onDeleteSession}
-                          onStartEdit={onRenameSession ? handleStartEdit : undefined}
-                          onSaveEdit={handleSaveEdit}
-                          onCancelEdit={handleCancelEdit}
-                          onEditTitleChange={handleEditTitleChange}
-                          onAddTag={sessionTags.addTag}
-                          onRemoveTag={sessionTags.removeTag}
-                        />
-                      ))}
+                      {timeSessions.map(renderCard)}
                     </div>
                   </div>
                 );
@@ -1001,7 +994,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
                 <section key={workspaceKey}>
                   <div className="mb-4 flex flex-wrap items-center gap-2 group/header">
                     <Folder size={16} className="text-muted-foreground/60 group-hover/header:text-foreground transition-colors" />
-                    <span className="text-sm font-medium text-muted-foreground/80 group-hover/header:text-foreground transition-colors">
+                    <span className="min-w-0 truncate text-sm font-medium text-muted-foreground group-hover/header:text-foreground transition-colors">
                       {workspaceKey === 'default' ? t('browser.defaultWorkspace') : workspaceKey}
                     </span>
                     <span className="text-xs font-mono tabular-nums px-1.5 py-0.5 rounded bg-muted/50 text-muted-foreground/60">
@@ -1017,23 +1010,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
                     <div className="h-px min-w-8 flex-1 bg-border/35 group-hover/header:bg-border/60 transition-colors" />
                   </div>
                   <div className={sessionGridClass(embeddedMode)}>
-                    {workspaceSessions.map((session) => (
-                      <SessionCard
-                        key={session.id}
-                        session={session}
-                        isEditing={editingSessionId === session.id}
-                        editingTitle={editingSessionId === session.id ? editingTitle : ''}
-                        tags={sessionTags.tagsBySession.get(session.id)}
-                        onSelect={onSelectSession}
-                        onDelete={onDeleteSession}
-                        onStartEdit={onRenameSession ? handleStartEdit : undefined}
-                        onSaveEdit={handleSaveEdit}
-                        onCancelEdit={handleCancelEdit}
-                        onEditTitleChange={handleEditTitleChange}
-                        onAddTag={sessionTags.addTag}
-                        onRemoveTag={sessionTags.removeTag}
-                      />
-                    ))}
+                    {workspaceSessions.map(renderCard)}
                   </div>
                 </section>
               );
@@ -1050,12 +1027,12 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
               const isEmoji = displayIcon && !/^[a-zA-Z]/.test(displayIcon);
               const groupColor = sessionGroup.color;
 
-              const isCollapsed = collapsedGroups.has(sessionGroup.id);
+              const isCollapsed = visibleCollapsed.has(sessionGroup.id);
 
               return (
                 <div key={sessionGroup.id}>
-                  <div
-                    className="mb-4 flex items-center gap-2 [@media(pointer:coarse)]:min-h-11 group/header cursor-pointer select-none"
+                  <DsButton variant="nav" type="button" aria-expanded={!isCollapsed}
+                    className="mb-2 w-full !px-0 !rounded-md flex items-center gap-2 group/header cursor-pointer select-none"
                     onClick={() => toggleGroupCollapse(sessionGroup.id)}
                   >
                     <CaretDown size={14} className={cn(
@@ -1067,34 +1044,18 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
                     ) : (
                       <Folder size={16} className="text-muted-foreground/60 group-hover/header:text-foreground transition-colors" style={groupColor ? { color: groupColor } : undefined} />
                     )}
-                    <span className="text-sm font-medium text-muted-foreground/80 group-hover/header:text-foreground transition-colors">
+                    <span className="min-w-0 truncate text-sm font-medium text-muted-foreground group-hover/header:text-foreground transition-colors">
                       {sessionGroup.name}
                     </span>
                     <span className="text-xs font-mono tabular-nums px-1.5 py-0.5 rounded bg-muted/50 text-muted-foreground/60">
                       {groupSessions.length}
                     </span>
                     <div className="flex-1 h-px bg-border/35 group-hover/header:bg-border/60 transition-colors" />
-                  </div>
+                  </DsButton>
 
                   {!isCollapsed && (
                     <div className={sessionGridClass(embeddedMode)}>
-                      {groupSessions.map((session) => (
-                        <SessionCard
-                          key={session.id}
-                          session={session}
-                          isEditing={editingSessionId === session.id}
-                          editingTitle={editingSessionId === session.id ? editingTitle : ''}
-                          tags={sessionTags.tagsBySession.get(session.id)}
-                          onSelect={onSelectSession}
-                          onDelete={onDeleteSession}
-                          onStartEdit={onRenameSession ? handleStartEdit : undefined}
-                          onSaveEdit={handleSaveEdit}
-                          onCancelEdit={handleCancelEdit}
-                          onEditTitleChange={handleEditTitleChange}
-                          onAddTag={sessionTags.addTag}
-                          onRemoveTag={sessionTags.removeTag}
-                        />
-                      ))}
+                      {groupSessions.map(renderCard)}
                     </div>
                   )}
                 </div>
@@ -1103,11 +1064,11 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
 
             {/* 未分组会话 */}
             {sessionGroupedByGroup.ungrouped.length > 0 && (() => {
-              const isUngroupedCollapsed = collapsedGroups.has('__ungrouped__');
+              const isUngroupedCollapsed = visibleCollapsed.has('__ungrouped__');
               return (
                 <div>
-                  <div
-                    className="mb-4 flex items-center gap-2 [@media(pointer:coarse)]:min-h-11 group/header cursor-pointer select-none"
+                  <DsButton variant="nav" type="button" aria-expanded={!isUngroupedCollapsed}
+                    className="mb-2 w-full !px-0 !rounded-md flex items-center gap-2 group/header cursor-pointer select-none"
                     onClick={() => toggleGroupCollapse('__ungrouped__')}
                   >
                     <CaretDown className={cn(
@@ -1115,34 +1076,18 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
                       isUngroupedCollapsed && '-rotate-90'
                     )} />
                     <Folder size={16} className="text-muted-foreground/60 group-hover/header:text-foreground transition-colors" />
-                    <span className="text-sm font-medium text-muted-foreground/80 group-hover/header:text-foreground transition-colors">
+                    <span className="min-w-0 truncate text-sm font-medium text-muted-foreground group-hover/header:text-foreground transition-colors">
                       {t('browser.ungrouped')}
                     </span>
                     <span className="text-xs font-mono tabular-nums px-1.5 py-0.5 rounded bg-muted/50 text-muted-foreground/60">
                       {sessionGroupedByGroup.ungrouped.length}
                     </span>
                     <div className="flex-1 h-px bg-border/35 group-hover/header:bg-border/60 transition-colors" />
-                  </div>
+                  </DsButton>
 
                   {!isUngroupedCollapsed && (
                     <div className={sessionGridClass(embeddedMode)}>
-                      {sessionGroupedByGroup.ungrouped.map((session) => (
-                        <SessionCard
-                          key={session.id}
-                          session={session}
-                          isEditing={editingSessionId === session.id}
-                          editingTitle={editingSessionId === session.id ? editingTitle : ''}
-                          tags={sessionTags.tagsBySession.get(session.id)}
-                          onSelect={onSelectSession}
-                          onDelete={onDeleteSession}
-                          onStartEdit={onRenameSession ? handleStartEdit : undefined}
-                          onSaveEdit={handleSaveEdit}
-                          onCancelEdit={handleCancelEdit}
-                          onEditTitleChange={handleEditTitleChange}
-                          onAddTag={sessionTags.addTag}
-                          onRemoveTag={sessionTags.removeTag}
-                        />
-                      ))}
+                      {sessionGroupedByGroup.ungrouped.map(renderCard)}
                     </div>
                   )}
                 </div>

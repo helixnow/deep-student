@@ -1762,6 +1762,8 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     if (typeof document === 'undefined') return false;
     const active = document.activeElement;
     if (!active || active === document.body) return false;
+    // 方向键/Home/End 切换标签后，键盘仍归标签条。鼠标点击的激活路径保留编辑器自动聚焦。
+    if (active.matches('[data-notes-tabstrip] [role="tab"]:focus-visible')) return true;
     const host = contentHostRef.current;
     if (host) return active !== host && host.contains(active);
     const shell = active.closest?.('.notes-crepe-shell') as HTMLElement | null;
@@ -1817,7 +1819,8 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     const titleTakesFocus = !readOnlyRef.current && !fullContentRef.current.trim();
     if (api && !isSmallScreen && focusOnActiveRef.current && isActiveRef.current && !titleTakesFocus) {
       window.requestAnimationFrame(() => {
-        if (!isFocusAlreadyInsideHost()) api.focus();
+        if (api === editorApiRef.current && isActiveRef.current && focusOnActiveRef.current
+          && !isFocusAlreadyInsideHost()) api.focus();
       });
     }
   }, [isFocusAlreadyInsideHost, isSmallScreen]);
@@ -1827,7 +1830,8 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     const editor = editorApiRef.current;
     if (editor) {
       window.requestAnimationFrame(() => {
-        if (!isFocusAlreadyInsideHost()) editor.focus();
+        if (editor === editorApiRef.current && isActiveRef.current && focusOnActiveRef.current
+          && !isFocusAlreadyInsideHost()) editor.focus();
       });
     }
   }, [focusOnActive, isActive, node.id, isFocusAlreadyInsideHost, isSmallScreen]);
@@ -1982,10 +1986,9 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       if (!editor?.flushPendingSave) {
         throw new Error('[NoteContentView] editor flush capability unavailable');
       }
+      // The title handler may still be queued after this body handler.
+      // Check the combined dirty state only after all handlers have run.
       await editor.flushPendingSave();
-      if (isContentDirty('note', noteKey)) {
-        throw new Error('[NoteContentView] note still dirty after flush');
-      }
     });
   }, [node.id]);
 

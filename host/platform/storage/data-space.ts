@@ -169,32 +169,36 @@ export class DataSpaceManager extends DataSpace {
     return removed;
   }
   clearSlotForRestore(target: SlotName): string | null {
-    if (!isTestSlot(target) && target === this.activeSlot()) throw new Error(`拒绝清空活跃插槽 ${target}：恢复必须写入非活跃插槽`);
+    if (!isTestSlot(target)) {
+      const state = this.readState();
+      if (target === (state.active === 'slotB' ? 'slotB' : 'slotA')) throw new Error(`拒绝清空活跃插槽 ${target}：恢复必须写入非活跃插槽`);
+      if (state.pending === target || state.restore_cutover_pending) {
+        throw new Error('已有待激活的恢复或数据槽切换，请先重启应用，当前恢复点已保留');
+      }
+    }
     const dir = this.slotDir(target);
     if (!dirHasData(dir)) { fs.mkdirSync(dir, { recursive: true }); return null; }
     const trash = path.join(this.slotsDir, `${target}.trash-${timestampCompact()}-${randomUUID()}`);
-    let renamed = false;
-    try { renameSyncWithRetry(dir, trash); renamed = true; }
-    catch (error) { storageLog(LOG_TARGET, 'warn', `[DataSpace] 移动插槽 ${target} 残留数据到 trash 失败（回退为逐条删除）: ${errorText(error)}`); }
-    if (renamed) { fs.mkdirSync(dir, { recursive: true }); return trash; }
-    const errors: string[] = [];
-    for (const name of fs.readdirSync(dir)) {
-      const file = path.join(dir, name); try { removePath(file); } catch (error) { errors.push(`${JSON.stringify(file)}: ${errorText(error)}`); }
-    }
-    if (errors.length) throw new Error(`清空插槽 ${target} 失败（${errors.length} 个条目无法删除，禁止在脏插槽上恢复）: ${errors.join('; ')}`);
-    return null;
+    // A locked or busy slot can hold the last recoverable copy. Never empty it piecemeal.
+    try { renameSyncWithRetry(dir, trash); }
+    catch (error) { throw new Error(`无法保留旧数据槽 ${target}，已中止恢复: ${errorText(error)}`); }
+    fs.mkdirSync(dir, { recursive: true });
+    return trash;
   }
   markPendingSwitch(target: SlotName): void {
     const dir = this.slotDir(target);
     if (!isDirectory(dir)) throw new Error(`目标插槽目录不存在: ${dir}，无法切换`);
     if (!dirHasData(dir)) throw new Error(`目标插槽 ${target} 目录为空，没有可用数据，无法切换`);
-    const state = this.readState(); state.pending = target; this.writeState(state);
+    const state = this.readState();
+    if (state.restore_cutover_pending) throw new Error('已有待激活的恢复，请先重启应用');
+    state.pending = target; this.writeState(state);
   }
   markRestoreCutoverPending(target: SlotName, backupId: string): void {
     if (!dirHasData(this.slotDir(target))) throw new Error(`恢复目标插槽 ${target} 不存在或为空`);
     if (!rustTrim(backupId)) throw new Error('恢复维护租约缺少 backup_id');
     const state = this.readState(), lease = state.restore_cutover_pending;
     if (lease && (lease.target_slot !== target || lease.backup_id !== backupId)) throw new Error(`已有恢复维护租约: backup=${lease.backup_id}, target=${lease.target_slot}`);
+    if (lease) return;
     state.pending = target; state.restore_cutover_pending = { target_slot: target, backup_id: backupId, created_at: utcNow(), activation_committed: false }; this.writeState(state);
   }
   restoreCutoverPending(): RestoreCutoverLease | null { return this.readState().restore_cutover_pending ?? null; }

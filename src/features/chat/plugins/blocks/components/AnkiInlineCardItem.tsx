@@ -242,9 +242,9 @@ export const InlineCardItem: React.FC<InlineCardItemProps> = ({
 
   if (isEditing) {
     return (
-      <div className="border rounded-lg bg-card overflow-hidden ui-drop-in">
+      <div className="overflow-hidden ui-drop-in">
         {/* 编辑头部 */}
-        <div className="flex items-center justify-between px-3 py-2 bg-accent/30 border-b">
+        <div className="flex items-center justify-between px-1 py-1">
           <span className="flex min-w-0 items-center gap-2 text-xs font-medium text-muted-foreground">
             #{index + 1}
             {qaFlags.length > 0 && <AnkiQaFlagBadge flags={qaFlags} cardIndex={index} />}
@@ -264,7 +264,7 @@ export const InlineCardItem: React.FC<InlineCardItemProps> = ({
           </div>
         </div>
         {/* 编辑内容 */}
-        <div className="p-3 space-y-3">
+        <div className="px-1 pb-2 space-y-3">
           {editFieldOrder.map((field, idx) => (
             <div key={field}>
               <label className="text-xs font-medium text-muted-foreground mb-1 block">
@@ -435,10 +435,10 @@ export const InlineCardItem: React.FC<InlineCardItemProps> = ({
   return (
     <div
       className={[
-        'group border rounded-lg bg-card transition-all duration-150',
+        'group rounded-md transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring',
         disabled
           ? 'opacity-70 cursor-not-allowed'
-          : 'cursor-pointer hover:bg-[var(--interactive-hover)] hover:border-accent-foreground/20',
+          : 'cursor-pointer hover:bg-[var(--interactive-hover)]',
       ]
         .filter(Boolean)
         .join(' ')}
@@ -457,9 +457,9 @@ export const InlineCardItem: React.FC<InlineCardItemProps> = ({
           <AnkiOcclusionCardPreview spec={occlusionSpec} cardIndex={index} />
         </div>
       )}
-      <div className="flex items-start gap-3 p-3">
+      <div className="flex items-start gap-2 px-1 py-3">
         {/* 序号 */}
-        <span className="flex-shrink-0 h-6 min-w-6 px-1 rounded-md bg-muted flex items-center justify-center text-xs font-medium text-muted-foreground tabular-nums mt-0.5">
+        <span className="flex-shrink-0 h-5 min-w-5 px-1 flex items-center justify-center text-xs font-medium text-muted-foreground tabular-nums mt-0.5">
           {index + 1}
         </span>
         {/* 内容（cloze 挖空高亮 + 行内公式 + 保留多行脚注换行） */}

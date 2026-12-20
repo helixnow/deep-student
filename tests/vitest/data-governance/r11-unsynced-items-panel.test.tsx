@@ -170,6 +170,14 @@ describe('UnsyncedItemsPanel 空态', () => {
 // ============================================================================
 
 describe('UnsyncedItemsPanel 多类目', () => {
+  it('identifies the workspace database separately from ordinary assets', async () => {
+    mockInvoke.mockResolvedValue(makeReport([{
+      kind: 'downloadPending', scope: 'workspace', key: 'ws_physics', detail: '工作区数据库未下载',
+    }]));
+    render(<UnsyncedItemsPanel />);
+    expect(await screen.findByText('sync:unsynced.scopeWorkspace')).toBeInTheDocument();
+    expect(screen.queryByText('sync:unsynced.scopeAsset')).not.toBeInTheDocument();
+  });
   it('五类条目分组展示，每组带人话原因与可执行建议', async () => {
     mockInvoke.mockResolvedValue(makeReport(MULTI_CATEGORY_ITEMS));
     render(<UnsyncedItemsPanel />);
@@ -306,6 +314,7 @@ describe('unsynced.* locale 契约', () => {
         'counterpart',
         'scopeBlob',
         'scopeAsset',
+        'scopeWorkspace',
       ]) {
         expect(String(unsynced[key]).length, `unsynced.${key}`).toBeGreaterThan(0);
       }

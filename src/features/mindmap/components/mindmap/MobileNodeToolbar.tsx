@@ -2,7 +2,7 @@
  * 触屏选中节点时的画布底部内联工具条。
  *
  * 替代触屏路径上依赖 CanvasContextMenu Portal 的节点操作：
- * - 主行：加子节点 / 加同级 / 编辑 / 样式 / 删除 / 更多（按钮 ≥44px）
+ * - 主行：加同级 / 加子节点 / 编辑 / 样式 / 删除 / 更多（按钮 ≥44px）
  * - 「样式」「更多」在条上方展开内联面板（非 Portal，非模态）
  * - 注册 Android 返回键：先收起面板，再取消选中关闭工具条
  *
@@ -12,8 +12,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Plus,
-  PlusCircle,
+  ArrowBendDownRight,
+  ArrowDown,
   Pencil,
   Palette,
   Trash,
@@ -130,7 +130,8 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
   const toggleNodeFlashcard = useMindMapStore(s => s.toggleNodeFlashcard);
 
   const node = findNodeById(document.root, nodeId);
-  const isRoot = nodeId === document.root.id;
+  const viewRootId = useMindMapStore(s => s.viewRootId);
+  const isRoot = nodeId === document.root.id || nodeId === viewRootId;
   const hasChildren = !!node && node.children.length > 0;
   const isCollapsed = node?.collapsed ?? false;
   const exportingHandoutRef = useRef(false);
@@ -198,9 +199,10 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
     (id: string | null) => {
       if (!id) return;
       setFocusedNodeId(id);
-      requestAnimationFrame(() => setEditingNodeId(id));
+      storeApi.getState().setSelection([id]);
+      setEditingNodeId(id);
     },
-    [setFocusedNodeId, setEditingNodeId],
+    [setFocusedNodeId, setEditingNodeId, storeApi],
   );
 
   const handleAddChild = useCallback(() => {
@@ -431,7 +433,7 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
               <TextT size={18} />
             </DsButton>
           </div>
-          <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-[var(--mm-text-muted)] select-none">
+          <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-ui text-[var(--mm-text-muted)] select-none">
             <Palette size={16} className="flex-shrink-0" />
             <span>{t('contextMenu.textColor')}</span>
           </div>
@@ -440,7 +442,7 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
             activeColor={node.style?.textColor}
             onSelect={(color) => updateNode(nodeId, { style: { ...node.style, textColor: color } })}
           />
-          <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[13px] text-[var(--mm-text-muted)] select-none">
+          <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-ui text-[var(--mm-text-muted)] select-none">
             <Highlighter size={16} className="flex-shrink-0" />
             <span>{t('contextMenu.highlight')}</span>
           </div>
@@ -453,18 +455,24 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
       )}
 
       <div className="mm-mobile-toolbar-row">
-        <DsButton variant="ghost" className="mm-mobile-toolbar-btn" onClick={handleAddChild}>
-          <Plus size={18} />
-          <span>{t('actions.addChild')}</span>
+        <DsButton
+          variant="ghost"
+          className="mm-mobile-toolbar-btn"
+          aria-label={t('contextMenu.addSibling')}
+          disabled={isRoot}
+          onClick={handleAddSibling}
+        >
+          <ArrowDown size={18} />
+          <span>{t('touchEdit.sibling', { defaultValue: '同级' })}</span>
         </DsButton>
         <DsButton
           variant="ghost"
           className="mm-mobile-toolbar-btn"
-          disabled={isRoot}
-          onClick={handleAddSibling}
+          aria-label={t('actions.addChild')}
+          onClick={handleAddChild}
         >
-          <PlusCircle size={18} />
-          <span>{t('contextMenu.addSibling')}</span>
+          <ArrowBendDownRight size={18} />
+          <span>{t('touchEdit.child', { defaultValue: '子级' })}</span>
         </DsButton>
         <DsButton variant="ghost" className="mm-mobile-toolbar-btn" onClick={handleEdit}>
           <Pencil size={18} />
@@ -500,10 +508,11 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
           variant="ghost"
           className={cn('mm-mobile-toolbar-btn', panel === 'more' && 'is-active')}
           onClick={() => onPanelChange(panel === 'more' ? null : 'more')}
+          aria-label={t('node.moreActions')}
           aria-expanded={panel === 'more'}
         >
           <DotsThree size={18} />
-          <span>{t('node.moreActions')}</span>
+          <span>{t('touchEdit.more', { defaultValue: '更多' })}</span>
         </DsButton>
       </div>
     </div>

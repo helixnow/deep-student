@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { compressImagePath, imageExtensionForMime, processingStageFromString, processingStageAsString, compareProcessingStages, defaultProcessingProgress, hasRetriableFailure, ProcessingSlots, serializeProcessingProgress } from '../src/pdf-processing.ts';
+import { compressImagePath, imageExtensionForMime, processingStageFromString, processingStageAsString, compareProcessingStages, defaultProcessingProgress, hasRetriableFailure, ProcessingSlots, parseProcessingProgress, serializeProcessingProgress } from '../src/pdf-processing.ts';
 
 it('processing_progress percent is persisted with serde_json f32 spelling', () => {
   const at = (percent: number) => serializeProcessingProgress({ stage: 'indexing', percent, readyModes: ['text'], mediaType: 'audio' });
@@ -110,4 +110,14 @@ it('cancelled_compression_does_not_read_or_decode_the_file', async () => {
   }, 'this-image-must-not-be-read.png', controller.signal);
   expect(result).toBeNull();
   expect(read).toBe(false);
+});
+
+it('restores completed Android imports without accepting malformed percent objects', () => {
+  const old = '{"stage":"completed","totalPages":2,"percent":{"rawJSON":"100.0"},"readyModes":["text"],"mediaType":"pdf"}';
+  const progress = parseProcessingProgress(old);
+  expect(progress).toMatchObject({ stage: 'completed', percent: 100, readyModes: ['text'] });
+  expect(serializeProcessingProgress(progress)).toBe(old.replace('{"rawJSON":"100.0"}', '100.0'));
+  for (const bad of ['{"rawJSON":"100.0","x":1}', '{"rawJSON":"100.0 true"}', '{"rawJSON":100}']) {
+    expect(parseProcessingProgress(old.replace('{"rawJSON":"100.0"}', bad))).toEqual(defaultProcessingProgress());
+  }
 });

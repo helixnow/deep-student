@@ -191,19 +191,33 @@
 }
 
 .mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__main-row {
-  align-items: flex-end;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+}
+
+.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__right-controls {
+  grid-column: 3;
+  background: transparent;
+  border-left: none;
+}
+
+/* 面板独占一整行，固定的插入和键盘按钮不再挤占格式网格的宽度。 */
+.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__scroller {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  padding: 0 2px 4px;
+  border-bottom: 1px solid hsl(var(--border) / 60%);
 }
 
 .mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__scroller,
 .mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__insert-row {
   display: grid;
-
   grid-template-columns: repeat(auto-fit, minmax(min(100%, max(64px, 4.5rem)), 1fr));
   align-items: stretch;
   gap: 2px;
   max-height: min(300px, 42dvh, calc((100dvh - var(--mobile-toolbar-keyboard-offset)) * 0.55));
   overscroll-behavior-y: contain;
-  overflow-y: auto;
+  overflow: hidden auto;
   /* stylelint-disable-next-line property-no-vendor-prefix */
   -webkit-mask-image: none;
   mask-image: none;
@@ -214,8 +228,7 @@
 }
 
 .mobile-editor-toolbar[data-inserting='true'] .mobile-editor-toolbar__scroller {
-  visibility: hidden;
-  max-height: 44px;
+  display: none;
 }
 
 .mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__scroller .mobile-editor-toolbar__btn,
@@ -254,8 +267,21 @@
   color: hsl(var(--foreground));
 }
 
-.mobile-editor-toolbar__btn:hover {
-  background: var(--interactive-hover, hsl(var(--foreground) / 6%));
+.mobile-editor-toolbar:not([data-expanded='true']) .mobile-editor-toolbar__btn[data-destructive='true'] {
+  width: auto;
+  gap: 4px;
+  padding-inline: 9px;
+  font-size: var(--m-text-caption, var(--font-size-sm, 0.75rem));
+}
+
+.mobile-editor-toolbar .mobile-editor-toolbar__btn[data-destructive='true'] {
+  color: hsl(var(--destructive));
+}
+
+@media (hover: hover) {
+  .mobile-editor-toolbar__btn:enabled:hover {
+    background: var(--interactive-hover, hsl(var(--foreground) / 6%));
+  }
 }
 
 .mobile-editor-toolbar__btn:active,
@@ -264,8 +290,23 @@
   background: var(--interactive-selected, hsl(var(--foreground) / 12%));
 }
 
+.mobile-editor-toolbar .mobile-editor-toolbar__btn[data-active='true']:enabled {
+  background: hsl(var(--primary) / 14%);
+  box-shadow: inset 0 0 0 1px hsl(var(--primary) / 25%);
+  color: hsl(var(--foreground));
+}
+
+.mobile-editor-toolbar .mobile-editor-toolbar__btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.mobile-editor-toolbar[data-context='list']:not([data-expanded='true']) .mobile-editor-toolbar__scroller {
+  gap: 2px;
+}
+
 /* 触屏按压反馈：token 化时长/缓动的轻微缩放 */
-.mobile-editor-toolbar__btn:active {
+.mobile-editor-toolbar__btn:enabled:active {
   scale: var(--m-press-scale, 0.94);
 }
 
@@ -284,7 +325,7 @@
     transition: none;
   }
 
-  .mobile-editor-toolbar__btn:active {
+  .mobile-editor-toolbar__btn:enabled:active {
     scale: 1;
   }
 
@@ -326,4 +367,13 @@
   line-height: 1.1;
   width: auto;
   flex-basis: auto;
+}
+
+/* A landscape phone with the IME open can have less than two rows left.
+   Keep the caret visible. The controls return when the keyboard is dismissed. */
+@media (pointer: coarse) and (max-height: 200px) {
+  body:has(.notes-crepe-shell :is(.ProseMirror, .notes-document-title):focus)
+    :is(.mobile-editor-toolbar, [data-mobile-shell='header']) {
+    display: none;
+  }
 }

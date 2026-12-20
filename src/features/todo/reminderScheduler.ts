@@ -13,6 +13,7 @@
  */
 
 import i18n from '@/i18n';
+import { isAndroidMobileShell } from '@/utils/platform';
 import { initNotificationRouting } from '@/utils/notificationRouting';
 import { listReminderItems, listTodayItems } from './api';
 import type { TodoItem } from './types';
@@ -39,8 +40,6 @@ const WAKE_GAP_MS = CHECK_INTERVAL_MS * 2;
 /** 汇总类通知正文最多列出的任务标题数 */
 const DIGEST_TITLES_MAX = 3;
 
-/** 单条通知发送失败的重试上限：达到后视为已处理（防风暴） */
-const SEND_MAX_ATTEMPTS = 3;
 /** 数据变更触发的即时校准合并窗口 */
 const DATA_CHANGED_DEBOUNCE_MS = 300;
 
@@ -53,8 +52,11 @@ let recheckRequested = false;
 let lastTickAt = 0;
 /** 非法 reminder 值只 warn 一次，避免每 30s 刷日志 */
 const warnedInvalidReminders = new Set<string>();
-/** 发送失败重试计数（内存级；成功或达上限后写入 fired 并清除） */
-const sendAttempts = new Map<string, number>();
+// Retain acknowledged deliveries when the browser cannot persist them.
+let unsavedDeliveries = new Map<string, number>();
+// Android 每条在通知栏里可撤销的通知对应一组已送达任务，单条和摘要共用。
+type AndroidDelivery = Array<[id: string, schedule: string]>;
+let activeAndroidReminders: Map<string, AndroidDelivery> | undefined;
 
 // ============================================================================
 // 已触发记录（localStorage，键结构向后兼容）
@@ -68,11 +70,23 @@ const sendAttempts = new Map<string, number>();
  * 兼容旧格式 v1（string[]）：读到数组时迁移，firedAt 记为迁移时刻。
  */
 function loadFired(): Map<string, number> {
-  const map = new Map<string, number>();
+  const map = new Map(unsavedDeliveries);
   try {
     const raw = localStorage.getItem(FIRED_STORAGE_KEY);
-    if (!raw) return map;
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (isAndroidMobileShell() && !activeAndroidReminders) {
+      const groups = (parsed as { android?: unknown } | null)?.android;
+      activeAndroidReminders = new Map();
+      if (Array.isArray(groups)) {
+        for (const group of groups) {
+          if (!Array.isArray(group) || !group.length || !group.every((pair) =>
+            Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && pair[0] &&
+            typeof pair[1] === 'string'
+          )) continue;
+          activeAndroidReminders.set(androidTarget(group), group);
+        }
+      }
+    }
     if (Array.isArray(parsed)) {
       // v1 迁移：旧记录已处理过，firedAt 记为当前时间，避免迁移后立即被过期清理再补发
       const migratedAt = Date.now();
@@ -103,10 +117,15 @@ function saveFired(fired: Map<string, number>): void {
   try {
     localStorage.setItem(
       FIRED_STORAGE_KEY,
-      JSON.stringify({ v: 2, entries: Object.fromEntries(entries) }),
+      JSON.stringify({
+        v: 2,
+        entries: Object.fromEntries(entries),
+        android: activeAndroidReminders?.size ? Array.from(activeAndroidReminders.values()) : undefined,
+      }),
     );
+    unsavedDeliveries.clear();
   } catch {
-    // localStorage 不可用时降级为内存去重（当次会话仍有效）
+    unsavedDeliveries = new Map(entries);
   }
 }
 
@@ -165,7 +184,8 @@ async function sendMissedDigest(missed: TodoItem[]): Promise<boolean> {
   return await sendSystemNotification(
     i18n.t('todo:reminder.missedTitle', { count: missed.length }),
     digestBody(missed, 'todo:reminder.missedBodyMore'),
-    missed.length === 1 ? `${TODO_TARGET_PREFIX}${missed[0].id}` : undefined,
+    missed.length === 1 ? `${TODO_TARGET_PREFIX}${missed[0].id}` :
+      isAndroidMobileShell() ? TODO_TARGET_PREFIX : undefined,
   );
 }
 
@@ -200,24 +220,42 @@ function parseLocalReminder(value: string): number {
   return d.getTime();
 }
 
-/**
- * 发送结果结算：成功→写入 fired；失败→累计重试，达上限后也写入 fired 防风暴。
- * 返回 fired 是否发生变化。
- */
-function settleSendResult(fired: Map<string, number>, key: string, sentOk: boolean, now: number): boolean {
-  if (sentOk) {
-    sendAttempts.delete(key);
-    fired.set(key, now);
-    return true;
+function androidSchedule(item: TodoItem): string {
+  return [item.reminder, item.dueDate, item.dueTime].join('|');
+}
+
+// 空 ID 是 Android 多条摘要专用标签，点击只打开应用，不导航到某条任务。
+function androidTarget(group: AndroidDelivery): string {
+  return TODO_TARGET_PREFIX + (group.length === 1 ? group[0][0] : '');
+}
+
+function rememberAndroidDelivery(items: TodoItem[]): void {
+  if (!isAndroidMobileShell()) return;
+  const group: AndroidDelivery = items.map((item) => [item.id, androidSchedule(item)]);
+  activeAndroidReminders ??= new Map();
+  activeAndroidReminders.set(androidTarget(group), group);
+}
+
+async function reconcileAndroidReminders(items: TodoItem[]): Promise<boolean> {
+  if (!isAndroidMobileShell() || !activeAndroidReminders?.size) return false;
+  const current = new Map<string, string>();
+  for (const item of items) {
+    if (item.reminder) current.set(item.id, androidSchedule(item));
   }
-  const attempts = (sendAttempts.get(key) ?? 0) + 1;
-  if (attempts >= SEND_MAX_ATTEMPTS) {
-    sendAttempts.delete(key);
-    fired.set(key, now);
-    return true;
+  let changed = false;
+  for (const [target, group] of activeAndroidReminders) {
+    if (group.every(([id, schedule]) => current.get(id) === schedule)) continue;
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('plugin:notification|dismiss_todo', { target });
+      activeAndroidReminders.delete(target);
+      changed = true;
+    } catch (error) {
+      // 保留已投递的旧日程，下次校准再撤销；同标签新通知成功时会直接覆盖。
+      console.warn('[TodoReminder] Cannot dismiss obsolete reminder', error);
+    }
   }
-  sendAttempts.set(key, attempts);
-  return false;
+  return changed;
 }
 
 function localDateString(date: Date): string {
@@ -340,12 +378,12 @@ async function checkReminders(): Promise<void> {
     await checkDailyLearningDigest(new Date());
 
     const items = await listReminderItems();
-    const now = Date.now();
     const fired = loadFired();
+    let changed = await reconcileAndroidReminders(items);
+    const now = Date.now();
     const dueNow: Array<{ item: TodoItem; key: string }> = [];
     const missed: Array<{ item: TodoItem; key: string }> = [];
     let nextAt: number | null = null;
-    let changed = false;
 
     for (const item of items) {
       if (!item.reminder) continue;
@@ -377,7 +415,7 @@ async function checkReminders(): Promise<void> {
       }
     }
 
-    // 发送成功才写入 fired（失败下轮重试，同 key 最多 SEND_MAX_ATTEMPTS 次防风暴）
+    // Only a confirmed delivery counts. A denied permission may later be restored.
     for (const { item, key } of dueNow) {
       let sentOk = false;
       try {
@@ -389,18 +427,25 @@ async function checkReminders(): Promise<void> {
       } catch {
         sentOk = false;
       }
-      if (settleSendResult(fired, key, sentOk, now)) changed = true;
+      if (sentOk) {
+        rememberAndroidDelivery([item]);
+        fired.set(key, now);
+        changed = true;
+      }
     }
 
     if (missed.length > 0) {
+      const missedItems = missed.map((m) => m.item);
       let sentOk = false;
       try {
-        sentOk = await sendMissedDigest(missed.map((m) => m.item));
+        sentOk = await sendMissedDigest(missedItems);
       } catch {
         sentOk = false;
       }
-      for (const { key } of missed) {
-        if (settleSendResult(fired, key, sentOk, now)) changed = true;
+      if (sentOk) {
+        rememberAndroidDelivery(missedItems);
+        for (const { key } of missed) fired.set(key, now);
+        changed = true;
       }
     }
 

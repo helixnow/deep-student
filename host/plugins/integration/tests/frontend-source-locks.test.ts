@@ -85,9 +85,15 @@ it('r11_autosync_settings_ui_exposes_tiers_and_last_run_status', () => {
 it('p2_1_marker_upgrade_unlock_guide_doc_lock', () => {
   const guide = read(USER_GUIDE);
 
-  // 运维解锁章节与 FAQ 仍是 P2-1 信任边界的唯一缓解。
-  expect(guide).toContain('云端目录的加密标记与「密码不一致」解锁');
+  // Verify the recovery guidance and its FAQ link together, including preservation of the original backup.
+  const heading = '云端加密密码不一致时怎么办';
+  const recovery = guide.split(`## ${heading}`)[1]?.split('<details>')[0];
+  expect(recovery).toContain('.encryption-marker');
+  expect(recovery).toContain('暂停各端自动同步和上传');
+  expect(recovery).toContain('仅导入');
+  expect(recovery).toContain('保留原目录不动');
   expect(guide).toContain('但我确定自己的密码没错');
+  expect(guide).toContain(`[${heading}](#${heading})`);
 
   // 代码侧最低可观测性：L23 的 v1 旧标记升级仍走独立 LegacyV1 认领路径。
   const syncManager = read('host/plugins/sync-providers/src/sync_manager.ts');

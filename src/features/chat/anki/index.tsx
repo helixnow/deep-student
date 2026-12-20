@@ -14,6 +14,7 @@ import { ClozeText } from '../plugins/blocks/components/AnkiClozeText';
 import { DsButton } from '@/components/ui/DsButton';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
 import { save as dialogSave } from '@tauri-apps/plugin-dialog';
 import type { AnkiCard, AnkiGenerationOptions, CustomAnkiTemplate } from '@/types';
@@ -136,14 +137,14 @@ export async function saveCardsToLibrary(
     return { success: true, savedCount: 0, cardIdMappings: [] };
   }
 
-  const errorCardCount = cards.filter((card) => {
+  const inputIndices: number[] = [];
+  const savableCards = cards.filter((card, index) => {
     const row = card as { is_error_card?: unknown; isErrorCard?: unknown };
-    return row.is_error_card === true || row.isErrorCard === true;
-  }).length;
-  const savableCards = cards.filter((card) => {
-    const row = card as { is_error_card?: unknown; isErrorCard?: unknown };
-    return row.is_error_card !== true && row.isErrorCard !== true;
+    if (row.is_error_card === true || row.isErrorCard === true) return false;
+    inputIndices.push(index);
+    return true;
   });
+  const errorCardCount = cards.length - savableCards.length;
   if (errorCardCount > 0) {
     console.warn(`[anki] saveCardsToLibrary: ${errorCardCount} error cards skipped`);
   }
@@ -191,7 +192,11 @@ export async function saveCardsToLibrary(
     });
 
     const savedIds = result.savedIds ?? [];
-    const cardIdMappings = result.cardIdMappings ?? [];
+    // Host indices refer to the filtered request. Callers still hold the original batch.
+    const cardIdMappings = (result.cardIdMappings ?? []).flatMap((mapping) => {
+      const inputIndex = inputIndices[mapping.inputIndex];
+      return inputIndex === undefined ? [] : [{ ...mapping, inputIndex }];
+    });
     const duplicatedIds = result.duplicatedIds ?? [];
     const skippedIds = result.skippedIds ?? [];
     const failed = result.failed ?? [];
@@ -338,6 +343,7 @@ export async function exportCardsAsApkg(
 ): Promise<{
   success: boolean;
   filePath?: string;
+  error?: string;
   cancelled?: boolean;
   skippedErrorCards?: number;
   /** 引用了但磁盘缺失、未能打包进 APKG 的媒体文件（F16） */
@@ -346,7 +352,7 @@ export async function exportCardsAsApkg(
   const { cards, context } = params;
   const deckName =
     typeof params.deckName === 'string' && params.deckName.trim()
-      ? params.deckName
+      ? params.deckName.trim()
       : context?.options?.deck_name || 'Default';
 
   if (cards.length === 0) {
@@ -431,7 +437,7 @@ export async function exportCardsAsApkg(
     }
   } catch (error: unknown) {
     console.error('[anki] exportCardsAsApkg error:', error);
-    return { success: false };
+    return { success: false, error: getErrorMessage(error) };
   }
 }
 
@@ -452,7 +458,7 @@ export async function importCardsViaAnkiConnect(
   const { cards, context } = params;
   const deckName =
     typeof params.deckName === 'string' && params.deckName.trim()
-      ? params.deckName
+      ? params.deckName.trim()
       : context?.options?.deck_name || 'Default';
   const noteType =
     typeof params.noteType === 'string' && params.noteType.trim()
@@ -690,12 +696,12 @@ export const AnkiCardStackPreview: React.FC<AnkiCardStackPreviewProps> = ({
         </FullWidthCardWrapper>
       ) : (
         /* 无模板时的纯文本回退（与模板卡一致默认展示前 4 张，可展开其余） */
-        <div className="space-y-2">
+        <div className="divide-y divide-border/50">
           {(showAllPlainCards ? cards : cards.slice(0, DEFAULT_PLAIN_PREVIEW_CARDS)).map((card, index) => (
             <div
               key={card.id || index}
               className={[
-                'p-3 border rounded-lg bg-card transition-colors',
+                'px-2 py-3 transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
                 disabled ? 'cursor-not-allowed' : 'cursor-pointer hover:bg-[var(--interactive-hover)]',
               ]
                 .filter(Boolean)

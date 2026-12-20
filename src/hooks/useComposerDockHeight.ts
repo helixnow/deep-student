@@ -23,6 +23,10 @@ export function getComposerDockHeight(): string | null {
 export function setComposerDockHeight(value: string | null): void {
   if (value === dockHeight) return;
   dockHeight = value;
+  // Web notices run before the React shell and cannot import the application bundle.
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('ds:composer-dock-height', { detail: value }));
+  }
   listeners.forEach((listener) => listener());
 }
 

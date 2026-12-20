@@ -6,6 +6,12 @@ export function mobileRestoreIntentPath(baseDir: string): string {
   return `${baseDir}/recovery/${MOBILE_RESTORE_INTENT_FILE}`;
 }
 
+/** The intent changes names only after the entire slot has been installed. On ordinary
+ * startup the migrated slot still needs a fresh device identity and sync baseline. */
+export function mobileRestoreActivationPath(baseDir: string): string {
+  return `${baseDir}/recovery/mobile-restore-activation.json`;
+}
+
 /** Only a missing entry confirms normal startup; an unreadable marker needs recovery. */
 export async function hasMobileRestoreIntent(root: FileSystemDirectoryHandle): Promise<boolean> {
   try {

@@ -5,6 +5,20 @@ import {
 import { inferCapabilityOverridesFromRegistry } from '../src/mod_compat.ts';
 
 describe('llm_manager/mod.rs', () => {
+  it('uses only the canonical context window for the exact Mistral Flash alias on compatible relays', () => {
+    const model = 'deepseek-v4-1-flash-1017';
+    for (const scope of ['openai', 'custom', 'general']) {
+      expect(resolveCapabilityOverrides(model, scope)).toEqual({
+        contextWindow: 1_000_000, isMultimodal: false, supportsTools: false, supportsReasoning: false,
+      });
+    }
+    expect(resolveCapabilityOverrides(model, 'mistral').contextWindow).toBe(1_048_576);
+    expect(resolveCapabilityOverrides(model, 'openrouter').contextWindow).toBeNull();
+    for (const unknown of ['', 'missing-model', `${model}-preview`, `vendor/${model}`]) {
+      expect(resolveCapabilityOverrides(unknown, 'openai').contextWindow).toBeNull();
+    }
+  });
+
   it('vl_embedding_names_are_treated_as_multimodal', () => {
     expect(looksLikeMultimodalEmbedding('Qwen/Qwen3-VL-Embedding-8B')).toBe(true);
     expect(looksLikeMultimodalEmbedding('jina-clip-v2')).toBe(true);

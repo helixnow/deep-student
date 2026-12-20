@@ -138,6 +138,8 @@ export interface CrepeEditorApi {
    * 基础 Crepe 可不实现，由承载笔记保存队列的上层注入。
    */
   flushPendingSave?: () => Promise<void>;
+  /** Hold pending autosaves while the owner asks whether to close this editor. */
+  prepareToClose?: () => { discard: () => boolean; resume: (restartPending?: boolean) => void };
   
   /** 聚焦编辑器 */
   focus: () => void;

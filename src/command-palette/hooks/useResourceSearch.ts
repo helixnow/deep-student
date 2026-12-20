@@ -3,7 +3,7 @@
  *
  * 在命令搜索之外，提供文件（DSTU 资源）与聊天会话的直达搜索：
  * - 文件：dstu_search（全库按名称匹配）
- * - 会话：chat_v2_search_content（FTS5 标题+内容全文搜索，按会话去重）
+ * - 会话：chat_v2_search_content（FTS5 标题+内容全文搜索，按消息去重）
  *
  * 底层 fetch / 防抖取消与 Workbench Spotlight providers 共用
  *（`globalSearchProviders`），本 Hook 保持 legacy 导出签名不变。
@@ -29,6 +29,8 @@ import {
   type FlashcardSearchItem,
   type SessionSearchItem,
 } from '@/features/workbench/search/globalSearchProviders';
+import type { ChatSearchTarget } from '@/features/chat/navigation/pendingChatNavigation';
+import type { SearchFailure } from '@/hooks/useAbortableDebouncedQuery';
 import type { DependencyResolver } from '../registry/types';
 
 export type { FlashcardSearchItem, SessionSearchItem };
@@ -39,6 +41,8 @@ export interface ResourceSearchState {
   flashcardResults: FlashcardSearchItem[];
   sessionResults: SessionSearchItem[];
   loading: boolean;
+  failures: SearchFailure[];
+  retry: () => void;
 }
 
 const EMPTY_FILES: DstuNode[] = [];
@@ -49,12 +53,17 @@ const EMPTY_SESSIONS: SessionSearchItem[] = [];
  * Legacy 命令面板资源搜索。签名保持 `{ fileResults, sessionResults, loading }` 并增补 `flashcardResults`。
  * dstu / flashcards / chat 各自独立 250ms 防抖与 AbortController 过期丢弃。
  */
-export function useResourceSearch(query: string, enabled: boolean): ResourceSearchState {
+export function useResourceSearch(
+  query: string,
+  enabled: boolean,
+  scope: 'files' | 'flashcards' | 'sessions' | 'all' = 'all',
+): ResourceSearchState {
   const files = useAbortableDebouncedQuery(
     query,
-    enabled,
-    fetchDstuSearchResults,
+    enabled && (scope === 'all' || scope === 'files'),
+    (q, signal) => fetchDstuSearchResults(q, signal),
     {
+      source: 'files',
       debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
       minChars: CONTENT_SEARCH_MIN_CHARS,
       empty: EMPTY_FILES,
@@ -63,9 +72,10 @@ export function useResourceSearch(query: string, enabled: boolean): ResourceSear
 
   const flashcards = useAbortableDebouncedQuery(
     query,
-    enabled,
-    fetchFlashcardSearchResults,
+    enabled && (scope === 'all' || scope === 'flashcards'),
+    (q, signal) => fetchFlashcardSearchResults(q, signal),
     {
+      source: 'flashcards',
       debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
       minChars: CONTENT_SEARCH_MIN_CHARS,
       empty: EMPTY_FLASHCARDS,
@@ -74,9 +84,10 @@ export function useResourceSearch(query: string, enabled: boolean): ResourceSear
 
   const sessions = useAbortableDebouncedQuery(
     query,
-    enabled,
-    fetchChatSearchResults,
+    enabled && (scope === 'all' || scope === 'sessions'),
+    (q, signal, reportFailure) => fetchChatSearchResults(q, signal, undefined, reportFailure),
     {
+      source: 'sessions',
       debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
       minChars: CHAT_SEARCH_MIN_CHARS,
       empty: EMPTY_SESSIONS,
@@ -87,6 +98,12 @@ export function useResourceSearch(query: string, enabled: boolean): ResourceSear
     fileResults: files.data,
     flashcardResults: flashcards.data,
     sessionResults: sessions.data,
+    failures: [...files.failures, ...flashcards.failures, ...sessions.failures],
+    retry: () => {
+      for (const state of [files, flashcards, sessions]) {
+        if (state.failures.length) state.retry();
+      }
+    },
     loading: files.loading || flashcards.loading || sessions.loading,
   };
 }
@@ -205,19 +222,20 @@ export async function openFlashcardFromPalette(
  * 打开聊天会话：跳转 Chat V2 并切换到目标会话。
  * 优先走 pendingChatNavigation 握手（动态引入，避免静态闭包膨胀），并兼容旧事件重发。
  */
-export function openSessionFromPalette(deps: DependencyResolver, sessionId: string): void {
+export function openSessionFromPalette(deps: DependencyResolver, sessionId: string, target?: ChatSearchTarget): void {
   if (deps.getCurrentView() === 'workbench') {
-    openChatInWorkbench(sessionId);
+    openChatInWorkbench(sessionId, target);
     return;
   }
   deps.navigate('chat-v2');
   void import('@/features/chat/navigation/pendingChatNavigation')
     .then(({ requestChatSessionNavigation }) => {
-      requestChatSessionNavigation(sessionId);
+      if (target) requestChatSessionNavigation(sessionId, target);
+      else requestChatSessionNavigation(sessionId);
     })
     .catch(() => {
       const fire = () => {
-        window.dispatchEvent(new CustomEvent('navigate-to-session', { detail: { sessionId } }));
+        window.dispatchEvent(new CustomEvent('navigate-to-session', { detail: { sessionId, target } }));
       };
       fire();
       setTimeout(fire, 400);

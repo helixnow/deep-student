@@ -207,21 +207,21 @@ describe('Lane 2: Streaming Table Debounce, 7-Row Activity Window & Turn Diff Re
         type: 'mcp_tool',
         status: 'success',
         messageId: 'msg-preflight',
-        toolName: 'builtin-shell',
-        toolInput: { command: 'npm test', phase: 'preflight' },
-        toolOutput: { phase: 'preflight', command: 'npm test' },
+        toolName: 'builtin-local_shell_preflight',
+        toolInput: { command: 'npm test' },
+        toolOutput: { command: 'npm test', risk_level: 'low', reasons: [], would_execute: false },
       }));
       const execBlock: Block = {
         id: 'exec-1',
         type: 'mcp_tool',
         status: 'success',
         messageId: 'msg-preflight',
-        toolName: 'builtin-shell',
-        toolInput: { command: 'npm test', phase: 'execute' },
-        toolOutput: { phase: 'execute', command: 'npm test', exitCode: 0 },
+        toolName: 'builtin-local_shell_execute',
+        toolInput: { command: 'npm test' },
+        toolOutput: { command: 'npm test', success: true, exit_code: 0 },
       };
       const regularBlocks: Block[] = Array.from({ length: 4 }, (_, idx) =>
-        createToolStepBlock(`norm-${idx + 1}`, `src/norm-${idx + 1}.ts`),
+        createToolStepBlock(`norm-${idx + 1}`, `src/norm-${idx + 1}.ts`, { messageId: 'msg-preflight' }),
       );
       const runningAskUser: Block = {
         id: 'ask-running-short',
@@ -240,6 +240,11 @@ describe('Lane 2: Streaming Table Debounce, 7-Row Activity Window & Turn Diff Re
       );
 
       expect(screen.queryByText('不应在短窗口时间线重复渲染的提问')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('activity-window-expand-all')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /已调用 5 个工具/ }));
+      expect(screen.getAllByText('npm test')).toHaveLength(1);
+      expect(screen.getByRole('button', { name: /已运行.*npm test/ })).toBeInTheDocument();
+      expect(screen.queryByTestId('timeline-ask-user-ask-running-short')).not.toBeInTheDocument();
     });
 
     it('hoists interactive ask_user steps outside the fold even when they appear among the earliest items', () => {
@@ -355,6 +360,23 @@ describe('Lane 2: Streaming Table Debounce, 7-Row Activity Window & Turn Diff Re
 
       ledger.redoAll();
       expect(ledger.getTotals().allReverted).toBe(false);
+    });
+
+    it('counts only changes still applied after a partial revert and restores totals on redo', () => {
+      const entries: TurnFileDiffEntry[] = [
+        { id: 'a', path: 'a.md', kind: 'modified', beforeContent: 'a', afterContent: 'b', additions: 1, deletions: 1 },
+        { id: 'b', path: 'b.md', kind: 'created', beforeContent: null, afterContent: 'c\nd', additions: 2, deletions: 0 },
+      ];
+      render(<TurnDiffReviewCard entries={entries} onRevertFile={vi.fn()} onRedoFile={vi.fn()} />);
+      fireEvent.click(screen.getByTestId('turn-diff-revert-file-a'));
+      expect(screen.getByTestId('turn-diff-file-count')).toHaveTextContent('保留 1 项 · 已回滚 1 项');
+      expect(screen.getByTestId('turn-diff-total-additions')).toHaveTextContent('+2');
+      expect(screen.getByTestId('turn-diff-total-deletions')).toHaveTextContent('-0');
+      expect(screen.getByTestId('turn-diff-toggle-a')).not.toHaveTextContent('已修改');
+      fireEvent.click(screen.getByTestId('turn-diff-redo-file-a'));
+      expect(screen.getByTestId('turn-diff-file-count')).toHaveTextContent('2 个文件');
+      expect(screen.getByTestId('turn-diff-total-additions')).toHaveTextContent('+3');
+      expect(screen.getByTestId('turn-diff-total-deletions')).toHaveTextContent('-1');
     });
 
     it('renders unified diff lines with tabular-nums counters and supports single-file revert and redo', () => {

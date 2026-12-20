@@ -18,6 +18,8 @@ it('records every official slot entry and kernel-owned chat registry entry', asy
   try {
     await installOfficialUiPlugins(kernel);
     await installOfficialChatUiPlugin(kernel);
+    // CrepeEditor announces the lazy extension and slash-menu entries in this inventory.
+    await import('@/components/crepe/CrepeEditor');
     const actual = kernelSnapshot(kernel);
     if (process.env.W17_CAPTURE_OFFICIAL_SLOTS === '1') writeFileSync(OFFICIAL_SLOTS_GOLDEN, `${JSON.stringify(actual, null, 1)}\n`, { flag: 'wx' });
     expect(actual).toEqual(JSON.parse(readFileSync(OFFICIAL_SLOTS_GOLDEN, 'utf8')));

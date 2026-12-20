@@ -1,10 +1,11 @@
 import { fs } from '../src/local-runtime.ts';
 import { dirname } from '../../../platform/util/path.ts';
-import type { CoordinatedDatabaseName, DatabaseHandle, StorageService } from '../../../platform/storage/api.ts';
+import type { CoordinatedDatabaseName, DatabaseHandle, SqlExecutor, StorageService } from '../../../platform/storage/api.ts';
 import type { PathsService } from '../../../platform/paths/api.ts';
 import type { DatabaseSyncStatusResponse, SyncStatusResponse } from '../api.ts';
 import { changeLogTableExists, getChangeLogStats, getLastSyncedChangeAt } from '../repository/change-log.ts';
 import { rowSyncTables } from './classification.ts';
+import { hasActiveSnapshotData, localOnlyPendingRows, snapshotInsightSources } from '../repository/snapshot-scope.ts';
 import type { SyncLogger } from './log.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 
@@ -15,6 +16,18 @@ function rowSyncTableNamesForDatabase(database: CoordinatedDatabaseName): string
   return rowSyncTables()
     .filter(entry => entry.database === database)
     .map(entry => entry.table_name);
+}
+
+function rowSyncStats(db: SqlExecutor, name: CoordinatedDatabaseName) {
+  const stats = getChangeLogStats(db, rowSyncTableNamesForDatabase(name));
+  if (stats.pending_count > 0) stats.pending_count -= localOnlyPendingRows(db, name)?.ids.size ?? 0;
+  return stats;
+}
+
+/** Use the same RowSync scope as the status page. Propagate read errors:
+ * a missing or unreadable log is not proof that it is safe to publish deletes. */
+export function pendingRowCount(db: SqlExecutor, name: CoordinatedDatabaseName): number {
+  return rowSyncStats(db, name).pending_count;
 }
 
 function open(storage: StorageService, name: CoordinatedDatabaseName): DatabaseHandle {
@@ -85,7 +98,11 @@ export function getPendingBreakdown(storage: StorageService): PendingBreakdownRe
             `SELECT table_name, COUNT(*) AS count FROM __change_log WHERE sync_version = 0 AND table_name IN (${allowedTables.map((_, i) => `?${i + 1}`).join(', ')}) GROUP BY table_name ORDER BY count DESC, table_name ASC`,
             allowedTables,
           );
-      const tables = rows.map(row => ({ table_name: row.table_name, count: Number(row.count) }));
+      const localOnly = rows.length ? localOnlyPendingRows(db, name) : null;
+      const tables = rows.map(row => ({
+        table_name: row.table_name,
+        count: Number(row.count) - (row.table_name === localOnly?.table ? localOnly.ids.size : 0),
+      })).filter(row => row.count > 0);
       const pending = tables.reduce((sum, item) => sum + item.count, 0);
       totalPending += pending;
       resultDatabases.push({
@@ -109,11 +126,13 @@ export async function getSyncStatus(
   paths: PathsService,
   logger?: SyncLogger,
   lastSyncAtOverride: string | null = null,
-): Promise<SyncStatusResponse> {
+): Promise<SyncStatusResponse & { has_local_sync_data: boolean }> {
   const entries: DatabaseSyncStatusResponse[] = [];
   const statusErrors: string[] = [];
   let totalPending = 0;
   let totalSynced = 0;
+  let hasLocalData = false;
+  let insightSources: string | null = null;
 
   for (const name of databases) {
     if (!fs.existsSync(storage.pathOf(name))) continue;
@@ -134,6 +153,13 @@ export async function getSyncStatus(
       continue;
     }
     try {
+      if (!hasLocalData) {
+        try {
+          hasLocalData = hasActiveSnapshotData(db, name, name === 'mistakes' ? insightSources : null);
+          if (name === 'vfs' && !hasLocalData) insightSources = snapshotInsightSources(db);
+        }
+        catch (error) { statusErrors.push(`${name}: 检查本机学习数据失败: ${message(error)}`); }
+      }
       let hasChangeLog: boolean;
       try {
         hasChangeLog = changeLogTableExists(db);
@@ -167,7 +193,7 @@ export async function getSyncStatus(
 
       let stats;
       try {
-        stats = getChangeLogStats(db, rowSyncTableNamesForDatabase(name));
+        stats = rowSyncStats(db, name);
       } catch (error) {
         const detail = message(error);
         statusErrors.push(`${name}: 读取变更日志统计失败: ${detail}`);
@@ -215,6 +241,7 @@ export async function getSyncStatus(
     partial: statusErrors.length > 0,
     errors: statusErrors,
     has_pending_changes: totalPending > 0,
+    has_local_sync_data: hasLocalData,
     total_pending_changes: totalPending,
     total_synced_changes: totalSynced,
     databases: entries,

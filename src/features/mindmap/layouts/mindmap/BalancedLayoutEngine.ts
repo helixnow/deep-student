@@ -23,6 +23,7 @@ import {
 import { isTreeDepthExceeded } from '../../utils/layout/countDescendants';
 import { compactSiblingSubtrees, isCompactionEnabled } from '../../utils/layout/compactTree';
 import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
+import { distributeBranches } from '../distributeBranches';
 import { composeMixedSubtreeLayout } from '../mixedSubtreeComposer';
 import './TreeLayoutEngine';
 import '../logic/LogicTreeLayoutEngine';
@@ -58,77 +59,6 @@ export class BalancedLayoutEngine extends BaseLayoutEngine {
   readonly category: LayoutCategory = 'mindmap';
   readonly directions: LayoutDirection[] = ['both'];
   readonly defaultDirection: LayoutDirection = 'both';
-
-  /**
-   * 按子树视觉高度与粘性侧锚定（preferredSide）分配左右
-   *
-   * 1. 若一级子节点显式指定 `preferredSide === 'left' | 'right'`，严格尊重其锚定侧并先行累计侧高度，
-   *    彻底消除其他分支增删节点导致的左右侧跳变；
-   * 2. 未指定 `preferredSide` 的自由子节点按视觉高度降序贪心补充到当前累计高度较矮的一侧；
-   * 3. 分配完成后恢复子节点在文档中的原始顺序。
-   */
-  private distributeChildren(
-    children: MindMapNode[],
-    config: LayoutConfig
-  ): { left: MindMapNode[]; right: MindMapNode[] } {
-    if (children.length === 0) {
-      return { left: [], right: [] };
-    }
-
-    const childrenWithHeight = children.map((child, originalIndex) => ({
-      node: child,
-      height: calculateSubtreeHeight(child, config, false, 1),
-      originalIndex,
-    }));
-
-    const leftIndices: number[] = [];
-    const rightIndices: number[] = [];
-    let leftHeight = 0;
-    let rightHeight = 0;
-    const unpinned: typeof childrenWithHeight = [];
-
-    // 第一阶段：先行固定显式设置 preferredSide 的粘性分支
-    for (let i = 0; i < childrenWithHeight.length; i++) {
-      const item = childrenWithHeight[i];
-      if (item.node.preferredSide === 'left') {
-        const gap = leftIndices.length > 0 ? config.verticalGap : 0;
-        leftIndices.push(item.originalIndex);
-        leftHeight += item.height + gap;
-      } else if (item.node.preferredSide === 'right') {
-        const gap = rightIndices.length > 0 ? config.verticalGap : 0;
-        rightIndices.push(item.originalIndex);
-        rightHeight += item.height + gap;
-      } else {
-        unpinned.push(item);
-      }
-    }
-
-    // 第二阶段：未锚定分支按视觉高度降序贪心填充较矮一侧
-    const sorted = [...unpinned].sort((a, b) => b.height - a.height);
-    for (const item of sorted) {
-      const placeRight =
-        rightHeight < leftHeight ||
-        (rightHeight === leftHeight && rightIndices.length <= leftIndices.length);
-      if (placeRight) {
-        const gap = rightIndices.length > 0 ? config.verticalGap : 0;
-        rightIndices.push(item.originalIndex);
-        rightHeight += item.height + gap;
-      } else {
-        const gap = leftIndices.length > 0 ? config.verticalGap : 0;
-        leftIndices.push(item.originalIndex);
-        leftHeight += item.height + gap;
-      }
-    }
-
-    // 恢复原始顺序，保持用户创建的子节点排列
-    leftIndices.sort((a, b) => a - b);
-    rightIndices.sort((a, b) => a - b);
-
-    return {
-      left: leftIndices.map(i => children[i]),
-      right: rightIndices.map(i => children[i]),
-    };
-  }
 
   /**
    * 计算平衡布局
@@ -213,7 +143,7 @@ export class BalancedLayoutEngine extends BaseLayoutEngine {
     }
 
     // 分配左右子节点（基于视觉高度）
-    const { left, right } = this.distributeChildren(root.children, config);
+    const { left, right } = distributeBranches(root.children);
 
     /**
      * 布局一侧的子树

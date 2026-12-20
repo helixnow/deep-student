@@ -1,3 +1,4 @@
+import { acceptBrowserDrop } from '@/shared/browserFileDrop';
 import type { EditorView } from '@milkdown/prose/view';
 import { Decoration, type DecorationSet } from '@milkdown/prose/view';
 import type { Node as ProseNode } from '@milkdown/prose/model';
@@ -288,7 +289,7 @@ export function handleNativeImageDrop(options: {
   const paths = payload.paths.filter(isImageName);
   if (!paths.length) return;
   const target = dropTarget(view, container, nativeDropPoint(payload.position, options.pixelRatio));
-  if (!target) return;
+  if (!target || !acceptBrowserDrop()) return;
   lifecycle.start(paths.map(path => ({
     name: path.split(/[/\\]/).pop() || 'image',
     read: signal => options.read(path, signal),

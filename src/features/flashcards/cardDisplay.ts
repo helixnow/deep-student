@@ -10,6 +10,7 @@ const BACK_FIELD_KEYS = ['answer', 'definition', 'explanation', 'expl', 'detail'
 const CLOZE_PATTERN = /\{\{c([1-9]\d*)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/g;
 
 export interface DisplayableCard {
+  template_id?: string | null;
   front?: string | null;
   back?: string | null;
   text?: string | null;
@@ -89,6 +90,13 @@ export function getVisibleCardTags(tags: readonly string[] | null | undefined): 
 export function cardDisplayFront(card: DisplayableCard): string {
   const raw = rawDisplayFront(card);
   return collapseCloze(raw, resolveCardClozeOrdinal(card));
+}
+
+/** 列表摘要复用题面已有的标题。只有脚注模板把 Source 作为页眉，其他模板可能是出处链接。 */
+export function cardDisplayHeading(card: DisplayableCard, front: string, back: string): string {
+  const keys = card.template_id === 'design-footnote' ? ['source', 'title', 'header'] : ['title', 'header'];
+  const heading = collapseCloze(pickField(card, keys));
+  return heading && !front.trimStart().startsWith(heading) && heading !== back.trim() ? heading : '';
 }
 
 export function cardDisplayBack(card: DisplayableCard): string {

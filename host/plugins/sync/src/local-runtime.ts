@@ -4,8 +4,7 @@
  * 云同步要直接读写真实路径：业务库快照与 WAL、blobs/assets 资产树、导出/导入 JSON、加密对象与断点
  * 临时文件；`getSyncStatus` 还要探测库文件是否存在。这些接口在 Rust 侧是同步的 `std::fs`，移动端没有
  * 可用的同步文件 API，因此这一层用端口隔离：桌面入口 `index.ts` 注入 `node:fs` / `node:fs/promises`
- * 实现（`local-runtime.node.ts`），移动端入口（`mobile.ts`）不注入——缺省端口没有本地文件系统，
- * 走磁盘的指令按 `IO error` / `Database error` 降级，纯 SQLite 的指令与契约不受影响。
+ * 实现（`local-runtime.node.ts`），移动端入口（`mobile.ts`）注入 OPFS 的同步视图与异步持久化端口。
  *
  * 端口方法语义与 Node 同名函数一致（不包装错误），调用方保留原有的 Rust `ioMessage` 文案与分发。
  */
@@ -37,7 +36,8 @@ export interface LocalRuntime {
   existsSync(path: LocalPath): boolean;
   realpathSync?(path: string): string;
   statSync(path: LocalPath): LocalStats;
-  statBigSync(path: LocalPath): LocalBigStats;
+  /** OPFS uses the already calculated content hash to identify an imported version. */
+  statBigSync(path: LocalPath, contentSha256?: string): LocalBigStats;
   lstatSync(path: LocalPath): LocalStats;
   readdirSync(path: LocalPath): string[];
   /** `readdirSync(path, { encoding: 'buffer' })`：原始字节名，用于按字节保留文件名。 */
@@ -46,17 +46,24 @@ export interface LocalRuntime {
   rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   copyFileSync(from: string, to: string): void;
   readFileSync(path: string): Uint8Array;
+  /** Ordinary OPFS files are outside SQLite's synchronous-access pool. */
+  inspectSqliteSnapshot?(path: string, inspect: (poolPath: string) => void): void;
   openSync(path: string, flags: string): number;
   writeSync(fd: number, buffer: Uint8Array, offset: number, length: number): number;
   closeSync(fd: number): void;
 
   // ---- 异步（`node:fs/promises` / `node:os`） ----
   /** `os.tmpdir()`；取不到时为空串。 */
-  tmpDir(): string;
+  tmpDir(purpose?: 'upload'): string;
   mkdtemp(prefix: string): Promise<string>;
   mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>;
   stat(path: string): Promise<LocalStats>;
   statBig(path: string): Promise<LocalBigStats>;
+  setModifiedTime?(path: string, epochNanos: bigint, contentSha256?: string): Promise<void>;
+  /** Some legacy assets have a verified digest but no source timestamp. */
+  markUntimedDownload?(path: string, contentSha256: string): void;
+  /** A synchronous in-memory copy is insufficient when publication is backed by OPFS. */
+  copyFileDurably(from: string, to: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
   writeFile(path: string, data: Uint8Array): Promise<void>;
@@ -83,6 +90,7 @@ const unavailable: LocalRuntime = {
   mkdirSync: (path) => unavailableStats(`mkdir ${path}`),
   rmSync: () => undefined,
   copyFileSync: (from) => unavailableStats(`copy ${from}`),
+  copyFileDurably: async (from) => unavailableStats(`copy ${from}`),
   readFileSync: (path) => unavailableStats(`read ${path}`),
   openSync: (path) => unavailableStats(`create ${path}`),
   writeSync: () => unavailableStats('write'),
@@ -114,22 +122,25 @@ export function localRuntime(): LocalRuntime {
 export const fs: LocalRuntime = {
   existsSync: (path) => active.existsSync(path),
   statSync: (path) => active.statSync(path),
-  statBigSync: (path) => active.statBigSync(path),
+  statBigSync: (path, contentSha256) => active.statBigSync(path, contentSha256),
   lstatSync: (path) => active.lstatSync(path),
   readdirSync: (path) => active.readdirSync(path),
   readdirSyncRaw: (path) => active.readdirSyncRaw(path),
   mkdirSync: (path, options) => active.mkdirSync(path, options),
   rmSync: (path, options) => active.rmSync(path, options),
   copyFileSync: (from, to) => active.copyFileSync(from, to),
+  copyFileDurably: (from, to) => active.copyFileDurably(from, to),
   readFileSync: (path) => active.readFileSync(path),
   openSync: (path, flags) => active.openSync(path, flags),
   writeSync: (fd, buffer, offset, length) => active.writeSync(fd, buffer, offset, length),
   closeSync: (fd) => active.closeSync(fd),
-  tmpDir: () => active.tmpDir(),
+  tmpDir: purpose => active.tmpDir(purpose),
   mkdtemp: (prefix) => active.mkdtemp(prefix),
   mkdir: (path, options) => active.mkdir(path, options),
   stat: (path) => active.stat(path),
   statBig: (path) => active.statBig(path),
+  setModifiedTime: async (path, epochNanos, contentSha256) => active.setModifiedTime?.(path, epochNanos, contentSha256),
+  markUntimedDownload: (path, contentSha256) => active.markUntimedDownload?.(path, contentSha256),
   rename: (from, to) => active.rename(from, to),
   rm: (path, options) => active.rm(path, options),
   writeFile: (path, data) => active.writeFile(path, data),

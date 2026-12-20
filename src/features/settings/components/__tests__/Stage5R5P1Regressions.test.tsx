@@ -120,6 +120,8 @@ describe('Stage 5 Round 5 Vision QA P1 regressions (S5-02, S5-05, S5-17, S5-18)'
       cancelRequested: false,
     });
     mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'data_governance_list_unsynced_items') return { recordRootState: 'empty', items: [] };
+      if (cmd === 'cloud_config_ssot_get') return { configured: true, config: { provider: 'webdav', root: 'notes', webdav: { endpoint: 'https://dav.test/root', username: 'u' } } };
       if (cmd === 'get_setting') return null;
       if (cmd === 'data_governance_get_pending_breakdown') return { total_pending_changes: 0, databases: [] };
       if (cmd === 'data_governance_create_pairing_code') return mockCreatePairingCode(args);
@@ -184,7 +186,8 @@ describe('Stage 5 Round 5 Vision QA P1 regressions (S5-02, S5-05, S5-17, S5-18)'
     const onRunSync = vi.fn(async () => false);
     render(<DevicePairingSection cloudConfigured onRunSync={onRunSync} />);
 
-    fireEvent.click(screen.getByText('生成并立即推送本机最新快照'));
+    fireEvent.click(screen.getByText('先同步再生成配对码'));
+    fireEvent.click(await screen.findByRole('button', { name: '确认同步并生成' }));
 
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).not.toContain('{{error}}');

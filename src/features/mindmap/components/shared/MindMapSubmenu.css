@@ -1,0 +1,77 @@
+.mm-node-submenu.app-menu-sub-content {
+  width: min(260px, calc(100vw - 24px));
+  max-height: min(420px, var(--app-menu-available-height, calc(100dvh - 16px)));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+:is(.mm-node-menu, .mm-node-submenu) .app-menu-item-content,
+:is(.mm-node-menu, .mm-node-submenu) [data-mm-menuitem] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.mm-node-menu {
+  --app-menu-row-hover: var(--menu-shell-row-hover);
+  --app-menu-row-active: var(--menu-shell-row-active);
+  --app-menu-row-radius: var(--menu-shell-row-radius);
+  --app-menu-row-foreground: var(--menu-shell-foreground);
+}
+
+@media (pointer: coarse) {
+  .mm-node-submenu.app-menu-sub-content {
+    width: min(300px, calc(100vw - 24px));
+  }
+}
+
+.mm-node-submenu .mm-menu-format,
+.mm-node-submenu .mm-menu-swatches {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  justify-items: center;
+  align-items: center;
+  gap: 4px;
+}
+
+.mm-node-submenu .mm-menu-swatches {
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+}
+
+.mm-node-submenu .mm-menu-swatches > button {
+  width: 24px !important;
+  min-width: 0 !important;
+  height: 24px !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+}
+
+@media (pointer: coarse) {
+  .mm-node-submenu .mm-menu-swatches {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .mm-node-submenu .mm-menu-swatches > button {
+    width: var(--touch-target-size) !important;
+    height: var(--touch-target-size) !important;
+  }
+
+  .mm-node-submenu .mm-menu-swatches > button::after {
+    content: none;
+  }
+}
+
+/* 矮桌面保留快捷键和末行，触屏继续沿用 44px 点击区。 */
+@media (pointer: fine) and (max-height: 480px) {
+  .mm-node-menu .app-menu-item,
+  .mm-node-submenu .app-menu-item {
+    padding-block: 4px;
+    min-height: 26px;
+  }
+}
+
+@media (pointer: fine) {
+  .mm-node-menu .app-menu-item-shortcut,
+  .mm-node-submenu .app-menu-item-shortcut {
+    display: inline-flex;
+  }
+}

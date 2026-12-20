@@ -302,6 +302,10 @@ export interface AttachmentMeta {
   sourceId?: string;
   /** 🆕 注入模式配置（用户显式选择） */
   injectModes?: AttachmentInjectModes;
+  /** Library reference is waiting for the first usable PDF mode. Cleared on a user choice. */
+  autoSelectPdfMode?: boolean;
+  /** Local-only cue for distinguishing namesakes without renaming the actual file. */
+  fileCue?: string;
   /** 🆕 PDF 处理状态（仅 PDF 文件使用） */
   processingStatus?: PdfProcessingStatus;
   /** 上传进度 (0-100)，仅在 uploading 状态有效 */

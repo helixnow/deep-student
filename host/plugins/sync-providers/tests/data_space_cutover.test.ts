@@ -101,11 +101,19 @@ describe('sync_android_restart.rs data-space restart semantics', () => {
     seedSlot(first.slotDir('slotB'), 'slot-b-restored');
 
     first.markRestoreCutoverPending('slotB', 'backup-x');
-    // Adversarial rewrite: pending points back to A while the lease still targets B.
-    first.markPendingSwitch('slotA');
+    const original = first.readState();
+    expect(original.pending).toBe('slotB');
+    expect(() => first.markPendingSwitch('slotA')).toThrow('已有待激活的恢复');
+    expect(first.readState()).toEqual(original);
 
+    // Simulate inconsistent persisted state independently of the guarded switch API.
+    first.writeState({ ...original, pending: 'slotA' });
     const restarted = manager(base);
-    await expect(restarted.initializeOnStart()).rejects.toThrow(/恢复维护租约/);
+    await expect(restarted.initializeOnStart()).rejects.toThrow(/恢复维护租约目标 slotB 未激活/);
+    expect(restarted.activeSlot()).toBe('slotA');
+    expect(restarted.restoreCutoverPending()).toEqual(original.restore_cutover_pending);
+    expect(fs.readFileSync(path.join(restarted.slotDir('slotA'), 'mistakes.db'), 'utf8')).toBe('slot-a-data');
+    expect(fs.readFileSync(path.join(restarted.slotDir('slotB'), 'mistakes.db'), 'utf8')).toBe('slot-b-restored');
   });
 
   it('restore_cutover_registration_guards_reject_invalid_input', async () => {

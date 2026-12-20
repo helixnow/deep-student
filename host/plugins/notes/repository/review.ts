@@ -183,7 +183,8 @@ export const noteReviewRepository = {
         const sourceLocation = noteRepository.getNoteLocation(source.id, conn);
         const targetFolderId = sourceLocation?.folderId ?? null;
         const base = takeChars(source.title, 440);
-        const title = noteRepository.generateUniqueNoteTitle(conn, `${base}（AI 审阅副本）`, targetFolderId);
+        const suffix = request.operationId.startsWith('draft-copy:') ? '草稿副本' : 'AI 审阅副本';
+        const title = noteRepository.generateUniqueNoteTitle(conn, `${base}（${suffix}）`, targetFolderId);
         note = noteRepository.createNoteInFolderUncommitted(conn, {
           title, content: request.markdown, tags: source.tags,
         }, targetFolderId);

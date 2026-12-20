@@ -25,6 +25,12 @@
     "no_translation": "无对应翻译"
   },
   "target_section": {
+    "vocab_deck": "翻译生词本",
+    "save_flashcard_failed": "保存生词闪卡失败",
+    "saved_as_flashcard": "已存为生词闪卡，已加入记忆队列",
+    "saved_as_flashcard_short": "已存闪卡",
+    "retry_flashcard_queue": "重试加入复习",
+    "save_as_flashcard": "存为生词闪卡",
     "title": "翻译结果",
     "placeholder": "翻译结果将显示在这里",
     "copy": "复制",

@@ -108,7 +108,7 @@ export interface AttachmentConfigStore {
  * when either side is not a learner-profile JSON (caller falls back to row-level LWW/conflict).
  * Symmetric: newer side by updated_at → version → serialized string; version = max + 1.
  */
-export { mergeProfileJsonForSync } from './src/learner-profile.ts';
+export { isAutomaticProfileHistory, mergeProfileJsonForSync } from './src/learner-profile.ts';
 
 /** Version descriptors required by docs/plugins/ARCHITECTURE.md. */
 export const memoryService = { name: 'memory', version: '1.0.0' } as const;
@@ -138,6 +138,7 @@ export interface MasteryProfileSinkEvidence {
   total: number;
   wrongCount: number;
   recentWrongSummary: string;
+  lastSignalAt?: string | null;
   subject?: string | null;
   relapseCount?: number;
 }

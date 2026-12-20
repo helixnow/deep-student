@@ -193,6 +193,7 @@ interface ThreadActorState {
   childSubagents: Map<string, NestedSubagentStatus>;
   activeBgTasks: Set<string>;
   pendingApproval: PendingToolApproval | null;
+  approvedTools: Set<string>;
   diffSummary: { filesChanged: number; additions: number; deletions: number } | null;
   queue: QueuedTurnTask[];
   processing: boolean;
@@ -279,7 +280,7 @@ export class MeshOrchestrator implements AgentMeshService {
   private chatTimelinePort: ChatTimelinePort | null;
 
   private readonly actors = new Map<string, ThreadActorState>();
-  private readonly sessionApprovedTools = new Map<string, Set<string>>();
+  private readonly resolvingApprovals = new Set<PendingToolApproval>();
   private readonly coordinatorNotifications = new Map<string, CoordinatorWakeNotification[]>();
   private cachedAgents: DetectedCliAgent[] = [DEFAULT_BUILTIN_COORDINATOR_AGENT];
   private initialProbeCompleted = false;
@@ -472,6 +473,29 @@ export class MeshOrchestrator implements AgentMeshService {
 
   // ---- 3. Per-Thread Single-Flight Turn Execution ---------------------------
 
+  // Only persist revision fields already owned by storage. Arguments and env can contain credentials.
+  private cliRevisions(agentId: string) {
+    return {
+      cliOverrideUpdatedAt: this.storage.getCliOverride(agentId)?.updatedAt ?? null,
+      cliTemplateUpdatedAt: agentId.startsWith('custom:')
+        ? this.storage.getCustomTemplate(agentId.slice('custom:'.length))?.updatedAt ?? null
+        : null,
+    };
+  }
+
+  private hasCurrentCliConfig(record: MeshThreadRecord, revisions = this.cliRevisions(record.agentId)): boolean {
+    return (record.meta.cliOverrideUpdatedAt ?? null) === revisions.cliOverrideUpdatedAt &&
+      (record.meta.cliTemplateUpdatedAt ?? null) === revisions.cliTemplateUpdatedAt;
+  }
+
+  private getOwnedThread(threadId: string, chatSessionId?: string): MeshThreadRecord | null {
+    const record = this.storage.getThread(threadId.trim());
+    if (record && chatSessionId !== undefined && record.chatSessionId !== chatSessionId.trim()) {
+      throw new Error('AGENT_MESH_THREAD_MISMATCH: thread belongs to a different chat session');
+    }
+    return record;
+  }
+
   async startTurn(rawInput: StartMeshTurnInput): Promise<StartMeshTurnResult> {
     this.ensureKillSwitchClear();
     const chatSessionId = rawInput.chatSessionId?.trim();
@@ -481,6 +505,11 @@ export class MeshOrchestrator implements AgentMeshService {
       throw new Error('AGENT_MESH_INVALID_TURN: chatSessionId, agentId, and prompt are required');
     }
 
+    const rosterName = (rawInput.rosterName?.trim().replace(/^@+/, '') || agentId).toLowerCase();
+    const requestedId = rawInput.threadId?.trim();
+    const candidate = requestedId
+      ? this.getOwnedThread(requestedId, chatSessionId)
+      : this.storage.findLatestThreadForRoster(chatSessionId, rosterName);
     const existingBinding = this.storage.getWorkspaceBinding(chatSessionId);
     const explicitRootPath = rawInput.rootPath?.trim() ?? '';
     const rootPath = this.resolveSafeWorkspaceRoot(
@@ -488,22 +517,28 @@ export class MeshOrchestrator implements AgentMeshService {
       explicitRootPath || null,
       existingBinding?.rootPath ?? null,
     );
+    const revisions = this.cliRevisions(agentId);
+    const member = this.storage.getSwarmMember(chatSessionId, rosterName);
+    const compatible = candidate &&
+      (!member || (member.agentId === agentId && member.threadId === candidate.threadId)) &&
+      candidate.agentId === agentId && candidate.rosterName === rosterName &&
+      candidate.rootPath === rootPath && this.hasCurrentCliConfig(candidate, revisions);
+    if (requestedId && candidate && !compatible) {
+      throw new Error('AGENT_MESH_THREAD_MISMATCH: thread belongs to a different member, workspace or CLI profile');
+    }
+    // Native IDs are scoped to existing thread bindings. Null explicitly starts a new conversation.
+    const resumeId = rawInput.resumeSessionId?.trim();
+    if (resumeId && (!compatible || candidate.externalSessionId !== resumeId)) {
+      throw new Error('AGENT_MESH_RESUME_MISMATCH: native session does not match this thread');
+    }
+    const reset = rawInput.resumeSessionId !== undefined && !resumeId;
+    const reusable = compatible && !reset ? candidate : null;
+    const threadId = reusable?.threadId ?? (!candidate && requestedId ? requestedId : `thr_${randomUUID()}`);
+
     if (!existingBinding && explicitRootPath.length > 0 && !isFilesystemRootPath(explicitRootPath)) {
       const bound = this.storage.setWorkspaceBinding(chatSessionId, rootPath);
       this.emit({ type: 'workspace_bound', chatSessionId, binding: bound });
     }
-
-    const rosterName = (rawInput.rosterName?.trim().replace(/^@+/, '') || agentId).toLowerCase();
-
-    // Reuse existing thread if `threadId` given or if session already has a resumable thread for this rosterName.
-    const reusable = rawInput.threadId
-      ? this.storage.getThread(rawInput.threadId)
-      : this.storage.findLatestThreadForAgent(chatSessionId, rosterName);
-    const threadId = rawInput.threadId?.trim() || reusable?.threadId || `thr_${randomUUID()}`;
-    const resumeSessionId =
-      rawInput.resumeSessionId !== undefined
-        ? rawInput.resumeSessionId
-        : (reusable?.externalSessionId ?? null);
 
     let nativeTimeline: NativeTurnTimelineSession | null = null;
     if (rawInput.timelineMode === 'native_chat' && this.chatTimelinePort) {
@@ -515,6 +550,7 @@ export class MeshOrchestrator implements AgentMeshService {
         model: rawInput.model,
         prompt,
         userPrompt: rawInput.userPrompt,
+        contextRefs: rawInput.contextRefs,
         userMessageId: rawInput.userMessageId,
         assistantMessageId: rawInput.assistantMessageId,
         skipUserMessageSave: rawInput.skipUserMessageSave,
@@ -525,6 +561,7 @@ export class MeshOrchestrator implements AgentMeshService {
 
     const nextMeta: Record<string, unknown> = {
       ...(reusable?.meta ?? {}),
+      ...revisions,
       ...(rawInput.timelineMode ? { timelineMode: rawInput.timelineMode } : {}),
     };
 
@@ -534,11 +571,20 @@ export class MeshOrchestrator implements AgentMeshService {
       agentId,
       rosterName,
       rootPath,
-      externalSessionId: resumeSessionId,
+      externalSessionId: reusable?.externalSessionId ?? null,
       status: reusable && this.isActorBusy(threadId) ? reusable.status : 'running',
       humanControlled: reusable?.humanControlled ?? false,
       meta: nextMeta,
     });
+
+    // Bind once at submission. A late startup, session_bound or completion from a previous
+    // actor must not move a reassigned roster back to its old CLI or native conversation.
+    if (member?.agentId === agentId && member.threadId !== threadId) {
+      this.swarm.setMemberActivity(chatSessionId, rosterName, {
+        threadId, externalSessionId: record.externalSessionId, status: 'working',
+        activeChildCount: 0, activeBgTaskCount: 0,
+      });
+    }
 
     const actor = this.getOrCreateActor(record);
     const wasBusy = actor.processing || actor.queue.length > 0;
@@ -730,7 +776,7 @@ export class MeshOrchestrator implements AgentMeshService {
     const targets: MeshThreadRecord[] = [];
 
     if (input.threadId) {
-      const found = this.storage.getThread(input.threadId);
+      const found = this.getOwnedThread(input.threadId, input.chatSessionId);
       if (found) targets.push(found);
     } else if (input.chatSessionId) {
       for (const t of this.storage.listThreadsBySession(input.chatSessionId)) {
@@ -759,7 +805,7 @@ export class MeshOrchestrator implements AgentMeshService {
       await this.fileLeases.releaseAgentLeases(thread.rosterName, thread.threadId);
       this.emitLeasesUpdated(thread.rootPath);
       this.storage.updateThreadPatch(thread.threadId, { status: 'stopped' });
-      this.swarm.setMemberActivity(thread.chatSessionId, thread.rosterName, {
+      this.updateThreadMember(thread, {
         activeChildCount: 0,
         activeBgTaskCount: 0,
         status: 'stopped',
@@ -787,68 +833,66 @@ export class MeshOrchestrator implements AgentMeshService {
       }
     }
 
-    if (!targetActor || !targetActor.pendingApproval) {
-      return { delivered: false, threadId: input.threadId ?? null };
-    }
+    const actor = targetActor;
+    const approval = actor?.pendingApproval;
+    const adapter = actor?.activeAdapter;
+    const turn = actor?.activeTurnAbort;
+    const failed = { delivered: false, threadId: actor?.threadId ?? input.threadId ?? null };
+    if (!actor || !approval || approval.requestId !== input.requestId || !adapter?.respondApproval ||
+        !turn || turn.signal.aborted || this.resolvingApprovals.has(approval)) return failed;
 
-    const approval = targetActor.pendingApproval;
-    const thread = this.storage.getThread(targetActor.threadId);
-    const readOnlyBlocked =
-      targetActor.activeTurnReadOnly &&
-      input.approved &&
+    const thread = this.storage.getThread(actor.threadId);
+    if (!thread) return failed;
+    const current = () => !this.disposed && !turn.signal.aborted && this.actors.get(actor.threadId) === actor &&
+      actor.activeTurnAbort === turn && actor.activeAdapter === adapter && actor.pendingApproval === approval;
+    const readOnlyBlocked = actor.activeTurnReadOnly && input.approved &&
       isMutatingOrExecTool(approval.toolName, approval.command);
-    const effectiveApproved = readOnlyBlocked ? false : input.approved;
-    const effectiveReason = readOnlyBlocked
+    let approved = input.approved && !readOnlyBlocked;
+    let reason = readOnlyBlocked
       ? `Tool "${approval.toolName}" is blocked because this turn is running in read-only mode (readOnly: true).`
       : input.reason;
-
-    if (effectiveApproved && input.scope === 'session' && thread) {
-      const set = this.sessionApprovedTools.get(thread.chatSessionId) ?? new Set<string>();
-      set.add(approval.toolName);
-      this.sessionApprovedTools.set(thread.chatSessionId, set);
-    }
-
-    // If approving a file-mutating tool with a target path, acquire FileLease before releasing CLI!
-    if (effectiveApproved && thread && approval.targetPath && isFileMutatingTool(approval.toolName)) {
-      const leaseRes = await this.fileLeases.acquireLease({
-        rootPath: thread.rootPath,
-        patterns: [approval.targetPath],
-        holderAgentId: thread.rosterName,
-        threadId: thread.threadId,
-        waitMs: this.approvalLeaseWaitMs,
-      });
-      this.emitLeasesUpdated(thread.rootPath);
-      if (!leaseRes.granted && leaseRes.conflict) {
-        const conflictReason = `Path "${approval.targetPath}" is currently leased by @${leaseRes.conflict.holderAgentId}. Coordinate on the board or edit disjoint files first.`;
-        await targetActor.activeAdapter?.respondApproval?.(
-          targetActor.threadId,
-          input.requestId,
-          { approved: false, reason: conflictReason },
-        );
-        targetActor.pendingApproval = null;
-        this.restoreThreadRunningStatusAfterApproval(targetActor);
-        return { delivered: true, threadId: targetActor.threadId };
+    let rollback: (() => boolean) | undefined;
+    this.resolvingApprovals.add(approval);
+    try {
+      if (approved && approval.targetPath && isFileMutatingTool(approval.toolName)) {
+        const lease = await this.fileLeases.acquireLease({
+          rootPath: thread.rootPath,
+          patterns: [approval.targetPath],
+          holderAgentId: thread.rosterName,
+          threadId: thread.threadId,
+          waitMs: this.approvalLeaseWaitMs,
+          onNewLease: (release) => { rollback = release; },
+        });
+        this.emitLeasesUpdated(thread.rootPath);
+        if (!lease.granted) {
+          approved = false;
+          reason = lease.conflict
+            ? `Path "${approval.targetPath}" is currently leased by @${lease.conflict.holderAgentId}. Coordinate on the board or edit disjoint files first.`
+            : `Could not acquire a file lease for "${approval.targetPath}".`;
+        }
       }
-    }
+      if (!current()) return failed;
+      const delivered = await adapter.respondApproval(actor.threadId, approval.requestId, { approved, reason });
+      if (!delivered || !current()) return failed;
 
-    const delivered =
-      (await targetActor.activeAdapter?.respondApproval?.(targetActor.threadId, input.requestId, {
-        approved: effectiveApproved,
-        reason: effectiveReason,
-      })) ?? false;
-
-    targetActor.pendingApproval = null;
-    this.restoreThreadRunningStatusAfterApproval(targetActor);
-    if (thread) {
+      rollback = undefined;
+      if (approved && input.scope === 'session') {
+        actor.approvedTools.add(approval.toolName);
+      }
+      actor.pendingApproval = null;
+      this.restoreThreadRunningStatusAfterApproval(actor);
       this.emit({
         type: 'approval_resolved',
         chatSessionId: thread.chatSessionId,
         threadId: thread.threadId,
-        requestId: input.requestId,
-        approved: effectiveApproved,
+        requestId: approval.requestId,
+        approved,
       });
+      return { delivered: true, threadId: actor.threadId };
+    } finally {
+      this.resolvingApprovals.delete(approval);
+      if (rollback?.()) this.emitLeasesUpdated(thread.rootPath);
     }
-    return { delivered, threadId: targetActor.threadId };
   }
 
   // ---- 7. Human Takeover Lock (`human_controlled`) --------------------------
@@ -861,21 +905,26 @@ export class MeshOrchestrator implements AgentMeshService {
     let targetLabel = input.rosterName || input.agentId || input.threadId || '';
 
     if (input.threadId) {
-      const updatedThread = this.storage.updateThreadPatch(input.threadId, { humanControlled });
+      const owned = this.getOwnedThread(input.threadId, chatSessionId);
+      const updatedThread = owned && this.storage.updateThreadPatch(owned.threadId, { humanControlled });
       if (updatedThread) {
         targetLabel = updatedThread.rosterName;
-        this.swarm.setMemberHumanControlled(
-          updatedThread.chatSessionId,
-          updatedThread.rosterName,
-          humanControlled,
-        );
+        if (this.isCurrentMemberThread(updatedThread)) {
+          this.swarm.setMemberHumanControlled(
+            updatedThread.chatSessionId,
+            updatedThread.rosterName,
+            humanControlled,
+          );
+        }
         this.emitThreadUpdated(updatedThread.threadId);
       }
     } else if (input.rosterName || input.agentId) {
       const handle = (input.rosterName ?? input.agentId ?? '').trim().replace(/^@+/, '');
       targetLabel = handle;
       this.swarm.setMemberHumanControlled(chatSessionId, handle, humanControlled);
-      const thread = this.storage.findLatestThreadForAgent(chatSessionId, handle);
+      const thread = input.rosterName
+        ? this.storage.findLatestThreadForRoster(chatSessionId, handle.toLowerCase())
+        : this.storage.findLatestThreadForAgent(chatSessionId, handle);
       if (thread) {
         this.storage.updateThreadPatch(thread.threadId, { humanControlled });
         this.emitThreadUpdated(thread.threadId);
@@ -1436,6 +1485,7 @@ export class MeshOrchestrator implements AgentMeshService {
         childSubagents: new Map(),
         activeBgTasks: new Set(),
         pendingApproval: null,
+        approvedTools: new Set(),
         diffSummary: null,
         queue: [],
         processing: false,
@@ -1451,6 +1501,20 @@ export class MeshOrchestrator implements AgentMeshService {
       this.actors.set(record.threadId, actor);
     }
     return actor;
+  }
+
+  private isCurrentMemberThread(record: MeshThreadRecord): boolean {
+    const member = this.storage.getSwarmMember(record.chatSessionId, record.rosterName);
+    return member?.threadId === record.threadId && member.agentId === record.agentId;
+  }
+
+  private updateThreadMember(
+    record: MeshThreadRecord,
+    update: Parameters<SwarmEngine['setMemberActivity']>[2],
+  ): void {
+    if (this.isCurrentMemberThread(record)) {
+      this.swarm.setMemberActivity(record.chatSessionId, record.rosterName, update);
+    }
   }
 
   private isActorBusy(threadId: string): boolean {
@@ -1507,11 +1571,14 @@ export class MeshOrchestrator implements AgentMeshService {
 
     const customTemplates = this.storage.listCustomTemplates();
     const cliOverrides = this.storage.listCliOverrides();
-    const adapter = this.adapters.getAdapter(record.agentId, customTemplates, cliOverrides);
+    const currentConfig = this.hasCurrentCliConfig(record);
+    const adapter = currentConfig ? this.adapters.getAdapter(record.agentId, customTemplates, cliOverrides) : null;
     if (!adapter) {
-      const unavailableMsg = `AGENT_MESH_ADAPTER_UNAVAILABLE: CLI adapter "${record.agentId}" is not available`;
+      const unavailableMsg = currentConfig
+        ? `AGENT_MESH_ADAPTER_UNAVAILABLE: CLI adapter "${record.agentId}" is not available`
+        : 'AGENT_MESH_CLI_CONFIG_CHANGED: CLI profile changed while this turn was queued';
       this.storage.updateThreadPatch(actor.threadId, { status: 'failed' });
-      this.swarm.setMemberActivity(record.chatSessionId, record.rosterName, { status: 'failed' });
+      this.updateThreadMember(record, { status: 'failed' });
       this.emitThreadUpdated(actor.threadId);
       timeline?.finalizeTurn({ status: 'failed', error: unavailableMsg });
       throw new Error(unavailableMsg);
@@ -1592,11 +1659,10 @@ export class MeshOrchestrator implements AgentMeshService {
       }
 
       this.storage.updateThreadPatch(actor.threadId, { status: 'running' });
-      this.swarm.setMemberActivity(record.chatSessionId, record.rosterName, {
+      this.updateThreadMember(record, {
         activeChildCount: 0,
         activeBgTaskCount: 0,
         status: 'working',
-        threadId: record.threadId,
       });
       this.emitThreadUpdated(actor.threadId);
 
@@ -1632,24 +1698,32 @@ export class MeshOrchestrator implements AgentMeshService {
         : task.prompt;
 
       try {
-        const refreshedThread = this.storage.getThread(actor.threadId)!;
+        // Check again after async checkpoint and bridge setup; a replaced adapter may have been disposed.
+        if (!this.hasCurrentCliConfig(record)) {
+          throw new Error('AGENT_MESH_CLI_CONFIG_CHANGED: CLI profile changed before launch');
+        }
+        const onEvent = (ev: NormalizedRuntimeEvent) => {
+          if (actor.activeTurnAbort === abortController && !abortController.signal.aborted) {
+            this.handleAdapterRuntimeEvent(actor, record, ev, timeline);
+          }
+        };
         const streamOrHandle = await adapter.startOrResumeTurn({
           threadId: record.threadId,
           cwd: record.rootPath,
           prompt: fullPrompt,
-          resumeSessionId: refreshedThread.externalSessionId,
+          resumeSessionId: adapter.capabilities.sessionResume ? record.externalSessionId : null,
           mcp: mcpSpec,
           env: mcpSpec.envVars,
           signal: abortController.signal,
           readOnly: task.readOnly,
           model: task.model,
           reasoningEffort: task.reasoningEffort,
-          onEvent: (ev) => this.handleAdapterRuntimeEvent(actor, record, ev, timeline),
+          onEvent,
         });
 
         if (streamOrHandle && Symbol.asyncIterator in Object(streamOrHandle)) {
           for await (const ev of streamOrHandle as AsyncIterable<NormalizedRuntimeEvent>) {
-            this.handleAdapterRuntimeEvent(actor, record, ev, timeline);
+            onEvent(ev);
           }
         } else if (
           streamOrHandle &&
@@ -1658,7 +1732,7 @@ export class MeshOrchestrator implements AgentMeshService {
           streamOrHandle.events
         ) {
           for await (const ev of streamOrHandle.events) {
-            this.handleAdapterRuntimeEvent(actor, record, ev, timeline);
+            onEvent(ev);
           }
           if (streamOrHandle.completion) {
             await streamOrHandle.completion;
@@ -1671,7 +1745,7 @@ export class MeshOrchestrator implements AgentMeshService {
         // while nested child subagents or background tasks are still running!
         if (this.actorHasActiveChildren(actor) && !abortController.signal.aborted) {
           this.storage.updateThreadPatch(actor.threadId, { status: 'waiting_children' });
-          if (this.storage.getSwarmMember(record.chatSessionId, record.rosterName)) {
+          if (this.isCurrentMemberThread(record)) {
             this.swarm.settleMemberTurn(record.chatSessionId, record.rosterName, {
               hasActiveChildren: true,
             });
@@ -1772,14 +1846,13 @@ export class MeshOrchestrator implements AgentMeshService {
     });
 
     // 5) Settle swarm member if registered in a swarm session!
-    const swarmMember = this.storage.getSwarmMember(record.chatSessionId, record.rosterName);
-    if (swarmMember) {
+    if (this.isCurrentMemberThread(record)) {
       if (terminalStatus === 'idle') {
         this.swarm.settleMemberTurn(record.chatSessionId, record.rosterName, {
           hasActiveChildren: false,
         });
       } else if (terminalStatus === 'failed') {
-        this.swarm.setMemberActivity(record.chatSessionId, record.rosterName, {
+        this.updateThreadMember(record, {
           activeChildCount: 0,
           activeBgTaskCount: 0,
           status: 'failed',
@@ -1887,10 +1960,12 @@ export class MeshOrchestrator implements AgentMeshService {
         break;
       }
       case 'session_bound': {
+        const previous = this.storage.getThread(actor.threadId)?.externalSessionId;
+        if (previous && previous !== event.externalSessionId) actor.approvedTools.clear();
         this.storage.updateThreadPatch(actor.threadId, {
           externalSessionId: event.externalSessionId,
         });
-        this.swarm.setMemberActivity(record.chatSessionId, record.rosterName, {
+        this.updateThreadMember(record, {
           externalSessionId: event.externalSessionId,
         });
         this.emitThreadUpdated(actor.threadId);
@@ -1943,34 +2018,6 @@ export class MeshOrchestrator implements AgentMeshService {
       return;
     }
 
-    // Auto-check FileLeaseTable for file-mutating tools when session approval is remembered!
-    const remembered = this.sessionApprovedTools
-      .get(record.chatSessionId)
-      ?.has(event.toolName);
-    if (remembered) {
-      if (event.targetPath && isFileMutatingTool(event.toolName)) {
-        const lease = await this.fileLeases.acquireLease({
-          rootPath: record.rootPath,
-          patterns: [event.targetPath],
-          holderAgentId: record.rosterName,
-          threadId: record.threadId,
-          waitMs: this.approvalLeaseWaitMs,
-        });
-        this.emitLeasesUpdated(record.rootPath);
-        if (!lease.granted && lease.conflict) {
-          await actor.activeAdapter?.respondApproval?.(record.threadId, event.requestId, {
-            approved: false,
-            reason: `File "${event.targetPath}" is leased by @${lease.conflict.holderAgentId}.`,
-          });
-          return;
-        }
-      }
-      await actor.activeAdapter?.respondApproval?.(record.threadId, event.requestId, {
-        approved: true,
-      });
-      return;
-    }
-
     const pending: PendingToolApproval = {
       requestId: event.requestId,
       threadId: record.threadId,
@@ -1981,8 +2028,21 @@ export class MeshOrchestrator implements AgentMeshService {
       requestedAt: new Date().toISOString(),
     };
     actor.pendingApproval = pending;
+    if (actor.approvedTools.has(event.toolName)) {
+      // Reuse the same turn ownership and lease checks as a manual response. If the CLI
+      // did not receive it, keep this request visible rather than silently losing it.
+      try {
+        const receipt = await this.respondApproval({
+          threadId: record.threadId, requestId: event.requestId, approved: true,
+        });
+        if (receipt.delivered) return;
+      } catch (error) {
+        this.logger.warn(`[agent-mesh] session approval delivery failed: ${String(error)}`);
+      }
+      if (actor.pendingApproval !== pending || !actor.activeTurnAbort || actor.activeTurnAbort.signal.aborted) return;
+    }
     this.storage.updateThreadPatch(record.threadId, { status: 'waiting_approval' });
-    this.swarm.setMemberActivity(record.chatSessionId, record.rosterName, {
+    this.updateThreadMember(record, {
       status: 'waiting_approval',
     });
     this.emitThreadUpdated(record.threadId);
@@ -2013,13 +2073,13 @@ export class MeshOrchestrator implements AgentMeshService {
 
     if (actor.mainTurnSettled && hasChildren && !actor.pendingApproval) {
       this.storage.updateThreadPatch(record.threadId, { status: 'waiting_children' });
-      this.swarm.setMemberActivity(record.chatSessionId, record.rosterName, {
+      this.updateThreadMember(record, {
         activeChildCount: runningChildren,
         activeBgTaskCount: bgCount,
         status: 'waiting_children',
       });
     } else {
-      this.swarm.setMemberActivity(record.chatSessionId, record.rosterName, {
+      this.updateThreadMember(record, {
         activeChildCount: runningChildren,
         activeBgTaskCount: bgCount,
       });
@@ -2054,7 +2114,7 @@ export class MeshOrchestrator implements AgentMeshService {
         : 'running';
     const record = this.storage.updateThreadPatch(actor.threadId, { status: nextStatus });
     if (record) {
-      this.swarm.setMemberActivity(record.chatSessionId, record.rosterName, {
+      this.updateThreadMember(record, {
         status: nextStatus === 'waiting_children' ? 'waiting_children' : 'working',
       });
       this.emitThreadUpdated(record.threadId);
@@ -2109,12 +2169,10 @@ export class MeshOrchestrator implements AgentMeshService {
     const binding = this.storage.getWorkspaceBinding(req.chatSessionId);
     await this.startTurn({
       chatSessionId: req.chatSessionId,
-      threadId: req.member.threadId ?? undefined,
       agentId: req.member.agentId,
       rosterName: req.member.rosterName,
       rootPath: binding?.rootPath,
       ownedGlobs: req.member.ownedGlobs,
-      resumeSessionId: req.member.externalSessionId,
       prompt: formatSwarmWakePrompt(req),
     });
   }
@@ -2123,10 +2181,9 @@ export class MeshOrchestrator implements AgentMeshService {
     if (req.member.agentId === 'deepstudent') {
       return false;
     }
-    const thread = req.member.threadId
-      ? this.storage.getThread(req.member.threadId)
-      : this.storage.findLatestThreadForAgent(req.chatSessionId, req.member.rosterName);
-    if (!thread) return false;
+    if (!req.member.threadId) return false;
+    const thread = this.getOwnedThread(req.member.threadId, req.chatSessionId);
+    if (!thread || !this.isCurrentMemberThread(thread)) return false;
     const res = await this.steerTurn({
       threadId: thread.threadId,
       chatSessionId: req.chatSessionId,
@@ -2243,12 +2300,14 @@ export class MeshOrchestrator implements AgentMeshService {
 
   private resolveTargetThread(input: SteerMeshTurnInput): MeshThreadRecord | null {
     if (input.threadId) {
-      return this.storage.getThread(input.threadId);
+      return this.getOwnedThread(input.threadId, input.chatSessionId);
     }
     if (input.chatSessionId) {
       const handle = (input.rosterName ?? input.agentId ?? '').trim().replace(/^@+/, '');
       if (handle) {
-        return this.storage.findLatestThreadForAgent(input.chatSessionId, handle);
+        return input.rosterName
+          ? this.storage.findLatestThreadForRoster(input.chatSessionId, handle.toLowerCase())
+          : this.storage.findLatestThreadForAgent(input.chatSessionId, handle);
       }
       const threads = this.storage.listThreadsBySession(input.chatSessionId);
       const running = [...threads]

@@ -7,6 +7,7 @@
 import { rustTrim, decodeUtf8Strict } from '../../../platform/util/index.ts';
 import { ioMessage } from '../../../platform/paths/io-error.ts';
 import { parseSyncManifest } from './remote-manifest.ts';
+import { schemaMismatchError } from './manifest-upload.ts';
 import { dirname, join } from '../../../platform/util/path.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import { utf8Encode } from '../../../platform/crypto/encoding.ts';
@@ -21,13 +22,20 @@ import type { SyncLogger } from '../src/log.ts';
 import { filterPendingChangesForDatabase, pendingHasChanges } from '../src/change-log.ts';
 import { rowSyncTables } from '../src/classification.ts';
 import { isJsonObject, jsonChunksLossless, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
-import { createManifest, detectConflicts, totalConflicts, type DatabaseSyncState, type SyncManifest } from '../src/merge.ts';
+import { createManifest, detectConflicts, type DatabaseSyncState, type SyncManifest } from '../src/merge.ts';
 import { toRfc3339 as nowRfc3339 } from '../../../platform/time/index.ts';
-import { enrichChangesWithData, getDatabaseSyncState } from '../repository/record-data.ts';
+import { enrichChangesWithData, getDatabaseSyncState, getRecordData } from '../repository/record-data.ts';
+import { incompleteUpsertsShadowedByDelete } from '../repository/apply-batch.ts';
+import { shouldSkipShadowedIncompleteUpsert } from '../repository/apply-order.ts';
 import { getPendingChanges } from '../repository/change-log.ts';
-import { encodeCompositeRecordId, logicalRecordId, parseRecordKeyValues, syncCompositeKeyColumns, usesLegacyColonRecordKey } from '../repository/sqlite-values.ts';
+import { localOnlyPendingRows } from '../repository/snapshot-scope.ts';
+import { encodeCompositeRecordId, logicalRecordId, parseRecordKeyValues, syncCompositeKeyColumns, tableExists, tableHasColumn, usesLegacyColonRecordKey } from '../repository/sqlite-values.ts';
 import { applyDownloadedChangesToDatabases, inferDatabaseFromTable, type MasteryHooks } from '../repository/apply-databases.ts';
 import { activeV5HeadCommit } from '../repository/v5-head-commit.ts';
+import { checkPendingFilePurges } from '../repository/file-purge-conflict.ts';
+import { checkPendingRecordDecisions } from '../repository/conflicts.ts';
+import { checkOfflineImport } from '../repository/transfer-guard.ts';
+import { checkOfflineAttachments } from '../repository/transfer-attachments.ts';
 
 const databases: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -71,37 +79,33 @@ export function collectLocalManifest(
     let db: DatabaseHandle;
     try {
       db = open(storage, name);
-    } catch {
-      // boundary-allow empty-catch: Rust 用 `if let Ok(conn)` 跳过无法打开的库，且不记录日志。
-      continue;
+    } catch (error) {
+      throw new CommandError(`打开数据库 ${name} 失败: ${message(error)}`);
     }
     try {
-      try {
-        const state = getDatabaseSyncState(db, name);
-        localDatabases[name] = {
-          schema_version: state.schema_version,
-          data_version: state.data_version,
-          checksum: state.checksum,
-          last_updated_at: state.last_updated_at,
-        };
-      } catch { // boundary-allow empty-catch: Rust 用 `if let Ok(state)` 跳过状态读取失败，且不记录日志。
-      }
+      // Legacy imports without a migration ledger have no schema to advertise.
+      if (tableExists(db, 'refinery_schema_history')) localDatabases[name] = getDatabaseSyncState(db, name);
       if (!withChanges) continue;
-      try {
-        const pending = filterPendingChangesForDatabase(getPendingChanges(db, null, null), name);
-        if (!pendingHasChanges(pending)) continue;
-        try {
-          const enriched = enrichChangesWithData(db, pending.entries, idColumns);
-          for (const change of enriched) {
-            change.database_name = name;
-            changes.push(change);
-          }
-        } catch (error) {
-          // Rust warn! 后继续导出。
-          logger?.warn(`[data_governance] 补全数据库 ${name} 变更数据失败: ${message(error)}`);
-        }
-      } catch { // boundary-allow empty-catch: Rust 用 `if let Ok(pending)` 跳过待同步查询失败，且不记录日志。
+      const pending = filterPendingChangesForDatabase(getPendingChanges(db, null, null), name);
+      if (!pendingHasChanges(pending)) continue;
+      const localOnly = localOnlyPendingRows(db, name);
+      const entries = pending.entries.filter(entry => !localOnly?.ids.has(String(entry.id)));
+      const enriched = enrichChangesWithData(db, entries, idColumns, { readOnly: true });
+      // The transfer format has no place to report withheld owners. Reject
+      // before opening the output instead of emitting a misleading partial file.
+      if (name === 'vfs') checkPendingFilePurges(db, enriched);
+      checkPendingRecordDecisions(db, enriched);
+      const shadowed = incompleteUpsertsShadowedByDelete(enriched);
+      for (const change of enriched) {
+        if (shouldSkipShadowedIncompleteUpsert(change, shadowed)) continue;
+        const purge = change.operation === 'Delete' && tableHasColumn(db, change.table_name, 'deleted_at')
+          && getRecordData(db, change.table_name, change.record_id, idColumns.get(change.table_name) ?? 'id') === null;
+        changes.push({ ...change, database_name: name, ...(purge ? { hard_delete: true } : {}) });
       }
+    } catch (error) {
+      const detail = `读取数据库 ${name} 的同步信息失败: ${message(error)}`;
+      logger?.error(`[data_governance] ${detail}`);
+      throw new CommandError(detail);
     } finally {
       storage.close(db);
     }
@@ -141,13 +145,32 @@ export async function exportSyncData(
     output = join(storage.locations.activeDir, 'sync_export.json');
   }
 
+  try { await checkOfflineAttachments(changes); }
+  catch (error) { throw new CommandError(message(error)); }
   try {
     fs.mkdirSync(dirname(output), { recursive: true });
   } catch (error) {
     throw new CommandError(`创建目录失败: ${message(error)}`);
   }
 
-  writeSyncExportData(output, exportData);
+  // A partial write must never truncate the last usable export. Publish only
+  // after all chunks, including the final close, have completed successfully.
+  const temporaryName = `.sync-export-${globalThis.crypto.randomUUID()}.tmp`;
+  const temporary = join(dirname(output), temporaryName);
+  try {
+    writeSyncExportData(temporary, exportData, 'wx');
+    await fs.rename(temporary, output);
+  } catch (error) {
+    if (fs.existsSync(temporary) && fs.tmpDir()) {
+      try {
+        const dir = await fs.mkdtemp(join(fs.tmpDir(), 'incomplete-sync-export-'));
+        await fs.rename(temporary, join(dir, temporaryName));
+      }
+      catch (cleanupError) { logger?.warn(`无法移动未完成的导出文件: ${message(cleanupError)}`); }
+    }
+    if (error instanceof CommandError) throw error;
+    throw new CommandError(`写入文件失败: ${ioMessage(error)}`);
+  }
   logger?.info(`[data_governance] 同步数据已导出: path=${output}, changes=${changes.length}`);
 
   return {
@@ -191,16 +214,20 @@ function parseImportData(text: string): SyncExportData {
 }
 
 /** commands_sync.rs:2518: create precedes serialization; IO and encoding errors differ. */
-export function writeSyncExportData(path: string, data: SyncExportData): void {
+export function writeSyncExportData(path: string, data: SyncExportData, mode: 'w' | 'wx' = 'w'): void {
   let fd: number;
-  try { fd = fs.openSync(path, 'w'); }
+  try { fd = fs.openSync(path, mode); }
   catch (error) { throw new CommandError(`写入文件失败: ${ioMessage(error)}`); }
   try {
     const buffer = new Uint8Array(8192);
     let used = 0;
     const flush = () => {
       try {
-        for (let offset = 0; offset < used;) offset += fs.writeSync(fd, buffer, offset, used - offset);
+        for (let offset = 0; offset < used;) {
+          const written = fs.writeSync(fd, buffer, offset, used - offset);
+          if (written <= 0 || written > used - offset) throw new Error('未能写入完整的同步数据');
+          offset += written;
+        }
         used = 0;
       } catch (error) { throw new CommandError(`写入文件失败: ${ioMessage(error)}`); }
     };
@@ -233,8 +260,7 @@ export function writeSyncExportData(path: string, data: SyncExportData): void {
     flush();
   } finally {
     try { fs.closeSync(fd); }
-    catch { // boundary-allow empty-catch: Rust File Drop ignores close errors after the explicit writer flush.
-    }
+    catch (error) { throw new CommandError(`写入文件失败: ${ioMessage(error)}`); }
   }
 }
 
@@ -267,10 +293,15 @@ export async function importSyncData(
   validateUserPath(inputPath);
 
   const importData = readSyncImportData(inputPath);
+  if (importData.manifest.format_version > 4) {
+    throw new CommandError(`不支持的同步文件版本 ${importData.manifest.format_version}，请升级当前客户端`);
+  }
 
   const deviceId = await paths.deviceId();
   const local = collectLocalManifest(storage, deviceId, false, logger);
   const detection = detectConflicts(local.manifest, importData.manifest);
+  const incompatible = schemaMismatchError(detection);
+  if (incompatible) throw new CommandError(`导入文件的数据库版本不兼容: ${incompatible.message}`);
 
   let mergeStrategy: 'KeepLocal' | 'UseCloud' | 'KeepLatest' | 'Manual';
   const rawStrategy = strategy ?? 'keep_latest';
@@ -295,6 +326,21 @@ export async function importSyncData(
     const paths = databases.filter(name => destinations.has(name)).map(name => storage.pathOf(name));
     const activeCommits = () => paths.flatMap(path => activeV5HeadCommit(path) ?? []);
     for (let commits = activeCommits(); commits.length; commits = activeCommits()) await Promise.all(commits);
+    // A package can contain both independent learning events and the card
+    // that generated them, in separate databases. Check all destinations
+    // before committing the first one, then recheck under each write lock.
+    try {
+      for (const name of databases) {
+        if (!destinations.has(name) || !fs.existsSync(storage.pathOf(name))) continue;
+        const group = importData.pending_changes.filter(row => (row.database_name ?? inferDatabaseFromTable(row.table_name)) === name);
+        const db = open(storage, name);
+        try {
+          if (name === 'vfs') checkPendingFilePurges(db, group);
+          await checkOfflineAttachments(group, { db, storage, blobsDir: join(storage.locations.activeDir, 'vfs_blobs') });
+          checkOfflineImport(db, group, deviceId);
+        } finally { storage.close(db); }
+      }
+    } catch (error) { throw new CommandError(message(error)); }
     let applied;
     try {
       applied = applyDownloadedChangesToDatabases(
@@ -304,6 +350,7 @@ export async function importSyncData(
         deviceId,
         mastery,
         logger,
+        { deferConflictingOverwrite: mergeStrategy === 'Manual', offlineImport: true },
       );
     } catch (error) {
       logger?.error(`[data_governance] 应用导入变更失败: ${message(error)}`);
@@ -316,11 +363,12 @@ export async function importSyncData(
     logger?.info(`[data_governance] 导入变更应用完成: applied=${importedChanges}, failed=${failed}, skipped=${applied.total_skipped}`);
   }
 
-  logger?.info(`[data_governance] 同步数据导入完成: applied=${importedChanges}, failed=${failed}, conflicts=${totalConflicts(detection)}`);
+  logger?.info(`[data_governance] 同步数据导入完成: applied=${importedChanges}, failed=${failed}, conflicts=${recordConflicts}`);
 
   let errorMessage: string | null = null;
-  if (recordConflicts > 0 && mergeStrategy === 'Manual') {
-    errorMessage = `已保留本地数据并记录 ${recordConflicts} 个冲突快照，请在冲突面板逐条裁决。`;
+  if (recordConflicts > 0) {
+    errorMessage = `已记录 ${recordConflicts} 个冲突快照，请在冲突面板逐条裁决。`;
+    if (failed > 0) errorMessage += `另有 ${failed} 条变更应用失败。`;
   } else if (failed > 0) {
     errorMessage = `${failed}条变更应用失败`;
   } else if (incompleteSkipped > 0) {
@@ -330,8 +378,8 @@ export async function importSyncData(
   return {
     success: failed === 0,
     imported_changes: importedChanges,
-    conflicts_detected: Math.max(recordConflicts, totalConflicts(detection)),
-    needs_manual_resolution: mergeStrategy === 'Manual' && recordConflicts > 0,
+    conflicts_detected: recordConflicts,
+    needs_manual_resolution: recordConflicts > 0,
     error_message: errorMessage,
   };
 }

@@ -29,7 +29,7 @@
   "ask_ai": "前往 AI 对话提问",
   "browse_all_commands": "浏览全部命令",
   "no_results_hint": "换个关键词试试，或清空搜索词、直接前往 AI 对话提问",
-  "session_search_min_chars": "输入至少 2 个字符检索历史会话内容",
+  "session_search_min_chars": "输入关键词搜索历史会话",
   "result_count": "{{count}} 项匹配",
   "result_count_one": "{{count}} 项匹配",
   "mode_recent": "最近使用",

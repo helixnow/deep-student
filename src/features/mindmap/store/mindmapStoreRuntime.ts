@@ -44,6 +44,8 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
   /** save() 在保存中被调用时置位，当前保存结束后自动补一次保存（可见性 flush 不再空跑） */
   let pendingSaveRequested = false;
   let documentGeneration = 0;
+  // 仅由实际编辑根节点产生。替换文档、读入文件和保存子节点都不申请改名。
+  let editedRootText: string | undefined;
   /** 非结构性保存失败的自动重试计数（成功或用户新编辑周期后清零） */
   let saveRetryCount = 0;
   const MAX_SAVE_AUTO_RETRIES = 3;
@@ -206,6 +208,7 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
   const captureUiSnapshot = (s: MindMapStoreState): MindMapHistoryUiSnapshot => ({
     focusedNodeId: s.focusedNodeId,
     selection: s.selection,
+    selectionAnchorId: s.selectionAnchorId,
     viewRootId: s.viewRootId,
   });
 
@@ -222,8 +225,28 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     });
   };
 
-  const stripTransientAutoFolds = (doc: MindMapDocument): MindMapDocument =>
-    stripTransientAutoFoldsFromDocument(doc, autoFoldedNodeIds);
+  // 搜索只借用展开和焦点。只要用户主动改树、切换专注根、编辑或选中节点，就保留现场。
+  type SearchFrame = ReturnType<typeof captureUiSnapshot> & { root: MindMapDocument['root'] };
+  let searchPreview: { origin: SearchFrame; displayed: SearchFrame } | null = null;
+  const searchFrame = (): SearchFrame => ({ ...captureUiSnapshot(get()), root: get().document.root });
+  function searchOrigin() {
+    if (!searchPreview) return null;
+    const s = get();
+    const { displayed, origin } = searchPreview;
+    if (s.document.root !== displayed.root || s.viewRootId !== displayed.viewRootId ||
+        s.focusedNodeId !== displayed.focusedNodeId || s.selection !== displayed.selection ||
+        s.selectionAnchorId !== displayed.selectionAnchorId || s.editingNodeId || s.editingNoteNodeId) {
+      return null;
+    }
+    return origin;
+  }
+  const rememberSearch = (origin: SearchFrame | null) => {
+    searchPreview = origin ? { origin, displayed: searchFrame() } : null;
+  };
+  const stripTransientAutoFolds = (doc: MindMapDocument): MindMapDocument => {
+    const origin = doc.root === get().document.root && searchOrigin();
+    return stripTransientAutoFoldsFromDocument(origin ? { ...doc, root: origin.root } : doc, autoFoldedNodeIds);
+  };
 
   /** 构建草稿 payload（含布局字段），避免 7 处 writeDraft 重复 */
   const buildDraftPayload = (overrides?: Partial<MindMapDraftPayload>): MindMapDraftPayload | null => {
@@ -235,7 +258,7 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
       // frozen 树剥离未触碰的首开瞬态自动折叠后直接由 JSON.stringify 写入草稿
       document: stripTransientAutoFolds(rawDoc),
       currentView: overrides?.currentView ?? s.currentView,
-      focusedNodeId: overrides?.focusedNodeId ?? s.focusedNodeId,
+      focusedNodeId: overrides?.focusedNodeId ?? (searchOrigin() ?? s).focusedNodeId,
       savedAt: new Date().toISOString(),
       baseUpdatedAt: s.metadata?.updatedAt,
       layoutId: s.layoutId,
@@ -333,6 +356,9 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
         state.history.future = [];
       }
       mutate(state);
+      if (state.document.root.text !== before.document.root.text) {
+        editedRootText = state.document.root.text;
+      }
       refreshSearchResults(state);
       reconcileFilteredInteractionState(state);
       if (options?.markDirty !== false) {
@@ -419,6 +445,8 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     const nodeById = getCachedNodeIndex(entry.document.root).nodeById;
     if (entry.ui) {
       state.selection = entry.ui.selection.filter((id) => nodeById.has(id));
+      const anchor = entry.ui.selectionAnchorId;
+      state.selectionAnchorId = anchor && nodeById.has(anchor) ? anchor : state.selection[0] ?? null;
       state.viewRootId =
         entry.ui.viewRootId &&
         entry.ui.viewRootId !== state.document.root.id &&
@@ -457,6 +485,14 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     },
     set documentGeneration(value: number) {
       documentGeneration = value;
+      editedRootText = undefined;
+      searchPreview = null;
+    },
+    get editedRootText() {
+      return editedRootText;
+    },
+    set editedRootText(value: string | undefined) {
+      editedRootText = value;
     },
     get saveRetryCount(): number {
       return saveRetryCount;
@@ -499,6 +535,9 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     measuredHeightsQueue,
     lastDraftVersionByMindmap,
     autoFoldedNodeIds,
+    searchFrame,
+    searchOrigin,
+    rememberSearch,
     stripTransientAutoFolds,
     flushMeasuredNodeHeights,
     queueMeasuredNodeHeight,

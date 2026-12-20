@@ -43,6 +43,14 @@
             "x-option": "null"
           },
           "optional": true
+        },
+        {
+          "key": "useStoredProviderCredential",
+          "rustName": "use_stored_provider_credential",
+          "schema": {
+            "type": "boolean"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -708,6 +716,24 @@
             "x-option": "null"
           },
           "optional": true
+        },
+        {
+          "key": "expectedCloudGeneration",
+          "rustName": "expected_cloud_generation",
+          "schema": {
+            "type": "integer",
+            "x-int": "u64",
+            "minimum": 0
+          },
+          "optional": true
+        },
+        {
+          "key": "forCloudUpload",
+          "rustName": "for_cloud_upload",
+          "schema": {
+            "type": "boolean"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -1246,6 +1272,22 @@
             "anyOf": [
               {
                 "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "cloudConfig",
+          "rustName": "cloud_config",
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "_shared.json#/$defs/CloudStorageConfig"
               },
               {
                 "type": "null"
@@ -1922,6 +1964,9 @@
           "type": "string"
         },
         "restorable": {
+          "type": "boolean"
+        },
+        "anki_media_missing": {
           "type": "boolean"
         },
         "databases": {

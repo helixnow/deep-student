@@ -128,9 +128,12 @@ describe('OcrEngineCard a11y & i18n', () => {
       expect(screen.getByText('Qwen VL')).toBeInTheDocument();
     });
 
-    // aria-label 与 title 使用同一份 i18n 文案（每个引擎行各一对按钮）
-    expect(screen.getAllByRole('button', { name: zhOcr.move_up })).toHaveLength(2);
-    expect(screen.getAllByRole('button', { name: zhOcr.move_down })).toHaveLength(2);
+    for (const name of ['System OCR', 'Qwen VL']) {
+      expect(screen.getByRole('group', { name })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: `${zhOcr.move_up} ${name}` })).toHaveAttribute('title', zhOcr.move_up);
+      expect(screen.getByRole('button', { name: `${zhOcr.move_down} ${name}` })).toHaveAttribute('title', zhOcr.move_down);
+    }
+    expect(screen.getByRole('button', { name: /删除 Qwen VL/ })).toBeInTheDocument();
 
     // 不再暴露硬编码英文可访问名
     expect(screen.queryByRole('button', { name: 'move up' })).toBeNull();
@@ -169,8 +172,8 @@ describe('OcrEngineCard a11y & i18n', () => {
     expect(source).not.toContain('"move down"');
     expect(source).not.toContain('调用操作系统内置 OCR 引擎');
 
-    expect(source).toContain("aria-label={t('settings:ocr.move_up')}");
-    expect(source).toContain("aria-label={t('settings:ocr.move_down')}");
+    expect(source).toContain("t('settings:ocr.move_up')");
+    expect(source).toContain("t('settings:ocr.move_down')");
     expect(source).toContain("t('forms:ocr.system_engine_description')");
   });
 });

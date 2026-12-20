@@ -17,6 +17,7 @@ import type {
 } from '../types';
 import { localToday, formatLocalDate, addDays, sortTodoItems } from '../types';
 import * as api from '../api';
+import { REMINDER_QUICK_OFFSETS, reminderFromDue } from '../components/main/detail/quickOptions';
 import type {
   TodoCountsSnapshot,
   TodoTrashCounts,
@@ -93,6 +94,11 @@ function requestReminderNotificationPermission(): void {
   reminderPermissionRequestedThisLaunch = true;
   void import('@/utils/systemNotification')
     .then((m) => m.ensureSystemNotificationPermission())
+    .then(async () => {
+      const { refreshReminderAvailability } = await import('../reminderAvailability');
+      await refreshReminderAvailability();
+      pokeReminderScheduler();
+    })
     .catch(() => {
       // 权限请求失败不影响主流程（发送时还有兜底请求）
     });
@@ -100,6 +106,16 @@ function requestReminderNotificationPermission(): void {
 
 const SORT_BY_STORAGE_KEY = 'todo-sort-by';
 const VALID_SORT_BY: TodoSortBy[] = ['manual', 'dueDate', 'priority', 'title'];
+
+// 保持乐观更新与宿主改期一致。手选的独立提醒在改期时不强制移动。
+function moveQuickReminder(previous: TodoItem, next: TodoItem): void {
+  if (!previous.dueDate || !previous.reminder) return;
+  for (const { minutes } of REMINDER_QUICK_OFFSETS) {
+    if (previous.reminder !== reminderFromDue(previous.dueDate, previous.dueTime, minutes)) continue;
+    next.reminder = next.dueDate ? reminderFromDue(next.dueDate, next.dueTime, minutes) : undefined;
+    return;
+  }
+}
 
 /** 把 UpdateTodoItemInput 的字段乐观合并到本地 item（tags/attachments 序列化为 *Json） */
 function mergeItemInput(item: TodoItem, input: UpdateTodoItemInput): TodoItem {
@@ -117,7 +133,8 @@ function mergeItemInput(item: TodoItem, input: UpdateTodoItemInput): TodoItem {
   if (input.dueTime !== undefined) {
     merged.dueTime = input.dueTime.trim() ? input.dueTime : undefined;
   }
-  if (input.reminder !== undefined) merged.reminder = input.reminder;
+  if (input.reminder !== undefined) merged.reminder = input.reminder || undefined;
+  else if (input.dueDate !== undefined || input.dueTime !== undefined) moveQuickReminder(item, merged);
   if (input.tags !== undefined) merged.tagsJson = JSON.stringify(input.tags);
   if (input.parentId !== undefined) merged.parentId = input.parentId.trim() ? input.parentId : undefined;
   if (input.attachments !== undefined) merged.attachmentsJson = JSON.stringify(input.attachments);
@@ -329,6 +346,20 @@ function loadPersistedSortBy(): TodoSortBy {
   }
 }
 
+export interface TodoSubmission {
+  input: CreateTodoItemInput;
+  estimatedPomodoros?: number;
+}
+
+export interface TodoInputState {
+  title: string;
+  priority: TodoPriority;
+  dueDate: string;
+  suppressDefaultDue: boolean;
+  failed: TodoSubmission[];
+  isSubmitting: boolean;
+}
+
 interface TodoState {
   workspaceView: 'todos' | 'automations';
   // 数据
@@ -337,6 +368,8 @@ interface TodoState {
   items: TodoItem[];
   selectedItemId: string | null;
   quickAddPreset: { dueDate?: string; requestId: number } | null;
+  /** Session-only drafts, scoped by the target list or parent task. */
+  inputDrafts: Record<string, TodoInputState>;
 
   // 逾期未完成数（侧栏角标）
   overdueCount: number;
@@ -393,7 +426,7 @@ interface TodoState {
   createItem: (input: CreateTodoItemInput) => Promise<TodoItem>;
   updateItem: (input: UpdateTodoItemInput) => Promise<void>;
   toggleItem: (itemId: string) => Promise<void>;
-  deleteItem: (itemId: string) => Promise<void>;
+  deleteItem: (itemId: string, options?: { undoCreation?: boolean }) => Promise<void>;
   reorderItems: (orderedIds: string[]) => Promise<void>;
   /**
    * 子任务拖拽重排（详情面板用）：orderedIds 为某父任务直接子任务的新顺序。
@@ -420,7 +453,7 @@ interface TodoState {
   loadAllPendingItems: () => Promise<void>;
   loadCompletedItems: () => Promise<void>;
   searchItems: (query: string) => Promise<void>;
-  reloadCurrentView: () => Promise<void>;
+  reloadCurrentView: (options?: { background?: boolean }) => Promise<void>;
   /** 详情面板兜底加载某父任务的全部直接子任务（用于矩阵/已完成/搜索等不含子任务的视图） */
   ensureSubtasksLoaded: (parentId: string, todoListId: string) => Promise<void>;
 
@@ -601,6 +634,20 @@ export const useTodoStore = create<TodoState>((set, get) => {
     });
   };
 
+  // The reorder endpoint needs the exact list membership. Keep the read and
+  // reorder together relative to additions, even if the detail view was closed.
+  const listWrites = new Map<string, Promise<unknown>>();
+  function writeList<T>(listId: string, write: () => Promise<T>): Promise<T> {
+    const previous = listWrites.get(listId);
+    const next = previous ? previous.then(write, write) : write();
+    listWrites.set(listId, next);
+    const release = () => {
+      if (listWrites.get(listId) === next) listWrites.delete(listId);
+    };
+    void next.then(release, release);
+    return next;
+  }
+
   /**
    * 子集精确覆盖重排：后端 todo_reorder_items 要求 id 列表精确等于清单内
    * 全部未删除条目。先拉全量序列（含已完成/子任务），把 orderedIds 子集
@@ -765,6 +812,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
   items: [],
   selectedItemId: null,
   quickAddPreset: null,
+  inputDrafts: {},
 
   overdueCount: 0,
   todayCompletedCount: 0,
@@ -966,7 +1014,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
     if (input.reminder) requestReminderNotificationPermission();
     const promise = (async () => {
       try {
-        const item = await api.createTodoItem(input);
+        const item = await writeList(input.todoListId, () => api.createTodoItem(input));
         if (itemBelongsToCurrentView(item, get())) {
           set((s) => (s.items.some((i) => i.id === item.id) ? s : { items: [...s.items, item] }));
         }
@@ -1012,6 +1060,11 @@ export const useTodoStore = create<TodoState>((set, get) => {
       } else if (effectiveInput.dueTime.trim()) {
         effectiveInput.dueDate = localToday();
       }
+    }
+    // 旧请求若还在保存快捷提醒，合并补丁时也必须采用改期后的时刻。
+    if (prevItem && input.reminder === undefined && existingPatch?.reminder &&
+        (input.dueDate !== undefined || input.dueTime !== undefined)) {
+      effectiveInput.reminder = mergeItemInput(prevItem, input).reminder ?? '';
     }
     const updateSig = buildUpdateItemSignature(effectiveInput);
     const existingUpdate = inFlightUpdateItems.get(effectiveInput.id);
@@ -1179,7 +1232,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
 
   // 删除待办：乐观移除（含本地可见的子任务级联）+ 撤销 toast（软删除，可恢复）。
   // 不再删除后整表 reload——后台静默校准即可，避免列表二次闪烁
-  deleteItem: async (itemId) => {
+  deleteItem: async (itemId, options) => {
     const prevItems = get().items;
     const target = prevItems.find((i) => i.id === itemId);
     const removedIds = collectDescendantIds(prevItems, itemId);
@@ -1191,7 +1244,8 @@ export const useTodoStore = create<TodoState>((set, get) => {
     beginWrite();
     try {
       await api.deleteTodoItem(itemId);
-      showGlobalNotification(
+      // 快速添加的撤销在输入栏原位反馈，勿再弹出「撤销删除」。
+      if (!options?.undoCreation) showGlobalNotification(
         'success',
         i18n.t('todo:notifications.itemDeleted', { title: target?.title ?? '' }),
         undefined,
@@ -1221,6 +1275,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
       // 已被并发操作更新/新增的其他条目保持现状
       restoreItemsSnapshot(prevItems, removedIds);
       set({ error: notifyError(e) });
+      if (options?.undoCreation) throw e;
     } finally {
       endWrite();
     }
@@ -1244,7 +1299,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
     set({ items: [...reordered, ...rest] });
     beginWrite();
     try {
-      await reorderSubsetExact(listId, orderedIds);
+      await writeList(listId, () => reorderSubsetExact(listId, orderedIds));
     } catch (e) {
       // 只回滚顺序：整表 set(prevItems) 会连带覆盖并发写的乐观状态、
       // 丢掉快照后新建的条目
@@ -1280,7 +1335,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
     }
     beginWrite();
     try {
-      await reorderSubsetExact(listId, orderedIds);
+      await writeList(listId, () => reorderSubsetExact(listId, orderedIds));
       void silentReloadCurrentView();
     } catch (e) {
       // 重排只动顺序，回滚也只还原顺序（不回退条目内容，
@@ -1554,8 +1609,13 @@ export const useTodoStore = create<TodoState>((set, get) => {
     }
   },
 
-  reloadCurrentView: async () => {
+  reloadCurrentView: async (options) => {
     const state = get();
+    // 本地编辑同样会触发 todo://changed。已有列表就地校准，保留行 DOM、
+    // 键盘焦点和滚动位置；初次加载、切换视图仍显示原来的加载/错误反馈。
+    if (options?.background && state.items.length > 0 && !state.isLoadingItems) {
+      return silentReloadCurrentView();
+    }
     // 数据变更后顺带刷新逾期角标（fire-and-forget，不阻塞视图加载）
     void get().refreshOverdueCount();
 
@@ -1828,6 +1888,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
           if (dueTime === '') next.dueTime = undefined;
           else if (dueTime !== undefined && dueTime !== null) next.dueTime = dueTime;
         }
+        moveQuickReminder(i, next);
         return next;
       }),
       error: null,

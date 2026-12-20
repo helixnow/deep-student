@@ -134,6 +134,37 @@
   padding: var(--generative-ui-space-2);
 }
 
+/* 固定画布宽度独立于视口。非指标块占整行，自然隔开前后的指标组。 */
+.generative-ui-stat-flow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.generative-ui-stat-flow > [data-block-type] {
+  flex: 0 0 100%;
+  min-width: 0;
+}
+
+.generative-ui-stat-flow > [data-block-type='stat-card'] {
+  flex: 1 1 8.5rem;
+  overflow-wrap: anywhere;
+}
+
+.generative-ui-stat-flow > [data-block-type='stat-card'] > [role='region'] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  height: 100%;
+  padding: 0.75rem;
+  border: 0;
+  background: hsl(var(--muted) / 45%);
+}
+
+.generative-ui-stat-flow > [data-block-type='stat-card'] > [role='region'] > div {
+  padding: 0;
+}
+
 /**
  * Round 45 a11y/print rules.
  * forced-colors：按钮/链接/焦点环走系统色，避免语义 hsl 在 Windows 高对比下消失。

@@ -583,7 +583,11 @@ export async function saveOpfsFileToSystem(
     return { method: 'save-picker' };
   }
 
-  const url = URL.createObjectURL(shareFile);
+  // Clicking a link only starts the download. The worker releases temporary ZIPs
+  // as soon as this method resolves, invalidating any File still backed by OPFS.
+  // Stream into a detached browser-managed Blob before handing off the URL.
+  const detached = await new Response(shareFile.stream(), { headers: { 'Content-Type': resolvedType } }).blob();
+  const url = URL.createObjectURL(detached);
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = fileName;

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import React from 'react';
 
 vi.mock('react-i18next', () => ({
@@ -96,6 +96,32 @@ describe('Stage 4A Todo fixes', () => {
         sortBy: 'manual',
       },
     });
+  });
+
+  it('checks the last menu move against the order after earlier writes finish', async () => {
+    const parent = useTodoStore.getState().items[0];
+    const subtasks = ['a', 'b', 'c'].map((id) => ({ ...parent, id, title: id, parentId: parent.id }));
+    const original = useTodoStore.getState().reorderSubtasks;
+    let release!: () => void;
+    const firstWrite = new Promise<void>((resolve) => { release = resolve; });
+    const reorder = vi.fn(async (_: string, ids: string[]) => {
+      useTodoStore.setState({ items: [parent, ...ids.map((id) => subtasks.find((s) => s.id === id)!)] });
+      await firstWrite;
+    });
+    useTodoStore.setState({ items: [parent, ...subtasks], reorderSubtasks: reorder });
+    try {
+      render(<SubtaskSection item={parent} subtasks={subtasks} />);
+      for (const dir of ['down', 'down', 'up']) {
+        const trigger = screen.getByTestId('subtask-row-a').querySelector('[aria-label="todo:subtasks.actions"]')!;
+        fireEvent.keyDown(trigger, { key: 'Enter', code: 'Enter' });
+        const action = await screen.findByText('todo:subtasks.' + dir);
+        await act(async () => { fireEvent.click(action); });
+      }
+      await act(async () => { release(); });
+      expect(reorder.mock.calls.map(([, ids]) => ids.join(''))).toEqual(['bac', 'bca', 'bac']);
+    } finally {
+      useTodoStore.setState({ reorderSubtasks: original });
+    }
   });
 
   it('parses 明早8点前 with tomorrow dueDate and 08:00 dueTime', () => {

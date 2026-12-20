@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { launchApp, type LaunchedApp } from '../support/app.ts';
 import { activeSlotDir, query } from '../support/db.ts';
 import { collectHealth, describeFailures } from '../support/diagnostics.ts';
-import { promptText, startFakeLlm, toolNamesOf, type FakeLlm, type ScriptTurn, type ScriptedReply } from '../support/fake-llm.ts';
+import { promptText, skillContracts, startFakeLlm, toolNamesOf, type FakeLlm, type ScriptTurn, type ScriptedReply } from '../support/fake-llm.ts';
 import { configureFakeEmbedding, configureFakeModel } from '../support/llm-config.ts';
 import { passFirstRun, waitForBridge } from '../support/onboarding.ts';
 import { clickDock } from '../support/renderer.ts';
@@ -42,7 +42,8 @@ const VET_HEAD = '你是严格的审查员。';
 const EXTRACT_HEAD = '你是一个用户记忆提取器。';
 
 const strip = (name: string) => name.replace(/^builtin[-_:]/, '');
-const offered = (turn: ScriptTurn, tool: string) => turn.toolNames.some((n) => strip(n) === tool);
+const offered = (turn: ScriptTurn, tool: string) => turn.toolNames.some((n) => strip(n) === tool)
+  || [...skillContracts(turn.body).values()].some(names => names.includes(`builtin-${tool}`));
 const tagsOf = (raw: string | null | undefined): string[] => (raw ? JSON.parse(raw) as string[] : []);
 const usedCount = (tags: readonly string[]) => Number(tags.find((t) => t.startsWith('_used:'))?.slice('_used:'.length) ?? 0);
 
@@ -84,6 +85,7 @@ test.describe.serial('⑬ memory decision role and usage signals', () => {
       ? { toolCalls: [{ tool: 'load_skills', arguments: { skills: [skill] } }] }
       : script(turn));
     await openChat();
+    await expect(app.page.getByRole('button', { name: /Smoke Local \/ fake-chat/ })).toBeVisible();
     await input.fill(prompt);
     await app.page.getByTestId('btn-send').first().click();
     await expect.poll(() => llm.streamRequests().length).toBeGreaterThan(before);
@@ -135,34 +137,43 @@ test.describe.serial('⑬ memory decision role and usage signals', () => {
   });
 
   test('after the write the category summary is refreshed through the memory decision model', async () => {
-    // #31 (W03, migration-only): runPostWriteMaintenance (host/plugins/memory/src/service.ts:528-549) skips the
-    // category refresh, the log→profile promotion pass and semantic dedup as "L02 LLM completion API is not
-    // published"; Rust runs all three through call_memory_decision_raw_prompt, which W03 r7 now resolves.
-    test.fail();
     test.info().annotations.push({ type: 'post-write-skips', description: (app.mainLog().match(/\[Memory\] Post-write [^\n]*skipped[^\n]*/g) ?? []).join(' | ') });
     await expect.poll(() => llm.completions(CATEGORY_HEAD).length, { message: 'no category summary request reached the decision model' }).toBeGreaterThan(0);
     expect(promptText(llm.completions(CATEGORY_HEAD)[0]!.body)).toContain(FACT_A);
-    await expect.poll(() => query<{ tags: string | null }>(vfsDb(), `select tags from notes where title like '\\_\\_cat\\_%' escape '\\' and deleted_at is null`)
-      .some((row) => tagsOf(row.tags).includes(`_member:${noteId}`)), { message: 'no category note lists the memory as a member' }).toBe(true);
+    await expect.poll(() => query<{ tags: string | null; summary: string }>(vfsDb(),
+      `select n.tags, r.data as summary from notes n join resources r on n.resource_id = r.id
+        where n.title like '\\_\\_cat\\_%' escape '\\' and n.deleted_at is null`)
+      .filter(row => tagsOf(row.tags).includes(`_member:${noteId}`)).map(row => row.summary),
+    { message: 'the generated category summary must reference the written memory' }).toContain(CATEGORY_SUMMARY);
   });
 
-  test('the next turn injects the category summary and stamps its member memories _last_injected (#32)', async () => {
-    // #32 is fixed (W02 cc51bee4: loadUserProfile, chat-pipeline/src/execution-capabilities.ts:257-287, marks the
-    // members of every injected category, Rust prompt.rs:236). It is only observable on a category note, which
-    // #31 above never creates.
-    test.fail();
+  test('a new conversation injects the saved preference in its memory kernel and stamps _last_injected (#32)', async () => {
     await app.mark('mem-profile');
     const before = llm.streamRequests().length;
     llm.script = () => ({ text: 'SMOKE-MEM-PROFILE-DONE' });
     await openChat();
+    // The kernel is frozen at session start. A fresh conversation reads the direct
+    // preference before the legacy category fallback, with no prior tool messages.
+    const userSessions = () => query<{ session_id: string }>(chatDb(),
+      "select session_id from chat_v2_messages where role = 'user' order by timestamp");
+    const previous = userSessions();
+    expect(previous).toHaveLength(1);
+    await app.page.getByRole('button', { name: '新会话', exact: true }).click();
+    await expect(input).toHaveValue('');
     await input.fill('今天先复习什么好？');
     await app.page.getByTestId('btn-send').first().click();
     await expect.poll(() => llm.streamRequests().length).toBeGreaterThan(before);
     await expect(app.page.getByTestId('btn-send').first()).toBeVisible({ timeout: 60_000 });
     llm.script = null;
-    expect(promptText(llm.streamRequests()[before]!.body), 'the category summary is in the turn\'s prompt').toContain(CATEGORY_SUMMARY);
+    await expect.poll(userSessions).toHaveLength(2);
+    expect(userSessions()[1]!.session_id).not.toBe(previous[0]!.session_id);
+    const prompt = promptText(llm.streamRequests()[before]!.body);
+    const kernel = /<memory_kernel>([\s\S]*?)<\/memory_kernel>/u.exec(prompt)?.[1];
+    expect(kernel).toContain(FACT_TITLE);
+    expect(kernel).toContain(FACT_A);
+    expect(prompt).not.toContain('SMOKE-MEM-WRITE-DONE');
     await expect.poll(() => noteTags().some((t) => t.startsWith('_last_injected:')),
-      { message: 'the injected category\'s member memory was not stamped _last_injected' }).toBe(true);
+      { message: 'the injected preference was not stamped _last_injected' }).toBe(true);
   });
 
   test('memory_write_smart with a similar memory applies the decision model\'s UPDATE (W03 r7)', async () => {

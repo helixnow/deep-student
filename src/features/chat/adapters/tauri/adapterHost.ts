@@ -64,7 +64,7 @@ export interface TauriAdapterHost {
   readonly adapterInstanceId: number;
   unregisterStreamingBlockSaver: (() => void) | null;
   cancelScheduledFullHistoryLoad: (() => void) | null;
-  fullHistoryLoadInFlight: boolean;
+  fullHistoryLoadInFlight: Promise<void> | null;
   fullHistoryLoadComplete: boolean;
   historyWindowStartOffset: number;
   lastLoadedSessionInfo: LoadSessionResponseType['session'] | null;
@@ -157,7 +157,8 @@ export interface TauriAdapterHost {
     content: string,
     attachments: AttachmentMeta[] | undefined,
     userMessageId: string,
-    assistantMessageId: string
+    assistantMessageId: string,
+    queuedRefs?: ContextRef[]
   ): Promise<void>;
   executeAbort(): Promise<void>;
   executeRetry(

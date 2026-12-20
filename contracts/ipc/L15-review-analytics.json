@@ -2465,6 +2465,14 @@
             "x-option": "null"
           },
           "optional": true
+        },
+        {
+          "key": "timezone",
+          "rustName": "timezone",
+          "schema": {
+            "type": "string"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -2837,6 +2845,38 @@
                 "x-int": "u32",
                 "minimum": 0,
                 "maximum": 4294967295
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "expectedUpdatedAt",
+          "rustName": "expected_updated_at",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "expectedQuestionUpdatedAt",
+          "rustName": "expected_question_updated_at",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
               },
               {
                 "type": "null"
@@ -3924,6 +3964,11 @@
           },
           "x-key-order": "unspecified"
         },
+        "sourcePage": {
+          "type": "integer",
+          "minimum": 1,
+          "x-option": "omit"
+        },
         "images": {
           "type": "array",
           "items": {
@@ -4742,6 +4787,7 @@
       "properties": {
         "model": { "const": "fsrs-7" },
         "scheduledForecast": { "type": "array", "items": { "$ref": "#/$defs/FsrsDueForecastDay" } },
+        "learningReviewsToday": { "type": "integer", "x-int": "i64", "minimum": 0 },
         "generatedAtMs": {
           "type": "integer",
           "x-int": "i64"
@@ -6731,6 +6777,9 @@
     "ProcessReviewResult": {
       "type": "object",
       "properties": {
+        "question_updated_at": {
+          "type": "string"
+        },
         "plan": {
           "$ref": "#/$defs/ReviewPlan"
         },
@@ -7151,6 +7200,12 @@
           "maximum": 4294967295
         },
         "due_today": {
+          "type": "integer",
+          "x-int": "u32",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "next_refresh_in_ms": {
           "type": "integer",
           "x-int": "u32",
           "minimum": 0,

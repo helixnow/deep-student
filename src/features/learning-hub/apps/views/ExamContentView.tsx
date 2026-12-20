@@ -123,6 +123,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   // 2026-01 改造：使用 useQuestionBankSession Hook 管理题目状态
   const {
     practiceSessionOwner,
+    questionMap: reviewQuestionMap,
     questions,
     currentIndex,
     stats,
@@ -1659,6 +1660,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
               /* I1 修复：SM-2 间隔复习视图（计划面板 + 复习会话） */
               <Sm2ReviewPanel
                 examId={sessionId}
+                questionMap={reviewQuestionMap}
                 isActive={isActive}
                 ReviewCalendarView={ReviewCalendarView}
                 ReviewSession={ReviewSession}

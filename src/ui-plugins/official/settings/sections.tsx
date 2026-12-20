@@ -14,7 +14,7 @@ const GeneralTab = React.lazy(() => import('@/features/settings/components/Gener
 const AppearanceTab = React.lazy(() => import('@/features/settings/components/AppearanceTab').then((module) => ({ default: module.AppearanceTab })));
 const ParamsTab = React.lazy(() => import('@/features/settings/components/ParamsTab').then((module) => ({ default: module.ParamsTab })));
 const ShortcutSettings = React.lazy(() => import('@/command-palette/components/ShortcutSettings').then((module) => ({ default: module.ShortcutSettings })));
-const DataImportExport = React.lazy(() => import('@/components/DataImportExport').then((module) => ({ default: module.DataImportExport })));
+const DataImportExport = React.lazy(() => import('@/app/components/dashboard/DataImportExport').then((module) => ({ default: module.DataImportExport })));
 const AboutTab = React.lazy(() => import('@/features/settings/components/AboutTab').then((module) => ({ default: module.AboutTab })));
 const VoiceInputTab = React.lazy(() => import('@/features/settings/components/VoiceInputTab').then((module) => ({ default: module.VoiceInputTab })));
 const WorkbenchTab = React.lazy(() => import('@/features/settings/components/WorkbenchTab').then((module) => ({ default: module.WorkbenchTab })));

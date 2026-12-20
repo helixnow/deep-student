@@ -5,6 +5,7 @@
  * can import types cleanly without pulling Node-only drivers into portable bundles.
  */
 import type {} from '@deepseek-ai/cordis';
+import type { ContextRef } from '../chat/api.ts';
 import type {
   AcquireFileLeaseResult,
   ActiveFileLease,
@@ -113,6 +114,7 @@ export interface StartMeshTurnInput {
   rosterName?: string;
   prompt: string;
   userPrompt?: string;
+  contextRefs?: readonly ContextRef[];
   rootPath?: string;
   threadId?: string;
   resumeSessionId?: string | null;

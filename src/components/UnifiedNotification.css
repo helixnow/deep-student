@@ -46,7 +46,8 @@
   transition: transform 180ms ease-out, opacity 180ms ease-out, border-color 180ms ease-out, background-color 180ms ease-out;
 }
 
-.unified-notification.expanded {
+.unified-notification.expanded,
+.unified-notification:focus-within {
   overflow: visible;
 }
 
@@ -147,7 +148,8 @@
   transition: max-height 250ms var(--ease-standard);
 }
 
-.unified-notification-text.expanded {
+.unified-notification-text.expanded,
+.unified-notification:focus-within .unified-notification-text {
   display: block;
   -webkit-line-clamp: unset;
   white-space: normal;

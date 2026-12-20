@@ -9,6 +9,7 @@
 import type { MindMapNode } from '../../types';
 import type { MindMapStoreState } from '../../store/mindmapStore';
 import { findNodeById, findParentNode, isDescendantOf } from '../../utils/node/find';
+import { getCachedNodeIndex } from '../../utils/node/traverse';
 import { LEVEL_INDENT, type DropPosition, type FlatNode } from './outlineShared';
 
 export type OutlineStructureAction = 'indent' | 'outdent' | 'moveUp' | 'moveDown';
@@ -58,7 +59,11 @@ export function filterOutdentableNodeIds(
   viewRootId?: string | null,
 ): string[] {
   if (nodeIds.length === 0) return [];
-  return nodeIds.filter((id) => canOutdentOutlineNode(root, id, viewRootId));
+  const { parentById } = getCachedNodeIndex(root);
+  return nodeIds.filter(id => {
+    const parent = parentById.get(id);
+    return parent && id !== viewRootId && parent.id !== root.id && parent.id !== viewRootId;
+  });
 }
 
 /**
@@ -140,6 +145,12 @@ export function toggleOutlineSelection(
     : [...selection.filter((id) => id !== rootId), nodeId];
 }
 
+/** 上下沿决定插入线，中间区域明确插入为第一个子节点。 */
+export function getOutlineDropPosition(pointerY: number, top: number, height: number): DropPosition {
+  const ratio = height > 0 ? (pointerY - top) / height : 0.5;
+  return ratio < 0.3 ? 'before' : ratio > 0.7 ? 'after' : 'inside';
+}
+
 export interface OutlineDropContext {
   flatNodes: readonly FlatNode[];
   flatNodeById: ReadonlyMap<string, FlatNode>;
@@ -162,7 +173,8 @@ export function computeOutlineProjectedLevel(
   if (sourceId == null || targetId == null) return null;
   const activeEntry = ctx.flatNodeById.get(String(sourceId));
   const overEntry = ctx.flatNodeById.get(String(targetId));
-  if (!activeEntry || !overEntry) return null;
+  if (!activeEntry || !overEntry || activeEntry === overEntry) return null;
+  if (pos === 'inside') return overEntry.level + 1;
 
   const step = ctx.indentStep && ctx.indentStep > 0 ? ctx.indentStep : LEVEL_INDENT;
   const dragDepth = Math.round(offsetX / step);
@@ -172,7 +184,8 @@ export function computeOutlineProjectedLevel(
   if (pos === 'after') {
     anchorNode = overEntry;
   } else {
-    const overIndex = ctx.flatNodeIndexById.get(overEntry.id) ?? -1;
+    let overIndex = ctx.flatNodeIndexById.get(overEntry.id) ?? -1;
+    if (ctx.flatNodes[overIndex - 1]?.id === activeEntry.id) overIndex--;
     if (overIndex > 0) {
       anchorNode = ctx.flatNodes[overIndex - 1] ?? null;
     }
@@ -199,7 +212,8 @@ export function resolveOutlineDropTarget(params: {
 
   const targetFlatNode = ctx.flatNodeById.get(targetId);
   const sourceFlatNode = ctx.flatNodeById.get(sourceId);
-  if (!targetFlatNode || !sourceFlatNode) return null;
+  if (!targetFlatNode || !sourceFlatNode || sourceId === targetId || sourceId === scopeRootId) return null;
+  if (pos === 'inside') return { parentId: targetId, index: 0 };
 
   const targetProjectedLevel = computeOutlineProjectedLevel(
     sourceId,
@@ -214,7 +228,8 @@ export function resolveOutlineDropTarget(params: {
   if (pos === 'after') {
     anchorNode = targetFlatNode;
   } else {
-    const targetIndex = ctx.flatNodeIndexById.get(targetId) ?? -1;
+    let targetIndex = ctx.flatNodeIndexById.get(targetId) ?? -1;
+    if (ctx.flatNodes[targetIndex - 1]?.id === sourceId) targetIndex--;
     if (targetIndex > 0) {
       anchorNode = ctx.flatNodes[targetIndex - 1] ?? null;
     }

@@ -5,7 +5,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import { launchApp, type LaunchedApp } from '../support/app.ts';
 import { collectHealth, describeFailures } from '../support/diagnostics.ts';
-import { passFirstRun, waitForBridge } from '../support/onboarding.ts';
+import { dismissWelcome, passFirstRun, waitForBridge } from '../support/onboarding.ts';
+import { openDockApp } from '../support/renderer.ts';
 
 const TITLE = '冒烟笔记标题';
 const BODY = 'SMOKE-NOTE-BODY 第一段内容';
@@ -38,10 +39,12 @@ const activeElement = (page: Page) => page.evaluate(() => {
   return el ? `${el.tagName}.${String(el.className).split(' ')[0]}` : 'none';
 });
 
+const noteTree = (page: Page) => focused(page).getByRole('tree', { name: /文件树|File tree/ });
+const savedNote = (page: Page) => noteTree(page).getByRole('treeitem', { name: new RegExp(`^(笔记：|Note: )${TITLE}$`) });
+
 async function openNotesApp(page: Page): Promise<void> {
-  await page.getByTestId('wb-dock-apps-button').click();
-  await page.getByTestId('wb-apps-item-notes').click();
-  await expect(focused(page).getByText(/个文件/)).toBeVisible();
+  await openDockApp(page, 'notes');
+  await expect(noteTree(page)).toBeVisible();
 }
 
 test.describe.serial('③ notes / VFS', () => {
@@ -64,16 +67,17 @@ test.describe.serial('③ notes / VFS', () => {
 
     await app.mark('note-edit');
     await recordFocus(page);
-    await focused(page).getByRole('button', { name: /新建笔记|New note/ }).first().click();
+    await expect(noteTree(page).getByText(/还没有笔记|No notes yet/)).toBeVisible();
+    await noteTree(page).getByRole('button', { name: /新建笔记|New note/ }).click();
     const title = focused(page).getByRole('textbox', { name: /笔记标题|Note title/ });
     await expect(title).toBeVisible();
-    // A new note should focus its title (NotesEditorHeader autoFocusTitle), but the body editor ends up with
-    // focus, so typing right away lands in the body (#23, pinned by the last test). Record where focus goes,
-    // then type the title like a user who clicks it.
+    // Verify focus after the body editor has mounted, then exercise explicit title editing.
+    // The last test covers typing immediately after creating a note through the explorer menu.
     await expect(focused(page).locator('.ProseMirror').first()).toBeVisible();
     await page.waitForTimeout(1_000);
     test.info().annotations.push({ type: 'new-note-focus-after-1s', description: await activeElement(page) });
     test.info().annotations.push({ type: 'new-note-focus-timeline', description: await focusTimeline(page) });
+    await expect(title).toBeFocused();
     await title.click();
     await title.fill(TITLE);
     await focused(page).locator('.ProseMirror').first().click();
@@ -87,7 +91,14 @@ test.describe.serial('③ notes / VFS', () => {
     await expect.poll(async () => (await app.call<NoteRow>('notes_get', { id: noteId })).content_md, {
       message: 'edited body was not saved',
     }).toContain(BODY);
-    await expect(focused(page).getByText(/已保存|Saved/).first()).toBeVisible();
+    await expect(savedNote(page)).toBeVisible();
+    // The title bar hides its transient save indicator. Page actions retain the saved timestamp.
+    const actions = /更多笔记操作|More note actions/;
+    await focused(page).getByRole('button', { name: actions }).click();
+    const details = page.getByRole('dialog', { name: actions });
+    await expect(details.getByText(/已保存于|Saved at/)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(details).toBeHidden();
     expect(describeFailures(collectHealth(app, ['note-edit']))).toBe('');
   });
 
@@ -96,7 +107,7 @@ test.describe.serial('③ notes / VFS', () => {
     await app.mark('note-reopen');
     await focused(page).getByRole('button', { name: new RegExp(`关闭 ${TITLE}|Close ${TITLE}`) }).click();
     await expect(focused(page).locator('.ProseMirror')).toHaveCount(0);
-    await focused(page).getByText(TITLE).first().click();
+    await savedNote(page).click();
     await expect(focused(page).locator('.ProseMirror').first()).toHaveText(BODY);
     await expect(focused(page).getByRole('textbox', { name: /笔记标题|Note title/ })).toHaveValue(TITLE);
     expect(describeFailures(collectHealth(app, ['note-reopen']))).toBe('');
@@ -113,11 +124,9 @@ test.describe.serial('③ notes / VFS', () => {
     expect(stored.content_md.trim()).toBe(BODY);
 
     await app.mark('note-relaunch');
-    // The empty-desktop tour returns on every launch until "不再显示"; dismiss it like a user would.
-    const skip = page.getByTestId('wb-empty-tour-skip');
-    if (await skip.isVisible({ timeout: 5_000 }).catch(() => false)) await skip.click();
+    await dismissWelcome(page);
     await openNotesApp(page);
-    await focused(page).getByText(TITLE).first().click();
+    await savedNote(page).click();
     await expect(focused(page).locator('.ProseMirror').first()).toHaveText(BODY);
     expect(describeFailures(collectHealth(app, ['note-relaunch']))).toBe('');
   });

@@ -19,6 +19,7 @@ export { createCommand } from './src/dstu-create.ts';
 export { updateCommand, updateContentByType } from './src/dstu-update.ts';
 export { deleteCommand, deleteResourceByType } from './src/dstu-delete.ts';
 export { moveCommand, renameCommand } from './src/dstu-move.ts';
+export { emitDstuWatchEvent } from './src/locations.ts';
 export {
   isValidStudyCalendarDate,
   NoteReviewDateConflictError,

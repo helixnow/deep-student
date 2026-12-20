@@ -62,6 +62,8 @@ describe('NumericAnswer primary Enter action', () => {
     const onPrimaryAction = vi.fn();
     renderAnswer({ onPrimaryAction, submitted: true });
 
+    expect(getInput()).toBeDisabled();
+    expect(getInput()).toHaveClass('disabled:!opacity-100');
     fireEvent.keyDown(getInput(), { key: 'Enter' });
 
     expect(onPrimaryAction).not.toHaveBeenCalled();

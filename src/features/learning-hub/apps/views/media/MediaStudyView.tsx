@@ -388,6 +388,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   const { onStatus: onProgressStatus, resumedFromRef } = useMediaProgressSync({
     resourceId,
     enabled: !embedPlayback,
+    onProgressSettled: companion?.onProgressSettled,
     handleRef,
     hasExternalSeek: () =>
       externalSeekRef.current || Boolean(focusRequestRef.current && !focusRequestRef.current.isStale?.()),
@@ -1327,6 +1328,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     />
   );
 
+  const showTranscriptPanel = hasTranscript || running || status === 'partial' || status === 'failed';
   const showToolbarTranscribe =
     showTranscribeButton
     && (!panelOpen || (status !== 'partial' && status !== 'failed'))
@@ -1512,6 +1514,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       {!mergeOverflowIntoMobileHeader && (
       <div
         role="toolbar"
+        data-media-study-toolbar=""
         aria-label={t('learningHub:mediaTranscript.toolbarLabel')}
         className="flex h-11 shrink-0 items-center gap-1 overflow-x-auto scrollbar-none border-b border-border/35 bg-background px-2.5 [@media(pointer:coarse)]:h-14"
       >
@@ -1790,7 +1793,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       )}
 
       {/* 播放器 + 字幕面板 */}
-      <div className={cn('flex min-h-0 min-w-0 flex-1 overflow-x-hidden', sideLayout ? 'flex-row' : 'flex-col')}>
+      <div className={cn('flex min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto', sideLayout ? 'flex-row' : 'flex-col')}>
         <div
           className={cn(
             'relative min-h-0 min-w-0',
@@ -1816,11 +1819,12 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           <section
             aria-label={companion.ariaLabel}
             data-media-study-companion={sideLayout ? 'side' : 'bottom'}
+            data-empty-transcript={!showTranscriptPanel && companion.activeTab === MEDIA_STUDY_TRANSCRIPT_TAB ? '' : undefined}
             className={cn(
               'flex min-h-0 min-w-0 flex-col bg-background',
               sideLayout
                 ? 'w-[clamp(300px,33%,400px)] shrink-0 border-l border-border/35'
-                : 'min-h-0 flex-1 overflow-x-hidden border-t border-border/35',
+                : 'min-h-0 flex-1 overflow-x-hidden border-t border-border/35 [@media(max-height:480px)]:!min-h-[15rem]',
             )}
           >
             {activeCheckpoint && (
@@ -1859,8 +1863,9 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
               )}
               data-media-study-tab={MEDIA_STUDY_TRANSCRIPT_TAB}
             >
-              {hasTranscript || running || status === 'partial' || status === 'failed' ? (
+              {showTranscriptPanel ? (
                 <TranscriptPanel
+                  key={resourceId}
                   segments={segments}
                   activeSegmentIdx={activeSegmentIdx}
                   onSeek={seekToSegment}
@@ -1885,7 +1890,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                   pulsedCue={pulsedCue}
                 />
               ) : (
-                <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 py-8 text-center">
+                <div data-media-empty-state="" className="flex min-h-0 flex-1 flex-col items-center justify-[safe_center] gap-3 overflow-y-auto overscroll-contain px-4 py-4 text-center [&>*]:shrink-0">
                   <Subtitles size={28} weight="regular" className="text-muted-foreground/60" aria-hidden="true" />
                   <div className="space-y-1">
                     <p className="text-sm font-medium text-foreground">
@@ -1901,7 +1906,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                         variant="primary"
                         size="sm"
                         onClick={() => setBilibiliDialogOpen(true)}
-                        className="gap-1.5"
+                        className="max-w-full gap-1.5 !whitespace-normal !h-auto min-h-9 py-2"
                       >
                         <Television size={14} aria-hidden="true" />
                         {t('learningHub:mediaBilibili.refetch')}
@@ -1912,7 +1917,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                         size="sm"
                         onClick={() => void handleTranscribeClick()}
                         disabled={estimating || starting || transcriptState.loading}
-                        className="gap-1.5"
+                        className="max-w-full gap-1.5 !whitespace-normal !h-auto min-h-9 py-2"
                       >
                         {estimating || starting ? (
                           <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
@@ -1926,7 +1931,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                       variant="ghost"
                       size="sm"
                       onClick={() => void handleImport()}
-                      className="gap-1.5"
+                      className="max-w-full gap-1.5 !whitespace-normal !h-auto min-h-9 py-2"
                     >
                       <FileArrowUp size={14} aria-hidden="true" />
                       {t('learningHub:mediaTranscript.import')}
@@ -1936,7 +1941,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                       size="sm"
                       onClick={handleOpenLibrarySubtitles}
                       data-testid="media-import-library-subtitle"
-                      className="gap-1.5"
+                      className="max-w-full gap-1.5 !whitespace-normal !h-auto min-h-9 py-2"
                     >
                       <FolderOpen size={14} aria-hidden="true" />
                       {t('learningHub:mediaTranscript.importFromLibrary')}
@@ -1946,7 +1951,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                         variant="ghost"
                         size="sm"
                         onClick={() => setBilibiliDialogOpen(true)}
-                        className="gap-1.5"
+                        className="max-w-full gap-1.5 !whitespace-normal !h-auto min-h-9 py-2"
                       >
                         <Television size={14} aria-hidden="true" />
                         {t('learningHub:mediaBilibili.fromLink')}
@@ -1970,6 +1975,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
         )}
         {panelOpen && !companion && (
           <TranscriptPanel
+            key={resourceId}
             segments={segments}
             activeSegmentIdx={activeSegmentIdx}
             onSeek={seekToSegment}

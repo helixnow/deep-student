@@ -89,12 +89,12 @@ export function createSyncCommandPorts(ctx: Context, operations: Pick<Operations
     },
 
     async loadHydratedCloudConfig(): Promise<RuntimeCloudStorageConfig | null> {
-      return loadHydratedCloudConfigSsot({
+      return ctx.cloudConfig.readPublished(() => loadHydratedCloudConfigSsot({
         settings: ctx.settings,
         secrets: ctx.secrets,
         dataDir: ctx.app.dataDir,
         warn,
-      });
+      }));
     },
 
     saveSyncAudit(request: SyncAuditRequest): void {

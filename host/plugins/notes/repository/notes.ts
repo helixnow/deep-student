@@ -229,8 +229,11 @@ function markIndexPending(conn: SqlExecutor, resourceId: string): void {
 }
 
 function disableNoteUnits(conn: SqlExecutor, noteId: string): void {
-  const resource = conn.get<{ resource_id: string }>('SELECT resource_id FROM notes WHERE id=?1', [noteId]);
+  const resource = conn.get<{ resource_id: string; deleted_at: string | null }>(
+    'SELECT resource_id,deleted_at FROM notes WHERE id=?1', [noteId],
+  );
   if (resource === undefined || resource.resource_id === '') return;
+  if (noteRelationRepository.preserveSharedNoteReferences(conn, resource.resource_id, resource.deleted_at)) return;
   const disabled = vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.disableNoteUnitsWithConn(conn, resource.resource_id));
   if (disabled > 0) notesLog.info(`[VFS::NoteRepo] Disabled ${disabled} index units for soft-deleted note ${noteId} (resource=${resource.resource_id})`);
 }
@@ -652,6 +655,54 @@ export function extractNoteLinks(content: string): ParsedNoteLink[] {
   return links.sort((a, b) => a.position - b.position);
 }
 
+// The shipped resolver triggers match LOWER(title). An uppercase scheme keeps
+// explicit, case-sensitive IDs out of that namespace, even for a title equal
+// to the literal URI. This is local derived data, never sent over sync.
+const NOTE_ID_PREFIX = 'NOTE://';
+
+function resolveIncomingNoteRefs(conn: SqlExecutor, id: string): void {
+  conn.run(`UPDATE note_links SET target_id=?1
+    WHERE target_id IS NULL AND target_title_norm=?2 AND link_type='noteref' AND target_title=?1
+      AND EXISTS (SELECT 1 FROM notes WHERE id=?1 AND deleted_at IS NULL)`, [id, NOTE_ID_PREFIX + id]);
+}
+
+// A pre-upgrade index may already point to a namesake after a purge. Recover
+// the written ID from the original byte position, not the cached target/title.
+// Leave resolved title links alone: their targets may since have been renamed.
+function repairLegacyNoteRefs(conn: SqlExecutor, batchSize: number): void {
+  let after = '';
+  const size = Math.min(2000, Math.max(1, batchSize));
+  for (;;) {
+    const sources = conn.all<{ id: string; resource_id: string }>(
+      `SELECT l.source_id AS id, n.resource_id FROM note_links l JOIN notes n ON n.id=l.source_id
+       WHERE l.source_id > ?1 AND l.link_type='noteref' AND l.target_title_norm != (?2 || l.target_title)
+       GROUP BY l.source_id ORDER BY l.source_id LIMIT ?3`, [after, NOTE_ID_PREFIX, size]);
+    if (sources.length === 0) return;
+    noteTransaction(conn, () => {
+      const bodies = vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
+        conn, sources.map((row) => row.resource_id)));
+      for (const source of sources) {
+        for (const link of extractNoteLinks(bodies.get(source.resource_id) ?? '')) {
+          if (link.kind !== 'noteref') continue;
+          const id = rustTrim(link.raw_target);
+          conn.run(`UPDATE note_links SET target_title=?1, target_title_norm=?2,
+            target_id=(SELECT id FROM notes WHERE id=?1 AND deleted_at IS NULL)
+            WHERE source_id=?3 AND position=?4 AND link_type='noteref'`,
+          [id, NOTE_ID_PREFIX + id, source.id, link.position]);
+        }
+      }
+    });
+    after = sources[sources.length - 1]!.id;
+  }
+}
+
+// In a single download a replacement title may arrive before its old owner
+// is purged, so the INSERT trigger could not resolve the now-dangling title.
+const linkedNoteJoin = `LEFT JOIN notes t ON t.deleted_at IS NULL AND t.id=COALESCE(l.target_id,
+  CASE WHEN l.link_type='wikilink' THEN
+    (SELECT id FROM notes WHERE title=l.target_title COLLATE NOCASE AND deleted_at IS NULL ORDER BY id LIMIT 1)
+  END)`;
+
 export const noteRepository = {
   getNote(id: string, conn?: SqlExecutor): VfsNote | null {
     const row = connection(conn).get<NoteRow>(
@@ -735,6 +786,7 @@ export const noteRepository = {
       conn.run('INSERT INTO notes (id, resource_id, title, tags, is_favorite, created_at, updated_at, props) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)',
         [noteId, resource.resourceId, params.title, JSON.stringify(tags), isFavorite ? 1 : 0, now, now, normalizedProps.raw]);
       vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.bindNoteSourceIdWithConn(conn, resource.resourceId, noteId));
+      resolveIncomingNoteRefs(conn, noteId);
       const parsed = extractNoteLinks(params.content);
       if (parsed.length > 0) this.replaceNoteLinks(conn, noteId, parsed);
       notesLog.info(`[VFS::NoteRepo] Created note: ${noteId} (resource: ${resource.resourceId})`);
@@ -765,8 +817,10 @@ export const noteRepository = {
     return note;
   },
 
-  updateNote(id: string, params: UpdateNoteParams, conn?: SqlExecutor): VfsNote {
-    return this.updateNoteWithFormat(connection(conn), id, params, null);
+  updateNote(id: string, params: UpdateNoteParams, conn?: SqlExecutor, source?: 'mastery'): VfsNote {
+    // The caller, never an editable note property or IPC payload, identifies
+    // projections written by the internal mastery service.
+    return this.updateNoteWithFormat(connection(conn), id, params, null, [], source);
   },
 
   updateNoteWithCapabilities(conn: SqlExecutor, id: string, params: UpdateNoteParams, capabilities: readonly string[]): VfsNote {
@@ -778,7 +832,8 @@ export const noteRepository = {
     return this.updateNoteWithFormat(conn, id, params, null, capabilities);
   },
 
-  updateNoteWithFormat(conn: SqlExecutor, id: string, params: UpdateNoteParams, formatUpgrade: import('../api.ts').NoteFormat | null, capabilities: readonly string[] = []): VfsNote {
+  updateNoteWithFormat(conn: SqlExecutor, id: string, params: UpdateNoteParams, formatUpgrade: import('../api.ts').NoteFormat | null,
+    capabilities: readonly string[] = [], source: 'edit' | 'mastery' = 'edit'): VfsNote {
     if (params.title !== undefined && params.title !== null) validateTitle(params.title);
     if (params.content !== undefined && params.content !== null) validateContent(params.content);
     if (params.tags !== undefined && params.tags !== null) validateTags(params.tags);
@@ -842,19 +897,23 @@ export const noteRepository = {
           notFound('Note', id);
         }
         if (newResourceId !== null && current.resourceId !== finalResourceId) {
-          conn.run('UPDATE note_learning_relations SET resource_id=?1, revision=revision+1, updated_at=?2 WHERE resource_id=?3 AND invalidated_at IS NULL AND NOT EXISTS (SELECT 1 FROM notes WHERE resource_id=?3)',
-            [finalResourceId, now, current.resourceId]);
           const refs = conn.get<{ count: number }>('SELECT COUNT(*) AS count FROM notes WHERE resource_id=?1', [current.resourceId]);
           if (Number(refs?.count ?? 0) === 0) {
+            conn.run(`UPDATE note_learning_relations SET resource_id=?1, revision=revision+1, updated_at=?2
+              WHERE resource_id=?3 AND invalidated_at IS NULL`, [finalResourceId, now, current.resourceId]);
             purgeIndexArtifacts(conn, current.resourceId);
             vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.purgeNoteResourceRowWithConn(conn, current.resourceId));
             notesLog.debug(`[VFS::NoteRepo] Deleted superseded resource ${current.resourceId} for note ${id}`);
+          } else {
+            // Another note (possibly in Trash) still owns the old resource.
+            // Only this page's own source follows the edit, as on download.
+            noteRelationRepository.retargetOwnSources(conn, id, current.resourceId, finalResourceId, now);
           }
         }
         if (newResourceId !== null && params.content !== undefined && params.content !== null) {
           this.replaceNoteLinks(conn, id, extractNoteLinks(params.content));
         }
-        noteRevisionRepository.snapshot(conn, id, formatUpgrade !== null ? 'format_migration' : 'edit');
+        noteRevisionRepository.snapshot(conn, id, formatUpgrade !== null ? 'format_migration' : source);
         noteRelationRepository.invalidateMissingBlocks(conn, id);
         updated = {
           id, resourceId: finalResourceId, title: newTitle, tags: newTags,
@@ -1328,6 +1387,8 @@ export const noteRepository = {
     }
     if (restoredTitle === null) throw new NoteDocumentError('conflict', `恢复笔记失败：标题冲突重试次数过多 (${id})`, 'note.restore.title_conflict');
     vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.restoreLatestDeletedNoteMembershipWithConn(conn, id, nowMs));
+    noteRelationRepository.restoreNoteReferences(conn, note.resourceId, note.deletedAt ?? null, now);
+    resolveIncomingNoteRefs(conn, id);
     noteRevisionRepository.snapshot(conn, id, 'trash_restore');
   },
 
@@ -1569,8 +1630,8 @@ export const noteRepository = {
           }
         }
         const targetId = resolved?.id ?? null;
-        const displayTitle = resolved?.title ?? target;
-        const normTitle = resolved !== undefined
+        const displayTitle = link.kind === 'noteref' ? target : resolved?.title ?? target;
+        const normTitle = link.kind === 'noteref' ? NOTE_ID_PREFIX + target : resolved !== undefined
           ? rustTrim(displayTitle).toLowerCase()
           : normalizeUnresolvedLinkNorm(displayTitle);
         conn.run(`INSERT OR REPLACE INTO note_links
@@ -1592,7 +1653,9 @@ export const noteRepository = {
   },
 
   replaceNoteLinksFromContent(sourceId: string, content: string, conn?: SqlExecutor): number {
-    return this.replaceNoteLinks(connection(conn), sourceId, extractNoteLinks(content));
+    const executor = connection(conn);
+    resolveIncomingNoteRefs(executor, sourceId);
+    return this.replaceNoteLinks(executor, sourceId, extractNoteLinks(content));
   },
 
   backlinksFor(id: string, conn?: SqlExecutor): NoteBacklink[] {
@@ -1604,7 +1667,7 @@ export const noteRepository = {
       ? `SELECT l.source_id, n.title, l.heading, l.alias, l.position, n.updated_at
          FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
          WHERE l.source_id != ?
-           AND (l.target_id = ? OR (l.target_id IS NULL AND l.target_title_norm IN (${normTerms.map(() => '?').join(',')})))
+           AND (l.target_id = ? OR (l.target_id IS NULL AND l.link_type='wikilink' AND l.target_title_norm IN (${normTerms.map(() => '?').join(',')})))
          ORDER BY n.updated_at DESC, l.source_id ASC, l.position ASC`
       : `SELECT l.source_id, n.title, l.heading, l.alias, l.position, n.updated_at
          FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
@@ -1624,9 +1687,9 @@ export const noteRepository = {
     return connection(conn).all<{
       target_id: string | null; target_title: string; heading: string | null; alias: string | null;
       position: number; link_type: string; resolved: number;
-    }>(`SELECT l.target_id, COALESCE(t.title, l.target_title) AS target_title, l.heading, l.alias,
+    }>(`SELECT COALESCE(l.target_id, t.id) AS target_id, COALESCE(t.title, l.target_title) AS target_title, l.heading, l.alias,
          l.position, l.link_type, (t.id IS NOT NULL) AS resolved
-       FROM note_links l LEFT JOIN notes t ON t.id=l.target_id AND t.deleted_at IS NULL
+       FROM note_links l ${linkedNoteJoin}
        WHERE l.source_id=?1 ORDER BY l.position ASC`, [id])
       .map((row) => ({
         targetId: row.target_id, targetTitle: row.target_title, heading: row.heading,
@@ -1641,7 +1704,8 @@ export const noteRepository = {
       alias: string | null; position: number; link_type: string;
     }>(`SELECT l.source_id, n.title, l.target_title, l.heading, l.alias, l.position, l.link_type
        FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
-       WHERE l.target_id IS NULL
+       ${linkedNoteJoin}
+       WHERE l.target_id IS NULL AND t.id IS NULL
        ORDER BY l.target_title_norm ASC, n.updated_at DESC, l.position ASC LIMIT ?1`, [limit])
       .map((row) => ({
         sourceId: row.source_id, sourceTitle: row.title, targetTitle: row.target_title,
@@ -1668,7 +1732,7 @@ export const noteRepository = {
 
     const normTerms = collectNoteUnresolvedMatchNorms(executor, note);
     const linkedSql = normTerms.length > 0
-      ? `SELECT DISTINCT source_id FROM note_links WHERE target_id = ? OR (target_id IS NULL AND target_title_norm IN (${normTerms.map(() => '?').join(',')}))`
+      ? `SELECT DISTINCT source_id FROM note_links WHERE target_id = ? OR (target_id IS NULL AND link_type='wikilink' AND target_title_norm IN (${normTerms.map(() => '?').join(',')}))`
       : 'SELECT DISTINCT source_id FROM note_links WHERE target_id = ?';
     const linkedParams: SqlParam[] = normTerms.length > 0 ? [id, ...normTerms] : [id];
     const linked = new Set(executor.all<{ source_id: string }>(linkedSql, linkedParams).map((row) => row.source_id));
@@ -1733,9 +1797,13 @@ export const noteRepository = {
   backfillNoteLinksOnce(batchSize: number): boolean {
     const executor = connection();
     if (vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.isNoteLinksBackfillDoneWithConn(executor))) {
+      repairLegacyNoteRefs(executor, batchSize);
       return false;
     }
     const { noteCount, linkCount } = this.rebuildNoteLinks(batchSize);
+    // The full rebuild visits only live sources. A restored trash item can
+    // carry a pre-upgrade direct reference too.
+    repairLegacyNoteRefs(executor, batchSize);
     vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.markNoteLinksBackfillDoneWithConn(executor, Date.now()));
     notesLog.info(`[VFS::NoteRepo] One-time note links backfill done: ${noteCount} notes, ${linkCount} links`);
     return true;

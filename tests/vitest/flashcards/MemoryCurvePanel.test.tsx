@@ -99,6 +99,7 @@ describe('MemoryCurvePanel', () => {
     expect(screen.getByText('91%')).toBeInTheDocument();
     expect(screen.getByText('答对 376 / 412 次 · 每张正式复习卡每天只计首次作答')).toBeInTheDocument();
     expect(screen.getByText('排期目标 90%')).toBeInTheDocument();
+    expect(screen.getByText('排期目标 90%').closest('svg')).toBeNull();
     expect(screen.getByText('理论交点 · 90%', { selector: 'dt' })).toBeInTheDocument();
     expect(screen.getByText(/^实际学习步 · /)).toBeInTheDocument();
     expect(screen.getByRole('img', { name: '1 张卡的遗忘曲线' })).toBeInTheDocument();
@@ -146,6 +147,7 @@ describe('MemoryCurvePanel', () => {
     const history = await screen.findByTestId('fsrs-memory-history');
     expect(history).toHaveTextContent('复习 2 次 · 遗忘 0 次');
     expect(history).toHaveTextContent('首次学习');
+    expect(screen.getByText('排期目标 90%').closest('svg')).toBeNull();
     expect(history).toHaveTextContent('间隔 4 天');
     // R(4 天, S = 3.1262) = (1 + 19/81 · 4/3.1262)^-0.5 ≈ 0.877
     expect(history).toHaveTextContent('复习前预计回忆率 88%');

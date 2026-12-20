@@ -287,11 +287,13 @@ export class PipelineHistoryLoader {
           at += 1;
         }
       }
-      let content = blocks.filter(b => b.type === 'content').map(b => b.content ?? '').join('');
+      let content = '';
       let pendingThinking: string | null = null;
       const tools: [string | null, typeof blocks[number]][] = [];
       for (const block of blocks) {
-        if (block.type === 'thinking' && !continuing && block.status !== 'error') {
+        if (block.type === 'content') {
+          content += block.content ?? '';
+        } else if (block.type === 'thinking' && !continuing && block.status !== 'error') {
           if (block.content != null && block.content !== '') pendingThinking = pendingThinking === null ? block.content : `${pendingThinking}\n${block.content}`;
         } else if (isToolCallBlock(block)) {
           if (continuing && block.status !== 'success') {
@@ -299,6 +301,9 @@ export class PipelineHistoryLoader {
               || message._meta?.toolResults?.some(result => result.blockId === block.id && !result.success));
             if (!failedReceipt) continue;
           }
+          // buildToolRoundMessages already replays this text before its tool call.
+          // On resume, only a distinct partial answer belongs after the receipts.
+          if (resumingMessage && replay.get(block.id)?.roundText === content) content = '';
           tools.push([pendingThinking, block]);
           pendingThinking = null;
         }

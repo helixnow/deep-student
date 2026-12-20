@@ -115,6 +115,7 @@ export interface ImportApkgOptions {
 }
 
 export interface ImportCsvOptions {
+  firstRowIsHeader?: boolean;
   targetDeck?: string;
   file?: File;
   rawText?: string;
@@ -159,7 +160,7 @@ export type CsvImportOutcome =
       skippedRows: number;
     }
   | { status: 'canceled' }
-  | { status: 'failed'; error: string };
+  | { status: 'failed'; error: string; savedCards?: number };
 
 const initialState = {
   items: [] as AnkiLibraryCard[],
@@ -343,6 +344,12 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
     }
   };
 
+  // 首次请求尚未完成时也允许切换筛选；load 的 requestId 会忽略旧响应。
+  const reloadFirstPageIfActive = () => {
+    const { loaded, loading, load, query } = get();
+    if (loaded || loading) void load(query, 1);
+  };
+
   return {
     ...initialState,
 
@@ -351,12 +358,12 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
     setStatusFilter: (filter) => {
       if (get().statusFilter === filter) return;
       set({ statusFilter: filter, page: 1 });
-      if (get().loaded) void get().load(get().query, 1);
+      reloadFirstPageIfActive();
     },
     setDeckFilter: (deck) => {
       if (get().deckFilter === deck) return;
       set({ deckFilter: deck, page: 1 });
-      if (get().loaded) void get().load(get().query, 1);
+      reloadFirstPageIfActive();
     },
     toggleSort: (key) => {
       const { sortKey, sortDir } = get();
@@ -365,11 +372,11 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
       } else {
         set({ sortKey: key, sortDir: DEFAULT_SORT_DIR[key], page: 1 });
       }
-      if (get().loaded) void get().load(get().query, 1);
+      reloadFirstPageIfActive();
     },
     clearSort: () => {
       set({ sortKey: 'default', sortDir: 'asc', page: 1 });
-      if (get().loaded) void get().load(get().query, 1);
+      reloadFirstPageIfActive();
     },
     clearFilters: () => {
       set({
@@ -409,7 +416,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
         const total = Math.max(0, response.total ?? 0);
         const lastPage = Math.max(1, Math.ceil(total / effectivePageSize));
         if (requestedPage > lastPage) {
-          set({ page: lastPage, query: normalizedQuery, loading: false });
+          set({ page: lastPage, query: normalizedQuery });
           return get().load(normalizedQuery, lastPage);
         }
 
@@ -867,9 +874,11 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           rawText = await fileManager.readTextFile(path);
         }
 
-        const parsed = parseFlashcardsFromCsv(rawText);
+        const parsed = parseFlashcardsFromCsv(rawText, options?.firstRowIsHeader);
         if (parsed.cards.length === 0) {
-          const message = i18n.t('flashcards:library.import.csvEmpty');
+          const message = parsed.unclosedQuoteLine
+            ? i18n.t('flashcards:library.import.csvQuote', { line: parsed.unclosedQuoteLine })
+            : i18n.t('flashcards:library.import.csvEmpty');
           set({ actionError: message });
           return { status: 'failed' as const, error: message };
         }
@@ -938,8 +947,8 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           ).filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
           savedIds.push(...groupIds);
 
-          if (groupIds.length === 0 && response.failed?.length) {
-            throw new Error(response.failed[0].error || i18n.t('flashcards:library.import.csvFailed'));
+          if (groupIds.length === 0 || response.failed?.length) {
+            throw new Error(response.failed?.[0]?.error || i18n.t('flashcards:library.import.csvFailed'));
           }
         }
 
@@ -966,9 +975,13 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           skippedRows: parsed.skippedRows,
         };
       } catch (error) {
-        const message = getErrorMessage(error) || i18n.t('flashcards:library.import.csvFailed');
+        const detail = getErrorMessage(error) || i18n.t('flashcards:library.import.csvFailed');
+        const savedCards = savedIds.length;
+        const message = savedCards > 0
+          ? i18n.t('flashcards:library.import.csvPartial', { count: savedCards, detail })
+          : detail;
         set({ actionError: message });
-        return { status: 'failed' as const, error: message };
+        return { status: 'failed' as const, error: message, savedCards };
       } finally {
         if (savedIds.length > 0 && !refreshedAfterSave) {
           requestFlashcardsDueRefresh();

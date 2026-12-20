@@ -299,6 +299,27 @@ describe('notes.sync history surface', () => {
     })).toThrow(`Immutable history conflict: ${versionId} (content_bytes)`);
   });
 
+  it('projects a remote body into outgoing and reverse links, including removal and rollback', () => {
+    const target = create('target');
+    const source = create('no links');
+    const applyBody = (body: string) => {
+      db().run('UPDATE resources SET data=?1 WHERE id=?2', [body, source.resourceId]);
+      noteSyncRepository.updateInferredFormat(db(), source.id);
+    };
+    applyBody(`[[${target.id}|课程]] + [[稍后补]]`);
+    expect(noteRepository.outgoingLinksFor(source.id, db()).map(it => it.targetId)).toEqual([target.id, null]);
+    expect(noteRepository.backlinksFor(target.id, db()).map(it => it.sourceId)).toEqual([source.id]);
+    expect(() => storage.database('vfs').transaction(() => {
+      applyBody('no links');
+      expect(noteRepository.outgoingLinksFor(source.id, db())).toHaveLength(0);
+      throw new Error('abort download');
+    })).toThrow('abort download');
+    expect(noteRepository.outgoingLinksFor(source.id, db())).toHaveLength(2);
+    applyBody('no links');
+    expect(noteRepository.backlinksFor(target.id, db())).toHaveLength(0);
+    expect(noteRepository.outgoingLinksFor(source.id, db())).toHaveLength(0);
+  });
+
   it('update_inferred_format persists body metadata and clears updated_at', () => {
     const note = create('legacy body');
     const before = db().get<NoteFormat & { updated_at: string }>(

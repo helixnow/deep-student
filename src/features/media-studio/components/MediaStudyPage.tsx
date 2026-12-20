@@ -50,6 +50,7 @@ export interface MediaStudyPageProps {
   /** 外部窗口标题栏已承载应用与资源名（学习桌面）时隐藏页内重复标题 */
   hideInternalTitle?: boolean;
   onBack: () => void;
+  onProgressSettled?: () => void;
   /** 标题回调（手机顶栏 / 学习桌面窗口标题） */
   onTitleChange?: (title: string | null) => void;
 }
@@ -68,6 +69,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
   useClassicDesktopHeader = false,
   hideInternalTitle = false,
   onBack,
+  onProgressSettled,
   onTitleChange,
 }) => {
   const { t } = useTranslation(['mediaStudio', 'common']);
@@ -402,6 +404,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
     ariaLabel: t('mediaStudio:study.tabsAria'),
     activeTab,
     onActiveTabChange: setActiveTab,
+    onProgressSettled,
     tabs: [
       {
         id: 'handout',
@@ -419,7 +422,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
         render: (ctx) => <MediaPracticeTab ctx={ctx} meta={meta} visible={activeTab === 'practice'} />,
       },
     ],
-  }), [activeTab, meta, t]);
+  }), [activeTab, meta, t, onProgressSettled]);
 
   const headerRow = (inTitlebar: boolean) => {
     const showTitle = inTitlebar || !hideInternalTitle;

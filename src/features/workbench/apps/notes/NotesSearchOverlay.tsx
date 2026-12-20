@@ -16,6 +16,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Input } from '@/components/ui/shad/Input';
 import { useImeCompositionGuard } from '@/shared/notes/imeGuard';
+import type { NotesFindMatch } from '@/events/notesFindQuery';
 import {
   BACK_PRIORITY,
   isElementVisibleForBack,
@@ -24,7 +25,7 @@ import {
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { setWorkbenchDragData } from '../../hooks/useDesktopDrop';
 import { searchExcerpt } from '@/shared/notes/searchExcerpt';
-import { highlightRanges } from './highlightRanges';
+import { escapeRegExp, highlightRanges } from './highlightRanges';
 import {
   nodeMatchesProps,
   nodeMatchesTags,
@@ -62,7 +63,7 @@ export interface NotesSearchOverlayProps {
   /** Called after a result is chosen. Resolve when the resource has been opened. */
   onOpenResource: (
     resource: DstuNode,
-    context: { mode: NotesSearchMode; query: string },
+    context: { mode: NotesSearchMode; query: string; match?: NotesFindMatch },
   ) => void | Promise<void>;
   /** Closes the overlay. */
   onClose: () => void;
@@ -256,6 +257,83 @@ const ResourceIcon: React.FC<{ type: DstuNodeType }> = ({ type }) => (
     : <FileText size={16} aria-hidden="true" />
 );
 
+/** 按需读取展开的这一篇，不在每次搜索时加载所有笔记正文。 */
+const NoteMatchPreviews: React.FC<{
+  path: string;
+  query: string;
+  disabled: boolean;
+  onChoose: (match: NotesFindMatch) => void;
+}> = ({ path, query, disabled, onChoose }) => {
+  const { t } = useTranslation('workbench');
+  const [content, setContent] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  const [limit, setLimit] = useState(6);
+  const previewRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    let current = true;
+    void (async () => {
+      const result = await dstu.getContent(path);
+      if (!current) return;
+      if (!result.ok) throw result.error;
+      const text = typeof result.value === 'string' ? result.value : await result.value.text();
+      if (current) setContent(text);
+    })().catch(() => { if (current) setFailed(true); });
+    return () => { current = false; };
+  }, [path]);
+
+  const preview = useMemo(() => {
+    if (!content || !query.trim()) return null;
+    // 仅预览正文，避免将常见 Markdown 链接地址和图片路径列作正文命中。
+    const text = content
+      .replace(/\\([=*~])/g, '$1')
+      .replace(/^[ \t]*(?:[-*+] |\d+[.)] )(?:\[[ xX]\][ \t]+)?/gm, '')
+      .replace(/!?\[([^[\]\n]*)\]\([^\n)]*\)/g, '$1')
+      .replace(/^#{1,6}[ \t]+/gm, '').replace(/(==|\*\*|~~)([^\n]+?)\1/g, '$2');
+    const pattern = new RegExp(escapeRegExp(query.trim()), 'giu');
+    const offsets: number[] = [];
+    for (const hit of text.matchAll(pattern)) offsets.push(hit.index!);
+    return { text, offsets };
+  }, [content, query]);
+  useEffect(() => {
+    // 展开列表底部的笔记时，确保至少首个片段可见，不移动输入焦点。
+    previewRef.current?.querySelector('.notes-search-match-preview')?.scrollIntoView?.({ block: 'nearest' });
+  }, [preview]);
+  if (!preview?.offsets.length) {
+    return <span role="status" className="notes-search-match-status">
+      {failed ? t('notesWorkspace.searchOverlay.previewFailed', 'Preview unavailable. Open the note to search.')
+        : content === undefined ? t('notesWorkspace.searchOverlay.searching', 'Searching...')
+          : t('notesWorkspace.searchOverlay.previewEmpty', 'No exact matches in the saved text.')}
+    </span>;
+  }
+  const { text, offsets } = preview;
+  return (
+    <div className="notes-search-match-previews" ref={previewRef}>
+      <span className="notes-search-match-status" role="status">
+        {t('notesWorkspace.searchOverlay.previewCount', { count: offsets.length, defaultValue: '{{count}} matches in this note' })}
+      </span>
+      {offsets.slice(0, limit).map((position, index) => {
+        const end = position + query.trim().length;
+        const before = Array.from(text.slice(Math.max(0, position - 40), position).split(/[\r\n]/).at(-1) ?? '').slice(-18).join('');
+        const after = Array.from(text.slice(end, end + 96).split(/[\r\n]/)[0]).slice(0, 46).join('');
+        return (
+          <DsButton key={position} variant="ghost" size="sm" disabled={disabled}
+            className="notes-search-match-preview"
+            onClick={() => onChoose({ index, before, after })}>
+            <span className="notes-search-match-index">{index + 1}</span>
+            <span>{before}<mark className="nso-hl">{text.slice(position, end)}</mark>{after}</span>
+          </DsButton>
+        );
+      })}
+      {limit < offsets.length && (
+        <DsButton variant="ghost" size="sm" disabled={disabled} className="notes-search-match-more"
+          onClick={() => setLimit(value => value + 6)}>
+          {t('notesWorkspace.searchOverlay.loadMore', 'Load more results')}
+        </DsButton>
+      )}
+    </div>
+  );
+};
+
 export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
   open,
   resources,
@@ -283,6 +361,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
   const [openError, setOpenError] = useState<string | null>(null);
   const [isOpening, setIsOpening] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [expandedNote, setExpandedNote] = useState<string>();
   const [searchAttempt, setSearchAttempt] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -443,7 +522,8 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
   useEffect(() => {
     setActiveIndex(0);
     setPageCount(1);
-  }, [activeMode, query]);
+    setExpandedNote(undefined);
+  }, [activeMode, query, open]);
 
   useEffect(() => {
     setActiveIndex((current) => Math.min(current, Math.max(0, displayedResults.length - 1)));
@@ -575,12 +655,13 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     document.getElementById(activeDescendantId ?? '')?.scrollIntoView({ block: 'nearest' });
   }, [activeDescendantId, activeResult, open]);
 
-  const openResult = useCallback(async (resource: DstuNode) => {
+  const openResult = useCallback(async (resource: DstuNode, match?: NotesFindMatch) => {
     if (isOpening) return;
     setIsOpening(true);
     setOpenError(null);
     try {
-      await onOpenResource(resource, { mode: searchContent ? 'full-text' : 'quick-open', query: highlightQuery });
+      await onOpenResource(resource, { mode: searchContent ? 'full-text' : 'quick-open', query: highlightQuery,
+        ...(match && { match }) });
       // The destination editor owns focus after a successful open.
       restoreFocusRef.current = false;
       // `onClose` normally unmounts the overlay. Clear this first so a host
@@ -605,6 +686,13 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
 
   const onInputKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.defaultPrevented || imeGuard.shouldIgnoreKeyEvent(event) || !hasResultList) return;
+    if (event.altKey && event.key === 'ArrowDown' && activeResult?.type === 'note' && searchContent && highlightQuery.trim()) {
+      event.preventDefault();
+      event.stopPropagation();
+      setExpandedNote(activeResult.id);
+      rootRef.current?.querySelector<HTMLButtonElement>(`[data-preview-index="${activeIndex}"]`)?.focus();
+      return;
+    }
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       event.stopPropagation();
@@ -622,7 +710,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
       event.stopPropagation();
       void openResult(activeResult);
     }
-  }, [activeResult, hasResultList, imeGuard, moveActiveResult, openResult]);
+  }, [activeResult, activeIndex, hasResultList, imeGuard, moveActiveResult, openResult, searchContent, highlightQuery]);
 
   // 无遮罩悬浮面板：不做 Tab 焦点陷阱，仅保留 Escape 关闭与 Ctrl+Tab 切模式
   const onPanelKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -630,15 +718,33 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
+      if (expandedNote) {
+        setExpandedNote(undefined);
+        inputRef.current?.focus();
+        return;
+      }
       onClose();
       return;
+    }
+    if (expandedNote && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      const parent = (event.target as Element).closest('.notes-search-preview-open');
+      if (parent) {
+        const buttons = Array.from(parent.querySelectorAll<HTMLButtonElement>('button:enabled:not([role="option"])'));
+        const index = buttons.indexOf(event.target as HTMLButtonElement);
+        const next = buttons[index + (event.key === 'ArrowDown' ? 1 : -1)];
+        event.preventDefault();
+        event.stopPropagation();
+        if (next) next.focus();
+        else if (index === 0) inputRef.current?.focus();
+        return;
+      }
     }
     if (event.key === 'Tab' && event.ctrlKey) {
       event.preventDefault();
       event.stopPropagation();
       setSearchMode(activeMode === 'quick-open' ? 'full-text' : 'quick-open');
     }
-  }, [activeMode, imeGuard, onClose, setSearchMode]);
+  }, [activeMode, expandedNote, imeGuard, onClose, setSearchMode]);
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -689,10 +795,14 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     if (!open) return;
     return registerBackHandler(() => {
       if (!isElementVisibleForBack(rootRef.current)) return false;
+      if (expandedNote) {
+        setExpandedNote(undefined);
+        return true;
+      }
       onCloseRef.current();
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [open]);
+  }, [open, expandedNote]);
 
   const presence = useMotionPresence(open, {
     exitMs: readCssDurationMs('--dropdown-close-dur', 150),
@@ -865,6 +975,11 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                   ? stripNotesSearchSnippet(resource.metadata?.snippet)
                   : null;
                 const excerpt = searchExcerpt(snippet, highlightQuery);
+                const canPreview = searchContent && resource.type === 'note' && Boolean(highlightQuery.trim());
+                const previewOpen = canPreview && expandedNote === resource.id;
+                const previewLabel = previewOpen
+                  ? t('notesWorkspace.searchOverlay.collapseMatches', 'Collapse matches')
+                  : t('notesWorkspace.searchOverlay.expandMatches', 'Show matches in this note');
                 const selected = index === activeIndex;
                 const crumbs = pathSegments(resource);
                 const groupLabel = contentFallback && index === 0
@@ -881,7 +996,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                         {groupLabel}
                       </li>
                     )}
-                    <li role="presentation">
+                    <li role="presentation" className={cn(canPreview && 'notes-search-with-preview', previewOpen && 'notes-search-preview-open')}>
                       <DsButton
                         variant="ghost"
                         size="sm"
@@ -922,7 +1037,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                           ))
                         )}
                       </span>
-                      {snippet && (
+                      {snippet && !previewOpen && (
                         <span className="notes-search-overlay-result-snippet">
                           {renderHighlightedText(excerpt ? excerpt.before + excerpt.match + excerpt.after : snippet, highlightQuery)}
                         </span>
@@ -934,6 +1049,28 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                         : t('notesWorkspace.searchOverlay.note', 'Note')}
                     </span>
                       </DsButton>
+                      {canPreview && (
+                        <DsButton variant="ghost" iconOnly size="sm"
+                          disabled={isOpening}
+                          data-preview-index={index}
+                          className="notes-search-preview-toggle"
+                          aria-label={previewLabel}
+                          aria-expanded={previewOpen}
+                          title={previewLabel}
+                          onClick={() => {
+                            setActiveIndex(index);
+                            setExpandedNote(previewOpen ? undefined : resource.id);
+                          }}>
+                          <CaretRight size={16} aria-hidden="true" />
+                        </DsButton>
+                      )}
+                      {previewOpen && <NoteMatchPreviews
+                        key={resource.path}
+                        path={resource.path}
+                        query={highlightQuery}
+                        disabled={isOpening}
+                        onChoose={match => void openResult(resource, match)}
+                      />}
                     </li>
                   </React.Fragment>
                 );
@@ -981,7 +1118,9 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
       </div>
 
       <div className="notes-search-overlay-footer">
-        <span>{t('notesWorkspace.searchOverlay.keyboardHint', 'Up/Down to select, Enter to open, Esc to close')}</span>
+        <span>{searchContent && activeResult?.type === 'note' && highlightQuery.trim()
+          ? t('notesWorkspace.searchOverlay.previewHint', '↑↓ Select · Alt+↓ Preview · Enter Open · Esc Back')
+          : t('notesWorkspace.searchOverlay.keyboardHint', 'Up/Down to select, Enter to open, Esc to close')}</span>
         {hasResultList && (
           <span>
             {hasMoreResults

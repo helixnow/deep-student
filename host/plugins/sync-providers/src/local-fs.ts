@@ -35,6 +35,8 @@ export interface LocalFs {
   mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>;
   /** `fs.mkdtemp(prefix)`：前缀可直接带目录。 */
   mkdtemp(prefix: string): Promise<string>;
+  /** A mobile Worker mounts OPFS backup partials on demand, never at boot. */
+  prepareDownloadPartial?(path: string): Promise<void>;
   stat(path: string): Promise<LocalFileStats>;
   lstat(path: string): Promise<LocalFileStats>;
   /** `fs.promises.open(path, flags, mode)`。 */
@@ -147,15 +149,24 @@ export function handleZipSource(handle: LocalFileHandle, size: number): ZipByteS
   };
 }
 
+/** Short writes can occur even after a successful write call. Advance only by
+ * what the file accepted. A null position preserves sequential/append writes. */
+export async function writeAllBytes(
+  handle: Pick<LocalFileHandle, 'write'>,
+  data: Uint8Array,
+  position: number | null = null,
+): Promise<void> {
+  let written = 0;
+  while (written < data.length) {
+    const remaining = data.length - written;
+    const { bytesWritten } = await handle.write(data, written, remaining, position === null ? null : position + written);
+    if (!Number.isSafeInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > remaining) {
+      throw new Error('File write made no progress or returned an invalid byte count');
+    }
+    written += bytesWritten;
+  }
+}
+
 export function handleZipSink(handle: LocalFileHandle): ZipByteSink {
-  return {
-    async write(data, position) {
-      let written = 0;
-      while (written < data.length) {
-        const { bytesWritten } = await handle.write(data, written, data.length - written, position + written);
-        if (bytesWritten <= 0) throw new Error('ZIP write made no progress');
-        written += bytesWritten;
-      }
-    },
-  };
+  return { write: (data, position) => writeAllBytes(handle, data, position) };
 }

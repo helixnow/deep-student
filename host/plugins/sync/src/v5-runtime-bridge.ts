@@ -191,7 +191,7 @@ export class SyncV5RuntimeCoordinator {
     return this.exclusive(() => publishChangesToV5CloudImpl(this.pipelineEnv(), changes, options));
   }
 
-  pullAndApplyFromV5Cloud(): Promise<{ applied: number; downloadedEntries: number }> {
+  pullAndApplyFromV5Cloud(): ReturnType<typeof pullAndApplyFromV5CloudImpl> {
     return this.exclusive(() => pullAndApplyFromV5CloudImpl(this.pipelineEnv()));
   }
 

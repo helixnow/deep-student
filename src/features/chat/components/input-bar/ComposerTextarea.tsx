@@ -11,6 +11,7 @@
  * 语音插入与聚焦控制等父级逻辑都依赖这些 refs。
  */
 
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { isAndroid } from '@/utils/platform';
 import React, { useCallback, useEffect, useRef } from 'react';
 import type { SlashApplyTrigger, UseSkillSlashCommandsReturn } from './SkillSlashPopover';
@@ -101,6 +102,45 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
   const compositionJustEndedRef = useRef(false);
   const compositionEndedAtRef = useRef<number | null>(null);
   const lastComposedValueRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isMobile && !isAndroid()) return;
+    const body = textareaRef.current?.closest('[data-slot="composer-body"]');
+    let frame: number | undefined;
+    const reveal = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const field = textareaRef.current;
+        if (!field) return;
+        // Rotation and stopping a reply can rewrap a draft after focus moves
+        // to the toolbar. Only scroll the field itself while it is unfocused.
+        if (isMobile && field.value && field.clientHeight > 0) scrollCaretIntoView();
+        if (field !== document.activeElement) return;
+        const box = field.getBoundingClientRect();
+        const bounds = body?.getBoundingClientRect();
+        const top = window.visualViewport?.offsetTop ?? 0;
+        const bottom = top + (window.visualViewport?.height ?? window.innerHeight);
+        if (box.top < Math.max(top, bounds?.top ?? top) || box.bottom > Math.min(bottom, bounds?.bottom ?? bottom)) {
+          field.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+        }
+      });
+    };
+    // Line wrapping settles after the viewport resize. Recheck the actual
+    // textarea size so its first row stays visible once the height shrinks.
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(reveal);
+    if (textareaRef.current) observer?.observe(textareaRef.current);
+    if (body) observer?.observe(body);
+    const viewport = window.visualViewport;
+    const disposeResize = registerEventEntries([
+      { target: 'window', type: 'resize', listener: reveal },
+      ...(viewport ? [{ target: viewport, type: 'resize', listener: reveal }] : []),
+    ]);
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      observer?.disconnect();
+      disposeResize();
+    };
+  }, [isMobile, scrollCaretIntoView, textareaRef]);
+
   const compositionEndTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearCompositionEndGrace = useCallback(() => {
@@ -168,6 +208,7 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
     <>
       <div
         ref={viewportRef}
+        data-slot="composer-text-viewport"
         className={cn(
           'relative w-full',
           textareaViewportHeight >= INPUT_BAR_CONFIG.heights.textareaMax
@@ -389,7 +430,7 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
           rows={1}
           className="w-full resize-none border-0 bg-transparent py-1 text-md leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/70 focus:ring-0 overflow-hidden [@media(pointer:coarse)]:text-[16px]"
           style={{
-            minHeight: '40px',
+            minHeight: isMobile ? 0 : '40px',
             background: 'transparent',
           }}
         />
@@ -400,6 +441,9 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
         aria-hidden="true"
         className="invisible absolute top-0 left-0 -z-50 overflow-hidden whitespace-pre-wrap break-words text-md leading-relaxed [@media(pointer:coarse)]:text-[16px]"
         style={{
+          // Measure the full content via scrollHeight, without adding a hidden
+          // copy of the draft to the mobile composer's scrollable area.
+          height: isMobile ? '40px' : undefined,
           minHeight: '40px',
           lineHeight: '24px',
           visibility: 'hidden',

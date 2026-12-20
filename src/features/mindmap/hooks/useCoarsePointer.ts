@@ -5,6 +5,7 @@
  * matchMedia('(pointer: coarse)')，外接鼠标 / 触屏切换、二合一设备旋转后
  * 不会更新。这里改为订阅 change 事件，值变化时触发重渲染。
  */
+import { isMobilePlatform } from '@/utils/platform';
 import { useCallback, useSyncExternalStore } from 'react';
 
 function subscribeMediaQuery(query: string, callback: () => void): () => void {
@@ -34,7 +35,9 @@ export function useMediaQuery(query: string): boolean {
 
 /** 触屏（粗指针）设备检测，响应外接/断开鼠标等运行时变化。 */
 export function useCoarsePointer(): boolean {
-  return useMediaQuery('(pointer: coarse)');
+  // Android WebView 接入鼠标或外接键盘时主指针可变为 fine，手机仍须保留触控编辑。
+  const coarse = useMediaQuery('(pointer: coarse)');
+  return coarse || isMobilePlatform();
 }
 
 /**

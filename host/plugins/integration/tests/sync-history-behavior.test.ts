@@ -1,11 +1,17 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+// boundary-allow cross-plugin-impl: 直接调用决策命令时安装与桌面宿主相同的本地端口
+import '../../sync/tests/local-runtime-fixture.ts';
+import type { DatabaseHandle, StorageService } from '../../../platform/storage/api.ts';
 // boundary-allow cross-plugin-impl: L22 集成测试直接验证 L20 发布的生产 apply/history 实现
 import { applyDownloadedChanges, applyDownloadedChangesWithConflictGuard, type ApplyChangesResult } from '../../sync/repository/apply.ts';
 // boundary-allow cross-plugin-impl: L20 history 常量为生产实现的一部分
 import { DEFAULT_MAX_BATCHES, REASON_POLICY_OVERRIDE, REASON_ROLLBACK_UNDO, newBatchId } from '../../sync/src/history.ts';
 // boundary-allow cross-plugin-impl: L20 history repository 是被测生产实现
 import { pruneBatchesToCap, rollbackBatch, snapshotRecordWithData } from '../../sync/repository/history.ts';
+// boundary-allow cross-plugin-impl: 使用冲突面板的生产决策命令确认 KeepCloud 后才允许回退
+import { resolveRecordConflict } from '../../sync/src/conflict-commands.ts';
 import { openTestDatabase, type TestDatabase } from './sync-fixture.ts';
 
 /**
@@ -151,6 +157,36 @@ function overwriteWithPolicy(db: TestDatabase, recordId: string): string {
   return snapshot[0]!.batch_id;
 }
 
+function confirmCloudBeforeRollback(db: TestDatabase, recordId: string, batch: string): void {
+  // KeepCloud applies a provisional winner. Until the user confirms the
+  // conflict, rollback must leave the live row, queue and history untouched.
+  const before = row(db, recordId);
+  const history = snapshotRows(db, recordId);
+  const pending = pendingChangeLogRows(db, recordId);
+  expect(() => rollbackBatch(db, batch, null, 'vfs')).toThrow('E_SYNC_PENDING_RECORD_DECISION');
+  expect(row(db, recordId)).toEqual(before);
+  expect(snapshotRows(db, recordId)).toEqual(history);
+  expect(pendingChangeLogRows(db, recordId)).toBe(pending);
+
+  const unresolved = () => db.all<{ id: number }>(
+    `SELECT id FROM __sync_conflicts
+     WHERE table_name='resources' AND record_id=?1 AND resolved_at IS NULL ORDER BY id`, [recordId],
+  ).map(entry => entry.id);
+  const ids = unresolved();
+  expect(ids).toHaveLength(2);
+  // Reuse this test's in-memory SQLite connection across the command boundary.
+  const storage = {
+    pathOf: () => join(tmpdir(), 'r11-memory.db'),
+    openFile: () => db,
+    close: () => undefined,
+  } as unknown as StorageService;
+  resolveRecordConflict(storage, 'vfs', 'resources', recordId, 'keep_cloud', null, ids);
+  expect(unresolved()).toEqual([]);
+  expect(row(db, recordId)?.content).toBe(before?.content);
+  // Acknowledge the decision first so only the rollback can enqueue an edit.
+  db.run('UPDATE __change_log SET sync_version = 1 WHERE sync_version = 0');
+}
+
 describe('sync_r11_history.rs', () => {
   suite('r11_policy_override_snapshots_local_row_before_overwrite', () => {
     const db = newDb();
@@ -194,7 +230,7 @@ describe('sync_r11_history.rs', () => {
   suite('r11_rollback_restores_record_and_leaves_pending_upload', () => {
     const db = newDb();
     const batch = overwriteWithPolicy(db, 'rec-rollback');
-    db.run('UPDATE __change_log SET sync_version = 1 WHERE sync_version = 0');
+    confirmCloudBeforeRollback(db, 'rec-rollback', batch);
 
     const outcome = rollbackBatch(db as DatabaseHandle, batch, null, 'vfs');
     expect(outcome.restored).toBe(1);
@@ -219,7 +255,7 @@ describe('sync_r11_history.rs', () => {
   suite('r11_rollback_not_reoverwritten_by_lww_replay_or_echo_suppression', () => {
     const db = newDb();
     const batch = overwriteWithPolicy(db, 'rec-replay');
-    db.run('UPDATE __change_log SET sync_version = 1 WHERE sync_version = 0');
+    confirmCloudBeforeRollback(db, 'rec-replay', batch);
     rollbackBatch(db as DatabaseHandle, batch, null, 'vfs');
     const pendingBefore = pendingChangeLogRows(db, 'rec-replay');
     expect(pendingBefore).toBeGreaterThan(0);
@@ -247,7 +283,7 @@ describe('sync_r11_history.rs', () => {
     );
     expect(apply.success_count).toBe(1);
     const upsertBatch = snapshotRows(upsertDb, 'rec-future-upsert')[0]!.batch_id;
-    upsertDb.run('UPDATE __change_log SET sync_version = 1 WHERE sync_version = 0');
+    confirmCloudBeforeRollback(upsertDb, 'rec-future-upsert', upsertBatch);
 
     rollbackBatch(upsertDb as DatabaseHandle, upsertBatch, null, 'vfs');
     const rollbackTimestamp = row(upsertDb, 'rec-future-upsert')!.updated_at;
@@ -273,6 +309,7 @@ describe('sync_r11_history.rs', () => {
     expect(row(deleteDb, 'rec-future-delete')).toBeNull();
     const deleteBatch = snapshotRows(deleteDb, 'rec-future-delete')[0]!.batch_id;
 
+    confirmCloudBeforeRollback(deleteDb, 'rec-future-delete', deleteBatch);
     const outcome = rollbackBatch(deleteDb as DatabaseHandle, deleteBatch, null, 'vfs');
     expect(outcome.restored).toBe(1);
     expect(row(deleteDb, 'rec-future-delete')?.content).toBe('local-edit');
@@ -301,6 +338,7 @@ describe('sync_r11_history.rs', () => {
     expect(snapshot).toHaveLength(1);
     expect(snapshot[0]!.existed).toBe(true);
 
+    confirmCloudBeforeRollback(db, 'rec-del', snapshot[0]!.batch_id);
     const outcome = rollbackBatch(db as DatabaseHandle, snapshot[0]!.batch_id, null, 'vfs');
     expect(outcome.restored).toBe(1);
     expect(row(db, 'rec-del')?.content).toBe('local-edit');

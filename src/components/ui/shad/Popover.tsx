@@ -336,7 +336,11 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
   if (portal && typeof window !== 'undefined' && ctx.containerRef.current) {
     // Keep dialog-owned popovers inside its focus scope and above its content.
     // The overlay root is viewport-fixed; the animated dialog itself is not.
-    const overlayRoot = ctx.containerRef.current.closest<HTMLElement>('[data-overlay-container="true"]');
+    // A body portal behind the fullscreen top layer cannot receive pointer events.
+    const fullscreen = document.fullscreenElement;
+    const overlayRoot = fullscreen?.contains(ctx.containerRef.current)
+      ? fullscreen
+      : ctx.containerRef.current.closest<HTMLElement>('[data-overlay-container="true"]');
     const parentDialog = ctx.containerRef.current.closest<HTMLElement>('[role="dialog"], [role="alertdialog"]');
     const parentZIndex = parentDialog ? Number.parseInt(getComputedStyle(parentDialog).zIndex, 10) || 0 : 0;
     // 使用计算后的位置，或默认初始位置

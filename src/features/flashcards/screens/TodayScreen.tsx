@@ -40,13 +40,14 @@ import { CardMathText, summarizeCardMedia } from '../cardMathPreview';
 import { toReviewContent } from '../library/libraryView';
 import { setLibraryReturnOrigin } from '../library/libraryViewState';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import type { AnkiLibraryDeckCount, AnkiLibraryListResponse } from '@/types';
 import { PERSISTED_UNDO_WINDOW_MS, useFsrsReviewStore } from '../store/fsrsReviewStore';
 import { DeckReviewPanel } from '../components/DeckReviewPanel';
 import { requestFlashcardsDueRefresh, subscribeFlashcardsDueRefresh } from '../events';
 import { parseSchedulerConfig } from '../schedulerConfig';
 import { useReviewActivity, computeCurrentStreak } from '../hooks/useReviewActivity';
-import { useCountUp } from '../hooks/useCountUp';
+import { usePersistedUndoExpiry } from '../hooks/usePersistedUndoExpiry';
 import { ProgressRing } from '../components/ProgressRing';
 import { openImageOcclusionBuilder } from '../occlusion/ImageOcclusionBuilderModal';
 import { useFlashcardsMobileChrome } from '../useFlashcardsMobileChrome';
@@ -57,8 +58,7 @@ const EXTRA_NEW_BATCH = 10;
 const DAILY_NEW_LIMIT_PRESETS = [5, 10, 20, 30, 50, 100] as const;
 
 const CountValue: React.FC<{ value: number | null }> = ({ value }) => {
-  const display = useCountUp(value ?? 0);
-  return <>{value == null ? '—' : display}</>;
+  return <>{value ?? '—'}</>;
 };
 
 export interface TodayScreenProps {
@@ -97,6 +97,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   // 移动端所有数据库请求共用一个 Worker。先取可复习卡片，再挂载冲刺分析；
   // 只有旧版接口未返回连续学习天数时才需要读取整年活动。
   const [dueLoaded, setDueLoaded] = useState(false);
+  usePersistedUndoExpiry(lastReview);
   const needsActivity = dueLoaded && stats?.currentStreak == null;
   const activity = useReviewActivity({ dayRolloverHour, enabled: needsActivity });
 
@@ -218,6 +219,26 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     };
   }, [loadDue, loadLibrarySnapshot, hydrateLastUndoableReview]);
 
+  // A short learning step can mature within the same study day. The regular
+  // rollover timer only covers day boundaries. Refresh only while steps wait.
+  useEffect(() => {
+    if (!learningWaiting || !dueLoaded) return;
+    const refreshWaiting = () => {
+      const live = useFsrsReviewStore.getState();
+      if (!document.hidden && live.screen === 'today' && !live.loading && !live.ratingBusy) {
+        void loadDue({ silent: true });
+      }
+    };
+    const timer = window.setInterval(refreshWaiting, 60_000);
+    const unlisten = registerEventEntries([
+      { target: 'document', type: 'visibilitychange', listener: refreshWaiting },
+    ]);
+    return () => {
+      window.clearInterval(timer);
+      unlisten();
+    };
+  }, [dueLoaded, learningWaiting, loadDue]);
+
   const handleTodayUndo = useCallback(async () => {
     const { showGlobalNotification } = await import('@/components/UnifiedNotification');
     const undone = await undoLastReview();
@@ -318,7 +339,9 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     effectiveLibraryTotal !== null &&
     knownTotalCards === 0 &&
     doneToday === 0;
-  const showDoneState = doneToday > 0 && !libraryEmpty;
+  // Hosts without a quick-create action keep the progress overview and library entry.
+  const showFirstCard = libraryEmpty && Boolean(onQuickNewCard);
+  const showDoneState = doneToday > 0 && !libraryEmpty && learningWaiting === 0;
 
   const handleMobileNewCard = useCallback(() => {
     if (onQuickNewCard) {
@@ -386,7 +409,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
       ) : (
         <div className="min-h-0 flex-1 overflow-auto">
           <div className="wb-fcx-scroll">
-          <section
+          {!showFirstCard && <section
             className={cn(
               'wb-fcx-panel wb-fcx-hero',
               isSmallScreen && '!grid !grid-cols-[68px_minmax(0,1fr)] !items-center !gap-x-3.5 !gap-y-3',
@@ -413,7 +436,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
             <div className={cn('wb-fcx-hero-main', isSmallScreen && '!contents')}>
               <div className={cn('wb-fcx-counts', isSmallScreen && 'col-start-2 !gap-0')}>
                 <div className={cn('wb-fcx-count', isSmallScreen && '!px-2 !py-0.5')} data-tone="due">
-                  <div className="wb-fcx-count-label truncate">
+                  <div className="wb-fcx-count-label !whitespace-normal [overflow-wrap:anywhere]">
                     <span>{t('today.statDue')}</span>
                   </div>
                   <div
@@ -426,7 +449,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   </div>
                 </div>
                 <div className={cn('wb-fcx-count', isSmallScreen && '!px-2 !py-0.5')} data-tone="new">
-                  <div className="wb-fcx-count-label truncate">
+                  <div className="wb-fcx-count-label !whitespace-normal [overflow-wrap:anywhere]">
                     <span>{t('today.statNew')}</span>
                   </div>
                   <div
@@ -439,7 +462,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   </div>
                 </div>
                 <div className={cn('wb-fcx-count', isSmallScreen && '!px-2 !py-0.5')} data-tone="learning">
-                  <div className="wb-fcx-count-label truncate">
+                  <div className="wb-fcx-count-label !whitespace-normal [overflow-wrap:anywhere]">
                     <span>{t('today.statLearning')}</span>
                   </div>
                   <div
@@ -452,7 +475,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   </div>
                 </div>
               </div>
-              <div className={cn('wb-fcx-hero-actions', isSmallScreen && 'col-span-full')}>
+              {(loading || dueCards.length > 0) && <div className={cn('wb-fcx-hero-actions', isSmallScreen && 'col-span-full')}>
                 <DsButton
                   type="button"
                   variant="primary"
@@ -464,7 +487,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   <Play size={16} weight="fill" />
                   {t('today.startReview')}
                 </DsButton>
-              </div>
+              </div>}
               <div className={cn('wb-fcx-hero-meta', isSmallScreen && 'col-span-full')}>
                 {streak > 0 ? (
                   <span className="wb-fcx-chip" title={t('today.streakHint')}>
@@ -548,12 +571,12 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   {t('today.batchCapHint', { n: dueCards.length })}
                 </p>
               ) : null}
-              {!loading && (backlogReview > 0 || backlogNew > 0 || learningWaiting > 0) ? (
+              {!loading && (backlogReview > 0 || backlogNew > 0 || (learningWaiting > 0 && dueCards.length > 0)) ? (
                 <p className={cn('wb-fcx-panel-sub', isSmallScreen && 'col-span-full')}>
                   {[
                     backlogReview > 0 ? t('today.backlogHint', { count: backlogReview }) : null,
                     backlogNew > 0 ? t('today.newBacklogHint', { count: backlogNew }) : null,
-                    learningWaiting > 0 ? t('today.learningWaitingHint', { count: learningWaiting }) : null,
+                    learningWaiting > 0 && dueCards.length > 0 ? t('today.learningWaitingHint', { count: learningWaiting }) : null,
                   ].filter(Boolean).join(' · ')}
                 </p>
               ) : null}
@@ -576,7 +599,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                 </div>
               ) : null}
             </div>
-          </section>
+          </section>}
 
           {dueLoaded && <ExamReadinessHud variant="mobile-banner" />}
 
@@ -652,6 +675,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                             count: unscheduledOnlyCount,
                             defaultValue: '{{count}} new cards are not in review yet',
                           })
+                        : learningWaiting > 0 ? t('today.learningWaitingHint', { count: learningWaiting })
                         : showDoneState ? t('today.allDone') : t('today.empty')}
                   </p>
                   <p className="text-xs text-muted-foreground">
@@ -662,6 +686,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                             count: unscheduledOnlyCount,
                             defaultValue: 'You have {{count}} cards ready in your library. Add them to your daily review plan to schedule them automatically.',
                           })
+                        : learningWaiting > 0 ? t('today.waitingRefresh')
                         : showDoneState
                           ? t('today.allDoneHint', {
                               count: doneToday,
@@ -676,13 +701,25 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   </p>
                 </div>
                 <div className="wb-fcx-empty-actions">
+                  {showFirstCard ? (
+                    <DsButton
+                      type="button"
+                      variant="primary"
+                      className="wb-fcx-empty-cta wb-fcx-cta-primary text-sm"
+                      data-testid="fc-today-first-card"
+                      onClick={onQuickNewCard}
+                    >
+                      <Plus size={16} />
+                      {t('library.create.new')}
+                    </DsButton>
+                  ) : null}
                   <DsButton
                     type="button"
-                    variant={libraryEmpty || unscheduledOnlyCount > 0 ? 'primary' : 'default'}
+                    variant={unscheduledOnlyCount > 0 || (libraryEmpty && !showFirstCard) ? 'primary' : 'default'}
                     onClick={() => setScreen('library')}
                     className={cn(
                       'wb-fcx-empty-cta text-sm',
-                      (libraryEmpty || unscheduledOnlyCount > 0) && 'wb-fcx-cta-primary',
+                      (unscheduledOnlyCount > 0 || (libraryEmpty && !showFirstCard)) && 'wb-fcx-cta-primary',
                     )}
                   >
                     <Books size={15} weight="duotone" />
@@ -690,7 +727,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                       ? t('today.goEnqueue', { defaultValue: 'Add to review' })
                       : t('today.goLibrary')}
                   </DsButton>
-                  <DsButton
+                  {!libraryEmpty && <DsButton
                     type="button"
                     variant="ghost"
                     onClick={() => setScreen('settings')}
@@ -698,7 +735,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   >
                     <ChartBar size={15} weight="duotone" />
                     {t('today.goStats')}
-                  </DsButton>
+                  </DsButton>}
                 </div>
               </div>
             </div>

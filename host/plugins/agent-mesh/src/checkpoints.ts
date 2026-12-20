@@ -241,7 +241,8 @@ function execGitBuffer(args: string[], options: ExecGitOptions): Promise<ExecGit
         windowsHide: true,
       },
       (error, stdout, stderr) => {
-        if (error) {
+        // check-ignore reports a non-ignored path with exit status 1 and empty stdout.
+        if (error && !(args[0] === 'check-ignore' && error.code === 1)) {
           const stderrText = Buffer.isBuffer(stderr) ? stderr.toString('utf8').trim() : String(stderr ?? '').trim();
           reject(new Error(`git ${args[0] ?? ''} failed: ${stderrText || error.message}`));
           return;
@@ -278,6 +279,7 @@ function checkpointCommitEnv(tempIndexFile?: string): NodeJS.ProcessEnv {
 
 export async function detectGitWorkspace(rootPath: string): Promise<GitRepoContext | null> {
   const canonicalRoot = resolveCanonicalDirectory(rootPath);
+  let repo: GitRepoContext;
   try {
     const inside = (await execGitText(['rev-parse', '--is-inside-work-tree'], { cwd: canonicalRoot })).trim();
     if (inside !== 'true') return null;
@@ -292,16 +294,20 @@ export async function detectGitWorkspace(rootPath: string): Promise<GitRepoConte
     if (relFromTop.startsWith('..')) {
       return null;
     }
-    return {
-      canonicalRoot,
-      gitTopLevel,
-      gitDir,
-      indexPath,
-      repoSubPrefix: relFromTop === '' ? '' : relFromTop,
-    };
+    repo = { canonicalRoot, gitTopLevel, gitDir, indexPath, repoSubPrefix: relFromTop };
   } catch {
     return null;
   }
+
+  // Git also discovers the enclosing repo from inside ignored scratch directories.
+  // Keep those checkpoints local to the selected directory, outside the parent's objects and refs.
+  if (repo.repoSubPrefix) {
+    const { stdout } = await execGitBuffer(['check-ignore', '--', `./${repo.repoSubPrefix}`], {
+      cwd: repo.gitTopLevel,
+    });
+    if (stdout.length > 0) return null;
+  }
+  return repo;
 }
 
 export async function isGitWorkingTree(rootPath: string): Promise<boolean> {

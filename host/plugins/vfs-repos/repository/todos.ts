@@ -1,4 +1,4 @@
-import { logError, logWarn } from './logger.ts';
+import { logWarn } from './logger.ts';
 import { nanoid } from 'nanoid';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
 import {
@@ -40,7 +40,7 @@ import {
 import {
   computeNextDueDate, diffDays, formatDate, freshUpdatedAt, fromUtcMidnight, localDate,
   localDateStartUtcString, localDateString, localTodayUtcBounds, normalizeOptionalStr, nowUtcString,
-  parseDate, parseRepeatRule, parseTimestampMillis, shiftReminder, toUtcMidnight, validateDueDate, validateDueTime,
+  parseDate, parseRepeatRule, parseTimestampMillis, publicRepeatJson, rescheduledReminder, shiftReminder, toUtcMidnight, validateDueDate, validateDueTime,
   validateReminder, validateRepeatJson, type LocalDate, type TodoRepeatRule,
 } from './todos-helpers.ts';
 
@@ -323,7 +323,7 @@ export class TodoRepo implements TodoRepository {
       validateTodoPriority(priority);
       const normalizedDueDate = validateDueDate(normalizeOptionalStr(params.dueDate));
       const normalizedDueTime = validateDueTime(normalizeOptionalStr(params.dueTime));
-      const normalizedRepeatJson = normalizeOptionalStr(params.repeatJson);
+      const normalizedRepeatJson = publicRepeatJson(normalizeOptionalStr(params.repeatJson));
       validateRepeatJson(normalizedRepeatJson);
       const listExists = conn.pluck<number>('SELECT EXISTS(SELECT 1 FROM todo_lists WHERE id = ?1 AND deleted_at IS NULL)', [params.todoListId]);
       if (listExists !== 1) throw notFound('TodoList', params.todoListId);
@@ -418,7 +418,8 @@ export class TodoRepo implements TodoRepository {
       ? validateDueTime(normalizeOptionalStr(params.dueTime)) : (current.dueTime ?? null);
     if (finalDueDate === null) finalDueTime = null;
     const finalReminder = params.reminder != null
-      ? validateReminder(normalizeOptionalStr(params.reminder)) : (current.reminder ?? null);
+      ? validateReminder(normalizeOptionalStr(params.reminder))
+      : rescheduledReminder(current, finalDueDate, finalDueTime);
     const finalTagsJson = params.tags != null ? jsonArray(params.tags) : current.tagsJson;
     let finalParentId: string | null;
     if (params.parentId != null) {
@@ -448,7 +449,7 @@ export class TodoRepo implements TodoRepository {
     const finalAttachmentsJson = params.attachments != null ? jsonArray(params.attachments) : current.attachmentsJson;
     const repeatExplicitlySet = params.repeatJson != null;
     const finalRepeatJson = repeatExplicitlySet
-      ? normalizeOptionalStr(params.repeatJson) : (current.repeatJson ?? null);
+      ? publicRepeatJson(normalizeOptionalStr(params.repeatJson)) : (current.repeatJson ?? null);
     if (repeatExplicitlySet) validateRepeatJson(finalRepeatJson);
     if (params.dueDate != null && current.dueDate != null
       && finalRepeatJson !== null && finalDueDate === null) {
@@ -461,6 +462,14 @@ export class TodoRepo implements TodoRepository {
     else if (finalStatus !== 'completed') finalCompletedAt = null;
     else finalCompletedAt = current.completedAt ?? null;
 
+    // 保留本项完成后创建的后继引用，避免重开再勾选时产生重复任务。
+    const rawRule = current.repeatJson && finalRepeatJson
+      ? conn.pluck<string>('SELECT repeat_json FROM todo_items WHERE id = ?1', [id])
+      : null;
+    const link = rawRule && parseRepeatRule(rawRule) ? JSON.parse(rawRule)._next : undefined;
+    const storedRepeatJson = link && finalRepeatJson
+      ? JSON.stringify({ ...JSON.parse(finalRepeatJson), _next: link }) : finalRepeatJson;
+
     const updated = withSavepoint(conn, 'update_todo_item', () => {
       const affected = conn.run(`UPDATE todo_items
         SET title = ?1, description = ?2, status = ?3, priority = ?4, due_date = ?5, due_time = ?6,
@@ -469,7 +478,7 @@ export class TodoRepo implements TodoRepository {
             local_version = COALESCE(local_version, 0) + 1
         WHERE id = ?14 AND deleted_at IS NULL AND (?16 IS NULL OR ?16 = '' OR updated_at = ?16)`, [
         finalTitle, finalDescription, finalStatus, finalPriority, finalDueDate, finalDueTime,
-        finalReminder, finalTagsJson, finalParentId, finalCompletedAt, finalRepeatJson,
+        finalReminder, finalTagsJson, finalParentId, finalCompletedAt, storedRepeatJson,
         finalAttachmentsJson, now, id, finalEstimatedPomodoros, expectedRevision,
       ]).changes;
       if (affected === 0) {
@@ -492,10 +501,13 @@ export class TodoRepo implements TodoRepository {
       });
       const wasCompletedNow = finalStatus === 'completed' && current.status !== 'completed';
       let spawnedId: string | null = null;
-      if (wasCompletedNow) {
-        try { spawnedId = this.spawnNextRecurrence(conn, item); }
-        catch (error) {
-          logError(`[VFS::TodoRepo] Failed to spawn next recurrence for ${id} (title='${item.title}', repeat_json=${item.repeatJson}, due_date=${item.dueDate}):`, error);
+      if (wasCompletedNow && finalRepeatJson) {
+        // 与本次完成同一事务，生成下一期失败时不能悄悄丢失计划。
+        spawnedId = this.spawnNextRecurrence(conn, item, link);
+        if (spawnedId) {
+          const successor = conn.pluck<string>('SELECT updated_at FROM todo_items WHERE id = ?1', [spawnedId]);
+          const tagged = { ...JSON.parse(finalRepeatJson), _next: { id: spawnedId, revision: successor } };
+          conn.run('UPDATE todo_items SET repeat_json = ?1 WHERE id = ?2', [JSON.stringify(tagged), id]);
         }
       }
       return [item, spawnedId] as [TodoItem, string | null];
@@ -503,18 +515,32 @@ export class TodoRepo implements TodoRepository {
     return updated;
   }
 
-  private spawnNextRecurrence(conn: SqlExecutor, completed: TodoItem): string | null {
+  private spawnNextRecurrence(
+    conn: SqlExecutor, completed: TodoItem, link?: { id: string; revision: string },
+  ): string | null {
     const recurrence = validateRecurrence(completed);
     if (recurrence === null) return null;
     const nextString = formatDate(recurrence.next);
-    const duplicate = conn.pluck<number>(`SELECT EXISTS(
-      SELECT 1 FROM todo_items
-      WHERE todo_list_id = ?1 AND parent_id IS ?2 AND title = ?3
-        AND due_date = ?4 AND repeat_json = ?5
-        AND status = 'pending' AND deleted_at IS NULL)`, [
-      completed.todoListId, completed.parentId ?? null, completed.title, nextString, recurrence.repeatJson,
-    ]);
-    if (duplicate === 1) return null;
+    const nextReminder = completed.reminder === undefined
+      ? null : shiftReminder(completed.reminder, recurrence.due, recurrence.next);
+    const nextRule = recurrence.rule.freq === 'monthly' && recurrence.rule.byMonthDay
+      ? JSON.stringify({ ...JSON.parse(recurrence.repeatJson), byMonthDay: recurrence.rule.byMonthDay })
+      : recurrence.repeatJson;
+    // 保留使用者后续手工修改、移动、删除或已完成的任务。仅校正本项生成且未再编辑的那一条。
+    if (link) {
+      if (typeof link.id !== 'string' || typeof link.revision !== 'string' || link.id === completed.id) return null;
+      const changes = conn.run(`UPDATE todo_items SET title = ?1, description = ?2, priority = ?3,
+        due_date = ?4, due_time = ?5, reminder = ?6, repeat_json = ?7, tags_json = ?8,
+        attachments_json = ?9, estimated_pomodoros = ?10, updated_at = ?11,
+        local_version = COALESCE(local_version, 0) + 1
+        WHERE id = ?12 AND updated_at = ?13 AND todo_list_id = ?14 AND parent_id IS ?15
+          AND status = 'pending' AND deleted_at IS NULL`, [
+        completed.title, completed.description ?? null, completed.priority, nextString, completed.dueTime ?? null,
+        nextReminder, nextRule, completed.tagsJson, completed.attachmentsJson, completed.estimatedPomodoros ?? null,
+        freshUpdatedAt(link.revision), link.id, link.revision, completed.todoListId, completed.parentId ?? null,
+      ]).changes;
+      return changes ? link.id : null;
+    }
     const itemId = `ti_${nanoid10()}`;
     const now = nowUtcString();
     let maxSort = -1;
@@ -526,14 +552,12 @@ export class TodoRepo implements TodoRepository {
       logWarn('[VFS::TodoRepo] recurrence sort_order lookup failed:', error);
       maxSort = -1;
     }
-    const nextReminder = completed.reminder === undefined
-      ? null : shiftReminder(completed.reminder, recurrence.due, recurrence.next);
     conn.run(`INSERT INTO todo_items (id, todo_list_id, title, description, status, priority, due_date, due_time,
         reminder, tags_json, sort_order, parent_id, repeat_json, attachments_json, estimated_pomodoros, created_at, updated_at)
       VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`, [
       itemId, completed.todoListId, completed.title, completed.description ?? null, completed.priority,
       nextString, completed.dueTime ?? null, nextReminder, completed.tagsJson, maxSort + 1,
-      completed.parentId ?? null, recurrence.repeatJson, completed.attachmentsJson,
+      completed.parentId ?? null, nextRule, completed.attachmentsJson,
       completed.estimatedPomodoros ?? null, now, now,
     ]);
     conn.run(`UPDATE todo_lists SET updated_at = ?1,

@@ -114,6 +114,18 @@ export function* stateRows<R>(
   }
 }
 
+/** A cleared baseline keeps publication sequences for monotonicity. Only
+ * consider instances that are still bound to this installation. */
+export const selectUsedInstances = defineQuery<[], { instance_id: string }>(
+  `SELECT instance_id FROM instance_binding b
+   WHERE EXISTS (SELECT 1 FROM upload_seq s WHERE s.instance_id=b.instance_id AND s.last_seq>0)
+      OR EXISTS (SELECT 1 FROM consume_cursor c WHERE c.instance_id=b.instance_id AND c.last_seq>0)
+      OR EXISTS (SELECT 1 FROM legacy_processed_key k WHERE k.instance_id=b.instance_id)
+      OR EXISTS (SELECT 1 FROM tombstone_event_publish p WHERE p.instance_id=b.instance_id)
+      OR EXISTS (SELECT 1 FROM tombstone_watermark w WHERE w.instance_id=b.instance_id AND w.last_applied_offset>0)`,
+  { name: 'syncSupport.state.usedInstances' },
+);
+
 export const selectInstanceBinding = defineQuery<
   [string],
   { provider: string; endpoint_hint: string }

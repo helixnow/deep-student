@@ -23,7 +23,7 @@ vi.mock('@/stores/settingsShellStore', () => ({
 }));
 
 vi.mock('@/features/settings/components/Settings', () => ({
-  Settings: () => <div data-testid="mock-settings" />,
+  WorkbenchSettings: () => <div data-testid="mock-settings" />,
 }));
 
 vi.mock('@/features/settings/components/SettingsShellSidebar', () => ({
@@ -61,6 +61,22 @@ describe('SettingsAppWindow Escape portal guard', () => {
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     expect(requestClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets Escape reach the focused shortcut editor before closing settings', () => {
+    const requestClose = vi.fn().mockResolvedValue(undefined);
+    const { container } = renderSettingsWindow(requestClose);
+    const editor = document.createElement('div');
+    editor.dataset.shortcutEditor = 'true';
+    const button = document.createElement('button');
+    editor.append(button);
+    container.querySelector('[data-wb-window]')!.append(editor);
+    const cancel = vi.fn();
+    editor.addEventListener('keydown', cancel);
+    button.focus();
+    button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(requestClose).not.toHaveBeenCalled();
   });
 
   it.each([

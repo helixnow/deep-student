@@ -260,6 +260,47 @@ describe('useSessionLifecycle auto-resume', () => {
     await sessionManager.destroyAll();
   });
 
+  it('keeps a draft with an unsent reference accessible and opens a separate blank session', async () => {
+    const old = makeDraftSession('sess_draft_file');
+    const empty = makeDraftSession('sess_draft_blank');
+    const store = sessionManager.getOrCreate(old.id);
+    const save = vi.fn().mockResolvedValue(undefined);
+    store.getState().setSaveCallback(save);
+    store.setState({
+      sessionMetadata: old.metadata,
+      pendingContextRefs: [{ typeId: 'file', resourceId: 'res_abcdef1234', hash: 'b'.repeat(64) }],
+    });
+    persistHiddenDraftSessionId(getDraftSessionScope('chat', null), old.id);
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'chat_v2_update_session_settings'
+      ? { ...old, metadata: null } : 0);
+    createSessionWithDefaultsMock.mockResolvedValue(empty);
+    const api = renderLifecycle();
+    api.currentSessionIdRef.current = old.id;
+    await act(async () => { await api.lifecycle.createSession(); });
+    expect(save).toHaveBeenCalledOnce();
+    expect(api.currentSessionIdRef.current).toBe(empty.id);
+    expect(api.sessionsRef.current.map((s) => s.id)).toContain(old.id);
+    expect(store.getState().pendingContextRefs).toHaveLength(1);
+    expect(readLastActiveSessionId()).toBeNull();
+  });
+
+  it('reuses an empty draft and stays on an edited one if saving fails', async () => {
+    const old = makeDraftSession('sess_draft_keep');
+    const store = sessionManager.getOrCreate(old.id);
+    store.setState({ sessionMetadata: old.metadata });
+    const api = renderLifecycle();
+    api.currentSessionIdRef.current = old.id;
+    await act(async () => { await api.lifecycle.createSession(); });
+    expect(createSessionWithDefaultsMock).not.toHaveBeenCalled();
+    store.setState({ inputValue: 'draft' });
+    store.getState().setSaveCallback(vi.fn().mockRejectedValue(new Error('offline')));
+    await act(async () => { await api.lifecycle.createSession(); });
+    expect(api.currentSessionIdRef.current).toBe(old.id);
+    expect(store.getState().inputValue).toBe('draft');
+    expect(createSessionWithDefaultsMock).not.toHaveBeenCalled();
+    expect(notifyMock).toHaveBeenCalledWith('error', 'page.createSessionFailed');
+  });
+
   it('auto-resumes stored lastActiveSessionId when it exists in the loaded session list', async () => {
     const sess1 = makeSession({ id: 'sess_recent_1', title: 'Commute Notes' });
     const sess2 = makeSession({ id: 'sess_older_2', title: 'Old Topic' });

@@ -79,12 +79,13 @@ it('test_migration_set_properties', () => {
   expect(migrationVersions('mistakes')!.length).toBeGreaterThanOrEqual(6);
   expect(migrationVersions('llm_usage')!.length).toBeGreaterThanOrEqual(3);
   // Rust migration_tests.rs:1342-1371 / tests.rs:1041-1082 检查正式 MigrationSet，
-  // L21 自己的版本数组不等于迁移执行器所用集合，因此保留上方消费侧断言并另查真实 F3。
+  // 备份的兼容判定必须与启动迁移使用同一组版本。
   withCoordinator(coordinator => {
     const sets = coordinator.sets;
     for (const id of ['vfs', 'chat_v2', 'mistakes', 'llm_usage'] as const) {
       expect(sets[id].databaseName, id).toBe(id);
       expect(sets[id].count(), id).toBeGreaterThanOrEqual(BASELINES[id]);
+      expect(migrationVersions(id), id).toEqual(sets[id].migrations.map(migration => migration.refineryVersion));
     }
     expect(sets.vfs.count()).toBe(VFS_MIGRATIONS.length);
     expect(sets.vfs.latestVersion()).toBe(VFS_SCHEMA_VERSION);

@@ -20,7 +20,6 @@ import {
     Copy,
     Check,
     Download,
-    CheckCircle,
     Star,
     Columns,
     CircleNotch,
@@ -28,6 +27,7 @@ import {
     DotsThree,
     SlidersHorizontal,
     WarningCircle,
+    ArrowClockwise,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -70,6 +70,14 @@ interface TargetPanelProps {
 
 const COPY_FEEDBACK_MS = 1500;
 
+interface SavedWord {
+    front: string;
+    back: string;
+    srcLang: string;
+    tgtLang: string;
+    retry?: () => Promise<void>;
+}
+
 /** 同步滚动契约：把实际滚动元素标记为 data-translation-scroll="target" */
 const SCROLL_ROLE_ATTR = 'data-translation-scroll';
 const VIEWPORT_SELECTOR = '[data-overlayscrollbars-viewport], .scroll-area--native';
@@ -109,7 +117,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
     const [showComparison, setShowComparison] = useState(false);
 
     // 译文统计：面板内部自行计算，不信任外部传入（历史上曾误传原文统计）
-    const targetCharCount = translatedText.length;
+    const targetCharCount = (isEditingTranslation ? editedTranslation : translatedText).length;
 
     // ===== 复制按钮成功态 =====
     const [justCopied, setJustCopied] = useState(false);
@@ -137,23 +145,33 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
 
     // ===== 存为生词闪卡（打通查词 → 记忆闭环） =====
     const [savingFlashcard, setSavingFlashcard] = useState(false);
-    const [justSavedFlashcard, setJustSavedFlashcard] = useState(false);
+    const [customSaveFeedback, setCustomSaveFeedback] = useState(false);
     const flashcardTimerRef = useRef<number | null>(null);
+    const [savedWord, setSavedWord] = useState<SavedWord | null>(null);
+    const back = translatedText.trim();
+    const front = sourceText.trim() || back;
+    const currentWord = !onSaveAsFlashcard && savedWord?.front === front && savedWord.back === back
+        && savedWord.srcLang === srcLang && savedWord.tgtLang === tgtLang ? savedWord : null;
+    const queued = !!currentWord && !currentWord.retry;
+    const justSavedFlashcard = queued || customSaveFeedback;
+    const saveLabel = currentWord?.retry
+        ? t('translation:target_section.retry_flashcard_queue')
+        : justSavedFlashcard ? t('translation:target_section.saved_as_flashcard_short')
+            : t('translation:target_section.save_as_flashcard');
 
     const handleSaveAsFlashcard = useCallback(async () => {
-        if (savingFlashcard || isTranslating) return;
-        const back = translatedText.trim();
-        if (!back) return;
-        const front = sourceText.trim() || back;
+        if (savingFlashcard || isTranslating || !back || queued) return;
         setSavingFlashcard(true);
         try {
             if (onSaveAsFlashcard) {
                 await onSaveAsFlashcard();
+            } else if (currentWord?.retry) {
+                await currentWord.retry();
+                return;
             } else {
-                const [{ ankiApiAdapter }, { enqueueAnkiLibraryCard }, { requestFlashcardsDueRefresh }] = await Promise.all([
+                const [{ ankiApiAdapter }, { queueSavedFlashcard }] = await Promise.all([
                     import('@/services/ankiApiAdapter'),
-                    import('@/utils/chatApi'),
-                    import('@/events/flashcards'),
+                    import('@/components/anki/utils/queueSavedFlashcard'),
                 ]);
                 const deckName = t('translation:target_section.vocab_deck', { defaultValue: '翻译生词本' });
                 const tags = ['生词', '翻译', `${srcLang}->${tgtLang}`];
@@ -177,13 +195,30 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                         failure || t('translation:target_section.save_flashcard_failed', { defaultValue: '保存生词闪卡失败' }),
                     );
                 }
-                await enqueueAnkiLibraryCard(savedId).catch(() => undefined);
-                requestFlashcardsDueRefresh();
+                // 菜单和通知共用同一张已落库的卡。晚到的回复只能改变它自己的状态。
+                let pending = false;
+                let confirmed = false;
+                const retry = async () => {
+                    if (pending || confirmed) return;
+                    pending = true;
+                    try {
+                        if (!await queueSavedFlashcard(savedId, retry)) return;
+                        confirmed = true;
+                        setSavedWord(word => word?.retry === retry ? { ...word, retry: undefined } : word);
+                        showGlobalNotification('success', t('translation:target_section.saved_as_flashcard'),
+                            undefined, { replaceKey: `flashcard-queue:${savedId}` });
+                    } finally {
+                        pending = false;
+                    }
+                };
+                setSavedWord({ front, back, srcLang, tgtLang, retry });
+                await retry();
+                return;
             }
-            setJustSavedFlashcard(true);
+            setCustomSaveFeedback(true);
             if (flashcardTimerRef.current !== null) window.clearTimeout(flashcardTimerRef.current);
             flashcardTimerRef.current = window.setTimeout(() => {
-                setJustSavedFlashcard(false);
+                setCustomSaveFeedback(false);
                 flashcardTimerRef.current = null;
             }, COPY_FEEDBACK_MS);
             showGlobalNotification(
@@ -198,7 +233,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
         } finally {
             setSavingFlashcard(false);
         }
-    }, [savingFlashcard, isTranslating, translatedText, sourceText, onSaveAsFlashcard, t, srcLang, tgtLang]);
+    }, [savingFlashcard, isTranslating, front, back, queued, currentWord, onSaveAsFlashcard, t, srcLang, tgtLang]);
 
     useEffect(() => () => {
         if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -241,17 +276,43 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
             {/* 统一响应式译文顶栏：移动端 (<768px) 与窄分屏 (<420px) 直接外露「段落对照」与「复制」，其余收进「更多」；宽容器展开完整工具组 */}
             <div
                 data-testid="translation-target-header"
-                className="flex items-center justify-between gap-1.5 px-3 h-10 border-b border-border/35 bg-background/80 shrink-0 min-w-0 max-w-full"
+                className="flex items-center justify-between gap-1.5 px-3 h-10 [@media(pointer:coarse)]:h-11 border-b border-border/35 bg-background/80 shrink-0 min-w-0 max-w-full"
             >
-                <span className="text-xs text-muted-foreground flex items-center gap-1.5 min-w-0 truncate">
-                    <Translate size={13} className="shrink-0" aria-hidden="true" />
-                    <span className="truncate">{t('translation:target_section.title')}</span>
-                    {translatedText && (
-                        <span className="font-mono tabular-nums text-muted-foreground/60 shrink-0">
-                            · {targetCharCount.toLocaleString()}
+                {isTranslating ? (
+                    <span
+                        data-testid="translation-streaming-pill"
+                        role="status"
+                        aria-live="polite"
+                        className="inline-flex min-w-0 items-center gap-1.5 rounded-full bg-primary/5 px-2 py-0.5 text-xs font-medium text-primary"
+                    >
+                        <CircleNotch size={13} className="shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                        <span className="truncate tabular-nums">
+                            {targetCharCount === 0
+                                ? t('translation:target_section.streaming_preparing')
+                                : t('translation:target_section.streaming_live', { count: targetCharCount })}
                         </span>
-                    )}
-                </span>
+                    </span>
+                ) : (
+                    <span className="text-xs text-muted-foreground flex items-center gap-1.5 min-w-0 truncate">
+                        <Translate size={13} className="shrink-0" aria-hidden="true" />
+                        <span className="truncate">{t('translation:target_section.title')}</span>
+                        {translatedText && (
+                            <span className="font-mono tabular-nums text-muted-foreground/60 shrink-0">
+                                · {targetCharCount.toLocaleString()}
+                            </span>
+                        )}
+                    </span>
+                )}
+                {isEditingTranslation ? (
+                    <div className="flex items-center gap-1 shrink-0">
+                        <DsButton variant="ghost" size="sm" title={t('common:cancel') + ' · Esc'} onClick={onCancelEdit}>
+                            {t('common:cancel')}
+                        </DsButton>
+                        <DsButton variant="primary" size="sm" title={t('common:save') + ' · ' + translateShortcut} onClick={onSaveEditedTranslation}>
+                            {t('common:save')}
+                        </DsButton>
+                    </div>
+                ) : (
                 <div className="flex items-center gap-0.5 shrink-0 min-w-0">
                     {/* 单一权威「段落对照」切换入口（移动端显式展示图标+文字，宽屏紧凑图标+提示） */}
                     <CommonTooltip content={`${t('translation:comparison.toggle')} · ${t('translation:tabs.comparison_description')}`}>
@@ -259,7 +320,6 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                             variant="ghost"
                             size="sm"
                             onClick={() => setShowComparison(!showComparison)}
-                            disabled={isEditingTranslation}
                             aria-pressed={showComparison}
                             aria-label={t('translation:comparison.toggle')}
                             data-testid="translation-comparison-toggle"
@@ -272,7 +332,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                             )}
                         >
                             <Columns size={15} aria-hidden="true" />
-                            <span className="@[420px]/target-panel:hidden whitespace-nowrap">
+                            <span className="hidden @[360px]/target-panel:inline @[420px]/target-panel:hidden whitespace-nowrap">
                                 {t('translation:comparison.toggle')}
                             </span>
                         </DsButton>
@@ -300,7 +360,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     variant="ghost"
                                     size="icon"
                                     onClick={onEditTranslation}
-                                    disabled={isEditingTranslation || isTranslating}
+                                    disabled={isTranslating}
                                     aria-label={t('translation:target_section.edit')}
                                     className={cn(
                                         coarseHitClassFor28,
@@ -315,7 +375,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     variant="ghost"
                                     size="icon"
                                     onClick={onSpeak}
-                                    disabled={!translatedText || isEditingTranslation || isTranslating}
+                                    disabled={!translatedText || isTranslating}
                                     aria-label={isSpeaking ? t('translation:target_section.stop_listen') : t('translation:target_section.listen')}
                                     className={cn(
                                         coarseHitClassFor28,
@@ -348,13 +408,13 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     )}
                                 </DsButton>
                             </CommonTooltip>
-                            <CommonTooltip content={justSavedFlashcard ? t('translation:target_section.saved_as_flashcard_short', { defaultValue: '已存闪卡' }) : t('translation:target_section.save_as_flashcard', { defaultValue: '存为生词闪卡' })}>
+                            <CommonTooltip content={saveLabel}>
                                 <DsButton
                                     variant="ghost"
                                     size={justSavedFlashcard ? 'sm' : 'icon'}
                                     onClick={() => void handleSaveAsFlashcard()}
-                                    disabled={isTranslating || savingFlashcard}
-                                    aria-label={t('translation:target_section.save_as_flashcard', { defaultValue: '存为生词闪卡' })}
+                                    disabled={isTranslating || savingFlashcard || queued}
+                                    aria-label={saveLabel}
                                     data-testid="translation-save-flashcard-btn"
                                     className={cn(
                                         coarseHitClassFor28,
@@ -368,6 +428,8 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                         <CircleNotch size={15} className="animate-spin motion-reduce:animate-none" />
                                     ) : justSavedFlashcard ? (
                                         <Check size={15} className="text-success" />
+                                    ) : currentWord?.retry ? (
+                                        <ArrowClockwise size={15} />
                                     ) : (
                                         <CardsThree size={15} />
                                     )}
@@ -429,15 +491,17 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                                         <CircleNotch size={15} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
                                                     ) : justSavedFlashcard ? (
                                                         <Check size={15} className="text-success" aria-hidden="true" />
+                                                    ) : currentWord?.retry ? (
+                                                        <ArrowClockwise size={15} aria-hidden="true" />
                                                     ) : (
                                                         <CardsThree size={15} aria-hidden="true" />
                                                     )
                                                 }
-                                                disabled={isTranslating || savingFlashcard}
+                                                disabled={isTranslating || savingFlashcard || queued}
                                                 data-testid="translation-save-flashcard-mobile-btn"
                                                 onClick={() => void handleSaveAsFlashcard()}
                                             >
-                                                {t('translation:target_section.save_as_flashcard', { defaultValue: '存为生词闪卡' })}
+                                                {saveLabel}
                                             </AppMenuItem>
                                             <AppMenuItem
                                                 icon={<Download size={15} aria-hidden="true" />}
@@ -453,6 +517,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                         </>
                     )}
                 </div>
+                )}
             </div>
 
             {/* 内容区（编辑 / 对照 / 默认流式，三态互斥） */}
@@ -481,29 +546,14 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                     </div>
                 )}
                 {isEditingTranslation ? (
-                    <div className="flex-1 min-h-0 flex flex-col p-4 ui-rise-in">
-                        <Textarea
-                            value={editedTranslation}
-                            onChange={(e) => setEditedTranslation(e.target.value)}
-                            data-translation-scroll="target"
-                            className="flex-1 min-h-0 resize-none !bg-transparent !border-0 !shadow-none !rounded-none px-2 py-2 text-base leading-relaxed focus-visible:!ring-0"
-                            autoFocus
-                        />
-                        <div className="flex items-center justify-between mt-3 shrink-0">
-                            <span className="text-xs text-muted-foreground tabular-nums">
-                                {editedTranslation.length.toLocaleString()} {t('translation:stats.characters')}
-                            </span>
-                            <div className="flex gap-2">
-                                <DsButton variant="outline" size="sm" onClick={onCancelEdit}>
-                                    {t('common:cancel')}
-                                </DsButton>
-                                <DsButton variant="default" size="sm" onClick={onSaveEditedTranslation}>
-                                    <CheckCircle size={16} className="mr-2" />
-                                    {t('common:save')}
-                                </DsButton>
-                            </div>
-                        </div>
-                    </div>
+                    <Textarea
+                        value={editedTranslation}
+                        onChange={(e) => setEditedTranslation(e.target.value)}
+                        aria-label={t('translation:target_section.edit')}
+                        data-translation-scroll="target"
+                        className="flex-1 !min-h-0 !resize-none !bg-transparent !border-0 !shadow-none !rounded-none px-4 py-4 !text-base [@media(pointer:coarse)]:!text-lg leading-relaxed focus-visible:!ring-0"
+                        autoFocus
+                    />
                 ) : showComparison ? (
                     <div className="flex-1 min-h-0 flex flex-col ui-rise-in" ref={setContentWrap}>
                         <ComparisonView
@@ -560,25 +610,6 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                 </div>
                             </div>
                         )}
-                        {/* 流式翻译实时状态条（独立流内占位，避免覆盖首行译文） */}
-                        {isTranslating && (
-                            <div className="shrink-0 px-3 py-1.5 border-b border-primary/15 bg-primary/5">
-                                <div
-                                    data-testid="translation-streaming-pill"
-                                    role="status"
-                                    aria-live="polite"
-                                    className="inline-flex items-center gap-1.5 rounded-full border border-primary/25 bg-card px-2.5 py-0.5 text-2xs font-medium text-primary"
-                                >
-                                    <CircleNotch size={12} className="animate-spin motion-reduce:animate-none shrink-0" aria-hidden="true" />
-                                    <span className="tabular-nums">
-                                        {targetCharCount === 0
-                                            ? t('translation:target_section.streaming_preparing')
-                                            : t('translation:target_section.streaming_live', { count: targetCharCount })}
-                                    </span>
-                                </div>
-                            </div>
-                        )}
-
                         <div className="flex-1 min-h-0 overflow-hidden">
                             <TranslationStreamRenderer
                                 content={translatedText}
@@ -594,7 +625,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                 data-testid="translation-empty-hint"
                                 className="pointer-events-none absolute inset-x-4 bottom-5 flex justify-center"
                             >
-                                <span className="rounded-full border border-border/35 bg-card px-3 py-1 text-2xs text-muted-foreground/80">
+                                <span className="text-center text-xs text-muted-foreground/80">
                                     {hasSourceText
                                         ? t('translation:target_section.ready_to_translate', { shortcut: translateShortcut })
                                         : t('translation:target_section.empty_subhint')}
@@ -602,10 +633,10 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                             </div>
                         )}
 
-                        {/* 悬浮状态条：评分 + 字数 */}
+                        {/* 评分与正文分开，长译文最后一行仍可读 */}
                         {translatedText && !isTranslating && (
-                            <div className="absolute bottom-4 left-4 right-4 flex items-center justify-between pointer-events-none opacity-80 group-hover/target:opacity-100 focus-within:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity duration-200">
-                                <div className="pointer-events-auto bg-card border border-border/35 rounded-full shadow-sm px-1 py-0.5 flex items-center">
+                            <div className="shrink-0 flex items-center justify-end px-3 pb-1 opacity-80 group-hover/target:opacity-100 focus-within:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity duration-200">
+                                <div className="flex items-center">
                                     {[1, 2, 3, 4, 5].map((rating) => {
                                         const isSelected = Boolean(translationQuality && rating <= translationQuality);
                                         return (
@@ -633,9 +664,6 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                             </DsButton>
                                         );
                                     })}
-                                </div>
-                                <div className="bg-card border border-border/35 rounded-full px-2.5 py-1 text-xs text-muted-foreground shadow-sm font-mono tabular-nums">
-                                    {targetCharCount.toLocaleString()} {t('translation:stats.characters')}
                                 </div>
                             </div>
                         )}

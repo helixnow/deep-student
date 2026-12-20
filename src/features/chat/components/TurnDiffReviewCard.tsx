@@ -62,6 +62,39 @@ export interface TurnDiffTotals {
 // 纯逻辑：Unified Diff 行统计与生成
 // ============================================================================
 
+function getTurnDiffTotals(entries: readonly TurnFileDiffEntry[]): TurnDiffTotals {
+  let additions = 0;
+  let deletions = 0;
+  let activeAdditions = 0;
+  let activeDeletions = 0;
+  let revertedFiles = 0;
+
+  for (const entry of entries) {
+    additions += entry.additions;
+    deletions += entry.deletions;
+    if (entry.reverted) {
+      revertedFiles += 1;
+    } else {
+      activeAdditions += entry.additions;
+      activeDeletions += entry.deletions;
+    }
+  }
+
+  const totalFiles = entries.length;
+  const activeFiles = totalFiles - revertedFiles;
+
+  return {
+    totalFiles,
+    activeFiles,
+    revertedFiles,
+    additions,
+    deletions,
+    activeAdditions,
+    activeDeletions,
+    allReverted: totalFiles > 0 && revertedFiles === totalFiles,
+  };
+}
+
 function splitLines(text: string | null | undefined): string[] {
   if (text === null || text === undefined || text === '') {
     return [];
@@ -265,36 +298,7 @@ export class TurnDiffLedger {
   }
 
   public getTotals(): TurnDiffTotals {
-    let additions = 0;
-    let deletions = 0;
-    let activeAdditions = 0;
-    let activeDeletions = 0;
-    let revertedFiles = 0;
-
-    for (const entry of this.entries) {
-      additions += entry.additions;
-      deletions += entry.deletions;
-      if (entry.reverted) {
-        revertedFiles += 1;
-      } else {
-        activeAdditions += entry.additions;
-        activeDeletions += entry.deletions;
-      }
-    }
-
-    const totalFiles = this.entries.length;
-    const activeFiles = totalFiles - revertedFiles;
-
-    return {
-      totalFiles,
-      activeFiles,
-      revertedFiles,
-      additions,
-      deletions,
-      activeAdditions,
-      activeDeletions,
-      allReverted: totalFiles > 0 && revertedFiles === totalFiles,
-    };
+    return getTurnDiffTotals(this.entries);
   }
 
   public revertFile(
@@ -526,28 +530,7 @@ export const TurnDiffReviewCard: React.FC<TurnDiffReviewCardProps> = ({
     return map;
   }, [localEntries]);
 
-  const totals = useMemo(() => {
-    let additions = 0;
-    let deletions = 0;
-    let revertedCount = 0;
-
-    for (const entry of localEntries) {
-      additions += entry.additions;
-      deletions += entry.deletions;
-      if (entry.reverted) {
-        revertedCount += 1;
-      }
-    }
-
-    const allReverted = localEntries.length > 0 && revertedCount === localEntries.length;
-    return {
-      totalFiles: localEntries.length,
-      revertedCount,
-      additions,
-      deletions,
-      allReverted,
-    };
-  }, [localEntries]);
+  const totals = useMemo(() => getTurnDiffTotals(localEntries), [localEntries]);
 
   const handleToggleExpand = useCallback((entryId: string) => {
     setExpandedIds((prev) => {
@@ -717,7 +700,7 @@ export const TurnDiffReviewCard: React.FC<TurnDiffReviewCardProps> = ({
     >
       {/* 顶部汇总栏 */}
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border/35 px-3 py-2">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <span className="text-xs font-medium text-foreground">
             {titleLabel}
           </span>
@@ -725,20 +708,29 @@ export const TurnDiffReviewCard: React.FC<TurnDiffReviewCardProps> = ({
             data-testid="turn-diff-file-count"
             className="font-mono tabular-nums text-xs text-muted-foreground"
           >
-            {tr('turnDiff.fileCount', '{{count}} 个文件', { count: totals.totalFiles })}
+            {totals.revertedFiles > 0 && !totals.allReverted
+              ? tr('turnDiff.partialRevert', '保留 {{active}} 项 · 已回滚 {{reverted}} 项', {
+                  active: totals.activeFiles,
+                  reverted: totals.revertedFiles,
+                })
+              : tr('turnDiff.fileCount', '{{count}} 个文件', { count: totals.totalFiles })}
           </span>
-          <span
-            data-testid="turn-diff-total-additions"
-            className="font-mono tabular-nums text-xs text-success"
-          >
-            +{totals.additions}
-          </span>
-          <span
-            data-testid="turn-diff-total-deletions"
-            className="font-mono tabular-nums text-xs text-destructive"
-          >
-            -{totals.deletions}
-          </span>
+          {(totals.activeAdditions > 0 || totals.activeDeletions > 0) && (
+            <>
+              <span
+                data-testid="turn-diff-total-additions"
+                className="font-mono tabular-nums text-xs text-success"
+              >
+                +{totals.activeAdditions}
+              </span>
+              <span
+                data-testid="turn-diff-total-deletions"
+                className="font-mono tabular-nums text-xs text-destructive"
+              >
+                -{totals.activeDeletions}
+              </span>
+            </>
+          )}
           {totals.allReverted && (
             <span
               data-testid="turn-diff-all-reverted-badge"
@@ -817,15 +809,23 @@ export const TurnDiffReviewCard: React.FC<TurnDiffReviewCardProps> = ({
                   >
                     {entry.path}
                   </span>
-                  <span className="shrink-0 rounded border border-border/35 px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                    {tr(`turnDiff.kind.${entry.kind}`, KIND_LABELS[entry.kind])}
-                  </span>
-                  <span className="shrink-0 font-mono tabular-nums text-success">
-                    +{entry.additions}
-                  </span>
-                  <span className="shrink-0 font-mono tabular-nums text-destructive">
-                    -{entry.deletions}
-                  </span>
+                  {!entry.reverted && (
+                    <>
+                      <span className="shrink-0 rounded border border-border/35 px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                        {tr(`turnDiff.kind.${entry.kind}`, KIND_LABELS[entry.kind])}
+                      </span>
+                      {(entry.additions > 0 || entry.deletions > 0) && (
+                        <>
+                          <span className="shrink-0 font-mono tabular-nums text-success">
+                            +{entry.additions}
+                          </span>
+                          <span className="shrink-0 font-mono tabular-nums text-destructive">
+                            -{entry.deletions}
+                          </span>
+                        </>
+                      )}
+                    </>
+                  )}
                 </button>
 
                 <div className="flex shrink-0 items-center gap-2">

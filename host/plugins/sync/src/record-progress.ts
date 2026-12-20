@@ -4,11 +4,11 @@ import type { CloudStorage } from '../../sync-providers/api.ts';
 import type { NativeCompression } from '../../../platform/native/api.ts';
 import type { CoordinatedDatabaseName, StorageService } from '../../../platform/storage/api.ts';
 import type { ApplyToDatabasesResult } from '../repository/apply-databases.ts';
-import { keyOf } from '../repository/apply-shared.ts';
+import { keyOf, qualifySyncKey } from '../repository/apply-shared.ts';
 import { logicalRecordId } from '../repository/sqlite-values.ts';
 import { changeLogTableExists, getPendingChanges, markSyncedWithTimestamp, pendingChangeLogMaxId } from '../repository/change-log.ts';
 import { unresolvedUploadKeyMatches, unresolvedUploadKeys } from '../repository/conflicts.ts';
-import { markUploadedChanges, rollbackMarkedChanges, archiveSyncedChangeLogs, type MarkedChanges } from '../repository/sync-pass.ts';
+import { markChangesAcrossDatabases, markUploadedChanges, rollbackMarkedChanges, archiveSyncedChangeLogs, type MarkedChanges } from '../repository/sync-pass.ts';
 import { isJsonObject } from '../../../platform/util/lossless-json.ts';
 import { fs } from './local-runtime.ts';
 import { filterPendingChangesForDatabase } from './change-log.ts';
@@ -21,7 +21,7 @@ import { executeDownload, executeBidirectional, type SyncExecutionResult, type P
 import { commitDownloadProgress, type DownloadChangesResult } from './download-changes.ts';
 import { uploadManifest } from './manifest-upload.ts';
 import { uploadEnrichedChanges } from './upload-changes.ts';
-import { runFileLevelSync, FileLevelProgress, type FileLevelSyncOptions } from './file-level-sync.ts';
+import { publishFileDeletions, runFileLevelSync, FileLevelProgress, type FileLevelSyncOptions } from './file-level-sync.ts';
 import { OptionalEmitter } from './emitter.ts';
 
 /** Shared orchestration boundary; the production caller uses ctx.sync's public multi-DB apply. */
@@ -33,6 +33,7 @@ export interface SyncDatabaseApplication {
 export interface SyncPassOptions extends FileLevelSyncOptions {
   compression: NativeCompression;
   application: SyncDatabaseApplication;
+  chatRestoration?: 'grouped' | 'pending' | 'history_unavailable';
 }
 type Maintenance = Pick<WorkspaceCoordinator, 'enterMaintenanceMode' | 'exitMaintenanceMode'>;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -61,11 +62,17 @@ function expandDeferredChangeKeys(
   const keys = new Set([...deferredConflictKeys].map(normalizeSyncKey));
   const deferredNoteIds = new Set<string>();
   const deferredResourceIds = new Set<string>();
+  const disputedQuestions = new Set<string>();
   for (const key of deferredConflictKeys) {
     if (key.startsWith('notes\u001f')) deferredNoteIds.add(key.slice('notes\u001f'.length));
     else if (key.startsWith('resources\u001f')) deferredResourceIds.add(key.slice('resources\u001f'.length));
   }
   for (const change of changes) {
+    if (change.table_name === 'answer_submissions' && keys.has(keyOf(change.table_name, change.record_id))
+      && isJsonObject(change.data) && typeof change.data.question_id === 'string') {
+      disputedQuestions.add(change.data.question_id);
+      keys.add(keyOf('questions', change.data.question_id));
+    }
     if (change.table_name === 'notes' && isJsonObject(change.data) && typeof change.data.resource_id === 'string'
       && deferredResourceIds.has(change.data.resource_id)) {
       deferredNoteIds.add(change.record_id);
@@ -77,7 +84,10 @@ function expandDeferredChangeKeys(
   }
   for (const change of changes) {
     if (!isJsonObject(change.data)) continue;
-    const { note_id, resource_id } = change.data;
+    const { note_id, resource_id, question_id } = change.data;
+    if (change.table_name === 'review_plans' && typeof question_id === 'string' && disputedQuestions.has(question_id)) {
+      keys.add(keyOf(change.table_name, change.record_id));
+    }
     if (change.table_name === 'notes' && deferredNoteIds.has(change.record_id) && typeof resource_id === 'string') {
       keys.add(keyOf('resources', resource_id));
     }
@@ -107,7 +117,7 @@ export function partitionUploadCandidatesAfterDownload(
       if (!path || !fs.existsSync(path)) continue;
       const db = local.openFile(path, { profile: 'plain' });
       try {
-        for (const key of unresolvedUploadKeys(db, logicalKeyOf)) deferredLogicalKeys.add(key);
+        for (const key of unresolvedUploadKeys(db, logicalKeyOf)) deferredLogicalKeys.add(qualifySyncKey(name, key));
       } finally { local.close(db); }
     }
   }
@@ -117,8 +127,9 @@ export function partitionUploadCandidatesAfterDownload(
   const toUpload: EngineChange[] = [];
   const rawSuperseded: EngineChange[] = [];
   for (const change of enriched) {
-    const key = logicalKeyOf(change.table_name, change.record_id);
-    if (unresolvedUploadKeyMatches(deferredLogicalKeys, change.table_name, change.record_id)) {
+    const table = qualifySyncKey(change.database_name, change.table_name);
+    const key = logicalKeyOf(table, change.record_id);
+    if (unresolvedUploadKeyMatches(deferredLogicalKeys, table, change.record_id)) {
       if (change.change_log_id != null) deferredChangeLogIds.add(logKey(change));
       continue;
     }
@@ -176,41 +187,43 @@ export function markDownloadSupersededKeys(
   appliedKeys: ReadonlySet<string>,
   deferredConflictKeys: ReadonlySet<string>,
   downloadedChanges: readonly EngineChange[] = [],
+  logger?: SyncPassOptions['logger'],
 ): MarkedChanges {
-  const marked: MarkedChanges = new Map();
-  if (!local || typeof local.pathOf !== 'function' || appliedKeys.size === 0) return marked;
+  if (!local || typeof local.pathOf !== 'function' || appliedKeys.size === 0) return new Map();
   const deferredLogicalKeys = expandDeferredChangeKeys(deferredConflictKeys, downloadedChanges);
   const eligibleKeys = new Set([...appliedKeys].map(normalizeSyncKey).filter(key => !deferredLogicalKeys.has(key)));
-  if (eligibleKeys.size === 0) return marked;
+  if (eligibleKeys.size === 0) return new Map();
 
-  for (const [name, maxId] of watermarks) {
-    const path = local.pathOf(name);
-    if (!path || !fs.existsSync(path)) continue;
-    let db;
-    try { db = local.openFile(path, { profile: 'plain' }); }
-    catch { continue; }
-    try {
-      if (!changeLogTableExists(db)) continue;
-      const unresolvedKeys = deferredConflictKeys.size > 0 ? unresolvedUploadKeys(db, logicalKeyOf) : deferredLogicalKeys;
-      const pending = filterPendingChangesForDatabase(getPendingChanges(db, null, null, maxId), name);
-      const ids = pending.entries
-        .filter(entry => {
-          const key = logicalKeyOf(entry.table_name, entry.record_id);
-          return eligibleKeys.has(key) && !unresolvedUploadKeyMatches(unresolvedKeys, entry.table_name, entry.record_id);
-        })
-        .map(entry => entry.id);
-      if (ids.length === 0) continue;
-      markSyncedWithTimestamp(db, ids);
-      marked.set(name, ids);
-    } finally {
-      local.close(db);
+  return markChangesAcrossDatabases(local, logger, marked => {
+    for (const [name, maxId] of watermarks) {
+      const path = local.pathOf(name);
+      if (!path || !fs.existsSync(path)) throw new Error(`标记变更失败: 数据库 ${name} 不存在`);
+      let db;
+      try { db = local.openFile(path, { profile: 'plain' }); }
+      catch (error) { throw new Error(`打开数据库 ${name} 失败: ${message(error)}`); }
+      try {
+        if (!changeLogTableExists(db)) continue;
+        const unresolvedKeys = deferredConflictKeys.size > 0 ? unresolvedUploadKeys(db, logicalKeyOf) : deferredLogicalKeys;
+        const pending = filterPendingChangesForDatabase(getPendingChanges(db, null, null, maxId), name);
+        const ids = pending.entries
+          .filter(entry => {
+            const key = qualifySyncKey(name, logicalKeyOf(entry.table_name, entry.record_id));
+            return eligibleKeys.has(key) && !unresolvedUploadKeyMatches(unresolvedKeys, entry.table_name, entry.record_id);
+          })
+          .map(entry => entry.id);
+        if (ids.length === 0) continue;
+        markSyncedWithTimestamp(db, ids);
+        marked.set(name, ids);
+      } finally {
+        local.close(db);
+      }
     }
-  }
-  return marked;
+  });
 }
 export function markApplyFailuresVisible(result: SyncExecutionResult, applied: ApplyToDatabasesResult): void {
   if (applied.total_failed === 0) return;
   result.success = false;
+  result.changes_uploaded = 0;
   append(result, applied.db_errors.length === 0
     ? `${applied.total_failed} 条云端变更未能应用，已移入同步隔离区或失败记录。请处理后重试同步。`
     : `${applied.total_failed} 条云端变更未能应用：${applied.db_errors.map(([db, error]) => `${db}: ${error}`).join('；')}。请处理后重试同步。`);
@@ -248,9 +261,10 @@ export async function executeDownloadWithProgress(
     await emitter.emitApplying(total, total, null);
   }
   const deferredConflictKeys = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
-  const markedSuperseded = markDownloadSupersededKeys(options.localStorage, watermarks, appliedKeys, deferredConflictKeys, downloaded.changes);
+  const markedSuperseded = markDownloadSupersededKeys(options.localStorage, watermarks, appliedKeys, deferredConflictKeys, downloaded.changes, options.logger);
   try { await commitDownloadProgressIfNeeded(storage, downloaded, options); }
   catch (error) { rollbackMarkedChanges(options.localStorage, markedSuperseded, options.logger); throw error; }
+  if (!result.success) return [result, skipped];
   const report = await runFileLevelSync(storage, options.localStorage.locations.activeDir, 'Download', options, coordinator, new FileLevelProgress(emitter, 85, 100));
   if (report.failed) { result.success = false; if (report.warning !== null) append(result, report.warning); }
   return [result, skipped];
@@ -275,11 +289,13 @@ export async function executeBidirectionalWithProgress(
   }
   await commitDownloadProgressIfNeeded(storage, downloaded, options);
   const deferredConflictKeys = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
+  if (!result.success) return [result, skipped];
   const { toUpload: filtered, supersededByDownload, toMark } = partitionUploadCandidatesAfterDownload(enriched, appliedKeys, deferredConflictKeys, downloaded.changes, options.localStorage);
   if (filtered.length < enriched.length) options.logger.info(`[data_governance] 双向同步: 已从上传列表中剔除 ${enriched.length - filtered.length} 条被下载覆盖或存在未决冲突的记录`);
-  result.changes_uploaded = filtered.length;
+  result.changes_uploaded = 0;
   const active = options.localStorage.locations.activeDir;
-  const upload = await runFileLevelSync(storage, active, 'Upload', options, coordinator, new FileLevelProgress(emitter, 60, 70));
+  const upload = await runFileLevelSync(storage, active, 'Upload',
+    { ...options, recoverWorkspacePlaceholders: true }, coordinator, new FileLevelProgress(emitter, 60, 70), filtered);
   if (upload.failed) { result.success = false; if (upload.warning !== null) append(result, upload.warning); return [result, skipped]; }
   if (filtered.length > 0) {
     await emitter.emitUploading(0, filtered.length, null);
@@ -293,17 +309,26 @@ export async function executeBidirectionalWithProgress(
     try { await uploadEnrichedChanges(storage, filtered, options, options.openState, options.compression, progress); }
     catch (error) { throw new Error(`上传变更失败: ${message(error)}`); }
     await emitter.emitUploading(filtered.length, filtered.length, null);
+    result.changes_uploaded = filtered.length;
   }
-  const marked = markUploadedChanges(options.localStorage, toMark);
+  const marked = markUploadedChanges(options.localStorage, toMark, false, options.logger);
   if (supersededByDownload.length > 0) {
     options.logger.info(`[data_governance] 双向同步: 已将 ${supersededByDownload.length} 条被下载覆盖的本地待同步变更标记为已同步`);
   }
   if (ids.length > 0) options.logger.debug(`[data_governance] 双向同步标记变更完成: ${ids.length} 条`);
-  const refreshed = collectLocalManifest(options.localStorage, options.deviceId, false).manifest;
-  try { await uploadManifest(storage, refreshed, options, options.openState); }
+  try {
+    const refreshed = collectLocalManifest(options.localStorage, options.deviceId, false).manifest;
+    await uploadManifest(storage, refreshed, options, options.openState);
+  }
   catch (error) { rollbackMarkedChanges(options.localStorage, marked, options.logger); throw new Error(`上传刷新清单失败: ${message(error)}`); }
   // mod.rs:3510,3893: authoritative replacement is disabled in the Rust build.
   options.logger.info('[sync] 跳过 v1 UPSERT-only 快照发布：权威 replace/delete-set 协议尚未启用');
+  const deletionWarning = await publishFileDeletions(storage, options, coordinator, 'Bidirectional', skipped);
+  if (deletionWarning) {
+    result.success = false;
+    append(result, deletionWarning);
+    return [result, skipped];
+  }
   const download = await runFileLevelSync(storage, active, 'Download', options, coordinator, new FileLevelProgress(emitter, 85, 100));
   if (download.failed) { result.success = false; if (download.warning !== null) append(result, download.warning); }
   options.logger.info('[sync] 自动 prune 已禁用：当前快照不具备权威 replace/delete-set 语义');

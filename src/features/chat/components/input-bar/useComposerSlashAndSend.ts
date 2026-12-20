@@ -19,8 +19,9 @@ import {
 import type { InputBarUIProps } from './types';
 import type { SendBlockCode } from './sendAvailability';
 import { INPUT_BAR_CONFIG } from './inputBarConfig';
-import { clearComposerDraft } from './composerDraftStorage';
+import { clearComposerDraft, readPastedContents, writePastedContents } from './composerDraftStorage';
 import {
+  createPastedTextPill,
   expandInputWithPills,
   globalSessionDraftLru,
   type PastedTextPill,
@@ -58,7 +59,7 @@ interface UseComposerSlashAndSendOptions {
   onSteerSend?: () => void | Promise<void>;
   onAbort: () => void | Promise<void>;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
-  textareaScrollViewportRef: React.RefObject<HTMLDivElement | null>;
+  textareaScrollViewportRef: React.RefObject<HTMLElement | null>;
   ghostRef: React.RefObject<HTMLDivElement | null>;
   inputContainerRef: React.RefObject<HTMLDivElement | null>;
   setTextareaViewportHeight: (height: number) => void;
@@ -151,6 +152,7 @@ export function useComposerSlashAndSend({
 }: UseComposerSlashAndSendOptions) {
   const inputValueRef = useRef(inputValue);
   inputValueRef.current = inputValue;
+  const lastSavedPills = useRef<PastedTextPill[] | null>(null);
   const prevDraftSessionIdRef = useRef<string | undefined>(undefined);
   const pendingRestoredTextRef = useRef<{ sessionId: string; text: string } | null>(null);
   const suppressSentSnapshotRef = useRef<{
@@ -166,6 +168,7 @@ export function useComposerSlashAndSend({
 
     if (prevDraftSessionIdRef.current !== sessionId) {
       prevDraftSessionIdRef.current = sessionId;
+      lastSavedPills.current = null;
       pendingRestoredTextRef.current = null;
       suppressSentSnapshotRef.current = null;
 
@@ -177,11 +180,19 @@ export function useComposerSlashAndSend({
         return;
       }
 
-      const draft = globalSessionDraftLru.getDraft(sessionId);
+      let draft = globalSessionDraftLru.getDraft(sessionId);
+      if (!draft && !isStreaming) {
+        const contents = readPastedContents(sessionId);
+        if (contents.length) {
+          draft = globalSessionDraftLru.saveDraft(sessionId, {
+            text: inputValue, attachments: [], pastedPills: contents.map(createPastedTextPill),
+          });
+        }
+      }
       const isCurrentInputEmpty = inputValue.trim().length === 0;
       if (draft) {
         const isStaleSentDraft = Boolean(
-          draft.text &&
+          !draft.pastedPills.length && draft.text &&
           latestPersistedUserText &&
           draft.text.trim() === latestPersistedUserText
         );
@@ -195,6 +206,7 @@ export function useComposerSlashAndSend({
           return;
         }
         const restoredPills = draft.pastedPills ?? [];
+        lastSavedPills.current = restoredPills;
         pastedPillsRef.current = restoredPills;
         setPastedPills(restoredPills);
         if (draft.text && isCurrentInputEmpty && inputValue === '' && !isStreaming) {
@@ -224,6 +236,15 @@ export function useComposerSlashAndSend({
     }
 
     if (!sessionId) return;
+
+    if (lastSavedPills.current !== pastedPills) {
+      lastSavedPills.current = pastedPills;
+      if (!writePastedContents(sessionId, pastedPills.map((pill) => pill.content)) && pastedPills.length) {
+        showGlobalNotification('warning', isZh
+          ? '无法保存粘贴的材料，请在刷新前复制备份。'
+          : 'Could not save pasted material. Copy it before reloading.');
+      }
+    }
 
     if (
       suppressSentSnapshotRef.current &&
@@ -264,7 +285,7 @@ export function useComposerSlashAndSend({
       attachments: [],
       pastedPills,
     });
-  }, [sessionId, inputValue, pastedPills, pastedPillsRef, setPastedPills, onInputChange, isStreaming, suppressDraftRestore, latestPersistedUserText]);
+  }, [sessionId, inputValue, pastedPills, pastedPillsRef, setPastedPills, onInputChange, isStreaming, suppressDraftRestore, latestPersistedUserText, isZh]);
 
   const effectiveSlashRuntimeStatus = useMemo<SlashCommandRuntimeStatus>(() => ({
     enableThinking,
@@ -519,7 +540,7 @@ export function useComposerSlashAndSend({
       const caret = textarea.selectionEnd ?? textarea.value.length;
       setGhostText(ghost, textarea.value.slice(0, caret) + '\u200b');
       const caretBottom = ghost.scrollHeight;
-      const lineHeight = 24;
+      const lineHeight = Number.parseFloat(ghost.style.lineHeight) || 24;
       const top = viewport.scrollTop;
       const bottom = top + viewport.clientHeight;
       if (caretBottom > bottom) {

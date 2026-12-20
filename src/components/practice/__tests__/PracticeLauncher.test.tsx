@@ -32,6 +32,32 @@ vi.mock('@/stores/questionBankStore', () => ({
 import { PracticeLauncher } from '../PracticeLauncher';
 
 describe('PracticeLauncher', () => {
+  it('uses one mode grid for submission and immediate grading, including topic selection', () => {
+    const onStartPractice = vi.fn();
+    const onStartDrill = vi.fn();
+    render(
+      <PracticeLauncher
+        examId="exam-1"
+        questions={[{ tags: ['Algebra'] }]}
+        onStartPractice={onStartPractice}
+        onStartDrill={onStartDrill}
+      />,
+    );
+
+    const sequential = () => screen.getByRole('button', { name: /practice:modes.sequential.label/ });
+    expect(screen.getByRole('radio', { name: 'batch.gradeOnSubmit' })).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(sequential());
+    expect(onStartPractice).toHaveBeenCalledWith('sequential');
+
+    fireEvent.click(screen.getByRole('radio', { name: 'batch.gradeImmediately' }));
+    fireEvent.click(sequential());
+    expect(onStartDrill).toHaveBeenCalledWith('sequential');
+    fireEvent.click(screen.getByRole('button', { name: /practice:modes.byTag.label/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Algebra/ }));
+    expect(onStartDrill).toHaveBeenCalledWith('by_tag', 'Algebra');
+    expect(onStartPractice).toHaveBeenCalledTimes(1);
+  });
+
   it('requires an explicit tag selection before starting by-tag practice', () => {
     const onStartPractice = vi.fn();
 

@@ -2,20 +2,25 @@ import { toRfc3339Opts } from '../../../platform/time/index.ts';
 import type { SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
 import { dbJsonEquals, isJsonObject, parseJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { applySingleChange, getDefaultNoteHistory } from './apply.ts';
+import { suppressDownloadedEcho } from './apply-record.ts';
+import { parseSyncChange } from '../src/change-payload.ts';
+import { clearMatchingQuarantine, isTransientApplyError, PENDING_NOTE_HISTORY, quarantineChange, syncPayloadHash } from './apply-quarantine.ts';
+import { beginApplySavepoint, releaseApplySavepoint, rollbackAndReleaseApplySavepoint } from './apply-shared.ts';
 import { lwwTimestampMillis, timestampValueToLwwString } from '../src/lww.ts';
 import { availableNoteResourceHash } from './resource-hash.ts';
-import { recomputeDerivedRefCountsIfRelevant, userTablesWithColumn } from './apply-refcounts.ts';
+import { changeLogMaxId, recomputeDerivedRefCountsIfRelevant, resourceOwnerTables } from './apply-refcounts.ts';
 import {
   bumpUpdatedAtAndLog,
   computeResolvedClock,
   encodeResourceDataPreservingShape,
   ensurePendingChangeLog,
   extractNoteContentFromResource,
+  isNoteSelfReference,
   stripVirtualNoteContent,
   timestampForColumn,
 } from './conflict-copy.ts';
-import { latestConflictSideData, listUnresolvedConflictIds, markConflictResolved } from './conflicts.ts';
-import { canonicalizeSyncValueForCompare, getRecordData } from './record-data.ts';
+import { latestConflictSideData, listUnresolvedConflictIds, markConflictResolved, unresolvedSnapshots } from './conflicts.ts';
+import { canonicalizeSyncValueForCompare, getRecordData, recordsSemanticallyEqualForSync } from './record-data.ts';
 import { isLocalDerivedSyncColumn, quoteIdentifier, tableExists, tableHasColumn, tableInfo } from './sqlite-values.ts';
 
 const PAIRED_NOTE_METADATA_FIELDS = ['title', 'deleted_at', 'folder_id', 'tags', 'props'] as const;
@@ -65,11 +70,21 @@ export function selectKeepLocalSnapshot(
   return dbJsonEquals(comparable(live), comparable(cloud)) ? local : live;
 }
 
-function resourceHasOtherOwners(tx: SqlExecutor, resourceId: string, noteId: string): boolean {
+export function resourceHasOtherOwners(tx: SqlExecutor, resourceId: string, noteId: string): boolean {
   if (tableHasColumn(tx, 'resources', 'ref_count')
     && tx.pluck('SELECT ref_count > 1 FROM resources WHERE id = ?1', [resourceId])) return true;
-  return userTablesWithColumn(tx, 'resource_id').some(table => {
-    if (table === 'resources') return false;
+  return resourceOwnerTables(tx).some(table => {
+    // A resolved self-link follows its note when the body changes. It is not
+    // a second owner. Keep protecting independent or still-disputed links.
+    if (table === 'note_learning_relations' && tableHasColumn(tx, table, 'note_id')
+        && tableHasColumn(tx, table, 'locator_json') && tableHasColumn(tx, table, 'id')
+        && tx.pluck('SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1 AND resource_id=?2)', [noteId, resourceId])) {
+      const links = tx.all<{ id: string; note_id: string; resource_id: string; locator_json: string }>(
+        'SELECT id,note_id,resource_id,locator_json FROM note_learning_relations WHERE resource_id=?1', [resourceId],
+      );
+      return links.some(link => link.note_id !== noteId || !isNoteSelfReference(link, resourceId)
+        || listUnresolvedConflictIds(tx, table, link.id).length > 0);
+    }
     const otherOwner = table === 'notes' ? ' AND id <> ?2' : '';
     return Boolean(tx.pluck(
       `SELECT EXISTS(SELECT 1 FROM ${quoteIdentifier(table)} WHERE resource_id = ?1${otherOwner})`,
@@ -83,7 +98,7 @@ function noteMetadataSemanticallyEqual(localNote: DbJson | null, cloudNote: DbJs
   for (const field of PAIRED_NOTE_METADATA_FIELDS) {
     const localVal = Object.hasOwn(localNote, field) ? (localNote[field] ?? null) : null;
     const cloudVal = Object.hasOwn(cloudNote, field) ? (cloudNote[field] ?? null) : null;
-    if (!dbJsonEquals(canonicalizeSyncValueForCompare(localVal), canonicalizeSyncValueForCompare(cloudVal))) {
+    if (!dbJsonEquals(canonicalizeSyncValueForCompare(localVal, 'column'), canonicalizeSyncValueForCompare(cloudVal, 'column'))) {
       return false;
     }
   }
@@ -122,7 +137,8 @@ export function materializeMissingNoteResourceBeforeUpsert(
 
   const side = resolution === 'keep_local' ? 'local' : 'cloud';
   const initialBody = virtualContentMd ?? readConflictResourceBody(tx, targetResId, side)
-    ?? readConflictResourceBody(tx, recordedLocalResourceId, side) ?? '';
+    ?? readConflictResourceBody(tx, recordedLocalResourceId, side);
+  if (initialBody === null) throw new Error('缺少冲突笔记的正文资源，请在来源设备重新同步或手动合并');
   const resCols = new Set(tableInfo(tx, 'resources').map(c => c.name));
   const insertCols: string[] = ['id'];
   const insertVals: SqlParam[] = [targetResId];
@@ -338,6 +354,128 @@ function synchronizeNoteResource(
   return [...new Set([targetResId, localResId, cloudResId].filter((id): id is string => Boolean(id)))];
 }
 
+/** Saving a note retargets its self references to a new resource. Only clear the
+ * companion conflict when every side is the same relation to its own note. */
+function resolveRetargetedSelfReferences(tx: SqlExecutor, noteId: string, resolution: string, now: string): void {
+  if (!tableHasColumn(tx, 'note_learning_relations', 'note_id')) return;
+  const deletedAt = tableHasColumn(tx, 'notes', 'deleted_at') ? 'deleted_at' : 'NULL AS deleted_at';
+  const note = tx.get<{ resource_id: string; deleted_at: string | null }>(
+    `SELECT resource_id, ${deletedAt} FROM notes WHERE id = ?1`, [noteId],
+  );
+  const resourceId = note?.resource_id;
+  if (!resourceId) return;
+  const relations = tx.all<{ id: string }>(
+    `SELECT id FROM note_learning_relations r WHERE note_id = ?1 AND resource_id = ?2
+       AND EXISTS (SELECT 1 FROM __sync_conflicts c WHERE c.table_name = 'note_learning_relations'
+                   AND c.record_id = r.id AND c.resolved_at IS NULL)`,
+    [noteId, resourceId],
+  );
+  if (!relations.length) return;
+  const sources = unresolvedSnapshots(tx, 'notes', noteId).map(row => ({
+    side: row.side, note: parseJsonLossless(row.data_json),
+  }));
+  for (const { id } of relations) {
+    const current = getRecordData(tx, 'note_learning_relations', id, 'id');
+    if (!isJsonObject(current) || !isNoteSelfReference(current, resourceId)) continue;
+    const versions = unresolvedSnapshots(tx, 'note_learning_relations', id);
+    const linked = versions.every(version => {
+      const relation = parseJsonLossless(version.data_json);
+      if (!isJsonObject(relation) || relation.note_id !== noteId) return false;
+      // Trashing a note invalidates the relation at exactly deleted_at. A
+      // different invalidation (missing block, external edit) needs its own choice.
+      const source = sources.find(({ side, note }) => side === version.side && isJsonObject(note)
+        && isNoteSelfReference(relation, note.resource_id) && (relation.invalidated_at ?? null) === (note.deleted_at ?? null));
+      if (!source || (current.invalidated_at != null && current.invalidated_at !== note?.deleted_at)) return false;
+      const retargeted = { ...relation, resource_id: resourceId, invalidated_at: current.invalidated_at ?? null };
+      return recordsSemanticallyEqualForSync(current, retargeted)
+        && recordsSemanticallyEqualForSync(retargeted, current);
+    });
+    if (!linked) continue;
+    if (note?.deleted_at && current.invalidated_at == null) {
+      tx.run('UPDATE note_learning_relations SET invalidated_at = ?1, updated_at = ?2, revision = revision + 1 WHERE id = ?3',
+        [note.deleted_at, now, id]);
+    }
+    for (const version of versions) markConflictResolved(tx, version.id, 'note_learning_relations', id, now, resolution);
+    ensurePendingChangeLog(tx, 'note_learning_relations', id, 'UPDATE', now);
+  }
+}
+
+/** Consume only histories held for this note. A confirmed purge supersedes
+ * those children. Restoring the owner also restores its pins and baselines. */
+function settlePurgedNoteHistory(tx: SqlExecutor, noteId: string): void {
+  if (!tableHasColumn(tx, '__sync_quarantine', 'payload_hash')) return;
+  const rows = tx.all<{ payload_json: string; payload_hash: string }>(
+    `SELECT payload_json, payload_hash FROM __sync_quarantine
+     WHERE table_name='note_document_revisions' AND error=?1
+       AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.data.note_id') END=?2
+     ORDER BY id`, [PENDING_NOTE_HISTORY, noteId],
+  );
+  if (!rows.length) return;
+  const restored = tx.pluck('SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)', [noteId]);
+  for (const [index, row] of rows.entries()) {
+    if (syncPayloadHash(row.payload_json) !== row.payload_hash) continue;
+    const revision = parseSyncChange(row.payload_json);
+    if (revision.table_name !== 'note_document_revisions' || !isJsonObject(revision.data) || revision.data.note_id !== noteId) continue;
+    if (restored) {
+      const savepoint = beginApplySavepoint(tx, index);
+      try {
+        const before = changeLogMaxId(tx);
+        const applied = applySingleChange(tx, revision, 'version_id', true, false, { deviceId: '' });
+        if (before !== null) suppressDownloadedEcho(tx, before, revision, '');
+        releaseApplySavepoint(tx, savepoint);
+        if (!applied) continue;
+      } catch (error) {
+        rollbackAndReleaseApplySavepoint(tx, savepoint);
+        if (isTransientApplyError(error)) throw error;
+        // An unsupported historical format must stay available for a newer
+        // client without preventing a supported current note from reopening.
+        quarantineChange(tx, revision, error);
+        continue;
+      }
+    }
+    clearMatchingQuarantine(tx, revision);
+  }
+}
+
+/** A purge removes its one-to-one format row. Follow the note decision only
+ * for a single matching pair, never a separate format edit or an unknown
+ * capability. The note owner checks the envelope against the chosen text. */
+function resolvePurgedNoteFormat(
+  tx: SqlExecutor, noteId: string, resolution: string, now: string, cloud: DbJson | null, body: string | null,
+): void {
+  const table = 'note_document_formats';
+  if ((resolution !== 'keep_cloud' && resolution !== 'keep_local') || body === null
+      || !isJsonObject(cloud) || cloud.id !== noteId || cloud.deleted_at != null || typeof cloud.resource_id !== 'string'
+      || !tableHasColumn(tx, table, 'note_id') || !tableHasColumn(tx, 'note_document_revisions', 'version_id')
+      || tx.pluck('SELECT EXISTS(SELECT 1 FROM note_document_formats WHERE note_id=?1)', [noteId])) return;
+  const formats = unresolvedSnapshots(tx, table, noteId);
+  if (formats.length !== 2) return;
+  const notes = unresolvedSnapshots(tx, 'notes', noteId);
+  const source = notes.find(row => row.side === 'cloud');
+  if (notes.length !== 2 || !source?.winning_device_id || !source.losing_device_id
+      || source.winning_device_id === source.losing_device_id
+      || !notes.some(row => row.side === 'local' && row.data_json === 'null')
+      || !formats.some(row => row.side === 'local' && row.data_json === 'null')
+      || [...notes, ...formats].some(row => row.winning_device_id !== source.winning_device_id
+        || row.losing_device_id !== source.losing_device_id)) return;
+  const raw = formats.find(row => row.side === 'cloud')?.data_json;
+  const format = raw && parseJsonLossless(raw);
+  const known = ['note_id', 'content_format', 'format_version', 'serializer_version', 'baseline_version_id', 'updated_at'];
+  if (!isJsonObject(format) || Object.keys(format).some(key => !known.includes(key))) return;
+  try {
+    if (!getDefaultNoteHistory()?.matchesInferredFormat?.(noteId, body, format)) return;
+  } catch {
+    // Retain an unsupported or inconsistent format for a separate decision.
+    return;
+  }
+  if (resolution === 'keep_cloud' && !applySingleChange(tx, {
+    operation: 'Insert', changed_at: now, database_name: 'vfs', table_name: table,
+    record_id: noteId, data: { ...format, updated_at: now },
+  }, 'note_id', true, false, { deviceId: '' }, true)) return;
+  ensurePendingChangeLog(tx, table, noteId, resolution === 'keep_cloud' ? 'INSERT' : 'DELETE', now);
+  for (const row of formats) markConflictResolved(tx, row.id, table, noteId, now, resolution);
+}
+
 export function synchronizePairedNoteAndResource(
   tx: SqlExecutor,
   tableName: string,
@@ -357,6 +495,11 @@ export function synchronizePairedNoteAndResource(
       tx, recordId, resolution, now, epochMs, virtualContentMd, localSnapshot, cloudSnapshot,
       cloudVirtualContentMd, liveBeforeResolution,
     );
+    resolveRetargetedSelfReferences(tx, recordId, resolution, now);
+    settlePurgedNoteHistory(tx, recordId);
+    if (localSnapshot === null && liveBeforeResolution === null) {
+      resolvePurgedNoteFormat(tx, recordId, resolution, now, cloudSnapshot, cloudVirtualContentMd);
+    }
     for (const resId of resIds) {
       const pairedIds = listUnresolvedConflictIds(tx, 'resources', resId);
       if (pairedIds.length === 0 || resourceHasOtherOwners(tx, resId, recordId)) continue;

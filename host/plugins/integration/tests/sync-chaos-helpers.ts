@@ -19,6 +19,7 @@ export function createMemorySyncState(): MemorySyncState {
   let localNext = 1n;
   const state: SyncStateStore = {
     bindInstance: () => undefined,
+    usedInstanceIds: () => [],
     getTombstoneWatermark: () => 0n,
     setTombstoneWatermark: () => undefined,
     reserveTombstoneEventSeq: (_instance, _device, _kind, _operation, cloudMax) => cloudMax + 1n,

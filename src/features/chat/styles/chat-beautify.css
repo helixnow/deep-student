@@ -71,6 +71,108 @@
   animation: chatComposerDockIn var(--chat-composer-motion-duration) var(--chat-composer-motion-ease) both;
 }
 
+/* The composer takes its intrinsic height first. On a short pane or with the
+   keyboard up, only the queue above it should shrink and scroll. */
+.chat-v2 .chat-composer-motion-frame--docked:has(.chat-queued-messages),
+.chat-v2 .chat-composer-motion-frame--docked:has(.chat-queued-messages) > div {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.chat-v2 .chat-queue-slot {
+  max-height: min(14rem, 24dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Give the approval details the space left by the actual chat panel (including
+   split panes and keyboard insets). The decision buttons and Stop stay outside
+   that scrollport. Only the ancestors on the approval path may shrink. */
+.chat-v2 .chat-composer-motion-frame:has([data-slot="plan-gate"], [data-slot="external-approval"]),
+.chat-v2 .chat-composer-motion-frame :is(
+  .unified-input-docked, [data-slot="thread-content-shell"], [data-composer-panel-anchor],
+  [data-slot="blocking-interaction"], [data-slot="composer-inline-panel"]
+):has([data-slot="plan-gate"], [data-slot="external-approval"]),
+.chat-v2 .chat-composer-motion-frame > div:has([data-slot="plan-gate"], [data-slot="external-approval"]),
+.chat-v2 [data-slot="composer-inline-panel"] > div:has([data-slot="external-approval"]) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex-shrink: 1;
+}
+
+.chat-v2 [data-composer-panel-anchor]:has([data-slot="external-approval"]) [data-slot="composer-body"] {
+  max-height: max(var(--touch-target-size), 16dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@media (max-height: 400px) {
+  .chat-v2 .unified-input-docked:has([data-slot="plan-gate"], [data-slot="external-approval"]),
+  .chat-v2 [data-composer-panel-anchor]:has([data-slot="plan-gate"], [data-slot="external-approval"]) {
+    padding-block: 4px;
+  }
+}
+
+/* On short screens a multi-line draft can consume the entire queue and push
+   Stop off screen. Keep the draft editable in its existing caret scrollport. */
+@media (max-height: 640px) {
+  .chat-v2 .chat-composer-motion-frame--docked:has(.chat-queued-messages) [data-slot="composer-text-viewport"] {
+    max-height: max(40px, 15dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+/* Closing search can leave a large draft open while reading older messages.
+   Keep the jump button (2.5rem plus bottom inset) inside the message pane. */
+.chat-v2:has([data-chat-jump-visible]) .chat-composer-motion-frame--docked {
+  max-height: max(136px, calc(100% - 3rem));
+}
+
+.chat-v2:has([data-chat-jump-visible]) [data-slot="composer-body"] {
+  max-height: max(var(--touch-target-size), calc(100dvh - 288px));
+}
+
+/* Reserve room for floating search and a two-line match in this chat pane,
+   including when it occupies only part of a large desktop. The queue shrinks
+   first, leaving Stop in the toolbar outside the scrollable draft area. */
+.chat-v2:has([data-active-chat-search]) .chat-composer-motion-frame--docked {
+  max-height: max(136px, calc(100% - 128px));
+}
+
+/* Keep the toolbar (including Stop) outside the scrollable draft and notices.
+   Short screens reclaim the extra panel padding for the draft. */
+.chat-v2:has([data-active-chat-search]) [data-slot="composer-body"] {
+  max-height: max(var(--touch-target-size), calc(100dvh - 400px));
+}
+
+.chat-v2:has([data-active-chat-search], [data-chat-jump-visible]) [data-slot="composer-body"] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@media (max-height: 560px) {
+  .chat-v2:has([data-chat-jump-visible]) .chat-composer-motion-frame--docked:has(.chat-queued-messages) :is(.unified-input-docked, [data-composer-panel-anchor]),
+  .chat-v2:has([data-active-chat-search]) .chat-composer-motion-frame--docked :is(.unified-input-docked, [data-composer-panel-anchor]) {
+    padding-block: 4px;
+  }
+
+  .chat-v2:has([data-chat-jump-visible]) .chat-composer-motion-frame--docked:has(.chat-queued-messages) [data-slot="composer-body"],
+  .chat-v2:has([data-active-chat-search]) [data-slot="composer-body"] {
+    max-height: max(var(--touch-target-size), calc(100dvh - 350px));
+    margin-bottom: 4px;
+  }
+}
+
+/* In landscape the queue count stays in the composer until search closes. */
+@media (max-height: 400px) {
+  .chat-v2:has([data-active-chat-search]) .chat-queue-slot:has(.chat-queued-messages) {
+    display: none;
+  }
+}
+
 @keyframes chatComposerDockIn {
   from {
     opacity: 0.92;

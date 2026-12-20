@@ -6,6 +6,7 @@
  * stays the single stable import point for the rest of the host.
  */
 export * from './types/common.ts';
+export { base64ByteLength, MAX_IMAGE_BYTES, normalizeAttachmentBase64 } from './repository/attachment-utils.ts';
 export * from './types/core.ts';
 export * from './types/content.ts';
 export * from './types/indexing.ts';

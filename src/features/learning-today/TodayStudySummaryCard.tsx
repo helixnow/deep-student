@@ -3,10 +3,11 @@
  * 一处清晰聚合展示全部到期项（到期闪卡、到期错题 FSRS、待复习笔记、今日待办），
  * 并提供每一项的一键直达按钮与一键开启「今日冲刺」入口，消除分散入口的迷茫感。
  */
-import React, { useEffect, useSyncExternalStore } from 'react';
+import React, { useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Brain, Cards, ListChecks, Notebook, Play, WarningDiamond } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { TodayLoadFailure, useTodayFailures } from '@/features/learning-today/TodayLoadFailure';
 import { DsButton } from '@/components/ui/DsButton';
 import { openDailySprint, useSprintLauncherSnapshot } from '@/components/exam-sprint';
 import { getTodayLearningSnapshot, refreshTodayLearning, subscribeTodayLearning } from './todayLearningStore';
@@ -35,11 +36,8 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
   const { t } = useTranslation(['todo', 'review']);
   const today = useSyncExternalStore(subscribeTodayLearning, getTodayLearningSnapshot, getTodayLearningSnapshot);
   const { readiness: sprintReadiness } = useSprintLauncherSnapshot();
-  const resolvedTodoDue = useTodayTodoCount(todoDueCount);
-
-  useEffect(() => {
-    void refreshTodayLearning();
-  }, []);
+  const { failed, retry, reportTodoFailure } = useTodayFailures(today.failed, refreshTodayLearning);
+  const resolvedTodoDue = useTodayTodoCount(todoDueCount, reportTodoFailure);
 
   const hasSprintTargets = today.cards > 0 || today.mistakes > 0;
   const onlyNotesDue = !hasSprintTargets && today.notes > 0;
@@ -47,7 +45,7 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
   const totalDue = reviewDueTotal + resolvedTodoDue;
 
   // 在非今日待办视图下（如收件箱），仅当存在待复习内容时提示跨模块汇总；在今日视图下，有任何待完成项即完整展示四路概览
-  if (inTodayTodoView ? totalDue <= 0 : reviewDueTotal <= 0) {
+  if (!failed.length && (inTodayTodoView ? totalDue <= 0 : reviewDueTotal <= 0)) {
     return null;
   }
 
@@ -131,13 +129,14 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
         className,
       )}
     >
+      <TodayLoadFailure failed={failed} retry={retry} />
       <div className="flex min-w-0 items-center gap-1.5 text-xs">
         <Brain size={14} weight="duotone" className="shrink-0 text-primary" aria-hidden="true" />
         <span className="font-medium text-foreground">
           {t('todo:reviewLink.hubTitle', { defaultValue: '今日学习汇总' })}
         </span>
         <span className="font-mono tabular-nums text-muted-foreground">
-          {t('todo:reviewLink.hubTotal', { count: totalDue, defaultValue: '共 {{count}} 项待完成' })}
+          {!failed.length && t('todo:reviewLink.hubTotal', { count: totalDue, defaultValue: '共 {{count}} 项待完成' })}
         </span>
       </div>
 

@@ -28,6 +28,7 @@ import { McpDangerZoneSection } from './McpDangerZoneSection';
 import type { ExpandedPanelType, McpCachedTool, McpServer, McpServerStatus } from './mcp-tools/types';
 import { formatDateTime, stripMcpPrefix } from './mcp-tools/utils';
 import { ServerListItem } from './mcp-tools/ServerListItem';
+import { useMcpWorkbenchDraft } from './mcp-editor/McpWorkbenchDraft';
 import { NewServerEditItem } from './mcp-tools/NewServerEditItem';
 import { EmptyServerList } from './mcp-tools/EmptyServerList';
 import { ActionMenu } from './mcp-tools/ActionMenu';
@@ -97,7 +98,12 @@ export function McpToolsSection({
   // 展开面板状态：key 是服务器 index，value 是展开类型
   const [expandedPanels, setExpandedPanels] = useState<Map<number, ExpandedPanelType>>(new Map());
   // 是否正在添加新服务器
-  const [isAddingNew, setIsAddingNew] = useState(false);
+  const windowDraft = useMcpWorkbenchDraft();
+  const [isAddingNew, setIsAddingNew] = useState(() => Boolean(windowDraft?.server));
+  const closeServerForm = () => {
+    windowDraft?.updateServer();
+    setIsAddingNew(false);
+  };
   // 正在测试的服务器 ID
   const [testingServerId, setTestingServerId] = useState<string | null>(null);
   // 权限区默认折叠：仅用户展开后挂载（IO 预取会被短列表 + rootMargin 立刻触发，无效）
@@ -258,7 +264,7 @@ export function McpToolsSection({
                     void onAddServer(config);
                   }}
                 />
-                {!isSmallScreen && (
+                {(!isSmallScreen || windowDraft) && (
                   <DsButton
                     onClick={() => {
                       setIsAddingNew(true);
@@ -290,10 +296,10 @@ export function McpToolsSection({
                 <NewServerEditItem
                   onSave={async (newServer) => {
                     const ok = await onAddServer(newServer);
-                    if (ok !== false) setIsAddingNew(false);
+                    if (ok !== false) closeServerForm();
                     return ok;
                   }}
-                  onCancel={() => setIsAddingNew(false)}
+                  onCancel={closeServerForm}
                 />
               )}
               <SettingsVirtualList

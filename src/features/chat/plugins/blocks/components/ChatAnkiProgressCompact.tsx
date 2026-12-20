@@ -213,19 +213,10 @@ export const ChatAnkiProgressCompact: React.FC<{
     };
   }, [parsedCounts]);
 
-  const metricsText = useMemo(() => {
-    const parts: string[] = [];
-    parts.push(t('blocks.ankiCards.progress.metrics.cardsValue', { count: cardsGenerated }));
-    if (typeof segTotal === 'number' && typeof segCompleted === 'number') {
-      parts.push(
-        t('blocks.ankiCards.progress.metrics.segmentsValue', {
-          completed: segCompleted,
-          total: segTotal,
-        })
-      );
-    }
-    return parts.join('  ·  ');
-  }, [t, cardsGenerated, segTotal, segCompleted]);
+  // 卡片数量由操作栏或展开的卡片标题展示。仅在卡片还未送达时补充后端计数。
+  const showPendingCount = cardsCount === 0 && cardsGenerated > 0;
+  const hasSegmentProgress = typeof segTotal === 'number' && typeof segCompleted === 'number';
+  const hasDetails = Boolean(route || segCounts || isCompletedWithErrors);
 
   const messageKey = typeof progress?.messageKey === 'string' ? progress.messageKey.trim() : '';
   const messageParams =
@@ -236,7 +227,14 @@ export const ChatAnkiProgressCompact: React.FC<{
     ? t(messageKey, { ...(messageParams || {}), defaultValue: '' })
     : '';
   const rawMessage = typeof progress?.message === 'string' ? progress.message.trim() : '';
-  const message = localizedMessage || rawMessage;
+  // A terminal event can leave the previous phase's progress text in the snapshot.
+  const terminal = isError || isCancelled || isCompleted;
+  const staleProgress = terminal && (
+    ['queued', 'routing', 'simpleTextDetected', 'importing', 'vlmExtracting', 'generating', 'taskCreated', 'paused']
+      .some(key => messageKey === 'blocks.ankiCards.progress.messages.' + key) ||
+    (!messageKey && (isError || isCancelled) && Boolean(errorMessage))
+  );
+  const message = staleProgress ? '' : localizedMessage || rawMessage;
   const routeLabel = useMemo(() => {
     if (!route) return '';
     const normalized = route.trim().toLowerCase();
@@ -294,14 +292,6 @@ export const ChatAnkiProgressCompact: React.FC<{
   }
 
   const isLimitReached = messageKey.endsWith('limitReached');
-  // 生成阶段无后端文案时，给出"生成第 N 张"实时提示（key 变化触发轻微入场动画）
-  const showGeneratingTicker =
-    blockStatus === 'running' &&
-    !isError &&
-    !isCancelled &&
-    !isCompleted &&
-    !message &&
-    step === 'generating';
 
   return (
     <section
@@ -313,7 +303,7 @@ export const ChatAnkiProgressCompact: React.FC<{
         isCancelled && 'border-warning/40 bg-warning/10'
       )}
       aria-live="polite"
-      aria-busy={blockStatus === 'running'}
+      aria-busy={!terminal && blockStatus === 'running'}
     >
       {/* 步骤条 + AnkiConnect 状态 */}
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -395,24 +385,26 @@ export const ChatAnkiProgressCompact: React.FC<{
               {smoothedPercent}%
             </span>
           )}
-          <DsButton
-            type="button"
-            variant="ghost"
-            size="icon"
-            iconOnly
-            onClick={() => setShowDetails(prev => !prev)}
-            className="relative !h-8 !w-8 rounded-full after:absolute after:-inset-1.5 after:content-['']"
-            aria-expanded={showDetails}
-            aria-label={tAnki(showDetails ? 'chatBlock.detailsCollapse' : 'chatBlock.detailsExpand')}
-            title={tAnki(showDetails ? 'chatBlock.detailsCollapse' : 'chatBlock.detailsExpand')}
-          >
-            <CaretDown
-              className={cn(
-                'h-3.5 w-3.5 text-muted-foreground transition-transform duration-200',
-                showDetails && 'rotate-180'
-              )}
-            />
-          </DsButton>
+          {hasDetails && (
+            <DsButton
+              type="button"
+              variant="ghost"
+              size="icon"
+              iconOnly
+              onClick={() => setShowDetails(prev => !prev)}
+              className="relative !h-8 !w-8 rounded-full after:absolute after:-inset-1.5 after:content-['']"
+              aria-expanded={showDetails}
+              aria-label={tAnki(showDetails ? 'chatBlock.detailsCollapse' : 'chatBlock.detailsExpand')}
+              title={tAnki(showDetails ? 'chatBlock.detailsCollapse' : 'chatBlock.detailsExpand')}
+            >
+              <CaretDown
+                className={cn(
+                  'h-3.5 w-3.5 text-muted-foreground transition-transform duration-200',
+                  showDetails && 'rotate-180'
+                )}
+              />
+            </DsButton>
+          )}
         </div>
       </div>
 
@@ -428,21 +420,19 @@ export const ChatAnkiProgressCompact: React.FC<{
         />
       </div>
 
-      {/* 生成阶段实时提示：生成第 N 张（cardsGenerated 变化触发入场动画） */}
-      {showGeneratingTicker && (
-        <div
-          key={cardsGenerated}
-          className="ui-rise-in mt-1.5 text-xs text-muted-foreground"
-          data-testid="chatanki-progress-ticker"
-        >
-          {tAnki('chatBlock.generatingNth', { count: cardsGenerated + 1 })}
+      {showPendingCount && (
+        <div data-testid="chatanki-progress-metrics" className="mt-1.5 text-xs text-muted-foreground tabular-nums">
+          {t('blocks.ankiCards.summaryCount', { count: cardsGenerated })}
         </div>
       )}
 
-      {/* 指标信息（可折叠详情） */}
-      {showDetails && (
+      {showDetails && (hasSegmentProgress || route) && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground sm:gap-2">
-          <span data-testid="chatanki-progress-metrics">{metricsText}</span>
+          {hasSegmentProgress && (
+            <span data-testid="chatanki-progress-segments">
+              {t('blocks.ankiCards.progress.metrics.segmentsValue', { completed: segCompleted, total: segTotal })}
+            </span>
+          )}
           {route && (
             <Badge variant="outline" className="rounded-md px-2 py-0.5 text-xs" data-testid="chatanki-progress-route">
               {t('blocks.ankiCards.progress.route')}: {routeLabel || route}

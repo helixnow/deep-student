@@ -1,6 +1,9 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from '@phosphor-icons/react';
+import { isAndroid } from '@/utils/platform';
+import { MobileTitleToolbar } from '../MobileTitleToolbar';
+import { canOutdentOutlineNode } from '../../../views/outline/outlineStructureActions';
 import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/utils/cn';
 import { BlankedText } from '../../shared/BlankedText';
@@ -103,6 +106,8 @@ const TITLE_TEXT_STATIC_STYLE: React.CSSProperties = Object.freeze({
 });
 
 interface NodeTitleEditorProps {
+  isRoot: boolean;
+  onOutdent?: () => void;
   nodeId?: string;
   text: string;
   unnamedLabel: string;
@@ -122,6 +127,8 @@ interface NodeTitleEditorProps {
 }
 
 const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
+  isRoot,
+  onOutdent,
   nodeId,
   text,
   unnamedLabel,
@@ -186,8 +193,7 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
     }
   }, [nodeId]);
 
-  const commitText = useCallback(() => {
-    const live = inputRef.current ? inputRef.current.value : editValueRef.current;
+  const commitText = useCallback((live = inputRef.current?.value ?? editValueRef.current) => {
     const trimmed = live.trim();
     if (trimmed === '') {
       editValueRef.current = text || '';
@@ -208,8 +214,50 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
     onEndEdit?.();
   }, [commitText, text, onEmptyCommit, onEndEdit]);
 
+  const canCreate = Boolean(editValue.trim() || text.trim());
+  const createNext = useCallback((action?: () => void, live = inputRef.current?.value ?? editValueRef.current) => {
+    if (!live.trim() && !text.trim()) return;
+    commitText(live);
+    (action ?? onEndEdit)?.();
+  }, [commitText, onEndEdit, text]);
+
+  const insertLineBreak = () => {
+    const input = inputRef.current;
+    if (!input) return;
+    closeEditSelectionBubble();
+    input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end');
+    editValueRef.current = input.value;
+    setEditValue(input.value);
+    input.focus({ preventScroll: true });
+  };
+
+  // Android WebView 的软回车可能只派发 keyCode 229 + beforeinput。只处理原生换行意图，
+  // 不解析粘贴内容中的换行。不可取消的事件在 input 阶段用换行前的草稿提交。
+  const { isComposingKeyEvent } = titleIme;
+  const handleNativeReturn = useCallback((event: InputEvent) => {
+    if (event.inputType !== 'insertLineBreak' && event.inputType !== 'insertParagraph') return false;
+    if (event.isComposing) return false;
+    event.preventDefault();
+    // Gboard 在英文预测上屏与换行之间也会触发 compositionend。原生非组合态的
+    // insertLineBreak 是明确的换行动作，不能被 WebKit 的尾随 Enter 保护吞掉。
+    if (isAndroid() || !isComposingKeyEvent({ key: 'Enter' })) {
+      createNext(onCommitAndCreateSibling, editValueRef.current);
+    }
+    return true;
+  }, [createNext, isComposingKeyEvent, onCommitAndCreateSibling]);
+
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    const beforeInput = (event: InputEvent) => {
+      if (event.cancelable) handleNativeReturn(event);
+    };
+    input.addEventListener('beforeinput', beforeInput);
+    return () => input.removeEventListener('beforeinput', beforeInput);
+  }, [handleNativeReturn]);
+
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-    if (titleIme.isComposingKeyEvent(e)) return;
+    if (isComposingKeyEvent(e)) return;
 
     if (e.key === 'Enter') {
       if (e.shiftKey) {
@@ -223,20 +271,18 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
       }
       e.preventDefault();
       e.stopPropagation();
-      if (!editValue.trim() && !text.trim()) return;
-      commitText();
-      if (onCommitAndCreateSibling) {
-        onCommitAndCreateSibling();
-      } else {
-        onEndEdit?.();
-      }
+      createNext(onCommitAndCreateSibling);
       return;
     }
-    if (e.key === 'Tab' && !e.shiftKey && onCommitAndCreateChild && (editValue.trim() || text.trim())) {
+    if (e.key === 'Tab' && (e.shiftKey ? onOutdent : onCommitAndCreateChild)) {
       e.preventDefault();
       e.stopPropagation();
-      commitText();
-      onCommitAndCreateChild();
+      if (e.shiftKey) {
+        commitText();
+        onOutdent?.();
+      } else {
+        createNext(onCommitAndCreateChild);
+      }
       return;
     }
     if (e.key === 'Escape') {
@@ -252,7 +298,7 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
       onEndEdit?.();
       requestAnimationFrame(() => { titleCanceledRef.current = false; });
     }
-  }, [titleIme, commitText, editValue, text, onEmptyCommit, onEndEdit, onCommitAndCreateSibling, onCommitAndCreateChild, onCommitAndEditNote]);
+  }, [isComposingKeyEvent, commitText, createNext, editValue, text, onEmptyCommit, onEndEdit, onCommitAndCreateSibling, onCommitAndCreateChild, onCommitAndEditNote, onOutdent]);
 
   const mirrorText = editValue
     ? (editValue.endsWith('\n') ? `${editValue}\u200b` : editValue)
@@ -271,11 +317,14 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
         <textarea
           ref={inputRef}
           rows={1}
+          enterKeyHint="next"
           aria-label={t('contextMenu.edit')}
           value={editValue}
           onChange={(e) => {
+            if (handleNativeReturn(e.nativeEvent as InputEvent)) return;
             titleCanceledRef.current = false;
             closeEditSelectionBubble();
+            editValueRef.current = e.target.value;
             setEditValue(e.target.value);
           }}
           onBlur={handleSave}
@@ -296,6 +345,17 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
         />
       </div>
       {editSelectionBubble}
+      {!reciteMode && onCommitAndCreateChild && (
+        <MobileTitleToolbar
+          inputRef={inputRef}
+          onSibling={!isRoot && canCreate && onCommitAndCreateSibling
+            ? () => createNext(onCommitAndCreateSibling)
+            : undefined}
+          onChild={canCreate ? () => createNext(onCommitAndCreateChild) : undefined}
+          onBreak={insertLineBreak}
+          onDone={handleSave}
+        />
+      )}
     </>
   );
 };
@@ -573,37 +633,42 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
     [nodeId, readonly, storeApi],
   );
 
-  const defaultCommitAndCreateSibling = useCallback(() => {
-    if (!nodeId || readonly) return;
+  const defaultOutdent = useCallback(() => {
+    if (!nodeId || readonly || isRoot) return;
     const state = storeApi.getState();
-    const root = state.document.root;
-    if (isRoot || root.id === nodeId) {
-      const newId = isRoot ? state.addNode(nodeId) : state.addNode(nodeId, 0);
-      if (newId) {
-        state.setFocusedNodeId(newId);
-        state.setEditingNodeId(newId);
-      }
-      return;
-    }
-    const parent = findParentNode(root, nodeId);
-    if (!parent) return;
-    const idx = parent.children.findIndex((c) => c.id === nodeId);
-    const newId = state.addNode(parent.id, idx + 1);
-    if (newId) {
-      state.setFocusedNodeId(newId);
-      state.setEditingNodeId(newId);
-    }
+    if (!canOutdentOutlineNode(state.document.root, nodeId, state.viewRootId)) return;
+    state.outdentNode(nodeId);
+    state.setSelection([nodeId]);
+    state.setFocusedNodeId(nodeId);
   }, [isRoot, nodeId, readonly, storeApi]);
 
   const defaultCommitAndCreateChild = useCallback(() => {
     if (!nodeId || readonly) return;
     const state = storeApi.getState();
     const newId = state.addNode(nodeId);
-    if (newId) {
-      state.setFocusedNodeId(newId);
-      state.setEditingNodeId(newId);
-    }
+    if (!newId) return;
+    state.setSelection([newId]);
+    state.setFocusedNodeId(newId);
+    state.setEditingNodeId(newId);
   }, [nodeId, readonly, storeApi]);
+
+  const defaultCommitAndCreateSibling = useCallback(() => {
+    if (!nodeId || readonly) return;
+    const state = storeApi.getState();
+    const root = state.document.root;
+    if (isRoot || root.id === nodeId || state.viewRootId === nodeId) {
+      defaultCommitAndCreateChild();
+      return;
+    }
+    const parent = findParentNode(root, nodeId);
+    if (!parent) return;
+    const idx = parent.children.findIndex((c) => c.id === nodeId);
+    const newId = state.addNode(parent.id, idx + 1);
+    if (!newId) return;
+    state.setSelection([newId]);
+    state.setFocusedNodeId(newId);
+    state.setEditingNodeId(newId);
+  }, [defaultCommitAndCreateChild, isRoot, nodeId, readonly, storeApi]);
 
   const defaultCommitAndEditNote = useCallback(() => {
     if (!nodeId || readonly) return;
@@ -904,6 +969,8 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
           {isEditing ? (
             <NodeTitleEditor
               nodeId={nodeId}
+              isRoot={isRoot}
+              onOutdent={!reciteMode && canStoreMutate ? defaultOutdent : undefined}
               text={text}
               unnamedLabel={unnamedLabel}
               reciteMode={reciteMode}

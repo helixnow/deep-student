@@ -4,7 +4,7 @@ import remarkMath from 'remark-math';
 import { Editor, defaultValueCtx, editorViewCtx, rootCtx } from '@milkdown/core';
 import { commonmark } from '@milkdown/preset-commonmark';
 import { gfm } from '@milkdown/preset-gfm';
-import { NodeSelection } from '@milkdown/prose/state';
+import { AllSelection, NodeSelection } from '@milkdown/prose/state';
 import { CellSelection, TableMap } from '@milkdown/prose/tables';
 import { $nodeSchema, $remark, getMarkdown } from '@milkdown/utils';
 import { setupMilkdownTimers } from '../../../__tests__/milkdownTimers';
@@ -120,6 +120,140 @@ describe('tableEnhancements plugin', () => {
     const sanitized = escapeUnescapedPipesInTableMath(rawMd);
     expect(sanitized).toContain('| 条件概率 | $P(A \\vert B)$ | `a | b` |');
     expect(sanitized).toContain('| 代码块内不改 | $X | Y$ |');
+  });
+
+  it('keeps widths across a remount but releases them when a table is removed from the document', () => {
+    const host = document.createElement('div');
+    const table = (body: string) =>
+      `<table><tbody><tr><th>课程</th><th>题型</th></tr><tr><td>${body}</td><td>判断</td></tr></tbody></table>`;
+    document.body.appendChild(host);
+    host.innerHTML = table('物理');
+    const attach = () => attachTableEnhancementsHost(host, { storageKey: TEST_STORAGE_KEY });
+    let controller = attach();
+    cleanups.push(() => { controller.destroy(); host.remove(); });
+    host.querySelector('.ds-table-col-resizer')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    const width = controller.getWidthsForTable(host.querySelector('table')!);
+    expect(width).not.toBeNull();
+    controller.destroy();
+    host.innerHTML = table('物理');
+    controller = attach();
+    expect(controller.getWidthsForTable(host.querySelector('table')!)).toEqual(width);
+    host.innerHTML = '<p>中间页</p>';
+    controller.syncNow();
+    host.innerHTML = table('数学');
+    controller.syncNow();
+    expect(controller.getWidthsForTable(host.querySelector('table')!)).toBeNull();
+  });
+
+  it('preserves ordinary edits but drops a legacy width when a paste replaces the entire table in one transaction', async () => {
+    const initial = '| 课程 | 题型 |\n| --- | --- |\n| 物理 | 判断 |\n';
+    const { root, view } = await createGfmTableEditor(initial);
+    const width = () => root.querySelector('table')!.style.getPropertyValue('--ds-table-col-0-width');
+    const grip = root.querySelector<HTMLElement>('.ds-table-col-resizer')!;
+    grip.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    expect(width()).toBe('156px');
+    const oldBody = view.state.doc.textContent;
+    let body = -1;
+    view.state.doc.descendants((node, pos) => { if (node.text === '物理') body = pos; });
+    view.dispatch(view.state.tr.insertText('生物', body, body + 2));
+    expect(view.state.doc.textContent).not.toBe(oldBody);
+    expect(width()).toBe('156px');
+    // An external HTML paste has no data-colwidth. Copying the editor's own
+    // resized node here would also copy the explicitly set column width.
+    expect(root.querySelector('th')?.getAttribute('data-colwidth')).toBe('156');
+    view.dispatch(view.state.tr.setSelection(new AllSelection(view.state.doc)));
+    const external = '<p>讲义</p><table><tbody><tr><th>课程</th><th>题型</th></tr>'
+      + '<tr><td>化学</td><td>判断</td></tr></tbody></table><p>小结</p>';
+    const paste = (html: string) => view.pasteHTML(html, new Event('paste') as ClipboardEvent);
+    expect(paste(external)).toBe(true);
+    expect(view.state.doc.textContent).toContain('化学');
+    expect(width()).toBe('');
+    expect(JSON.parse(localStorage.getItem(TEST_STORAGE_KEY)!)).toEqual({});
+    view.dispatch(view.state.tr.setSelection(new AllSelection(view.state.doc)));
+    expect(paste(external.replace('<th>课程', '<th data-colwidth="194">课程'))).toBe(true);
+    expect(width()).toBe('194px');
+  });
+
+  it('distinguishes long headers and follows the real block id when matching tables change places', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const prefix = '计算机组成原理与操作系统期末小组实验课程测试资料复习总结';
+    const table = (id: string, suffix: string) =>
+      `<div><table data-ds-block-id="${id}"><tbody><tr><th>${prefix}${suffix}</th><th>结论</th></tr></tbody></table></div>`;
+    host.innerHTML = table('a', '甲') + table('b', '乙');
+    const [a, b] = host.querySelectorAll('table');
+    expect(computeTableSignature(a!)).not.toBe(computeTableSignature(b!));
+    const controller = attachTableEnhancementsHost(host, { storageKey: TEST_STORAGE_KEY });
+    cleanups.push(() => { controller.destroy(); host.remove(); });
+    host.querySelector('.ds-table-col-resizer')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    host.innerHTML = table('b', '甲') + table('a', '甲');
+    controller.syncNow();
+    const [nextB, nextA] = host.querySelectorAll('table');
+    expect(controller.getWidthsForTable(nextA!)).toEqual([156, null]);
+    expect(controller.getWidthsForTable(nextB!)).toBeNull();
+  });
+
+  it('provides focusable separators with bounded keyboard width and leaves cell navigation untouched', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    host.innerHTML = '<div><table><tbody><tr><th>课程</th><th>题型</th></tr></tbody></table></div>';
+    const controller = attachTableEnhancementsHost(host, { storageKey: TEST_STORAGE_KEY });
+    cleanups.push(() => { controller.destroy(); host.remove(); });
+    const controls = host.querySelectorAll<HTMLElement>('[role="separator"]');
+    expect([...controls].map(g => g.tabIndex)).toEqual([0, 0]);
+    const first = controls[0]!;
+    first.focus();
+    expect(first.getAttribute('aria-label')).toContain('1');
+    expect(first.getAttribute('aria-valuenow')).toBe('140');
+    for (const [key, px] of [['ArrowRight', '156'], ['Home', '64'], ['End', '960']]) {
+      first.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+      expect(first.getAttribute('aria-valuenow')).toBe(px);
+      expect(first.getAttribute('aria-valuetext')).toContain(px);
+      expect(document.activeElement).toBe(first);
+    }
+    const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    host.querySelector('th')!.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
+  });
+
+  it('discards the former unique width after a second table adopts the same headers', () => {
+    const host = document.createElement('div');
+    const table = (label: string) =>
+      `<table><tbody><tr><th>名称</th><th>结论</th></tr><tr><td>${label}</td><td>正文</td></tr></tbody></table>`;
+    document.body.appendChild(host);
+    host.innerHTML = table('A');
+    const attach = () => attachTableEnhancementsHost(host, { storageKey: TEST_STORAGE_KEY });
+    let controller = attach();
+    cleanups.push(() => { controller.destroy(); host.remove(); });
+    const first = host.querySelector('table')!;
+    host.querySelector('.ds-table-col-resizer')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    const width = controller.getWidthsForTable(first);
+    expect(width).not.toBeNull();
+    host.insertAdjacentHTML('beforeend', table('B'));
+    controller.syncNow();
+    expect(controller.getWidthsForTable(first)).toEqual(width);
+    expect(controller.getWidthsForTable(host.querySelectorAll('table')[1]!)).toBeNull();
+    expect(JSON.parse(localStorage.getItem(TEST_STORAGE_KEY)!)).toEqual({});
+    controller.destroy();
+    host.innerHTML = table('B');
+    controller = attach();
+    expect(controller.getWidthsForTable(host.querySelector('table')!)).toBeNull();
+  });
+
+  it('isolates identical headers across resize and reorder without a stable block id', () => {
+    const host = document.createElement('div');
+    host.innerHTML = ['A', 'B'].map(name =>
+      `<div class="table-wrapper"><table class="children"><tbody><tr><th>名称</th><th>结论</th></tr><tr><td>${name}</td><td>正文</td></tr></tbody></table></div>`
+    ).join('');
+    document.body.appendChild(host);
+    const controller = attachTableEnhancementsHost(host, { storageKey: TEST_STORAGE_KEY, defaultColWidthPx: 140 });
+    cleanups.push(() => { controller.destroy(); host.remove(); });
+    const [first, second] = host.querySelectorAll('table');
+    host.querySelector('.ds-table-col-resizer')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    host.prepend(host.lastElementChild!);
+    controller.syncNow();
+    expect(controller.getWidthsForTable(first!, 1)).toEqual([156, null]);
+    expect(controller.getWidthsForTable(second!, 0)).toBeNull();
   });
 
   it('resizes columns via drag/keyboard/dblclick, persists widths, and skips ghost drag-preview tables', () => {

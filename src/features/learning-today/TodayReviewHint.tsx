@@ -4,9 +4,10 @@
  * 有作答记录后第二行给出薄弱知识点（一键讲练）与本周周报。
  * 还没有任何卡片、错题和作答记录的新用户，显示一行「三步走通」引导（可关）。
  */
-import React, { useEffect, useSyncExternalStore } from 'react';
+import React, { useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Books, Cards, ListChecks, Notebook, Play, WarningDiamond, X } from '@phosphor-icons/react';
+import { TodayLoadFailure, useTodayFailures } from '@/features/learning-today/TodayLoadFailure';
 import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/lib/utils';
 import { openDailySprint, useSprintLauncherSnapshot } from '@/components/exam-sprint';
@@ -46,6 +47,8 @@ function dismissStarterGlobally(): void {
   }
 }
 
+const skipSubscription = () => () => {};
+
 export interface TodayReviewHintAvailability {
   /** 是否存在可展示的今日待复习 / 薄弱点 / 周报 / 新手三步内容 */
   hasContent: boolean;
@@ -57,16 +60,12 @@ export interface TodayReviewHintAvailability {
  * 订阅 TodayReviewHint 是否有可展示内容，供移动端空态 Logo 徽标与切换入口判断使用。
  */
 export function useTodayReviewHintAvailability(enabled = true): TodayReviewHintAvailability {
-  const today = useSyncExternalStore(subscribeTodayLearning, getTodayLearningSnapshot, getTodayLearningSnapshot);
-  const todoDueCount = useTodayTodoCount();
+  const today = useSyncExternalStore(enabled ? subscribeTodayLearning : skipSubscription,
+    getTodayLearningSnapshot, getTodayLearningSnapshot);
+  const { failed, reportTodoFailure } = useTodayFailures(today.failed, refreshTodayLearning);
+  const todoDueCount = useTodayTodoCount(undefined, reportTodoFailure);
   const weak = useWeakConcepts(WEAK_CONCEPTS_ON_HOME);
   const starterDismissed = useSyncExternalStore(subscribeStarterDismissed, readStarterDismissed, () => false);
-
-  useEffect(() => {
-    if (enabled) {
-      void refreshTodayLearning();
-    }
-  }, [enabled]);
 
   if (!enabled) {
     return { hasContent: false, hasDueItems: false };
@@ -76,11 +75,11 @@ export function useTodayReviewHintAvailability(enabled = true): TodayReviewHintA
   const hasWeak = Boolean(weak && weak.length > 0);
   const isNewLearner =
     today.cardsTotal === 0 && today.plansTotal === 0 && dueCount === 0 && weak !== null && !hasWeak;
-  const showStarter = isNewLearner && !starterDismissed;
+  const showStarter = !failed.length && isNewLearner && !starterDismissed;
   const hasHistory = (today.cardsTotal ?? 0) > 0 || (today.plansTotal ?? 0) > 0;
 
   return {
-    hasContent: showStarter || dueCount > 0 || hasWeak || hasHistory,
+    hasContent: Boolean(failed.length) || showStarter || dueCount > 0 || hasWeak || hasHistory,
     hasDueItems: dueCount > 0,
   };
 }
@@ -93,11 +92,11 @@ export interface TodayReviewHintProps {
 export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = false }) => {
   const { t } = useTranslation('data');
   const today = useSyncExternalStore(subscribeTodayLearning, getTodayLearningSnapshot, getTodayLearningSnapshot);
-  const todoDueCount = useTodayTodoCount();
+  const { failed, retry, reportTodoFailure } = useTodayFailures(today.failed, refreshTodayLearning);
+  const todoDueCount = useTodayTodoCount(undefined, reportTodoFailure);
   const { readiness: sprintReadiness } = useSprintLauncherSnapshot();
   const weak = useWeakConcepts(WEAK_CONCEPTS_ON_HOME);
   const starterDismissed = useSyncExternalStore(subscribeStarterDismissed, readStarterDismissed, () => false);
-  useEffect(() => { void refreshTodayLearning(); }, []);
 
   const items = [
     { key: 'cards', count: today.cards, icon: <Cards size={14} aria-hidden="true" />, label: t('today_center.cards_due', { defaultValue: '到期卡片' }), onClick: () => openTodayReviewTarget('cards') },
@@ -108,7 +107,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
   const hasWeak = Boolean(weak && weak.length > 0);
   // 只有两项总数都确实读到且为 0 才算新用户：读取失败（缺省）时不打扰
   const isNewLearner = today.cardsTotal === 0 && today.plansTotal === 0 && items.length === 0 && weak !== null && !hasWeak;
-  const showStarter = isNewLearner && !starterDismissed;
+  const showStarter = !failed.length && isNewLearner && !starterDismissed;
 
   if (showStarter) {
     const dismiss = () => {
@@ -152,7 +151,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
 
   // 有卡片或复习计划（做过题）就留着周报入口：没到期、薄弱点又只有无标签题时也能看本周周报
   const hasHistory = (today.cardsTotal ?? 0) > 0 || (today.plansTotal ?? 0) > 0;
-  if (items.length === 0 && !hasWeak && !hasHistory) return null;
+  if (!failed.length && items.length === 0 && !hasWeak && !hasHistory) return null;
 
   const hasSprintTargets = today.cards > 0 || today.mistakes > 0;
   const onlyNotesDue = !hasSprintTargets && today.notes > 0;
@@ -197,6 +196,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
       )}
       data-testid="today-review-hint"
     >
+      <TodayLoadFailure failed={failed} retry={retry} />
       {/* 顶行：主冲刺行动按钮（仅剩待复习笔记时直达笔记列表，不诱发空冲刺） + 右侧本周周报 */}
       <div className="flex items-center justify-between gap-2 px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
