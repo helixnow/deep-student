@@ -1852,6 +1852,19 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     width: number;
     height: number;
   }>({ open: false, imageDataUrl: null, width: 1280, height: 720 });
+  const [capturingRegion, setCapturingRegion] = useState(false);
+  const pageGeneration = useRef(0);
+  useLayoutEffect(() => {
+    // Frozen pixels and live region metadata must come from the same page.
+    // The URL alone is insufficient when two tabs show the same lesson.
+    if (pageGeneration.current > 0) {
+      setRegionPickerState((prev) => prev.open ? { ...prev, open: false, imageDataUrl: null } : prev);
+      setCapturingRegion(false);
+      setCachedSurfaceSnapshotUrl(null);
+      setActiveVideo(null);
+    }
+    return () => { pageGeneration.current += 1; };
+  }, [session.activeTabId, session.currentUrl, session.sessionId, setActiveVideo, setCachedSurfaceSnapshotUrl]);
   const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
   const [isWideToolbar, setIsWideToolbar] = useState(true);
   const setCombinedRootRef = useCallback(
@@ -1989,7 +2002,6 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   const [savingPage, setSavingPage] = useState(false);
   const [activatingBrowser, setActivatingBrowser] = useState(false);
   const [reconnectingRemote, setReconnectingRemote] = useState(false);
-  const [capturingRegion, setCapturingRegion] = useState(false);
   const [sharingBusy, setSharingBusy] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 
@@ -2362,10 +2374,12 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       });
       return;
     }
+    const generation = pageGeneration.current;
     setCapturingRegion(true);
     void browserApi
       .captureViewportSnapshot(session.sessionId)
       .then((shot) => {
+        if (generation !== pageGeneration.current) return;
         if (!shot.ok || !shot.dataUrl) {
           throw new Error(
             t('browser.regionPicker.captureUnavailable', {
@@ -2382,10 +2396,10 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         });
       })
       .catch((err: unknown) => {
-        showGlobalNotification('error', getErrorMessage(err));
+        if (generation === pageGeneration.current) showGlobalNotification('error', getErrorMessage(err));
       })
       .finally(() => {
-        setCapturingRegion(false);
+        if (generation === pageGeneration.current) setCapturingRegion(false);
       });
   }, [
     capturingRegion,
@@ -2604,12 +2618,13 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       return undefined;
     }
     const targetSessionId = session.sessionId;
+    let cancelled = false;
     const idleId = window.requestIdleCallback(
       () => {
         void browserApi
           .captureViewportSnapshot(targetSessionId)
           .then((shot) => {
-            if (shot.ok && shot.dataUrl) {
+            if (!cancelled && shot.ok && shot.dataUrl) {
               setCachedSurfaceSnapshotUrl(shot.dataUrl);
             }
           })
@@ -2618,6 +2633,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       { timeout: 800 },
     );
     return () => {
+      cancelled = true;
       if (typeof window.cancelIdleCallback === 'function') {
         window.cancelIdleCallback(idleId);
       }
@@ -2627,6 +2643,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     domOccluded,
     gatesDisabled,
     hostMode,
+    session.activeTabId,
     session.currentUrl,
     session.loading,
     session.sessionId,
@@ -2667,7 +2684,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [gatesDisabled, isVisible, session.currentUrl, session.loading, session.sessionId, setActiveVideo]);
+  }, [gatesDisabled, isVisible, session.activeTabId, session.currentUrl, session.loading, session.sessionId, setActiveVideo]);
 
   const handleCaptureVideoMoment = useCallback(() => {
     if (gatesDisabled || !session.sessionId || capturingVideoMoment || capturingVideoLockRef.current) {

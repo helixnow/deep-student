@@ -101,6 +101,9 @@ interface PendingNavigation {
 
 let pendingNavigation: PendingNavigation | null = null;
 let snapshotGeneration = 0;
+let runningNavGeneration: number | null = null;
+let tabCommandGeneration = 0;
+let tabListGeneration = 0;
 const CLOSED_SESSION_LIMIT = 512;
 const closedSessionIds = new Set<string>();
 const closedSessionOrder: string[] = [];
@@ -120,7 +123,9 @@ export function isBrowserSessionClosed(sessionId: string | null | undefined): bo
 }
 
 export function hasPendingBrowserNavigation(): boolean {
-  return pendingNavigation !== null;
+  // Back/forward/reload also await takeOver. Its synchronous host event must
+  // not invalidate the very command that requested it.
+  return pendingNavigation !== null || runningNavGeneration === snapshotGeneration;
 }
 
 /** Reject stale command snapshots after a native policy callback rolls navigation back. */
@@ -139,6 +144,7 @@ export function getBrowserSnapshotGeneration(): number {
 
 export function __resetClosedBrowserSessionsForTest(): void {
   snapshotGeneration = 0;
+  runningNavGeneration = null;
   pendingNavigation = null;
   closedSessionIds.clear();
   closedSessionOrder.length = 0;
@@ -258,6 +264,7 @@ async function runNav(
     throw new BrowserApiError('browser_navigate', browserMessages.busy(), 'BROWSER_BUSY');
   }
   const generation = ++snapshotGeneration;
+  runningNavGeneration = generation;
   // 导航期间用户可能继续编辑地址：记录起飞时草稿，回执时若草稿已变则保留输入
   const draftAtStart = get().addressDraft;
   set({ loading: true, lastError: null, error: null });
@@ -305,6 +312,62 @@ async function runNav(
       });
     }
     throw err;
+  } finally {
+    if (runningNavGeneration === generation) runningNavGeneration = null;
+  }
+}
+
+async function selectTab(
+  set: (partial: Partial<BrowserSessionStore>) => void,
+  get: () => BrowserSessionStore,
+  active: BrowserTabInfo,
+  tabs: BrowserTabInfo[],
+): Promise<void> {
+  const state = get();
+  if (active.tabId === state.activeTabId) {
+    set({ tabs });
+    return;
+  }
+  // A tab owns its URL, page-derived data and navigation lock. A late
+  // navigation or runtime snapshot from the previous tab cannot update it.
+  const generation = ++snapshotGeneration;
+  tabListGeneration += 1;
+  pendingNavigation = null;
+  set({
+    tabs,
+    activeTabId: active.tabId,
+    currentUrl: active.url,
+    title: active.title,
+    addressDraft: active.url === 'about:blank' ? '' : active.url,
+    loading: active.loading ?? false,
+    canGoBack: false,
+    canGoForward: false,
+    history: EMPTY_HISTORY,
+    historyIndex: -1,
+    cachedSurfaceSnapshotUrl: null,
+    activeVideo: null,
+    screencastFrame: null,
+    pendingLocalOriginPrompt: null,
+    sharedTab: state.sharedTab?.tabId === active.tabId ? state.sharedTab : null,
+    lastError: null,
+    error: null,
+  });
+  try {
+    const snapshot = await browserApi.getState(state.sessionId);
+    if (generation !== snapshotGeneration || snapshot?.sessionId !== state.sessionId ||
+        snapshot.activeTabId !== active.tabId || get().activeTabId !== active.tabId ||
+        snapshot.currentUrl !== get().currentUrl) return;
+    // The list/command response has no history. Only accept the host's
+    // matching stack, leaving live title, loading and address edits alone.
+    set({
+      history: snapshot.history,
+      historyIndex: snapshot.historyIndex,
+      canGoBack: snapshot.canGoBack,
+      canGoForward: snapshot.canGoForward,
+      sharedTab: snapshot.sharedTab ?? null,
+    });
+  } catch {
+    // The new tab remains usable if the optional history read failed.
   }
 }
 
@@ -312,6 +375,8 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
   ...INITIAL_BROWSER_SESSION_STATE,
 
   hydrateFromRust: async (snapshot) => {
+    // The mount gate can resolve after the launch payload has started opening a page.
+    if (snapshot == null && hasPendingBrowserNavigation()) return;
     const generation = ++snapshotGeneration;
     if (snapshot !== undefined && snapshot !== null) {
       const parsed = browserApi.parseBrowserSessionSnapshot(snapshot);
@@ -722,6 +787,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
   setLoading: (loading) => set({ loading }),
 
   refreshTabs: async () => {
+    const generation = ++tabListGeneration;
     const sessionId = get().sessionId;
     if (!sessionId) {
       set({ tabs: EMPTY_TABS, activeTabId: null });
@@ -729,9 +795,13 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     }
     try {
       const tabs = await browserApi.listTabs(sessionId);
-      if (get().sessionId !== sessionId) return;
+      if (get().sessionId !== sessionId || generation !== tabListGeneration) return;
       const active = tabs.find((tab) => tab.active) ?? tabs[0] ?? null;
-      set({ tabs, activeTabId: active ? active.tabId : null });
+      if (active && get().activeTabId && active.tabId !== get().activeTabId) {
+        await selectTab(set, get, active, tabs);
+      } else {
+        set({ tabs, activeTabId: active?.tabId ?? null });
+      }
     } catch {
       // Multi-tab API may be unsupported on legacy/single-view backends.
     }
@@ -743,19 +813,16 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
       await get().openSession(url === 'about:blank' ? undefined : url);
       return;
     }
+    const command = ++tabCommandGeneration;
     try {
       const created = await browserApi.newTab(sessionId, url);
-      if (get().sessionId !== sessionId) return;
-      set({
-        activeTabId: created.tabId,
-        currentUrl: created.url,
-        title: created.title,
-        addressDraft: created.url === 'about:blank' ? '' : created.url,
-        lastError: null,
-        error: null,
-      });
-      await get().refreshTabs();
+      if (get().sessionId !== sessionId || command !== tabCommandGeneration) return;
+      const tabs = get().tabs.filter((tab) => tab.tabId !== created.tabId)
+        .map((tab) => ({ ...tab, active: false }));
+      await selectTab(set, get, created, [...tabs, created]);
+      if (command === tabCommandGeneration) await get().refreshTabs();
     } catch (err) {
+      if (get().sessionId !== sessionId || command !== tabCommandGeneration) throw err;
       const message = errorMessage(err);
       set({ lastError: message, error: message });
       throw err;
@@ -765,20 +832,15 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
   switchTab: async (tabId) => {
     const sessionId = get().sessionId;
     if (!sessionId || !tabId) return;
+    const command = ++tabCommandGeneration;
     try {
       const active = await browserApi.switchTab(sessionId, tabId);
-      if (get().sessionId !== sessionId) return;
-      const nextUrl = active.url ?? '';
-      set({
-        activeTabId: active.tabId,
-        currentUrl: nextUrl,
-        title: active.title ?? '',
-        addressDraft: nextUrl === 'about:blank' ? '' : nextUrl,
-        lastError: null,
-        error: null,
-      });
-      await get().refreshTabs();
+      if (get().sessionId !== sessionId || command !== tabCommandGeneration) return;
+      const tabs = get().tabs.map((tab) => tab.tabId === active.tabId ? active : { ...tab, active: false });
+      await selectTab(set, get, active, tabs);
+      if (command === tabCommandGeneration) await get().refreshTabs();
     } catch (err) {
+      if (get().sessionId !== sessionId || command !== tabCommandGeneration) throw err;
       const message = errorMessage(err);
       set({ lastError: message, error: message });
       throw err;
@@ -788,9 +850,10 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
   closeTab: async (tabId) => {
     const sessionId = get().sessionId;
     if (!sessionId || !tabId) return;
+    const command = ++tabCommandGeneration;
     try {
       const result = await browserApi.closeTab(sessionId, tabId);
-      if (get().sessionId !== sessionId) return;
+      if (get().sessionId !== sessionId || command !== tabCommandGeneration) return;
       const resultObj =
         result && typeof result === 'object' ? (result as Record<string, unknown>) : null;
       const remainingCount =
@@ -801,47 +864,21 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
             : undefined;
       const closed = resultObj?.closed === true;
       if (remainingCount === 0) {
-        snapshotGeneration += 1;
-        pendingNavigation = null;
-        set({
-          ...INITIAL_BROWSER_SESSION_STATE,
-          sessionId: null,
-          tabs: EMPTY_TABS,
-          activeTabId: null,
-          currentUrl: '',
-          title: '',
-          addressDraft: '',
-        });
+        get().reset();
         return;
       }
-      await get().refreshTabs();
-      if (get().sessionId !== sessionId) return;
-      const tabs = get().tabs;
-      if (closed && tabs.length === 0) {
-        snapshotGeneration += 1;
-        pendingNavigation = null;
-        set({
-          ...INITIAL_BROWSER_SESSION_STATE,
-          sessionId: null,
-          tabs: EMPTY_TABS,
-          activeTabId: null,
-          currentUrl: '',
-          title: '',
-          addressDraft: '',
-        });
-        return;
+      const active = browserApi.parseBrowserTabInfo(resultObj?.activeTab ?? resultObj?.active_tab);
+      if (closed && active) {
+        const tabs = get().tabs.filter((tab) => tab.tabId !== tabId)
+          .map((tab) => tab.tabId === active.tabId ? active : { ...tab, active: false });
+        if (!tabs.some((tab) => tab.tabId === active.tabId)) tabs.push(active);
+        await selectTab(set, get, active, tabs);
       }
-      const nextActive = tabs.find((tab) => tab.active) ?? tabs[0];
-      if (nextActive) {
-        const nextUrl = nextActive.url ?? '';
-        set({
-          activeTabId: nextActive.tabId,
-          currentUrl: nextUrl,
-          title: nextActive.title ?? '',
-          addressDraft: nextUrl === 'about:blank' ? '' : nextUrl,
-        });
-      }
+      if (command === tabCommandGeneration) await get().refreshTabs();
+      if (get().sessionId !== sessionId || command !== tabCommandGeneration) return;
+      if (closed && get().tabs.length === 0 && remainingCount == null) get().reset();
     } catch (err) {
+      if (get().sessionId !== sessionId || command !== tabCommandGeneration) throw err;
       const message = errorMessage(err);
       set({ lastError: message, error: message });
       throw err;
@@ -939,6 +976,8 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
 
   reset: () => {
     snapshotGeneration += 1;
+    tabCommandGeneration += 1;
+    tabListGeneration += 1;
     pendingNavigation = null;
     set({ ...INITIAL_BROWSER_SESSION_STATE });
   },

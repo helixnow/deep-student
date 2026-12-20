@@ -64,6 +64,7 @@ vi.mock('@/ui-kernel/community', async (importOriginal) => ({
 }));
 
 import { UiKernel } from '@/ui-kernel/kernel';
+import { useWindowStore } from '@/features/workbench/core/windowStore';
 import plugin from '@/ui-plugins/official/plugin-workshop';
 import '@/app/pluginWorkshop';
 import type { WorkshopPlace } from '../types';
@@ -179,6 +180,26 @@ describe('src/app/pluginWorkshop.ts root assembly fixes', () => {
     launchMock.mockClear();
     await openView('community.pdf-auto');
     expect(launchMock).toHaveBeenCalledWith({ typeId: 'files', reason: 'api' });
+  });
+
+  it('reveals the selected desktop widget even when it is behind the standalone workshop window', async () => {
+    const previous = useWindowStore.getState();
+    const workshop = previous.openWindow({ typeId: 'pluginWorkshop' });
+    const column = document.createElement('div');
+    column.className = 'wb-desktop-widget-column';
+    column.innerHTML = `
+      <div data-ds-plugin="other" data-ds-slot="desktop.widgets"><section data-testid="wb-desktop-plugin-widget"></section></div>
+      <div data-ds-plugin="selected" data-ds-slot="desktop.widgets"><section data-testid="wb-desktop-plugin-widget"></section></div>`;
+    document.body.append(column);
+    try {
+      await capturedOpenView.fn!('selected', { kind: 'desktopWidget' });
+      await new Promise<void>(resolve => window.requestAnimationFrame(() => resolve()));
+      expect(useWindowStore.getState().windows[workshop]?.minimized).toBe(true);
+      expect(document.activeElement).toBe(column.querySelector('[data-ds-plugin="selected"] section'));
+    } finally {
+      column.remove();
+      useWindowStore.setState(previous, true);
+    }
   });
 
   it('forwards storedData and clearStoredData from Host pluginWorkshop service', async () => {

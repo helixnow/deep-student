@@ -122,7 +122,7 @@ workshopContributions.announce(ctx => {
     if (bridge?.isEnabled() && workbenchTypeId && bridge.launch({ typeId: workbenchTypeId, reason: 'api' })) return;
     classicFallback();
   };
-  const routeNonAppPlace = (place: WorkshopPlace): boolean => {
+  const routeNonAppPlace = (pluginId: string, place: WorkshopPlace): boolean => {
     switch (place.kind) {
       case 'selectionButton':
         dispatchAppEvent(APP_EVENTS.OPEN_NOTES);
@@ -156,7 +156,7 @@ workshopContributions.announce(ctx => {
           try {
             const store = useWindowStore.getState();
             for (const win of Object.values(store.windows)) {
-              if (!win.minimized && (win.typeId === 'settings' || win.typeId === 'plugin-workshop')) {
+              if (!win.minimized && (win.typeId === 'settings' || win.typeId === 'pluginWorkshop')) {
                 store.minimizeWindow(win.id, true);
               }
             }
@@ -166,9 +166,10 @@ workshopContributions.announce(ctx => {
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('workbench:reveal-desktop-widgets'));
             window.requestAnimationFrame(() => {
-              const target = document.querySelector<HTMLElement>(
-                '[data-testid="wb-desktop-plugin-widget"], .wb-desktop-widget-column',
-              );
+              const column = document.querySelector<HTMLElement>('.wb-desktop-widget-column');
+              const owner = Array.from(column?.querySelectorAll<HTMLElement>('[data-ds-slot="desktop.widgets"]') ?? [])
+                .find(scope => scope.dataset.dsPlugin === pluginId);
+              const target = owner?.querySelector<HTMLElement>('[data-testid="wb-desktop-plugin-widget"]') ?? column;
               if (target) {
                 target.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
                 if (target.tabIndex < 0) target.tabIndex = -1;
@@ -188,7 +189,7 @@ workshopContributions.announce(ctx => {
   // Open or try an installed work by what it adds. Views open through navigation (the learning desktop mirrors
   // community views as apps); UI-slot contributions route directly to their host surface without waiting for views.
   const openPluginView = async (pluginId: string, place?: WorkshopPlace) => {
-    if (place && routeNonAppPlace(place)) return;
+    if (place && routeNonAppPlace(pluginId, place)) return;
     const find = () => ctx.ui.slots.list('views').find(entry => entry.owner === pluginId)?.key;
     const immediateKey = find();
     if (immediateKey) {
@@ -197,7 +198,7 @@ workshopContributions.announce(ctx => {
     }
     if (!place) {
       const contributed = findContributedPlace(ctx.ui.slots, pluginId);
-      if (contributed && routeNonAppPlace(contributed)) return;
+      if (contributed && routeNonAppPlace(pluginId, contributed)) return;
     }
     // The view/slot appears once the UI manifest refresh after install/enable lands: wait up to 5 s while
     // the card's button shows its pending state, and say so instead of silently doing nothing.
@@ -218,7 +219,7 @@ workshopContributions.announce(ctx => {
         if (hit) { clearTimeout(timer); unsubscribe(); resolve(hit); }
       });
     });
-    if (resolved.contributed && routeNonAppPlace(resolved.contributed)) return;
+    if (resolved.contributed && routeNonAppPlace(pluginId, resolved.contributed)) return;
     if (!resolved.key) throw new Error(`WORKSHOP_OPEN_TIMEOUT: ${pluginId} has no view yet`);
     ctx.ui.navigation.navigate(resolved.key);
   };

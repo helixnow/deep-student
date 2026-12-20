@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, type SyntheticEvent, useMemo, useState, type MutableRefObject } from 'react';
+import { useId, useLayoutEffect, type SyntheticEvent, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { SKILL_DEFAULT_PRIORITY, type SkillDefinition, type SkillType, type ToolSchema } from '@/features/chat/skills/types';
@@ -60,10 +60,19 @@ export type SkillEditorPosition = {
   direction: 'forward' | 'backward' | 'none' | null;
 };
 
+// The page owns the lock across layout changes. Standalone editors use a local lock.
+export function useSkillEditorSaveState() {
+  const [isSaving, setIsSaving] = useState(false);
+  const savingRef = useRef(false);
+  return { isSaving, setIsSaving, savingRef };
+}
+
 export interface SkillEditorDraftProps {
   positionRef?: MutableRefObject<SkillEditorPosition | null>;
   draftRef?: MutableRefObject<SkillFormData | null>;
   onDirtyChange?: (dirty: boolean) => void;
+  saveState?: ReturnType<typeof useSkillEditorSaveState>;
+  deleteConfirmation?: { content: ReactNode; onCancel: () => void };
 }
 
 // Keep only the field and its selection in the page. The two layouts use
@@ -124,8 +133,9 @@ function initialFields(skill?: SkillDefinition): SkillFormData {
 export function useSkillEditorDraft(
   open: boolean,
   skill: SkillDefinition | undefined,
-  { draftRef, onDirtyChange }: SkillEditorDraftProps,
+  { draftRef, onDirtyChange, saveState }: SkillEditorDraftProps,
 ) {
+  const localSaveState = useSkillEditorSaveState();
   const original = useMemo(() => initialFields(open ? skill : undefined), [open, skill]);
   const [formData, setFormData] = useState(() => draftRef?.current ?? original);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -149,7 +159,10 @@ export function useSkillEditorDraft(
     return () => onDirtyChange(false);
   }, [isDirty, onDirtyChange]);
 
-  return { formData, setFormData, isDirty, confirmDiscard, setConfirmDiscard };
+  return {
+    formData, setFormData, isDirty, confirmDiscard, setConfirmDiscard,
+    ...(saveState ?? localSaveState),
+  };
 }
 
 export function SkillDiscardDialog({ name, onClose, onDiscard }: {

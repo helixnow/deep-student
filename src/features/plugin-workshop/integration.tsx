@@ -5,7 +5,7 @@ import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { WorkshopCreations } from './WorkshopCreations';
 import { WorkshopProposalCard } from './components/WorkshopProposalCard';
-import { workshopErrorText, workshopPhaseKey, workshopProgressText } from './WorkshopConfirmationCard';
+import { WorkshopErrorNotice, workshopErrorText, workshopPhaseKey, workshopProgressText } from './WorkshopConfirmationCard';
 import { DsButton } from '@/components/ui/DsButton';
 import { workshopCardView } from './host-adapter';
 import { useWorkshop } from './useWorkshop';
@@ -52,12 +52,21 @@ export function workshopEditPrompt(t: Translate, item: Pick<WorkshopItem, 'name'
 /** Phases that need the user (or are in progress): shown as the full card, once, in place of a row. */
 const ACTIVE_PHASES = ['proposed', 'ready', 'generating', 'editing', 'validating', 'installing', 'failed'];
 
+function WorkshopRefreshNotice({ raw, onRefresh, busy }: { raw: string; onRefresh: () => void; busy?: boolean }) {
+  const { t } = useTranslation('plugin_manager');
+  return <WorkshopErrorNotice raw={raw} name="" extra={
+    <DsButton size="sm" variant="outline" disabled={busy} onClick={onRefresh}>{t('workshop.actions.refresh')}</DsButton>
+  } />;
+}
+
 /**
  * 「工坊创作记录」 in the manager, read as one thing: the explanation first, then each work once.
  * Waiting / in-progress / failed works are full cards; uninstalled ones are rows with 恢复. Installed and turned-off
  * works are not repeated here — 「我的插件」 above already shows them as cards.
  */
-function Creations({ adapter, modify, includeInstalled = false }: { adapter: WorkshopAdapter; modify: (id: string) => void; includeInstalled?: boolean }) {
+function Creations({ adapter, modify, onReveal, includeInstalled = false }: {
+  adapter: WorkshopAdapter; modify: (id: string) => void; onReveal?: (path: string) => void; includeInstalled?: boolean;
+}) {
   const { t } = useTranslation('plugin_manager');
   const state = useWorkshop(adapter);
   const [showOld, setShowOld] = useState(false);
@@ -69,25 +78,37 @@ function Creations({ adapter, modify, includeInstalled = false }: { adapter: Wor
   const active = state.items.filter(item => (ACTIVE_PHASES.includes(item.phase)
     || includeInstalled && ['installed', 'disabled'].includes(item.phase)) && (showOld || !old(item)));
   const rows = state.items.filter(item => item.phase === 'undone');
-  const clearOld = async () => { for (const item of oldFailures) await state.act('discard', item); };
+  const busy = state.busyId !== undefined;
+  const clearOld = async () => {
+    for (const item of oldFailures) {
+      if (!await state.act('discard', item)) break;
+    }
+  };
+  // Actions on collapsed or removed works still need a visible result.
+  const listError = state.readError ?? (active.some(item => item.proposalId === state.actionError?.proposalId)
+    ? undefined : state.actionError?.raw);
   return <div className="min-w-0 space-y-3" data-testid="workshop-creations-section">
     <p className="px-1 text-xs leading-relaxed text-muted-foreground">{t(includeInstalled ? 'workshop.allCreationsDescription' : 'workshop.creationsDescription')}</p>
+    {listError && <WorkshopRefreshNotice raw={listError} onRefresh={state.retry} busy={busy} />}
     {oldFailures.length > 0 && (
       <div className="flex flex-wrap items-center gap-2 px-1 text-xs text-muted-foreground" data-testid="workshop-old-failures">
         <span>{t('workshop.oldFailures', { count: oldFailures.length })}</span>
         <DsButton size="sm" variant="ghost" data-testid="workshop-old-failures-toggle" onClick={() => setShowOld(open => !open)}>
           {t(showOld ? 'workshop.actions.hide' : 'workshop.actions.show')}
         </DsButton>
-        <DsButton size="sm" variant="ghost" disabled={state.busyId !== undefined} data-testid="workshop-old-failures-clear" onClick={() => { void clearOld(); }}>
+        <DsButton size="sm" variant="ghost" disabled={busy} data-testid="workshop-old-failures-clear" onClick={() => { void clearOld(); }}>
           {t('workshop.actions.discardAll')}
         </DsButton>
       </div>
     )}
     {active.map(item =>
-      <WorkshopProposalCard key={item.proposalId} item={item} busy={state.busyId === item.id} onAction={(action, input) => { void (input ? state.act(action, item, input) : state.act(action, item)); }}
-        onRepair={() => modify(item.id)} onRefresh={() => { void state.refresh(); }} />)}
-    {rows.length > 0 || state.loading || state.error || !active.length
-      ? <WorkshopCreations {...state} items={rows} showDescription={false} emptyHidden={active.length > 0}
+      <WorkshopProposalCard key={item.proposalId} item={item} busy={busy}
+        error={state.actionError?.proposalId === item.proposalId ? state.actionError.raw : undefined}
+        exportPath={state.exported?.proposalId === item.proposalId ? state.exported.path : undefined} onReveal={onReveal}
+        onAction={(action, input) => { void state.act(action, item, input); }}
+        onRepair={() => modify(item.id)} onRefresh={state.retry} />)}
+    {rows.length > 0 || state.loading || (!active.length && !oldFailures.length && !listError)
+      ? <WorkshopCreations items={rows} busyId={state.busyId} loading={state.loading} showDescription={false}
         emptyTextKey={includeInstalled ? 'workshop.allCreationsEmpty' : 'workshop.creationsEmpty'}
         onAction={(action, item) => { void state.act(action, item); }} onModify={item => modify(item.id)} />
       : null}
@@ -103,6 +124,8 @@ interface ProposalProps {
   sessionId?: string;
   sessions: WorkshopSessionPort;
   modify: (pluginId: string) => void;
+  onReveal?: (path: string) => void;
+  reportError: (message: string) => void;
   /** The AI wants to change a work made in another conversation: offer to move editing here. */
   bindRequired?: boolean;
 }
@@ -120,7 +143,7 @@ function BindHere({ item, sessionId, busy, onBind }: { item: WorkshopItem; sessi
   );
 }
 
-function Proposal({ adapter, id, viewRevision, sessionId, sessions, modify, bindRequired }: ProposalProps) {
+function Proposal({ adapter, id, viewRevision, sessionId, sessions, modify, bindRequired, onReveal, reportError }: ProposalProps) {
   const { t } = useTranslation('plugin_manager');
   const state = useWorkshop(adapter);
   useRefreshOnReturn(state.refresh, !state.loading);
@@ -132,34 +155,38 @@ function Proposal({ adapter, id, viewRevision, sessionId, sessions, modify, bind
   // Use layout effect so sibling ToolStatus in the chat header updates in the same commit without a stale-frame flash.
   useLayoutEffect(() => { if (item) publishWorkshopStage(stageKey(id, viewRevision), { phase: item.phase, progress: item.progress, labelKey: workshopPhaseKey(item) }); }, [id, viewRevision, item]);
   // Never trust toolOutput as current authority after reopening a conversation.
+  if (!item && state.error) return <WorkshopRefreshNotice raw={state.error} onRefresh={state.retry} />;
   if (!item) return <div role="status" className="space-y-2 text-sm text-muted-foreground">
     <p>{state.loading ? t('workshop.loading') : t('workshop.notFound')}</p>
   </div>;
+  const prefillHere = async (target: string, text: string) => {
+    if (!sessions.prefill) return;
+    try {
+      await sessions.prefill(target, text);
+      sessions.focus?.(target);
+    } catch (cause) { reportError(getErrorMessage(cause)); }
+  };
   const repairHere = () => {
     // Same conversation: focus its composer with the sentence ready to finish. Without a known session, fall back
     // to the manager path (the conversation that owns the work).
     if (!sessionId || !sessions.prefill) { modify(item.id); return; }
     const text = item.phase === 'failed' ? t('workshop.repairPrompt', { name: item.name }) : workshopEditPrompt(t, item);
-    void Promise.resolve(sessions.prefill(sessionId, text)).then(() => sessions.focus?.(sessionId));
+    void prefillHere(sessionId, text);
   };
-  const reveal = adapter.reveal;
   if (bindRequired && sessionId) {
-    const bind = () => {
-      void state.act('bind', item, { sessionId }).then(() => {
-        if (!sessions.prefill) return;
-        return Promise.resolve(sessions.prefill(sessionId, workshopEditPrompt(t, item))).then(() => sessions.focus?.(sessionId));
-      });
+    const bind = async () => {
+      if (await state.act('bind', item, { sessionId })) await prefillHere(sessionId, workshopEditPrompt(t, item));
     };
     return <div className="space-y-2.5">
       <BindHere item={item} sessionId={sessionId} busy={state.busyId === item.id} onBind={bind} />
+      {state.error && <WorkshopRefreshNotice raw={state.error} onRefresh={state.retry} busy={state.busyId === item.id} />}
     </div>;
   }
   return <WorkshopProposalCard embedded item={item} busy={state.busyId === item.id} error={state.error} exportPath={state.exportPath}
-    onReveal={reveal ? path => { void reveal(path).catch(cause => console.error('[plugin-workshop] reveal failed', cause)); } : undefined}
+    onReveal={onReveal}
     onAction={(action, input) => {
-      if (action === 'redo') setFollowLatest(true);
-      void (input ? state.act(action, item, input) : state.act(action, item));
-    }} onRepair={repairHere} onRefresh={() => { void state.refresh(); }} />;
+      void state.act(action, item, input).then(ok => { if (ok && action === 'redo') setFollowLatest(true); });
+    }} onRepair={repairHere} onRefresh={state.retry} />;
 }
 
 /** The chat tool header's stage: 「等你确认」/「正在做」/「已安装」 instead of "执行完成 700ms". */
@@ -286,7 +313,7 @@ export function createWorkshopIntegration({
     const id = proposalId(props.toolOutput);
     const sessionId = (props.store?.getState() as { sessionId?: string } | undefined)?.sessionId;
     return id ? <Proposal key={id} adapter={adapter} id={id} viewRevision={proposalRevisionOf(props.toolOutput)} sessionId={sessionId} sessions={sessions} modify={onModify}
-      bindRequired={bindRequiredOf(props.toolOutput)} /> : null;
+      bindRequired={bindRequiredOf(props.toolOutput)} onReveal={onReveal} reportError={reportError} /> : null;
   };
   const toolResult: ChatToolResultContribution = {
     placement: 'output', component: ToolResult, status: ToolStatus, match: 'qualified',
@@ -296,8 +323,8 @@ export function createWorkshopIntegration({
     workshop: { onCreate, ...(sessions.submit ? { onSubmit: (prompt: string) => enter(undefined, prompt, true) } : {}), onModify, onRollback, works, pending, hasActive,
       ...(storedData ? { storedData } : {}), ...(clearStoredData ? { clearStoredData } : {}),
       onRestorePrevious, onUninstall, onExport, describeError,
-      ...(onReveal ? { onReveal } : {}), creations: <Creations adapter={adapter} modify={onModify} />,
-      allCreations: <Creations adapter={adapter} modify={onModify} includeInstalled /> },
+      ...(onReveal ? { onReveal } : {}), creations: <Creations adapter={adapter} modify={onModify} onReveal={onReveal} />,
+      allCreations: <Creations adapter={adapter} modify={onModify} onReveal={onReveal} includeInstalled /> },
     toolResult,
   };
 }

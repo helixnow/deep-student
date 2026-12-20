@@ -33,6 +33,7 @@ export const BROWSER_TITLE_CHANGED_EVENT = 'browser:title-changed';
 export const BROWSER_CLOSED_EVENT = 'browser:closed';
 export const BROWSER_HANDOFF_UPDATED_EVENT = 'browser:handoff-updated';
 export const BROWSER_TAB_SHARE_CHANGED_EVENT = 'browser:tab-share-changed';
+export const BROWSER_TAB_OPENED_EVENT = 'browser:tab-opened';
 /** Authenticated native content input; consumed by the Workbench browser shell. */
 export const BROWSER_CONTENT_USER_INPUT_EVENT = 'browser:content-user-input';
 /** Remote CDP screencast frames streamed to WebUI/Workbench browser viewport. */
@@ -571,6 +572,12 @@ export function ensureBrowserControlModeSync(): () => void {
       subscribeHostEvent(BROWSER_SURFACE_DISCONNECTED_EVENT, applySurfaceDisconnectedPayload),
       subscribeHostEvent(BROWSER_HANDOFF_UPDATED_EVENT, applyHandoffUpdatedPayload),
       subscribeHostEvent(BROWSER_TAB_SHARE_CHANGED_EVENT, applyTabShareChangedPayload),
+      subscribeHostEvent(BROWSER_TAB_OPENED_EVENT, (payload) => {
+        if (!payload || typeof payload !== 'object') return;
+        const sessionId = payloadSessionId(payload as BrowserRuntimePayload);
+        const state = useBrowserSessionStore.getState();
+        if (sessionId && sessionId === state.sessionId) void state.refreshTabs();
+      }),
       subscribeHostEvent(BROWSER_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
       subscribeHostEvent(BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT, applyDownloadFinishedPayload),
       subscribeHostEvent(BROWSER_LOCAL_ACCESS_REQUIRED_EVENT, applyLocalAccessRequiredPayload),

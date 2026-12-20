@@ -9,9 +9,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => []) }));
 vi.mock('@/features/chat/core/session/sessionManager', () => ({ sessionManager: { getCurrentSessionId: () => null } }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
+vi.mock('@/logging/errorReporter', () => ({ reportFrontendError: vi.fn(async () => undefined) }));
 vi.mock('@/command-palette/CommandPaletteProvider', () => ({ useCommandPaletteSafe: () => null }));
 
 import { defineUiPlugin, UiKernel } from '@/ui-kernel/kernel';
+import type { LazyShellView } from '@/ui-kernel/contracts/shell';
 import { UiKernelProvider, useT } from '@/ui-kernel/react';
 import { appRegistry } from '../../../core/appRegistry';
 import { observeAgentWindow, waitForAgentCondition } from '../../../core/agentRuntime';
@@ -54,6 +56,17 @@ function makeKernel() {
     },
     i18n: { addBundle: () => () => undefined },
   });
+}
+
+function installLazyView(load: LazyShellView['load']) {
+  return kernel.install(defineUiPlugin({
+    meta: { id: PLUGIN_ID, version: '1.0.0' },
+    apply(ctx) {
+      ctx.ui.contribute('views', {
+        id: VIEW_KEY, key: VIEW_KEY, value: { id: VIEW_KEY, titleKey: 'title', load },
+      });
+    },
+  }));
 }
 
 function windowsOf(typeId: string) {
@@ -177,6 +190,107 @@ describe('plugin view apps (learning desktop)', () => {
     const observation = await manifest.observe!({ windowId: 'w1', typeId: TYPE_ID, instanceKey: null });
     expect(observation.state).toMatchObject({ status: 'failed', version: '3.0.0', controls: [], errors: ['render exploded'] });
     expect(observation.availableActions).toEqual([]);
+  });
+
+  it('allows an explicit retry after a failed lazy load, keeping the recovered component cached', async () => {
+    const load = vi.fn<LazyShellView['load']>()
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockResolvedValue({ default: RecallView });
+    await installLazyView(load);
+    const view = <PluginViewAppWindow {...windowProps} viewKey={VIEW_KEY} kernel={kernel} />;
+    const mounted = render(view);
+    await screen.findByTestId('wb-plugin-view-failed');
+    mounted.rerender(<PluginViewAppWindow {...windowProps} isActive={false} viewKey={VIEW_KEY} kernel={kernel} />);
+    expect(load).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button'));
+    await screen.findByTestId('recall-view');
+    mounted.unmount();
+    render(view);
+    await screen.findByTestId('recall-view');
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries on reopening a failed window without repeatedly charging for a cached rejection', async () => {
+    const load = vi.fn<LazyShellView['load']>()
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockResolvedValue({ default: RecallView });
+    await installLazyView(load);
+    const view = <PluginViewAppWindow {...windowProps} viewKey={VIEW_KEY} kernel={kernel} />;
+    const mounted = render(view);
+    await screen.findByTestId('wb-plugin-view-failed');
+    mounted.unmount();
+    render(view);
+    await screen.findByTestId('recall-view');
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(kernel.errors.list(PLUGIN_ID)).toHaveLength(1);
+  });
+
+  it('does not reuse a late rejection if the window closed while still loading', async () => {
+    let reject!: (reason: Error) => void;
+    const load = vi.fn<LazyShellView['load']>()
+      .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+      .mockResolvedValue({ default: RecallView });
+    await installLazyView(load);
+    const view = <PluginViewAppWindow {...windowProps} viewKey={VIEW_KEY} kernel={kernel} />;
+    const mounted = render(view);
+    await screen.findByTestId('wb-plugin-view-loading');
+    mounted.unmount();
+    await act(async () => reject(new Error('late failure')));
+    render(view);
+    await screen.findByTestId('recall-view');
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows the replacement icon after a broken icon was caught in the open launcher', async () => {
+    stopMirror = mirrorPluginViewApps(kernel);
+    let replace!: () => void;
+    await kernel.install(defineUiPlugin({
+      meta: { id: PLUGIN_ID },
+      apply(ctx) {
+        const view = { id: VIEW_KEY, titleKey: 'title', component: RecallView };
+        const revoke = ctx.ui.views.register({ ...view, icon: () => { throw new Error('icon failed'); } });
+        replace = () => {
+          revoke();
+          ctx.ui.views.register({ ...view, icon: () => <span data-testid="fixed-icon" /> });
+        };
+      },
+    }));
+    render(<AppsPanel />);
+    act(() => openAppsPanel());
+    await screen.findByTestId(`wb-apps-item-${TYPE_ID}`);
+    act(replace);
+    expect(screen.getByTestId('fixed-icon')).toBeTruthy();
+  });
+
+  it('does not certify or reuse the old page on same-version re-registration of the same component', async () => {
+    stopMirror = mirrorPluginViewApps(kernel);
+    const ctx: AgentAppContext = { windowId: 'w1', typeId: TYPE_ID, instanceKey: null };
+    let replace!: () => void;
+    await kernel.install(defineUiPlugin({
+      meta: { id: PLUGIN_ID, version: '1.0.0' },
+      apply(context) {
+        const component = () => <input aria-label="Draft" />;
+        const revoke = context.ui.views.register({ id: VIEW_KEY, titleKey: 'old', component });
+        replace = () => {
+          revoke();
+          context.ui.views.register({ id: VIEW_KEY, titleKey: 'new', component });
+        };
+      },
+    }));
+    render(<div data-wb-window="" data-window-id="w1">
+      <PluginViewAppWindow {...windowProps} viewKey={VIEW_KEY} kernel={kernel} />
+    </div>);
+    fireEvent.change(screen.getByLabelText('Draft'), { target: { value: 'previous draft' } });
+    const observe = () => appRegistry.get(TYPE_ID)!.agentManifest!.observe!(ctx);
+    let pending!: ReturnType<typeof observe>;
+    act(() => {
+      replace();
+      pending = observe();
+    });
+    expect(appRegistry.get(TYPE_ID)?.nameKey).toBe(`${PLUGIN_ID}:new`);
+    expect((await pending).state).toMatchObject({ status: 'loading', controls: [] });
+    expect(screen.getByLabelText('Draft')).toHaveValue('');
+    expect((await observe()).state).toMatchObject({ status: 'ready' });
   });
 
   it('mirrors community views into the app registry and drops them when the plugin unloads', async () => {

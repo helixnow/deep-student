@@ -141,6 +141,7 @@ export function SandboxWorkbenchSurface({
     lineno: number;
     colno: number;
   } | null>(null);
+  const [runtimeReady, setRuntimeReady] = useState(false);
   const [canvasSyncKey, setCanvasSyncKey] = useState(0);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [preResetSnapshot, setPreResetSnapshot] = useState<{
@@ -164,22 +165,11 @@ export function SandboxWorkbenchSurface({
     }
   }, [activeSession, embedded, ownerKey, restorePersistedDraft]);
 
-  const pinnedRecord = usePinnedArtifactStore((state) => {
-    if (activeSession?.artifactId && state.recordsById[activeSession.artifactId]) {
-      return state.recordsById[activeSession.artifactId];
-    }
-    const byOwner = state.activeArtifactByOwnerKey[effectiveOwnerKey];
-    if (byOwner && state.recordsById[byOwner]) {
-      return state.recordsById[byOwner];
-    }
-    if (activeSession?.sessionId) {
-      const bySession = state.activeArtifactBySessionId[activeSession.sessionId];
-      if (bySession && state.recordsById[bySession]) {
-        return state.recordsById[bySession];
-      }
-    }
-    return null;
-  });
+  // Owner and chat associations are for context injection. Only an explicit pin
+  // belongs to the displayed document and may receive edits or saves.
+  const pinnedRecord = usePinnedArtifactStore((state) =>
+    activeSession?.artifactId ? state.recordsById[activeSession.artifactId] ?? null : null,
+  );
 
   const selectArtifactVersion = usePinnedArtifactStore((state) => state.selectArtifactVersion);
   const applyPatchToArtifact = usePinnedArtifactStore((state) => state.applyPatchToArtifact);
@@ -235,13 +225,8 @@ export function SandboxWorkbenchSurface({
       runtimeError !== null);
   const effectiveKind = pinnedRecord?.kind ?? activeSession?.artifactKind;
   const useInteractiveHtmlCanvas =
-    effectiveKind === 'html' ||
-    Boolean(
-      activeSession &&
-        activeSession.language.toLowerCase().startsWith('html') &&
-        activeSession.mode === 'sandbox-run',
-    );
-  const scriptsEnabled = useInteractiveHtmlCanvas || activeSession?.mode === 'sandbox-run';
+    activeSession?.mode === 'sandbox-run' &&
+    (effectiveKind === 'html' || activeSession.language.toLowerCase().startsWith('html'));
   const effectiveWidgetId =
     pinnedRecord?.widgetId ??
     activeSession?.widgetId ??
@@ -272,11 +257,16 @@ export function SandboxWorkbenchSurface({
     );
   }, [effectiveWidgetId, effectiveContent]);
 
-  const [savingToSpace, setSavingToSpace] = useState(false);
+  // Saves to a group update its shared pin list. Independent notes and other
+  // groups should remain available when the user changes documents mid-save.
+  const groupId = pinnedRecord?.groupId ?? activeSession?.groupId;
+  const saveTarget = groupId ? `group:${groupId}` : `canvas:${activeSession?.id}`;
+  const [pendingSaves, setPendingSaves] = useState<Set<string>>(() => new Set());
+  const savingToSpace = pendingSaves.has(saveTarget);
 
   const handleSaveToSpace = useCallback(async () => {
     if (!activeSession || savingToSpace) return;
-    setSavingToSpace(true);
+    setPendingSaves((pending) => new Set(pending).add(saveTarget));
     try {
       const result = await saveArtifactToStudySpace({
         artifactId: pinnedRecord?.artifactId ?? activeSession.artifactId,
@@ -285,7 +275,7 @@ export function SandboxWorkbenchSurface({
         language: pinnedRecord?.language ?? activeSession.language,
         content: effectiveContent,
         sessionId: pinnedRecord?.sessionId ?? activeSession.sessionId,
-        groupId: pinnedRecord?.groupId ?? activeSession.groupId,
+        groupId,
       });
       try {
         showGlobalNotification(
@@ -303,15 +293,21 @@ export function SandboxWorkbenchSurface({
         // ignore notification errors in headless environments
       }
     } finally {
-      setSavingToSpace(false);
+      setPendingSaves((pending) => {
+        const remaining = new Set(pending);
+        remaining.delete(saveTarget);
+        return remaining;
+      });
     }
   }, [
     activeSession,
     effectiveContent,
     effectiveKind,
     effectiveTitle,
+    groupId,
     pinnedRecord,
     saveArtifactToStudySpace,
+    saveTarget,
     savingToSpace,
     t,
   ]);
@@ -378,9 +374,12 @@ export function SandboxWorkbenchSurface({
     [isEnglish],
   );
 
-  useEffect(() => {
+  const previewVisible = embedded || isOpen;
+  const mobileLayout = !inChat && isSmallScreen;
+  useLayoutEffect(() => {
+    setRuntimeReady(false);
     setRuntimeError(null);
-  }, [activeSession?.id, activeVersion]);
+  }, [activeSession?.id, activeVersion, canvasSyncKey, useInteractiveHtmlCanvas, previewVisible, mobileLayout]);
 
   // The host can unmount a collapsed canvas. Remember only this window's
   // current document and restore it only at the same revision and preview size.
@@ -434,19 +433,22 @@ export function SandboxWorkbenchSurface({
         listener: (rawEvent) => {
           const event = rawEvent as MessageEvent;
           const payload = event.data as
-            | { source?: unknown; type?: unknown; message?: unknown; lineno?: unknown; colno?: unknown }
+            | { source?: unknown; type?: unknown; canvasId?: unknown; message?: unknown; lineno?: unknown; colno?: unknown }
             | null
             | undefined;
-          if (!payload || payload.source !== 'ds-sandbox-runtime' || payload.type !== 'runtime-error') {
-            return;
-          }
+          const isReady = payload?.type === 'ds-canvas-ready';
+          const isError = payload?.source === 'ds-sandbox-runtime' && payload.type === 'runtime-error';
+          if (!isReady && !isError) return;
           const frame = canvasRef.current?.querySelector('iframe.interactive-html-canvas-frame');
           if (
-            frame instanceof HTMLIFrameElement &&
-            frame.contentWindow &&
-            event.source &&
+            !(frame instanceof HTMLIFrameElement) ||
+            !frame.contentWindow ||
             event.source !== frame.contentWindow
-          ) {
+          ) return;
+          if (isReady) {
+            const canvasId = frame.closest('[data-canvas-id]')?.getAttribute('data-canvas-id');
+            if (payload.canvasId !== undefined && payload.canvasId !== canvasId) return;
+            setRuntimeReady(true);
             return;
           }
           const rawLineno =
@@ -456,7 +458,7 @@ export function SandboxWorkbenchSurface({
           const adjustedLineno = adjustSandboxRuntimeErrorLine(
             rawLineno,
             effectiveContentRef.current,
-            frame instanceof HTMLIFrameElement ? frame.getAttribute('srcdoc') : null,
+            frame.getAttribute('srcdoc'),
           );
           setRuntimeError({
             message: typeof payload.message === 'string' && payload.message.trim()
@@ -515,7 +517,7 @@ export function SandboxWorkbenchSurface({
 
   const subtitle = activeSession
     ? `${activeSession.language.toUpperCase()} · ${
-        effectiveKind || useInteractiveHtmlCanvas ? t('sandbox.pinnedCanvas') : t('sandbox.safePreview')
+        pinnedRecord || useInteractiveHtmlCanvas ? t('sandbox.pinnedCanvas') : t('sandbox.safePreview')
       }`
     : t('sandbox.emptyHint');
 
@@ -750,7 +752,7 @@ export function SandboxWorkbenchSurface({
             data-testid="sandbox-inspector-security-notice"
             className="border-t border-border/50 pt-3 text-xs leading-5 text-muted-foreground"
           >
-            {scriptsEnabled
+            {useInteractiveHtmlCanvas
               ? isEnglish
                 ? 'Script execution enabled (allow-scripts · no same-origin permission).'
                 : '脚本执行已启用（allow-scripts · 无同源权限）。'
@@ -806,16 +808,20 @@ export function SandboxWorkbenchSurface({
               'rounded-full border px-2 py-0.5 text-xs font-medium tabular-nums',
               runtimeError
                 ? 'border-destructive/45 bg-destructive/10 text-destructive'
-                : 'border-[hsl(var(--success)/0.35)] bg-[hsl(var(--success)/0.1)] text-foreground',
+                : runtimeReady
+                  ? 'border-[hsl(var(--success)/0.35)] bg-[hsl(var(--success)/0.1)] text-foreground'
+                  : 'border-border/35 bg-muted/20 text-muted-foreground',
             )}
           >
             {runtimeError
               ? isEnglish
                 ? 'Script error'
                 : '脚本错误'
-              : isEnglish
-                ? `Running · v${activeVersion}`
-                : `已运行 · v${activeVersion}`}
+              : !runtimeReady
+                ? `${isEnglish ? 'Loading' : '加载中'} · v${activeVersion}`
+                : isEnglish
+                  ? `Running · v${activeVersion}`
+                  : `已运行 · v${activeVersion}`}
           </span>
         )}
         {hasSyncedWidgetState && (
@@ -843,7 +849,7 @@ export function SandboxWorkbenchSurface({
                   data-testid={`sandbox-version-pill-v${rev.version}`}
                   aria-pressed={isCurrent}
                   onClick={() => {
-                    setRuntimeError(null);
+                    if (isCurrent) return;
                     if (pinnedRecord) {
                       selectArtifactVersion(pinnedRecord.artifactId, rev.version);
                     } else {
@@ -1127,7 +1133,9 @@ export function SandboxWorkbenchSurface({
           )}
         >
           <span
-            data-testid={runtimeError ? 'sandbox-runtime-error-message' : 'sandbox-runtime-ok-message'}
+            data-testid={runtimeError
+              ? 'sandbox-runtime-error-message'
+              : runtimeReady ? 'sandbox-runtime-ok-message' : 'sandbox-runtime-loading-message'}
             className="min-w-0 truncate font-mono"
           >
             {runtimeError
@@ -1138,9 +1146,11 @@ export function SandboxWorkbenchSurface({
                       : `（第 ${runtimeError.lineno} 行${runtimeError.colno > 0 ? `:${runtimeError.colno}` : ''}）`
                     : ''
                 }: ${runtimeError.message}`
-              : (isEnglish
+              : !runtimeReady
+                ? (isEnglish ? 'Loading preview…' : '正在加载预览…')
+                : isEnglish
                   ? `Sandbox runtime · v${activeVersion} · Ready`
-                  : `运行控制台 · v${activeVersion} · 运行正常`)}
+                  : `运行控制台 · v${activeVersion} · 运行正常`}
           </span>
           {runtimeError && (
             <DsButton
@@ -1195,7 +1205,7 @@ export function SandboxWorkbenchSurface({
                 if (pinnedRecord) {
                   applyPatchToArtifact(pinnedRecord.artifactId, { content: cleanHtml });
                 } else {
-                  commitSessionRevision(cleanHtml, ownerKey);
+                  commitSessionRevision(cleanHtml, effectiveOwnerKey);
                 }
                 if (cleanHtml !== nextHtml) {
                   setCanvasSyncKey((v) => v + 1);

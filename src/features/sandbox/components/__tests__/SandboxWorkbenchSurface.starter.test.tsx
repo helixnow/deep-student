@@ -33,6 +33,15 @@ import {
 } from '../../store/useSandboxWorkbenchStore';
 import { SandboxWorkbenchSurface } from '../SandboxWorkbenchSurface';
 
+// jsdom mounts srcdoc frames but does not run their ready bridge.
+function reportPreviewReady() {
+  const frame = document.querySelector<HTMLIFrameElement>('iframe.interactive-html-canvas-frame')!;
+  fireEvent(window, new MessageEvent('message', {
+    source: frame.contentWindow,
+    data: { type: 'ds-canvas-ready', canvasId: frame.closest('[data-canvas-id]')?.getAttribute('data-canvas-id') },
+  }));
+}
+
 describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgrade (S3-08)', () => {
   beforeEach(() => {
     cleanup();
@@ -102,12 +111,14 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
     render(<SandboxWorkbenchSurface />);
     fireEvent.click(screen.getByTestId('sandbox-create-starter-button'));
 
+    reportPreviewReady();
     expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v1');
 
     // Simulate runtime-error message posted from sandboxed iframe
     fireEvent(
       window,
       new MessageEvent('message', {
+        source: document.querySelector('iframe')!.contentWindow,
         data: {
           source: 'ds-sandbox-runtime',
           type: 'runtime-error',
@@ -130,6 +141,7 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
     fireEvent.change(editor, { target: { value: '<div>Updated v2 HTML</div>' } });
     fireEvent.click(screen.getByTestId('canvas-run-source-button'));
 
+    reportPreviewReady();
     expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v2');
     expect(screen.getByTestId('sandbox-version-pill-v2')).toHaveAttribute('aria-pressed', 'true');
     expect(screen.queryByTestId('sandbox-runtime-error-message')).toBeNull();
@@ -161,6 +173,7 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
     });
 
     render(<SandboxWorkbenchSurface />);
+    reportPreviewReady();
     expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v2');
     const restoredFrame = document.querySelector('iframe');
     const restoredSrcDoc = restoredFrame?.getAttribute('srcdoc') ?? '';
@@ -178,15 +191,18 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
     expect(screen.getByTestId('sandbox-reset-confirm-bar')).toBeInTheDocument();
     expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v2');
     fireEvent.click(screen.getByTestId('sandbox-reset-confirm-button'));
+    reportPreviewReady();
     expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v1');
 
     // Undo reset brings v2 back
     fireEvent.click(screen.getByTestId('sandbox-undo-reset-button'));
+    reportPreviewReady();
     expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v2');
 
     // Confirm reset again before closing session to test persisted v1 restore
     fireEvent.click(screen.getByTestId('sandbox-reset-button'));
     fireEvent.click(screen.getByTestId('sandbox-reset-confirm-button'));
+    reportPreviewReady();
     expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v1');
 
     // Close session -> empty state offers "恢复上次草稿"
@@ -195,6 +211,7 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
     });
     expect(screen.getByTestId('sandbox-restore-draft-button')).toHaveTextContent('恢复上次草稿');
     fireEvent.click(screen.getByTestId('sandbox-restore-draft-button'));
+    reportPreviewReady();
     expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v1');
   });
 
@@ -255,9 +272,9 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
     });
     fireEvent.click(screen.getByTestId('canvas-apply-patch'));
 
-    await waitFor(() => {
-      expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v2');
-    });
+    await waitFor(() => expect(screen.getByTestId('sandbox-version-pill-v2')).toHaveAttribute('aria-pressed', 'true'));
+    reportPreviewReady();
+    expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v2');
     expect(
       document.querySelector('iframe.interactive-html-canvas-frame')?.getAttribute('srcdoc'),
     ).toContain("ctx.strokeStyle = '#10b981';");
@@ -269,9 +286,9 @@ describe('Sandbox starter HTML canvas, path normalization, and sandbox-run upgra
     });
     fireEvent.click(screen.getByTestId('canvas-apply-patch'));
 
-    await waitFor(() => {
-      expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v3');
-    });
+    await waitFor(() => expect(screen.getByTestId('sandbox-version-pill-v3')).toHaveAttribute('aria-pressed', 'true'));
+    reportPreviewReady();
+    expect(screen.getByTestId('sandbox-runtime-status-badge')).toHaveTextContent('已运行 · v3');
     expect(
       document.querySelector('iframe.interactive-html-canvas-frame')?.getAttribute('srcdoc'),
     ).toContain('#ef4444');

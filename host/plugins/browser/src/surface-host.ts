@@ -39,6 +39,7 @@ export type ExtendedSurfaceEventCallbacks = SurfaceEventCallbacks & {
   }): void;
   tabOpened?(payload: {
     tabId: string;
+    active?: boolean;
     url: string;
     title?: string | null;
     openerTabId?: string | null;
@@ -633,10 +634,11 @@ export class ShellBrowserSurface implements BrowserSurfaceHost {
           title: typeof title === 'string' ? title : null,
         });
       });
-      fromContent(TAB_OPENED_EVENT, ({ tabId, url, title, openerTabId }) => {
+      fromContent(TAB_OPENED_EVENT, ({ tabId, url, title, openerTabId, active }) => {
         if (typeof tabId !== 'string' || typeof url !== 'string') return;
         this.subscriber?.tabOpened?.({
           tabId,
+          active: active === true,
           url,
           title: typeof title === 'string' ? title : null,
           openerTabId: typeof openerTabId === 'string' ? openerTabId : null,

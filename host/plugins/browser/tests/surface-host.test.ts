@@ -3,7 +3,7 @@ import { ShellError, type ShellBridge, type WindowRef } from '../../../kernel/ap
 import { createTestHost } from '../../../kernel/testing.ts';
 import {
   DOWNLOAD_STARTED_EVENT, NAVIGATION_BLOCKED_EVENT, PAGE_FINISHED_EVENT,
-  ShellBrowserSurface, TITLE_CHANGED_EVENT,
+  ShellBrowserSurface, TITLE_CHANGED_EVENT, TAB_OPENED_EVENT,
 } from '../src/surface-host.ts';
 
 function shell(answer: (op: string, args: unknown) => unknown) {
@@ -65,6 +65,24 @@ describe('ShellBrowserSurface agent network guard plumbing', () => {
     unsubscribe();
     deliver({ url: 'http://late/', reason: 'after unsubscribe' }, content);
     expect(blocked).toEqual([['http://internal.test/', 'DNS resolved to private/internal address 10.0.0.5']]);
+  });
+
+  it('preserves native popup foreground status for the history switch', () => {
+    const listeners = new Map<string, (payload: unknown, source: WindowRef) => void>();
+    const { bridge } = shell(() => null);
+    const surface = new ShellBrowserSurface(bridge, 'darwin', {
+      listen: (event, handler) => { listeners.set(event, handler); },
+    });
+    const seen: unknown[] = [];
+    surface.subscribe({
+      pageFinished: () => undefined,
+      titleChanged: () => undefined,
+      navigationBlocked: () => undefined,
+      tabOpened: (tab) => { seen.push(tab); },
+    });
+    const tab = { tabId: 'popup', url: 'https://popup.example/', active: true };
+    listeners.get(TAB_OPENED_EVENT)!(tab, { window: 'main', webview: 'browser-content', native: true });
+    expect(seen).toMatchObject([tab]);
   });
 
   it('delivers page-finished and title changes from browser-content (Rust on_page_finished / on_document_title_changed)', () => {

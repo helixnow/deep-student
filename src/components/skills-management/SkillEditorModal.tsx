@@ -132,6 +132,8 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
   draftRef,
   positionRef,
   onDirtyChange,
+  saveState,
+  deleteConfirmation,
 }) => {
   const { t } = useTranslation(['skills', 'common']);
   const isEdit = Boolean(skill);
@@ -139,12 +141,11 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
   const dialogMaxHeight = 'min(90vh, 800px)';
 
   // 表单状态
-  const { formData, setFormData, isDirty, confirmDiscard, setConfirmDiscard } =
-    useSkillEditorDraft(open, skill, { draftRef, onDirtyChange });
+  const {
+    formData, setFormData, isDirty, confirmDiscard, setConfirmDiscard, isSaving, setIsSaving, savingRef,
+  } = useSkillEditorDraft(open, skill, { draftRef, onDirtyChange, saveState });
   const { fieldId, fieldEvents } = useSkillEditorPosition(open, positionRef);
   const [errors, setErrors] = useState<ValidationErrors>({});
-  const [isSaving, setIsSaving] = useState(false);
-  const savingRef = useRef(false);
   const [activeTab, setActiveTab] = useState<string>(() =>
     positionRef?.current?.field === 'content' ? 'content' : 'basic');
 
@@ -182,12 +183,13 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
     field: K,
     value: SkillFormData[K]
   ) => {
+    if (savingRef.current || deleteConfirmation) return;
     setFormData((prev) => ({ ...prev, [field]: value }));
     // 清除该字段的错误
     if (errors[field as keyof ValidationErrors]) {
       setErrors((prev) => ({ ...prev, [field]: undefined }));
     }
-  }, [errors]);
+  }, [errors, savingRef, deleteConfirmation, setFormData]);
 
   // 判断是否为内置技能
   const isBuiltinSkill = skill?.isBuiltin === true;
@@ -195,7 +197,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
   // 处理保存
   const handleSubmit = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
-    if (savingRef.current || isSaving) return;
+    if (savingRef.current || isSaving || deleteConfirmation) return;
 
     // 验证（内置技能放宽 name 格式验证）
     const validationErrors = validateForm(formData, isEdit, isBuiltinSkill, t as any);
@@ -242,17 +244,21 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
       savingRef.current = false;
       setIsSaving(false);
     }
-  }, [formData, isEdit, isBuiltinSkill, isSaving, onSave, onOpenChange, t]);
+  }, [formData, isEdit, isBuiltinSkill, isSaving, savingRef, setIsSaving, deleteConfirmation, onSave, onOpenChange, t]);
 
   // 处理取消
   const handleCancel = useCallback(() => {
     if (savingRef.current || isSaving) return;
+    if (deleteConfirmation) {
+      deleteConfirmation.onCancel();
+      return;
+    }
     if (isDirty) {
       setConfirmDiscard(true);
       return;
     }
     onOpenChange(false);
-  }, [isDirty, isSaving, onOpenChange, setConfirmDiscard]);
+  }, [isDirty, isSaving, savingRef, deleteConfirmation, onOpenChange, setConfirmDiscard]);
 
   // 保持最新的取消逻辑，供返回键 / 页面顶栏返回箭头调用（注册保持稳定）
   const handleCancelRef = useRef(handleCancel);
@@ -311,8 +317,11 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
   const formContent = (
     <form
       {...fieldEvents}
+      ref={(node) => { node?.toggleAttribute('inert', isSaving); }}
+      aria-busy={isSaving}
       onSubmit={handleSubmit}
       className={cn(
+        deleteConfirmation && '!hidden',
         'flex h-full flex-col min-h-0 overflow-hidden bg-gradient-to-b from-background via-background to-background/98',
         embeddedMode && 'h-full'
       )}
@@ -706,6 +715,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
   if (embeddedMode) {
     return (
       <div ref={embeddedRootRef} className="h-full flex flex-col bg-background">
+        {deleteConfirmation?.content}
         {formContent}
         {discardDialog}
       </div>
@@ -722,6 +732,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
       maxWidth="max-w-[640px]"
       className="p-0 overflow-hidden"
     >
+      {deleteConfirmation?.content}
       {formContent}
       {discardDialog}
     </DsDialog>

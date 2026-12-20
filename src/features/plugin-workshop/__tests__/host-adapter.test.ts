@@ -53,6 +53,25 @@ describe('P3 wire adapter contract (transport double, not Host E2E)', () => {
     await expect(adapter.act('restore', item)).rejects.toThrow('WORKSHOP_CONFLICT');
     expect(remote.restore).toHaveBeenCalledTimes(1);
   });
+  it('opens the running release after a failed modification without writing the enabled state again', async () => {
+    const { remote, manager } = fixture();
+    const failed: WorkshopCard = { ...card, state: 'failed', installation: { state: 'installed', version: '1.0.0' } };
+    vi.mocked(remote.status).mockResolvedValue(failed);
+    manager.list.mockResolvedValue({ plugins: [{ id: card.pluginId, enabled: true }] });
+    const open = vi.fn();
+    const adapter = new HostWorkshopAdapter(remote, manager, open);
+    await adapter.act('try', workshopItem(failed, true));
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(manager.setEnabled).not.toHaveBeenCalled();
+  });
+
+  it('keeps the exported file path even when workshop status reads are unavailable', async () => {
+    const { remote, adapter } = fixture();
+    vi.mocked(remote.status).mockRejectedValue(new Error('offline'));
+    const installed = workshopItem({ ...card, state: 'installed', version: '1.0.0' });
+    await expect(adapter.act('export', installed)).resolves.toMatchObject({ exportPath: '/managed/one.dstuplugin' });
+  });
+
   it('reads stopped intent from manager and exposes the exported managed file', async () => {
     const { adapter, remote, manager } = fixture();
     vi.mocked(remote.list).mockResolvedValue([{ ...card, state: 'installed' }]);

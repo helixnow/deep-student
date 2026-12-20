@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiMocks = vi.hoisted(() => ({
+  getState: vi.fn(),
+  navigate: vi.fn(),
+  newTab: vi.fn(),
   switchTab: vi.fn(),
   closeTab: vi.fn(),
   listTabs: vi.fn(),
@@ -11,10 +14,7 @@ vi.mock('../browserApi', async () => {
   const actual = await vi.importActual<typeof import('../browserApi')>('../browserApi');
   return {
     ...actual,
-    switchTab: apiMocks.switchTab,
-    closeTab: apiMocks.closeTab,
-    listTabs: apiMocks.listTabs,
-    promoteToInteractive: apiMocks.promoteToInteractive,
+    ...apiMocks,
   };
 });
 
@@ -22,7 +22,8 @@ import { INITIAL_BROWSER_SESSION_STATE, useBrowserSessionStore } from '../sessio
 
 describe('useBrowserSessionStore tab sync & headless promotion', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    useBrowserSessionStore.getState().reset();
     useBrowserSessionStore.setState({
       ...INITIAL_BROWSER_SESSION_STATE,
       sessionId: 'bs_1',
@@ -34,6 +35,104 @@ describe('useBrowserSessionStore tab sync & headless promotion', () => {
         { tabId: 't2', url: 'about:blank', title: '', active: false },
       ],
       activeTabId: 't1',
+    });
+  });
+
+  it('restores the selected history without replacing an address typed while fetching it', async () => {
+    const state = useBrowserSessionStore.getState();
+    const activeTab = { ...state.tabs[1]!, url: 'https://b.example/', active: true };
+    const history = [{ url: activeTab.url }, { url: 'https://b.example/next' }];
+    apiMocks.switchTab.mockResolvedValueOnce(activeTab);
+    apiMocks.listTabs.mockResolvedValueOnce([activeTab]);
+    apiMocks.getState.mockImplementationOnce(async () => {
+      state.setAddressDraft('new search');
+      return {
+        ...state, currentUrl: activeTab.url, activeTabId: activeTab.tabId,
+        history, historyIndex: 0, canGoForward: true,
+      };
+    });
+    await state.switchTab('t2');
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      currentUrl: activeTab.url, addressDraft: 'new search', history, historyIndex: 0, canGoForward: true,
+    });
+  });
+
+  it('ignores a delayed list response after switching tabs', async () => {
+    const state = useBrowserSessionStore.getState();
+    const switched = state.tabs.map((tab) => ({ ...tab, active: tab.tabId === 't2' }));
+    let resolveList!: (tabs: typeof state.tabs) => void;
+    apiMocks.listTabs.mockImplementationOnce(() => new Promise((resolve) => { resolveList = resolve; }))
+      .mockResolvedValueOnce(switched);
+    const staleList = state.refreshTabs();
+    apiMocks.switchTab.mockResolvedValueOnce(switched[1]);
+    await state.switchTab('t2');
+    resolveList(state.tabs);
+    await staleList;
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      activeTabId: 't2', currentUrl: 'about:blank', tabs: switched,
+    });
+  });
+
+  it('does not let a late switch reply replace a newer selection', async () => {
+    const state = useBrowserSessionStore.getState();
+    let resolveSwitch!: (tab: typeof state.tabs[number]) => void;
+    apiMocks.switchTab.mockImplementationOnce(() => new Promise((resolve) => { resolveSwitch = resolve; }))
+      .mockResolvedValueOnce(state.tabs[0]);
+    apiMocks.listTabs.mockResolvedValue(state.tabs);
+    const staleSwitch = state.switchTab('t2');
+    await state.switchTab('t1');
+    resolveSwitch({ ...state.tabs[1]!, active: true });
+    await staleSwitch;
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      activeTabId: 't1', currentUrl: state.currentUrl, title: state.title,
+    });
+  });
+
+  it('preserves the address being edited when closing a background tab', async () => {
+    const state = useBrowserSessionStore.getState();
+    state.setAddressDraft('unfinished search');
+    apiMocks.closeTab.mockResolvedValueOnce({ closed: true, remainingCount: 1, activeTab: state.tabs[0] });
+    apiMocks.listTabs.mockResolvedValueOnce([state.tabs[0]]);
+    await state.closeTab('t2');
+    expect(useBrowserSessionStore.getState().addressDraft).toBe('unfinished search');
+  });
+
+  it('uses the next active tab from close even if list refresh fails', async () => {
+    const state = useBrowserSessionStore.getState();
+    const activeTab = { ...state.tabs[1]!, active: true };
+    apiMocks.closeTab.mockResolvedValueOnce({ closed: true, remainingCount: 1, activeTab });
+    apiMocks.listTabs.mockRejectedValueOnce(new Error('list unavailable'));
+    await state.closeTab('t1');
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      activeTabId: 't2', currentUrl: 'about:blank', tabs: [activeTab],
+    });
+  });
+
+  it.each(['create', 'switch', 'close'])('isolates %s from pending navigation and stale page state', async (action) => {
+    const state = useBrowserSessionStore.getState();
+    const activeTab = { ...state.tabs[1]!, active: true };
+    useBrowserSessionStore.setState({
+      canGoBack: true, historyIndex: 1, cachedSurfaceSnapshotUrl: 'data:image/png;base64,old',
+    });
+    let resolveNav!: (snapshot: typeof state) => void;
+    apiMocks.navigate.mockImplementationOnce(() => new Promise((resolve) => { resolveNav = resolve; }));
+    const navigation = state.navigate('https://old.example/', { forceUserControl: false });
+    apiMocks.listTabs.mockResolvedValueOnce([activeTab]);
+    if (action === 'create') {
+      apiMocks.newTab.mockResolvedValueOnce(activeTab);
+      await state.createTab();
+    } else if (action === 'switch') {
+      apiMocks.switchTab.mockResolvedValueOnce(activeTab);
+      await state.switchTab('t2');
+    } else {
+      apiMocks.closeTab.mockResolvedValueOnce({ closed: true, remainingCount: 1, activeTab });
+      await state.closeTab('t1');
+    }
+    resolveNav({ ...state, currentUrl: 'https://old.example/', canGoBack: true });
+    await navigation;
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      activeTabId: 't2', currentUrl: 'about:blank', canGoBack: false, addressDraft: '',
+      cachedSurfaceSnapshotUrl: null, loading: false,
     });
   });
 

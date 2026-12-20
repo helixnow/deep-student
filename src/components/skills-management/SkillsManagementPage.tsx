@@ -63,6 +63,7 @@ import {
   subscribeToSkillRegistry,
   reloadSkills,
   createSkill,
+  readSkillFile,
   updateSkill,
   deleteSkill,
   serializeSkillToMarkdown,
@@ -98,7 +99,7 @@ import {
 // 子组件
 import { SkillsList } from './SkillsList';
 import { SkillDetailPreview } from './SkillDetailPreview';
-import type { SkillEditorPosition } from './skillEditorDraft';
+import { useSkillEditorSaveState, type SkillEditorPosition } from './skillEditorDraft';
 import { SkillEditorModal, type SkillFormData } from './SkillEditorModal';
 import { SkillFullscreenEditor } from './SkillFullscreenEditor';
 import { SkillTapBrowser } from './SkillTapBrowser';
@@ -131,6 +132,11 @@ const GLOBAL_SKILLS_PATH = '~/.deep-student/skills';
 /** 声明式插件（.dspack）提供的技能仅可只读查看，不可本地编辑或删除 */
 function isPluginProvidedSkill(skill: SkillDefinition | null | undefined): boolean {
   return Boolean(skill?.sourcePath?.startsWith('plugin://'));
+}
+
+// Windows 的目录枚举结果可能与加载器拼接的 "/SKILL.md" 混用分隔符。
+function sameSkillFile(a: string, b: string): boolean {
+  return a.replaceAll('\\', '/') === b.replaceAll('\\', '/');
 }
 
 // 纯 ".md" 会让 wry Android 选择器在不认识 md 的系统上崩溃（validTypes 为空）；
@@ -288,12 +294,16 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
 
   // 编辑器状态
   const [editorOpen, setEditorOpen] = useState(false);
+  const saveState = useSkillEditorSaveState();
+  const { savingRef } = saveState;
+  const pendingCreation = useRef<{ id: string; path: string; content: string } | null>(null);
   const draftRef = useRef<SkillFormData | null>(null);
   const positionRef = useRef<SkillEditorPosition | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   // A window resize changes the presentation, never the current editing session.
   const screenPosition = editorOpen ? 'right' : listPosition;
   const closeEditor = useCallback(() => {
+    pendingCreation.current = null;
     draftRef.current = null;
     positionRef.current = null;
     setEditorOpen(false);
@@ -302,8 +312,7 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
   const [editingSkill, setEditingSkill] = useState<SkillDefinition | null>(null);
   const [editorLocation, setEditorLocation] = useState<SkillLocation>('global');
 
-  // 删除确认状态（列表顶部行内确认横幅，非模态）
-  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  // 删除确认状态（列表或编辑器中的行内确认横幅）
   const [skillToDelete, setSkillToDelete] = useState<SkillDefinition | null>(null);
   const [inlineDeleting, setInlineDeleting] = useState(false);
 
@@ -514,7 +523,9 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
 
   // 打开创建编辑器
   const handleCreate = useCallback(() => {
-    if (draftRef.current) return;
+    if (draftRef.current || savingRef.current || inlineDeleting) return;
+    pendingCreation.current = null;
+    setSkillToDelete(null);
     opener.current = document.activeElement as HTMLElement | null;
     setPreviewSkillId(null);
     setEditingSkill(null);
@@ -522,17 +533,20 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
     setSelectedSkillId(null);
     setEditOriginRect(null); // 创建时没有原始位置
     setEditorOpen(true);
-  }, []);
+  }, [inlineDeleting, savingRef]);
 
   // 打开编辑器
   const handleEdit = useCallback((skill: SkillDefinition, cardRect?: DOMRect) => {
     // A workbench command can target another skill while the editor is open.
     // Keep the draft bound to its original skill until it is saved or discarded.
-    if (draftRef.current) return editingSkill?.id === skill.id;
+    if (inlineDeleting || (editorOpen && skillToDelete)) return false;
+    if (draftRef.current || savingRef.current) return editingSkill?.id === skill.id;
     if (isPluginProvidedSkill(skill)) {
       showGlobalNotification('info', t('skills:management.plugin_readonly'));
       return false;
     }
+    pendingCreation.current = null;
+    setSkillToDelete(null);
     opener.current = document.activeElement as HTMLElement | null;
     setPreviewSkillId(null);
     setEditingSkill(skill);
@@ -553,31 +567,18 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
     
     setEditorOpen(true);
     return true;
-  }, [editingSkill, isSmallScreen, t]);
+  }, [editorOpen, editingSkill, inlineDeleting, skillToDelete, savingRef, isSmallScreen, t]);
 
   // 打开删除确认
   const handleDelete = useCallback((skill: SkillDefinition) => {
+    if (inlineDeleting || savingRef.current) return;
     if (isPluginProvidedSkill(skill)) {
       showGlobalNotification('error', t('skills:management.plugin_readonly'));
       return;
     }
     setPreviewSkillId((current) => (current === skill.id ? null : current));
     setSkillToDelete(skill);
-    setDeleteConfirmOpen(true);
-  }, [t]);
-
-  // 从技能编辑器内请求删除：先收回全区/嵌入编辑器，再在列表顶部展示行内删除确认横幅
-  const handleDeleteFromEditor = useCallback((skill: SkillDefinition) => {
-    closeEditor();
-    handleDelete(skill);
-  }, [closeEditor, handleDelete]);
-
-  // 选择技能
-  const handleSelectSkill = useCallback((skillId: string | null) => {
-    if (skillId) {
-      setSelectedSkillId(skillId);
-    }
-  }, []);
+  }, [inlineDeleting, savingRef, t]);
 
   // 切换默认启用状态
   const handleToggleDefault = useCallback((skill: SkillDefinition) => {
@@ -591,6 +592,16 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
 
     if (isEdit && editingSkill && isPluginProvidedSkill(editingSkill)) {
       throw new Error(t('skills:management.plugin_readonly'));
+    }
+
+    const registered = skillRegistry.get(data.id);
+    const pending = pendingCreation.current;
+    if (!editingSkill && registered && pending?.id !== data.id) {
+      throw new Error(t('skills:management.save_id_taken', { id: data.id }));
+    }
+    const originalPath = editingSkill?.sourcePath ?? pending?.path;
+    if (registered && originalPath && !sameSkillFile(registered.sourcePath, originalPath)) {
+      throw new Error(t('skills:management.save_verify_conflict', { id: data.id }));
     }
 
     if (isEdit && editingSkill && isBuiltinSkill) {
@@ -620,6 +631,7 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
     }
 
     let savedSkillId: string;
+    let savedPath: string;
     if (isEdit && editingSkill) {
       // 用户技能：更新文件系统
       const content = serializeSkillToMarkdown(
@@ -644,6 +656,7 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
       const skillFilePath = editingSkill.sourcePath;
       await updateSkill({ path: skillFilePath, content });
       savedSkillId = editingSkill.id;
+      savedPath = skillFilePath;
     } else {
       // 创建新技能（只能创建用户技能）
       const content = serializeSkillToMarkdown(
@@ -662,11 +675,27 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
         },
         data.content
       );
-      await createSkill({
-        basePath: GLOBAL_SKILLS_PATH,
-        skillId: data.id,
-        content,
-      });
+      // 文件可能已经创建，只有后面的重载/验证失败。重试时不要再次创建目录，
+      // 也不能把其他来源的同名技能或外部已改写的文件当作当前草稿覆盖。
+      if (pending?.id === data.id) {
+        const existing = await readSkillFile(pending.path);
+        if (!sameSkillFile(existing.path, pending.path) || existing.content !== pending.content) {
+          throw new Error(t('skills:management.save_verify_conflict', { id: data.id }));
+        }
+        savedPath = pending.path;
+        if (content !== pending.content) {
+          await updateSkill({ path: savedPath, content });
+          pendingCreation.current = { ...pending, content };
+        }
+      } else {
+        const created = await createSkill({
+          basePath: GLOBAL_SKILLS_PATH,
+          skillId: data.id,
+          content,
+        });
+        savedPath = created.path;
+        pendingCreation.current = { id: data.id, path: savedPath, content };
+      }
       savedSkillId = data.id;
     }
 
@@ -677,6 +706,9 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
     if (!loadedSkill) {
       throw new Error(t('skills:management.save_verify_missing', { id: savedSkillId }));
     }
+    if (!sameSkillFile(loadedSkill.sourcePath, savedPath)) {
+      throw new Error(t('skills:management.save_verify_conflict', { id: savedSkillId }));
+    }
 
     // 使本地用户自建/保存的自定义技能「保存即生效」（同时处于启用 + 已信任状态）
     setSkillDisabled(savedSkillId, false);
@@ -684,6 +716,8 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
       await setSkillTrustOverride(savedSkillId, 'trusted', loadedSkill);
     } catch (trustError) {
       console.warn('[SkillsManagement] Auto-trust after local save failed:', trustError);
+      showGlobalNotification('warning', t('skills:management.saved_trust_failed'));
+      return;
     }
 
     showGlobalNotification(
@@ -730,8 +764,8 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
   }, [skillToReset, t]);
 
   // 确认删除
-  const handleConfirmDelete = useCallback(async () => {
-    if (!skillToDelete) return;
+  const handleInlineConfirmDelete = useCallback(async () => {
+    if (!skillToDelete || inlineDeleting) return;
 
     // ★ 防御性检查：内置技能与插件声明式技能不可删除
     if (skillToDelete.isBuiltin) {
@@ -756,16 +790,33 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
       skillToDelete.packageRoot && !skillToDelete.packageRoot.startsWith('builtin://')
         ? skillToDelete.packageRoot
         : skillToDelete.sourcePath.replace(/[\\/]SKILL\.md$/i, '');
-    await deleteSkill(dirPath);
+    setInlineDeleting(true);
+    try {
+      await deleteSkill(dirPath);
+    } catch (error) {
+      console.error('[SkillsManagement] 删除失败:', error);
+      showGlobalNotification('error', t('skills:management.delete_failed'), String(error));
+      return;
+    } finally {
+      setInlineDeleting(false);
+    }
 
-    showGlobalNotification(
-      'success',
-      t('skills:management.delete_success')
-    );
-
-    // 刷新列表
-    await reloadSkills();
-  }, [skillToDelete, t]);
+    // 删除已完成，刷新失败也不能让用户对同一路径再次确认删除。
+    if (editorOpen) {
+      // 目标卡片已删除，不再保留用于回到卡片的退场动画和旧确认按钮。
+      setEditingSkill(null);
+      closeEditor();
+    }
+    setSkillToDelete(null);
+    showGlobalNotification('success', t('skills:management.delete_success'));
+    try {
+      await reloadSkills();
+      setRegistryVersion((v) => v + 1);
+    } catch (error) {
+      console.warn('[SkillsManagement] 删除后刷新失败:', error);
+      showGlobalNotification('warning', t('skills:management.refresh_failed'));
+    }
+  }, [skillToDelete, inlineDeleting, editorOpen, closeEditor, t]);
 
   // 导出技能为 SKILL.md 文件
   const handleExport = useCallback(async (skill: SkillDefinition) => {
@@ -1193,29 +1244,9 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
     setZipOverwriteOpen(false);
   }, []);
 
-  // 行内删除确认（桌面端与移动端共用列表顶部确认横幅）
-  const handleInlineConfirmDelete = useCallback(async () => {
-    setInlineDeleting(true);
-    try {
-      await handleConfirmDelete();
-      setDeleteConfirmOpen(false);
-      setSkillToDelete(null);
-    } catch (error) {
-      console.error('[SkillsManagement] 删除失败:', error);
-      showGlobalNotification(
-        'error',
-        t('skills:management.delete_failed'),
-        String(error),
-      );
-    } finally {
-      setInlineDeleting(false);
-    }
-  }, [handleConfirmDelete, t]);
-
   const handleCancelInlineDelete = useCallback(() => {
-    setDeleteConfirmOpen(false);
-    setSkillToDelete(null);
-  }, []);
+    if (!inlineDeleting) setSkillToDelete(null);
+  }, [inlineDeleting]);
 
   // ========== / 聚焦搜索（非输入态） ==========
   // 门禁与 TodoMainPanel 同范式：workbench 窗口承载（祖先带
@@ -1274,7 +1305,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
   const listViewportRef = useRef<HTMLDivElement>(null);
   const anyInlinePanelOpen =
     tapBrowserOpen || updateConfirmOpen || zipConfirmOpen || resetConfirmOpen ||
-    deleteConfirmOpen || importOverwriteOpen || zipOverwriteOpen;
+    (!editorOpen && Boolean(skillToDelete)) || importOverwriteOpen || zipOverwriteOpen;
   useEffect(() => {
     if (!anyInlinePanelOpen) return;
     listViewportRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
@@ -1610,6 +1641,8 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
       },
       focusSkill: (skillId) => {
         if (!findSkill(skillId)) return false;
+        const ui = agentUiStateRef.current;
+        if (ui.editorOpen && ui.selectedSkillId !== skillId) return false;
         setSelectedSkillId(skillId);
         return true;
       },
@@ -1891,10 +1924,12 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
           draftRef={draftRef}
           positionRef={positionRef}
           onDirtyChange={onDirtyChange}
+          saveState={saveState}
+          deleteConfirmation={editorDeleteConfirmation}
           skill={editingSkill ?? undefined}
           location={editorLocation}
           onSave={handleSave}
-          onDelete={handleDeleteFromEditor}
+          onDelete={handleDelete}
           embeddedMode={true}
           requestCloseRef={editorRequestCloseRef}
         />
@@ -2152,64 +2187,68 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
     );
   };
 
-  // ========== 行内二次确认（替代模态 AlertDialog；列表顶部内联横幅，桌面/移动通用） ==========
+  // 删除确认留在发起操作的视图，取消或删除失败时保留编辑器、草稿以及窗口的未保存标记。
+  const deleteConfirmation = skillToDelete && (
+    <InlineConfirmSection
+      label={t('skills:management.delete')}
+      onCancel={handleCancelInlineDelete}
+      className="mb-4 space-y-2.5 rounded-lg border border-destructive/35 bg-destructive/10 p-3"
+    >
+      <div className="flex items-center gap-2 text-ui font-medium text-foreground">
+        <Warning size={16} className="text-destructive" />
+        {t('skills:management.delete')}
+      </div>
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        {t('skills:management.delete_confirm', {
+          name: getLocalizedSkillName(skillToDelete.id, skillToDelete.name, t),
+        })}
+      </p>
+      <div className="border-l-2 border-destructive/30 pl-2 text-xs">
+        <div className="flex items-center gap-2">
+          <Trash size={14} className="flex-shrink-0 text-muted-foreground" />
+          <span className="min-w-0 truncate font-medium">
+            {getLocalizedSkillName(skillToDelete.id, skillToDelete.name, t)}
+          </span>
+          <span className="min-w-0 break-all text-2xs text-muted-foreground">({skillToDelete.id})</span>
+        </div>
+        {skillToDelete.description && (
+          <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
+            {getLocalizedSkillDescription(skillToDelete.id, skillToDelete.description, t)}
+          </p>
+        )}
+      </div>
+      <div className="flex items-center justify-end gap-2">
+        <DsButton
+          variant="ghost"
+          size="sm"
+          onClick={handleCancelInlineDelete}
+          disabled={inlineDeleting}
+          className="lg:h-8 px-3 text-xs"
+        >
+          {t('common:actions.cancel')}
+        </DsButton>
+        <DsButton
+          variant="danger"
+          size="sm"
+          onClick={() => void handleInlineConfirmDelete()}
+          disabled={inlineDeleting}
+          className="lg:h-8 px-3 text-xs"
+        >
+          {inlineDeleting ? t('common:actions.deleting') : t('common:actions.delete')}
+        </DsButton>
+      </div>
+    </InlineConfirmSection>
+  );
+  const editorDeleteConfirmation = editorOpen && deleteConfirmation ? {
+    content: <div className="max-h-full overflow-y-auto p-4">{deleteConfirmation}</div>,
+    onCancel: handleCancelInlineDelete,
+  } : undefined;
+
+  // ========== 列表顶部行内二次确认 ==========
   const renderInlineConfirms = () => {
     return (
       <>
-        {deleteConfirmOpen && skillToDelete && (
-          <InlineConfirmSection
-            label={t('skills:management.delete')}
-            onCancel={() => {
-              if (!inlineDeleting) handleCancelInlineDelete();
-            }}
-            className="mb-4 space-y-2.5 rounded-lg border border-destructive/35 bg-destructive/10 p-3"
-          >
-            <div className="flex items-center gap-2 text-ui font-medium text-foreground">
-              <Warning size={16} className="text-destructive" />
-              {t('skills:management.delete')}
-            </div>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              {t('skills:management.delete_confirm', {
-                name: getLocalizedSkillName(skillToDelete.id, skillToDelete.name, t),
-              })}
-            </p>
-            <div className="border-l-2 border-destructive/30 pl-2 text-xs">
-              <div className="flex items-center gap-2">
-                <Trash size={14} className="flex-shrink-0 text-muted-foreground" />
-                <span className="min-w-0 truncate font-medium">
-                  {getLocalizedSkillName(skillToDelete.id, skillToDelete.name, t)}
-                </span>
-                <span className="min-w-0 break-all text-2xs text-muted-foreground">({skillToDelete.id})</span>
-              </div>
-              {skillToDelete.description && (
-                <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
-                  {getLocalizedSkillDescription(skillToDelete.id, skillToDelete.description, t)}
-                </p>
-              )}
-            </div>
-            <div className="flex items-center justify-end gap-2">
-              <DsButton
-                variant="ghost"
-                size="sm"
-                onClick={handleCancelInlineDelete}
-                disabled={inlineDeleting}
-                className="lg:h-8 px-3 text-xs"
-              >
-                {t('common:actions.cancel')}
-              </DsButton>
-              <DsButton
-                variant="danger"
-                size="sm"
-                onClick={() => void handleInlineConfirmDelete()}
-                disabled={inlineDeleting}
-                className="lg:h-8 px-3 text-xs"
-              >
-                {inlineDeleting ? t('common:actions.deleting') : t('common:actions.delete')}
-              </DsButton>
-            </div>
-          </InlineConfirmSection>
-        )}
-
+        {!editorOpen && deleteConfirmation}
         {resetConfirmOpen && skillToReset && (
           <InlineConfirmSection
             label={t('skills:management.reset_confirm_title')}
@@ -2362,7 +2401,6 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
           {renderMainContent()}
         </MobileSlidingLayout>
 
-        {/* 删除/覆盖确认已改为列表顶部行内横幅（renderInlineConfirms），不再挂载模态 AlertDialog */}
         <SkillDetailPreview
           skill={previewSkill}
           open={Boolean(previewSkill) && !editorOpen}
@@ -2397,19 +2435,21 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
           }}
         />
 
-        {/* 桌面端编辑器：页面容器内的内联全区编辑视图（absolute 于本页面内，不逃出 OS 窗口）。
-            删除/覆盖确认与移动端共用列表顶部行内横幅（renderInlineConfirms），无模态 */}
+        {/* 桌面端编辑器：页面容器内的内联全区编辑视图，不逃出 OS 窗口。 */}
         <SkillFullscreenEditor
+          key={editingSkill ? `edit-${editingSkill.id}` : 'create'}
           open={editorOpen}
           onClose={closeEditor}
           draftRef={draftRef}
           positionRef={positionRef}
           onDirtyChange={onDirtyChange}
+          saveState={saveState}
+          deleteConfirmation={editorDeleteConfirmation}
           requestCloseRef={editorRequestCloseRef}
           skill={editingSkill ?? undefined}
           location={editorLocation}
           onSave={handleSave}
-          onDelete={handleDeleteFromEditor}
+          onDelete={handleDelete}
           originRect={editOriginRect}
           theme={isDarkMode ? 'dark' : 'light'}
         />

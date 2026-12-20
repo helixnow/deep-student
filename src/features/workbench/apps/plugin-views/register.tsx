@@ -22,6 +22,7 @@ import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { appRegistry } from '../../core/appRegistry';
 import type { AppDefinition, AppWindowProps } from '../../core/types';
 import { createPluginViewAgentManifest } from './agentManifest';
+import { viewRegistrationId } from './viewRegistration';
 
 /** 插件视图应用 typeId 前缀（不用 ':'，agent targetRef 以 ':' 分段）。 */
 export const PLUGIN_VIEW_APP_PREFIX = 'plugin-view.';
@@ -62,7 +63,7 @@ function pluginViewIcon(entry: ViewEntry): React.ReactNode {
   if (!isComponentLike(custom)) return fallback;
   return (
     <span data-testid="wb-plugin-view-icon" className="inline-flex h-8 w-8 items-center justify-center">
-      <ErrorBoundary name={`plugin-view-icon:${entry.owner}/${entry.key ?? entry.value.id}`} fallback={() => fallback}>
+      <ErrorBoundary key={viewRegistrationId(entry)} name={`plugin-view-icon:${entry.owner}/${entry.key ?? entry.value.id}`} fallback={() => fallback}>
         {React.createElement(custom, { size: 28, className: 'h-7 w-7' })}
       </ErrorBoundary>
     </span>
@@ -112,7 +113,7 @@ export function mirrorPluginViewApps(kernel: UiKernel): () => void {
       const typeId = pluginViewAppTypeId(entry.key ?? entry.value.id);
       seen.add(typeId);
       const current = mirrored.get(typeId);
-      if (current && current.entry.value === entry.value && current.entry.owner === entry.owner) continue;
+      if (current?.entry === entry) continue;
       if (current) appRegistry.unregister(typeId, current.def);
       const def = createPluginViewAppDefinition(entry, kernel);
       appRegistry.register(def);

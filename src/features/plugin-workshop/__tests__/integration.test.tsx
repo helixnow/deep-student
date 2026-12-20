@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { UiKernel, defineUiPlugin } from '@/ui-kernel/kernel';
 import { UiKernelProvider } from '@/ui-kernel/react';
@@ -34,6 +34,23 @@ async function mountCard(f: ReturnType<typeof fixture>, sessionId = 'chat-a', ex
 }
 
 describe('workshop composition (real UI slot, adapter doubles)', () => {
+  it('keeps a failed binding visible and only prefills the target conversation after a successful retry', async () => {
+    const f = fixture([{ ...item, phase: 'installed' }]);
+    vi.mocked(f.adapter.act).mockRejectedValueOnce(new Error('WORKSHOP_CONFLICT: outdated binding'));
+    const { kernel, view } = await mountCard(f, 'chat-b', { bindRequired: true });
+    const bind = await screen.findByTestId('workshop-bind-here');
+    await act(async () => { fireEvent.click(bind); });
+    expect(f.sessions.prefill).not.toHaveBeenCalled();
+    expect(f.sessions.focus).not.toHaveBeenCalled();
+    expect(screen.getByTestId('workshop-error')).toHaveAttribute('data-error-key', 'conflict');
+    fireEvent.click(bind);
+    await waitFor(() => expect(f.sessions.prefill).toHaveBeenCalledTimes(1));
+    expect(f.sessions.focus).toHaveBeenCalledWith('chat-b');
+    expect(screen.queryByTestId('workshop-error')).toBeNull();
+    view.unmount();
+    await act(async () => { await kernel.dispose(); });
+  });
+
   it('F19: a work of another conversation shows 「在这个对话里修改『X』」; the click binds it here and prefills the composer', async () => {
     const f = fixture([{ ...item, phase: 'installed', sessionId: 'chat-a' }]);
     const { kernel } = await mountCard(f, 'chat-b', { bindRequired: { sessionId: 'chat-b' } });
@@ -138,6 +155,83 @@ describe('工坊创作记录 reads as one thing', () => {
 
 
 describe('standalone workshop creations', () => {
+  it('offers a retry instead of an empty list if the initial read fails', async () => {
+    const f = fixture();
+    vi.mocked(f.adapter.list).mockRejectedValueOnce(new Error('offline'));
+    render(f.integration.workshop.allCreations);
+    await screen.findByTestId('workshop-error');
+    expect(screen.queryByText(/在上方输入框描述你想增加或修改的功能/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+    expect(await screen.findByText(item.name)).toBeVisible();
+    expect(screen.queryByTestId('workshop-error')).toBeNull();
+  });
+
+  it('keeps a failed action on its own card across polls until the user refreshes', async () => {
+    const f = fixture([item, { ...item, id: 'other', proposalId: 'work-2', name: '乙' }]);
+    vi.mocked(f.adapter.act).mockRejectedValueOnce(new Error('WORKSHOP_CONFLICT: outdated card'));
+    render(f.integration.workshop.allCreations);
+    const [first, second] = await screen.findAllByTestId('workshop-card');
+    await act(async () => { fireEvent.click(within(second!).getByTestId('workshop-action-install')); });
+    const poll = vi.mocked(f.adapter.subscribe).mock.calls[0]![0];
+    await act(async () => { poll(); });
+    expect(within(first!).queryByTestId('workshop-error')).toBeNull();
+    expect(within(second!).getByTestId('workshop-error')).toHaveAttribute('data-error-key', 'conflict');
+    await act(async () => { fireEvent.click(within(second!).getByRole('button', { name: '刷新' })); });
+    expect(screen.queryByTestId('workshop-error')).toBeNull();
+  });
+
+  it('shows an export path and lets the user reveal it on the exported work only', async () => {
+    const installed: WorkshopItem = { ...item, phase: 'installed' };
+    const other: WorkshopItem = { ...installed, id: 'other', proposalId: 'work-2', name: '乙' };
+    const f = fixture([installed, other]);
+    const reveal = vi.fn().mockResolvedValue(undefined);
+    const adapter = { ...f.adapter, reveal };
+    const path = 'mock/export.dstuplugin';
+    vi.mocked(adapter.act).mockResolvedValueOnce({ item: other, exportPath: path });
+    render(createWorkshopIntegration({ adapter, sessions: f.sessions, reportError: f.reportError }).workshop.allCreations);
+    const buttons = await screen.findAllByTestId('workshop-more');
+    fireEvent.click(buttons[1]!);
+    await act(async () => { fireEvent.click(await screen.findByTestId('workshop-menu-export')); });
+    expect(adapter.act).toHaveBeenCalledWith('export', other);
+    expect(screen.getByTestId('workshop-exported')).toHaveTextContent(path);
+    expect(screen.getByTestId('workshop-exported').parentElement).toContainElement(screen.getByText('乙'));
+    fireEvent.click(screen.getByTestId('workshop-reveal'));
+    expect(reveal).toHaveBeenCalledWith(path);
+    reveal.mockRejectedValueOnce(new Error('folder unavailable'));
+    fireEvent.click(screen.getByTestId('workshop-reveal'));
+    await waitFor(() => expect(f.reportError).toHaveBeenCalledWith('folder unavailable'));
+  });
+
+  it('keeps unavailable actions disabled while the list is processing another work', async () => {
+    const f = fixture([item, { ...item, id: 'other', proposalId: 'work-2', phase: 'undone' }]);
+    let finish!: () => void;
+    vi.mocked(f.adapter.act).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ item: { ...item, phase: 'installed' } });
+    }));
+    render(f.integration.workshop.allCreations);
+    fireEvent.click(await screen.findByTestId('workshop-action-install'));
+    const restore = screen.getByRole('button', { name: '恢复' });
+    expect(restore).toBeDisabled();
+    await act(async () => { finish(); });
+    expect(restore).toBeEnabled();
+  });
+
+  it('stops clearing old failures on the first error and can resume from the refreshed list', async () => {
+    const old: WorkshopItem = { ...item, phase: 'failed', updatedAt: '2001-01-01T00:00:00Z' };
+    const f = fixture([old, { ...old, id: 'other', proposalId: 'work-2' }]);
+    vi.mocked(f.adapter.act).mockResolvedValue({ removed: true }).mockRejectedValueOnce(new Error('WORKSHOP_CONFLICT: stale'));
+    render(f.integration.workshop.allCreations);
+    const clear = await screen.findByTestId('workshop-old-failures-clear');
+    expect(screen.queryByText(/在上方输入框描述你想增加或修改的功能/)).toBeNull();
+    await act(async () => { fireEvent.click(clear); });
+    expect(f.adapter.act).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('workshop-error')).toHaveAttribute('data-error-key', 'conflict');
+    await act(async () => { fireEvent.click(clear); });
+    expect(f.adapter.act).toHaveBeenCalledTimes(3);
+    expect(screen.queryByTestId('workshop-error')).toBeNull();
+    expect(screen.queryByTestId('workshop-old-failures')).toBeNull();
+  });
+
   it('retains installed and disabled works with modify actions after creation completes', async () => {
     const f = fixture([
       { ...item, name: '已完成公式表', phase: 'installed', installed: { phase: 'installed', version: '1' } },

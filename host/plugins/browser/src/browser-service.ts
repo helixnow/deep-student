@@ -48,7 +48,7 @@ import { initScriptForSession } from './bridge.ts';
 import { allowNavigationWithOptions, isLoopbackHost, navigationDenyMessage } from './policy.ts';
 import { validateLocalAccessGrant } from '../../../platform/net-policy/navigation.ts';
 import {
-  closeSession as closeSessionRow, getSetting, pushHistory, updateCurrentHistory,
+  closeSession as closeSessionRow, getSetting, pushHistory, switchTabHistory, updateCurrentHistory,
   upsertSession as upsertSessionRow,
 } from '../repository/index.ts';
 import { readSettingOrNone } from './settings.ts';
@@ -296,6 +296,10 @@ export class BrowserRuntimeService {
   private learningBridge: BrowserLearningBridge | null = null;
   private trustedInput: { sessionId: string; nonce: Buffer } | null = null;
   private pending: NavigationAttempt | null = null;
+  private historyTabId: string | null = null;
+  private readonly inactiveHistories = new Map<string, {
+    entries: BrowserSession['history']; index: number; rowIds: string[];
+  }>();
   private navigationSequence = 0;
   private surfaceSequence: number | null = null;
   private surfaceMaskSignature: MaskSignature | null = null;
@@ -423,10 +427,19 @@ export class BrowserRuntimeService {
       },
       tabOpened: (payload: {
         tabId: string;
+        active?: boolean;
         url: string;
         title?: string | null;
         openerTabId?: string | null;
       }) => {
+        const session = this.session;
+        if (session && payload.active && payload.tabId !== this.historyTabId) {
+          const tab = { tabId: payload.tabId, url: payload.url || 'about:blank', title: payload.title ?? '', active: true };
+          this.activateTabHistory(session, tab);
+          session.url = tab.url;
+          session.title = tab.title;
+          session.invalidateUserShareOnTabOrOriginChange(tab.tabId, tab.url, this.now());
+        }
         this.emitEvent('browser:tab-opened', {
           sessionId: this.session?.id ?? null,
           tabId: payload.tabId,
@@ -1416,6 +1429,7 @@ export class BrowserRuntimeService {
       session.activeTabId = liveTab.tabId;
     }
 
+    this.historyTabId = session.activeTabId;
     const state = fromAgent ? this.setAgentControl() : this.snapshotOf(session);
     if (!fromAgent) this.pushDownloadPolicyBestEffort();
     this.recordChatSessionFacts();
@@ -1438,6 +1452,8 @@ export class BrowserRuntimeService {
     this.surfaceMaskSignature = null;
     this.surfaceInputOcclusions = null;
     this.pending = null;
+    this.historyTabId = null;
+    this.inactiveHistories.clear();
     this.pendingDownloadsByUrl.clear();
     const session = this.session;
     this.trustedInput = null;
@@ -1522,6 +1538,9 @@ export class BrowserRuntimeService {
     catch (error) {
       this.clearNavigation(attempt.id);
       throw validation(`navigate failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (session !== this.session || session.activeTabId !== attempt.rollback.activeTabId) {
+      throw validation('browser tab changed during navigation');
     }
     const applied = applyPendingNavigation(session, attempt, url, replace);
     if (!applied.ok) {
@@ -2565,7 +2584,36 @@ export class BrowserRuntimeService {
     }];
   }
 
+  private activateTabHistory(session: BrowserSession, tab: BrowserTabInfo): void {
+    const previousId = this.historyTabId;
+    if (previousId === tab.tabId) return;
+    this.settlePendingNavigation(session.id);
+    const previous = {
+      entries: session.history, index: session.historyIndex, rowIds: [] as string[],
+    };
+    const restored = this.inactiveHistories.get(tab.tabId);
+    const entries = restored?.entries ?? [{ url: tab.url, title: tab.title, visitedAt: this.now() }];
+    const index = restored?.index ?? 0;
+    // A background load may have finished or redirected since the last switch.
+    entries[index] = { ...entries[index]!, url: tab.url, title: tab.title };
+    if (this.db.isOpen()) {
+      try {
+        previous.rowIds = switchTabHistory(this.db, session.id, entries, index, restored?.rowIds ?? []);
+      } catch (error) { this.logWarn(`[browser] persist tab switch failed: ${String(error)}`); }
+    }
+    if (previousId !== null) this.inactiveHistories.set(previousId, previous);
+    this.inactiveHistories.delete(tab.tabId);
+    this.historyTabId = tab.tabId;
+    session.history = entries;
+    session.historyIndex = index;
+    session.loading = tab.isLoading ?? false;
+  }
+
   async newTab(sessionId: string, url: string, fromAgent = false): Promise<BrowserTabInfo> {
+    return this.withLifecycleLock(() => this.newTabUnlocked(sessionId, url, fromAgent));
+  }
+
+  private async newTabUnlocked(sessionId: string, url: string, fromAgent: boolean): Promise<BrowserTabInfo> {
     await this.assertGatesOpen();
     const allowHttp = this.allowInsecureHttp();
     const isBlank = url === 'about:blank';
@@ -2587,6 +2635,7 @@ export class BrowserRuntimeService {
     const surface = this.surface;
     const tab = await this.trackAction(() => surface.newTab!(url));
     const effectiveUrl = tab.url || url;
+    this.activateTabHistory(session, { ...tab, url: effectiveUrl });
     session.url = effectiveUrl;
     session.title = tab.title ?? '';
     session.invalidateUserShareOnTabOrOriginChange(tab.tabId, effectiveUrl, this.now());
@@ -2607,6 +2656,10 @@ export class BrowserRuntimeService {
   }
 
   async switchTab(sessionId: string, tabId: string): Promise<BrowserTabInfo> {
+    return this.withLifecycleLock(() => this.switchTabUnlocked(sessionId, tabId));
+  }
+
+  private async switchTabUnlocked(sessionId: string, tabId: string): Promise<BrowserTabInfo> {
     await this.assertGatesOpen();
     const session = this.requireSession(sessionId);
     if (this.surface === null || typeof this.surface.switchTab !== 'function') {
@@ -2614,6 +2667,7 @@ export class BrowserRuntimeService {
     }
     const surface = this.surface;
     const tab = await this.trackAction(() => surface.switchTab!(tabId));
+    this.activateTabHistory(session, tab);
     session.url = tab.url;
     session.title = tab.title;
     const sharedMap = this.sharedTabsBySession.get(session.id);
@@ -2655,11 +2709,19 @@ export class BrowserRuntimeService {
   }
 
   async closeTab(sessionId: string, tabId: string): Promise<JsonValue> {
+    return this.withLifecycleLock(() => this.closeTabUnlocked(sessionId, tabId));
+  }
+
+  private async closeTabUnlocked(sessionId: string, tabId: string): Promise<JsonValue> {
     await this.assertGatesOpen();
     const session = this.requireSession(sessionId);
     if (this.surface === null || typeof this.surface.closeTab !== 'function') {
       throw validation('multi-tab management is unsupported on this browser surface');
     }
+    const surface = this.surface;
+    const raw = await this.trackAction(() => surface.closeTab!(tabId));
+    if (raw === false) return { closed: false, tabId };
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.closed === false) return raw;
     const sharedMapOnClose = this.sharedTabsBySession.get(session.id);
     sharedMapOnClose?.delete(tabId);
     if (session.sharedTab !== null && session.sharedTab.tabId === tabId && session.sharedTab.kind === 'user_tab') {
@@ -2678,9 +2740,8 @@ export class BrowserRuntimeService {
         session.revokeShareGrant(this.now());
       }
     }
-    const surface = this.surface;
-    const raw = await this.trackAction(() => surface.closeTab!(tabId));
     if (typeof raw === 'boolean') {
+      this.inactiveHistories.delete(tabId);
       this.recordChatSessionFacts();
       return { closed: raw, tabId };
     }
@@ -2697,6 +2758,11 @@ export class BrowserRuntimeService {
       if (activeTab !== null) {
         const nextTabId = typeof activeTab.tabId === 'string' ? activeTab.tabId : session.activeTabId;
         if (typeof activeTab.url === 'string') {
+          this.activateTabHistory(session, {
+            tabId: nextTabId, url: activeTab.url, active: true,
+            title: typeof activeTab.title === 'string' ? activeTab.title : '',
+            isLoading: activeTab.isLoading === true,
+          });
           session.url = activeTab.url;
           session.invalidateUserShareOnTabOrOriginChange(nextTabId, activeTab.url, this.now());
           if (activeTab.url) this.factsTracker.recordNavigation(activeTab.url);
@@ -2707,6 +2773,7 @@ export class BrowserRuntimeService {
         session.updatedAt = this.now();
       }
     }
+    this.inactiveHistories.delete(tabId);
     this.recordChatSessionFacts();
     return raw;
   }

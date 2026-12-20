@@ -5,8 +5,8 @@ import { randomUUID } from 'node:crypto';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { BrowserDatabase } from '../src/database.ts';
 import { browserNotFound, browserValidation, databaseOperation } from '../src/error.ts';
-import { MAX_HISTORY } from '../src/session.ts';
-import { nowTimestamp } from '../src/time.ts';
+import { MAX_HISTORY, type HistoryEntry } from '../src/session.ts';
+import { formatTimestamp, nowTimestamp } from '../src/time.ts';
 import type {
   BrowserHistoryPush, BrowserHistoryRow, BrowserSessionRow, BrowserSessionUpsert,
   BrowserSettingRow, SitePermissionRow, SitePermissionUpsert,
@@ -283,6 +283,41 @@ export function pushHistory(
   });
 }
 
+/**
+ * Only the active tab owns session-relative sequence numbers. Keep the other
+ * visits (including their typed counts and timestamps) in global history with
+ * a null sequence, out of reach of the active tab's forward-stack truncation.
+ */
+export function switchTabHistory(
+  db: BrowserDatabase, sessionId: string, entries: HistoryEntry[], index: number, rowIds: string[],
+): string[] {
+  const conn = db.getConn();
+  return databaseOperation(() => conn.transaction(tx => {
+    const previous = tx.all<{ id: string }>(
+      'SELECT id FROM history WHERE session_id = ?1 AND seq IS NOT NULL ORDER BY seq', [sessionId],
+    );
+    tx.run('UPDATE history SET seq = NULL WHERE session_id = ?1 AND seq IS NOT NULL', [sessionId]);
+    entries.forEach((entry, seq) => {
+      const id = rowIds[seq];
+      if (id && tx.run(
+        'UPDATE history SET seq = ?3, url = ?4, title = ?5 WHERE session_id = ?1 AND id = ?2',
+        [sessionId, id, seq, entry.url, entry.title],
+      ).changes) return;
+      tx.run(
+        `INSERT INTO history (id, session_id, url, title, seq, last_visit_at, first_visit_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)`,
+        [`bh_${randomUUID()}`, sessionId, entry.url, entry.title, seq, formatTimestamp(entry.visitedAt)],
+      );
+    });
+    const active = entries[index]!;
+    tx.run(
+      'UPDATE sessions SET history_index = ?2, current_url = ?3, title = ?4, updated_at = ?5 WHERE id = ?1',
+      [sessionId, index, active.url, active.title, nowTimestamp()],
+    );
+    return previous.map(row => row.id);
+  }));
+}
+
 /** Delete the forward stack and clamp `history_index` to `afterSeq`. */
 export function truncateHistoryForward(
   db: BrowserDatabase, sessionId: string, afterSeq: number,
@@ -368,7 +403,7 @@ export function listHistory(
     if (sessionId !== null) {
       return conn.all<HistoryDbRow>(
         `SELECT ${HISTORY_COLUMNS} FROM history
-         WHERE session_id = ?1
+         WHERE session_id = ?1 AND seq IS NOT NULL
          ORDER BY seq ASC
          LIMIT ?2`,
         [sessionId, effectiveLimit],

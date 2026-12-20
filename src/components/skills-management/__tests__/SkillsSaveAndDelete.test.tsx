@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SkillDefinition } from '@/features/chat/skills/types';
 
@@ -7,6 +7,7 @@ const mockSkills = vi.hoisted(() => ({
   small: false,
   items: [] as SkillDefinition[],
   createSkill: vi.fn(),
+  readSkillFile: vi.fn(),
   updateSkill: vi.fn(),
   deleteSkill: vi.fn(),
   reloadSkills: vi.fn(),
@@ -55,6 +56,7 @@ vi.mock('@/features/chat/skills', () => ({
   subscribeToSkillRegistry: () => () => undefined,
   reloadSkills: (...args: unknown[]) => mockSkills.reloadSkills(...args),
   createSkill: (...args: unknown[]) => mockSkills.createSkill(...args),
+  readSkillFile: (...args: unknown[]) => mockSkills.readSkillFile(...args),
   updateSkill: (...args: unknown[]) => mockSkills.updateSkill(...args),
   deleteSkill: (...args: unknown[]) => mockSkills.deleteSkill(...args),
   serializeSkillToMarkdown: (_meta: unknown, body: string) => `---\nname: demo\n---\n${body}`,
@@ -82,6 +84,22 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getSkillsAgentSurface } from '@/features/workbench/apps/system/agentSurfaceRegistry';
 import { SkillEditorModal } from '../SkillEditorModal';
 import { SkillsManagementPage } from '../SkillsManagementPage';
+
+const draftSkill: SkillDefinition = {
+  id: 'draft', name: 'Draft', description: 'Test skill', content: 'Stored instructions',
+  location: 'global', sourcePath: '/skills/draft/SKILL.md',
+};
+
+async function startCreate() {
+  fireEvent.click(await screen.findByText('skills:management.create'));
+  for (const field of ['id', 'name', 'description'] as const) {
+    fireEvent.change(screen.getByPlaceholderText(`skills:editor.${field}_placeholder`), {
+      target: { value: draftSkill[field] },
+    });
+  }
+  fireEvent.change(screen.getByTestId('skill-content-textarea'), { target: { value: draftSkill.content } });
+  return screen.getByRole('button', { name: 'common:actions.save' });
+}
 
 describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirmation', () => {
   beforeEach(() => {
@@ -219,6 +237,163 @@ describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirm
     expect(mockSkills.updateSkill).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('retains the draft after cancelling deletion or a failed delete (compact: %s)', async (small) => {
+    mockSkills.small = small;
+    mockSkills.items = [draftSkill];
+    const dirty = vi.fn();
+    render(<SkillsManagementPage onDirtyChange={dirty} />);
+    fireEvent.click(await screen.findByLabelText('common:actions.edit'));
+    const name = () => screen.getByPlaceholderText('skills:editor.name_placeholder');
+    fireEvent.change(name(), { target: { value: 'Edited draft' } });
+    const askDelete = () => {
+      fireEvent.click(screen.getByTestId('skill-editor-delete'));
+      return within(screen.getByRole('group', { name: 'skills:management.delete' }));
+    };
+    fireEvent.click(askDelete().getByText('common:actions.cancel'));
+    expect(name()).toHaveValue('Edited draft');
+    expect(dirty).toHaveBeenLastCalledWith(true);
+    expect(mockSkills.deleteSkill).not.toHaveBeenCalled();
+    mockSkills.deleteSkill.mockRejectedValueOnce(new Error('Busy'));
+    fireEvent.click(askDelete().getByText('common:actions.delete'));
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalledWith(
+      'error', 'skills:management.delete_failed', expect.stringContaining('Busy'),
+    ));
+    fireEvent.keyDown(screen.getByRole('group', { name: 'skills:management.delete' }), { key: 'Escape' });
+    expect(name()).toHaveValue('Edited draft');
+    expect(dirty).toHaveBeenLastCalledWith(true);
+  });
+
+  it('keeps one pending save across layout changes, then unlocks the original draft on failure', async () => {
+    mockSkills.items = [draftSkill];
+    let rejectSave!: (error: Error) => void;
+    mockSkills.updateSkill.mockReturnValueOnce(new Promise((_, reject) => { rejectSave = reject; }));
+    const page = () => <SkillsManagementPage />;
+    const { rerender } = render(page());
+    fireEvent.click(await screen.findByLabelText('common:actions.edit'));
+    const name = () => screen.getByPlaceholderText('skills:editor.name_placeholder');
+    fireEvent.change(name(), { target: { value: 'Edited draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'common:actions.save' }));
+    mockSkills.small = true;
+    rerender(page());
+    expect(screen.getByText('common:actions.saving').closest('button')).toBeDisabled();
+    expect(name().closest('[inert]')).toBeTruthy();
+    fireEvent.submit(name().closest('form')!);
+    expect(mockSkills.updateSkill).toHaveBeenCalledTimes(1);
+    await act(async () => rejectSave(new Error('Offline')));
+    expect(name()).toHaveValue('Edited draft');
+    expect(name().closest('[inert]')).toBeNull();
+    mockSkills.updateSkill.mockResolvedValueOnce({ path: draftSkill.sourcePath });
+    fireEvent.click(screen.getByRole('button', { name: 'common:actions.save' }));
+    await waitFor(() => expect(mockSkills.setSkillTrustOverride).toHaveBeenCalledTimes(1));
+    expect(mockSkills.updateSkill).toHaveBeenCalledTimes(2);
+    expect(screen.queryByPlaceholderText('skills:editor.name_placeholder')).toBeNull();
+  });
+
+  it('rejects selecting a different skill while an unchanged editor is saving', async () => {
+    mockSkills.items = [draftSkill, { ...draftSkill, id: 'other', name: 'Other', sourcePath: '/skills/other/SKILL.md' }];
+    let finishSave!: () => void;
+    mockSkills.updateSkill.mockReturnValueOnce(new Promise<void>((resolve) => { finishSave = resolve; }));
+    render(<SkillsManagementPage workbenchWindowId="saving-window" />);
+    await screen.findByText('Draft');
+    const surface = getSkillsAgentSurface('saving-window')!;
+    act(() => { surface.openSkill('draft'); });
+    fireEvent.click(screen.getByRole('button', { name: 'common:actions.save' }));
+    act(() => {
+      expect(surface.focusSkill('other')).toBe(false);
+      expect(surface.openSkill('other')).toBe(false);
+    });
+    expect(surface.snapshot().selectedSkillId).toBe('draft');
+    await act(async () => finishSave());
+    expect(surface.snapshot().editorOpen).toBe(false);
+  });
+
+  it('retries a failed reload after creation without creating the same directory twice', async () => {
+    const written = { path: draftSkill.sourcePath, content: '---\nname: demo\n---\nStored instructions' };
+    mockSkills.createSkill.mockResolvedValueOnce(written);
+    render(<SkillsManagementPage />);
+    const save = await startCreate();
+    mockSkills.reloadSkills.mockRejectedValueOnce(new Error('Reload failed'));
+    fireEvent.click(save);
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalledWith(
+      'error', 'skills:management.save_failed', expect.stringContaining('Reload failed'),
+    ));
+    expect(mockSkills.setSkillTrustOverride).not.toHaveBeenCalled();
+    mockSkills.items = [draftSkill];
+    mockSkills.readSkillFile.mockResolvedValueOnce(written);
+    fireEvent.click(save);
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalledWith('success', 'skills:management.create_success'));
+    expect(mockSkills.createSkill).toHaveBeenCalledTimes(1);
+    expect(mockSkills.updateSkill).not.toHaveBeenCalled();
+    expect(mockSkills.setSkillTrustOverride).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies corrected instructions on retry only while the newly written file is unchanged', async () => {
+    const written = { path: draftSkill.sourcePath, content: '---\nname: demo\n---\nStored instructions' };
+    mockSkills.createSkill.mockResolvedValueOnce(written);
+    render(<SkillsManagementPage />);
+    const save = await startCreate();
+    fireEvent.click(save);
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalledWith(
+      'error', 'skills:management.save_failed', expect.stringContaining('skills:management.save_verify_missing'),
+    ));
+    fireEvent.change(screen.getByTestId('skill-content-textarea'), { target: { value: 'Corrected' } });
+    mockSkills.readSkillFile.mockResolvedValueOnce({ ...written, content: 'Modified elsewhere' });
+    fireEvent.click(save);
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalledWith(
+      'error', 'skills:management.save_failed', expect.stringContaining('skills:management.save_verify_conflict'),
+    ));
+    expect(mockSkills.updateSkill).not.toHaveBeenCalled();
+    expect(mockSkills.setSkillTrustOverride).not.toHaveBeenCalled();
+    mockSkills.readSkillFile.mockResolvedValueOnce(written);
+    mockSkills.items = [{ ...draftSkill, content: 'Corrected' }];
+    fireEvent.click(save);
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalledWith('success', 'skills:management.create_success'));
+    expect(mockSkills.updateSkill).toHaveBeenCalledExactlyOnceWith({
+      path: written.path, content: expect.stringContaining('Corrected'),
+    });
+    expect(mockSkills.createSkill).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks a known ID collision before creating a shadowed file', async () => {
+    mockSkills.items = [{ ...draftSkill, location: 'builtin', isBuiltin: true, sourcePath: 'builtin://draft' }];
+    render(<SkillsManagementPage />);
+    fireEvent.click(await startCreate());
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalled());
+    expect(mockSkills.createSkill).not.toHaveBeenCalled();
+    expect(mockSkills.setSkillTrustOverride).not.toHaveBeenCalled();
+    expect(screen.getByTestId('skill-content-textarea')).toHaveValue(draftSkill.content);
+  });
+
+  it('never enables or trusts a same-ID skill reloaded from another package', async () => {
+    mockSkills.createSkill.mockImplementationOnce(async () => {
+      mockSkills.items = [{ ...draftSkill, location: 'project', sourcePath: '/project/.skills/draft/SKILL.md' }];
+      return { path: draftSkill.sourcePath, content: draftSkill.content };
+    });
+    render(<SkillsManagementPage />);
+    fireEvent.click(await startCreate());
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalled());
+    expect(mockSkills.setSkillDisabled).not.toHaveBeenCalled();
+    expect(mockSkills.setSkillTrustOverride).not.toHaveBeenCalled();
+    expect(showGlobalNotification).toHaveBeenCalledWith(
+      'error', 'skills:management.save_failed', expect.stringContaining('skills:management.save_verify_conflict'),
+    );
+    expect(screen.getByTestId('skill-content-textarea')).toHaveValue(draftSkill.content);
+  });
+
+  it('accepts mixed Windows separators and reports trust failure separately from a successful write', async () => {
+    mockSkills.createSkill.mockImplementationOnce(async () => {
+      mockSkills.items = [{ ...draftSkill, sourcePath: 'C:\\skills\\draft/SKILL.md' }];
+      return { path: 'C:\\skills\\draft\\SKILL.md', content: draftSkill.content };
+    });
+    mockSkills.setSkillTrustOverride.mockRejectedValueOnce(new Error('Permission denied'));
+    render(<SkillsManagementPage />);
+    fireEvent.click(await startCreate());
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalled());
+    expect(mockSkills.setSkillTrustOverride).toHaveBeenCalledTimes(1);
+    expect(showGlobalNotification).toHaveBeenCalledExactlyOnceWith('warning', 'skills:management.saved_trust_failed');
+    await waitFor(() => expect(screen.queryByTestId('skill-content-textarea')).toBeNull());
+  });
+
   it('auto-enables and auto-trusts a newly created custom skill on save with a single success toast', async () => {
     mockSkills.createSkill.mockImplementationOnce(async () => {
       const createdSkill: SkillDefinition = {
@@ -298,6 +473,20 @@ describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirm
       expect(mockSkills.deleteSkill).toHaveBeenCalledWith('/Users/demo/.deep-student/skills/custom-to-remove');
       expect(showGlobalNotification).toHaveBeenCalledWith('success', 'skills:management.delete_success');
     });
+  });
+
+  it('does not invite a second deletion when only the post-delete refresh failed', async () => {
+    mockSkills.items = [draftSkill];
+    render(<SkillsManagementPage workbenchWindowId="delete-window" />);
+    fireEvent.click(await screen.findByLabelText('common:actions.edit'));
+    fireEvent.click(screen.getByTestId('skill-editor-delete'));
+    mockSkills.reloadSkills.mockRejectedValueOnce(new Error('Refresh failed'));
+    fireEvent.click(screen.getByRole('button', { name: 'common:actions.delete' }));
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalledTimes(2));
+    expect(showGlobalNotification).toHaveBeenLastCalledWith('warning', 'skills:management.refresh_failed');
+    expect(mockSkills.deleteSkill).toHaveBeenCalledTimes(1);
+    expect(getSkillsAgentSurface('delete-window')?.snapshot().editorOpen).toBe(false);
+    await waitFor(() => expect(screen.queryByText('skills:management.delete_confirm:Draft')).toBeNull());
   });
 
   it('G05a: blocks saving a custom skill with empty or whitespace-only instructions in SkillFullscreenEditor', async () => {

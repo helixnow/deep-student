@@ -70,6 +70,45 @@ describe('plugin workshop UI (adapter component tests, not Host E2E)', () => {
     expect(onAction).toHaveBeenCalledWith('confirm', { calendarUrl: 'https://jw.school.edu.cn/a.ics' });
   });
 
+  it('retains drafts on a poll but never carries a secret into a later proposal of the same work', () => {
+    const onAction = vi.fn();
+    const original: WorkshopItem = { ...fresh, revision: 1, proposal: { revision: 1, phase: 'proposed' }, settings: [
+      { key: 'access', title: '密钥', kind: 'secret' }, { key: 'legacy', title: '旧字段', kind: 'text' },
+    ] };
+    const view = render(<WorkshopConfirmationCard item={original} onAction={onAction} />);
+    fireEvent.change(screen.getByLabelText('密钥'), { target: { value: 'test-only' } });
+    fireEvent.change(screen.getByLabelText('旧字段'), { target: { value: 'old' } });
+    view.rerender(<WorkshopConfirmationCard item={{ ...original, revision: 2 }} onAction={onAction} />);
+    expect(screen.getByLabelText('密钥')).toHaveValue('test-only');
+    view.rerender(<WorkshopConfirmationCard item={{ ...original, revision: 3, proposal: { revision: 3, phase: 'proposed' },
+      settings: [{ key: 'access', title: '分组名', kind: 'text', value: '新建' }] }} onAction={onAction} />);
+    expect(screen.getByLabelText('分组名')).toHaveValue('新建');
+    fireEvent.click(screen.getByTestId('workshop-action-start'));
+    expect(onAction).toHaveBeenCalledWith('confirm', { access: '新建' });
+  });
+
+  it('labels point to their own input when two proposals ask for the same setting key', () => {
+    const cards = ['甲', '乙'].map(id => <WorkshopConfirmationCard key={id} item={{ ...fresh, id, proposalId: id,
+      settings: [{ key: 'group', title: id, kind: 'text' }] }} onAction={vi.fn()} />);
+    render(<>{cards}</>);
+    expect(screen.getByLabelText('乙')).toBe(screen.getAllByRole('textbox')[1]);
+  });
+
+  it('drops the typed secret when generation starts and accepts the saved setting for verification retries', () => {
+    const onAction = vi.fn();
+    const settings = [{ key: 'access', title: '密钥', kind: 'secret' as const }];
+    const draft = { ...item, settings, proposal: { phase: 'proposed' as const, revision: 1 } };
+    const view = render(<WorkshopConfirmationCard item={draft} onAction={onAction} />);
+    fireEvent.change(screen.getByLabelText('密钥'), { target: { value: 'test-only' } });
+    view.rerender(<WorkshopConfirmationCard item={{ ...draft, phase: 'generating' }} onAction={onAction} />);
+    view.rerender(<WorkshopConfirmationCard item={{ ...draft, phase: 'failed', installed: { phase: 'installed', version: '2' },
+      settings: [{ ...settings[0]!, saved: true }], execution: { mode: 'delegated', stage: 'blocked' },
+      validation: { version: '2', revision: 3, status: 'pending' } }} onAction={onAction} />);
+    expect(screen.getByLabelText('密钥')).toHaveValue('');
+    fireEvent.click(screen.getByRole('button', { name: '继续验收' }));
+    expect(onAction).toHaveBeenCalledWith('confirm', { access: '' });
+  });
+
   it('failed because the address is not a calendar: the field comes back with 「改好了，再试一次」; other failures offer no retry here', () => {
     const onAction = vi.fn();
     const settings = [{ key: 'calendarUrl', title: '课表日历地址（.ics）', kind: 'ics-url' as const, value: 'https://jw.school.edu.cn/login' }];

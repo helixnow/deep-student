@@ -57,7 +57,7 @@ function isStandaloneDraftSession(
 }
 
 export function readPersistedSandboxDraft(): SandboxPersistedDraft | null {
-  if (typeof window === 'undefined' || !window.localStorage) return null;
+  if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(SANDBOX_DRAFT_STORAGE_KEY);
     if (!raw) return null;
@@ -70,13 +70,13 @@ export function readPersistedSandboxDraft(): SandboxPersistedDraft | null {
       typeof parsed.initialContent === 'string' && parsed.initialContent.trim()
         ? stripSandboxRunRuntimeGuard(parsed.initialContent)
         : cleanContent;
-    const revisions = Array.isArray(parsed.revisions) && parsed.revisions.length > 0
+    const revisions = Array.isArray(parsed.revisions)
       ? parsed.revisions
           .filter(
             (r): r is SandboxSessionRevision =>
               Boolean(r) &&
-              typeof r.version === 'number' &&
-              Number.isFinite(r.version) &&
+              Number.isSafeInteger(r.version) &&
+              r.version > 0 &&
               typeof r.content === 'string',
           )
           .map((r) => ({
@@ -84,7 +84,10 @@ export function readPersistedSandboxDraft(): SandboxPersistedDraft | null {
             content: stripSandboxRunRuntimeGuard(r.content),
             createdAt: typeof r.createdAt === 'number' ? r.createdAt : Date.now(),
           }))
-      : [{ version: 1, content: cleanContent, createdAt: Date.now() }];
+      : [];
+    if (revisions.length === 0) {
+      revisions.push({ version: 1, content: cleanContent, createdAt: Date.now() });
+    }
     const activeVersion =
       typeof parsed.activeVersion === 'number' &&
       revisions.some((r) => r.version === parsed.activeVersion)
@@ -108,7 +111,7 @@ export function readPersistedSandboxDraft(): SandboxPersistedDraft | null {
 }
 
 function writePersistedSandboxDraft(draft: SandboxPersistedDraft | null): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+  if (typeof window === 'undefined') return;
   try {
     if (!draft) {
       window.localStorage.removeItem(SANDBOX_DRAFT_STORAGE_KEY);
@@ -204,6 +207,14 @@ function resolveOwnerKey(
   return normalizeOwnerKey(ownerKey) ?? state.activeOwnerKey;
 }
 
+function deactivateOwnerPin(ownerKey: SandboxOwnerKey): void {
+  const pins = usePinnedArtifactStore.getState();
+  // A second window may have its own pin for the same chat. Only detach this owner's pin.
+  if (pins.activeArtifactByOwnerKey[ownerKey]) {
+    pins.deactivateOwnerArtifacts(ownerKey);
+  }
+}
+
 export function resolveTargetSandboxOwnerKey(
   state: Pick<SandboxWorkbenchStore, 'activeOwnerKey'>,
   ownerKey?: SandboxOwnerKey,
@@ -278,6 +289,8 @@ export const useSandboxWorkbenchStore = create<SandboxWorkbenchStore>((set, get)
 
   openSession: (input, ownerKey) => {
     const session = createSandboxSession(input);
+    const resolvedOwnerKey = resolveOwnerKey(get(), ownerKey);
+    if (!session.artifactId) deactivateOwnerPin(resolvedOwnerKey);
     const initialRevisionState: SandboxSessionRevisionState = {
       revisions: [
         {
@@ -290,7 +303,6 @@ export const useSandboxWorkbenchStore = create<SandboxWorkbenchStore>((set, get)
       initialContent: session.content,
     };
     set((state) => {
-      const resolvedOwnerKey = resolveOwnerKey(state, ownerKey);
       const ownerState: SandboxWorkbenchOwnerState = {
         activeSession: session,
         isOpen: true,
@@ -351,9 +363,7 @@ export const useSandboxWorkbenchStore = create<SandboxWorkbenchStore>((set, get)
   },
 
   closeWorkbench: (ownerKey) => {
-    const currentState = get();
-    const resolvedOwnerKey = resolveOwnerKey(currentState, ownerKey);
-    const prevSession = selectSandboxWorkbenchOwnerState(currentState, resolvedOwnerKey).activeSession;
+    const resolvedOwnerKey = resolveOwnerKey(get(), ownerKey);
     set((state) => {
       const current = selectSandboxWorkbenchOwnerState(state, resolvedOwnerKey);
       if (!current.isOpen) return state;
@@ -363,9 +373,7 @@ export const useSandboxWorkbenchStore = create<SandboxWorkbenchStore>((set, get)
         ...(state.activeOwnerKey === resolvedOwnerKey ? ownerState : {}),
       };
     });
-    usePinnedArtifactStore
-      .getState()
-      .deactivateOwnerArtifacts(resolvedOwnerKey, prevSession?.sessionId);
+    deactivateOwnerPin(resolvedOwnerKey);
   },
 
   closeSession: (ownerKey) => {
@@ -379,19 +387,14 @@ export const useSandboxWorkbenchStore = create<SandboxWorkbenchStore>((set, get)
       }
     }
     set((state) => disposeOwnerState(state, resolvedOwnerKey));
-    usePinnedArtifactStore
-      .getState()
-      .deactivateOwnerArtifacts(resolvedOwnerKey, prevSession?.sessionId);
+    deactivateOwnerPin(resolvedOwnerKey);
   },
 
   disposeOwner: (ownerKey) => {
     const normalized = normalizeOwnerKey(ownerKey);
     if (!normalized) return;
-    const prevSession = selectSandboxWorkbenchOwnerState(get(), normalized).activeSession;
     set((state) => disposeOwnerState(state, normalized));
-    usePinnedArtifactStore
-      .getState()
-      .deactivateOwnerArtifacts(normalized, prevSession?.sessionId);
+    deactivateOwnerPin(normalized);
   },
 
   refreshSession: (ownerKey) => {
@@ -666,8 +669,9 @@ export const useSandboxWorkbenchStore = create<SandboxWorkbenchStore>((set, get)
       activeVersion: draft.activeVersion,
       initialContent: draft.initialContent,
     };
+    const resolvedOwnerKey = resolveOwnerKey(get(), ownerKey);
+    deactivateOwnerPin(resolvedOwnerKey);
     set((state) => {
-      const resolvedOwnerKey = resolveOwnerKey(state, ownerKey);
       const ownerState: SandboxWorkbenchOwnerState = {
         activeSession: session,
         isOpen: true,

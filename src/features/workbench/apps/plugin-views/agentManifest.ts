@@ -2,6 +2,7 @@
 import type { UiKernel } from '@/ui-kernel/kernel';
 import type { AgentAffordanceNode, AgentAppContext, AgentJsonValue, AgentObservationPatch, AppAgentManifest } from '../../core/types';
 import { stableAgentRef, stableRevision } from '../agentManifestUtils';
+import { viewRegistrationId } from './viewRegistration';
 
 const CONTROLS = 'button,a[href],input,textarea,select,[role="button"],[role="checkbox"],[role="switch"],[contenteditable="true"]';
 type Control = { ref: string; kind: string; label: string; actions: string[]; disabled: boolean; value?: string | boolean; options?: { value: string; label: string }[] };
@@ -58,10 +59,12 @@ export function createPluginViewAgentManifest(pluginId: string, viewId: string, 
     // Read the mounted version, so an uncommitted React update cannot certify an old page as the new candidate.
     const version = root?.dataset.pluginVersion || null;
     const loadedVersion = plugin?.meta.version ?? null;
-    const viewExists = kernel.slots.list('views').some(entry => entry.owner === pluginId && entry.key === viewId);
-    const status = !window || !viewExists ? 'missing'
-      : root?.querySelector('[data-testid="wb-plugin-view-failed"]') ? 'failed'
-        : !root || version !== loadedVersion || root.querySelector('[data-testid="wb-plugin-view-loading"]') ? 'loading' : 'ready';
+    const entry = kernel.slots.get('views', viewId);
+    const current = entry?.origin === 'community' && entry.owner === pluginId;
+    const mounted = current && root?.dataset.pluginRegistration === viewRegistrationId(entry) && version === loadedVersion;
+    const status = !window || !current ? 'missing'
+      : !mounted || root?.querySelector('[data-testid="wb-plugin-view-loading"]') ? 'loading'
+        : root?.querySelector('[data-testid="wb-plugin-view-failed"]') ? 'failed' : 'ready';
     const controls: Control[] = [];
     if (root && status === 'ready') for (const element of root.querySelectorAll<HTMLElement>(CONTROLS)) {
       if (!visible(element, root)) continue;
@@ -70,7 +73,7 @@ export function createPluginViewAgentManifest(pluginId: string, viewId: string, 
       // Workshop verification is read-only; control values do not grant interaction authority.
       controls.push(info);
     }
-    const text = root ? root.innerText ?? root.textContent ?? '' : '';
+    const text = mounted && root ? root.innerText ?? root.textContent ?? '' : '';
     const errors = kernel.errors.list(pluginId).filter(report => (report.version ?? null) === version).map(report => report.message);
     const state = { pluginId, viewId, version, status, text, errors, controls };
     const affordances: AgentAffordanceNode[] = controls.map(({ options: _options, ...control }) => control);

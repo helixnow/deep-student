@@ -81,16 +81,18 @@ function WorkshopSettingsForm({ settings, values, busy, onChange }: {
   settings: readonly WorkshopSetting[]; values: Record<string, string>; busy?: boolean; onChange: (key: string, value: string) => void;
 }) {
   const { t } = useTranslation('plugin_manager');
+  const formId = React.useId();
   return (
     <div className="space-y-2" data-testid="workshop-settings">
       <WorkshopSectionLabel>{t('workshop.settings.label')}</WorkshopSectionLabel>
       {settings.map(setting => {
-        const id = `workshop-setting-${setting.key}`;
+        const testId = `workshop-setting-${setting.key}`;
+        const id = `${formId}-${testId}`;
         const value = values[setting.key] ?? '';
         return (
           <div key={setting.key} className="space-y-1">
             <label htmlFor={id} className="text-sm">{setting.title}</label>
-            <Input id={id} data-testid={id} type={setting.kind === 'secret' ? 'password' : setting.kind === 'text' ? 'text' : 'url'}
+            <Input id={id} data-testid={testId} type={setting.kind === 'secret' ? 'password' : setting.kind === 'text' ? 'text' : 'url'}
               inputMode={setting.kind === 'text' || setting.kind === 'secret' ? undefined : 'url'}
               value={value} disabled={busy} spellCheck={false} autoComplete={setting.kind === 'secret' ? 'new-password' : 'off'}
               placeholder={setting.kind === 'secret' ? (setting.saved ? t('workshop.settings.secretSaved') : '') : setting.kind === 'text' ? '' : 'https://…'}
@@ -233,15 +235,26 @@ export function WorkshopErrorNotice({ raw, name, busy, tone = 'error', emphasis 
   );
 }
 
-export function WorkshopConfirmationCard({ item, busy, error, embedded = false, onAction, onRepair, onRefresh }: WorkshopConfirmationCardProps) {
+export function WorkshopConfirmationCard(props: WorkshopConfirmationCardProps) {
+  const { item } = props;
+  // Several proposals can share a record. Keep edits over polls, but drop all inputs (including
+  // secrets) as soon as this form closes or another proposal takes its place.
+  const askSettings = Boolean(item.settings?.length) && (item.phase === 'proposed' || workshopRetryable(item));
+  const formKey = askSettings ? JSON.stringify([item.proposalId, item.proposal?.revision ?? item.revision,
+    item.settings?.map(({ key, kind }) => [key, kind])]) : undefined;
+  return <ConfirmationContent key={formKey} {...props} askSettings={askSettings} />;
+}
+
+function ConfirmationContent({ item, busy, error, embedded = false, onAction, onRepair, onRefresh, askSettings }: WorkshopConfirmationCardProps & { askSettings: boolean }) {
   const { t } = useTranslation('plugin_manager');
   const allowed = workshopActions(item.phase);
   const retryable = workshopRetryable(item);
   const deciding = item.phase === 'proposed' || item.phase === 'ready';
   // On a failed work only a retry the user can fix here (a setting) is a card decision; the rest is below the card.
   const actions = allowed.filter(action => action === 'cancel' || (action === 'confirm' && (item.phase !== 'failed' || retryable)));
-  const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries((item.settings ?? []).map(setting => [setting.key, setting.value ?? ''])));
-  const askSettings = Boolean(item.settings?.length) && (item.phase === 'proposed' || retryable);
+  const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(
+    (item.settings ?? []).map(setting => [setting.key, setting.kind === 'secret' ? '' : setting.value ?? '']),
+  ));
   const settingsReady = !askSettings || (item.settings ?? []).every(setting => settingReady(setting, values[setting.key] ?? ''));
   // The version belongs on the title only when it tells the user something: what this modification turns into.
   const titleText = item.previousVersion && item.version ? `${item.name} · v${item.version}` : item.name;
@@ -316,7 +329,8 @@ export function WorkshopConfirmationCard({ item, busy, error, embedded = false, 
     const label = action === 'confirm'
       ? t(`workshop.actions.${confirmKind}`)
       : t(deciding ? 'workshop.actions.decline' : 'workshop.actions.stop');
-    const input = action === 'confirm' && askSettings ? Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.trim()])) : undefined;
+    const input = action === 'confirm' && askSettings && item.settings
+      ? Object.fromEntries(item.settings.map(({ key }) => [key, (values[key] ?? '').trim()])) : undefined;
     return (
       <DsButton key={action} size="sm" variant={action === 'confirm' ? 'primary' : 'outline'} disabled={busy || (action === 'confirm' && !settingsReady)}
         data-testid={`workshop-action-${action === 'confirm' ? confirmKind : (deciding ? 'decline' : 'stop')}`}
