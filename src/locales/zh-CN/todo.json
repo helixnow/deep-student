@@ -454,6 +454,8 @@
     "itemDeleted": "已删除「{{title}}」",
     "itemCompleted": "已完成「{{title}}」",
     "completedWithChildren": "还有 {{count}} 项子任务未完成，已勾选「{{title}}」",
+    "completedWithChildren_one": "还有 {{count}} 项子任务未完成，已勾选「{{title}}」",
+    "completedWithChildren_other": "还有 {{count}} 项子任务未完成，已勾选「{{title}}」",
     "reopenOccurrence": "重开本次",
     "undo": "撤销"
   },
