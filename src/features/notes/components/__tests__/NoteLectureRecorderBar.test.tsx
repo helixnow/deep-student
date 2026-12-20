@@ -65,6 +65,17 @@ describe('lectureAudioSync & NoteLectureRecorderBar', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
   });
 
+  it('keeps each label paired with its own seek offset when timestamps coincide', () => {
+    const spots = [
+      { id: 'a', createdElapsedMs: 84_000, seekSeconds: 79, formattedTime: '01:24', label: '01:24 · 波函数' },
+      { id: 'b', createdElapsedMs: 84_200, seekSeconds: 80, formattedTime: '01:24', label: '坍缩' },
+    ];
+    const input = '[01:24 · 波函数] [01:24 · 坍缩] [01:24 · 个人批注]';
+    const bound = bindPendingLectureMediaRefs(input, 'file_1', spots);
+    expect(bound).toBe('[01:24 · 波函数](mediaref://file_1?t=79) [01:24 · 坍缩](mediaref://file_1?t=80) [01:24 · 个人批注]');
+    expect(bindPendingLectureMediaRefs(bound, 'file_1', spots)).toBe(bound);
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     Object.defineProperty(globalThis, 'MediaRecorder', {

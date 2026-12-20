@@ -46,6 +46,8 @@ export const isAndroid = (): boolean => {
   return !!text && (text[0].includes('android') || text[1].includes('android'));
 };
 
+export const isNativeMobileShell = (): boolean => readShellPlatform()?.kind === 'mobile';
+
 export const isAndroidMobileShell = (): boolean => {
   if (isWebUiShell()) return false;
   const shell = readShellPlatform();
@@ -331,7 +333,7 @@ export const initAndroidSafeArea = (): void => {
 
 // 统一的移动端检测（供前端功能降级使用）：移动端外壳、Android 或 iOS / iPadOS（含伪装成 MacIntel 的 iPadOS 桌面站点模式）。
 export const isMobilePlatform = (): boolean =>
-  readShellPlatform()?.kind === 'mobile' || isAndroid() || isIOS();
+  isNativeMobileShell() || isAndroid() || isIOS();
 
 /**
  * 是否运行在 WebUI（浏览器 / PWA）外壳里。

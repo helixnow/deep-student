@@ -127,69 +127,52 @@ export async function importQuestionsCsvCommand(env: CsvCommandEnv, registry: Cs
   const host = env.importHost();
   if (host === null) fail(AppError.validation('VFS 数据库未初始化'));
 
-  let csvFilePath = request.file_path;
-  let cleanupPath: string | null = null;
-  if (isVirtualUri(request.file_path)) {
-    csvFilePath = await materializeVirtual(env, request.file_path, path.join(env.appDataDir, 'temp_csv_import'));
-    cleanupPath = csvFilePath;
-  } else {
-    await qbankLocalRuntime().preparePickedFile?.(csvFilePath);
-  }
-
-  const strategy = duplicateStrategy(request.duplicate_strategy);
+  // Register before either file-preparation await. Even awaiting an absent
+  // optional picker yields to a cancellation sent in the same turn.
   const importId = request.import_id != null && request.import_id.trim() !== '' ? request.import_id : null;
-  const progressExamId = request.exam_id;
-
-  let cancellation: CsvImportCancellation | null = null;
-  if (importId !== null) {
-    cancellation = registry.register(importId);
-    if (cancellation === null) {
-      if (cleanupPath !== null) {
-        try { qbankLocalRuntime().removeFile(cleanupPath); }
-        catch (error) {
-          env.log.warn(`[csv_import] 清理重复导入的临时 CSV 文件失败 (${cleanupPath}): ${ioMessageFor(error, env.platform)}`);
-        }
-      }
-      fail(AppError.validation('该 CSV 导入仍在进行中，请稍后再试'));
-    }
+  const cancellation = importId === null ? null : registry.register(importId);
+  if (importId !== null && cancellation === null) {
+    fail(AppError.validation('该 CSV 导入仍在进行中，请稍后再试'));
   }
 
-  let outcome: { ok: true; result: CsvImportResult } | { ok: false; error: unknown };
+  let cleanupPath: string | null = null;
+  let failure: QbankServiceError;
   try {
-    outcome = {
-      ok: true,
-      result: await importCsv(host, {
-        file_path: csvFilePath,
+    try {
+      if (isVirtualUri(request.file_path)) {
+        cleanupPath = await materializeVirtual(env, request.file_path, path.join(env.appDataDir, 'temp_csv_import'));
+      } else {
+        await qbankLocalRuntime().preparePickedFile?.(request.file_path);
+      }
+    } catch (error) {
+      // Cancellation won during preparation. importCsv emits Cancelled before
+      // it opens the file, even if the picker also failed.
+      if (!cancellation?.isCancelled()) throw error;
+    }
+
+    try {
+      return await importCsv(host, {
+        file_path: cleanupPath ?? request.file_path,
         exam_id: request.exam_id,
         field_mapping: request.field_mapping,
-        duplicate_strategy: strategy,
+        duplicate_strategy: duplicateStrategy(request.duplicate_strategy),
         folder_id: request.folder_id ?? null,
         exam_name: request.exam_name ?? null,
-      }, payload => env.emitProgress(payload), cancellation),
-    };
-  } catch (error) {
-    // 非 AppError 的异常对应 Rust spawn_blocking 的 JoinError（任务 panic）。
-    outcome = {
-      ok: false,
-      error: error instanceof QbankServiceError
+      }, payload => env.emitProgress(payload), cancellation);
+    } catch (error) {
+      // 非 AppError 的异常对应 Rust spawn_blocking 的 JoinError（任务 panic）。
+      failure = error instanceof QbankServiceError
         ? error
-        : new QbankServiceError(AppError.internal(`CSV 导入任务异常终止: ${appErrorMessage(error)}`)),
-    };
+        : new QbankServiceError(AppError.internal(`CSV 导入任务异常终止: ${appErrorMessage(error)}`));
+    }
+  } finally {
+    if (importId !== null && cancellation !== null) registry.release(importId, cancellation);
+    if (cleanupPath !== null) removeTemp(env, cleanupPath, 'csv_import');
   }
 
-  if (importId !== null && cancellation !== null) registry.release(importId, cancellation);
-
-  if (!outcome.ok) {
-    env.emitProgress({ type: 'Failed', error: appErrorMessage(outcome.error), exam_id: progressExamId });
-  }
-
-  if (cleanupPath !== null) {
-    try { qbankLocalRuntime().removeFile(cleanupPath); }
-    catch (error) { env.log.warn(`[csv_import] 清理临时 CSV 文件失败 (${cleanupPath}): ${ioMessageFor(error, env.platform)}`); }
-  }
-
-  if (!outcome.ok) throw outcome.error;
-  return outcome.result;
+  // A Failed listener may immediately retry the same import id.
+  env.emitProgress({ type: 'Failed', error: appErrorMessage(failure), exam_id: request.exam_id });
+  throw failure;
 }
 
 function exportEncoding(raw: string | null | undefined): ExportEncoding {

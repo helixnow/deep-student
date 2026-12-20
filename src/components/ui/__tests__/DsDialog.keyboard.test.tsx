@@ -43,9 +43,13 @@ describe('DsDialog keyboard layers', () => {
     );
     const view = render(sheet(false));
     const dialog = await screen.findByRole('dialog', { name: 'Import' });
+    // The portal mounts before the sheet's first visible animation frame.
+    await waitFor(() => expect(dialog).toBeVisible());
     expect(dialog.querySelector('.cursor-grab')).toBeNull();
     view.rerender(sheet(true));
-    expect(dialog.querySelector('.cursor-grab')).toBeVisible();
+    const handle = dialog.querySelector('.cursor-grab');
+    expect(handle).toBeInTheDocument();
+    await waitFor(() => expect(handle).toBeVisible());
   });
 
   it('keeps an open dialog visible and focused when it becomes a bottom sheet', async () => {

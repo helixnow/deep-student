@@ -42,7 +42,7 @@ export function actualAppHarness(options: { revision?: string; small?: boolean; 
     'src/app/shell/AppShellChrome.tsx', 'src/app/shell/useViewLayer.tsx',
     'src/app/shell/useAppViewState.ts', 'src/app/shell/useAppNavigation.ts',
     'src/app/shell/useDesktopSidebarLayout.ts', 'src/app/shell/useChatHeaderSession.ts',
-    'src/app/shell/desktopShell.ts', 'src/app/shell/mobileShell.ts',
+    'src/app/shell/desktopShell.ts', 'src/app/shell/mobileShell.ts', 'src/components/ui/visualViewport.ts',
     'src/config/mobileLayout.ts', 'src/config/breakpoints.ts',
     'src/ui-plugins/official/shell/RegisteredViewLayer.tsx',
   ]);

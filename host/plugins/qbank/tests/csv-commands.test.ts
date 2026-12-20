@@ -18,6 +18,7 @@ import vfsRepos from '../../vfs-repos/index.ts';
 import { CsvImportCancellation, type CsvImportProgress, type CsvImportResult, type CsvPreviewResult } from '../src/csv-import.ts';
 import type { CsvExportResult } from '../src/csv-export.ts';
 import { encodeGbk } from '../src/csv-codec.ts';
+import { qbankLocalRuntime, setQbankLocalRuntime } from '../src/local-runtime.ts';
 
 const NOW = '2026-01-01T00:00:00+00:00';
 
@@ -85,6 +86,40 @@ describe('question_import_service.rs csv_import_tests', () => {
       // 结束后令牌已注销：迟到的取消返回 false。
       expect(await f.host.invoke('cancel_questions_csv_import', { importId: 'imp-cancel-first' })).toBe(false);
     } finally {
+      await f.dispose();
+    }
+  });
+
+  it('handles cancellation during picker preparation and releases the id after picker errors', async () => {
+    const f = await fixture();
+    const runtime = qbankLocalRuntime();
+    try {
+      const request = {
+        file_path: f.write('picked.csv', 'question\nfirst row\n'),
+        exam_id: 'picked_exam', field_mapping: { question: 'content' }, import_id: 'imp-picker',
+      };
+      const start = () => f.host.invoke<CsvImportResult>('import_questions_csv', { request });
+      const cancel = () => f.host.invoke('cancel_questions_csv_import', { importId: request.import_id });
+      let rejectPicker!: (error: Error) => void;
+      const picking = new Promise<void>((_, reject) => { rejectPicker = reject; });
+      setQbankLocalRuntime({ ...runtime, preparePickedFile: () => picking });
+
+      const pending = start();
+      expect(await cancel()).toBe(true);
+      rejectPicker(new Error('picker closed'));
+      const cancelled = await pending;
+      expect(cancelled).toMatchObject({ cancelled: true, success_count: 0, total_rows: 0 });
+      expect(f.events).toEqual([{ type: 'Cancelled', ...cancelled }]);
+      expect(f.count('SELECT COUNT(*) FROM questions')).toBe(0);
+      expect(f.count('SELECT COUNT(*) FROM exam_sheets')).toBe(0);
+      expect(await cancel()).toBe(false);
+
+      await expect(start()).rejects.toThrow('picker closed');
+      expect(await cancel()).toBe(false);
+      setQbankLocalRuntime(runtime);
+      await expect(start()).resolves.toMatchObject({ cancelled: false, success_count: 1 });
+    } finally {
+      setQbankLocalRuntime(runtime);
       await f.dispose();
     }
   });
@@ -175,7 +210,7 @@ describe('import_questions_csv (commands.rs:1709)', () => {
         '1,1+1=?,A. 1;B. 2,B,单选,简单,"数学,基础"',
         '2,  ,,,,,',
         '3,1+1=?,,,,,',
-        '4,地球是圆的,,对,判断题,3,[\"地理\"]',
+        '4,地球是圆的,,对,判断题,3,["地理"]',
       ].join('\n'));
       const result = await f.host.invoke<CsvImportResult>('import_questions_csv', { request: {
         file_path: file,

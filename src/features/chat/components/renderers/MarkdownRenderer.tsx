@@ -1048,11 +1048,13 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
     }
   }, [processedContent, isStreaming]);
 
+  // Most messages have no app links. Avoid an extra tree walk on every streaming update.
+  const hasNoteLinks = processedContent.includes('note:');
   const remarkPlugins = useMemo(() => [
-    noteLinks,
+    ...(hasNoteLinks ? [noteLinks] : []),
     ...resolveMarkdownPlugins(remarkEntries, { citations: shouldEnableCitations }, reportPluginError('markdown.remark')),
     ...(extraRemarkPlugins || []),
-  ], [remarkEntries, extraRemarkPlugins, shouldEnableCitations, reportPluginError]);
+  ], [hasNoteLinks, remarkEntries, extraRemarkPlugins, shouldEnableCitations, reportPluginError]);
 
   const rehypePlugins = useMemo(
     () => resolveMarkdownPlugins(rehypeEntries, { searchQuery }, reportPluginError('markdown.rehype')),

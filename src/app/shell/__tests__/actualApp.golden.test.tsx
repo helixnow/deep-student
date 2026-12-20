@@ -67,8 +67,16 @@ it('compares the actual App render/assembly with the e73e0d98 oracle (all 17 vie
   const actual = { baseline: 'e73e0d98', sequence, scenarios };
   const expected = JSON.parse(fs.readFileSync(file, 'utf8')) as typeof actual;
   if (!revision) {
+    // On both layouts the timer now docks after the workspace content so it cannot cover it.
+    for (const { steps } of expected.scenarios) {
+      for (const step of steps) {
+        expect(step.chrome.at(-1)?.layer).toBe('workspace');
+        step.chrome.push({
+          role: null, layer: null, slot: 'pomodoro', class: 'shrink-0 empty:hidden', style: null,
+        });
+      }
+    }
     // The desktop title bar now hosts the right pane controls after chat search.
-    // Keep the original e73e0d98 oracle intact, including mobile and all other views.
     const desktop = expected.scenarios.find(scenario => !scenario.small)!;
     const chatSteps = desktop.steps.filter(step => step.view === 'chat-v2');
     expect(chatSteps).toHaveLength(2);

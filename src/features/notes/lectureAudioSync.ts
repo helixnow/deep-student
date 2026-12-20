@@ -111,6 +111,12 @@ export function stripPendingLectureMediaRefs(markdown: string): string {
     .replace(/mediaref:\/\/pending-lecture-audio(?:\?t=\d+)?/g, '');
 }
 
+function lectureMarkerText(timeText: string, label?: string): string {
+  const text = label?.trim();
+  if (!text || text.startsWith(timeText)) return text || timeText;
+  return `${timeText} · ${text}`;
+}
+
 /**
  * Builds a timestamp marker or clickable `mediaref://` link for a lecture moment.
  * When `audioAssetId` is not yet persisted, emits a clean plain-text `[mm:ss · label]`
@@ -123,11 +129,7 @@ export function buildLectureTimestampMarkdownLink(options: {
   label?: string;
 }): string {
   const safeSec = Math.max(0, Math.floor(options.seconds));
-  const timeText = formatLectureTimestamp(safeSec);
-  const rawLabel = options.label?.trim() ?? '';
-  const linkLabel = rawLabel
-    ? (rawLabel.startsWith(timeText) ? rawLabel : `${timeText} · ${rawLabel}`)
-    : timeText;
+  const linkLabel = lectureMarkerText(formatLectureTimestamp(safeSec), options.label);
   const cleanAssetId = options.audioAssetId?.trim() ?? '';
   if (!cleanAssetId) {
     return `[${linkLabel}]`;
@@ -158,12 +160,13 @@ export function bindPendingLectureMediaRefs(
     );
   }
 
-  const seekByFormattedTime = new Map<string, number>();
-  if (confusedSpots) {
-    for (const spot of confusedSpots) {
-      if (!seekByFormattedTime.has(spot.formattedTime)) {
-        seekByFormattedTime.set(spot.formattedTime, Math.max(0, Math.floor(spot.seekSeconds)));
-      }
+  // A spot can carry either its short label or the complete timestamped marker.
+  // Pair the displayed text with its own pre-roll seek time, even within one second.
+  const seekByMarker = new Map<string, number>();
+  for (const spot of confusedSpots ?? []) {
+    const marker = lectureMarkerText(spot.formattedTime, spot.label);
+    if (!seekByMarker.has(marker)) {
+      seekByMarker.set(marker, Math.max(0, Math.floor(spot.seekSeconds)));
     }
   }
 
@@ -172,12 +175,10 @@ export function bindPendingLectureMediaRefs(
   next = next.replace(
     /\\?\[(\d{2}:\d{2}(?::\d{2})?)\s*·\s*([^\]\r\n]+?)\\?\](?!\\?\()/g,
     (full, timeText: string, restLabel: string) => {
-      if (confusedSpots && !confusedSpots.some(
-        (spot) => spot.formattedTime === timeText && spot.label === restLabel.trim(),
-      )) return full;
-      const seekSec =
-        seekByFormattedTime.get(timeText) ?? parseLectureTimestampSeconds(timeText);
-      return `[${timeText} · ${restLabel.trim()}](${buildMediaRefHref(cleanId, seekSec)})`;
+      const marker = `${timeText} · ${restLabel.trim()}`;
+      const seekSec = seekByMarker.get(marker);
+      if (confusedSpots && seekSec === undefined) return full;
+      return `[${marker}](${buildMediaRefHref(cleanId, seekSec ?? parseLectureTimestampSeconds(timeText))})`;
     },
   );
 

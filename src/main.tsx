@@ -16,8 +16,7 @@ import { dstuDebugLog } from '@/shared/debug/channels/dstu';
 import { debugMasterSwitch, debugLog } from './debug-panel/debugMasterSwitch';
 // ★ 平台检测初始化（为 Android WebView 兼容性添加 CSS 类）
 import { getErrorMessage } from './utils/errorUtils';
-import { initPlatformClasses } from './utils/platform';
-import { readShellPlatform } from './ui-kernel/services/shell-platform';
+import { initPlatformClasses, isNativeMobileShell } from './utils/platform';
 // ★ 材质档位提前初始化：把 data-wb-material 写到 <html>，让应用壳（侧边栏毛玻璃、
 // composer/菜单 blur、全屏遮罩）在不进入工作台时也能按档位降级。
 // materialTier 模块只依赖 utils/platform，不会把 workbench 主体拖进首屏 chunk。
@@ -428,7 +427,7 @@ const STARTUP_PREFLIGHT_TIMEOUT_MS = BACKEND_STARTUP_GATE_MS + 15_000;
 const PREFLIGHT_ATTEMPT_TIMEOUT_MS = 10_000;
 // Mobile queues both checks behind the same Worker startup, including OPFS
 // migrations. A shorter timeout here used to reject a healthy slow startup.
-const MAINTENANCE_STATUS_TIMEOUT_MS = readShellPlatform()?.kind === 'mobile'
+const MAINTENANCE_STATUS_TIMEOUT_MS = isNativeMobileShell()
   ? STARTUP_PREFLIGHT_TIMEOUT_MS
   : 30_000;
 

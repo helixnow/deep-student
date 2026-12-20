@@ -76,7 +76,8 @@ vi.mock('@/utils/pickWebViewFiles', () => ({
   pickWebViewFiles: (...args: unknown[]) => mocks.pickWebViewFiles(...args),
 }));
 
-vi.mock('@/utils/platform', () => ({
+vi.mock('@/utils/platform', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/utils/platform')>(),
   isAndroidMobileShell: () => false,
   isMobilePlatform: () => false,
   isWebUiShell: () => true,

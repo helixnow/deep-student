@@ -15,9 +15,6 @@ vi.mock('@/utils/chatApi', async (importOriginal) => ({
 vi.mock('@/hooks/useBreakpoint', () => ({
   useBreakpoint: () => ({ isSmallScreen: false }),
 }));
-vi.mock('@/hooks/useEventRegistry', () => ({
-  useEventRegistry: vi.fn(),
-}));
 vi.mock('../useFlashcardsMobileChrome', () => ({
   useFlashcardsMobileChrome: () => false,
 }));
