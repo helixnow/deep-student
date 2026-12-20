@@ -89,7 +89,7 @@ export const PomodoroMiniWindow: React.FC = () => {
   }, [state]);
 
   const sendCommand = (action: PomodoroMiniCommand['action']) => {
-    void emit(EVT_MINI_COMMAND, { action });
+    void emit(EVT_MINI_COMMAND, { action, phaseKey: state?.phaseKey });
   };
 
   const handleClose = () => {

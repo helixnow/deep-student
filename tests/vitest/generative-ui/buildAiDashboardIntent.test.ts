@@ -80,4 +80,36 @@ describe('buildAiDashboardIntent', () => {
     expect(intent.blocks.some((b) => b.type === 'review-calendar')).toBe(true);
     expectValidIntent(intent);
   });
+
+  it('does not draw a stale calendar, empty chart or all-clear when all sources fail', () => {
+    const intent = buildAiDashboardIntent(
+      { dueFlashcards: 6, activeAnkiTasks: 3, reviewDays: [{ date: '2026-08-24', dueCount: 6 }],
+        unavailable: { cards: true, ankiTasks: true, todos: true, notes: true, mistakes: true } },
+      { ...labels, unavailable: 'Unavailable' },
+    );
+    expectValidIntent(intent);
+    expect(intent.blocks.some(b => ['alert', 'chart', 'review-calendar', 'table'].includes(b.type))).toBe(false);
+    for (const id of ['dashboard-due-flashcards', 'dashboard-anki-tasks']) {
+      expect(intent.blocks.find(b => b.id === id)?.props).toMatchObject({ value: '—', trendLabel: 'Unavailable' });
+    }
+    expect(intent.blocks.find(b => b.type === 'list')?.props?.emptyLabel).toBe('Unavailable');
+  });
+
+  it('keeps failed sources out of workload counts and avoids an incorrect all-clear', () => {
+    const intent = buildAiDashboardIntent(
+      { dueFlashcards: 0, dueNotes: 0, pendingTodos: 0, unavailable: { notes: true, todos: true } },
+      { ...labels, dueNotesTitle: 'Notes due', unavailable: 'Unavailable' },
+    );
+    expectValidIntent(intent);
+    expect(intent.blocks.some((b) => b.type === 'alert')).toBe(false);
+    expect(intent.blocks.find((b) => b.id === 'dashboard-due-notes')?.props).toMatchObject({
+      value: '—', trendLabel: 'Unavailable',
+    });
+    expect(intent.blocks.find((b) => b.id === 'dashboard-todos')?.props).toMatchObject({
+      value: '—', trendLabel: 'Unavailable',
+    });
+    expect(intent.blocks.find((b) => b.type === 'chart')?.props?.categories)
+      .toEqual(['Due flashcards', 'Active tasks']);
+    expect(intent.blocks.find((b) => b.type === 'list')?.props?.emptyLabel).toBe('Unavailable');
+  });
 });

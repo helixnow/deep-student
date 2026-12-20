@@ -17,7 +17,7 @@ import type { ProjectionInstance, ProjectionSource } from '../../core/projection
 import type { AppBadge } from '../../core/types';
 
 interface DocumentSessionLite {
-  activeTasks?: number;
+  activeTasks: number;
   pausedTasks?: number;
 }
 
@@ -37,10 +37,20 @@ let refreshAgain = false;
 let watcherRunning = false;
 const listeners = new Set<(count: number) => void>();
 
-function setCount(count: number): void {
-  if (count === activeTaskCount) return;
-  activeTaskCount = count;
-  for (const fn of Array.from(listeners)) fn(count);
+// A new snapshot can invalidate or restore the same count without changing
+// the last successful Dock badge. Undefined means the first read is pending.
+let snapshot: number | null | undefined;
+export function getAnkiTaskSnapshot() {
+  return snapshot;
+}
+
+function setCount(count: number | null): void {
+  if (count === snapshot) return;
+  snapshot = count;
+  const badgeChanged = count != null && count !== activeTaskCount;
+  if (count != null) activeTaskCount = count;
+  for (const fn of Array.from(listeners)) fn(activeTaskCount);
+  if (!badgeChanged) return;
   // 推送 Dock 角标即时重读 badgeSource（typeId 见 register.tsx taskDashboard）
   notifyAppBadgeChanged('taskDashboard');
 }
@@ -84,11 +94,12 @@ export function refreshAnkiTaskCount(): Promise<void> {
           limit: SESSION_LIMIT,
         });
         const count = Array.isArray(sessions)
-          ? sessions.reduce((sum, s) => sum + (s.activeTasks ?? 0), 0)
-          : 0;
+          && sessions.every(s => Number.isSafeInteger(s?.activeTasks) && s.activeTasks >= 0)
+          ? sessions.reduce((sum, s) => sum + s.activeTasks, 0)
+          : null;
         setCount(count);
       } catch {
-        // 非 Tauri 环境 / 后端不可用：保持上次计数
+        setCount(null);
       }
     } while (refreshAgain);
   })().finally(() => {

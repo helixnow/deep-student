@@ -33,11 +33,13 @@ vi.mock('@/features/generative-ui/handlers/workbenchLearningHandlers', () => ({
 
 vi.mock('@/features/workbench/apps/system/flashcardsDueSource', () => ({
   getFlashcardsDueCount: () => 4,
+  getFlashcardsDueSnapshot: () => 4,
   subscribeFlashcardsDueCount: () => () => {},
 }));
 
 vi.mock('@/features/workbench/apps/system/ankiTaskSource', () => ({
   getActiveAnkiTaskCount: () => 2,
+  getAnkiTaskSnapshot: () => 2,
   subscribeAnkiTaskCount: () => () => {},
 }));
 

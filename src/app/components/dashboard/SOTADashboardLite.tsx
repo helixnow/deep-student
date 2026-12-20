@@ -11,7 +11,7 @@ import { Badge } from '@/components/ui/shad/Badge';
 import { DsButton } from '@/components/ui/DsButton';
 import { TodayCommandCenter } from './TodayCommandCenter';
 import { DESIGN } from '@/components/dashboard/design';
-import '@/components/dashboard/coreStats';
+import { useDashboardStatisticsWithFallback } from '@/components/dashboard/coreStats';
 import '@/components/dashboard/coreCharts';
 import { SlotOutlet } from '@/ui-kernel/outlet';
 import { useOptionalUiKernel } from '@/ui-kernel/react';
@@ -45,6 +45,7 @@ export const SOTADashboard: React.FC<SOTADashboardProps> = ({ onBack, embedded =
     refreshInterval: 60000
   });
   const { t } = useTranslation('data');
+  const enhancedStats = useDashboardStatisticsWithFallback(data?.enhanced as DashboardStatistics | undefined);
   const { t: tCommon } = useTranslation('common');
   const { isSmallScreen } = useBreakpoint();
   const platform = useOptionalUiKernel()?.platform.kind;
@@ -85,7 +86,7 @@ export const SOTADashboard: React.FC<SOTADashboardProps> = ({ onBack, embedded =
     
     const exportData = {
       timestamp: new Date().toISOString(),
-      statistics: data
+      statistics: { ...data, enhanced: enhancedStats }
     };
     const json = JSON.stringify(exportData, null, 2);
     const defaultFileName = `statistics-${new Date().toISOString().split('T')[0]}.json`;
@@ -108,7 +109,7 @@ export const SOTADashboard: React.FC<SOTADashboardProps> = ({ onBack, embedded =
       a.click();
       URL.revokeObjectURL(url);
     }
-  }, [data, t]);
+  }, [data, enhancedStats, t]);
   exportDataRef.current = exportData;
 
   const hasDesktopHeaderHost = useHasDesktopHeaderHost();
@@ -136,13 +137,12 @@ export const SOTADashboard: React.FC<SOTADashboardProps> = ({ onBack, embedded =
     useClassicDesktopHeader,
   );
 
-  const enhancedStats = data?.enhanced as DashboardStatistics | undefined;
   const onPlatform = (entry: { value: { platforms?: readonly string[] } }) =>
     !platform || !entry.value.platforms || entry.value.platforms.includes(platform);
 
   // 渲染统一内容 - 显示所有模块的统计数据
-  const renderUnifiedContent = () => {
-    if (loading && !data) {
+  const renderStatisticsStatus = () => {
+    if ((loading || isRefreshing) && !data) {
       return (
         <div className="sota-loading">
           <SpinnerGap size={48} className="sota-spinner" />
@@ -151,16 +151,19 @@ export const SOTADashboard: React.FC<SOTADashboardProps> = ({ onBack, embedded =
       );
     }
 
-    if (error && !data) {
+    if (error) {
       return (
-        <div className="sota-error">
+        <div role="alert" className={data ? 'mb-3 flex items-center gap-2' : 'sota-error'}>
           <WarningCircle size={48} color={DESIGN.colors.danger} />
           <p>{t('load_failed')}: {error.message}</p>
-          <DsButton onClick={refresh} className="mt-2">{tCommon('actions.retry')}</DsButton>
+          <DsButton onClick={() => void refresh().catch(() => {})} className="mt-2">{tCommon('actions.retry')}</DsButton>
         </div>
       );
     }
+    return null;
+  };
 
+  const renderUnifiedContent = () => {
     return (
       <div className="sota-unified-content">
         {/* 独立桌面壳与移动端操作均已收口至全局统一顶栏；仅嵌入态或无壳宿主时保留局部操作行 */}
@@ -201,9 +204,10 @@ export const SOTADashboard: React.FC<SOTADashboardProps> = ({ onBack, embedded =
 
         {/* ★ 5.1 今日指挥中心：可行动入口置顶，统计下沉 */}
         <TodayCommandCenter onNavigate={onNavigate} />
+        {renderStatisticsStatus()}
 
         {/* 所有统计卡片平铺展示：`dashboard.stats`（官方卡片见 @/components/dashboard/coreStats） */}
-        <div className="sota-stats-grid">
+        {(data || !(loading || isRefreshing || error)) && <div className="sota-stats-grid">
           <SlotOutlet
             name="dashboard.stats"
             entries={unattachedStats}
@@ -213,7 +217,7 @@ export const SOTADashboard: React.FC<SOTADashboardProps> = ({ onBack, embedded =
               return <Stat statistics={enhancedStats} />;
             }}
           />
-        </div>
+        </div>}
 
         {/* 图表区域：`dashboard.charts`（官方图表见 @/components/dashboard/coreCharts）；没有一张图有数据时显示空卡片 */}
         {enhancedStats ? (

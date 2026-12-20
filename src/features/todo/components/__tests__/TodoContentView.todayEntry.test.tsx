@@ -2,7 +2,9 @@ import React from 'react';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { setViewFilter, setWorkspaceView, initialize } = vi.hoisted(() => ({
+const { setViewFilter, setWorkspaceView, initialize, setActiveList, current } = vi.hoisted(() => ({
+  current: { listId: 'inbox' as string | null, view: 'all' },
+  setActiveList: vi.fn(),
   setViewFilter: vi.fn(),
   setWorkspaceView: vi.fn(),
   initialize: vi.fn(async () => {}),
@@ -40,10 +42,10 @@ vi.mock('../../stores/useTodoStore', () => ({
   useTodoStore: Object.assign(
     () => ({
       initialize,
-      setActiveList: vi.fn(),
+      setActiveList,
       setViewFilter,
-      activeListId: 'inbox',
-      filter: { view: 'all', search: '', priorityFilter: null, showCompleted: false },
+      activeListId: current.listId,
+      filter: { view: current.view, search: '', priorityFilter: null, showCompleted: false },
       lists: [{ id: 'inbox', title: '收件箱' }],
       items: [],
       selectedItemId: null,
@@ -67,7 +69,27 @@ import { TodoContentView } from '../TodoContentView';
 describe('TodoContentView — Today Learning direct entry', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    current.listId = 'inbox';
+    current.view = 'all';
     localStorage.clear();
+  });
+
+  it('opens the requested list once and allows later sidebar navigation until a new launch', async () => {
+    const { rerender } = render(<TodoContentView todoListId="study" />);
+    await waitFor(() => expect(setActiveList).toHaveBeenCalledWith('study'));
+    current.listId = 'study';
+    rerender(<TodoContentView todoListId="study" />);
+    setActiveList.mockClear();
+
+    current.listId = null;
+    current.view = 'today';
+    rerender(<TodoContentView todoListId="study" />);
+    expect(setActiveList).not.toHaveBeenCalled();
+    expect(setViewFilter).not.toHaveBeenCalled();
+
+    rerender(<TodoContentView todoListId="work" />);
+    expect(setActiveList).toHaveBeenCalledWith('work');
+    expect(setViewFilter).toHaveBeenCalledWith('all');
   });
 
   it('consumes todo.pendingSmartView="today" after initialize on mount', async () => {

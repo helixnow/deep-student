@@ -13,6 +13,7 @@ import {
   flashcardsDueBadgeSource,
   flashcardsDueProjectionSource,
   getFlashcardsDueCount,
+  getFlashcardsDueSnapshot,
   refreshFlashcardsDueCount,
   startFlashcardsDueWatcher,
   stopFlashcardsDueWatcher,
@@ -60,6 +61,26 @@ describe('flashcardsDueSource', () => {
     expect(getFlashcardsDueCount()).toBe(2);
   });
 
+  it('keeps the Dock badge but tells subscribers about a failed read and recovery to the same count', async () => {
+    invokeMock.mockResolvedValue({ due: 2 });
+    const changed = vi.fn();
+    const stop = subscribeFlashcardsDueCount(changed);
+    try {
+      await refreshFlashcardsDueCount();
+      changed.mockClear();
+      invokeMock.mockRejectedValueOnce(new Error('offline'));
+      await refreshFlashcardsDueCount();
+      expect(getFlashcardsDueCount()).toBe(2);
+      expect(getFlashcardsDueSnapshot()).toBeNull();
+      expect(changed).toHaveBeenCalledTimes(1);
+      await refreshFlashcardsDueCount();
+      expect(getFlashcardsDueSnapshot()).toBe(2);
+      expect(changed).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+    }
+  });
+
   it('无法解析的返回保持上次计数', async () => {
     invokeMock.mockResolvedValue({ due: 1 });
     await refreshFlashcardsDueCount();
@@ -68,6 +89,7 @@ describe('flashcardsDueSource', () => {
     invokeMock.mockResolvedValue(null);
     await refreshFlashcardsDueCount();
     expect(getFlashcardsDueCount()).toBe(1);
+    expect(getFlashcardsDueSnapshot()).toBeNull();
   });
 
   it('projection source 为 badge-only：subscribe 启动 watcher 并按计数产出 0/1 个实例', async () => {

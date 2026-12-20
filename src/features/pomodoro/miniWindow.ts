@@ -5,11 +5,11 @@
  * 切到其他应用（网页/PDF）也能看到倒计时。
  *
  * 事件协议（全局广播）：
- * - pomodoro-mini:state   主窗口 → 小窗：{ mode, status, timeLeft, taskTitle, strictMode, progress?, countUp? }
- * - pomodoro-mini:command 小窗 → 主窗口：{ action: 'pause' | 'resume' | 'stop' | 'finish' }
+ * - pomodoro-mini:state   主窗口 → 小窗：{ mode, status, timeLeft, taskTitle, strictMode, progress?, countUp?, phaseKey? }
+ * - pomodoro-mini:command 小窗 → 主窗口：{ action: 'pause' | 'resume' | 'stop' | 'finish', phaseKey? }
  * - pomodoro-mini:ready   小窗 → 主窗口：挂载完成，请求立即广播一次状态
  *
- * 向后兼容约定：事件名与既有字段不变；state 只增可选字段，command 只增 action 值
+ * 向后兼容约定：事件名与既有字段不变；只增可选字段或 action 值
  * （旧小窗遇到未知字段/新主窗遇到旧 command 均无副作用）。
  */
 import { emit } from '@tauri-apps/api/event';
@@ -30,11 +30,14 @@ export interface PomodoroMiniState {
   progress?: number;
   /** 当前工作阶段是否正计时（小窗据此显示"完成"按钮）；旧版主窗口不发送 */
   countUp?: boolean;
+  /** 小窗操作时原样回传，避免延迟的命令误作用于另一阶段。 */
+  phaseKey?: string;
 }
 
 export interface PomodoroMiniCommand {
   /** pause/resume/stop 为既有动作；finish = 正计时手动完成（旧版主窗口会忽略） */
   action: 'pause' | 'resume' | 'stop' | 'finish';
+  phaseKey?: string;
 }
 
 function isTauri(): boolean {

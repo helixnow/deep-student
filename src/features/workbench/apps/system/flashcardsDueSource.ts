@@ -26,10 +26,20 @@ let watcherRunning = false;
 let unsubscribeDueRefresh: (() => void) | null = null;
 const listeners = new Set<(count: number) => void>();
 
-function setCount(count: number): void {
-  if (count === dueCount) return;
-  dueCount = count;
-  for (const fn of Array.from(listeners)) fn(count);
+// The Dock keeps its last good badge. A briefing must distinguish a pending
+// first read (undefined), a failed read (null) and a confirmed zero.
+let snapshot: number | null | undefined;
+export function getFlashcardsDueSnapshot() {
+  return snapshot;
+}
+
+function setCount(count: number | null): void {
+  if (count === snapshot) return;
+  snapshot = count;
+  const badgeChanged = count != null && count !== dueCount;
+  if (count != null) dueCount = count;
+  for (const fn of Array.from(listeners)) fn(dueCount);
+  if (!badgeChanged) return;
   // 推送 Dock 角标即时重读 badgeSource（typeId 见 register.tsx flashcards）
   notifyAppBadgeChanged('flashcards');
 }
@@ -89,13 +99,9 @@ export function refreshFlashcardsDueCount(): Promise<void> {
       refreshAgain = false;
       try {
         const result = await invoke<unknown>('fsrs_get_stats');
-        const due = parseDueFromStats(result);
-        if (due != null) {
-          setCount(due);
-        }
-        // 无法解析：保持上次计数
+        setCount(parseDueFromStats(result));
       } catch {
-        // 非 Tauri 环境 / 后端不可用：保持上次计数
+        setCount(null);
       }
     } while (refreshAgain);
   })().finally(() => {
