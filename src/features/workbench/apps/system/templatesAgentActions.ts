@@ -10,7 +10,7 @@
  * - execute 前后 re-read templateManager 权威状态，`changed` 如实；
  *   no-op 一律 `changed:false` + 结构化 code/hint；
  * - OCC：可选 expectedUpdatedAt 前置校验 + 后端 update_custom_template 的
- *   expected_version CAS（通过 templateManager.updateTemplate 传 version 触发）；
+ *   expected_version CAS（传入本次读取时的版本）；
  * - 撤销诚实：rename/updateContent 注册 inverse；create 注册 deleteTemplate
  *   inverse（精确逆操作）；delete 无回收站（自定义物理删除 / 内置停用墓碑，
  *   界面无恢复入口），不注册 inverse。
@@ -212,8 +212,7 @@ export async function executeRenameTemplate(
   }
   const previousName = current.name;
   try {
-    // version 作为 expected_version 传入后端 CAS（templateManager 内部拆出）
-    await manager.updateTemplate(templateId, { name, version: current.version });
+    await manager.updateTemplate(templateId, { name, expected_version: current.version });
   } catch (error) {
     return failureFromError('renameTemplate', error);
   }
@@ -304,7 +303,7 @@ export async function executeUpdateTemplateContent(
   }
 
   try {
-    await manager.updateTemplate(templateId, { ...patch, version: current.version });
+    await manager.updateTemplate(templateId, { ...patch, expected_version: current.version });
   } catch (error) {
     return failureFromError('updateTemplateContent', error);
   }

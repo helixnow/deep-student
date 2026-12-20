@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { DownloadSimple, FolderSimplePlus, Play, PushPinSimple } from '@phosphor-icons/react';
 import { fileManager } from '@/utils/fileManager';
 import { useTranslation } from 'react-i18next';
@@ -1007,17 +1007,25 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
   const [undoStack, setUndoStack] = useState<string[]>([]);
   const [revision, setRevision] = useState(1);
   const prevPropHtmlRef = useRef(html);
+  const committedHtmlRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (html !== prevPropHtmlRef.current) {
       prevPropHtmlRef.current = html;
+      if (externalVersion !== undefined && committedHtmlRef.current !== html) {
+        // Selecting another historical revision starts a new local undo chain.
+        setUndoStack([]);
+      }
+      committedHtmlRef.current = null;
       setLocalHtml(html);
     }
-  }, [html]);
+  }, [html, externalVersion]);
 
-  const [source, setSource] = useState(() =>
+  const [bufferedSource, setSource] = useState(() =>
     streaming ? repairPartialHtml(localHtml).html : localHtml,
   );
+  // Mount a versioned iframe with the selected source on its very first render.
+  const source = externalVersion !== undefined && !streaming ? html : bufferedSource;
   const latestHtmlRef = useRef(localHtml);
   latestHtmlRef.current = localHtml;
   const lastFlushRef = useRef(0);
@@ -1047,40 +1055,6 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
 
   const sourceHash = useMemo(() => computeWidgetSourceHash(source), [source]);
   const ownerKey = (widgetId || messageId || canvasId).trim();
-
-  const [widgetStateSnapshot, setWidgetStateSnapshot] = useState<WidgetStateInput | null>(() => {
-    const persisted = readWidgetLocalState({
-      widgetId: widgetId || canvasId,
-      messageId,
-      source,
-      sourceHash,
-    });
-    if (persisted) {
-      return {
-        modelContent: persisted.modelContent,
-        privateContent: persisted.privateContent,
-      };
-    }
-    return initialWidgetState ?? null;
-  });
-
-  // 当源码哈希变化时，读取对应源码快照（并由 widgetLocalState 自动清空不兼容的旧快照）
-  useEffect(() => {
-    const persisted = readWidgetLocalState({
-      widgetId: widgetId || canvasId,
-      messageId,
-      source,
-      sourceHash,
-    });
-    if (persisted) {
-      setWidgetStateSnapshot({
-        modelContent: persisted.modelContent,
-        privateContent: persisted.privateContent,
-      });
-    } else {
-      setWidgetStateSnapshot(initialWidgetState ?? null);
-    }
-  }, [ownerKey, widgetId, messageId, canvasId, source, sourceHash, initialWidgetState]);
 
   const postToIframe = useCallback(
     (payload: Record<string, unknown>) => {
@@ -1112,7 +1086,6 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
               privateContent: nextSnapshot.privateContent,
             }
           : null;
-        setWidgetStateSnapshot(nextState);
         postToIframe({
           type: 'ds-canvas-state-sync',
           state: nextState,
@@ -1160,29 +1133,37 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
     });
   }, [answerInput?.answer, answerInput?.submitted, answerInput?.question, postToIframe]);
 
-  // Keep initial snapshot in a ref for srcDoc generation so in-frame setWidgetState
-  // does not remount srcDoc while still providing the latest snapshot on remount/expand.
-  const initialDocStateRef = useRef<WidgetStateInput | null>(widgetStateSnapshot);
-  initialDocStateRef.current = widgetStateSnapshot;
-
-  const srcDoc = useMemo(
-    () =>
-      buildInteractiveHtmlCanvasDocument({
-        html: wrapSandboxRunHtmlWithRuntimeGuard(source),
-        canvasId,
-        answer,
-        widgetState: initialDocStateRef.current,
-        answerInput: answerInput
-          ? {
-              answer: answerInput.answer ?? null,
-              submitted: Boolean(answerInput.submitted),
-              question: answerInput.question ?? null,
-            }
-          : null,
-        theme: themeSnapshot,
-      }),
-    [source, canvasId, answer, themeSnapshot],
-  );
+  // Read the snapshot for this source when building srcDoc. Live updates use
+  // the bridge above, so saving an answer does not reload the document.
+  const answerInputRef = useRef(answerInput);
+  answerInputRef.current = answerInput;
+  const initialWidgetStateRef = useRef(initialWidgetState);
+  initialWidgetStateRef.current = initialWidgetState;
+  const srcDoc = useMemo(() => {
+    const input = answerInputRef.current;
+    const persisted = readWidgetLocalState({
+      widgetId: widgetId || canvasId,
+      messageId,
+      source,
+      sourceHash,
+    });
+    return buildInteractiveHtmlCanvasDocument({
+      html: wrapSandboxRunHtmlWithRuntimeGuard(source),
+      canvasId,
+      answer,
+      widgetState: persisted
+        ? { modelContent: persisted.modelContent, privateContent: persisted.privateContent }
+        : initialWidgetStateRef.current ?? null,
+      answerInput: input
+        ? {
+            answer: input.answer ?? null,
+            submitted: Boolean(input.submitted),
+            question: input.question ?? null,
+          }
+        : null,
+      theme: themeSnapshot,
+    });
+  }, [source, sourceHash, widgetId, messageId, canvasId, answer, themeSnapshot]);
 
   const [executableReady, setExecutableReady] = useState(!streaming);
   useEffect(() => {
@@ -1199,8 +1180,6 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
   onSubmitRef.current = onSubmit;
   const onWidgetStateChangeRef = useRef(onWidgetStateChange);
   onWidgetStateChangeRef.current = onWidgetStateChange;
-  const answerInputRef = useRef(answerInput);
-  answerInputRef.current = answerInput;
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -1250,10 +1229,6 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
             },
             validated,
           );
-          setWidgetStateSnapshot({
-            modelContent: saved.modelContent,
-            privateContent: saved.privateContent,
-          });
           onWidgetStateChangeRef.current?.(saved);
           postToIframe({
             type: 'ds-canvas-ack',
@@ -1382,6 +1357,14 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
   const [patchReplace, setPatchReplace] = useState('');
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState('');
+  const editEpoch = useRef(0);
+
+  // The reply belongs to the document and revision on which the edit was requested.
+  useLayoutEffect(() => {
+    setEditBusy(false);
+    setEditError('');
+    return () => { editEpoch.current += 1; };
+  }, [widgetId, messageId, html, externalVersion]);
   const [isDownloadingHtml, setIsDownloadingHtml] = useState(false);
   const downloadingHtmlRef = useRef(false);
 
@@ -1495,21 +1478,20 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
     (nextHtml: string) => {
       setUndoStack((prev) => [...prev.slice(-(MAX_LOCAL_EDIT_UNDO_STEPS - 1)), localHtml]);
       setLocalHtml(nextHtml);
-      setRevision((prev) => {
-        const nextRev = prev + 1;
-        onHtmlChange?.(nextHtml, nextRev);
-        return nextRev;
-      });
+      committedHtmlRef.current = nextHtml;
+      setRevision(revision + 1);
+      onHtmlChange?.(nextHtml, revision + 1);
       setEditError('');
       setPatchSearch('');
       setPatchReplace('');
       setEditInstruction('');
     },
-    [localHtml, onHtmlChange],
+    [localHtml, onHtmlChange, revision],
   );
 
   const handleApplyEdit = async () => {
     if (editBusy) return;
+    const epoch = editEpoch.current;
     setEditError('');
 
     try {
@@ -1567,6 +1549,7 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
       if (onRequestPatch) {
         setEditBusy(true);
         const result = await onRequestPatch(trimmedInstruction, localHtml);
+        if (editEpoch.current !== epoch) return;
         const nextHtml =
           typeof result === 'string'
             ? result
@@ -1585,9 +1568,11 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
         }),
       );
     } catch (err) {
-      setEditError(err instanceof Error ? err.message : '局部修改应用失败');
+      if (editEpoch.current === epoch) {
+        setEditError(err instanceof Error ? err.message : '局部修改应用失败');
+      }
     } finally {
-      setEditBusy(false);
+      if (editEpoch.current === epoch) setEditBusy(false);
     }
   };
 
@@ -1596,11 +1581,10 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
     const previousHtml = undoStack[undoStack.length - 1];
     setUndoStack((prev) => prev.slice(0, -1));
     setLocalHtml(previousHtml);
-    setRevision((prev) => {
-      const nextRev = Math.max(1, prev - 1);
-      onHtmlChange?.(previousHtml, nextRev);
-      return nextRev;
-    });
+    committedHtmlRef.current = previousHtml;
+    const nextRev = Math.max(1, revision - 1);
+    setRevision(nextRev);
+    onHtmlChange?.(previousHtml, nextRev);
     setEditError('');
   };
 
@@ -1990,7 +1974,13 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
           <code className="sr-only" aria-hidden="true">{localHtml}</code>
           <textarea
             value={sourceDraft}
-            onChange={(e) => setSourceDraft(e.target.value)}
+            onChange={(e) => {
+              if (editBusy) {
+                editEpoch.current += 1;
+                setEditBusy(false);
+              }
+              setSourceDraft(e.target.value);
+            }}
             readOnly={streaming}
             aria-label={t('generativeUi:canvas.htmlSource', 'HTML 源码')}
             placeholder={t('generativeUi:canvas.sourcePlaceholder', '编辑 HTML / CSS / JS 源码…')}
@@ -2024,6 +2014,7 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
           />
         )}
         <iframe
+          key={externalVersion}
           ref={iframeRef}
           className="interactive-html-canvas-frame h-full w-full border-0 bg-transparent"
           sandbox={INTERACTIVE_HTML_CANVAS_SANDBOX}

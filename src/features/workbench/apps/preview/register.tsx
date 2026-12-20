@@ -5,6 +5,7 @@ import type { ActivationContext, ActivationResult, AppDefinition } from '../../c
 import { FILE_PREVIEW_APP_TYPE_ID } from '../content/typeMap';
 import { createResourceContentManifest } from '../content/agentManifests';
 import { requestPdfPageFocus } from '../content/pdfFocusAck';
+import { normalizeResourceInstanceKey } from '../content/resourceIdentity';
 
 const FilePreviewAppWindow = React.lazy(() => import('./FilePreviewAppWindow'));
 
@@ -12,7 +13,7 @@ function parsePage(payload: unknown): number | null {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const record = payload as Record<string, unknown>;
   const value = record.page ?? record.pageNumber;
-  return typeof value === 'number' && Number.isFinite(value) && value > 0
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1
     ? Math.floor(value)
     : null;
 }
@@ -27,7 +28,8 @@ export async function handleFilePreviewActivation(ctx: ActivationContext): Promi
   }
 
   const page = parsePage(ctx.payload);
-  if (!ctx.instanceKey || page == null) {
+  const resourceId = normalizeResourceInstanceKey(ctx.instanceKey);
+  if (!resourceId || page == null) {
     return {
       handled: false,
       code: 'INVALID_ARGS',
@@ -35,7 +37,7 @@ export async function handleFilePreviewActivation(ctx: ActivationContext): Promi
     };
   }
 
-  return requestPdfPageFocus(ctx.instanceKey, page);
+  return requestPdfPageFocus(resourceId, page, ctx.windowId);
 }
 
 export const FILE_PREVIEW_APP_DEFINITION: AppDefinition = {

@@ -904,6 +904,35 @@ describe('fsrsReviewStore rate completion', () => {
     });
   });
 
+  it.each(['library', 'today'] as const)('does not launch a delayed due session after navigating via the library to %s', async (destination) => {
+    let finish!: (value: unknown) => void;
+    mockInvokeByCommand({
+      fsrs_get_due: () => new Promise(resolve => { finish = resolve; }),
+      fsrs_get_stats: { due: 1 },
+    });
+    const { applyLaunchPayload, setScreen } = useFsrsReviewStore.getState();
+    applyLaunchPayload({ screen: 'session', mode: 'due' });
+    setScreen('library');
+    if (destination === 'today') setScreen('today');
+    finish([{ id: 'old', ankiCardId: 'old-card', front: 'Q', back: 'A' }]);
+    await vi.waitFor(() => expect(useFsrsReviewStore.getState().loading).toBe(false));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(useFsrsReviewStore.getState()).toMatchObject({ screen: destination, sessionMode: null });
+  });
+
+  it('discards an in-flight batch after a library deep link closes review', async () => {
+    let finish!: (value: unknown) => void;
+    invokeMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const { applyLaunchPayload, startBatchSession } = useFsrsReviewStore.getState();
+    const started = startBatchSession(['card']);
+    applyLaunchPayload({ screen: 'library' });
+    finish({ states: [{ id: 'state', ankiCardId: 'card', front: 'Q', back: 'A' }] });
+    expect(await started).toBe(false);
+    expect(useFsrsReviewStore.getState()).toMatchObject({
+      screen: 'library', queue: [], loading: false, sessionMode: null, retryBatchRequest: null,
+    });
+  });
+
   it('applyLaunchPayload keeps the current screen and error when due loading fails', async () => {
     mockInvokeByCommand({
       fsrs_get_due: () => { throw new Error('due launch unavailable'); },

@@ -111,16 +111,23 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   // 初始位置 = 本机 localStorage 状态 × metadata 章节级进度（时间戳合并）。
   // 依赖刻意只留 storageKey：metadataProgress 在每次进度落盘后都会变化，
   // 若进依赖会让下方按 initialState 身份重置的加载 effect 反复重载整本书。
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const initialState = useMemo(() => {
-    const local = parseEpubReaderState(localStorage.getItem(storageKey));
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem(storageKey);
+    } catch {
+      // 存储受限时仍按资源记录的章节打开。
+    }
+    const local = parseEpubReaderState(raw);
     const location = resolveInitialEpubLocation(local, metadataProgress);
     return { ...local, ...location };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storageKey]);
   const rootRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const tocRef = useRef<HTMLDivElement>(null);
   const iframeCleanupRef = useRef<(() => void) | null>(null);
+  const loadedChapterRef = useRef<number | null>(null);
   const frameGenerationRef = useRef(0);
   const activeObjectUrlsRef = useRef<{ generation: number; urls: string[] }>({ generation: 0, urls: [] });
   const pendingRevokeBatchesRef = useRef<Array<{ retireOnGeneration: number; urls: string[] }>>([]);
@@ -160,7 +167,8 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     if (isNarrow) setSidebarOpen(false);
   }, [isNarrow, resourceId]);
 
-  const bookLoaded = Boolean(book);
+  // 出错时阅读器 DOM 已卸载，重试成功后需要重新绑定容器监听。
+  const bookLoaded = Boolean(book && !error);
   // 容器是否窄（目录跳章 / 搜索跳转后自动收起侧栏，与手机端一致）
   const compactRef = useRef(false);
   // 划词：正文在 iframe 里，选区由 useIframeTextSelection 换算到宿主坐标，复用 PDF 的划词工具条
@@ -249,6 +257,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     setLoading(true);
     setError(null);
     setBook(null);
+    loadedChapterRef.current = null;
     setSrcDoc('');
     if (activeObjectUrlsRef.current.urls.length > 0) {
       pendingRevokeBatchesRef.current.push({
@@ -291,7 +300,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   }, [base64Content, initialState, reloadGeneration, revokeAllObjectUrls]);
 
   useEffect(() => {
-    if (!book) return;
+    if (!book || error) return;
     let cancelled = false;
     // Re-render of the same chapter (theme/typography change): remember the
     // current scroll progress so it can be restored after the iframe reloads.
@@ -327,11 +336,16 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
           generation: nextGeneration,
           urls: rendered.objectUrls,
         };
+        loadedChapterRef.current = null;
         setSrcDoc(rendered.srcDoc);
         setFrameGeneration(nextGeneration);
       })
       .catch((reason: unknown) => {
         if (!cancelled) {
+          iframeCleanupRef.current?.();
+          iframeCleanupRef.current = null;
+          loadedChapterRef.current = null;
+          setSrcDoc('');
           revokeAllObjectUrls();
           const raw = getErrorMessage(reason);
           const isCorrupt =
@@ -343,7 +357,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
         if (!cancelled) setLoading(false);
       });
     return () => { cancelled = true; };
-  }, [book, chapterIndex, resolvedTheme, fontScale, fontFamily, lineHeight, pageMargin, revokeAllObjectUrls, revokeUrls]);
+  }, [book, error, chapterIndex, resolvedTheme, fontScale, fontFamily, lineHeight, pageMargin, revokeAllObjectUrls, revokeUrls]);
 
   useEffect(() => () => {
     iframeCleanupRef.current?.();
@@ -353,14 +367,16 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   // Debounced persistence: scroll progress updates at rAF frequency, so the
   // localStorage write is delayed and flushed on unmount / window unload.
   const flushPersist = useCallback(() => {
-    if (persistTimerRef.current) {
-      window.clearTimeout(persistTimerRef.current);
-      persistTimerRef.current = 0;
-    }
+    if (!persistTimerRef.current) return;
+    window.clearTimeout(persistTimerRef.current);
+    persistTimerRef.current = 0;
     try {
+      // 另一窗口可能已翻页，旧窗口的防抖回调和卸载都不能覆盖更新的阅读位置。
+      const saved = parseEpubReaderState(localStorage.getItem(storageKey));
+      if (saved.updatedAt > persistStateRef.current.updatedAt) return;
       localStorage.setItem(storageKey, JSON.stringify(persistStateRef.current));
     } catch {
-      // Quota errors are non-fatal for reading.
+      // Storage restrictions and quota errors are non-fatal for reading.
     }
   }, [storageKey]);
 
@@ -377,15 +393,8 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       updatedAt: Date.now(),
     };
     if (persistTimerRef.current) window.clearTimeout(persistTimerRef.current);
-    persistTimerRef.current = window.setTimeout(() => {
-      persistTimerRef.current = 0;
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(persistStateRef.current));
-      } catch {
-        // Quota errors are non-fatal for reading.
-      }
-    }, 500);
-  }, [chapterIndex, chapterProgress, theme, fontScale, fontFamily, lineHeight, pageMargin, storageKey]);
+    persistTimerRef.current = window.setTimeout(flushPersist, 500);
+  }, [chapterIndex, chapterProgress, theme, fontScale, fontFamily, lineHeight, pageMargin, flushPersist]);
 
   // 章节级进度写入资源 metadata（page = 章节序号）。章内滚动仍只进
   // localStorage；lastReadAt 随载荷发送供未来后端使用，当前后端只回读 page。
@@ -429,7 +438,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     };
     root?.addEventListener('epub-preview-open-search', openSearch);
     return () => root?.removeEventListener('epub-preview-open-search', openSearch);
-  }, []);
+  }, [bookLoaded]);
 
   const clearFrameHighlights = useCallback(() => {
     frameMarksRef.current = [];
@@ -558,6 +567,9 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       else iframeRef.current?.contentWindow?.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
       return;
     }
+    iframeCleanupRef.current?.();
+    iframeCleanupRef.current = null;
+    loadedChapterRef.current = null;
     pendingFragmentRef.current = fragment ?? null;
     restoreProgressRef.current = 0;
     chapterProgressRef.current = 0;
@@ -611,6 +623,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     const frameWindow = frame?.contentWindow;
     const document = frame?.contentDocument;
     if (!frameWindow || !document) return;
+    loadedChapterRef.current = chapterIndex;
     frameMarksRef.current = [];
     setFrameMatch(null);
 
@@ -644,6 +657,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       if (frameRequest) return;
       frameRequest = frameWindow.requestAnimationFrame(() => {
         frameRequest = 0;
+        if (loadedChapterRef.current !== chapterIndex || frame !== iframeRef.current) return;
         const maxScroll = Math.max(0, document.documentElement.scrollHeight - frameWindow.innerHeight);
         const progress = maxScroll > 0 ? Math.min(1, frameWindow.scrollY / maxScroll) : 1;
         chapterProgressRef.current = progress;
@@ -841,7 +855,11 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
         actions={[{
           id: 'retry',
           label: t('common:retry'),
-          onClick: () => setReloadGeneration((generation) => generation + 1),
+          onClick: () => {
+            // 单章失败只重试当前章节，整书重载会把进度和阅读偏好退回初始值。
+            if (book) setError(null);
+            else setReloadGeneration((generation) => generation + 1);
+          },
           loading,
         }]}
         className="epub-preview-state"

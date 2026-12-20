@@ -4,6 +4,8 @@ import { useTranslation } from 'react-i18next';
 import { AnimatePresence, motion, useMotionValue, animate } from 'framer-motion';
 import { Pause, Play, Square, Coffee, Brain, ArrowsOut, PictureInPicture, CaretLeft, CaretRight, SkipForward, X } from '@phosphor-icons/react';
 import { usePomodoroStore, syncPomodoroSettingsFromBackend } from '../stores/usePomodoroStore';
+import type { PomodoroState } from '../types';
+import { MIN_FOCUS_SECONDS_FOR_CREDIT } from '../utils/focusDuration';
 import { useLocalDateKey } from '../utils/localDate';
 import { useViewStore } from '@/stores/viewStore';
 import { useWindowStore } from '@/features/workbench/core/windowStore';
@@ -76,6 +78,26 @@ const phaseProgress = (
   const raw = mode === 'work' && countUp ? timeLeft / total : 1 - timeLeft / total;
   return Math.min(1, Math.max(0, raw));
 };
+
+function miniPhaseKey(state: PomodoroState): string {
+  return JSON.stringify([state.sessionStartTime, state.mode, state.status, state.currentTaskId]);
+}
+
+/** 初次就绪和后续刷新都使用本轮锁定的时长与模式。 */
+function broadcastCurrentPhase(): void {
+  const s = usePomodoroStore.getState();
+  const countUp = s.sessionCountUp ?? s.settings.countUp;
+  broadcastPomodoroState({
+    mode: s.mode,
+    status: s.status,
+    timeLeft: s.timeLeft,
+    taskTitle: s.currentTaskTitle,
+    strictMode: s.settings.strictMode,
+    progress: phaseProgress(s.mode, s.timeLeft, countUp, s.settings, s.phaseExtraSeconds, s.sessionDuration),
+    countUp,
+    phaseKey: miniPhaseKey(s),
+  });
+}
 
 /** 拖拽偏移在组件卸载/重挂（切页）间保留（会话级，不持久化） */
 const pillOffset = { x: 0, y: 0 };
@@ -237,17 +259,10 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
   //（与 PomodoroPanel / ImmersiveFocusMode / PomodoroAppWindow 同口径）
   const countUpWork = sessionCountUp ?? settings.countUp;
 
-  useEffect(() => {
-    broadcastPomodoroState({
-      mode,
-      status,
-      timeLeft,
-      taskTitle: currentTaskTitle,
-      strictMode: settings.strictMode,
-      progress: phaseProgress(mode, timeLeft, countUpWork, settings, phaseExtraSeconds, sessionDuration),
-      countUp: countUpWork,
-    });
-  }, [mode, status, timeLeft, currentTaskTitle, settings, countUpWork, phaseExtraSeconds, sessionDuration]);
+  useEffect(broadcastCurrentPhase, [
+    mode, status, timeLeft, currentTaskId, currentTaskTitle, settings,
+    countUpWork, phaseExtraSeconds, sessionDuration, sessionStartTime,
+  ]);
 
   // ★ 3.2 置顶小窗：监听小窗命令 + ready 请求；停止时收回小窗
   useEffect(() => {
@@ -257,28 +272,30 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
     const unlisteners: Array<() => void> = [];
 
     import('@tauri-apps/api/event').then(({ listen }) => {
+      if (disposed) return;
       listen<PomodoroMiniCommand>(EVT_MINI_COMMAND, (event) => {
-        const { pause: doPause, resume: doResume, stop: doStop, completeCurrentSession } = usePomodoroStore.getState();
+        if (disposed) return;
+        const s = usePomodoroStore.getState();
+        if (s.mode === 'idle' || (event.payload.phaseKey != null && event.payload.phaseKey !== miniPhaseKey(s))) {
+          broadcastCurrentPhase();
+          return;
+        }
         switch (event.payload.action) {
-          case 'pause': doPause(); break;
-          case 'resume': doResume(); break;
-          case 'stop': doStop(true); break;
-          case 'finish': completeCurrentSession(); break;
+          case 'pause': s.pause(); break;
+          case 'resume': s.resume(); break;
+          case 'stop': s.stop(true); break;
+          case 'finish':
+            // 老版本小窗没有 phaseKey，仍需拦截重复完成和不再符合条件的操作。
+            if (s.mode === 'work' && s.status === 'running' &&
+                (s.sessionCountUp ?? s.settings.countUp) && s.timeLeft >= MIN_FOCUS_SECONDS_FOR_CREDIT) {
+              s.completeCurrentSession();
+            }
+            break;
         }
       }).then((fn) => { if (disposed) fn(); else unlisteners.push(fn); });
 
       listen(EVT_MINI_READY, () => {
-        const s = usePomodoroStore.getState();
-        const cu = s.sessionCountUp ?? s.settings.countUp;
-        broadcastPomodoroState({
-          mode: s.mode,
-          status: s.status,
-          timeLeft: s.timeLeft,
-          taskTitle: s.currentTaskTitle,
-          strictMode: s.settings.strictMode,
-          progress: phaseProgress(s.mode, s.timeLeft, cu, s.settings, s.phaseExtraSeconds),
-          countUp: cu,
-        });
+        if (!disposed) broadcastCurrentPhase();
       }).then((fn) => { if (disposed) fn(); else unlisteners.push(fn); });
     });
 

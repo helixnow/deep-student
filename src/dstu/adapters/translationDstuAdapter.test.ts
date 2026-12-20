@@ -37,6 +37,13 @@ beforeEach(() => {
 });
 
 describe('translation v2 正文持久化', () => {
+  it('正文读取失败时不把只有语向的节点作为可编辑空稿返回', async () => {
+    const error = new Error('content temporarily unavailable');
+    dstuMocks.get.mockResolvedValue({ ok: true, value: node({ srcLang: 'en', tgtLang: 'zh-CN' }) });
+    dstuMocks.getContent.mockResolvedValue({ ok: false, error });
+    expect(await translationDstuAdapter.getTranslation('tr_test')).toEqual({ ok: false, error });
+  });
+
   it('构建并解析完整会话设置', () => {
     const raw = buildTranslationContent({
       id: 'tr_test',

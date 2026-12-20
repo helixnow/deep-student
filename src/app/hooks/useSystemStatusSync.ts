@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { TFunction } from 'i18next';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
-import type { StartupComponentIssue } from '@/stores/systemStatusStore';
+import type { MaintenanceStatus } from '@/api/dataGovernance';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
@@ -15,28 +15,53 @@ const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'in
  * 并在网络上下线时弹全局通知。从 App.tsx 原样搬出。
  */
 export function useSystemStatusSync(t: TFunction) {
-  // 🆕 任务3：应用启动时同步后端维护模式状态到前端 store
+  // Only release a temporary session this hook acquired on startup. A
+  // dashboard job can take ownership while a status request is in flight.
+  const observedGeneration = useRef<number | null>(null);
   useEffect(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ownsSession = () => observedGeneration.current === useSystemStatusStore.getState().maintenanceGeneration;
+    const recheck = () => {
+      timer = setTimeout(() => {
+        if (!disposed && ownsSession()) void syncMaintenanceStatus();
+      }, 5000);
+    };
     const syncMaintenanceStatus = async () => {
+      const generation = useSystemStatusStore.getState().maintenanceGeneration;
       try {
-        const status = await invoke<{
-          is_in_maintenance_mode: boolean;
-          blocked_components?: string[];
-          component_health?: { components?: StartupComponentIssue[] } | null;
-          component_issues?: StartupComponentIssue[];
-        }>('data_governance_get_maintenance_status');
+        const status = await invoke<MaintenanceStatus>('data_governance_get_maintenance_status');
+        if (disposed) return;
         const componentHealth =
           status.component_health?.components
           ?? status.component_issues
           ?? [];
-        useSystemStatusStore.getState().setComponentHealth(componentHealth);
+        const store = useSystemStatusStore.getState();
+        store.setComponentHealth(componentHealth);
+        if (generation !== store.maintenanceGeneration || store.maintenanceRequiresRestart) return;
         if (status.is_in_maintenance_mode) {
-          useSystemStatusStore.getState().requireMaintenanceRestart(
+          // A running backup/restore also blocks writes. It may still fail
+          // and release its lease, so it does not yet require a restart.
+          if (status.current_operation && !status.component_issues?.length) {
+            if (!store.maintenanceMode) {
+              store.enterMaintenanceMode(t('common:maintenance.banner_description'));
+              observedGeneration.current = useSystemStatusStore.getState().maintenanceGeneration;
+            }
+            if (ownsSession()) recheck();
+            return;
+          }
+          store.requireMaintenanceRestart(
             status.blocked_components?.length
               ? t('common:maintenance.recovery_required')
               : t('common:maintenance.banner_description')
           );
-        } else if (componentHealth.some((entry) => entry.status !== 'healthy')) {
+          return;
+        }
+        if (ownsSession()) {
+          observedGeneration.current = null;
+          store.exitMaintenanceMode();
+        }
+        if (componentHealth.some((entry) => entry.status !== 'healthy')) {
           const affected = componentHealth
             .filter((entry) => entry.status !== 'healthy')
             .map((entry) => entry.component)
@@ -48,11 +73,17 @@ export function useSystemStatusSync(t: TFunction) {
           });
         }
       } catch (err) {
+        if (disposed) return;
+        if (ownsSession()) recheck();
         // 命令可能不存在（旧版后端），静默忽略
         console.warn('[App] 查询后端维护模式状态失败:', err);
       }
     };
-    syncMaintenanceStatus();
+    void syncMaintenanceStatus();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
   }, [t]);
 
   // 🌐 全局网络状态监测

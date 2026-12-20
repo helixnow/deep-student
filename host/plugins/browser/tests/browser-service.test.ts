@@ -14,7 +14,9 @@ import type {
 import type { IpAddress } from '../src/policy.ts';
 import { BrowserFailure } from '../src/error.ts';
 import { BrowserRuntimeService, buildCanonicalVideoTimestampUrl } from '../src/browser-service.ts';
-import type { BrowserDatabase } from '../src/database.ts';
+import { BrowserDatabase } from '../src/database.ts';
+import { getActive, listHistory } from '../repository/index.ts';
+import type { ExtendedSurfaceEventCallbacks } from '../src/surface-host.ts';
 import { f3FeatureFlags, loadF3Flags, settingsStore } from './support/f3-feature-flags.ts';
 import type { JsonValue } from '../src/command-result.ts';
 
@@ -123,6 +125,7 @@ interface Harness {
 }
 
 function harness(options: {
+  db?: BrowserDatabase;
   debug?: boolean; artifactRoot?: (chatSessionId: string) => Promise<string>; activeDir?: string; shellResolver?: boolean;
 } = {}): Harness {
   const settings = new MemorySettings();
@@ -138,7 +141,7 @@ function harness(options: {
   }
   const events: { event: string; payload: unknown }[] = [];
   const service = new BrowserRuntimeService({
-    db: fakeDatabase(options.activeDir),
+    db: options.db ?? fakeDatabase(options.activeDir),
     settings: settings as unknown as SettingsStore,
     surface,
     platform: 'darwin',
@@ -218,6 +221,68 @@ describe('browser runtime service (service.rs state machine)', () => {
     const forward = await service.forward(opened.id);
     expect(forward.url).toBe('https://example.com/next');
     expect(surface.navigations.at(-1)).toBe('forward');
+  });
+
+  it('isolates a foreground popup opened by the page while keeping background popups inactive', async () => {
+    const { service, surface } = harness();
+    const first = { tabId: 'first', url: OPEN_URL, title: 'First', active: true };
+    Object.assign(surface, { listTabs: async () => [first], switchTab: async () => first });
+    const { id } = await service.openSession({ url: first.url });
+    const callbacks = surface.callbacks as ExtendedSurfaceEventCallbacks;
+    const popup = { tabId: 'popup', url: 'https://popup.example/', title: 'Popup' };
+    callbacks.tabOpened?.({ ...popup, active: false });
+    expect(service.getState(id)?.activeTabId).toBe(first.tabId);
+    callbacks.tabOpened?.({ ...popup, active: true });
+    await callbacks.pageFinished(popup.url);
+    expect(service.getState(id)).toMatchObject({ activeTabId: popup.tabId, url: popup.url, canGoBack: false });
+    await service.switchTab(id, first.tabId);
+    expect(service.getHistory(id).map((row) => row.url)).toEqual([first.url]);
+  });
+
+  it('keeps back/forward, title changes and persisted history local to the active tab', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'browser-tab-history-'));
+    cleanup.push(root);
+    const storage = createStorageService({ baseDir: root, dataLocalDir: root });
+    const db = new BrowserDatabase(storage);
+    const { service, surface } = harness({ db });
+    const first = { tabId: 'first', url: OPEN_URL, title: 'First', active: true };
+    const second = { tabId: 'second', url: 'https://other.example/', title: 'Second', active: true };
+    Object.assign(surface, {
+      listTabs: async () => [first],
+      newTab: async () => second,
+      switchTab: async (id: string) => id === first.tabId ? first : second,
+      closeTab: async () => ({ closed: true, remainingCount: 1, activeTab: first }),
+    });
+    try {
+      const { id } = await service.openSession({ url: first.url });
+      await surface.callbacks?.pageFinished(first.url);
+      await service.navigate(id, OPEN_URL + 'next', false, false);
+      await surface.callbacks?.pageFinished(OPEN_URL + 'next');
+      await service.back(id);
+      await surface.callbacks?.pageFinished(first.url);
+      const firstIds = listHistory(db, id, null).map((row) => row.id);
+      await service.newTab(id, second.url);
+      await surface.callbacks?.pageFinished(second.url);
+      expect(service.getState(id)).toMatchObject({ canGoBack: false, canGoForward: false });
+      await service.navigate(id, second.url + 'chapter', false, false);
+      second.url += 'chapter';
+      await surface.callbacks?.pageFinished(second.url);
+      expect(service.getHistory(id).map((entry) => entry.url)).toEqual(['https://other.example/', second.url]);
+      await service.switchTab(id, first.tabId);
+      expect(service.getState(id)).toMatchObject({ canGoBack: false, canGoForward: true, historyIndex: 0 });
+      expect(listHistory(db, id, null).map((row) => row.id)).toEqual(firstIds);
+      expect(getActive(db)).toMatchObject({ currentUrl: first.url, historyIndex: 0 });
+      await service.switchTab(id, second.tabId);
+      expect(service.getState(id)).toMatchObject({ canGoBack: true, canGoForward: false, historyIndex: 1 });
+      expect(listHistory(db, id, null).map((row) => row.url)).toEqual(['https://other.example/', second.url]);
+      await service.closeTab(id, second.tabId);
+      expect(service.getHistory(id).map((entry) => entry.url)).toEqual([first.url, OPEN_URL + 'next']);
+      expect((await service.forward(id)).url).toBe(OPEN_URL + 'next');
+      expect(listHistory(db, null, null)).toHaveLength(4);
+    } finally {
+      await service.closeSession();
+      storage.dispose();
+    }
   });
 
   it('blocks agent navigation to internal addresses before touching the surface', async () => {
@@ -786,10 +851,11 @@ describe('browser runtime service (service.rs state machine)', () => {
         listTabs: async () => [{ tabId: 't1', url: 'https://1.1.1.1/', title: 'One', active: true }],
       });
 
+      const recordError = vi.fn(async (_event: { operation: string }) => {});
       const host = await createTestHost({
         provide: {
           settings: settings as unknown as SettingsStore,
-          log: { logger: () => undefined },
+          log: { logger: () => undefined, recordError },
           browserSurface: surface,
           featureFlags: f3FeatureFlags,
           agentTools: { registerToolExecutors: () => undefined },
@@ -832,6 +898,12 @@ describe('browser runtime service (service.rs state machine)', () => {
           action: 'inspect',
         }, { window: 'main', webview: 'main' });
         expect(videoInspect.ok).toBe(false);
+        expect(recordError.mock.calls.map(([event]) => event.operation)).toEqual([
+          'browser_share_tab',
+          'browser_resume_agent_control',
+          'browser_video_control',
+          'browser_capture_video_moment',
+        ]);
       } finally {
         storage.dispose();
         await host.dispose();

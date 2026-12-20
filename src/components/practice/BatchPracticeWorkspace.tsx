@@ -63,6 +63,7 @@ import { Z_INDEX } from '@/config/zIndex';
 import { isKeyEventFromOtherModal } from '@/utils/modalKeyGuard';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { setPracticeRuntime } from './practiceRuntime';
+import { readUngradedDraft, removeUngradedDraft, saveUngradedDraft } from './ungradedDraft';
 import { formatAnswerMathMarkdown, practiceAnswerText } from './practiceAnswerText';
 import {
   normalizePracticeFeedbackMarkdown,
@@ -84,6 +85,26 @@ function hasAnswer(raw: string | undefined): boolean {
   if (!isAnswered(raw)) return false;
   const envelope = parseImageAnswerEnvelope(raw);
   return envelope ? envelope.images.length > 0 || isAnswered(envelope.text) : true;
+}
+
+async function savePracticeSnapshot(snapshot: PracticeDraft): Promise<PracticeDraft> {
+  try {
+    return await practiceApi.save(snapshot);
+  } catch (error) {
+    // The host may have committed this write before losing the reply. Never
+    // adopt another window's revision just to make the next save succeed.
+    const stored = await practiceApi.getDraft(snapshot.id).catch(() => null);
+    if (stored?.id === snapshot.id && stored.scope_id === snapshot.scope_id &&
+        stored.created_at === snapshot.created_at && stored.revision === snapshot.revision + 1 &&
+        stored.current_index === snapshot.current_index && stored.elapsed_seconds === snapshot.elapsed_seconds &&
+        stored.marked_ids.length === snapshot.marked_ids.length &&
+        stored.marked_ids.every((id, index) => id === snapshot.marked_ids[index]) &&
+        Object.keys(stored.answers).length === Object.keys(snapshot.answers).length &&
+        Object.entries(snapshot.answers).every(([id, answer]) => stored.answers[id] === answer)) {
+      return stored;
+    }
+    throw error;
+  }
 }
 
 function asPracticeQuestion(current: PracticeDraft['questions'][number]) {
@@ -168,7 +189,12 @@ export default function BatchPracticeWorkspace({
   const [draft, setDraft] = useState<PracticeDraft | null>(null);
   const draftRef = useRef<PracticeDraft | null>(null);
   const [attempt, setAttempt] = useState<PracticeAttempt | null>(null);
+  const surfaceId = useRef<string>();
+  surfaceId.current = draft?.id ?? attempt?.id;
   const [ungraded, setUngraded] = useState<{ index: number; answer: string }[]>([]);
+  const [locallySaved, setLocallySaved] = useState(false);
+  const [localSaveError, setLocalSaveError] = useState(false);
+  const hasUnsavedEdits = ungraded.length > 0 && !locallySaved;
   const [ungradedOpen, setUngradedOpen] = useState(false);
   const pendingExit = useRef<((confirmed: boolean) => void) | null>(null);
   const [loading, setLoading] = useState(true);
@@ -249,8 +275,8 @@ export default function BatchPracticeWorkspace({
   const dirtyCallbackRef = useRef(onDirtyChange);
   dirtyCallbackRef.current = onDirtyChange;
   useEffect(() => {
-    onDirtyChange?.(saveState !== 'saved' || uploading || ungraded.length > 0);
-  }, [onDirtyChange, saveState, uploading, ungraded.length]);
+    onDirtyChange?.(saveState !== 'saved' || uploading || hasUnsavedEdits);
+  }, [onDirtyChange, saveState, uploading, hasUnsavedEdits]);
 
   const showAttempt = useCallback((result: PracticeAttempt) => {
     const local = draftRef.current;
@@ -263,7 +289,9 @@ export default function BatchPracticeWorkspace({
         ? [{ index, answer }]
         : [];
     }) : [];
-    setUngraded(edits);
+    const stored = readUngradedDraft(result);
+    setUngraded([...edits, ...stored.filter(row => !edits.some(edit => edit.index === row.index))]);
+    setLocallySaved(!edits.length && stored.length > 0);
     dirtyRef.current = false;
     draftRef.current = null;
     setDraft(null);
@@ -292,7 +320,7 @@ export default function BatchPracticeWorkspace({
         const generation = changeRef.current;
         if (mounted.current) setSaveState('saving');
         try {
-          const saved = await practiceApi.save(snapshot);
+          const saved = await savePracticeSnapshot(snapshot);
           if (draftRef.current?.id !== snapshot.id) return;
           draftRef.current = {
             ...draftRef.current,
@@ -307,18 +335,22 @@ export default function BatchPracticeWorkspace({
             setError(null);
           }
         } catch (error) {
-          // 宿主的到期任务可能在写入途中已经提交。不要再次保存已失效的草稿。
-          if (snapshot.deadline && Date.parse(snapshot.deadline) <= Date.now()) {
-            const completed = await practiceApi.getAttempt(snapshot.id).catch(() => null);
-            if (completed?.submitted_at && completed.id === snapshot.id) {
+          // Another window or the deadline task may already have submitted.
+          // Keep any divergent local answers alongside the official result.
+          if (draftRef.current?.id !== snapshot.id || !mounted.current) throw error;
+          const completed = await practiceApi.getAttempt(snapshot.id).catch(() => null);
+          if (draftRef.current?.id !== snapshot.id || !mounted.current) throw error;
+          if (completed?.submitted_at && completed.id === snapshot.id &&
+              completed.scope_id === snapshot.scope_id && completed.created_at === snapshot.created_at) {
+            if (!uploadingRef.current) {
               showAttempt(completed);
               return;
             }
+            // The timeout handler reconciles again when the last upload finishes.
+            if (snapshot.deadline && Date.parse(snapshot.deadline) <= Date.now()) return;
           }
-          if (mounted.current) {
-            setSaveState('error');
-            setError(getErrorMessage(error));
-          }
+          setSaveState('error');
+          setError(getErrorMessage(error));
           throw error;
         }
       }
@@ -344,13 +376,13 @@ export default function BatchPracticeWorkspace({
     await flush();
     // 刚从过期草稿切换到正式成绩，先让用户看到提交结果。
     if (draftId !== draftRef.current?.id || !mounted.current) return false;
-    if (!ungraded.length) return true;
+    if (!hasUnsavedEdits) return true;
     if (pendingExit.current) return false;
     return new Promise<boolean>(resolve => {
       pendingExit.current = resolve;
       setUngradedOpen(true);
     });
-  }, [flush, ungraded.length]);
+  }, [flush, hasUnsavedEdits]);
 
   useEffect(() => {
     mounted.current = true;
@@ -397,19 +429,26 @@ export default function BatchPracticeWorkspace({
     setError(null);
     setSubmitError(null);
     setUngraded([]);
+    setLocalSaveError(false);
+    setLocallySaved(false);
     setUngradedOpen(false);
     setSheetOpen(false);
+    const loadResult = (completed: PracticeAttempt) => {
+      if (cancelled) return;
+      const restored = readOnly ? [] : readUngradedDraft(completed);
+      setUngraded(restored);
+      setLocallySaved(restored.length > 0);
+      setAttempt(completed);
+      setDraft(null);
+      draftRef.current = null;
+      setIndex(0);
+    };
     const load = async () => {
       try {
         if (readOnly && !submitted) throw new Error(t('batch.readOnly'));
         if (submitted && id) {
           const next = await practiceApi.getAttempt(id);
-          if (!cancelled) {
-            setAttempt(next);
-            setDraft(null);
-            draftRef.current = null;
-            setIndex(0);
-          }
+          loadResult(next);
         } else {
           try {
             const next = request ? await practiceApi.create(request) : await practiceApi.getDraft(id!);
@@ -417,7 +456,7 @@ export default function BatchPracticeWorkspace({
           } catch (error) {
             if (!id) throw error;
             const completed = await practiceApi.getAttempt(id).catch(() => { throw error; });
-            if (!cancelled) { setAttempt(completed); setDraft(null); draftRef.current = null; setIndex(0); }
+            loadResult(completed);
           }
         }
         void practiceApi.resumeGrading().catch(() => {});
@@ -434,15 +473,34 @@ export default function BatchPracticeWorkspace({
     // Identity owns this surface; request object changes must not discard local input.
   }, [id, submitted, installDraft, readOnly]);
 
+  // Polls, notifications and the initial read can finish out of order. Accept a
+  // successful response until a newer one lands, even with a slow polling loop.
+  const attemptReads = useRef({ issued: 0, applied: 0 });
+  const readAttempt = useCallback(async (attemptId: string) => {
+    const version = attemptMutationVersionRef.current;
+    const serial = ++attemptReads.current.issued;
+    const current = () => version === attemptMutationVersionRef.current &&
+      serial > attemptReads.current.applied && surfaceId.current === attemptId;
+    try {
+      const updated = await practiceApi.getAttempt(attemptId);
+      if (!current() || updated?.id !== attemptId) return null;
+      attemptReads.current.applied = serial;
+      return updated;
+    } catch (error) {
+      if (!current()) return null;
+      throw error;
+    }
+  }, []);
+
+  const attemptId = attempt?.id;
   useEffect(() => {
-    if (!attempt) return;
+    if (!attemptId) return;
     let stopped = false;
     const subscription = listen<string>('qbank-practice-updated', async (event) => {
-      if (event.payload !== attempt.id) return;
-      const requestVersion = attemptMutationVersionRef.current;
+      if (event.payload !== attemptId) return;
       try {
-        const updated = await practiceApi.getAttempt(attempt.id);
-        if (!stopped && requestVersion === attemptMutationVersionRef.current) {
+        const updated = await readAttempt(attemptId);
+        if (!stopped && updated) {
           setAttempt(updated);
           callbackRef.current?.();
         }
@@ -452,10 +510,10 @@ export default function BatchPracticeWorkspace({
     });
     // Reconcile after subscribing: a fast objective/AI result may have arrived
     // between the submit response and the listener registration.
-    const reconcileVersion = attemptMutationVersionRef.current;
     void subscription.then(async () => {
-      const updated = await practiceApi.getAttempt(attempt.id);
-      if (!stopped && reconcileVersion === attemptMutationVersionRef.current) {
+      if (stopped) return;
+      const updated = await readAttempt(attemptId);
+      if (!stopped && updated) {
         setAttempt(updated);
       }
     }).catch(() => {});
@@ -463,7 +521,7 @@ export default function BatchPracticeWorkspace({
       stopped = true;
       void subscription.then((unlisten) => unlisten());
     };
-  }, [attempt?.id]);
+  }, [attemptId, readAttempt]);
 
   useEffect(() => {
     if (!dirtyRef.current) return;
@@ -747,12 +805,11 @@ export default function BatchPracticeWorkspace({
   }, [attempt, pendingCount, aiGradingCount, totalEarnedScorePercent, t]);
 
   useEffect(() => {
-    if (!attempt || aiGradingCount === 0) return;
+    if (!attemptId || aiGradingCount === 0) return;
     let stopped = false;
     const pollId = setInterval(() => {
-      const requestVersion = attemptMutationVersionRef.current;
-      void practiceApi.getAttempt(attempt.id).then((updated) => {
-        if (stopped || requestVersion !== attemptMutationVersionRef.current) return;
+      void readAttempt(attemptId).then((updated) => {
+        if (stopped || !updated) return;
         setAttempt((prev) => {
           if (!prev || prev.id !== updated.id) return prev;
           if (prev.status === updated.status && JSON.stringify(prev.results) === JSON.stringify(updated.results)) {
@@ -767,7 +824,7 @@ export default function BatchPracticeWorkspace({
       stopped = true;
       clearInterval(pollId);
     };
-  }, [attempt?.id, aiGradingCount]);
+  }, [attemptId, aiGradingCount, readAttempt]);
   const matchesResultFilter = (r: PracticeResult | undefined, activeFilter: string): boolean => {
     if (activeFilter === 'all') return true;
     const cls = classifyAttemptResult(r);
@@ -1432,7 +1489,7 @@ export default function BatchPracticeWorkspace({
           className="flex shrink-0 flex-wrap items-center gap-2 border-b border-warning/30 bg-warning/[0.08] px-4 py-2 text-xs"
         >
           <WarningCircle size={15} className="shrink-0 text-warning" aria-hidden="true" />
-          <span className="min-w-0 flex-1 break-words">{t('batch.unsavedAfterSubmit')}</span>
+          <span className="min-w-0 flex-1 break-words">{t(locallySaved ? 'batch.localSaved' : 'batch.unsavedAfterSubmit')}</span>
           <DsButton size="sm" variant="outline" onClick={() => setUngradedOpen(true)}>
             {t('batch.viewUngraded')}
           </DsButton>
@@ -2233,7 +2290,8 @@ export default function BatchPracticeWorkspace({
           <DsDialogTitle>{t('batch.ungradedTitle')}</DsDialogTitle>
         </DsDialogHeader>
         <DsDialogBody>
-          <p className="text-sm text-muted-foreground">{t('batch.ungradedDescription')}</p>
+          <p className="text-sm text-muted-foreground">{t(locallySaved ? 'batch.localSaved' : 'batch.ungradedDescription')}</p>
+          {localSaveError && <p role="alert" className="text-sm text-destructive">{t('batch.localSaveFailed')}</p>}
           {ungraded.map(({ index, answer }) => {
             const item = questions[index];
             if (!item) return null;
@@ -2272,6 +2330,27 @@ export default function BatchPracticeWorkspace({
           })}
         </DsDialogBody>
         <DsDialogFooter>
+          {attempt && !readOnly && (
+            <DsButton
+              onClick={() => {
+                try {
+                  if (locallySaved) {
+                    removeUngradedDraft(attempt.id);
+                    setUngraded([]);
+                  } else {
+                    saveUngradedDraft(attempt, ungraded);
+                  }
+                  setLocallySaved(!locallySaved);
+                  setLocalSaveError(false);
+                  closeUngraded(true);
+                } catch {
+                  setLocalSaveError(true);
+                }
+              }}
+            >
+              {t(locallySaved ? 'batch.removeLocal' : pendingExit.current ? 'batch.saveLocalAndLeave' : 'batch.saveLocal')}
+            </DsButton>
+          )}
           <DsButton variant="outline" onClick={() => closeUngraded()}>
             {pendingExit.current ? t('batch.keepUngraded') : t('common:close')}
           </DsButton>

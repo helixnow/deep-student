@@ -8,7 +8,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn().mockResolvedValue(undef
 
 function Player({ src = 'test.mp4', active = true, onError }: { src?: string; active?: boolean; onError: (reason?: string) => void }) {
   const playback = useMediaPlayback<HTMLVideoElement>({ src, isActive: active, onError });
-  return <video ref={playback.mediaRef} data-ready={String(playback.isReady)} />;
+  return <video ref={playback.mediaRef} src={src} data-ready={String(playback.isReady)} onClick={playback.togglePlay} />;
 }
 
 describe('media playback deadlines', () => {
@@ -19,6 +19,37 @@ describe('media playback deadlines', () => {
     vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined);
   });
   afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.clearAllMocks(); });
+
+  it('releases only the departing media element when switching sources under StrictMode', () => {
+    const view = (src: string) => (
+      <React.StrictMode>
+        <Player key={src} src={src} onError={vi.fn()} />
+      </React.StrictMode>
+    );
+    const { container, rerender } = render(view('first.mp4'));
+    const old = container.querySelector('video')!;
+    expect(old.getAttribute('src')).toBe('first.mp4');
+    const pause = vi.spyOn(old, 'pause');
+    const load = vi.spyOn(old, 'load');
+    rerender(view('second.mp4'));
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(old.hasAttribute('src')).toBe(false);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('video')?.getAttribute('src')).toBe('second.mp4');
+  });
+
+  it('ignores a late play rejection from a player that has already been replaced', async () => {
+    let rejectPlay!: () => void;
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementationOnce(() => new Promise<void>((_, reject) => {
+      rejectPlay = () => reject(new Error('old source unavailable'));
+    }));
+    const onError = vi.fn();
+    const { container, rerender } = render(<Player key="old" onError={onError} />);
+    fireEvent.click(container.querySelector('video')!);
+    rerender(<Player key="new" src="new.mp4" onError={onError} />);
+    await act(async () => { rejectPlay(); });
+    expect(onError).not.toHaveBeenCalled();
+  });
 
   it('terminates a load that never emits metadata or error, once per source', () => {
     const onError = vi.fn();

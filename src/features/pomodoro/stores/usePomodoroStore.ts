@@ -60,7 +60,8 @@ export function sanitizePomodoroSettings(
   return merged;
 }
 
-let localSettingsRevision = 0;
+// 恢复本地状态与挂载全局组件都会拉取设置。后发的拉取和本地修改均使旧响应失效。
+let settingsRevision = 0;
 
 function settingsDiffer(a: PomodoroSettings, b: PomodoroSettings): boolean {
   return JSON.stringify(a) !== JSON.stringify(b);
@@ -84,7 +85,7 @@ async function mirrorPomodoroSettingsToBackend(settings: PomodoroSettings): Prom
  * - 远端为空且本地已自定义（不同于默认值） → 将本地设置镜像推送到后端
  */
 export async function syncPomodoroSettingsFromBackend(): Promise<boolean> {
-  const revisionAtStart = localSettingsRevision;
+  const revisionAtStart = ++settingsRevision;
   let raw: string | null = null;
   try {
     raw = await invoke<string | null>('get_setting', { key: POMODORO_SETTINGS_KEY });
@@ -92,7 +93,7 @@ export async function syncPomodoroSettingsFromBackend(): Promise<boolean> {
     return false;
   }
 
-  if (localSettingsRevision !== revisionAtStart) {
+  if (settingsRevision !== revisionAtStart) {
     return false;
   }
 
@@ -201,6 +202,7 @@ const AWAY_JUMP_MS = 5 * 60 * 1000;
 
 type RecordOutcome = { error?: unknown };
 const pendingRecordRequests = new Set<Promise<RecordOutcome>>();
+const pendingRecordRetries = new Set<Promise<unknown[]>>();
 
 /**
  * N11（2026-09-07 审阅）：已失败、尚未重试成功的记录输入。
@@ -269,41 +271,47 @@ const recordSession = (
   });
 };
 
-async function flushPendingRecords(): Promise<void> {
-  // 1. 等待当前在飞请求 settle（在飞期间失败的会经 catch 登记进 failedRecordInputs）
-  const requests = [...pendingRecordRequests];
-  const outcomes = await Promise.all(requests);
-  const errors = outcomes.flatMap((outcome) =>
-    outcome.error === undefined ? [] : [outcome.error],
-  );
-
-  // 2. N11：重放此前已失败的记录——只有全部已接受记录都提交，flush 才算成功
+async function retryFailedRecords(retrying: CreatePomodoroInput[]): Promise<unknown[]> {
+  const errors: unknown[] = [];
   let retriedWorkCompleted = false;
   let retriedAny = false;
-  if (failedRecordInputs.length > 0) {
-    const retrying = failedRecordInputs.splice(0, failedRecordInputs.length);
-    for (const input of retrying) {
-      try {
-        await createPomodoroRecord(input);
-        retriedAny = true;
-        if (input.todoItemId && input.type === 'work' && input.status === 'completed') {
-          retriedWorkCompleted = true;
-        }
-      } catch (error) {
-        console.error('[Pomodoro] Retry of failed session record failed:', error);
-        failedRecordInputs.push(input);
-        errors.push(error);
+  for (const input of retrying) {
+    try {
+      await createPomodoroRecord(input);
+      retriedAny = true;
+      if (input.todoItemId && input.type === 'work' && input.status === 'completed') {
+        retriedWorkCompleted = true;
       }
-    }
-    if (retriedAny) {
-      emitPomodoroRecordSaved();
-    }
-    if (retriedWorkCompleted) {
-      void import('@/features/todo/stores/useTodoStore')
-        .then(({ useTodoStore }) => useTodoStore.getState().reloadCurrentView())
-        .catch(() => {});
+    } catch (error) {
+      console.error('[Pomodoro] Retry of failed session record failed:', error);
+      failedRecordInputs.push(input);
+      errors.push(error);
     }
   }
+  if (retriedAny) emitPomodoroRecordSaved();
+  if (retriedWorkCompleted) {
+    void import('@/features/todo/stores/useTodoStore')
+      .then(({ useTodoStore }) => useTodoStore.getState().reloadCurrentView())
+      .catch(() => {});
+  }
+  return errors;
+}
+
+async function flushPendingRecords(): Promise<void> {
+  // 失败输入一旦被其他 flush 取走，仍需等待该批重试并共享结果。
+  const retries = new Set(pendingRecordRetries);
+  const outcomes = await Promise.all([...pendingRecordRequests]);
+  const errors: unknown[] = outcomes.flatMap((outcome) =>
+    outcome.error === undefined ? [] : [outcome.error],
+  );
+  for (const pending of pendingRecordRetries) retries.add(pending);
+  if (failedRecordInputs.length > 0) {
+    const retry = retryFailedRecords(failedRecordInputs.splice(0));
+    pendingRecordRetries.add(retry);
+    retries.add(retry);
+    void retry.finally(() => pendingRecordRetries.delete(retry));
+  }
+  for (const retry of retries) errors.push(...await retry);
 
   if (errors.length > 0) {
     const first = errors[0];
@@ -377,11 +385,22 @@ const wallClockRemaining = (phaseEndsAt: number | null, fallback: number): numbe
   return Math.max(0, Math.ceil((phaseEndsAt - Date.now()) / 1000));
 };
 
-/** 正计时阶段的已专注秒数（phaseStartedAt 已折算暂停时间） */
-const countUpElapsed = (phaseStartedAt: number | null, fallback: number): number => {
-  if (phaseStartedAt == null) return fallback;
-  return Math.max(0, Math.floor((Date.now() - phaseStartedAt) / 1000));
+/** 唤醒后操作可能早于 tick。读正计时的所有入口均沿用离开前的秒数，不计休眠。 */
+const countUpClock = (phaseStartedAt: number | null, fallback: number, now = Date.now()) => {
+  const elapsedMs = phaseStartedAt == null ? fallback * 1000 : Math.max(0, now - phaseStartedAt);
+  const seconds = Math.floor(elapsedMs / 1000);
+  const away = (seconds - fallback) * 1000 > AWAY_JUMP_MS;
+  return { seconds: away ? fallback : seconds, fractionMs: away ? 0 : elapsedMs % 1000, away };
 };
+
+/** 控制命令可能先于到点后的首次 tick。先结算旧阶段，避免误记中断或改动下一阶段。 */
+function completeExpiredCountdown(state: PomodoroState, now = Date.now()): boolean {
+  if (state.status !== 'running' || state.mode === 'idle' || state.phaseEndsAt == null) return false;
+  const overdueMs = now - state.phaseEndsAt;
+  if (overdueMs < 0) return false;
+  state.completeCurrentSession(overdueMs > AWAY_JUMP_MS ? { awayMs: overdueMs } : undefined);
+  return true;
+}
 
 /** 停止、换任务或跳到休息都保留本轮实际投入时间，不计为已完成的番茄。 */
 function recordInterruptedWork(state: PomodoroState): void {
@@ -396,7 +415,7 @@ function recordInterruptedWork(state: PomodoroState): void {
     (phaseStartedAt != null || (status === 'paused' && phaseEndsAt == null && settings.countUp));
   const planned = (sessionDuration ?? settings.workDuration) + phaseExtraSeconds;
   const elapsed = countUp
-    ? (status === 'running' ? countUpElapsed(phaseStartedAt, timeLeft) : timeLeft)
+    ? (status === 'running' ? countUpClock(phaseStartedAt, timeLeft).seconds : timeLeft)
     : planned - (status === 'running' ? wallClockRemaining(phaseEndsAt, timeLeft) : timeLeft);
   if (elapsed > 0) {
     recordSession(currentTaskId, sessionStartTime, countUp ? elapsed : planned, elapsed, 'work', 'interrupted');
@@ -411,6 +430,7 @@ export const usePomodoroStore = create<PomodoroState>()(
       timeLeft: DEFAULT_POMODORO_SETTINGS.workDuration,
       phaseEndsAt: null,
       phaseStartedAt: null,
+      pausedFractionMs: 0,
       currentTaskId: null,
       currentTaskTitle: null,
       sessionStartTime: null,
@@ -428,6 +448,7 @@ export const usePomodoroStore = create<PomodoroState>()(
 
       start: (taskId?: string, taskTitle?: string) => {
         void flushPendingRecords().catch(error => console.warn('[Pomodoro] Record retry failed:', error));
+        if (completeExpiredCountdown(get()) && !taskId) return;
         const {
           mode,
           settings,
@@ -463,6 +484,7 @@ export const usePomodoroStore = create<PomodoroState>()(
             sessionCountUp: isCountUp,
             sessionDuration: isCountUp ? null : settings.workDuration,
             phaseExtraSeconds: 0,
+            pausedFractionMs: 0,
             completedPomodorosToday: baseCount,
             lastActiveDate: today,
             endReminderFiredPhase: null,
@@ -506,6 +528,8 @@ export const usePomodoroStore = create<PomodoroState>()(
       },
 
       pause: () => {
+        const now = Date.now();
+        if (completeExpiredCountdown(get(), now)) return;
         const { status, mode, phaseEndsAt, phaseStartedAt, timeLeft, settings } = get();
         if (status !== 'running') return;
         // 严格模式：专注阶段不可暂停。
@@ -513,16 +537,21 @@ export const usePomodoroStore = create<PomodoroState>()(
         // 环境音在暂停时保持播放（短暂中断维持氛围，见 noiseAutoWithFocus 语义注释）
         if (phaseStartedAt != null) {
           // 正计时：冻结已专注秒数
+          const clock = countUpClock(phaseStartedAt, timeLeft, now);
           set({
             status: 'paused',
-            timeLeft: countUpElapsed(phaseStartedAt, timeLeft),
+            timeLeft: clock.seconds,
+            pausedFractionMs: clock.fractionMs,
             phaseStartedAt: null,
           });
           return;
         }
+        const remainingMs = phaseEndsAt == null ? timeLeft * 1000 : phaseEndsAt - now;
+        const remaining = Math.ceil(remainingMs / 1000);
         set({
           status: 'paused',
-          timeLeft: wallClockRemaining(phaseEndsAt, timeLeft),
+          timeLeft: remaining,
+          pausedFractionMs: remaining * 1000 - remainingMs,
           phaseEndsAt: null,
         });
       },
@@ -530,6 +559,8 @@ export const usePomodoroStore = create<PomodoroState>()(
       resume: () => {
         const {
           sessionStartTime,
+          pausedFractionMs = 0,
+          endReminderFiredPhase,
           timeLeft,
           status,
           mode,
@@ -550,11 +581,15 @@ export const usePomodoroStore = create<PomodoroState>()(
         // 否则这里刷新 lastActiveDate 后 completeCurrentSession 会把昨天的计数当今天的底数
         const today = localToday();
         const rolloverPatch = resolveCalendarDayRolloverPatch(get());
+        const now = Date.now();
+        const phaseEndsAt = isCountUpWork ? null : now + Math.max(0, timeLeft * 1000 - pausedFractionMs);
         set({
           ...(rolloverPatch ?? {}),
           status: 'running',
-          phaseEndsAt: isCountUpWork ? null : Date.now() + Math.max(0, timeLeft) * 1000,
-          phaseStartedAt: isCountUpWork ? Date.now() - Math.max(0, timeLeft) * 1000 : null,
+          phaseEndsAt,
+          phaseStartedAt: isCountUpWork ? now - Math.max(0, timeLeft * 1000 + pausedFractionMs) : null,
+          pausedFractionMs: 0,
+          endReminderFiredPhase: endReminderFiredPhase == null ? null : phaseEndsAt,
           sessionStartTime: sessionStartTime || new Date().toISOString(),
           completedPomodorosToday:
             normalizeLocalDateKey(lastActiveDate) === today ? completedPomodorosToday : 0,
@@ -564,7 +599,7 @@ export const usePomodoroStore = create<PomodoroState>()(
 
       stop: (interrupted = true) => {
         const { settings } = get();
-        if (interrupted) recordInterruptedWork(get());
+        if (interrupted && !completeExpiredCountdown(get())) recordInterruptedWork(get());
 
         const rolloverPatch = resolveCalendarDayRolloverPatch(get());
         set({
@@ -580,6 +615,7 @@ export const usePomodoroStore = create<PomodoroState>()(
           sessionCountUp: null,
           sessionDuration: null,
           phaseExtraSeconds: 0,
+          pausedFractionMs: 0,
           endReminderFiredPhase: null,
         });
         // 环境音跟随专注：停止（含 ACR undo 的 stop(false)）自动停播；手动模式不干预
@@ -591,6 +627,7 @@ export const usePomodoroStore = create<PomodoroState>()(
       skipBreak: () => {
         const { mode, settings, lastActiveDate, completedPomodorosToday } = get();
         if (mode !== 'short_break' && mode !== 'long_break') return;
+        if (completeExpiredCountdown(get())) return;
         const rolloverPatch = resolveCalendarDayRolloverPatch(get());
         // 跳过休息既不是「完成」也不是「中断」，不写任何记录
         if (settings.autoStartWork) {
@@ -609,6 +646,7 @@ export const usePomodoroStore = create<PomodoroState>()(
             sessionCountUp: isCountUp,
             sessionDuration: isCountUp ? null : settings.workDuration,
             phaseExtraSeconds: 0,
+            pausedFractionMs: 0,
             completedPomodorosToday:
               normalizeLocalDateKey(lastActiveDate) === today ? completedPomodorosToday : 0,
             lastActiveDate: today,
@@ -629,6 +667,7 @@ export const usePomodoroStore = create<PomodoroState>()(
             sessionCountUp: null,
             sessionDuration: null,
             phaseExtraSeconds: 0,
+            pausedFractionMs: 0,
             endReminderFiredPhase: null,
           });
           if (settings.noiseAutoWithFocus && get().noiseEnabled) {
@@ -644,6 +683,7 @@ export const usePomodoroStore = create<PomodoroState>()(
           get().skipBreak();
           return;
         }
+        if (completeExpiredCountdown(get())) return;
         recordInterruptedWork(get());
         const autoStart = settings.autoStartBreaks;
         const rolloverPatch = resolveCalendarDayRolloverPatch(get());
@@ -654,10 +694,11 @@ export const usePomodoroStore = create<PomodoroState>()(
           timeLeft: settings.shortBreak,
           phaseEndsAt: autoStart ? Date.now() + settings.shortBreak * 1000 : null,
           phaseStartedAt: null,
-          sessionStartTime: new Date().toISOString(),
+          sessionStartTime: autoStart ? new Date().toISOString() : null,
           sessionCountUp: null,
           sessionDuration: settings.shortBreak,
           phaseExtraSeconds: 0,
+          pausedFractionMs: 0,
           endReminderFiredPhase: null,
         });
         if (settings.noiseAutoWithFocus && get().noiseEnabled) {
@@ -684,6 +725,7 @@ export const usePomodoroStore = create<PomodoroState>()(
           lastGoalMetDate,
         } = get();
         if (mode !== 'work') return;
+        if (completeExpiredCountdown(get())) return;
         const isCountUpPhase =
           sessionCountUp ??
           (phaseStartedAt != null || (settings.countUp && phaseEndsAt == null));
@@ -691,7 +733,7 @@ export const usePomodoroStore = create<PomodoroState>()(
           ? 0
           : (sessionDuration ?? settings.workDuration) + phaseExtraSeconds;
         const elapsed = isCountUpPhase
-          ? (status === 'running' ? countUpElapsed(phaseStartedAt, timeLeft) : timeLeft)
+          ? (status === 'running' ? countUpClock(phaseStartedAt, timeLeft).seconds : timeLeft)
           : Math.max(1, planned - (status === 'running' ? wallClockRemaining(phaseEndsAt, timeLeft) : timeLeft));
         const recordDuration = isCountUpPhase ? Math.max(1, elapsed) : planned;
         const today = localToday();
@@ -735,10 +777,11 @@ export const usePomodoroStore = create<PomodoroState>()(
           timeLeft: nextTimeLeft,
           phaseEndsAt: autoStart ? Date.now() + nextTimeLeft * 1000 : null,
           phaseStartedAt: null,
-          sessionStartTime: new Date().toISOString(),
+          sessionStartTime: autoStart ? new Date().toISOString() : null,
           sessionCountUp: null,
           sessionDuration: nextTimeLeft,
           phaseExtraSeconds: 0,
+          pausedFractionMs: 0,
           endReminderFiredPhase: null,
           streakDays: nextStreakDays,
           lastGoalMetDate: nextGoalMetDate,
@@ -749,6 +792,7 @@ export const usePomodoroStore = create<PomodoroState>()(
       },
 
       extendPhase: (seconds: number) => {
+        if (completeExpiredCountdown(get())) return;
         const {
           mode,
           status,
@@ -771,7 +815,7 @@ export const usePomodoroStore = create<PomodoroState>()(
               (phaseEndsAt == null && status === 'paused' && settings.countUp)));
         if (isCountUpWork || phaseStartedAt != null) return;
         const extra = Math.max(0, Math.round(seconds));
-        if (extra <= 0) return;
+        if (!Number.isFinite(extra) || extra <= 0) return;
         if (status === 'running' && phaseEndsAt != null) {
           set({
             phaseEndsAt: phaseEndsAt + extra * 1000,
@@ -801,8 +845,8 @@ export const usePomodoroStore = create<PomodoroState>()(
 
         // 正计时：向上累加，无自动完成
         if (phaseStartedAt != null) {
-          const elapsed = countUpElapsed(phaseStartedAt, timeLeft);
-          if ((elapsed - timeLeft) * 1000 > AWAY_JUMP_MS) {
+          const { seconds: elapsed, away } = countUpClock(phaseStartedAt, timeLeft);
+          if (away) {
             get().syncWallClock();
             return;
           }
@@ -852,8 +896,8 @@ export const usePomodoroStore = create<PomodoroState>()(
         }
 
         if (remaining <= 0) {
-          const overdueMs = phaseEndsAt == null ? 0 : Date.now() - phaseEndsAt;
-          get().completeCurrentSession(overdueMs > AWAY_JUMP_MS ? { awayMs: overdueMs } : undefined);
+          if (phaseEndsAt == null) get().completeCurrentSession();
+          else completeExpiredCountdown(get());
         } else if (remaining !== timeLeft) {
           set({ timeLeft: remaining });
         }
@@ -874,10 +918,10 @@ export const usePomodoroStore = create<PomodoroState>()(
         if (status !== 'running' || mode === 'idle') return;
 
         if (phaseStartedAt != null) {
-          const elapsed = countUpElapsed(phaseStartedAt, timeLeft);
+          const { seconds: elapsed, away } = countUpClock(phaseStartedAt, timeLeft);
           // 正计时 + 大幅跳变：休眠时间不该算进专注时长，自动暂停并冻结在离开前的秒数
-          if ((elapsed - timeLeft) * 1000 > AWAY_JUMP_MS) {
-            set({ status: 'paused', phaseStartedAt: null });
+          if (away) {
+            set({ status: 'paused', phaseStartedAt: null, pausedFractionMs: 0 });
             void sendSystemNotification(
               i18n.t('todo:pomodoro.notifications.awayPausedTitle', {
                 defaultValue: '专注已自动暂停',
@@ -897,8 +941,7 @@ export const usePomodoroStore = create<PomodoroState>()(
         if (phaseEndsAt == null) return;
         const remaining = wallClockRemaining(phaseEndsAt, timeLeft);
         if (remaining <= 0) {
-          const overdueMs = Date.now() - phaseEndsAt;
-          get().completeCurrentSession(overdueMs > AWAY_JUMP_MS ? { awayMs: overdueMs } : undefined);
+          completeExpiredCountdown(get());
         } else if (remaining !== timeLeft) {
           set({ timeLeft: remaining });
         }
@@ -940,7 +983,7 @@ export const usePomodoroStore = create<PomodoroState>()(
             sessionCountUp ??
             (phaseStartedAt != null || (settings.countUp && get().phaseEndsAt == null));
           const workSeconds = isCountUpPhase
-            ? (status === 'running' ? countUpElapsed(phaseStartedAt, timeLeft) : timeLeft)
+            ? (status === 'running' ? countUpClock(phaseStartedAt, timeLeft).seconds : timeLeft)
             : (sessionDuration ?? settings.workDuration) + phaseExtraSeconds;
 
           // 跨午夜完成：当天计数从 1 重新开始。正计时不足 1 分钟不计数（防误触）
@@ -1025,10 +1068,11 @@ export const usePomodoroStore = create<PomodoroState>()(
             timeLeft: nextTimeLeft,
             phaseEndsAt: autoStart ? Date.now() + nextTimeLeft * 1000 : null,
             phaseStartedAt: null,
-            sessionStartTime: new Date().toISOString(),
+            sessionStartTime: autoStart ? new Date().toISOString() : null,
             sessionCountUp: null,
             sessionDuration: nextTimeLeft,
             phaseExtraSeconds: 0,
+            pausedFractionMs: 0,
             endReminderFiredPhase: null,
             streakDays: nextStreakDays,
             lastGoalMetDate: nextGoalMetDate,
@@ -1082,6 +1126,7 @@ export const usePomodoroStore = create<PomodoroState>()(
               sessionCountUp: isCountUp,
               sessionDuration: isCountUp ? null : settings.workDuration,
               phaseExtraSeconds: 0,
+              pausedFractionMs: 0,
               completedPomodorosToday: normalizeLocalDateKey(lad) === nextToday ? cpt : 0,
               lastActiveDate: nextToday,
               endReminderFiredPhase: null,
@@ -1101,6 +1146,7 @@ export const usePomodoroStore = create<PomodoroState>()(
               sessionCountUp: null,
               sessionDuration: null,
               phaseExtraSeconds: 0,
+              pausedFractionMs: 0,
               endReminderFiredPhase: null,
             });
           }
@@ -1109,7 +1155,7 @@ export const usePomodoroStore = create<PomodoroState>()(
 
       updateSettings: (newSettings) => {
         const state = get();
-        localSettingsRevision += 1;
+        settingsRevision += 1;
         const merged = sanitizePomodoroSettings(state.settings, newSettings);
 
         const next: Partial<PomodoroState> = { settings: merged };
@@ -1156,6 +1202,7 @@ export const usePomodoroStore = create<PomodoroState>()(
         timeLeft: state.timeLeft,
         phaseEndsAt: state.phaseEndsAt,
         phaseStartedAt: state.phaseStartedAt,
+        pausedFractionMs: state.pausedFractionMs,
         currentTaskId: state.currentTaskId,
         currentTaskTitle: state.currentTaskTitle,
         sessionStartTime: state.sessionStartTime,

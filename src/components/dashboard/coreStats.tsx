@@ -248,7 +248,8 @@ async function ensureFallbackLoaded(): Promise<FallbackDashboardStats | null> {
   return fallbackInflight;
 }
 
-export function useResolvedDashboardStatistics(
+/** 让总览的图表筛选和导出与统计卡片共享聚合结果，保留宿主返回的扩展字段。 */
+export function useDashboardStatisticsWithFallback(
   statistics: DashboardStatistics | undefined,
 ): DashboardStatistics | undefined {
   const needsFallback = needsFallbackAggregation(statistics);
@@ -261,11 +262,21 @@ export function useResolvedDashboardStatistics(
   useEffect(() => {
     if (!needsFallback) return;
     void ensureFallbackLoaded();
-  }, [needsFallback]);
+  }, [needsFallback, statistics]);
 
   return useMemo(
-    () => normalizeDashboardStatistics(statistics, needsFallback ? fallback : null),
+    () => needsFallback && fallback ? { ...statistics, ...fallback } : statistics,
     [statistics, needsFallback, fallback],
+  );
+}
+
+export function useResolvedDashboardStatistics(
+  statistics: DashboardStatistics | undefined,
+): DashboardStatistics | undefined {
+  const resolved = useDashboardStatisticsWithFallback(statistics);
+  return useMemo(
+    () => normalizeDashboardStatistics(resolved),
+    [resolved],
   );
 }
 

@@ -307,7 +307,12 @@ export interface MindMapStoreState {
    */
   loadMindMap: (
     mindmapId: string,
-    opts?: { preserveViewports?: boolean; preserveLocalChanges?: boolean },
+    opts?: {
+      preserveViewports?: boolean;
+      preserveLocalChanges?: boolean;
+      /** 保存冲突的自动刷新只允许替换发起保存时的版本。 */
+      conflictReloadVersion?: number;
+    },
   ) => Promise<void>;
   createNewMindMap: (title: string, folderId?: string) => Promise<string>;
   reset: () => void;

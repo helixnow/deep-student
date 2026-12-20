@@ -119,6 +119,33 @@ describe('finderStore.enterFolder', () => {
     expect(state.currentPath.breadcrumbs).toEqual([]);
   });
 
+  it('ignores a stale breadcrumb response after leaving and reopening the same folder', async () => {
+    const old = deferred<{ ok: true; value: Array<{ id: string; name: string }> }>();
+    getBreadcrumbsMock.mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ ok: true, value: [{ id: 'fld_a', name: 'New' }] });
+    const { enterFolder, goBack, loadItems } = useFinderStore.getState();
+    const first = enterFolder('fld_a');
+    goBack();
+    const second = enterFolder('fld_a');
+    await Promise.all([second, loadItems()]);
+    old.resolve({ ok: true, value: [{ id: 'fld_a', name: 'Old' }] });
+    await first;
+    const state = useFinderStore.getState();
+    expect(state.currentPath.breadcrumbs[0]?.name).toBe('New');
+    expect(state.history[state.historyIndex]).toBe(state.currentPath);
+  });
+
+  it('does not let a late external folder sync overwrite a newer navigation', async () => {
+    const old = deferred<{ ok: true; value: Array<{ id: string; name: string }> }>();
+    getBreadcrumbsMock.mockReturnValueOnce(old.promise);
+    const { setCurrentPathWithoutHistory, quickAccessNavigate } = useFinderStore.getState();
+    const first = setCurrentPathWithoutHistory('fld_a');
+    quickAccessNavigate('favorites');
+    old.resolve({ ok: true, value: [{ id: 'fld_a', name: 'Old' }] });
+    await first;
+    expect(useFinderStore.getState().currentPath.viewKind).toBe('favorites');
+  });
+
   it('后端面包屑失败（空结果）→ 保留乐观面包屑', async () => {
     getBreadcrumbsMock.mockResolvedValueOnce({ ok: true, value: [] });
 

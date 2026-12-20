@@ -99,67 +99,10 @@
                               <span .text-warning>
                                 "55"
                                 "%"
-                        <div .sota-stats-grid>
-                          <div .bg-background.border.border-border/40.min-w-0.overflow-hidden.rounded-[var(--radius-card)].shadow-none.text-foreground>
-                            <div .flex.flex-col.p-4.pb-2.space-y-1.5>
-                              <div .flex.items-center.justify-between>
-                                <div .flex.gap-2.items-center>
-                                  <svg .shrink-0.text-muted-foreground aria-hidden="true" viewBox="0 0 256 256" />
-                                  <h3 .font-semibold.leading-none.text-base.tracking-tight>
-                                    "学习记录"
-                              <p .text-muted-foreground.text-sm>
-                                "累计学习数据"
-                            <div .p-4.pt-0>
-                              <div .font-semibold.text-2xl>
-                                "0"
-                          <div .bg-background.border.border-border/40.min-w-0.overflow-hidden.rounded-[var(--radius-card)].shadow-none.text-foreground>
-                            <div .flex.flex-col.p-4.pb-2.space-y-1.5>
-                              <div .flex.items-center.justify-between>
-                                <div .flex.gap-2.items-center>
-                                  <svg .shrink-0.text-muted-foreground aria-hidden="true" viewBox="0 0 256 256" />
-                                  <h3 .font-semibold.leading-none.text-base.tracking-tight>
-                                    "标签体系"
-                              <p .text-muted-foreground.text-sm>
-                                "分类标签数量"
-                            <div .p-4.pt-0>
-                              <div .font-semibold.text-2xl>
-                                "0"
-                          <div .bg-background.border.border-border/40.min-w-0.overflow-hidden.rounded-[var(--radius-card)].shadow-none.text-foreground>
-                            <div .flex.flex-col.p-4.pb-2.space-y-1.5>
-                              <div .flex.items-center.justify-between>
-                                <div .flex.gap-2.items-center>
-                                  <svg .shrink-0.text-muted-foreground aria-hidden="true" viewBox="0 0 256 256" />
-                                  <h3 .font-semibold.leading-none.text-base.tracking-tight>
-                                    "近7天新增"
-                              <p .text-muted-foreground.text-sm>
-                                "近7天新增学习记录"
-                            <div .p-4.pt-0>
-                              <div .font-semibold.text-2xl>
-                                "0"
-                          <div .bg-background.border.border-border/40.min-w-0.overflow-hidden.rounded-[var(--radius-card)].shadow-none.text-foreground>
-                            <div .flex.flex-col.p-4.pb-2.space-y-1.5>
-                              <div .flex.items-center.justify-between>
-                                <div .flex.gap-2.items-center>
-                                  <svg .shrink-0.text-muted-foreground aria-hidden="true" viewBox="0 0 256 256" />
-                                  <h3 .font-semibold.leading-none.text-base.tracking-tight>
-                                    "数据质量"
-                              <p .text-muted-foreground.text-sm>
-                                "标签与总结覆盖度综合评分"
-                            <div .p-4.pt-0>
-                              <div .font-semibold.text-2xl>
-                                "0"
-                          <div .bg-background.border.border-border/40.min-w-0.overflow-hidden.rounded-[var(--radius-card)].shadow-none.text-foreground>
-                            <div .flex.flex-col.p-4.pb-2.space-y-1.5>
-                              <div .flex.items-center.justify-between>
-                                <div .flex.gap-2.items-center>
-                                  <svg .shrink-0.text-muted-foreground aria-hidden="true" viewBox="0 0 256 256" />
-                                  <h3 .font-semibold.leading-none.text-base.tracking-tight>
-                                    "资源文件"
-                              <p .text-muted-foreground.text-sm>
-                                "资源文件总量"
-                            <div .p-4.pt-0>
-                              <div .font-semibold.text-2xl>
-                                "0"
+                        <div .sota-loading>
+                          <svg .sota-spinner viewBox="0 0 256 256" />
+                          <p>
+                            "加载统计数据中..."
                 <div .os-scrollbar.os-scrollbar-auto-hide-hidden.os-scrollbar-cornerless.os-scrollbar-handle-interactive.os-scrollbar-horizontal.os-scrollbar-track-interactive.os-scrollbar-unusable.os-theme-deep-student>
                   <div .os-scrollbar-track>
                     <div .os-scrollbar-handle />
@@ -167,5 +110,5 @@
                   <div .os-scrollbar-track>
                     <div .os-scrollbar-handle />
   <div data-evidence="mobile-header" data-hidden="false" data-show-menu="true" data-title="总览">
-    <button .[&_svg]:pointer-events-none.[&_svg]:shrink-0.[&_svg]:text-inherit.[@media(pointer:coarse)]:min-h-[var(--touch-target-size)].[@media(pointer:coarse)]:min-w-[var(--touch-target-size)].active:bg-[var(--button-plain-active-bg)].bg-[var(--button-plain-bg)].border.border-[color:var(--button-plain-border)].disabled:cursor-not-allowed.disabled:opacity-40.disabled:opacity-50.disabled:pointer-events-none.duration-150.ease-out.focus-visible:ring-2.focus-visible:ring-ring.font-medium.gap-2.h-[var(--touch-target-size)].hover:bg-[var(--button-plain-hover-bg)].hover:text-foreground.inline-flex.items-center.justify-center.leading-none.lg:h-[var(--button-height-sm)].lg:w-[var(--button-height-sm)].max-lg:[&_svg]:h-5.max-lg:[&_svg]:w-5.motion-reduce:transition-none.outline-none.p-0.rounded-[var(--button-radius)].select-none.shrink-0.text-muted-foreground.text-ui.transition-[background-color,border-color,color].ui-press-coarse.w-[var(--touch-target-size)].whitespace-nowrap aria-label="导出统计" type="button">
+    <button .[&_svg]:pointer-events-none.[&_svg]:shrink-0.[&_svg]:text-inherit.[@media(pointer:coarse)]:min-h-[var(--touch-target-size)].[@media(pointer:coarse)]:min-w-[var(--touch-target-size)].active:bg-[var(--button-plain-active-bg)].bg-[var(--button-plain-bg)].border.border-[color:var(--button-plain-border)].disabled:cursor-not-allowed.disabled:opacity-40.disabled:opacity-50.disabled:pointer-events-none.duration-150.ease-out.focus-visible:ring-2.focus-visible:ring-ring.font-medium.gap-2.h-[var(--touch-target-size)].hover:bg-[var(--button-plain-hover-bg)].hover:text-foreground.inline-flex.items-center.justify-center.leading-none.lg:h-[var(--button-height-sm)].lg:w-[var(--button-height-sm)].max-lg:[&_svg]:h-5.max-lg:[&_svg]:w-5.motion-reduce:transition-none.outline-none.p-0.rounded-[var(--button-radius)].select-none.shrink-0.text-muted-foreground.text-ui.transition-[background-color,border-color,color].ui-press-coarse.w-[var(--touch-target-size)].whitespace-nowrap aria-label="导出统计" disabled type="button">
       <svg viewBox="0 0 256 256" />

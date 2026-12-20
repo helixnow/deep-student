@@ -294,7 +294,8 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     return () => cancelAnimationFrame(frame);
   }, [isPlaying]);
 
-  // 卸载时释放媒体解码器与缓冲区
+  // 卸载时 ref 已置空，保留本次挂载的元素。StrictMode 重放 effect 时仍在文档中，
+  // 清空它的 src 会让正在使用的播放器失去媒体源。
   useEffect(() => {
     const el = mediaRef.current;
     return () => {
@@ -318,7 +319,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     if (el.paused) {
       void el.play().catch((err: unknown) => {
         // pause()/切源打断 play() 时以 AbortError reject，并非真正的播放失败
-        if ((err as DOMException | null)?.name === 'AbortError') return;
+        if (el !== mediaRef.current || (err as DOMException | null)?.name === 'AbortError') return;
         onErrorRef.current?.();
       });
     } else {
@@ -333,7 +334,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     void el.play().catch((err: unknown) => {
       const name = (err as DOMException | null)?.name;
       // AbortError：被 pause/切源打断；NotAllowedError：无用户手势的自动播放被拒
-      if (name === 'AbortError' || name === 'NotAllowedError') return;
+      if (el !== mediaRef.current || name === 'AbortError' || name === 'NotAllowedError') return;
       onErrorRef.current?.();
     });
   }, []);

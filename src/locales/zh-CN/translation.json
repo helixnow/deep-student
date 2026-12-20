@@ -348,6 +348,8 @@
     "version_history_count": "共 {{count}} 个历史版本",
     "restore_previous": "恢复上一版",
     "restored_previous": "已恢复上一版译文",
+    "unknown_glossary_hint": "旧版未记录术语，恢复后术语表将留空。",
+    "restored_unknown_glossary": "已恢复译文。旧版未记录术语表，当前术语表已留空，请核对译法。",
     "swapped_undo_hint": "已交换源文与译文",
     "swapped_lang_only_hint": "已交换语言并保留源文",
     "undo_swap": "撤销交换",

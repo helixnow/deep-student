@@ -1521,6 +1521,7 @@
       "desc": "打开首次安装时显示的用户协议与隐私政策弹窗，用于预览效果。",
       "button": "打开预览"
     },
+    "load_failed": "无法读取此设置。",
     "topbar_top_margin": {
       "title": "顶部栏顶部边距高度",
       "desc": "在系统状态栏 / 刘海避让之外额外增加的顶部留白，单位 px。Android 会自动避让状态栏，通常保持 0 即可。"
@@ -2080,6 +2081,7 @@
     "model_unfavorited": "已取消收藏",
     "model_save_failed": "模型配置保存失败: {{error}}",
     "auto_assigned_slots": "已为 {{count}} 项功能分配 {{models}}",
+    "params_load_failed": "无法读取聊天和检索参数。",
     "semantic_fts_save_success": "已保存语义检索 FTS 预筛设置",
     "semantic_fts_save_error": "保存失败: {{error}}",
     "silent_save_failed": "设置保存失败，请稍后重试",
@@ -2468,7 +2470,7 @@
     "whitelist_sites": "白名单站点",
     "blacklist_sites": "黑名单站点",
     "request_timeout": "请求超时",
-    "semantic_search_fts_filter": "语义检索使用FTS预筛",
+    "semantic_search_fts_filter": "语义检索的全文预筛偏好",
     "tool_name": "工具名称"
   },
   "test_labels": {
@@ -2509,7 +2511,7 @@
     "api_config_title": "模型服务",
     "api_config_desc": "管理可用模型服务及其密钥、能力标记",
     "mcp_section_desc": "管理 MCP 服务器、工具缓存与连接状态",
-    "semantic_fts_desc": "开启后，先用 FTS 快速筛选候选，再做语义相似度；默认开启。",
+    "semantic_fts_desc": "此处仅保存全文检索（FTS）预筛偏好。当前版本的本地检索尚未使用这项设置。",
     "timeout_desc": "搜索请求的超时时间（毫秒），避免长时间等待影响用户体验",
     "select_tool_to_edit": "请选择要编辑的工具",
     "select_policy_to_edit": "请选择要编辑的策略",

@@ -383,7 +383,7 @@ export const translationDstuAdapter = {
    * ★ 正文是 SSOT：在 dstu.get 之后读取正文 JSON，把 source/translated 与
    * v2 meta 中的会话设置（formality/domain/glossary/customPrompt/语向）合并进
    * node.metadata，保证读取路径能看到已持久化的设置。
-   * getContent 失败时降级返回原节点，不阻塞主读取路径。
+   * 正文读取失败只允许降级到有实际文本的节点，避免把仅有语向的节点当成空白文稿保存。
    */
   async getTranslation(translationId: string): Promise<Result<DstuNode | null, VfsError>> {
     const path = `/${translationId}`;
@@ -401,6 +401,8 @@ export const translationDstuAdapter = {
       return ok(mergeContentIntoNode(result.value, parseTranslationContent(contentResult.value)));
     }
     if (!contentResult.ok) {
+      const meta = result.value?.metadata;
+      if (!meta?.sourceText && !meta?.translatedText) return err(contentResult.error);
       console.warn(LOG_PREFIX, 'getTranslation: getContent 失败，降级返回节点 metadata:', contentResult.error.message);
     }
     return result;

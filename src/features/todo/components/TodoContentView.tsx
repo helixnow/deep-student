@@ -210,18 +210,19 @@ export const TodoContentView: React.FC<TodoContentViewProps> = ({
     };
   }, []);
 
+  // 工作台启动参数是一次导航。消费后允许用户从侧栏切到其他清单或智能视图。
+  const appliedListRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (todoListId && todoListId !== activeListId) {
-      // workbench payload 指定清单时确保内容区不停留在回收站视图
-      closeDesktopTrash();
-      if (filter.view !== 'all') {
-        setActiveList(todoListId);
-        setViewFilter('all');
-        return;
-      }
-      setActiveList(todoListId);
-    }
-  }, [todoListId, activeListId, filter.view, setActiveList, setViewFilter, closeDesktopTrash]);
+    if (appliedListRef.current === todoListId) return;
+    appliedListRef.current = todoListId;
+    if (!todoListId) return;
+    closeDesktopTrash();
+    if (!initialView) setWorkspaceView('todos');
+    if (filter.search) setSearch('');
+    setActiveList(todoListId);
+    if (filter.view !== 'all') setViewFilter('all');
+  }, [todoListId, initialView, filter.view, filter.search, setActiveList, setViewFilter,
+    setWorkspaceView, setSearch, closeDesktopTrash]);
 
   // 计算当前视图标题（移动端顶栏用）
   const activeList = lists.find((l) => l.id === activeListId);

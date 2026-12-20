@@ -68,6 +68,8 @@ export interface PomodoroState {
   phaseEndsAt: number | null;
   /** 运行中正计时阶段的起算时刻（epoch ms，已折算暂停）；其余为 null */
   phaseStartedAt: number | null;
+  /** 暂停时已走过的不足一秒的毫秒数。旧会话缺省为 0，显示仍用整数秒。 */
+  pausedFractionMs?: number;
   currentTaskId: string | null;
   currentTaskTitle: string | null;
   sessionStartTime: string | null;

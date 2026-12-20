@@ -6,204 +6,94 @@
  * @see 21-VFS虚拟文件系统架构设计.md 第四章 4.8
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, useContext, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CircleNotch, WarningCircle, Image as ImageIcon, MagnifyingGlassPlus, MagnifyingGlassMinus, ArrowClockwise } from '@phosphor-icons/react';
+import { ArrowClockwise, CircleNotch, WarningCircle } from '@phosphor-icons/react';
 import type { EditorProps, CreateEditorProps } from '../editorTypes';
-import { pathUtils } from '../utils/pathUtils';
+import type { DstuNode } from '../types';
 import { dstu } from '../api';
 import { cn } from '@/lib/utils';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { DsButton } from '@/components/ui/DsButton';
+import { ImagePreviewContext } from './imagePreviewContext';
 
-/**
- * 图片查看器包装组件
- *
- * 通过 DSTU API 加载图片数据。
- */
 export const ImageViewerWrapper: React.FC<EditorProps | CreateEditorProps> = (props) => {
+  const path = 'path' in props ? props.path.trim() : '';
+  return <ImageEditor key={path} {...props} path={path} />;
+};
+
+function ImageEditor(props: (EditorProps | CreateEditorProps) & { path: string }) {
   const { t } = useTranslation(['dstu', 'common']);
-  const [isLoading, setIsLoading] = useState(true);
+  const { path } = props;
+  const Preview = useContext(ImagePreviewContext);
+  const [attempt, setAttempt] = useState(0);
+  const [node, setNode] = useState<DstuNode | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [zoom, setZoom] = useState(1);
-  const [rotation, setRotation] = useState(0);
-
-  // 判断是否为创建模式（图片不支持创建模式）
-  const isCreateMode = 'mode' in props && props.mode === 'create';
-
-  // 解析路径获取信息
-  const pathInfo = !isCreateMode && 'path' in props ? pathUtils.parse(props.path) : null;
-
-  // 解析路径用于加载
-  const path = !isCreateMode && 'path' in props ? props.path : null;
-
-  // 用于清理 blob URL 的 ref
-  const currentUrlRef = React.useRef<string | null>(null);
-
-  // 加载图片
-  const loadImage = useCallback(async () => {
-    if (isCreateMode) {
-      setError(t('dstu:errors.internal'));
-      setIsLoading(false);
-      return;
-    }
-
-    if (!path) return;
-
-    setIsLoading(true);
-    setError(null);
-
-    const result = await dstu.getContent(path);
-    setIsLoading(false);
-
-    if (result.ok) {
-      const content = result.value;
-      // 清理之前的 blob URL
-      if (currentUrlRef.current) {
-        URL.revokeObjectURL(currentUrlRef.current);
-        currentUrlRef.current = null;
-      }
-      if (content instanceof Blob) {
-        const newUrl = URL.createObjectURL(content);
-        currentUrlRef.current = newUrl;
-        setImageUrl(newUrl);
-      } else if (typeof content === 'string' && content.startsWith('data:')) {
-        setImageUrl(content);
-      } else {
-        setImageUrl(null);
-      }
-    } else {
-      const errMsg = result.error.toUserMessage();
-      setError(errMsg);
-      showGlobalNotification('error', errMsg);
-    }
-  }, [isCreateMode, path, t]);
 
   useEffect(() => {
-    void loadImage();
-
-    return () => {
-      if (currentUrlRef.current) {
-        URL.revokeObjectURL(currentUrlRef.current);
+    if (!path || !Preview) return;
+    let cancelled = false;
+    // dstu.getContent 可能返回 OCR 文本或裸 base64。按路径解析节点后交给图片预览读取原始字节。
+    const load = async () => {
+      try {
+        const result = await dstu.get(path);
+        if (cancelled) return;
+        if (!result.ok) throw new Error(result.error.toUserMessage());
+        if (!result.value) throw new Error(t('dstu:preview.noImage'));
+        setNode(result.value);
+      } catch (err) {
+        if (cancelled) return;
+        const message = getErrorMessage(err);
+        setError(message);
+        showGlobalNotification('error', message);
       }
     };
-  }, [loadImage]);
+    void load();
+    return () => { cancelled = true; };
+  }, [path, attempt, Preview, t]);
 
-  // 缩放控制
-  const handleZoomIn = () => setZoom((z) => Math.min(z + 0.25, 3));
-  const handleZoomOut = () => setZoom((z) => Math.max(z - 0.25, 0.25));
-  const handleRotate = () => setRotation((r) => (r + 90) % 360);
-
-  // 加载状态
-  if (isLoading) {
-    return (
-      <div className={cn('flex items-center justify-center h-full py-8', props.className)}>
-        <CircleNotch size={24} className="animate-spin text-muted-foreground" />
-        <span className="ml-2 text-muted-foreground">{t('dstu:preview.loading')}</span>
-      </div>
-    );
-  }
-
-  // 错误状态
-  if (error) {
-    const onClose = 'onClose' in props ? props.onClose : undefined;
-    return (
-      <div className={cn('flex flex-col items-center justify-center h-full py-8 gap-4', props.className)}>
-        <WarningCircle size={32} className="text-destructive" />
-        <span className="text-destructive text-center max-w-md">{error}</span>
-        <div className="flex gap-2">
-          <button
-            className="inline-flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 [@media(pointer:coarse)]:min-h-11"
-            onClick={() => void loadImage()}
-          >
-            <ArrowClockwise size={16} />
-            {t('common:actions.retry')}
-          </button>
-          {onClose && (
-            <button
-              className="px-4 py-2 border rounded-md hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:min-h-11"
-              onClick={onClose}
-            >
-              {t('common:actions.close')}
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  // 图片查看器 UI
-  return (
-    <div className={cn('flex min-h-0 flex-col h-full', props.className)}>
-      {/* 工具栏 */}
-      <div className="flex-shrink-0 flex items-center justify-between px-4 py-2 bg-muted/50 border-b">
-        <div className="flex items-center gap-2">
-          <ImageIcon size={20} className="text-muted-foreground" />
-          <span className="text-sm font-medium">{pathInfo?.id || t('dstu:types.image')}</span>
-        </div>
-        <div className="flex items-center gap-1">
-          <button
-            className="p-1.5 hover:bg-[var(--interactive-hover)] rounded-md [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
-            onClick={handleZoomOut}
-            title={t('common:zoomOut')}
-          >
-            <MagnifyingGlassMinus size={16} />
-          </button>
-          <span className="text-xs text-muted-foreground min-w-[3rem] text-center">
-            {Math.round(zoom * 100)}%
-          </span>
-          <button
-            className="p-1.5 hover:bg-[var(--interactive-hover)] rounded-md [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
-            onClick={handleZoomIn}
-            title={t('common:zoomIn')}
-          >
-            <MagnifyingGlassPlus size={16} />
-          </button>
-          <button
-            className="p-1.5 hover:bg-[var(--interactive-hover)] rounded-md ml-2 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
-            onClick={handleRotate}
-            title={t('common:rotate')}
-          >
-            <ArrowClockwise size={16} />
-          </button>
-          {'onClose' in props && props.onClose && (
-            <button
-              className="px-3 py-1 text-sm border rounded-md hover:bg-[var(--interactive-hover)] ml-2 [@media(pointer:coarse)]:min-h-11"
-              onClick={props.onClose}
-            >
-              {t('common:actions.close')}
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* 图片内容 */}
-      <CustomScrollArea
-        className="flex-1 min-h-0 bg-muted/20"
-        viewportClassName="flex min-h-full items-center justify-center p-4"
-        orientation="both"
-      >
-        {imageUrl ? (
-          <img
-            src={imageUrl}
-            alt={pathInfo?.id || 'image'}
-            className="max-w-full max-h-full object-contain transition-transform"
-            style={{
-              transform: `scale(${zoom}) rotate(${rotation}deg)`,
-            }}
-          />
-        ) : (
-          <div className="text-center">
-            <ImageIcon className="w-16 h-16 mx-auto mb-4 text-muted-foreground/50" />
-            <p className="text-muted-foreground">
-              {t('dstu:preview.noImage')}
-            </p>
-          </div>
-        )}
-      </CustomScrollArea>
+  const loading = (
+    <div role="status" className="flex h-full items-center justify-center py-8">
+      <CircleNotch size={24} className="animate-spin text-muted-foreground" />
+      <span className="ml-2 text-muted-foreground">{t('dstu:preview.loading')}</span>
     </div>
   );
-};
+
+  const closeButton = props.onClose && (
+    <DsButton className="self-end" variant="ghost" size="sm" onClick={props.onClose}>
+      {t('common:actions.close')}
+    </DsButton>
+  );
+  const fallback = <><div className="min-h-0 flex-1">{loading}</div>{closeButton}</>;
+  return (
+    <div className={cn('flex h-full min-h-0 flex-col', props.className)}>
+      {!path || !Preview || error ? (
+        <>
+          <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-4 py-8">
+            <WarningCircle size={32} className="text-destructive" />
+            <span className="max-w-md text-center text-destructive">
+              {error || t(!Preview || props.mode === 'create' ? 'dstu:errors.internal' : 'dstu:preview.noImage')}
+            </span>
+            {path && Preview && (
+              <DsButton variant="primary" onClick={() => {
+                setError(null);
+                setAttempt(previous => previous + 1);
+              }}>
+                <ArrowClockwise size={16} />
+                {t('common:actions.retry')}
+              </DsButton>
+            )}
+          </div>
+          {closeButton}
+        </>
+      ) : node ? (
+        <Suspense fallback={fallback}>
+          <Preview node={node} closeButton={closeButton} />
+        </Suspense>
+      ) : fallback}
+    </div>
+  );
+}
 
 export default ImageViewerWrapper;

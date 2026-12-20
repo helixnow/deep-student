@@ -317,18 +317,19 @@ export class HostWorkshopAdapter implements WorkshopAdapter {
       if (this.files) {
         try {
           const saved = await this.files.save(exported.path, exportName);
-          if (saved === null) return { item: await this.get(id), exportName };
+          if (saved === null) return { item, exportName };
           exportPath = saved;
         } catch (error) {
           // No dialog here (or it failed): the file stays where the Host wrote it, under its readable name.
           console.warn('[plugin-workshop] save dialog unavailable; keeping the exported file in place', error);
         }
       }
-      return { item: await this.get(id), exportPath, exportName };
+      // Export never changes the work. A later status read must not obscure a completed save.
+      return { item, exportPath, exportName };
     }
     if (action === 'try' || action === 'disable') {
       // Trying a running work only opens it; an off one is turned on first.
-      if (action === 'disable' || item.phase !== 'installed') {
+      if (action === 'disable' || (item.installed?.phase ?? item.phase) !== 'installed') {
         let result = await this.manager.setEnabled(item.id, action === 'try');
         // The profile revision is a CAS token the manager port caches from its last read; the manager panel (or the
         // Host finishing a toggle: it stops the plugin before writing the profile) may have written since. Turning one

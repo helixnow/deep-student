@@ -4,6 +4,7 @@ import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { CircleNotch } from '@phosphor-icons/react';
 
 import { SettingSection } from './SettingsCommon';
+import type { DeveloperSettingStatus } from './useSettingsGeneralSection';
 import { MarkdownEditorWindowSettings } from './MarkdownEditorWindowSettings';
 import { RendererCapabilitiesSection } from './RendererCapabilitiesSection';
 import { AnkiConnectSettingsSection } from './AnkiConnectSettingsSection';
@@ -56,11 +57,13 @@ const SENTRY_CONSENT_KEY = 'sentry_error_reporting_enabled';
 interface GeneralTabProps {
   topbarTopMargin: string;
   topbarTopMarginLoaded: boolean;
+  topbarMarginStatus?: DeveloperSettingStatus<string>;
   setTopbarTopMargin: (value: string) => void;
   logTypeForOpen: string;
   setLogTypeForOpen: (value: string) => void;
   showRawRequest: boolean;
   showRawRequestLoaded: boolean;
+  rawRequestStatus?: DeveloperSettingStatus<boolean>;
   setShowRawRequest: (value: boolean) => void;
   invoke: typeof tauriInvoke | null;
 }
@@ -68,11 +71,13 @@ interface GeneralTabProps {
 export const GeneralTab: React.FC<GeneralTabProps> = ({
   topbarTopMargin,
   topbarTopMarginLoaded,
+  topbarMarginStatus,
   setTopbarTopMargin,
   logTypeForOpen,
   setLogTypeForOpen,
   showRawRequest,
   showRawRequestLoaded,
+  rawRequestStatus,
   setShowRawRequest,
   invoke,
 }) => {
@@ -86,7 +91,6 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
   const [truncateLengthDraft, setTruncateLengthDraft] = useState<string>(
     () => String(getDefaultConfig().messageTruncateLength),
   );
-  const savedTopbarMarginRef = React.useRef<string>(topbarTopMargin);
   const [debugLogsInfo, setDebugLogsInfo] = useState<{ count: number; total_size_display: string } | null>(null);
   const [debugLogsClearing, setDebugLogsClearing] = useState(false);
   const [diagnosticsExporting, setDiagnosticsExporting] = useState(false);
@@ -187,14 +191,6 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
   useEffect(() => {
     setTruncateLengthDraft(String(filterConfig.messageTruncateLength));
   }, [filterConfig.messageTruncateLength]);
-
-  useEffect(() => {
-    if (topbarTopMarginLoaded) {
-      savedTopbarMarginRef.current = topbarTopMargin;
-    }
-    // Sync initial persisted topbar margin once loaded
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topbarTopMarginLoaded]);
 
   useEffect(() => {
     const unsubscribe = debugMasterSwitch.addListener((enabled) => {
@@ -459,24 +455,34 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
           <div className="mt-2 divide-y divide-border/45 border-t border-border/40 pt-1 [container-type:inline-size]">
           <SettingRow
             title={t('settings:developer.topbar_top_margin.title')}
-            description={t('settings:developer.topbar_top_margin.desc')}
+            description={topbarMarginStatus?.retry ? t('settings:developer.load_failed') : t('settings:developer.topbar_top_margin.desc')}
             controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
           >
             <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
+              {topbarMarginStatus?.retry && (
+                <DsButton size="sm" variant="outline" onClick={topbarMarginStatus.retry}>{t('common:retry')}</DsButton>
+              )}
               <Input
                 type="number"
+                aria-label={t('settings:developer.topbar_top_margin.title')}
                 value={topbarTopMargin}
-                disabled={!topbarTopMarginLoaded}
+                disabled={!topbarTopMarginLoaded || topbarMarginStatus?.saving}
                 onChange={(e) => setTopbarTopMargin(e.target.value.trim())}
-                onBlur={async () => {
-                  if (!topbarTopMarginLoaded) return;
-                  if (!invoke) return;
+                onBlur={async (event) => {
+                  if (!topbarTopMarginLoaded || !invoke || topbarMarginStatus?.saving) return;
+                  const previous = topbarMarginStatus?.saved;
+                  const raw = event.currentTarget.value;
+                  if (raw === previous) return;
+                  const parsed = parseInt(raw, 10);
+                  const normalized = String(Number.isNaN(parsed) || parsed < 0 ? 0 : parsed);
+                  if (event.currentTarget.validity.badInput || normalized === previous) {
+                    setTopbarTopMargin(previous ?? '0');
+                    return;
+                  }
+                  topbarMarginStatus?.setSaving(true);
                   try {
-                    const parsed = parseInt(topbarTopMargin, 10);
-                    const numValue = isNaN(parsed) || parsed < 0 ? 0 : parsed;
-                    const normalized = String(numValue);
                     await saveSetting('topbar.top_margin', normalized);
-                    savedTopbarMarginRef.current = normalized;
+                    topbarMarginStatus?.setSaved(normalized);
                     setTopbarTopMargin(normalized);
                     showGlobalNotification('success', t('settings:save_success'));
                     try {
@@ -485,8 +491,10 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
                       // noop
                     }
                   } catch (error: unknown) {
-                    setTopbarTopMargin(savedTopbarMarginRef.current);
+                    if (previous != null) setTopbarTopMargin(previous);
                     showGlobalNotification('error', getErrorMessage(error));
+                  } finally {
+                    topbarMarginStatus?.setSaving(false);
                   }
                 }}
                 placeholder="0"
@@ -574,18 +582,24 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
           </SettingRow>
           )}
 
-          <SwitchRow
+          {rawRequestStatus?.retry ? (
+            <SettingRow title={t('settings:developer.show_raw_request.title')} description={t('settings:developer.load_failed')}>
+              <DsButton size="sm" variant="outline" onClick={rawRequestStatus.retry}>{t('common:retry')}</DsButton>
+            </SettingRow>
+          ) : <SwitchRow
             title={t('settings:developer.show_raw_request.title')}
             description={t('settings:developer.show_raw_request.desc')}
             checked={showRawRequest}
             loading={!showRawRequestLoaded}
+            disabled={rawRequestStatus?.saving}
             onCheckedChange={async (newValue) => {
-              if (!showRawRequestLoaded) return;
+              if (!showRawRequestLoaded || !invoke || rawRequestStatus?.saving) return;
               const previous = showRawRequest;
+              rawRequestStatus?.setSaving(true);
               setShowRawRequest(newValue);
-              if (!invoke) return;
               try {
                 await saveSetting('dev.show_raw_request', String(newValue));
+                rawRequestStatus?.setSaved(newValue);
                 showGlobalNotification('success', t('settings:save_notifications.saved'));
                 try {
                   window.dispatchEvent(new CustomEvent('systemSettingsChanged', { detail: { showRawRequest: newValue } }));
@@ -595,9 +609,11 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
               } catch (error: unknown) {
                 setShowRawRequest(previous);
                 showGlobalNotification('error', getErrorMessage(error));
+              } finally {
+                rawRequestStatus?.setSaving(false);
               }
             }}
-          />
+          />}
 
           {(() => {
             const saveConfig = async (next: typeof filterConfig) => {

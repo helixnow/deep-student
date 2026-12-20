@@ -922,6 +922,32 @@ describe('BrowserAppWindow chrome & host modes', () => {
     });
   });
 
+  it('discards an in-flight screenshot when another tab shows the same URL', async () => {
+    let finish!: (shot: Awaited<ReturnType<typeof mockBrowserApi.captureViewportSnapshot>>) => void;
+    mockBrowserApi.captureViewportSnapshot.mockImplementationOnce(() =>
+      new Promise((resolve) => { finish = resolve; }),
+    );
+    const { rerender } = render(<BrowserAppWindow {...baseProps} />);
+    fireEvent.click(screen.getByRole('button', { name: 'browser.regionPicker.trigger' }));
+    mockSession.activeTabId = 't2';
+    rerender(<BrowserAppWindow {...baseProps} />);
+    await act(async () => {
+      finish({ ok: true, dataUrl: 'data:image/png;base64,OLD', mimeType: 'image/png', width: 640, height: 480 });
+    });
+    expect(screen.queryByTestId('wb-browser-region-picker')).toBeNull();
+    expect(useBrowserSessionStore.getState().cachedSurfaceSnapshotUrl).toBeNull();
+  });
+
+  it('never applies an open region selection to a new page in the same tab', async () => {
+    const { rerender } = render(<BrowserAppWindow {...baseProps} />);
+    fireEvent.click(screen.getByRole('button', { name: 'browser.regionPicker.trigger' }));
+    await screen.findByTestId('wb-browser-region-picker');
+    mockSession.currentUrl = 'https://another.example/';
+    rerender(<BrowserAppWindow {...baseProps} />);
+    expect(screen.queryByTestId('wb-browser-region-picker')).toBeNull();
+    expect(useBrowserSessionStore.getState().cachedSurfaceSnapshotUrl).toBeNull();
+  });
+
   it('shows one-click import banner for completed PDF download and imports into VFS', async () => {
     useBrowserSessionStore.setState({
       pendingDownloadNotice: {

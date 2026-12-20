@@ -260,6 +260,7 @@ interface FsrsReviewState {
   statsFetchGen: number;
   sessionGeneration: number;
   dueLoadGeneration: number;
+  navigationGeneration: number;
 
   setScreen: (screen: FlashcardsScreen) => void;
   applyLaunchPayload: (payload: unknown) => void;
@@ -953,8 +954,15 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
   statsFetchGen: 0,
   sessionGeneration: 0,
   dueLoadGeneration: 0,
+  navigationGeneration: 0,
 
-  setScreen: (screen) => set({ screen }),
+  setScreen: (screen) => {
+    // Deep links and search can navigate without the review screen's exit button.
+    if (get().screen === 'session' && screen !== 'session') get().endSession();
+    // An explicit navigation supersedes a pending launch, even if the learner
+    // returns to the same tab. The background count refresh can still finish.
+    set(state => ({ screen, navigationGeneration: state.navigationGeneration + 1 }));
+  },
 
   applyLaunchPayload: (payload) => {
     const parsed = parseLaunchPayload(payload);
@@ -967,15 +975,19 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       return;
     }
     if (parsed.screen === 'session' && parsed.mode === 'due') {
+      const { screen: origin, navigationGeneration } = get();
       void get()
         .loadDue()
         .then((loaded) => {
-          if (loaded) get().startDueSession();
+          const current = get();
+          if (loaded && current.screen === origin && current.navigationGeneration === navigationGeneration) {
+            current.startDueSession();
+          }
         });
       return;
     }
     if (parsed.screen && parsed.screen !== 'session') {
-      set({ screen: parsed.screen });
+      get().setScreen(parsed.screen);
     }
   },
 
@@ -1398,10 +1410,11 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         .filter((item): item is NonNullable<typeof item> => item !== null);
       if (affected.length === 0) return state;
 
-      const queue = state.queue.map((card) => {
+      let queue = state.queue.map((card) => {
         const change = changes.find((item) => matchesReviewChange(card, item));
         return change ? { ...card, suspended: change.suspended } : card;
       });
+      const reopened = new Set<string>();
       let queueIndex = state.queueIndex;
       let flipped = state.flipped;
       let lastRated = state.lastRated;
@@ -1417,8 +1430,8 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         const affectsLastSuspended = lastSuspended?.cardStateId === change.cardStateId;
 
         if (action === 'undo_last_review') {
-          if (!change.suspended && index <= queueIndex) {
-            queueIndex = Math.min(queueIndex, index);
+          if (!isHiddenInSession(queue[index]) && index <= state.queueIndex) {
+            if (index < state.queueIndex) reopened.add(card.id);
             flipped = false;
             lastRated = null;
           }
@@ -1447,20 +1460,29 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         } else {
           if (affectsLastSuspended) lastSuspended = null;
           const isDue = typeof change.dueMs !== 'number' || change.dueMs <= Date.now();
-          if (wasSuspended && isDue && index < queueIndex) {
-            queueIndex = index;
+          if (wasSuspended && isDue && index < state.queueIndex && !isHiddenInSession(queue[index])) {
+            reopened.add(card.id);
             flipped = false;
             lastRated = null;
           }
         }
       }
 
+      // Bring back only affected questions. Rewinding the cursor over the
+      // completed prefix would offer all intervening ratings a second time.
+      if (reopened.size > 0) {
+        const prefix = queue.slice(0, state.queueIndex);
+        const completed = prefix.filter(card => !reopened.has(card.id));
+        queue = [...completed, ...prefix.filter(card => reopened.has(card.id)), ...queue.slice(state.queueIndex)];
+        queueIndex = completed.length;
+      }
       queueIndex = nextReviewableIndex(queue, queueIndex);
       return {
         queue,
         queueIndex,
         flipped,
         ...(flipped === state.flipped ? {} : { flippedAtMs: null }),
+        ...(queueIndex !== state.queueIndex ? { ratingPreviews: null } : {}),
         lastRated,
         lastReview: reviewHistory[reviewHistory.length - 1] ?? null,
         reviewHistory,
@@ -1617,6 +1639,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         lastReview: reviewHistory[reviewHistory.length - 1] ?? null,
         reviewHistory,
         ratingPreviews,
+        ...(state.lastSuspended && idSet.has(state.lastSuspended.cardStateId) ? { lastSuspended: null } : {}),
         ...(sessionDone ? { remainingDueAfterSession: estimatedDue, dueTotal: estimatedDue } : {}),
       };
     });
@@ -1692,7 +1715,6 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       ? Math.round(Math.min(Math.max(0, answerDurationMs), get().maxAnswerMs))
       : null;
 
-    const queueSnapshot = queue.map((card) => ({ ...card }));
     // 同一次用户作答的失败重试复用同一 clientOpId：后端按 log id 幂等去重，
     // 即使主事务已提交而返回值异常，重试也不会写入第二条评分。
     const pendingOp = get().pendingRateOp;
@@ -1800,16 +1822,26 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       // 不直接跳回 today（由用户点「返回今日」/退出）。
       // 不在此处 loadDue：其 loading 会盖住完成态；返回今日时 TodayScreen 会自行刷新。
       set((state) => {
-        const liveIndex = state.queue.findIndex((card, index) => index >= state.queueIndex && card.id === current.id);
-        const baseIndex = liveIndex >= 0 ? liveIndex : state.queueIndex;
-        let nextQueue = state.queue;
+        const liveIndex = state.queue.findIndex((card) => card.id === current.id);
+        const baseIndex = state.queueIndex;
+        // The agent can suspend the rated card or reopen an earlier question
+        // during the request. Snapshot the live order for undo, keeping the
+        // submitted question first so newly reopened cards remain pending.
+        const alreadyAdvanced = liveIndex < baseIndex;
+        const queueSnapshot = state.queue.map(card => ({ ...card }));
+        if (liveIndex > baseIndex) {
+          const [submitted] = queueSnapshot.splice(liveIndex, 1);
+          queueSnapshot.splice(baseIndex, 0, submitted);
+        }
+        let nextQueue = queueSnapshot;
         let nextIndex: number;
-
-        if (ratedSuspended && liveIndex >= 0) {
+        if (alreadyAdvanced) {
+          nextIndex = baseIndex;
+        } else if (ratedSuspended) {
           // leech 自动暂停：不再回插，就地标记 suspended 使活动队列跳过，
           // 并通过 lastSuspended 暴露「恢复学习」入口。
-          nextQueue = state.queue.map((card, index) => (
-            index === liveIndex
+          nextQueue = queueSnapshot.map((card, index) => (
+            index === baseIndex
               ? {
                   ...card,
                   suspended: true,
@@ -1818,10 +1850,10 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
                 }
               : card
           ));
-          nextIndex = nextReviewableIndex(nextQueue, liveIndex + 1);
-        } else if (shouldRequeue && liveIndex >= 0) {
-          nextQueue = [...state.queue];
-          const [moved] = nextQueue.splice(liveIndex, 1);
+          nextIndex = nextReviewableIndex(nextQueue, baseIndex);
+        } else if (shouldRequeue) {
+          nextQueue = [...queueSnapshot];
+          const [moved] = nextQueue.splice(baseIndex, 1);
           if (moved) {
             nextQueue.push({
               ...moved,
@@ -1829,10 +1861,10 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
               learningDueMs: isLearningStepDue ? dueMs : null,
             });
           }
-          nextIndex = nextReviewableIndex(nextQueue, liveIndex);
+          nextIndex = nextReviewableIndex(nextQueue, baseIndex);
         } else {
-          nextQueue = state.queue.map((card, index) => (
-            index === liveIndex
+          nextQueue = queueSnapshot.map((card, index) => (
+            index === baseIndex
               ? {
                   ...card,
                   lastReviewMs: ratedLastReviewMs ?? card.lastReviewMs,
@@ -1895,7 +1927,9 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           previousStreak: state.sessionStreak,
           previousBestStreak: state.sessionBestStreak,
         };
-        const reviewHistory = pushReviewReceipt(state.reviewHistory, receipt);
+        const reviewHistory = alreadyAdvanced
+          ? state.reviewHistory
+          : pushReviewReceipt(state.reviewHistory, receipt);
 
         return {
           queue: nextQueue,
@@ -1905,11 +1939,11 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           flippedAtMs: null,
           ratingPreviews: null,
           lastRated: null,
-          lastReview: receipt,
+          lastReview: reviewHistory.at(-1) ?? null,
           reviewHistory,
-          lastSuspended: ratedSuspended && liveIndex >= 0
-            ? { cardStateId: current.id, queueIndex: baseIndex, reason: 'leech' }
-            : null,
+          lastSuspended: alreadyAdvanced
+            ? state.lastSuspended
+            : ratedSuspended ? { cardStateId: current.id, queueIndex: baseIndex, reason: 'leech' } : null,
           lastSchedule:
             dueMs != null && scheduledDays != null
               ? { dueMs, scheduledDays }
@@ -2411,20 +2445,22 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         const queue = state.queue.map((card) => (
           card.id === lastSuspended.cardStateId ? { ...card, suspended: false, buried: false } : card
         ));
-        // await 期间队列可能被外部 reconcile 调整；按 id 定位恢复位置，找不到时钳制旧下标
+        // Never rewind to an unrelated (possibly completed) card if a peer
+        // removed the target while the resume request was in flight.
         const liveIndex = queue.findIndex((card) => card.id === lastSuspended.cardStateId);
-        const queueIndex = liveIndex >= 0
-          ? liveIndex
-          : Math.min(Math.max(lastSuspended.queueIndex, 0), Math.max(queue.length - 1, 0));
+        if (liveIndex < 0) {
+          return { ratingBusy: false, lastSuspended: null };
+        }
         return {
-        queue,
-        queueIndex,
-        flipped: false,
-        flippedAtMs: null,
-        ratingBusy: false,
-        lastSuspended: null,
-        error: null,
-        errorKind: null,
+          queue,
+          queueIndex: liveIndex,
+          flipped: false,
+          flippedAtMs: null,
+          ratingPreviews: null,
+          ratingBusy: false,
+          lastSuspended: null,
+          error: null,
+          errorKind: null,
         };
       });
       emitDueRefresh();

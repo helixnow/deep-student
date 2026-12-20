@@ -96,5 +96,46 @@ describe('useTauriAdapter lease lifecycle', () => {
     expect(mocks.release).toHaveBeenCalledWith('sess_test', second.lease);
     expect(mocks.release).toHaveBeenCalledTimes(2);
   });
+
+  it('releases the replacement lease on unmount after a cache hit and a retry', async () => {
+    const cached = acquisition(1);
+    const retry = acquisition(2);
+    mocks.get.mockReturnValue(cached.entry);
+    mocks.acquireExisting.mockReturnValue(cached);
+    mocks.getOrCreate.mockResolvedValueOnce(retry);
+    const store = createStore();
+    const { result, unmount } = renderHook(() => useTauriAdapter('sess_test', store));
+
+    await act(() => result.current.reinitialize());
+    expect(result.current.adapter).toBe(retry.entry.adapter);
+    unmount();
+    expect(mocks.release.mock.calls).toEqual([
+      ['sess_test', cached.lease],
+      ['sess_test', retry.lease],
+    ]);
+  });
+
+  it('keeps cached adapters and previously captured send handlers scoped to their session', async () => {
+    const first = acquisition(1);
+    const next = acquisition(2);
+    next.lease.sessionId = 'other';
+    first.entry.adapter.sendMessage = vi.fn();
+    next.entry.adapter.sendMessage = vi.fn();
+    mocks.get.mockImplementation(id => (id === 'other' ? next : first).entry);
+    mocks.acquireExisting.mockImplementation(id => id === 'other' ? next : first);
+    const stores = { sess_test: createStore(), other: createStore() };
+    const { result, rerender, unmount } = renderHook(
+      (id: keyof typeof stores) => useTauriAdapter(id, stores[id]),
+      { initialProps: 'sess_test' as keyof typeof stores },
+    );
+    const sendFromFirst = result.current.sendMessage;
+    rerender('other');
+    await sendFromFirst('late submission');
+    await result.current.sendMessage('current submission');
+    expect(first.entry.adapter.sendMessage).not.toHaveBeenCalled();
+    expect(next.entry.adapter.sendMessage.mock.calls).toEqual([['current submission', undefined]]);
+    expect(result.current.adapter).toBe(next.entry.adapter);
+    unmount();
+  });
 });
 

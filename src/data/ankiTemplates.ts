@@ -363,11 +363,10 @@ export class TemplateManager {
   async updateTemplate(templateId: string, templateData: any): Promise<void> {
     const { invoke } = await import('@tauri-apps/api/core');
     const normalizedTemplate = this.normalizeTemplatePayload(templateData);
-    // 乐观锁始终以「加载时的原始版本号」为准（版本由后端在更新成功后自动递增）。
-    // 不能把表单里的 version 当 expected_version：用户手动改版本号会必然触发
-    // optimistic_lock_failed，导致保存永远失败。
-    let expectedVersion = this.getTemplateById(templateId)?.version;
-    if (!expectedVersion) {
+    // 编辑窗口可能打开很久，切回窗口时共享缓存会刷新。优先使用读取草稿时的
+    // 版本，旧调用方未指定时才回退到缓存。表单 version 不是乐观锁令牌。
+    let expectedVersion = normalizedTemplate?.expected_version ?? this.getTemplateById(templateId)?.version;
+    if (expectedVersion == null) {
       await this.loadTemplates();
       expectedVersion = this.getTemplateById(templateId)?.version;
     }

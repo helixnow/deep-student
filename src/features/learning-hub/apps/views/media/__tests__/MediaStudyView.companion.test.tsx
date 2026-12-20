@@ -12,6 +12,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const transcriptState = vi.hoisted(() => ({
   transcript: null as null | { status: string; segments: unknown[]; progress: null },
+  loading: false,
+  error: null as string | null,
+  refresh: vi.fn(),
 }));
 const openMediaStudio = vi.hoisted(() => vi.fn());
 const lastVideo = vi.hoisted(() => ({ current: null as null | { src: string; onError: () => void } }));
@@ -35,8 +38,8 @@ vi.mock('../AudioPlayer', () => ({ AudioPlayer: () => <div data-testid="audio-pl
 vi.mock('../useMediaTranscript', () => ({
   useMediaTranscript: () => ({
     transcript: transcriptState.transcript,
-    loading: false,
-    error: null,
+    loading: transcriptState.loading,
+    error: transcriptState.error,
     estimate: null,
     estimating: false,
     starting: false,
@@ -45,7 +48,7 @@ vi.mock('../useMediaTranscript', () => ({
     clearEstimate: vi.fn(),
     start: vi.fn(),
     cancel: vi.fn(),
-    refresh: vi.fn(),
+    refresh: transcriptState.refresh,
     importFromPath: vi.fn(),
     exportToPath: vi.fn(),
   }),
@@ -107,6 +110,8 @@ describe('MediaStudyView companion panel', () => {
   beforeEach(() => {
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);
     transcriptState.transcript = null;
+    transcriptState.loading = false;
+    transcriptState.error = null;
   });
   afterEach(() => {
     cleanup();
@@ -150,6 +155,33 @@ describe('MediaStudyView companion panel', () => {
     expect(screen.getAllByRole('button', { name: /learningHub:mediaTranscript.import/ }).length).toBeGreaterThan(0);
     expect(screen.queryByTestId('toolbar-handout')).toBeNull();
     expect(screen.queryByRole('button', { name: 'learningHub:mediaTranscript.openInStudio' })).toBeNull();
+  });
+
+  it.each([true, false])('guards subtitle replacement and retries failed reads (loading=%s)', (loading) => {
+    transcriptState.loading = loading;
+    transcriptState.error = loading ? null : 'read error';
+    renderView({ width: 400, kind: 'audio' });
+    expect(screen.queryByText('learningHub:mediaTranscript.emptyTitle')).toBeNull();
+    expect(screen.queryByTestId('media-import-library-subtitle')).toBeNull();
+    if (!loading) {
+      fireEvent.click(screen.getByRole('button', { name: 'common:retry' }));
+      expect(transcriptState.refresh).toHaveBeenCalledTimes(1);
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'learningHub:mediaTranscript.more' }));
+    for (const key of ['mediaTranscript.import', 'mediaTranscript.importFromLibrary', 'mediaBilibili.fromLink']) {
+      const item = screen.getByRole('menuitem', { name: 'learningHub:' + key });
+      expect(item.matches(':disabled, [aria-disabled="true"]')).toBe(true);
+    }
+  });
+
+  it('can retry a failed read even if the panel still shows cached subtitles', () => {
+    transcriptState.transcript = {
+      status: 'completed', progress: null, segments: [{ idx: 0, startMs: 0, endMs: 900, text: 'cached line', status: 'done' }],
+    };
+    transcriptState.error = 'refresh failed';
+    renderView({ width: 1100 });
+    fireEvent.click(screen.getByRole('button', { name: 'common:retry' }));
+    expect(transcriptState.refresh).toHaveBeenCalledTimes(1);
   });
 
   it('without the companion context (resource library / chat panel) keeps the original layout plus 在音视频中学习', () => {

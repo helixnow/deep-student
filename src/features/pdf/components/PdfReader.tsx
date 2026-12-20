@@ -2,14 +2,16 @@ import React, { useState, useCallback, useRef } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { open as dialogOpen } from '@tauri-apps/plugin-dialog';
 import { extractFileName } from '@/utils/fileManager';
+import { pickWebViewFiles } from '@/utils/pickWebViewFiles';
+import { isAndroidMobileShell, isWebUiShell, supportsStreamProtocol } from '@/utils/platform';
 import { useTranslation } from 'react-i18next';
 import { UploadSimple, WarningCircle, X } from '@phosphor-icons/react';
 import useTheme from '@/hooks/useTheme';
 import { useMobileHeader } from '@/components/layout';
 import { useDesktopHeader } from '@/components/layout/DesktopHeaderContext';
-import { TITLEBAR_CONTROL_CLASS } from '@/components/layout/desktopTitlebarTokens';
+import { TITLEBAR_CONTROL_CLASS, TITLEBAR_ICON_CONTROL_CLASS } from '@/components/layout/desktopTitlebarTokens';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
-import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { addTypedEventListener, APP_EVENTS, dispatchAppEvent } from '@/events';
 import { DsButton } from '@/components/ui/DsButton';
 import { TauriAPI } from '@/utils/tauriApi';
 import '../styles/pdf-reader.css';
@@ -17,77 +19,42 @@ import { EnhancedPdfViewer } from './EnhancedPdfViewer';
 import { usePdfRenderTracker } from '@/utils/pdfDebug';
 import { classifyPdfLoadError } from '@/features/learning-hub/apps/views/pdfLoadErrors';
 
+interface ReaderDocument {
+  source: File | string;
+  name: string;
+  version: number;
+}
+
+function pdfFile(bytes: Uint8Array, name: string) {
+  // 只复制当前视图内的字节，避免把底层缓冲区中前后的无关数据写入 PDF。
+  return new File([new Uint8Array(bytes)], name, { type: 'application/pdf' });
+}
+
 export const PdfReader: React.FC = () => {
   const { t } = useTranslation(['pdf', 'common']);
   const { isDarkMode } = useTheme();
 
-  // 供 useMobileHeader rightActions 调用（handleSelectFile 在下方定义）
-  const handleSelectFileRef = useRef<() => void>(() => {});
-
-  const [file, setFile] = useState<File | null>(null);
-  const [externalUrl, setExternalUrl] = useState<string | null>(null);
-  const [fileName, setFileName] = useState<string>('document.pdf');
+  const [documentSource, setDocumentSource] = useState<ReaderDocument | null>(null);
+  const file = documentSource?.source instanceof File ? documentSource.source : null;
+  const externalUrl = typeof documentSource?.source === 'string' ? documentSource.source : null;
+  const fileName = documentSource?.name ?? 'document.pdf';
   const [numPages, setNumPages] = useState<number | null>(null);
   const { isSmallScreen } = useBreakpoint();
-
-  const hasDocument = Boolean(file || externalUrl);
-
-  // D-1: 移动端顶栏标题（pdf-reader 视图直挂本组件）
-  // ★ 2026-07-08（移动端审计 D-2）：文件打开后页内不再有「选择文件」入口，
-  // 换文件只能退出视图重进 —— 仅在已打开文档时在统一顶栏右侧展示换文件入口，空态/错误态直接用页内按钮避免重复。
-  useMobileHeader('pdf-reader', {
-    title: t('common:navigation.pdf_reader'),
-    // ★ 顶栏统一：返回箭头回聊天主视图（与设置/总览等子页一致）。
-    // viewStore.setCurrentView 仅允许 App.tsx 写入，跨组件导航走 NAVIGATE_TO_VIEW 事件。
-    showBackArrow: true,
-    onMenuClick: () => dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'chat-v2' }),
-    rightActions: hasDocument ? (
-      <DsButton
-        variant="ghost"
-        size="sm"
-        iconOnly
-        className="[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
-        aria-label={t('pdf:empty.select_button')}
-        onClick={() => handleSelectFileRef.current()}
-      >
-        <UploadSimple size={18} />
-      </DsButton>
-    ) : undefined,
-  }, [t, hasDocument]);
-
-  useDesktopHeader(
-    'pdf-reader',
-    {
-      breadcrumbs: hasDocument
-        ? [
-            { id: 'pdf-root', label: t('common:navigation.pdf_reader') },
-            { id: 'pdf-file', label: fileName },
-          ]
-        : [{ id: 'pdf-root', label: t('common:navigation.pdf_reader') }],
-      actions: hasDocument ? (
-        <DsButton
-          variant="ghost"
-          size="sm"
-          onClick={() => handleSelectFileRef.current()}
-          className={TITLEBAR_CONTROL_CLASS}
-        >
-          <UploadSimple size={14} />
-          <span>{t('pdf:empty.select_button')}</span>
-        </DsButton>
-      ) : undefined,
-    },
-    [t, hasDocument, fileName],
-    !isSmallScreen,
-  );
+  const hasDocument = !!documentSource;
   const [pageNumber, setPageNumber] = useState<number>(1);
   // 加载阶段：parsing=pdf.js 解析中；idle=就绪
   const [loadingStage, setLoadingStage] = useState<'idle' | 'parsing'>('idle');
   const [error, setError] = useState<string | null>(null);
   const [errorHint, setErrorHint] = useState<string | null>(null);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const fileOpenGenerationRef = useRef(0);
-  React.useEffect(() => () => { fileOpenGenerationRef.current += 1; }, []);
+  // 切换、关闭和卸载均使上一次选取/读取失效，同时释放 WebView 的临时文件选择器。
+  const opening = useRef<AbortController | null>(null);
+  const beginOpen = useCallback(() => {
+    opening.current?.abort();
+    opening.current = new AbortController();
+    return opening.current.signal;
+  }, []);
+  React.useEffect(() => () => opening.current?.abort(), []);
   const containerRef = useRef<HTMLDivElement>(null);
 
   // ★ Blob URL 生命周期由 effect 管理（而非 useMemo 副作用）：
@@ -120,7 +87,7 @@ export const PdfReader: React.FC = () => {
 
   // 渲染追踪
   usePdfRenderTracker('PdfReader', {
-    hasFile: !!file,
+    hasFile: hasDocument,
     fileName,
     numPages,
     pageNumber,
@@ -160,22 +127,19 @@ export const PdfReader: React.FC = () => {
     }
   }, [t]);
 
-  const onFileChange = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
-    const selectedFile = event.target.files?.[0];
-    if (!selectedFile) return;
-    fileOpenGenerationRef.current += 1;
-    if (selectedFile.type === 'application/pdf') {
-      setFile(selectedFile);
-      setNumPages(null);
-      setLoadingStage('parsing');
-      setFileName(selectedFile.name || 'document.pdf');
-      setExternalUrl(null);
-      setPageNumber(1);
-      clearError();
-    } else {
+  // 校验及读取成功后再一起提交文件名与来源，失败时保留正在阅读的文档和页码。
+  const showDocument = useCallback((source: File | string, name: string) => {
+    if (typeof source === 'string' ? !source : !source.size) {
       setError(t('pdf:errors.invalid_file'));
       setErrorHint(null);
+      return;
     }
+    // 同一路径也可能已替换或修复。显式重新打开时不能复用上一次的 PDF.js 错误状态。
+    setDocumentSource(previous => ({ source, name, version: (previous?.version ?? 0) + 1 }));
+    setNumPages(null);
+    setPageNumber(1);
+    setLoadingStage('parsing');
+    clearError();
   }, [t, clearError]);
 
   const handleViewerPageChange = useCallback((idx: number) => {
@@ -187,120 +151,133 @@ export const PdfReader: React.FC = () => {
     setLoadingStage('idle');
   }, []);
 
-  const handleSelectFile = useCallback(async () => {
-    const generation = ++fileOpenGenerationRef.current;
+  const readPath = useCallback(async (path: string, name: string, signal: AbortSignal) => {
     try {
-      const selected = await dialogOpen({
-        multiple: false,
-        directory: false,
-        filters: [{ name: 'PDF', extensions: ['pdf'] }],
-      });
-      if (generation !== fileOpenGenerationRef.current) return;
-      if (selected && typeof selected === 'string') {
-        // 通过后端读取文件字节
-        const bytes = await TauriAPI.readFileAsBytes(selected);
-        if (generation !== fileOpenGenerationRef.current) return;
-        const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: 'application/pdf' });
-        const name = extractFileName(selected) || 'document.pdf';
-        const pdfFile = new File([blob], name, { type: 'application/pdf' });
-        setFile(pdfFile);
-        setNumPages(null);
-        setLoadingStage('parsing');
-        setFileName(name);
-        setExternalUrl(null);
-        setPageNumber(1);
-        clearError();
-      }
+      const bytes = await TauriAPI.readFileAsBytes(path);
+      if (!signal.aborted) showDocument(pdfFile(bytes, name), name);
     } catch (err) {
-      if (generation !== fileOpenGenerationRef.current) return;
-      console.warn('[PdfReader] Tauri dialog failed, falling back to file input:', err);
-      fileInputRef.current?.click();
+      if (!signal.aborted) applyClassifiedError(err);
     }
-  }, [clearError]);
-  handleSelectFileRef.current = handleSelectFile;
+  }, [showDocument, applyClassifiedError]);
+
+  const handleSelectFile = useCallback(async () => {
+    const signal = beginOpen();
+    // WebUI 的通用对话框会把文件暂存到服务器。独立阅读只需本地 File。
+    if (!isWebUiShell() && !isAndroidMobileShell()) {
+      try {
+        const selected = await dialogOpen({
+          multiple: false,
+          directory: false,
+          filters: [{ name: 'PDF', extensions: ['pdf'] }],
+        });
+        if (signal.aborted || !selected || typeof selected !== 'string') return;
+        return readPath(selected, extractFileName(selected) || 'document.pdf', signal);
+      } catch (err) {
+        if (signal.aborted) return;
+        // 仅在原生对话框不可用时回退，已选文件读取失败不能再弹一次选择器。
+        console.warn('[PdfReader] Native dialog unavailable:', err);
+      }
+    }
+    try {
+      const [selected] = await pickWebViewFiles(false, '.pdf,application/pdf', { signal });
+      if (signal.aborted || !selected) return;
+      const genericType = !selected.type || selected.type === 'application/octet-stream';
+      if (selected.type !== 'application/pdf' && !(genericType && /\.pdf$/i.test(selected.name))) {
+        setError(t('pdf:errors.invalid_file'));
+        setErrorHint(null);
+        return;
+      }
+      showDocument(selected, selected.name || 'document.pdf');
+    } catch (err) {
+      if (!signal.aborted) applyClassifiedError(err);
+    }
+  }, [beginOpen, readPath, showDocument, applyClassifiedError, t]);
 
   const handleClearFile = useCallback(() => {
-    fileOpenGenerationRef.current += 1;
-    setFileName('document.pdf');
-    // blob URL 由 [file] effect 的 cleanup 负责 revoke
-    setFile(null);
-    setExternalUrl(null);
+    opening.current?.abort();
+    setDocumentSource(null);
     setNumPages(null);
     setPageNumber(1);
     setLoadingStage('idle');
     clearError();
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-    }
   }, [clearError]);
 
-  // 支持从外部事件打开 PDF（使用 pdfstream:// 协议实现流式加载）
   React.useEffect(() => {
-    const handler = (ev: Event) => {
-      fileOpenGenerationRef.current += 1;
+    return addTypedEventListener<{ path?: unknown; name?: unknown; data?: unknown }>('OPEN_PDF_FILE', payload => {
+      const signal = beginOpen();
       try {
-        const detail = (ev as CustomEvent<{ path?: unknown; name?: unknown; data?: unknown }>).detail ?? {};
-        const path: string | undefined = typeof detail.path === 'string' ? detail.path : undefined;
-        const name: string | undefined = typeof detail.name === 'string' ? detail.name : undefined;
-        const data: Uint8Array | undefined = detail.data instanceof Uint8Array ? detail.data : undefined;
-        clearError();
-        const safeName = name && /\.pdf$/i.test(name) ? name : (name ? `${name}.pdf` : 'document.pdf');
-        setFileName(safeName);
-        setNumPages(null);
-        setPageNumber(1);
-
-        // 1) 如果事件直接给了数据，转为 blob URL
-        if (data && data.byteLength) {
-          // ★ 2026-06-12（代理 3 审阅 H2）：按视图范围切片。
-          // 直接取 data.buffer 时，若 Uint8Array 是大 buffer 的子视图
-          // （byteOffset≠0 或长度小于 buffer），会把无关字节一并打进 Blob 导致 PDF 损坏。
-          const arrayBuffer = data.buffer.slice(
-            data.byteOffset,
-            data.byteOffset + data.byteLength
-          ) as ArrayBuffer;
-          const blob = new Blob([arrayBuffer], { type: 'application/pdf' });
-          const f = new File([blob], safeName, { type: 'application/pdf' });
-          setFile(f);
-          setExternalUrl(null);
-          setLoadingStage('parsing');
-          return;
+        const detail = payload ?? {};
+        const path = typeof detail.path === 'string' ? detail.path : '';
+        const name = (typeof detail.name === 'string' && detail.name.trim()) ||
+          (path && extractFileName(path)) || 'document.pdf';
+        const safeName = /\.pdf$/i.test(name) ? name : name + '.pdf';
+        if (detail.data instanceof Uint8Array && detail.data.byteLength) {
+          showDocument(pdfFile(detail.data, safeName), safeName);
+        } else if (path && supportsStreamProtocol()) {
+          showDocument(convertFileSrc(path, 'pdfstream'), safeName);
+        } else if (path) {
+          void readPath(path, safeName, signal);
+        } else {
+          setError(t('pdf:errors.invalid_file'));
+          setErrorHint(null);
         }
-
-        // 2) 仅提供路径时，转为 pdfstream:// 协议 URL（支持 Range Request 流式加载）
-        if (path) {
-          // 使用 Tauri 官方 API 构建跨平台协议 URL
-          // Windows WebView2: http://pdfstream.localhost/<encoded_path>
-          // macOS/Linux:      pdfstream://localhost/<encoded_path>
-          const pdfstreamUrl = convertFileSrc(path, 'pdfstream');
-
-          setFile(null);
-          setExternalUrl(pdfstreamUrl);
-          setLoadingStage('idle'); // pdfstream:// 直接由 PDF.js 按需加载，无需前端 loading
-          return;
-        }
-
-        setError(t('pdf:errors.invalid_file'));
-        setErrorHint(null);
-      } catch (err: unknown) {
-        console.error('OPEN_PDF_FILE 处理失败:', err);
+      } catch (err) {
         applyClassifiedError(err);
       }
-    };
-    try { window.addEventListener('OPEN_PDF_FILE' as any, handler as any); } catch {}
-    return () => { try { window.removeEventListener('OPEN_PDF_FILE' as any, handler as any); } catch {} };
-  }, [t, clearError, applyClassifiedError]);
+    });
+  }, [t, beginOpen, readPath, showDocument, applyClassifiedError]);
+
+  const fileActions = (mobile: boolean) => hasDocument ? (
+    <>
+      <DsButton
+        variant="ghost"
+        size="sm"
+        iconOnly={mobile}
+        className={mobile ? undefined : TITLEBAR_CONTROL_CLASS}
+        aria-label={t('pdf:empty.select_button')}
+        onClick={handleSelectFile}
+      >
+        <UploadSimple size={mobile ? 18 : 14} />
+        {!mobile && <span>{t('pdf:empty.select_button')}</span>}
+      </DsButton>
+      <DsButton
+        variant="ghost"
+        size="sm"
+        iconOnly
+        className={mobile ? undefined : TITLEBAR_ICON_CONTROL_CLASS}
+        aria-label={t('pdf:actions.close')}
+        title={t('pdf:actions.close')}
+        onClick={handleClearFile}
+      >
+        <X size={mobile ? 18 : 14} />
+      </DsButton>
+    </>
+  ) : undefined;
+
+  useMobileHeader('pdf-reader', {
+    title: t('common:navigation.pdf_reader'),
+    showBackArrow: true,
+    onMenuClick: () => dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'chat-v2' }),
+    rightActions: fileActions(true),
+  }, [t, hasDocument, handleSelectFile, handleClearFile]);
+
+  useDesktopHeader(
+    'pdf-reader',
+    {
+      breadcrumbs: hasDocument
+        ? [
+            { id: 'pdf-root', label: t('common:navigation.pdf_reader') },
+            { id: 'pdf-file', label: fileName },
+          ]
+        : [{ id: 'pdf-root', label: t('common:navigation.pdf_reader') }],
+      actions: fileActions(false),
+    },
+    [t, hasDocument, fileName, handleSelectFile, handleClearFile],
+    !isSmallScreen,
+  );
 
   return (
     <div className={`pdf-reader-container ${isDarkMode ? 'dark-mode' : 'light-mode'}`}>
-      {/* 隐藏的文件选择器 */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="application/pdf"
-        onChange={onFileChange}
-        style={{ display: 'none' }}
-      />
-
       {error && (
         <div className="pdf-reader-status ui-drop-in border-b border-destructive/25 bg-destructive/[0.04]" role="alert">
           <WarningCircle size={18} className="pdf-reader-status__icon" aria-hidden />
@@ -326,7 +303,7 @@ export const PdfReader: React.FC = () => {
         </div>
       )}
 
-      {!viewerUrl && !file && !error && loadingStage === 'idle' && (
+      {!hasDocument && !error && (
         <div className="pdf-empty-state ui-rise-in">
           <div className="pdf-empty-state__icon-wrap">
             <UploadSimple size={32} className="empty-icon" />
@@ -343,14 +320,14 @@ export const PdfReader: React.FC = () => {
       {viewerUrl && (
         <div className="pdf-viewer-container" ref={containerRef}>
           <EnhancedPdfViewer
-            data={undefined}
+            key={documentSource?.version}
             url={viewerUrl}
-            fileName={file ? file.name : (fileName || 'document.pdf')}
+            fileName={fileName}
             onPageChange={handleViewerPageChange}
             onDocumentLoad={handleViewerDocumentLoad}
             onFileSelect={handleSelectFile}
             onFileClear={handleClearFile}
-            hasFile={!!file || !!viewerUrl}
+            hasFile={hasDocument}
             isDarkMode={isDarkMode}
           />
         </div>

@@ -162,6 +162,30 @@ describe('InputBarUI send-blocked inline hint (sendAvailability selector)', () =
 });
 
 describe('InputBarUI split regression (ComposerTextarea behavior)', () => {
+  it('keeps a window-scoped focus request in the matching composer after deferred callbacks', async () => {
+    const first = renderInputBar({ sessionId: 'shared' });
+    first.container.dataset.wbWindowId = 'detached';
+    const second = renderInputBar({ sessionId: 'shared' });
+    second.container.dataset.wbWindowId = 'main';
+    const input = first.container.querySelector('textarea')!;
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('CHAT_V2_FOCUS_INPUT', {
+        detail: { sessionId: 'shared', windowId: 'detached' },
+      }));
+      await new Promise(requestAnimationFrame);
+    });
+    expect(input).toHaveFocus();
+  });
+
+  it('still focuses a standalone composer for session-only requests', async () => {
+    const view = renderInputBar({ sessionId: 'classic' });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('CHAT_V2_FOCUS_INPUT', { detail: { sessionId: 'classic' } }));
+      await new Promise(requestAnimationFrame);
+    });
+    expect(view.container.querySelector('textarea')).toHaveFocus();
+  });
+
   it('propagates textarea input through onInputChange', () => {
     const onInputChange = vi.fn();
     renderInputBar({ onInputChange });

@@ -657,8 +657,11 @@ export interface TextFilePreviewProps {
   /** 文件名（用于判断渲染模式） */
   fileName: string;
   className?: string;
-  /** Markdown 资料：提供时在信息栏显示「转为笔记」（用笔记应用编辑） */
-  onConvertToNote?: () => void;
+  /** 用资源 ID 区分同名文件，隐藏或只读的预览不参与共编。 */
+  resourceId?: string;
+  canCoEdit?: boolean;
+  /** 转笔记需要完整 Markdown，保留原文件的网页来源头。 */
+  onConvertToNote?: (content: string) => void;
   /** 网页入库原地址（只读 extra.sourceUrl） */
   sourceUrl?: string;
   /** 学术论文 BibTeX 引文（只读 extra.bibtex） */
@@ -1069,6 +1072,8 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
   content,
   fileName,
   className,
+  resourceId,
+  canCoEdit = true,
   onConvertToNote,
   sourceUrl,
   bibtex,
@@ -1180,10 +1185,17 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
   }
   const csvHasHeader = csvHeaderState.key === content ? csvHeaderState.hasHeader : true;
 
-  // 归档网页剥离 YAML frontmatter；单行压缩 JSON 自动格式化（已格式化/超大文件保持原样）
+  // 共编、撤销和复制都针对完整正文，渲染上限只用于 DOM 展示。
+  const originalMarkdown = useMemo(
+    () => isMarkdown ? stripArchivedWebpageFrontmatter(content) : '',
+    [content, isMarkdown],
+  );
+  const [coEditMarkdown, setCoEditMarkdown] = useState<string | null>(null);
+
+  // 单行压缩 JSON 自动格式化（已格式化/超大文件保持原样）
   const displayContent = useMemo(() => {
     if (isMarkdown) {
-      return stripArchivedWebpageFrontmatter(content);
+      return coEditMarkdown ?? originalMarkdown;
     }
     if (ext === 'json' && content.length <= TEXT_MAX_RENDER_CHARS && !content.includes('\n')) {
       try {
@@ -1193,7 +1205,7 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
       }
     }
     return content;
-  }, [ext, isMarkdown, content]);
+  }, [ext, isMarkdown, content, coEditMarkdown, originalMarkdown]);
 
   const isTextTruncated = displayContent.length > TEXT_MAX_RENDER_CHARS;
   const cappedText = isTextTruncated ? sliceSafe(displayContent, TEXT_MAX_RENDER_CHARS) : displayContent;
@@ -1229,27 +1241,25 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
   }, [isMarkdown]);
 
   const coEditManagerRef = useRef<AgentCoEditHistoryManager | null>(null);
-  const [coEditMarkdown, setCoEditMarkdown] = useState<string | null>(null);
   const [hasAgentCoEditBatch, setHasAgentCoEditBatch] = useState(false);
   const [mdCursorPos, setMdCursorPos] = useState(0);
 
-  useEffect(() => {
-    if (!isMarkdown) {
-      coEditManagerRef.current = null;
-      setCoEditMarkdown(null);
-      setHasAgentCoEditBatch(false);
-      return;
-    }
-    coEditManagerRef.current = new AgentCoEditHistoryManager(cappedText);
+  useLayoutEffect(() => {
+    coEditManagerRef.current = isMarkdown ? new AgentCoEditHistoryManager(originalMarkdown) : null;
     setCoEditMarkdown(null);
     setHasAgentCoEditBatch(false);
-  }, [isMarkdown, cappedText]);
+  }, [isMarkdown, originalMarkdown, resourceId, fileName]);
 
   const handleAgentEdits = useCallback(
     (event: Event) => {
       if (!isMarkdown) return;
-      const detail = (event as CustomEvent<{ edits?: readonly AgentMarkdownEdit[]; fileName?: string }>).detail;
+      const detail = (event as CustomEvent<{
+        edits?: readonly AgentMarkdownEdit[];
+        fileName?: string;
+        resourceId?: string;
+      }>).detail;
       if (!detail?.edits || (detail.fileName && detail.fileName !== fileName)) return;
+      if (detail.resourceId && detail.resourceId !== resourceId) return;
       const mgr = coEditManagerRef.current;
       if (!mgr) return;
       const applied = mgr.applyAgentEdits(detail.edits);
@@ -1258,14 +1268,14 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
         setHasAgentCoEditBatch(mgr.hasAgentBatch());
       }
     },
-    [isMarkdown, fileName],
+    [isMarkdown, fileName, resourceId],
   );
 
   useEventRegistry(
-    isMarkdown
+    isMarkdown && canCoEdit
       ? [{ target: 'window', type: 'tfp:agent-markdown-edits', listener: handleAgentEdits }]
       : [],
-    [isMarkdown, handleAgentEdits],
+    [isMarkdown, canCoEdit, handleAgentEdits],
   );
 
   const handleUndoAgentCoEdit = useCallback(() => {
@@ -1273,21 +1283,20 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
     if (!mgr) return;
     const undone = mgr.undoLastAgentEdit();
     if (undone.ok) {
-      setCoEditMarkdown(undone.markdown === cappedText ? null : undone.markdown);
+      setCoEditMarkdown(undone.markdown === originalMarkdown ? null : undone.markdown);
       setHasAgentCoEditBatch(mgr.hasAgentBatch());
     }
-  }, [cappedText]);
+  }, [originalMarkdown]);
 
-  const effectiveMarkdownText = coEditMarkdown ?? cappedText;
   const mdSyntaxVisibility = useMemo(() => {
     if (!isMarkdown) return null;
-    const syntaxNodes = scanLightweightSyntaxNodes(effectiveMarkdownText.slice(0, 8000));
+    const syntaxNodes = scanLightweightSyntaxNodes(cappedText.slice(0, 8000));
     return computeLivePreviewSyntaxVisibility(
-      effectiveMarkdownText.slice(0, 8000),
+      cappedText.slice(0, 8000),
       syntaxNodes,
       [{ from: mdCursorPos, to: mdCursorPos }],
     );
-  }, [isMarkdown, effectiveMarkdownText, mdCursorPos]);
+  }, [isMarkdown, cappedText, mdCursorPos]);
 
   // 代码类：gutter 行号靠 ::before content 生成，样式必须在首帧 paint 前注入
   // （useLayoutEffect），且不依赖 Prism 加载成功——大文件降级不高亮时行号也要可见
@@ -1366,9 +1375,9 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
         className={cn('min-h-full', className)}
         data-md-hidden-ranges={mdSyntaxVisibility?.hiddenRanges.length ?? 0}
       >
-        <FileMetaBar ext={ext} items={textMetaItems} copyText={effectiveMarkdownText}>
+        <FileMetaBar ext={ext} items={textMetaItems} copyText={displayContent}>
           {webpageMetaActions}
-          {hasAgentCoEditBatch && (
+          {canCoEdit && hasAgentCoEditBatch && (
             <DsButton
               variant="ghost"
               size="sm"
@@ -1383,7 +1392,11 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
             <DsButton
               variant="ghost"
               size="sm"
-              onClick={onConvertToNote}
+              onClick={() => onConvertToNote(
+                coEditMarkdown === null
+                  ? content
+                  : content.slice(0, content.length - originalMarkdown.length) + coEditMarkdown,
+              )}
               className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-[var(--interactive-hover)] hover:text-foreground"
               title={t('learningHub:filePreview.convertToNoteHint')}
             >
@@ -1407,7 +1420,7 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
               urlTransform={allowSafeMarkdownHref}
               components={markdownComponents as any}
             >
-              {effectiveMarkdownText}
+              {cappedText}
             </ReactMarkdown>
           </div>
         </div>

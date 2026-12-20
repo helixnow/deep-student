@@ -6,7 +6,7 @@
  * - 按 Esc 立即退出并恢复原生浏览器视图；
  * - 裁切图自动压缩至 <=1024px，通过 `browser:point-prompt-selected` 事件回传给对话区。
  */
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Cards, ChatCircleText, Crosshair, NotePencil, X } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
@@ -213,15 +213,18 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
   const [selectionKind, setSelectionKind] = useState<'region' | 'point'>('region');
   const [imageReady, setImageReady] = useState(false);
   const [submittingAction, setSubmittingAction] = useState<BrowserRegionPickerAction | null>(null);
+  const captureGeneration = useRef(0);
 
   const safeW = Math.max(1, viewportWidth);
   const safeH = Math.max(1, viewportHeight);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) {
       setSelection(null);
+      setSubmittingAction(null);
       dragOriginRef.current = null;
     }
+    return () => { captureGeneration.current += 1; };
   }, [open]);
 
   useEventRegistry(
@@ -438,6 +441,7 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
   const runPickerAction = useCallback(
     async (action: BrowserRegionPickerAction) => {
       if (!selection || !imageDataUrl || submittingAction) return;
+      const generation = captureGeneration.current;
       setSubmittingAction(action);
       try {
         const cropRect: BrowserPointPromptRect =
@@ -466,6 +470,7 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
             enriched = null;
           }
         }
+        if (generation !== captureGeneration.current) return;
         const finalImage = enriched?.ok && enriched.dataUrl ? enriched.dataUrl : localCropped;
 
         if (action === 'ask_ai') {
@@ -544,14 +549,14 @@ export const BrowserRegionPickerOverlay: React.FC<BrowserRegionPickerOverlayProp
             action === 'save_to_note'
               ? await onSaveToNote?.(studyPayload)
               : await onCreateFlashcard?.(studyPayload);
-          if (didPersistenceSucceed(outcome)) {
+          if (generation === captureGeneration.current && didPersistenceSucceed(outcome)) {
             onCancel();
           }
         } catch {
           // 保存失败时严禁强关选区浮层，完整保留用户选区供重试
         }
       } finally {
-        setSubmittingAction(null);
+        if (generation === captureGeneration.current) setSubmittingAction(null);
       }
     },
     [

@@ -7,14 +7,15 @@
  * @see 21-VFS虚拟文件系统架构设计.md 第四章 4.8
  */
 
-import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CircleNotch, WarningCircle, ArrowClockwise } from '@phosphor-icons/react';
 import type { EditorProps, CreateEditorProps } from '../editorTypes';
-import { pathUtils } from '../utils/pathUtils';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { dstu } from '../api';
 import type { DstuNode } from '../types';
 import { cn } from '@/lib/utils';
+import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 
 // 懒加载 TextbookContentView（DSTU 原生实现）
@@ -27,54 +28,38 @@ const TextbookContentView = lazy(() => import('@/features/learning-hub/apps/view
  */
 export const PDFViewerWrapper: React.FC<EditorProps | CreateEditorProps> = (props) => {
   const { t } = useTranslation(['dstu', 'textbook', 'common']);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [dstuNode, setDstuNode] = useState<DstuNode | null>(null);
+  const path = 'path' in props && props.path?.trim() ? props.path : null;
+  const [attempt, setAttempt] = useState(0);
+  const [loaded, setLoaded] = useState<{
+    path: string; attempt: number; node?: DstuNode; error?: string;
+  } | null>(null);
 
-  // 判断是否为创建模式（PDF 不支持创建模式）
-  const isCreateMode = 'mode' in props && props.mode === 'create';
-
-  // 解析路径获取信息
-  const pathInfo = !isCreateMode && 'path' in props ? pathUtils.parse(props.path) : null;
-  const path = !isCreateMode && 'path' in props ? props.path : null;
-
-  // 加载 DSTU 节点
-  const loadPdf = useCallback(async () => {
-    if (isCreateMode) {
-      setError(t('dstu:errors.internal'));
-      setIsLoading(false);
-      return;
-    }
-
-    if (!path) return;
-
-    setIsLoading(true);
-    setError(null);
-
-    const result = await dstu.get(path);
-    setIsLoading(false);
-
-    if (result.ok) {
-      if (result.value) {
-        setDstuNode(result.value);
-      } else {
-        const errMsg = t('textbook:errors.noFile');
-        setError(errMsg);
-        showGlobalNotification('error', errMsg);
-      }
-    } else {
-      const errMsg = result.error.toUserMessage();
-      setError(errMsg);
-      showGlobalNotification('error', errMsg);
-    }
-  }, [isCreateMode, path, t]);
-
+  // 同一编辑器切换教材时，旧请求的成功、错误和通知都只属于原文档。
   useEffect(() => {
-    void loadPdf();
-  }, [loadPdf]);
+    setLoaded(null);
+    if (!path) return;
+    let cancelled = false;
+    const fail = (message: string) => {
+      if (cancelled) return;
+      setLoaded({ path, attempt, error: message });
+      showGlobalNotification('error', message);
+    };
+    void dstu.get(path).then(result => {
+      if (cancelled) return;
+      if (!result.ok) fail(result.error.toUserMessage());
+      else if (!result.value) fail(t('textbook:errors.noFile'));
+      else setLoaded({ path, attempt, node: result.value });
+    }).catch(err => fail(getErrorMessage(err)));
+    return () => { cancelled = true; };
+  }, [path, attempt, t]);
+
+  const current = loaded && loaded.path === path && loaded.attempt === attempt ? loaded : null;
+  const dstuNode = current?.node;
+  const error = path ? current?.error :
+    t(props.mode === 'create' ? 'dstu:errors.internal' : 'textbook:errors.noFile');
 
   // 加载状态
-  if (isLoading) {
+  if (path && !current) {
     return (
       <div className={cn('flex items-center justify-center h-full py-8', props.className)}>
         <CircleNotch size={24} className="animate-spin text-muted-foreground" />
@@ -93,20 +78,16 @@ export const PDFViewerWrapper: React.FC<EditorProps | CreateEditorProps> = (prop
           {error || t('textbook:errors.noFile')}
         </span>
         <div className="flex gap-2">
-          <button
-            className="inline-flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 [@media(pointer:coarse)]:min-h-11"
-            onClick={() => void loadPdf()}
-          >
-            <ArrowClockwise size={16} />
-            {t('common:actions.retry')}
-          </button>
+          {path && (
+            <DsButton variant="primary" onClick={() => setAttempt(previous => previous + 1)}>
+              <ArrowClockwise size={16} />
+              {t('common:actions.retry')}
+            </DsButton>
+          )}
           {onClose && (
-            <button
-              className="px-4 py-2 border rounded-md hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:min-h-11"
-              onClick={onClose}
-            >
+            <DsButton variant="outline" onClick={onClose}>
               {t('common:actions.close')}
-            </button>
+            </DsButton>
           )}
         </div>
       </div>

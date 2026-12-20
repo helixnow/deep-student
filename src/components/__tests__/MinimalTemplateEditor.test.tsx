@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import MinimalTemplateEditor, {
   type EditorTabType,
@@ -62,6 +62,51 @@ const sampleTemplate: CustomAnkiTemplate = {
 };
 
 describe('MinimalTemplateEditor', () => {
+  it.each(['null', '[]', 'false', '{"Symbol":'])(
+    'keeps invalid preview data %s editable and saves only the repaired object',
+    async (invalid) => {
+      const onSave = vi.fn().mockResolvedValue(true);
+      const ref = React.createRef<MinimalTemplateEditorHandle>();
+      render(
+        <MinimalTemplateEditor
+          ref={ref}
+          template={{ ...sampleTemplate, preview_data_json: invalid }}
+          mode="edit"
+          externalActiveTab="data"
+          onSave={onSave}
+          onCancel={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getAllByRole('radio')[1]);
+      const source = screen.getByTestId('mock-codemirror');
+      expect(source).toHaveValue(invalid);
+      await act(async () => { ref.current?.submit(); });
+      expect(onSave).not.toHaveBeenCalled();
+      const repaired = '{"Symbol":"Delta"}';
+      fireEvent.change(source, { target: { value: repaired } });
+      await act(async () => { ref.current?.submit(); });
+      expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ preview_data_json: repaired }));
+      await waitFor(() => expect(screen.getByTestId('mock-iframe-preview')).toHaveTextContent('Delta'));
+    },
+  );
+
+  it('preserves deliberately empty CSS when editing other template properties', async () => {
+    const onSave = vi.fn().mockResolvedValue(true);
+    const ref = React.createRef<MinimalTemplateEditorHandle>();
+    render(
+      <MinimalTemplateEditor
+        ref={ref}
+        template={{ ...sampleTemplate, css_style: '' }}
+        mode="edit"
+        onSave={onSave}
+        onCancel={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByDisplayValue(sampleTemplate.name), { target: { value: 'Edited' } });
+    await act(async () => { ref.current?.submit(); });
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ name: 'Edited', css_style: '' }));
+  });
+
   it('renders Basic Info with SettingsGroup structure, read-only version, standard Select, and no double asterisks', () => {
     const { container } = render(
       <MinimalTemplateEditor

@@ -61,7 +61,9 @@ export const useSystemStatusStore = create<SystemStatusState>((set, get) => ({
   maintenanceRequiresRestart: false,
   maintenanceGeneration: 0,
   enterMaintenanceMode: (reason: string) =>
-    set((state) => ({
+    // A late sync or backup must not downgrade a staged restore to an
+    // ordinary session that its finally block can then dismiss.
+    set((state) => state.maintenanceRequiresRestart ? state : ({
       maintenanceMode: true,
       maintenanceReason: reason,
       maintenanceRequiresRestart: false,

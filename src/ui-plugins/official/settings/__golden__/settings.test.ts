@@ -42,8 +42,10 @@ function shellProps() {
         const props = (factory.body as ts.ParenthesizedExpression).expression as ts.ObjectLiteralExpression;
         result[tab] = () => Object.fromEntries(props.properties.map((prop) => {
           if (ts.isShorthandPropertyAssignment(prop)) return [prop.name.text, prop.name.text];
-          const assignment = prop as ts.PropertyAssignment;
-          return [assignment.name.getText(source), value(assignment.initializer, source)];
+          if (!ts.isPropertyAssignment(prop)) {
+            throw new Error(`Expected explicit props in sectionProps.${tab}, received ${prop.getText(source)}`);
+          }
+          return [prop.name.getText(source), value(prop.initializer, source)];
         }));
       }
     }
@@ -119,7 +121,16 @@ describe('settings extension-point golden (UiKernel slot after F1)', () => {
 
       const getProps = shellProps();
       expect(Object.keys(getProps)).toEqual(golden.tabs);
-      const expectedShapes = golden.content.map((branch) => legacyShape(branch.jsx));
+      const expectedShapes = golden.content.map(({ tab, jsx }) => {
+        const shape = legacyShape(jsx);
+        // These post-F1 bindings keep save/retry state alive when a tab unmounts.
+        if (tab === 'general') {
+          shape.props.topbarMarginStatus = 'topbarMarginStatus';
+          shape.props.rawRequestStatus = 'rawRequestStatus';
+        }
+        if (tab === 'params') shape.props.retryLoadParams = 'retryLoadParams';
+        return shape;
+      });
       for (const testCase of golden.cases) {
         const { isMobile } = testCase.input;
         const actual = entries.map((entry) => {

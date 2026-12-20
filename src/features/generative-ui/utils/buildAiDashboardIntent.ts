@@ -21,6 +21,7 @@ export interface AiDashboardInput extends LearningBriefingInput {
   /** 复习日期已到的笔记 */
   dueNotes?: number;
   reviewDays?: AiDashboardReviewDay[];
+  unavailable?: { todos?: boolean; mistakes?: boolean; notes?: boolean; cards?: boolean; ankiTasks?: boolean };
 }
 
 export interface AiDashboardLabels extends LearningBriefingLabels {
@@ -42,6 +43,7 @@ export interface AiDashboardLabels extends LearningBriefingLabels {
   dueNotesTitle?: string;
   reviewNotes?: string;
   reviewMistakes?: string;
+  unavailable?: string;
 }
 
 /** Workbench AI 仪表盘：学习简报 + 制卡任务 stat-card + 复习日历/空态 */
@@ -49,20 +51,22 @@ export function buildAiDashboardIntent(
   input: AiDashboardInput,
   labels: AiDashboardLabels,
 ): GenerativeUIIntent {
-  const { activeAnkiTasks = 0, dueMistakes = 0, dueNotes = 0, reviewDays, ...briefingInput } = input;
+  const { activeAnkiTasks = 0, dueMistakes = 0, dueNotes = 0, reviewDays, unavailable = {}, ...briefingInput } = input;
   const briefing = buildLearningBriefingIntent(briefingInput, labels);
-  const blocks = [...briefing.blocks];
+  const blocks = briefing.blocks.filter((block) => !((unavailable.todos || unavailable.cards) && block.type === 'table'));
+  const missingMetric = { value: '—', trend: 'neutral', trendLabel: labels.unavailable };
   const dueFlashcards = briefingInput.dueFlashcards ?? 0;
   const pendingTodos = briefingInput.pendingTodos ?? 0;
   const overdueTodos = briefingInput.overdueTodos ?? 0;
   const reviewLines = [
-    { title: labels.dueFlashcardsTitle, count: dueFlashcards },
-    ...(labels.dueMistakesTitle ? [{ title: labels.dueMistakesTitle, count: dueMistakes }] : []),
-    ...(labels.dueNotesTitle ? [{ title: labels.dueNotesTitle, count: dueNotes }] : []),
+    ...(unavailable.cards ? [] : [{ title: labels.dueFlashcardsTitle, count: dueFlashcards }]),
+    ...(labels.dueMistakesTitle && !unavailable.mistakes ? [{ title: labels.dueMistakesTitle, count: dueMistakes }] : []),
+    ...(labels.dueNotesTitle && !unavailable.notes ? [{ title: labels.dueNotesTitle, count: dueNotes }] : []),
   ];
   const totalReviewDue = reviewLines.reduce((sum, line) => sum + line.count, 0);
-  const isIdle = totalReviewDue === 0 && pendingTodos === 0 && overdueTodos === 0 && activeAnkiTasks === 0;
-  const calendarDays = (reviewDays ?? [])
+  const isIdle = !Object.values(unavailable).some(Boolean)
+    && totalReviewDue === 0 && pendingTodos === 0 && overdueTodos === 0 && activeAnkiTasks === 0;
+  const calendarDays = (unavailable.cards ? [] : reviewDays ?? [])
     .filter((day) => day.date.trim().length > 0 && day.dueCount >= 0)
     .slice(0, 14);
 
@@ -72,14 +76,15 @@ export function buildAiDashboardIntent(
     blocks[firstStatIdx] = {
       ...blocks[firstStatIdx],
       id: blocks[firstStatIdx].id ?? 'dashboard-due-flashcards',
+      ...(unavailable.cards ? { props: { ...blocks[firstStatIdx].props, ...missingMetric } } : {}),
     };
   }
   const extraReviewCards = [
     ...(labels.dueMistakesTitle
-      ? [{ id: 'dashboard-due-mistakes', title: labels.dueMistakesTitle, count: dueMistakes }]
+      ? [{ id: 'dashboard-due-mistakes', title: labels.dueMistakesTitle, count: dueMistakes, missing: unavailable.mistakes }]
       : []),
     ...(labels.dueNotesTitle
-      ? [{ id: 'dashboard-due-notes', title: labels.dueNotesTitle, count: dueNotes }]
+      ? [{ id: 'dashboard-due-notes', title: labels.dueNotesTitle, count: dueNotes, missing: unavailable.notes }]
       : []),
   ];
   blocks.splice(
@@ -93,6 +98,7 @@ export function buildAiDashboardIntent(
         value: line.count,
         trend: line.count > 0 ? ('up' as const) : ('neutral' as const),
         trendLabel: line.count > 0 ? labels.dueTrendDue : labels.dueTrendNone,
+        ...(line.missing ? missingMetric : {}),
       },
     })),
   );
@@ -107,6 +113,7 @@ export function buildAiDashboardIntent(
     blocks[todosIdx] = {
       ...blocks[todosIdx],
       id: blocks[todosIdx].id ?? 'dashboard-todos',
+      ...(unavailable.todos ? { props: { ...blocks[todosIdx].props, ...missingMetric } } : {}),
     };
   }
   const insertAt = todosIdx >= 0 ? todosIdx : blocks.length;
@@ -118,6 +125,7 @@ export function buildAiDashboardIntent(
       value: activeAnkiTasks,
       trend: activeAnkiTasks > 0 ? 'up' : 'neutral',
       trendLabel: activeAnkiTasks > 0 ? labels.ankiTasksTrendActive : (labels.ankiTasksTrendIdle ?? labels.dueTrendNone),
+      ...(unavailable.ankiTasks ? missingMetric : {}),
     },
   });
 
@@ -138,21 +146,24 @@ export function buildAiDashboardIntent(
     return stripped || fallback;
   };
 
-  extraBlocks.push(
+  const workload = [
+    ...reviewLines,
+    ...(unavailable.todos ? [] : [
+      { title: labels.chartPending ?? categoryFromCountLabel(labels.pendingLabel, labels.progressTitle), count: pendingTodos },
+      { title: labels.chartOverdue ?? categoryFromCountLabel(labels.overdueLabel, labels.progressTitle), count: overdueTodos },
+    ]),
+    ...(unavailable.ankiTasks ? [] : [{ title: labels.ankiTasksTitle, count: activeAnkiTasks }]),
+  ];
+  if (workload.length) extraBlocks.push(
     ...buildChartIntent({
       id: 'dashboard-workload-chart',
       title: labels.workloadChartTitle ?? labels.progressTitle,
       kind: 'bar',
-      categories: [
-        ...reviewLines.map((line) => line.title),
-        labels.chartPending ?? categoryFromCountLabel(labels.pendingLabel, labels.progressTitle),
-        labels.chartOverdue ?? categoryFromCountLabel(labels.overdueLabel, labels.progressTitle),
-        labels.ankiTasksTitle,
-      ],
+      categories: workload.map((line) => line.title),
       series: [
         {
           name: (labels.workloadChartSeries ?? labels.ankiTasksTitle).slice(0, 40),
-          values: [...reviewLines.map((line) => line.count), pendingTodos, overdueTodos, activeAnkiTasks],
+          values: workload.map((line) => line.count),
         },
       ],
       labels: {},
@@ -192,7 +203,9 @@ export function buildAiDashboardIntent(
         items: reviewLines
           .filter((line) => line.count > 0)
           .map((line) => ({ label: line.title, badge: String(line.count) })),
-        emptyLabel: labels.reviewEmpty ?? labels.dueTrendNone,
+        emptyLabel: unavailable.cards || unavailable.notes || unavailable.mistakes
+          ? labels.unavailable ?? '—'
+          : labels.reviewEmpty ?? labels.dueTrendNone,
       },
     });
   }
@@ -211,7 +224,7 @@ export function buildAiDashboardIntent(
       const actions: ActionBarProps['actions'] = Array.isArray(existingActions)
         ? [...existingActions]
         : [];
-      if (dueMistakes > 0 && labels.dueMistakesTitle && labels.reviewMistakes) {
+      if (!unavailable.mistakes && dueMistakes > 0 && labels.dueMistakesTitle && labels.reviewMistakes) {
         actions.push({
           id: 'review-mistakes',
           label: labels.reviewMistakes,
@@ -219,7 +232,7 @@ export function buildAiDashboardIntent(
           riskLevel: 'low',
         });
       }
-      if (dueNotes > 0 && labels.dueNotesTitle && labels.reviewNotes) {
+      if (!unavailable.notes && dueNotes > 0 && labels.dueNotesTitle && labels.reviewNotes) {
         actions.push({
           id: 'review-notes',
           label: labels.reviewNotes,
@@ -227,7 +240,7 @@ export function buildAiDashboardIntent(
           riskLevel: 'low',
         });
       }
-      if (activeAnkiTasks > 0) {
+      if (!unavailable.ankiTasks && activeAnkiTasks > 0) {
         actions.push({
           id: 'open-task-dashboard',
           label: labels.openTaskDashboard,

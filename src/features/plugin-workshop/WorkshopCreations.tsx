@@ -56,8 +56,8 @@ export function WorkshopCreations({
         description={`${item.version ? `v${item.version}` : ''}${item.version && item.description ? ' · ' : ''}${item.description ?? ''}`}>
         <div className="flex flex-wrap items-center justify-end gap-2" data-testid="workshop-creation" data-phase={item.phase}>
           <Badge variant="secondary">{t(`workshop.phase.${item.phase}`)}</Badge>
-          {rowActions(item).map(({ action, key }) => <DsButton key={key} variant="outline" size="sm" disabled={busyId === item.id} onClick={() => onAction(action, item)}>{t(`workshop.actions.${key}`)}</DsButton>)}
-          {['installed', 'disabled', 'undone', 'failed'].includes(item.phase) && <DsButton variant="ghost" size="sm" disabled={busyId === item.id} onClick={() => onModify(item)}>{t('workshop.actions.modify')}</DsButton>}
+          {rowActions(item).map(({ action, key }) => <DsButton key={key} variant="outline" size="sm" disabled={busyId !== undefined} onClick={() => onAction(action, item)}>{t(`workshop.actions.${key}`)}</DsButton>)}
+          {['installed', 'disabled', 'undone', 'failed'].includes(item.phase) && <DsButton variant="ghost" size="sm" disabled={busyId !== undefined} onClick={() => onModify(item)}>{t('workshop.actions.modify')}</DsButton>}
         </div>
       </SettingRow>)}
     </div>}

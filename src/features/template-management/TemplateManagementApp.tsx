@@ -87,6 +87,7 @@ import {
   type TemplateTypeFilter,
   type TemplateViewMode,
 } from './lib/templateLibrary';
+import { parseTemplatePreviewData } from '@/utils/templatePreviewData';
 import './template-management.css';
 
 function buildExportErrorMessage(permissionDeniedText: string, prefix: string, error: unknown) {
@@ -140,6 +141,8 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
   const [activeTab, setActiveTab] = useState<'browse' | 'edit' | 'create'>('browse');
   const [selectedTemplate, setSelectedTemplate] = useState<CustomAnkiTemplate | null>(null);
   const [editingTemplate, setEditingTemplate] = useState<CustomAnkiTemplate | null>(null);
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [editorSubmitting, setEditorSubmitting] = useState(false);
   // 编辑器内部 tab 状态（集成到导航）
   const [editorTab, setEditorTab] = useState<EditorTabType>('basic');
   const isCodeEditorTab = editorTab === 'templates' || editorTab === 'styles';
@@ -257,6 +260,7 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
   agentTemplatesRef.current = templates;
   agentSnapshotRef.current = {
     activeTab,
+    editorBusy: editorDirty || editorSubmitting,
     selectedTemplateId: editingTemplate?.id ?? selectedTemplate?.id ?? null,
     searchQuery: searchTerm,
     loading: isLoading,
@@ -275,6 +279,10 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
     return registerTemplateAgentSurface(workbenchWindowId, {
       snapshot: () => agentSnapshotRef.current,
       openTemplate: (templateId) => {
+        // 同 ID 的编辑器不会重挂载，重复打开也不能替换草稿对应的原始版本。
+        const current = agentSnapshotRef.current;
+        if (current.activeTab === 'edit' && current.selectedTemplateId === templateId) return true;
+        if (current.editorBusy) return false;
         const template = agentTemplatesRef.current.find((item) => item.id === templateId);
         if (!template) return false;
         agentSnapshotRef.current = {
@@ -284,6 +292,8 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
         };
         setSelectedTemplate(template);
         setEditingTemplate({ ...template });
+        setActivePanel(null);
+        setError(null);
         setActiveTab('edit');
         return true;
       },
@@ -606,17 +616,7 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
   // 使用统一渲染引擎（支持 {{FrontSide}}/{{hint:}}/{{type:}} 等 Anki 语法）渲染缩略预览；
   // 示例数据取模板自带的 preview_data_json
   const renderTemplatePreview = (template: string, templateData: CustomAnkiTemplate, isBack = false) => {
-    let sampleData: Record<string, unknown> = {};
-    if (templateData.preview_data_json) {
-      try {
-        const parsed: unknown = JSON.parse(templateData.preview_data_json);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          sampleData = parsed as Record<string, unknown>;
-        }
-      } catch {
-        // 预览数据损坏时按空数据渲染
-      }
-    }
+    const sampleData = parseTemplatePreviewData(templateData.preview_data_json) ?? {};
     // 调用方可能传入 preview_front/preview_back 兜底内容作为当前面的模板串，按面覆盖
     const effectiveTemplate: CustomAnkiTemplate = isBack
       ? { ...templateData, back_template: template }
@@ -676,8 +676,6 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
   // 编辑器引用及未保存/提交状态（由 MinimalTemplateEditor 同步，供桌面顶栏与移动顶栏承载操作）
   const editorHandleRef = useRef<MinimalTemplateEditorHandle | null>(null);
   const editorDirtyRef = useRef(false);
-  const [editorDirty, setEditorDirty] = useState(false);
-  const [editorSubmitting, setEditorSubmitting] = useState(false);
   const handleEditorDirtyChange = useCallback((dirty: boolean) => {
     editorDirtyRef.current = dirty;
     setEditorDirty(dirty);
@@ -702,9 +700,10 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
 
   // 带脏检查的离开确认：首次触发提示，确认窗口内再次触发才放行（unifiedConfirm 两击语义）
   const confirmDiscardEditorChanges = useCallback(() => {
+    if (editorSubmitting) return false;
     if (!editorDirtyRef.current) return true;
     return unifiedConfirm(t('templateMgmt.unsaved_changes_confirm'));
-  }, [t]);
+  }, [editorSubmitting, t]);
 
   const handleCancelEdit = useCallback(() => {
     if (!confirmDiscardEditorChanges()) return;
@@ -998,6 +997,7 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
                 variant="ghost"
                 size="sm"
                 onClick={handleCancelEdit}
+                disabled={editorSubmitting}
                 className="mb-1.5 mr-1 text-muted-foreground hover:text-foreground"
               >
                 <ArrowLeft size={15} />
@@ -1290,7 +1290,10 @@ export const TemplateManagementApp: React.FC<TemplateManagementAppProps> = ({
                       }
                     }
                     setIsLoading(true);
-                    await templateManager.updateTemplate(editingTemplate.id, templateData);
+                    await templateManager.updateTemplate(editingTemplate.id, {
+                      ...templateData,
+                      expected_version: editingTemplate.version,
+                    });
                     backToBrowse();
                     setError(null);
                     setTemplates(templateManager.getAllTemplates());

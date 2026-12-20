@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { DstuNode } from '@/dstu';
 
 const { getFolderTreeMock, dstuGetMock, dstuGetContentMock, getResourceLocationMock, getBreadcrumbsMock } = vi.hoisted(() => ({
@@ -118,6 +118,43 @@ describe('S1-01(b)/(c) FinderMoveFolderDialog and quickLookEnricher', () => {
     fireEvent.click(screen.getByRole('button', { name: '移动到此处' }));
     expect(onConfirm).toHaveBeenCalledWith('fld_sub');
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('keeps the destination and its label in sync if the previous dialog loads late', async () => {
+    const tree = (id: string) => ({ ok: true, value: [{ folder: { id, title: id }, children: [] }] });
+    let finish!: () => void;
+    getFolderTreeMock.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve(tree('old'));
+    })).mockResolvedValueOnce(tree('current'));
+    const onConfirm = vi.fn();
+    const dialog = (open: boolean) => (
+      <FinderMoveFolderDialog open={open} onOpenChange={vi.fn()} onConfirm={onConfirm} />
+    );
+    const { rerender } = render(dialog(true));
+    rerender(dialog(false));
+    rerender(dialog(true));
+    fireEvent.click(await screen.findByRole('button', { name: 'current' }));
+    await act(async () => finish());
+    expect(screen.getByTestId('finder-move-selected-destination')).toHaveTextContent('current');
+    fireEvent.click(screen.getByRole('button', { name: '移动到此处' }));
+    expect(onConfirm).toHaveBeenCalledWith('current');
+  });
+
+  it.each([false, true])('prevents an unintended root move and lets the user retry a failed tree (inline=%s)', async inline => {
+    getFolderTreeMock.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({
+      ok: true, value: [{ folder: { id: 'work', title: 'Work' }, children: [] }],
+    });
+    const onConfirm = vi.fn();
+    render(<FinderMoveFolderDialog open inline={inline} onOpenChange={vi.fn()} onConfirm={onConfirm} />);
+    await screen.findByText('offline');
+    const confirm = screen.getByRole('button', { name: '移动到此处' });
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    expect(onConfirm).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'common:retry' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Work' }));
+    fireEvent.click(confirm);
+    expect(onConfirm).toHaveBeenCalledWith('work');
   });
 
   it('enriches QuickLook note with body preview, UTF-8 byte size, and human-readable folder path', async () => {

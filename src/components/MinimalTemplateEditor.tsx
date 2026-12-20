@@ -45,6 +45,7 @@ import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { useDebounce } from '@/hooks/useDebounce';
+import { parseTemplatePreviewData } from '@/utils/templatePreviewData';
 
 // 编辑器 Tab 类型导出
 export type EditorTabType = 'basic' | 'templates' | 'styles' | 'data' | 'rules' | 'advanced';
@@ -139,17 +140,15 @@ const MinimalTemplateEditor = React.forwardRef<MinimalTemplateEditorHandle, Mini
     generation_prompt: template?.generation_prompt || '',
     front_template: template?.front_template || '<div class="card">{{Front}}</div>',
     back_template: template?.back_template || '<div class="card">{{Front}}<hr>{{Back}}</div>',
-    css_style: template?.css_style || '.card { padding: 20px; background: white; border-radius: 8px; }',
+    css_style: template?.css_style ?? '.card { padding: 20px; background: white; border-radius: 8px; }',
   });
 
   // 预览数据JSON
   const [previewDataJson, setPreviewDataJson] = useState(() => {
     if (template?.preview_data_json) {
-      try {
-        return JSON.stringify(JSON.parse(template.preview_data_json), null, 2);
-      } catch {
-        return '{}';
-      }
+      // 保留损坏的原文供用户修正，避免保存其他属性时静默覆盖示例数据。
+      const data = parseTemplatePreviewData(template.preview_data_json);
+      return data ? JSON.stringify(data, null, 2) : template.preview_data_json;
     }
     return JSON.stringify({
       Front: t('example_question'),
@@ -296,26 +295,14 @@ const MinimalTemplateEditor = React.forwardRef<MinimalTemplateEditorHandle, Mini
     view.focus();
   }, [handleCodeChange, codeValue]);
 
-  // 验证JSON
-  const validateJson = (jsonString: string): boolean => {
-    try {
-      JSON.parse(jsonString);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  // 预览渲染防抖
+  // 字段编辑与保存即时校验，预览对同一份解析结果防抖。
+  const sample = useMemo(() => ({
+    source: previewDataJson,
+    fields: parseTemplatePreviewData(previewDataJson),
+  }), [previewDataJson]);
+  const sampleDataLive = sample.fields;
   const debouncedFormData = useDebounce(formData, 300);
-  const debouncedPreviewJson = useDebounce(previewDataJson, 300);
-  const parsedPreviewData = useMemo(() => {
-    try {
-      return JSON.parse(debouncedPreviewJson);
-    } catch {
-      return {};
-    }
-  }, [debouncedPreviewJson]);
+  const { source: debouncedPreviewJson, fields: parsedPreviewData } = useDebounce(sample, 300);
 
   const previewTemplateData = useMemo<CustomAnkiTemplate>(() => ({
     id: template?.id ?? 'draft-template',
@@ -342,9 +329,8 @@ const MinimalTemplateEditor = React.forwardRef<MinimalTemplateEditorHandle, Mini
   const preview = useMemo<{ html: string; issues: TemplateRenderIssue[] }>(() => {
     const detailed = TemplateRenderService.renderCardDetailed(
       {
-        fields: parsedPreviewData,
-        tags: (parsedPreviewData as Record<string, unknown>).Tags
-          ?? (parsedPreviewData as Record<string, unknown>).tags,
+        fields: parsedPreviewData ?? {},
+        tags: parsedPreviewData?.Tags ?? parsedPreviewData?.tags,
       },
       previewTemplateData,
     );
@@ -352,29 +338,10 @@ const MinimalTemplateEditor = React.forwardRef<MinimalTemplateEditorHandle, Mini
     return { html: side.html, issues: side.issues };
   }, [previewMode, parsedPreviewData, previewTemplateData]);
 
-  // 示例数据（未防抖，供字段级快速编辑；JSON 无效时为 null）
-  const sampleDataLive = useMemo<Record<string, unknown> | null>(() => {
-    try {
-      const parsed: unknown = JSON.parse(previewDataJson);
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }, [previewDataJson]);
-
   const handleSampleFieldChange = useCallback((field: string, value: unknown) => {
     setPreviewDataJson((prev) => {
-      try {
-        const parsed: unknown = JSON.parse(prev);
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return prev;
-        (parsed as Record<string, unknown>)[field] = value;
-        return JSON.stringify(parsed, null, 2);
-      } catch {
-        return prev;
-      }
+      const parsed = parseTemplatePreviewData(prev);
+      return parsed ? JSON.stringify({ ...parsed, [field]: value }, null, 2) : prev;
     });
   }, []);
 
@@ -456,7 +423,7 @@ const MinimalTemplateEditor = React.forwardRef<MinimalTemplateEditorHandle, Mini
       errors.push({ field: 'fields', message: t('at_least_one_field') });
     }
 
-    if (!validateJson(previewDataJson)) {
+    if (sampleDataLive === null) {
       errors.push({ field: 'preview_data_json', message: t('preview_data_invalid') });
     }
 
@@ -485,7 +452,7 @@ const MinimalTemplateEditor = React.forwardRef<MinimalTemplateEditorHandle, Mini
     }
 
     return errors;
-  }, [formData, previewDataJson, fieldExtractionRules, t]);
+  }, [formData, sampleDataLive, fieldExtractionRules, t]);
 
   // 处理字段变化（同步维护提取规则，保持与字段顺序一致）
   const handleFieldsChange = (newFields: string[]) => {
@@ -555,19 +522,10 @@ const MinimalTemplateEditor = React.forwardRef<MinimalTemplateEditorHandle, Mini
       return next;
     });
     setPreviewDataJson((prev) => {
-      try {
-        const parsed: unknown = JSON.parse(prev);
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return prev;
-        const record = parsed as Record<string, unknown>;
-        if (Object.prototype.hasOwnProperty.call(record, oldName)) {
-          record[trimmed] = record[oldName];
-          delete record[oldName];
-          return JSON.stringify(record, null, 2);
-        }
-        return prev;
-      } catch {
-        return prev;
-      }
+      const record = parseTemplatePreviewData(prev);
+      if (!record || !Object.prototype.hasOwnProperty.call(record, oldName)) return prev;
+      const { [oldName]: value, ...rest } = record;
+      return JSON.stringify({ ...rest, [trimmed]: value }, null, 2);
     });
 
     const syncedCount = frontSync.count + backSync.count;
@@ -796,7 +754,9 @@ const MinimalTemplateEditor = React.forwardRef<MinimalTemplateEditorHandle, Mini
   };
 
   const isSplitViewTab = activeTab === 'templates' || activeTab === 'styles' || (activeTab === 'data' && !isSmallScreen);
-  const jsonValid = validateJson(previewDataJson);
+  const jsonValid = sampleDataLive !== null;
+  // 保存成功后外层将关闭编辑器。提交期间锁定表单和移动端代码面板，避免吞掉后续输入。
+  const savingProps = isSubmitting ? { inert: '', 'aria-busy': true } : {};
 
   // 预览数据编辑器左栏内容（表单视图 / JSON 源码双模式）
   const renderDataEditorBody = () => (
@@ -922,7 +882,7 @@ const MinimalTemplateEditor = React.forwardRef<MinimalTemplateEditorHandle, Mini
   );
 
   return (
-    <div className={cn('minimal-template-editor', isSplitViewTab && 'code-mode')}>
+    <div className={cn('minimal-template-editor', isSplitViewTab && 'code-mode')} {...savingProps}>
       {/* 内置侧边栏导航（仅独立使用未隐藏侧栏时渲染） */}
       {!hideSidebar && (
         <aside className="hidden w-52 shrink-0 border-r border-border/40 p-2 md:block">
@@ -1136,7 +1096,7 @@ const MinimalTemplateEditor = React.forwardRef<MinimalTemplateEditorHandle, Mini
                     <div className="p-3">{renderPreviewPanel(true, true)}</div>
                   </ScrollArea>
                   {mobileEditorPortalTarget && createPortal(
-                    <div className="flex h-full flex-col">
+                    <div className="flex h-full flex-col" {...savingProps}>
                       {renderCodeToolbar()}
                       <div className="relative min-h-0 flex-1 overflow-hidden">
                         <CodeMirror

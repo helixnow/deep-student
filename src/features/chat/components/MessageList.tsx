@@ -1247,7 +1247,10 @@ const MessageListInner: React.FC<MessageListProps> = ({
   useEffect(() => {
     const sessionId = store.getState().sessionId;
     if (!sessionId || !isDataLoaded || waitingForViewport) return undefined;
+    const shell = containerRef.current?.closest<HTMLElement>('[data-wb-window-id]');
     return registerChatMessageListScrollHandle(sessionId, {
+      windowId: shell?.dataset.wbWindowId,
+      isFocused: () => shell?.dataset.focused === 'true',
       scrollToMessage: (id, signal) => scrollToMessageForAgent(id, undefined, signal),
       openSearch: (query) => {
         setSearchQuery(query);
@@ -1352,6 +1355,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
         )}
       >
         <CustomScrollArea
+          ref={containerRef}
           className="min-h-0 flex-1"
           viewportClassName="px-4 py-4 overscroll-contain md:px-8 md:pb-8 md:pt-4"
           hideTrackWhenIdle

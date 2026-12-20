@@ -3,7 +3,9 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const listenMock = vi.hoisted(() => vi.fn(async () => () => {}));
+const listenMock = vi.hoisted(() =>
+  vi.fn(async (_name: string, _listener: (event: { payload: unknown }) => void) => () => {}),
+);
 const getBrowserStateMock = vi.hoisted(() => vi.fn());
 const navigateMock = vi.hoisted(() => vi.fn());
 
@@ -42,6 +44,7 @@ import {
   BROWSER_SCREENCAST_FRAME_EVENT,
   BROWSER_SURFACE_DISCONNECTED_EVENT,
   BROWSER_TAB_SHARE_CHANGED_EVENT,
+  BROWSER_TAB_OPENED_EVENT,
   BROWSER_TITLE_CHANGED_EVENT,
   BROWSER_VIDEO_STATE_CHANGED_EVENT,
   ensureBrowserControlModeSync,
@@ -93,6 +96,7 @@ describe('browser controlModeSync R2-10', () => {
       BROWSER_SURFACE_DISCONNECTED_EVENT,
       BROWSER_HANDOFF_UPDATED_EVENT,
       BROWSER_TAB_SHARE_CHANGED_EVENT,
+      BROWSER_TAB_OPENED_EVENT,
       BROWSER_DOWNLOAD_FINISHED_EVENT,
       BROWSER_NATIVE_DOWNLOAD_FINISHED_EVENT,
       BROWSER_LOCAL_ACCESS_REQUIRED_EVENT,
@@ -100,6 +104,21 @@ describe('browser controlModeSync R2-10', () => {
       BROWSER_NATIVE_VIDEO_STATE_CHANGED_EVENT,
     ]);
     dispose();
+  });
+
+  it('refreshes page-opened tabs only for the current session', () => {
+    const dispose = ensureBrowserControlModeSync();
+    const refresh = vi.spyOn(useBrowserSessionStore.getState(), 'refreshTabs').mockResolvedValue(undefined);
+    try {
+      const opened = listenMock.mock.calls.find(([name]) => name === BROWSER_TAB_OPENED_EVENT)![1];
+      opened({ payload: { sessionId: 'old-session', tabId: 'old' } });
+      expect(refresh).not.toHaveBeenCalled();
+      opened({ payload: { sessionId: 'sess-br-1', tabId: 'new' } });
+      expect(refresh).toHaveBeenCalledOnce();
+    } finally {
+      refresh.mockRestore();
+      dispose();
+    }
   });
 
   it('video-state-changed 同步更新 activeVideo，无视频时归零', () => {

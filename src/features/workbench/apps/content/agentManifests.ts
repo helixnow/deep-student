@@ -450,12 +450,13 @@ export function createResourceContentManifest(
       const resourceId = resolveResourceId(ctx.instanceKey);
       const surface = hasContentSurface ? getContentAgentSurface(typeId, resourceId) : null;
       const summary = surface?.getSummary() ?? null;
+      const ready = typeId === 'image' ? summary?.ready === true : Boolean(ctx.instanceKey);
       const ref = stableAgentRef(typeId, 'resource', ctx.instanceKey ?? 'home');
       const actions = [
         ...(canGotoPage ? ['gotoPage'] : []),
-        // 能力表静态声明 setZoom/rotate，但可用动作只在视图表面真实挂载时上报
-        ...(canSetZoom && surface?.setZoom ? ['setZoom'] : []),
-        ...(canRotate && surface?.rotate ? ['rotate'] : []),
+        // 加载中或解码失败时，图片表面已挂载但无法执行变换。
+        ...(canSetZoom && ready && surface?.setZoom ? ['setZoom'] : []),
+        ...(canRotate && ready && surface?.rotate ? ['rotate'] : []),
       ];
       return {
         revision: stableRevision(typeId, ctx.instanceKey, summary),
@@ -467,7 +468,7 @@ export function createResourceContentManifest(
         affordances: ctx.instanceKey ? [{ ref, kind: `${typeId}-resource`, label: ctx.instanceKey, actions, selected: true }] : [],
         state: {
           resourceId: ctx.instanceKey,
-          ready: Boolean(ctx.instanceKey),
+          ready,
           ...(summary ? { content: summary } : {}),
         },
       };

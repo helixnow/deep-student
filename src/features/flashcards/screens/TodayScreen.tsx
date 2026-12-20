@@ -48,6 +48,7 @@ import { requestFlashcardsDueRefresh, subscribeFlashcardsDueRefresh } from '../e
 import { parseSchedulerConfig } from '../schedulerConfig';
 import { useReviewActivity, computeCurrentStreak } from '../hooks/useReviewActivity';
 import { usePersistedUndoExpiry } from '../hooks/usePersistedUndoExpiry';
+import { useLatestCardLookup } from '../hooks/useLatestCardLookup';
 import { ProgressRing } from '../components/ProgressRing';
 import { openImageOcclusionBuilder } from '../occlusion/ImageOcclusionBuilderModal';
 import { useFlashcardsMobileChrome } from '../useFlashcardsMobileChrome';
@@ -91,6 +92,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
 
   const stats = useFsrsReviewStore((s) => s.dueStats);
   const [extraBusy, setExtraBusy] = useState(false);
+  const beginExtraLookup = useLatestCardLookup();
   const dailyNewLimit = useFsrsReviewStore((s) => s.dailyNewLimit);
   const [limitUpdating, setLimitUpdating] = useState(false);
   const [dismissedUndoLogId, setDismissedUndoLogId] = useState<string | null>(null);
@@ -116,15 +118,19 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   // 考前想多学：按创建顺序取一批待学新卡做一次集中复习（评分计入正式记录），每日上限不变
   const learnExtraNew = useCallback(async () => {
     if (extraBusy || extraNewCount <= 0) return;
+    const isCurrent = beginExtraLookup();
     setExtraBusy(true);
-    const { showGlobalNotification } = await import('@/components/UnifiedNotification');
+    let notify: typeof import('@/components/UnifiedNotification').showGlobalNotification | undefined;
     try {
+      notify = (await import('@/components/UnifiedNotification')).showGlobalNotification;
+      if (!isCurrent()) return;
       const response = await invoke<AnkiLibraryListResponse>('list_anki_library_cards', {
         request: { status: 'new', page: 1, pageSize: extraNewCount, sort: 'created' },
       });
+      if (!isCurrent()) return;
       const cards = response.items ?? [];
       if (cards.length === 0) {
-        showGlobalNotification('info', t('today.learnMoreEmpty'));
+        notify('info', t('today.learnMoreEmpty'));
         return;
       }
       setLibraryReturnOrigin('today');
@@ -133,11 +139,11 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
         cards.map(toReviewContent),
       );
     } catch {
-      showGlobalNotification('error', t('today.learnMoreFailed'));
+      if (isCurrent()) notify?.('error', t('today.learnMoreFailed'));
     } finally {
       setExtraBusy(false);
     }
-  }, [extraBusy, extraNewCount, startBatchSession, t]);
+  }, [beginExtraLookup, extraBusy, extraNewCount, startBatchSession, t]);
 
   const handleOpenScheduler = useCallback(() => {
     if (onOpenSchedulerSettings) {

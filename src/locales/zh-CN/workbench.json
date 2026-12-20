@@ -1597,6 +1597,9 @@
     "openManager": "前往插件管理"
   },
   "aiDashboard": {
+    "unavailable": "暂时无法获取",
+    "partialData": "{{sources}} 的数据未能完整加载",
+    "retry": "重试",
     "cacheHitRateLabel": "上下文缓存命中",
     "cacheHitSummary": "已复用 {{cached}} / {{prompt}} 输入 token",
     "cacheHitSummaryWithWrite": "已复用 {{cached}} / {{prompt}} 输入 token · 写入 {{write}}",

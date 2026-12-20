@@ -2,7 +2,7 @@ import React from 'react';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import enLearningHub from '@/locales/en-US/learningHub.json';
 
@@ -75,6 +75,7 @@ vi.mock('@/features/pdf/components/PdfSelectionActions', () => ({
 }));
 
 import EpubPreview from '../EpubPreview';
+import * as epubModel from '../epubReaderModel';
 
 async function createTwoChapterEpubBase64(): Promise<string> {
   const zip = new JSZip();
@@ -117,8 +118,87 @@ describe('EpubPreview layout containment and no-duplicate-<main> contract', () =
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     globalThis.ResizeObserver = originalResizeObserver;
     HTMLElement.prototype.scrollTo = originalScrollTo;
+  });
+
+  it('opens at the metadata chapter even when reading local storage is blocked', async () => {
+    const base64Content = await createTwoChapterEpubBase64();
+    vi.stubGlobal('localStorage', {
+      getItem() { throw new DOMException('Storage unavailable', 'SecurityError'); },
+      setItem: vi.fn(),
+    });
+    const { container } = render(
+      <EpubPreview base64Content={base64Content} resourceId="storage_blocked"
+        fileName="book.epub" metadataProgress={{ page: 2 }} />,
+    );
+    await waitFor(() => expect(container.querySelector('iframe')?.srcdoc).toContain('Second chapter body.'));
+  });
+
+  it('does not replace a newer reading position from another window when closing an older reader', async () => {
+    const key = 'epub-reader:shared_book';
+    const { container, unmount } = render(
+      <EpubPreview base64Content={await createTwoChapterEpubBase64()}
+        resourceId="shared_book" fileName="book.epub" />,
+    );
+    await waitFor(() => expect(container.querySelector('iframe')?.srcdoc).toContain('First chapter body.'));
+    const newer = JSON.stringify({ chapterIndex: 1, chapterProgress: 0.6, updatedAt: Date.now() + 1 });
+    localStorage.setItem(key, newer);
+    unmount();
+    expect(localStorage.getItem(key)).toBe(newer);
+  });
+
+  it('flushes the last chapter when closed during the debounce and restores it on reopen', async () => {
+    const props = {
+      base64Content: await createTwoChapterEpubBase64(), resourceId: 'restore_on_close', fileName: 'book.epub',
+    };
+    const reader = render(<EpubPreview {...props} />);
+    await waitFor(() => expect(reader.container.querySelector('iframe')?.srcdoc).toContain('First chapter body.'));
+    fireEvent.click(screen.getByRole('button', { name: 'Next chapter' }));
+    reader.unmount();
+    const reopened = render(<EpubPreview {...props} />);
+    await waitFor(() => expect(reopened.container.querySelector('iframe')?.srcdoc).toContain('Second chapter body.'));
+  });
+
+  it('retries a failed chapter in place without recording a jump back to the initial chapter', async () => {
+    const report = vi.fn();
+    const { container } = render(
+      <EpubPreview base64Content={await createTwoChapterEpubBase64()}
+        resourceId="retry_chapter" fileName="book.epub" onProgressChange={report} />,
+    );
+    await waitFor(() => expect(container.querySelector('iframe')?.srcdoc).toContain('First chapter body.'));
+    vi.spyOn(epubModel, 'renderEpubChapter').mockRejectedValueOnce(new Error('Temporary failure'));
+    fireEvent.click(screen.getByRole('button', { name: 'Next chapter' }));
+    await screen.findByText('Temporary failure');
+    fireEvent.click(screen.getByRole('button', { name: 'common:retry' }));
+    await waitFor(() => expect(container.querySelector('iframe')?.srcdoc).toContain('Second chapter body.'));
+    expect(report.mock.calls.map(([progress]) => progress.page)).toEqual([2]);
+    fireEvent(container.querySelector('[data-epub-preview]')!, new CustomEvent('epub-preview-open-search'));
+    expect(screen.getByRole('searchbox')).toBeInTheDocument();
+  });
+
+  it('ignores a queued scroll update from an outgoing chapter while the next one is loading', async () => {
+    const { container } = render(
+      <EpubPreview base64Content={await createTwoChapterEpubBase64()}
+        resourceId="late_scroll" fileName="book.epub" />,
+    );
+    await waitFor(() => expect(container.querySelector('iframe')?.srcdoc).toContain('First chapter body.'));
+    const frame = container.querySelector('iframe')!;
+    const doc = frame.contentDocument!;
+    doc.open();
+    doc.write(frame.srcdoc);
+    doc.close();
+    const frameWindow = frame.contentWindow!;
+    let onFrame!: FrameRequestCallback;
+    frameWindow.requestAnimationFrame = callback => { onFrame = callback; return 1; };
+    frameWindow.cancelAnimationFrame = vi.fn();
+    fireEvent.load(frame);
+    fireEvent.click(screen.getByRole('button', { name: 'Next chapter' }));
+    act(() => onFrame(1));
+    expect(container.querySelector('.epub-preview-progress')?.textContent).toContain('2 / 2 · 50%');
+    await waitFor(() => expect(container.querySelector('iframe')?.srcdoc).toContain('Second chapter body.'));
   });
 
   it('renders .epub-preview-reader as a <div> instead of a duplicate <main> landmark and switches to Chapter 2 cleanly', async () => {

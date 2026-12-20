@@ -238,6 +238,36 @@ describe('MediaStudyPage 360px mobile play fallback & Ask tab visible input (S3-
     ).toBe('blob:http://127.0.0.1:4173/abc-123');
   });
 
+  it('can retry a failed resource read without leaving the study page', async () => {
+    dstuGetMock.mockResolvedValueOnce({ ok: false, error: { toUserMessage: () => 'read failed' } });
+    const onBack = vi.fn();
+    render(<MediaStudyPage resourceId={SAMPLE_VIDEO_NODE.id} isActive isSmallScreen titlebarTarget={null} onBack={onBack} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('read failed');
+    fireEvent.click(screen.getByRole('button', { name: 'common:retry' }));
+    expect(await screen.findByTestId('mobile-study-video')).toBeInTheDocument();
+    expect(dstuGetMock).toHaveBeenCalledTimes(2);
+    expect(onBack).not.toHaveBeenCalled();
+  });
+
+  it('does not retry muted playback when the original player was closed while play was pending', async () => {
+    let rejectPlay!: () => void;
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => {
+        rejectPlay = () => reject(new DOMException('No gesture', 'NotAllowedError'));
+      }));
+    try {
+      const { unmount } = render(
+        <MediaStudyPage resourceId={SAMPLE_VIDEO_NODE.id} isActive isSmallScreen titlebarTarget={null} onBack={vi.fn()} />,
+      );
+      fireEvent.click(await screen.findByTestId('central-play-btn'));
+      unmount();
+      await act(async () => { rejectPlay(); });
+      expect(play).toHaveBeenCalledTimes(1);
+    } finally {
+      play.mockRestore();
+    }
+  });
+
   it('rewrites leaked filestream:// src to /api/protocol/filestream/ in WebUI shell so playback works cleanly', async () => {
     isWebUiShellMock.mockReturnValue(true);
     render(

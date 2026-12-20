@@ -85,4 +85,21 @@ describe('pomodoro flush N11 — 失败记录重放', () => {
     rejectInflight(new Error('inflight failure'));
     await assertion;
   });
+
+  it('重试期间并发 flush 等待同一批记录，失败时均收到错误且不重复提交', async () => {
+    createPomodoroRecord.mockRejectedValueOnce(new Error('locked'));
+    await triggerOneRecord();
+    let rejectRetry!: (err: Error) => void;
+    createPomodoroRecord.mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectRetry = reject;
+    }));
+    const first = usePomodoroStore.getState().flushPendingRecords();
+    await vi.advanceTimersByTimeAsync(0);
+    const second = usePomodoroStore.getState().flushPendingRecords();
+    await vi.advanceTimersByTimeAsync(0);
+    rejectRetry(new Error('retry still locked'));
+    await expect(first).rejects.toThrow('retry still locked');
+    await expect(second).rejects.toThrow('retry still locked');
+    expect(createPomodoroRecord).toHaveBeenCalledTimes(2);
+  });
 });

@@ -229,6 +229,68 @@ describe('DataGovernanceDashboard tiered backup selector', () => {
     }
   });
 
+  it('opens only one save picker and allows a retry after cancellation', async () => {
+    let choose!: (path: string | null) => void;
+    mockSaveDialog.mockReturnValueOnce(new Promise(resolve => { choose = resolve; }));
+    mockDataGovernanceApi.backupAndExportZip.mockResolvedValue({ job_id: 'retry' });
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    const exportButton = screen.getByRole('button', { name: exportBackupButtonName });
+    fireEvent.click(exportButton);
+    fireEvent.click(exportButton);
+    await act(async () => { choose(null); });
+    expect(mockSaveDialog).toHaveBeenCalledTimes(1);
+    expect(mockDataGovernanceApi.backupAndExportZip).not.toHaveBeenCalled();
+    expect(exportButton).toBeEnabled();
+    await act(async () => { fireEvent.click(exportButton); });
+    expect(mockDataGovernanceApi.backupAndExportZip).toHaveBeenCalledTimes(1);
+    expect(mockStartListening).toHaveBeenCalledWith('retry');
+  });
+
+  it('discards a save path returned after leaving the dashboard', async () => {
+    let choose!: (path: string) => void;
+    mockSaveDialog.mockReturnValueOnce(new Promise(resolve => { choose = resolve; }));
+    const { unmount } = render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    fireEvent.click(screen.getByRole('button', { name: exportBackupButtonName }));
+    unmount();
+    await act(async () => { choose('/tmp/stale.zip'); });
+    expect(mockDataGovernanceApi.backupAndExportZip).not.toHaveBeenCalled();
+  });
+
+  it('keeps the reattached job when the save picker returns after reconnect', async () => {
+    let choose!: (path: string) => void;
+    let jobs!: (list: unknown[]) => void;
+    mockSaveDialog.mockReturnValueOnce(new Promise(resolve => { choose = resolve; }));
+    mockDataGovernanceApi.listBackupJobs.mockReturnValueOnce(new Promise(resolve => { jobs = resolve; }));
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    fireEvent.click(screen.getByRole('button', { name: exportBackupButtonName }));
+    await act(async () => { jobs([{ job_id: 'current', kind: 'export', status: 'running', progress: 32, phase: 'writing' }]); });
+    expect(mockStartListening).toHaveBeenCalledWith('current');
+    await act(async () => { choose('/tmp/stale.zip'); });
+    expect(mockDataGovernanceApi.backupAndExportZip).not.toHaveBeenCalled();
+    expect(screen.getByTestId('active-backup-progress-panel')).toHaveTextContent('32%');
+  });
+
+  it('does not resurrect stale backup and resume entries after switching tabs', async () => {
+    let list!: (items: unknown[]) => void;
+    let resumable!: (items: unknown[]) => void;
+    mockDataGovernanceApi.getBackupList.mockReturnValueOnce(new Promise(resolve => { list = resolve; }));
+    mockDataGovernanceApi.listResumableJobs.mockReturnValueOnce(new Promise(resolve => { resumable = resolve; }));
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    fireEvent.click(screen.getByRole('tab', { name: 'data:governance.tab_overview' }));
+    await navigateToBackupTab();
+    expect(mockDataGovernanceApi.getBackupList).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      list(sampleBackupList);
+      resumable([{ job_id: 'expired', kind: 'export', progress: 45, phase: 'writing' }]);
+    });
+    expect(screen.queryAllByTitle('data:governance.verify')).toHaveLength(0);
+    expect(screen.queryByText('data:governance.resumable_jobs_title')).not.toBeInTheDocument();
+  });
+
   it('renders tiered backup options after enabling tiered export', async () => {
     render(<DataGovernanceDashboard embedded />);
     await navigateToBackupTab();

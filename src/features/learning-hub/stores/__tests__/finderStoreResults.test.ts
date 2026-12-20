@@ -63,6 +63,48 @@ describe('finderStore result handling', () => {
     });
   });
 
+  it.each([
+    { folderId: 'fld_science', typeFilter: null },
+    { folderId: null, typeFilter: 'file' as const },
+  ])('sorts and selects the entire folder across backend pages ($folderId, $typeFilter)', async (path) => {
+    const files = Array.from({ length: 511 }, (_, index) => node('f' + index, index));
+    files[12] = { ...files[12], name: '__memory_hard_rules__' };
+    apiMocks.list.mockImplementation(async (_path, { offset = 0, limit = 50 }) =>
+      ({ ok: true, value: files.slice(offset, offset + limit) }));
+    useFinderStore.setState({
+      currentPath: { viewKind: 'folder', breadcrumbs: [], ...path },
+      sortBy: 'size', sortOrder: 'desc',
+    });
+    await useFinderStore.getState().loadItems();
+    useFinderStore.getState().selectAll();
+    const { items, selectedIds } = useFinderStore.getState();
+    expect(items[0].id).toBe('f510');
+    expect(selectedIds.size).toBe(510);
+    expect(selectedIds.has('f12')).toBe(false);
+    expect(apiMocks.list).toHaveBeenLastCalledWith('/', expect.objectContaining({
+      ...(path.folderId ? { folderId: path.folderId } : { typeFilter: path.typeFilter }),
+      offset: 500,
+    }));
+  });
+
+  it('loads and searches trash beyond the first 100 rows before filtering by type', async () => {
+    const { trashApi } = await import('@/dstu');
+    const files = Array.from({ length: 503 }, (_, index) => node('f' + index, index));
+    files[501] = { ...files[501], name: 'Target folder', type: 'folder' };
+    files[502] = { ...files[502], name: 'Target file' };
+    vi.mocked(trashApi.listTrash).mockImplementation(async (limit = 100, offset = 0) =>
+      ({ ok: true, value: files.slice(offset, offset + limit) }));
+    useFinderStore.setState({
+      currentPath: { viewKind: 'trash', folderId: null, breadcrumbs: [], typeFilter: 'folder' },
+    });
+    await useFinderStore.getState().loadItems();
+    expect(useFinderStore.getState().items.map(item => item.id)).toEqual(['f501']);
+    useFinderStore.getState().setSearchQuery('target');
+    await useFinderStore.getState().executeSearch();
+    expect(useFinderStore.getState().items.map(item => item.id)).toEqual(['f501']);
+    expect(useFinderStore.getState().searchMeta?.truncated).toBe(false);
+  });
+
   it('loads notes beyond the first page before publishing the smart folder', async () => {
     const notes = Array.from({ length: 514 }, (_, index) => ({
       ...node('n' + index, 10),
@@ -154,6 +196,37 @@ describe('finderStore result handling', () => {
       'medium',
       'large',
     ]);
+  });
+
+  it('keeps the in-flight list request and history when a shortcut is clicked twice', async () => {
+    const page = deferred<{ ok: true; value: DstuNode[] }>();
+    apiMocks.list.mockReturnValueOnce(page.promise);
+    const { quickAccessNavigate, loadItems } = useFinderStore.getState();
+    quickAccessNavigate('notes');
+    const loading = loadItems();
+    quickAccessNavigate('notes');
+    page.resolve({ ok: true, value: [node('n1', 1)] });
+    await loading;
+    expect(useFinderStore.getState()).toMatchObject({
+      isLoading: false, items: [node('n1', 1)], historyIndex: 1,
+    });
+  });
+
+  it('drops obsolete search results during input debounce and clears search rows on same-view navigation', async () => {
+    const old = deferred<{ ok: true; value: DstuNode[] }>();
+    apiMocks.search.mockReturnValueOnce(old.promise);
+    const { setSearchQuery, executeSearch, quickAccessNavigate } = useFinderStore.getState();
+    setSearchQuery('old');
+    const searching = executeSearch();
+    setSearchQuery('fresh');
+    old.resolve({ ok: true, value: [node('old', 1)] });
+    await searching;
+    expect(useFinderStore.getState().items).toEqual([]);
+    apiMocks.search.mockResolvedValueOnce({ ok: true, value: [node('fresh', 1)] });
+    await executeSearch();
+    expect(useFinderStore.getState().items).toEqual([node('fresh', 1)]);
+    quickAccessNavigate('allFiles');
+    expect(useFinderStore.getState()).toMatchObject({ searchQuery: '', isSearching: false, items: [] });
   });
 
   it('ignores a stale load failure after a newer load has started', async () => {

@@ -3,6 +3,7 @@ import type { TFunction } from 'i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { useOptionalSlot, useOptionalUiKernel } from '@/ui-kernel/react';
 import { runSlotCallback } from '@/ui-kernel/outlet';
+import type { ChatComposerCommandContext } from '@/ui-kernel/contracts/surfaces';
 import type { PanelStates } from '../../core/types/common';
 import type { PermissionPreset } from '../../core/types/store';
 import {
@@ -351,7 +352,53 @@ export function useComposerSlashAndSend({
   const liveSlashInputRef = useRef(inputValue);
   useEffect(() => {
     liveSlashInputRef.current = inputValue;
-  }, [inputValue]);
+  }, [inputValue, sessionId]);
+
+  // 异步命令可能在切换或关闭后返回。使原上下文和待发送请求一起失效，
+  // 包括离开后又切回同一会话的情形。
+  const commandGenerationRef = useRef(0);
+  React.useLayoutEffect(() => () => {
+    commandGenerationRef.current += 1;
+    pendingSlashSendRef.current = false;
+  }, [sessionId]);
+
+  const createCommandContext = useCallback((
+    input: string,
+    initialCaret: number,
+    onCaretChange?: (caret: number) => void,
+  ): ChatComposerCommandContext => {
+    const generation = commandGenerationRef.current;
+    const isCurrent = () => commandGenerationRef.current === generation;
+    let caret = initialCaret;
+    const replace = (text: string, nextCaret: number) => {
+      if (!isCurrent()) return;
+      liveSlashInputRef.current = text;
+      caret = nextCaret;
+      onCaretChange?.(caret);
+      onInputChange(text);
+      setComposerCaretPos(caret);
+    };
+    return {
+      input,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      getInput: () => isCurrent() ? liveSlashInputRef.current : '',
+      setInput: text => replace(text, text.length),
+      insertText: text => {
+        if (!isCurrent()) return;
+        const current = liveSlashInputRef.current;
+        const pos = Math.max(0, Math.min(caret, current.length));
+        replace(current.slice(0, pos) + text + current.slice(pos), pos + text.length);
+      },
+      send: text => {
+        if (!isCurrent()) return;
+        pendingSlashSendRef.current = true;
+        if (text !== undefined) replace(text, text.length);
+        if (text === undefined || text === latestRenderedInputRef.current) {
+          setSlashSendTick(tick => tick + 1);
+        }
+      },
+    };
+  }, [sessionId, onInputChange, setComposerCaretPos]);
 
   const handleStepOutSlashSubpicker = useCallback(() => {
     const next = skillSlash.stepOutSubpicker();
@@ -394,43 +441,8 @@ export function useComposerSlashAndSend({
       }
     } else if (result.command) {
       const { entry, strippedInput } = result.command;
-      let liveCaret = result.caret;
-      runSlotCallback(uiKernel, 'chat.composer.commands', entry, () =>
-        entry.value.run({
-          input: strippedInput,
-          ...(sessionId !== undefined ? { sessionId } : {}),
-          getInput: () => liveSlashInputRef.current,
-          setInput: (text: string) => {
-            liveSlashInputRef.current = text;
-            liveCaret = text.length;
-            targetCaret = liveCaret;
-            onInputChange(text);
-            setComposerCaretPos(liveCaret);
-          },
-          insertText: (text: string) => {
-            const current = liveSlashInputRef.current;
-            const pos = Math.max(0, Math.min(liveCaret, current.length));
-            const next = current.slice(0, pos) + text + current.slice(pos);
-            liveSlashInputRef.current = next;
-            liveCaret = pos + text.length;
-            targetCaret = liveCaret;
-            onInputChange(next);
-            setComposerCaretPos(liveCaret);
-          },
-          send: (text?: string) => {
-            pendingSlashSendRef.current = true;
-            if (text !== undefined) {
-              liveSlashInputRef.current = text;
-              targetCaret = text.length;
-              onInputChange(text);
-              setComposerCaretPos(text.length);
-            }
-            if (text === undefined || text === latestRenderedInputRef.current) {
-              setSlashSendTick((tick) => tick + 1);
-            }
-          },
-        })
-      );
+      const context = createCommandContext(strippedInput, result.caret, caret => { targetCaret = caret; });
+      runSlotCallback(uiKernel, 'chat.composer.commands', entry, () => entry.value.run(context));
     }
     const textarea = textareaRef.current;
     if (textarea) {
@@ -440,7 +452,7 @@ export function useComposerSlashAndSend({
       });
     }
     return true;
-  }, [skillSlash, onInputChange, setComposerCaretPos, onExecuteBuiltinSlashCommand, uiKernel, sessionId, t, textareaRef]);
+  }, [skillSlash, onInputChange, setComposerCaretPos, onExecuteBuiltinSlashCommand, uiKernel, createCommandContext, t, textareaRef]);
 
   const ghostTextNodeRef = useRef<Text | null>(null);
   const lastContentHeightRef = useRef<number | null>(null);
@@ -628,43 +640,11 @@ export function useComposerSlashAndSend({
     if (submittedPlugin) {
       const { entry, strippedInput } = submittedPlugin;
       flushPillsAndDraftForSend();
-      let liveCaret = strippedInput.length;
       liveSlashInputRef.current = strippedInput;
       onInputChange(strippedInput);
-      setComposerCaretPos(liveCaret);
-      runSlotCallback(uiKernel, 'chat.composer.commands', entry, () =>
-        entry.value.run({
-          input: strippedInput,
-          ...(sessionId !== undefined ? { sessionId } : {}),
-          getInput: () => liveSlashInputRef.current,
-          setInput: (text: string) => {
-            liveSlashInputRef.current = text;
-            liveCaret = text.length;
-            onInputChange(text);
-            setComposerCaretPos(liveCaret);
-          },
-          insertText: (text: string) => {
-            const current = liveSlashInputRef.current;
-            const pos = Math.max(0, Math.min(liveCaret, current.length));
-            const next = current.slice(0, pos) + text + current.slice(pos);
-            liveSlashInputRef.current = next;
-            liveCaret = pos + text.length;
-            onInputChange(next);
-            setComposerCaretPos(liveCaret);
-          },
-          send: (text?: string) => {
-            pendingSlashSendRef.current = true;
-            if (text !== undefined) {
-              liveSlashInputRef.current = text;
-              onInputChange(text);
-              setComposerCaretPos(text.length);
-            }
-            if (text === undefined || text === latestRenderedInputRef.current) {
-              setSlashSendTick((tick) => tick + 1);
-            }
-          },
-        }),
-      );
+      setComposerCaretPos(strippedInput.length);
+      const context = createCommandContext(strippedInput, strippedInput.length);
+      runSlotCallback(uiKernel, 'chat.composer.commands', entry, () => entry.value.run(context));
       return;
     }
 
@@ -707,7 +687,7 @@ export function useComposerSlashAndSend({
     pastedPillsRef,
     sendBlockCode,
     sendBlockedReason,
-    sessionId,
+    createCommandContext,
     setComposerCaretPos,
     setMissingApiKeyAttention,
     textareaRef,

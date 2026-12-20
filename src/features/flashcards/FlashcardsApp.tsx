@@ -44,6 +44,10 @@ import {
   type FlashcardsScreen,
 } from './store/fsrsReviewStore';
 import { subscribeFlashcardsDueRefresh } from './events';
+import { findLibraryCard } from './cardSource';
+import { useLatestCardLookup } from './hooks/useLatestCardLookup';
+import { toReviewContent } from './library/libraryView';
+import { StudyPreview } from './review/StudyPreview';
 import './flashcards.css';
 import './flashcards-dashboard.css';
 
@@ -91,6 +95,8 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
   const reviewOrigin = useRef<Exclude<FlashcardsScreen, 'session'>>('today');
   const toggleSidebar = useCallback(() => setSidebarOpen((open) => !open), []);
   const screen = useFsrsReviewStore((s) => s.screen);
+  const [linkedCard, setLinkedCard] = useState<ReturnType<typeof toReviewContent> | null>(null);
+  const beginCardLookup = useLatestCardLookup(screen);
   const setScreen = useFsrsReviewStore((s) => s.setScreen);
   const applyLaunchPayload = useFsrsReviewStore((s) => s.applyLaunchPayload);
   const dueTotal = useFsrsReviewStore((s) => s.dueTotal);
@@ -276,17 +282,22 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
         const isFocused = Boolean(activeEl && rootRef.current?.contains(activeEl));
         return isFocused || isActive ? 'exact-focused' : 'exact-mounted';
       },
-      reveal: (anchor) => {
-        if (anchor.namespace !== 'flashcard' || !anchor.resourceId) return false;
-        applyLaunchPayload({ mode: 'batch', cardIds: [anchor.resourceId] });
+      reveal: async (anchor, { signal }) => {
+        const id = anchor.resourceId?.trim();
+        if (anchor.namespace !== 'flashcard' || !id || signal?.aborted) return false;
+        // Following a backlink must not enroll a card or discard a running review.
+        const isCurrent = beginCardLookup();
+        const card = await findLibraryCard(id).catch(() => null);
+        if (!isCurrent() || signal?.aborted || card?.id !== id) return false;
+        setLinkedCard(toReviewContent(card));
         return true;
       },
     });
-  }, [applyLaunchPayload, isActive]);
+  }, [beginCardLookup, isActive]);
 
   const content = screen === 'session' ? (
     <div key="session" className="wb-fcx-screen-anim flex min-h-0 flex-1 flex-col">
-      <ReviewSessionScreen isActive={isActive} onExit={useMobileChrome ? exitReview : undefined} />
+      <ReviewSessionScreen isActive={isActive && !linkedCard} onExit={useMobileChrome ? exitReview : undefined} />
     </div>
   ) : (
     <>
@@ -403,6 +414,9 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
           </MobileSlidingLayout>
         ) : content}
       </FlashcardsMobileChromeContext.Provider>
+      {isActive && linkedCard && (
+        <StudyPreview key={linkedCard.id} cards={[linkedCard]} onClose={() => setLinkedCard(null)} />
+      )}
       <ImageOcclusionBuilderModal
         isActive={isActive}
         onInlineOpenRequest={handleInlineOcclusionOpen}

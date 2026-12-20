@@ -1,6 +1,6 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -91,6 +91,23 @@ describe('TodayScreen — learn more new cards today', () => {
         expect.objectContaining({ id: 'anki_2', ankiCardId: 'anki_2', front: 'F2' }),
       ],
     );
+  });
+
+  it('ignores a late extra batch after navigating away and returning to Today', async () => {
+    let finish!: (value: unknown) => void;
+    mocks.invoke.mockImplementation(async (cmd: string, args?: { request?: { status?: string } }) => {
+      if (cmd === 'fsrs_get_stats') return stats(10);
+      if (args?.request?.status === 'new') return new Promise(resolve => { finish = resolve; });
+      return null;
+    });
+    const view = render(<TodayScreen />);
+    fireEvent.click(await screen.findByRole('button', { name: /今天多学 10 张/ }));
+    await waitFor(() => expect(finish).toBeTypeOf('function'));
+    view.unmount();
+    render(<TodayScreen />);
+    await act(async () => finish({ items: [{ id: 'old', front: 'F', back: 'B' }] }));
+    expect(mocks.startBatchSession).not.toHaveBeenCalled();
+    expect(mocks.notify).not.toHaveBeenCalled();
   });
 
   it('points to the daily limit setting and hides the offer when nothing is waiting', async () => {

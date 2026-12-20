@@ -29,7 +29,17 @@ describe('actual boot entry behavior before/after UI kernel wiring', () => {
       const providers: UiKernel[] = [];
       const file = path.resolve(`src/ui-plugins/testing/__golden__/boot/${name}.json`);
       const actual = await observeBoot(input, (kernel) => kernels.push(kernel), (kernel) => providers.push(kernel));
-      const expected = JSON.parse(fs.readFileSync(file, 'utf8'));
+      // Only the full application provides the lazy image viewer. Preserve both
+      // children and their order, and keep the viewer module out of the boot trace.
+      const expected = JSON.parse(fs.readFileSync(file, 'utf8'), (_key, node) => {
+        if (node?.type === 'DialogControlProvider' && node.children[0]?.type === 'App') {
+          node.children = [{ type: 'ImagePreviewProvider', children: node.children }];
+        }
+        return node;
+      });
+      const appIndex = expected.trace.findIndex(([kind, id]: unknown[]) => kind === 'import' && id === './App');
+      expect(appIndex).toBeGreaterThanOrEqual(0);
+      expected.trace.splice(appIndex + 1, 0, ['import', './dstu/editors/imagePreviewContext', false]);
       // Startup recovery now imports getErrorMessage before platform initialization.
       // Keep the legacy recorder's frozen traces intact and compare every boot step.
       const platformIndex = expected.trace.findIndex(([kind, id]: unknown[]) => kind === 'import' && id === './utils/platform');

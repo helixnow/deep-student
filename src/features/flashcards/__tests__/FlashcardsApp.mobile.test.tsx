@@ -1,5 +1,7 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
+import type { AnchorRevealHandler } from '@/ui-kernel/services/anchors';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const viewport = vi.hoisted(() => ({ width: 390, phone: true }));
@@ -19,8 +21,14 @@ vi.mock('@/components/layout/MobileSlidingLayout', () => ({
     <div data-testid="mobile-sliding-layout">{children}</div>
   ),
 }));
+const register = vi.hoisted(() => vi.fn<(
+  kind: 'custom', handler: AnchorRevealHandler<'custom'>,
+) => () => void>(() => () => undefined));
 vi.mock('@/ui-kernel/bootstrap', () => ({
-  getAppKernel: () => null,
+  getAppKernel: () => ({ anchors: { registerAnchorRevealHandler: register } }),
+}));
+vi.mock('../review/StudyPreview', () => ({
+  StudyPreview: ({ cards }: { cards: { front: string }[] }) => <div>{cards[0].front}</div>,
 }));
 vi.mock('@/app/navigation/androidBackCoordinator', () => ({
   BACK_PRIORITY: { view: 1 },
@@ -97,6 +105,24 @@ describe('FlashcardsApp 360px mobile navigation tabs', () => {
     rerender(<FlashcardsApp />);
     expect(screen.getByTestId(name + '-screen')).toBe(original);
     expect(screen.queryByTestId('fc-tab-library')).toBeNull();
+  });
+
+  it('opens a flashcard backlink by ID without enrolling it or replacing the active question', async () => {
+    const queue = [{ id: 'active', front: 'Question', back: 'Answer' }];
+    useFsrsReviewStore.setState({ screen: 'session', queue, flipped: true });
+    render(<FlashcardsApp />);
+    const handler = register.mock.calls.at(-1)![1];
+    const anchor = { kind: 'custom', namespace: 'flashcard', resourceId: 'card-7', locator: 'node' } as const;
+    vi.mocked(invoke).mockClear().mockResolvedValueOnce({ id: 'card-7', front: 'Target', back: 'Answer' });
+    await act(async () => {
+      expect(await handler.reveal(anchor, { pulse: true })).toBe(true);
+    });
+    expect(screen.getByText('Target')).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith('get_anki_library_card_content', { cardId: 'card-7' });
+    expect(invoke).not.toHaveBeenCalledWith('fsrs_enqueue_cards', expect.anything());
+    expect(useFsrsReviewStore.getState()).toMatchObject({ screen: 'session', queue, flipped: true });
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+    expect(await handler.reveal({ ...anchor, resourceId: 'missing' }, { pulse: true })).toBe(false);
   });
 
   it('keeps the wide desktop free of drawer layout', () => {

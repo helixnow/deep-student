@@ -320,11 +320,13 @@ export const usePinnedArtifactStore = create<PinnedArtifactStoreState>((set, get
       return null;
     }
     const latestRev = existing.revisions[existing.revisions.length - 1];
-    const baseContent = latestRev?.content ?? '';
+    const selectedRev = existing.revisions.find((rev) => rev.version === existing.activeVersion);
+    const baseContent = selectedRev?.content ?? latestRev?.content ?? '';
     const nextContent = applyArtifactPatchContent(baseContent, patch);
 
+    if (nextContent === baseContent) return existing;
     if (latestRev && nextContent === latestRev.content) {
-      return existing;
+      return get().selectArtifactVersion(artifactId, latestRev.version);
     }
 
     const now = Date.now();

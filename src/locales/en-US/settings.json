@@ -1521,6 +1521,7 @@
       "desc": "Open the user agreement and privacy policy dialog shown on first install for preview.",
       "button": "Open Preview"
     },
+    "load_failed": "Could not load this setting.",
     "topbar_top_margin": {
       "title": "Topbar Top Margin Height",
       "desc": "Extra top spacing added on top of the automatic status bar / display cutout inset, in px. Android avoids the status bar automatically, so 0 is usually fine."
@@ -2080,6 +2081,7 @@
     "model_unfavorited": "Favorite removed",
     "model_save_failed": "Failed to save model configuration: {{error}}",
     "auto_assigned_slots": "Assigned {{models}} to {{count}} features",
+    "params_load_failed": "Could not load chat and search settings.",
     "semantic_fts_save_success": "Semantic search FTS prefilter setting saved",
     "semantic_fts_save_error": "Save failed: {{error}}",
     "vendor_save_failed": "Failed to save provider: {{error}}",
@@ -2468,7 +2470,7 @@
     "whitelist_sites": "Whitelist Sites",
     "blacklist_sites": "Blacklist Sites",
     "request_timeout": "Request Timeout",
-    "semantic_search_fts_filter": "Use FTS Pre-filter for Semantic Search",
+    "semantic_search_fts_filter": "Full-text prefilter preference for semantic search",
     "tool_name": "Tool Name"
   },
   "test_labels": {
@@ -2509,7 +2511,7 @@
     "api_config_title": "Model Service",
     "api_config_desc": "Manage available model services and their keys, capability markers",
     "mcp_section_desc": "Manage MCP servers, tool cache and connection status",
-    "semantic_fts_desc": "When enabled, first use FTS to quickly filter candidates, then do semantic similarity; enabled by default.",
+    "semantic_fts_desc": "This saves your full-text search (FTS) prefilter preference. Local search does not use this setting in the current version.",
     "timeout_desc": "Search request timeout (milliseconds), avoid long waits affecting user experience",
     "select_tool_to_edit": "Select a tool to edit",
     "select_policy_to_edit": "Select a policy to edit",

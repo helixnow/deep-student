@@ -159,6 +159,32 @@ describe('MediaStudyView S3-11 subtitle import & ASR settings link', () => {
     });
   });
 
+  it.each([false, true])('asks before replacing subtitles that changed during staging (previously confirmed=%s)', async (confirmed) => {
+    let finishUpload!: () => void;
+    mocks.stageBlobUpload.mockImplementationOnce(() => new Promise<string>(resolve => {
+      finishUpload = () => resolve('delayed');
+    }));
+    const props = { kind: 'video' as const, src: '/lecture.mp4', fileName: 'lecture.mp4', resourceId: 'file_x', onError: vi.fn() };
+    if (confirmed) mocks.transcript = {
+      status: 'completed', progress: null,
+      segments: [{ idx: 0, startMs: 0, endMs: 5000, status: 'done', text: 'Old line' }],
+    };
+    const { rerender } = render(<MediaStudyView {...props} />);
+    const file = new File(['1\n00:00:00,000 --> 00:00:03,000\nNew line\n'], 'captions.srt');
+    fireEvent.change(screen.getByTestId('media-subtitle-file-input'), { target: { files: [file] } });
+    if (confirmed) fireEvent.click(await screen.findByRole('button', { name: 'Replace' }));
+    await waitFor(() => expect(mocks.stageBlobUpload).toHaveBeenCalledTimes(1));
+    mocks.transcript = {
+      status: 'completed', progress: null,
+      segments: [{ idx: 0, startMs: 0, endMs: 5000, status: 'done', text: 'Original line' }],
+    };
+    rerender(<MediaStudyView {...props} />);
+    await act(async () => { finishUpload(); });
+    expect(mocks.importFromPath).not.toHaveBeenCalled();
+    expect(mocks.abortStagedUpload).toHaveBeenCalledWith('delayed');
+    expect(await screen.findByText('Replace existing subtitles?')).toBeInTheDocument();
+  });
+
   it('unlocks HandoutGenerateButton when transcript has done segments during indexing stage', () => {
     mocks.transcript = {
       status: 'running',

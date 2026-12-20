@@ -51,6 +51,7 @@ describe('image manifest rotate 执行（真实表面落点）', () => {
   it('视图未挂载 → observe 不上报 rotate，execute 诚实失败', async () => {
     const observation = await manifest.observe!(ctx);
     expect(observation.availableActions).not.toContain('rotate');
+    expect(observation.state?.ready).toBe(false);
 
     const result = await manifest.execute!(ctx, { name: 'rotate', args: { degrees: 90 } });
     expect(result).toMatchObject({
@@ -108,6 +109,7 @@ describe('image manifest rotate 执行（真实表面落点）', () => {
   it('表面拒绝（图片未加载完成）→ 透传表面 code/hint，无 undo', async () => {
     cleanups.push(registerContentAgentSurface('image', 'img_rot', {
       getSummary: () => ({ ready: false }),
+      setZoom: vi.fn(),
       rotate: vi.fn(() => ({
         handled: false,
         code: 'ACTION_UNAVAILABLE',
@@ -115,6 +117,9 @@ describe('image manifest rotate 执行（真实表面落点）', () => {
       })),
       getRotation: () => 0,
     }));
+    const observation = await manifest.observe!(ctx);
+    expect(observation.state?.ready).toBe(false);
+    expect(observation.availableActions).toEqual([]);
     const result = await manifest.execute!(ctx, { name: 'rotate', args: { degrees: 90 } });
     expect(result).toMatchObject({
       handled: false,

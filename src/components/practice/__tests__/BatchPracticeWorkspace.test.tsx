@@ -27,6 +27,8 @@ vi.mock('@/features/chat/components/renderers', () => ({
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: mocks.notify }));
 
 import BatchPracticeWorkspace from '../BatchPracticeWorkspace';
+import PracticeRecords from '../PracticeRecords';
+import { readUngradedDraft } from '../ungradedDraft';
 import i18n from '@/i18n';
 
 function draft(): PracticeDraft {
@@ -131,8 +133,50 @@ beforeEach(async () => {
   mocks.listeners.clear();
 });
 afterEach(() => {
+  localStorage.removeItem('qbank.ungraded.v1.draft1');
   cleanup();
   mocks.listeners.clear();
+});
+
+it('does not transfer a draft delete confirmation to a newly submitted result with the same id', async () => {
+  let submitted = false;
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_list_practices') return args.submitted === submitted
+      ? [{ ...draft(), pending_count: 0, updated_at: '2026-10-28T00:00:00Z' }] : [];
+  });
+  render(<PracticeRecords scopeId="exam1" onOpen={vi.fn()} />);
+  const prompt = i18n.t('practice:batch.deleteRecord');
+  fireEvent.click(await screen.findByRole('button', { name: i18n.t('common:delete') }));
+  expect(screen.getByText(prompt)).toBeInTheDocument();
+  submitted = true;
+  await act(async () => {
+    await mocks.listeners.get('qbank://changed')!({ payload: { exam_id: 'exam1', reason: 'practice_submitted' } });
+  });
+  fireEvent.click(await screen.findByRole('button', { name: /练习记录/ }));
+  expect(screen.getByText('My practice')).toBeInTheDocument();
+  expect(screen.queryByText(prompt)).toBeNull();
+  const remove = i18n.t('common:delete');
+  fireEvent.click(screen.getByRole('button', { name: remove }));
+  fireEvent.click(screen.getAllByRole('button', { name: remove }).at(-1)!);
+  await waitFor(() => expect(screen.queryByText(prompt)).toBeNull());
+  expect(mocks.invoke).toHaveBeenCalledWith('qbank_delete_practice', { id: 'draft1', submitted: true });
+});
+
+it('clears actionable records on a paper switch even when loading the new paper fails', async () => {
+  let fail = false;
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_list_practices') {
+      if (fail) throw new Error('cannot read second paper');
+      return args.submitted ? [] : [{ ...draft(), paper_id: 'first', updated_at: '2026-10-28T00:00:00Z' }];
+    }
+  });
+  const view = render(<PracticeRecords scopeId="exam1" paperId="first" onOpen={vi.fn()} />);
+  fireEvent.click(await screen.findByRole('button', { name: i18n.t('common:delete') }));
+  fail = true;
+  view.rerender(<PracticeRecords scopeId="exam1" paperId="second" onOpen={vi.fn()} />);
+  expect(await screen.findByRole('alert')).toHaveTextContent('cannot read second paper');
+  expect(screen.queryByText('My practice')).toBeNull();
+  expect(screen.queryByText(i18n.t('practice:batch.deleteRecord'))).toBeNull();
 });
 
 it('saves and restores selections when changing questions without grading or revealing previous results', async () => {
@@ -190,6 +234,35 @@ it('keeps unsaved answers on a failed save and submits the newest version only a
   fireEvent.click(screen.getByRole('button', { name: /重试/ }));
   await waitFor(() => expect(saved.answers.q1).toBe('B'));
   expect(onBack).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('recovers a lost save reply only when every stored change matches (match=%s)', async matches => {
+  let saved = draft();
+  const back = vi.fn();
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return args.submitted ? null : saved;
+    if (command === 'qbank_save_practice') {
+      if (saved.revision !== args.request.revision) throw new Error('stale revision');
+      saved = { ...saved, ...args.request, revision: saved.revision + 1 };
+      if (!matches) saved.answers = { q1: 'B' };
+      if (saved.revision === 2) throw new Error('reply lost');
+      return saved;
+    }
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={back} />);
+  fireEvent.click(await screen.findByRole('radio', { name: /Option alpha/ }));
+  fireEvent.click(screen.getByRole('button', { name: /下一题/ }));
+  if (!matches) {
+    expect(await screen.findByText('reply lost')).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /Option alpha/ })).toBeChecked();
+    expect(saved.answers).toEqual({ q1: 'B' });
+    return;
+  }
+  await screen.findByText('Second question');
+  fireEvent.click(screen.getByRole('radio', { name: /Option beta/ }));
+  fireEvent.click(screen.getByRole('button', { name: '返回' }));
+  await waitFor(() => expect(back).toHaveBeenCalledOnce());
+  expect(saved).toMatchObject({ answers: { q1: 'A', q2: 'B' }, revision: 3 });
 });
 
 it('flushes the latest answer before one whole-paper submission and keeps pending separate from wrong', async () => {
@@ -322,6 +395,54 @@ it.each([true, false])('coordinates back and submit during slow save (success=%s
     expect(back).toBeEnabled();
     expect(screen.getByRole('radio', { name: /Option alpha/ })).toBeChecked();
   }
+});
+
+it('protects a different local answer if another window submits an untimed draft during exit', async () => {
+  const back = vi.fn();
+  const result = submittedAttempt('correct', { answers: { q1: 'B' } });
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return args.submitted ? result : draft();
+    if (command === 'qbank_save_practice') throw new Error('Practice draft not found');
+  });
+  const current = render(<BatchPracticeWorkspace practiceId="draft1" onBack={back} />);
+  fireEvent.click(await screen.findByRole('radio', { name: /Option alpha/ }));
+  fireEvent.click(screen.getByRole('button', { name: '返回' }));
+  fireEvent.click(await screen.findByRole('button', { name: '查看本地答案' }));
+  expect(await screen.findByRole('dialog')).toHaveTextContent('A');
+  const save = screen.getByRole('button', { name: '保存本机草稿' });
+  const storage = localStorage;
+  const write = vi.fn((key: string, value: string) => {
+    if (key === 'qbank.ungraded.v1.draft1') throw new DOMException('Storage full', 'QuotaExceededError');
+    storage.setItem(key, value);
+  });
+  vi.stubGlobal('localStorage', {
+    getItem: storage.getItem.bind(storage),
+    setItem: write,
+    removeItem: storage.removeItem.bind(storage),
+  });
+  try {
+    fireEvent.click(save);
+    expect(write).toHaveBeenCalledWith('qbank.ungraded.v1.draft1', expect.any(String));
+    expect(screen.getByRole('dialog')).toHaveTextContent(i18n.t('practice:batch.localSaveFailed'));
+    expect(readUngradedDraft(result)).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  fireEvent.click(save);
+  expect(readUngradedDraft(result)[0]?.answer).toBe('A');
+  expect(readUngradedDraft({ ...result, scope_id: 'another' })).toEqual([]);
+  expect(readUngradedDraft({ ...result, origin_device_id: 'another' })).toEqual([]);
+  expect(readUngradedDraft({ ...result, created_at: '2025-03-01T00:00:00Z' })).toEqual([]);
+  current.unmount();
+  render(<BatchPracticeWorkspace practiceId="draft1" submitted onBack={back} />);
+  fireEvent.click(await screen.findByRole('button', { name: '查看本地答案' }));
+  expect(screen.getByRole('dialog')).toHaveTextContent('A');
+  fireEvent.click(screen.getByRole('button', { name: i18n.t('practice:batch.removeLocal') }));
+  expect(readUngradedDraft(result)).toEqual([]);
+  expect(screen.queryByRole('button', { name: '查看本地答案' })).not.toBeInTheDocument();
+  expect(result.answers).toEqual({ q1: 'B' });
+  expect(back).not.toHaveBeenCalled();
+  expect(mocks.invoke.mock.calls.some(([command]) => command === 'qbank_submit_practice')).toBe(false);
 });
 
 it('shows the committed score and protects a late local answer without retrying the missing draft', async () => {
@@ -584,6 +705,25 @@ it('removes manual grading fallback after a successful manual verdict', async ()
     questionId: 'q1',
     correct: true,
   });
+  expect(screen.getByText('正确 1 题')).toBeInTheDocument();
+});
+
+it('ignores a slow result read after a newer grading notification has resolved', async () => {
+  const initial = submittedAttempt('failed');
+  let reads = 0;
+  let resolveOlder!: (attempt: PracticeAttempt) => void;
+  mocks.invoke.mockImplementation(async command => {
+    if (command !== 'qbank_get_practice') return;
+    if (++reads === 1) return initial;
+    if (reads === 2) return new Promise(resolve => { resolveOlder = resolve; });
+    return submittedAttempt('correct');
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" submitted onBack={vi.fn()} />);
+  await waitFor(() => expect(reads).toBe(2));
+  await act(async () => { await mocks.listeners.get('qbank-practice-updated')!({ payload: initial.id }); });
+  expect(screen.getByText('正确 1 题')).toBeInTheDocument();
+  await act(async () => { resolveOlder(initial); });
+  expect(queryManualVerdictButtons()).toEqual([]);
   expect(screen.getByText('正确 1 题')).toBeInTheDocument();
 });
 

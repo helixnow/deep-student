@@ -13,6 +13,10 @@
     "renderIssueMore": " (+{{count}} more)"
   },
   "today": {
+    "preview": "Preview without rescheduling",
+    "previewPrev": "Previous",
+    "previewNext": "Next",
+    "previewExit": "End preview",
     "title": "Today's review",
     "loading": "Loading due cards…",
     "dueCount": "{{count}} due",

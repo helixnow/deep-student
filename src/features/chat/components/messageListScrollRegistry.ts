@@ -30,12 +30,16 @@ export interface ChatMessageScrollResult {
 }
 
 export interface ChatMessageListScrollHandle {
+  /** 工作台独立窗口和主窗可以同时展示同一会话，经典版无窗口 ID。 */
+  windowId?: string;
+  /** 聚焦状态在查询时读取。同一会话的主窗和独立窗可同时保持挂载。 */
+  isFocused?: () => boolean;
   /** 滚动到指定消息并等待目标行挂载；对不可达情况诚实返回失败状态 */
   scrollToMessage: (messageId: string, signal?: AbortSignal) => Promise<ChatMessageScrollResult>;
   openSearch?: (query: string) => void;
 }
 
-const handles = new Map<string, ChatMessageListScrollHandle>();
+const handles = new Map<string, ChatMessageListScrollHandle[]>();
 const readyListeners = new Set<(id: string, handle: ChatMessageListScrollHandle) => void>();
 
 /** 冷启动时等待目标会话的消息列表挂载，换会话立即取消等待。 */
@@ -43,7 +47,7 @@ export function whenChatMessageListReady(
   sessionId: string,
   onReady: (handle: ChatMessageListScrollHandle) => void,
 ): () => void {
-  const handle = handles.get(sessionId);
+  const handle = getChatMessageListScrollHandle(sessionId);
   if (handle) {
     onReady(handle);
     return () => {};
@@ -59,24 +63,31 @@ export function whenChatMessageListReady(
 
 /**
  * 注册会话的滚动 handle；返回注销函数。
- * 仅当注册表仍指向本次注册时移除，防止晚到的卸载清理误删新挂载的 handle
- * （与 contentAgentSurfaces 同一防御模式）。
+ * 每次注册只清理自己的列表，独立窗口关闭后主窗仍可用于定位。
  */
 export function registerChatMessageListScrollHandle(
   sessionId: string,
   handle: ChatMessageListScrollHandle,
 ): () => void {
-  handles.set(sessionId, handle);
+  const mounted = handles.get(sessionId) ?? [];
+  mounted.push(handle);
+  handles.set(sessionId, mounted);
   readyListeners.forEach((listener) => listener(sessionId, handle));
   return () => {
-    if (handles.get(sessionId) === handle) {
-      handles.delete(sessionId);
-    }
+    const index = mounted.indexOf(handle);
+    if (index < 0) return;
+    mounted.splice(index, 1);
+    if (!mounted.length) handles.delete(sessionId);
   };
 }
 
 export function getChatMessageListScrollHandle(
   sessionId: string,
+  windowId?: string,
 ): ChatMessageListScrollHandle | null {
-  return handles.get(sessionId) ?? null;
+  const mounted = handles.get(sessionId);
+  if (!mounted?.length) return null;
+  // 指定了窗口就等它自己挂载，不能把定位交给碰巧已经就绪的另一个副本。
+  if (windowId) return mounted.find(handle => handle.windowId === windowId) ?? null;
+  return mounted.find(handle => handle.isFocused?.()) ?? mounted[mounted.length - 1];
 }

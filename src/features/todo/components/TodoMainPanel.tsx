@@ -791,7 +791,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     (event: DragEndEvent) => {
       const { active, over } = event;
       if (!over || active.id === over.id) return;
-      const ids = topLevelItems.map((i) => i.id);
+      const ids = activeTopLevelItems.map((i) => i.id);
       const from = ids.indexOf(String(active.id));
       const to = ids.indexOf(String(over.id));
       if (from < 0 || to < 0) return;
@@ -799,7 +799,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
       reordered.splice(to, 0, ...reordered.splice(from, 1));
       void reorderItems(reordered);
     },
-    [topLevelItems, reorderItems],
+    [activeTopLevelItems, reorderItems],
   );
 
   // 行内改名（双击标题触发）

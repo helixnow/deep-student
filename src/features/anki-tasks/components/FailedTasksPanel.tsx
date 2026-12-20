@@ -5,15 +5,13 @@
  * 拉取 get_document_tasks，醒目展示每个分段的 error_message（后端已写入
  * 但此前前端从未展示），并提供逐段重试与一键全部重试。
  */
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowCounterClockwise, CircleNotch, WarningCircle } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import {
-  controlDocumentTask,
   listFailedDocumentTasks,
   type DocumentTaskSummary,
 } from '@/features/anki/taskControl';
@@ -22,84 +20,41 @@ const COLLAPSED_COUNT = 4;
 
 export const FailedTasksPanel: React.FC<{
   documentId: string;
-  /** 会话统计的失败任务数（变化时触发重新拉取） */
   failedCount: number;
-  /** 重试成功后回调（通常触发上层会话列表刷新） */
-  onRetried: () => void;
-}> = ({ documentId, failedCount, onRetried }) => {
+  lastUpdated: string;
+  retryRevision: number;
+  busy: boolean;
+  /** 与行内操作共用锁。未指定 taskId 表示重试当前所有失败段。 */
+  retrying: { taskId?: string } | null;
+  onRetry: (taskId?: string) => void;
+}> = ({ documentId, failedCount, lastUpdated, retryRevision, busy, retrying, onRetry }) => {
   const { t } = useTranslation('anki');
   const [tasks, setTasks] = useState<DocumentTaskSummary[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [retryingAll, setRetryingAll] = useState(false);
+  const [reload, setReload] = useState(0);
   const [showAll, setShowAll] = useState(false);
-  const aliveRef = useRef(true);
 
-  useEffect(() => () => {
-    aliveRef.current = false;
-  }, []);
-
-  const loadTasks = useCallback(async () => {
+  // 旧失败段恢复与新分段失败可能恰好抵消。同样的数量也要看更新时间，
+  // 每次重试结束后再读取一次。仅这一轮 effect 可以提交结果。
+  useEffect(() => {
+    let current = true;
     setLoading(true);
     setLoadError(null);
-    try {
-      const failed = await listFailedDocumentTasks(documentId);
-      if (aliveRef.current) {
-        setTasks(failed);
-        setLoadError(null);
-      }
-    } catch (err: unknown) {
-      debugLog.error('[AnkiTasks] loadFailedTasks failed:', err);
-      if (aliveRef.current) {
+    listFailedDocumentTasks(documentId)
+      .then(failed => {
+        if (current) setTasks(failed);
+      })
+      .catch((err: unknown) => {
+        if (!current) return;
+        debugLog.error('[AnkiTasks] loadFailedTasks failed:', err);
         setLoadError(getErrorMessage(err));
-      }
-    } finally {
-      if (aliveRef.current) setLoading(false);
-    }
-  }, [documentId]);
-
-  // failedCount 变化（轮询更新）时同步刷新失败列表
-  useEffect(() => {
-    void loadTasks();
-  }, [loadTasks, failedCount]);
-
-  const retryOne = useCallback(async (taskId: string) => {
-    setRetryingId(taskId);
-    try {
-      await controlDocumentTask({ taskId, action: 'retry' });
-      showGlobalNotification('success', t('taskDashboard.retryStarted', { count: 1 }));
-      onRetried();
-      void loadTasks();
-    } catch (err: unknown) {
-      showGlobalNotification('error', getErrorMessage(err));
-    } finally {
-      if (aliveRef.current) setRetryingId(null);
-    }
-  }, [t, onRetried, loadTasks]);
-
-  const retryAll = useCallback(async () => {
-    if (!tasks || tasks.length === 0) return;
-    setRetryingAll(true);
-    try {
-      const results = await Promise.allSettled(
-        tasks.map(task => controlDocumentTask({ taskId: task.id, action: 'retry' })),
-      );
-      const succeeded = results.filter(r => r.status === 'fulfilled').length;
-      const failed = results.length - succeeded;
-      if (failed === 0) {
-        showGlobalNotification('success', t('taskDashboard.retryStarted', { count: succeeded }));
-      } else {
-        showGlobalNotification('warning', t('taskDashboard.retryPartial', { succeeded, failed }));
-      }
-      onRetried();
-      void loadTasks();
-    } catch (err: unknown) {
-      showGlobalNotification('error', getErrorMessage(err));
-    } finally {
-      if (aliveRef.current) setRetryingAll(false);
-    }
-  }, [tasks, t, onRetried, loadTasks]);
+      })
+      .finally(() => {
+        if (current) setLoading(false);
+      });
+    return () => { current = false; };
+  }, [documentId, failedCount, lastUpdated, retryRevision, reload]);
 
   const statusLabel = (status: string): string => {
     if (status === 'Truncated') return t('tasks.statusTruncated');
@@ -129,8 +84,8 @@ export const FailedTasksPanel: React.FC<{
           <DsButton
             size="sm"
             variant="ghost"
-            onClick={() => { void loadTasks(); }}
-            disabled={loading}
+            onClick={() => setReload(value => value + 1)}
+            disabled={loading || busy}
             className="h-6 text-xs flex-shrink-0"
           >
             {loading
@@ -159,8 +114,8 @@ export const FailedTasksPanel: React.FC<{
           <DsButton
             size="sm"
             variant="ghost"
-            onClick={() => { void loadTasks(); }}
-            disabled={loading}
+            onClick={() => setReload(value => value + 1)}
+            disabled={loading || busy}
             className="h-6 text-xs flex-shrink-0"
           >
             {loading
@@ -178,11 +133,11 @@ export const FailedTasksPanel: React.FC<{
         <DsButton
           size="sm"
           variant="ghost"
-          onClick={retryAll}
-          disabled={retryingAll || !!retryingId}
+          onClick={() => onRetry()}
+          disabled={busy || loading}
           className="h-6 text-xs flex-shrink-0"
         >
-          {retryingAll
+          {retrying && retrying.taskId === undefined
             ? <CircleNotch size={12} className="animate-spin" />
             : <ArrowCounterClockwise size={12} />}
           {t('tasks.retryAll')}
@@ -202,12 +157,12 @@ export const FailedTasksPanel: React.FC<{
             <DsButton
               size="sm"
               variant="ghost"
-              onClick={() => retryOne(task.id)}
-              disabled={retryingAll || !!retryingId}
+              onClick={() => onRetry(task.id)}
+              disabled={busy || loading}
               className="h-5 w-5 p-0 flex-shrink-0"
               aria-label={t('taskDashboard.retryFailed')}
             >
-              {retryingId === task.id
+              {retrying?.taskId === task.id
                 ? <CircleNotch size={11} className="animate-spin" />
                 : <ArrowCounterClockwise size={11} />}
             </DsButton>

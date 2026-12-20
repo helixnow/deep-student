@@ -1274,6 +1274,9 @@ export const templatesAgentManifest: AppAgentManifest = {
       const mismatch = rejectMismatchedTarget(action, templateRef(args.templateId));
       if (mismatch) return mismatch;
       if (!surface.openTemplate(args.templateId)) {
+        if (before.editorBusy) {
+          return { handled: false, changed: false, code: 'ACTION_UNAVAILABLE', hint: '当前模板有未保存的修改或正在保存，请先完成编辑再切换模板' };
+        }
         return { handled: false, changed: false, code: 'ENTITY_NOT_FOUND', hint: '目标模板不在当前观察到的清单中' };
       }
       // 编辑视图在本次提交后才挂载对应锚点，等一帧再 flash（ACR 4.0 A3）

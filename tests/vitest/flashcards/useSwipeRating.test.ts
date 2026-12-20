@@ -87,6 +87,39 @@ describe('useSwipeRating', () => {
     },
   );
 
+  it('leaves the next tap available after the browser cancels a scroll gesture', () => {
+    const onRate = vi.fn();
+    const { result } = renderHook(() => useSwipeRating({ enabled: true, resetKey: 'card', onRate }));
+    const tap = { preventDefault: vi.fn(), stopPropagation: vi.fn() } as unknown as React.MouseEvent<HTMLElement>;
+    act(() => {
+      const handlers = result.current.handlers;
+      handlers.onPointerDown(pointerEvent());
+      handlers.onPointerMove(pointerEvent({ clientY: 120 }));
+      handlers.onPointerCancel(pointerEvent({ clientY: 120 }));
+      handlers.onPointerDown(pointerEvent({ pointerId: 2 }));
+      handlers.onPointerUp(pointerEvent({ pointerId: 2 }));
+      handlers.onClickCapture(tap);
+    });
+    expect(onRate).not.toHaveBeenCalled();
+    expect(tap.preventDefault).not.toHaveBeenCalled();
+  });
+
+  it('clears an interrupted drag when reviewing is disabled, then accepts a new pointer', () => {
+    const onRate = vi.fn();
+    const { result, rerender } = renderHook(({ enabled }) =>
+      useSwipeRating({ enabled, resetKey: 'card', onRate }), { initialProps: { enabled: true } });
+    act(() => {
+      result.current.handlers.onPointerDown(pointerEvent({ pointerId: 2 }));
+      result.current.handlers.onPointerMove(pointerEvent({ pointerId: 2, clientX: 120 }));
+    });
+    rerender({ enabled: false });
+    expect(result.current.state.dragging).toBe(false);
+    expect(onRate).not.toHaveBeenCalled();
+    rerender({ enabled: true });
+    swipeRight(result.current.handlers);
+    expect(onRate).toHaveBeenCalledWith(3);
+  });
+
   it('resets flyout when the attempt identity (resetKey) changes', () => {
     const onRate = vi.fn();
     const { result, rerender } = renderHook(

@@ -175,6 +175,7 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   // 3. 发送消息、中断流式等操作能正常工作
   const {
     store: targetStore,
+    adapter,
     isReady: adapterReady,
     error: adapterError,
   } = useConnectedSession(sessionId, { preload: true });
@@ -192,9 +193,11 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
 
   // 切换至未加载会话时保留上一会话画面，避免空白等待（LRU 命中则 targetCanRender 为 true，不走此路径）
   const lastRenderableRef = useRef<{ sessionId: string; store: StoreApi<ChatStore> } | null>(null);
-  if (targetCanRender) {
-    lastRenderableRef.current = { sessionId, store: targetStore };
-  }
+  React.useLayoutEffect(() => {
+    if (targetCanRender && !adapterError) {
+      lastRenderableRef.current = { sessionId, store: targetStore };
+    }
+  }, [sessionId, targetStore, targetCanRender, adapterError]);
 
   const isSwitchingToUnloaded =
     !targetCanRender
@@ -316,25 +319,23 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   // 🆕 Canvas 上下文引用管理 - 白板功能已移除
   // useCanvasContextRef({ store });
 
-  // 🚀 性能优化：不再等待 adapterReady
-  // 只要 store 存在，就可以渲染消息列表和输入框
-  // adapter 未就绪时，只是无法发送消息，但可以查看历史记录
-  if (isActuallyLoading) {
-    return (
-      <div className={cn('flex flex-col h-full chat-loading-shell-defer', className)}>
-        <ChatSkeleton />
-      </div>
-    );
-  }
-
-  // 适配器初始化错误 —— 与错误边界 fallback 共用同一套错误视觉（ErrorFallback）
+  // 首次连接失败时可能还没有任何可展示的会话，错误和重试入口须优先于骨架屏。
   if (adapterError) {
     return (
       <div className={cn('flex flex-col h-full', className)}>
         <ErrorFallback
           title={t('error.loadFailed')}
           error={adapterError}
+          onRetry={adapter.reinitialize}
         />
+      </div>
+    );
+  }
+
+  if (isActuallyLoading) {
+    return (
+      <div className={cn('flex flex-col h-full chat-loading-shell-defer', className)}>
+        <ChatSkeleton />
       </div>
     );
   }
@@ -383,7 +384,7 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   ) : null;
 
   // Pointer blocking alone leaves the previous editor reachable by Tab and Enter.
-  const composerPending = sessionPending || isSwitchingToUnloaded;
+  const composerPending = sessionPending || !adapterReady;
   const renderInputBar = (
     className?: string,
     motionState: 'empty' | 'docked' = 'docked',
@@ -425,6 +426,7 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
     // resetKey：切换会话自动走出错误态并 remount 子树；重试逻辑内建于边界（mountCycle remount）
     <ChatErrorBoundary resetKey={sessionId}>
     <div
+      {...(isSwitchingToUnloaded ? ({ inert: '' } as React.HTMLAttributes<HTMLDivElement>) : {})}
       onPointerDownCapture={() => activatePdfPageRefSession(sessionId)}
       onFocusCapture={() => activatePdfPageRefSession(sessionId)}
       className={cn(

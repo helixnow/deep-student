@@ -337,6 +337,15 @@ function collectDescendantIds(items: TodoItem[], rootId: string): Set<string> {
   return ids;
 }
 
+/** 拖拽只交换参与排序的条目，保留筛选隐藏的任务、已完成项和其他子任务的原位。 */
+function reorderSubset(items: TodoItem[], orderedIds: string[]): TodoItem[] {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const subset = new Set(orderedIds);
+  const queue = [...subset].map((id) => byId.get(id)).filter((item): item is TodoItem => !!item);
+  let cursor = 0;
+  return items.map((item) => (subset.has(item.id) ? queue[cursor++] : item));
+}
+
 function loadPersistedSortBy(): TodoSortBy {
   try {
     const raw = localStorage.getItem(SORT_BY_STORAGE_KEY);
@@ -518,7 +527,11 @@ export const useTodoStore = create<TodoState>((set, get) => {
   // 防止快速双击「添加」/「新建清单」/「保存」在弱网延迟下并发发出重复 IPC 写入。
   const inFlightCreateItems = new Map<string, Promise<TodoItem>>();
   const inFlightCreateLists = new Map<string, Promise<TodoList>>();
-  const inFlightUpdateItems = new Map<string, { sig: string; promise: Promise<void> }>();
+  const inFlightUpdateItems = new Map<string, {
+    sig: string;
+    input: UpdateTodoItemInput;
+    promise: Promise<void>;
+  }>();
 
   const buildCreateItemSignature = (input: CreateTodoItemInput): string =>
     JSON.stringify({
@@ -568,12 +581,11 @@ export const useTodoStore = create<TodoState>((set, get) => {
   let reloadDeferred = false;
   // 记录在途的 updateItem 字段补丁：若并发的显式视图加载（loadItems/loadTodayItems 等）
   // 在写请求落库前读到旧快照，合并在途补丁防止刚保存的描述/属性被旧响应抹掉。
-  const inFlightItemInputs = new Map<string, UpdateTodoItemInput>();
   const applyInFlightPatches = (items: TodoItem[]): TodoItem[] => {
-    if (inFlightItemInputs.size === 0) return items;
+    if (inFlightUpdateItems.size === 0) return items;
     reloadDeferred = true;
     return items.map((item) => {
-      const patch = inFlightItemInputs.get(item.id);
+      const patch = inFlightUpdateItems.get(item.id)?.input;
       return patch ? mergeItemInput(item, patch) : item;
     });
   };
@@ -589,49 +601,50 @@ export const useTodoStore = create<TodoState>((set, get) => {
   };
 
   /**
-   * 定向快照回滚：只把 affectedIds 还原到 prevItems 中的状态
-   * （被乐观移除的按原相对顺序插回，被修改的就地还原），
-   * 其余条目保留并发操作产生的现状，快照后新增的条目追加保留。
+   * 只恢复本次写入影响的条目。已移除的补回原位，其余位置使用当前顺序，
+   * 避免旧快照撤销同时成功的拖拽排序。
    */
-  const restoreItemsSnapshot = (prevItems: TodoItem[], affectedIds: Set<string>): void => {
+  const restoreItemsSnapshot = (
+    snapshot: Pick<TodoState, 'items' | 'itemsRequestVersion'>,
+    affectedIds: Set<string>,
+  ): void => {
     set((s) => {
-      const currentById = new Map(s.items.map((i) => [i.id, i]));
+      // 旧快照只属于发起写入的视图，切换清单、搜索或重新加载后交由新查询决定归属。
+      if (s.itemsRequestVersion !== snapshot.itemsRequestVersion) return s;
+      const originals = new Map(snapshot.items.filter((item) => affectedIds.has(item.id))
+        .map((item) => [item.id, item]));
+      const currentIds = new Set(s.items.map((item) => item.id));
+      const current = s.items.map((item) => originals.get(item.id) ?? item);
       const restored: TodoItem[] = [];
-      for (const item of prevItems) {
-        if (affectedIds.has(item.id)) {
+      let cursor = 0;
+      for (const item of snapshot.items) {
+        if (currentIds.has(item.id)) {
+          restored.push(current[cursor++]);
+        } else if (affectedIds.has(item.id)) {
           restored.push(item);
-        } else {
-          const current = currentById.get(item.id);
-          if (current) restored.push(current);
         }
       }
-      const known = new Set(restored.map((i) => i.id));
-      for (const item of s.items) {
-        if (!known.has(item.id)) restored.push(item);
-      }
-      return { items: restored };
+      return { items: restored.concat(current.slice(cursor)) };
     });
   };
 
   /**
-   * 重排失败的顺序回滚：只把条目顺序还原为 prevItems 的顺序，
-   * 条目对象取当前最新（并发 update/toggle 的乐观或权威状态不被覆盖），
-   * 快照后新增的条目追加保留、快照后被移除的条目不塞回。
+   * 重排失败只还原本次拖拽涉及的顺序，保留并发增删和编辑。
    */
-  const restoreItemsOrder = (prevItems: TodoItem[]): void => {
-    set((s) => {
-      const currentById = new Map(s.items.map((i) => [i.id, i]));
-      const restored: TodoItem[] = [];
-      for (const item of prevItems) {
-        const current = currentById.get(item.id);
-        if (current) restored.push(current);
-      }
-      const known = new Set(restored.map((i) => i.id));
-      for (const item of s.items) {
-        if (!known.has(item.id)) restored.push(item);
-      }
-      return { items: restored };
-    });
+  const restoreItemsOrder = (
+    snapshot: Pick<TodoState, 'items' | 'itemsRequestVersion'>,
+    orderedIds: string[],
+  ): void => {
+    const current = get();
+    if (current.itemsRequestVersion !== snapshot.itemsRequestVersion) return;
+    if (reorderSubset(current.items, orderedIds).some((item, index) => item !== current.items[index])) {
+      // 已有更新的拖拽，旧请求失败不能覆盖新顺序。全部写入收敛后重新校准。
+      reloadDeferred = true;
+      return;
+    }
+    const subset = new Set(orderedIds);
+    const previousOrder = snapshot.items.filter((item) => subset.has(item.id)).map((item) => item.id);
+    set((s) => ({ items: reorderSubset(s.items, previousOrder) }));
   };
 
   // The reorder endpoint needs the exact list membership. Keep the read and
@@ -667,13 +680,9 @@ export const useTodoStore = create<TodoState>((set, get) => {
         ? a.sortOrder - b.sortOrder
         : a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0,
     );
-    const fullIds = fullItems.map((i) => i.id);
-    const present = new Set(fullIds);
-    const queue = orderedIds.filter((id) => present.has(id));
-    if (queue.length === 0) return;
-    const subset = new Set(queue);
-    let cursor = 0;
-    const nextIds = fullIds.map((id) => (subset.has(id) ? queue[cursor++] : id));
+    const subset = new Set(orderedIds);
+    if (!fullItems.some((item) => subset.has(item.id))) return;
+    const nextIds = reorderSubset(fullItems, orderedIds).map((item) => item.id);
     await api.reorderTodoItems(listId, nextIds);
   };
 
@@ -859,7 +868,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
   setActiveList: (listId) => {
     set((s) => ({
       activeListId: listId,
-      hasUserSelectedView: s.lists.length > 0 ? true : s.hasUserSelectedView,
+      hasUserSelectedView: listId !== null || s.hasUserSelectedView,
       selectedItemId: null,
       items: [],
       isLoadingItems: false,
@@ -916,14 +925,16 @@ export const useTodoStore = create<TodoState>((set, get) => {
     const deleted = get().lists.find((l) => l.id === id);
     try {
       await api.deleteTodoList(id);
+      const wasOpen = get().activeListId === id && get().filter.view === 'all' && !get().filter.search.trim();
       set((s) => {
         const lists = s.lists.filter((l) => l.id !== id);
-        const wasActive = s.activeListId === id;
+        // 智能视图和搜索结果跨清单，只移除被级联删除的任务。
+        const items = s.items.filter((item) => item.todoListId !== id);
         return {
           lists,
-          activeListId: wasActive ? null : s.activeListId,
-          items: wasActive ? [] : s.items,
-          selectedItemId: wasActive ? null : s.selectedItemId,
+          activeListId: s.activeListId === id ? null : s.activeListId,
+          items,
+          selectedItemId: items.some((item) => item.id === s.selectedItemId) ? s.selectedItemId : null,
         };
       });
       // 回退选中：优先默认清单，其次第一个
@@ -932,6 +943,8 @@ export const useTodoStore = create<TodoState>((set, get) => {
         const fallback = lists.find((l) => l.isDefault) || lists[0];
         if (fallback) get().setActiveList(fallback.id);
       }
+      // 仅在删除导致自动回退，且用户此后未切换视图或打开任务时，撤销才返回原清单。
+      const fallbackVersion = wasOpen ? get().itemsRequestVersion : null;
       // 级联软删除会改变逾期角标与各类计数
       void get().refreshOverdueCount();
       scheduleCountsRefresh();
@@ -946,11 +959,18 @@ export const useTodoStore = create<TodoState>((set, get) => {
               void (async () => {
                 try {
                   const restored = await api.restoreTodoList(id);
-                  set((s) => ({ lists: [...s.lists, restored] }));
-                  get().setActiveList(restored.id);
+                  set((s) => ({
+                    lists: s.lists.some((l) => l.id === id) ? s.lists : [...s.lists, restored],
+                    trashLists: s.trashLists.filter((l) => l.id !== id),
+                  }));
                   await get().loadLists();
-                  // 级联恢复的条目要立刻可见；reloadCurrentView 内部会刷新逾期角标
-                  await get().reloadCurrentView();
+                  const current = get();
+                  if (current.itemsRequestVersion === fallbackVersion && !current.selectedItemId &&
+                      current.workspaceView === 'todos') {
+                    current.setActiveList(restored.id);
+                  } else {
+                    await silentReloadCurrentView();
+                  }
                   scheduleCountsRefresh();
                   pokeReminderScheduler();
                 } catch (e) {
@@ -1045,7 +1065,8 @@ export const useTodoStore = create<TodoState>((set, get) => {
     const prevItem = get().items.find((i) => i.id === input.id);
     // 合并同条目的在途补丁（如先改 dueDate 再改 dueTime），保证并发部分保存以完整原子载荷提交，
     // 避免后发请求覆盖或回滚尚未落库的先发字段。
-    const existingPatch = inFlightItemInputs.get(input.id);
+    const existingUpdate = inFlightUpdateItems.get(input.id);
+    const existingPatch = existingUpdate?.input;
     const effectiveInput: UpdateTodoItemInput = existingPatch
       ? { ...existingPatch, ...input }
       : { ...input };
@@ -1067,14 +1088,12 @@ export const useTodoStore = create<TodoState>((set, get) => {
       effectiveInput.reminder = mergeItemInput(prevItem, input).reminder ?? '';
     }
     const updateSig = buildUpdateItemSignature(effectiveInput);
-    const existingUpdate = inFlightUpdateItems.get(effectiveInput.id);
     if (existingUpdate && existingUpdate.sig === updateSig) {
       return existingUpdate.promise;
     }
     // 领取本条目的最新写序号：同一条目快速连续保存时，
     // 旧请求的迟到响应（成功或失败）都不得覆盖新请求的乐观状态
     const opSeq = acquireItemOp(effectiveInput.id);
-    inFlightItemInputs.set(effectiveInput.id, { ...effectiveInput });
     if (prevItem) {
       set((s) => ({
         items: s.items.map((i) => (i.id === effectiveInput.id ? mergeItemInput(i, effectiveInput) : i)),
@@ -1086,7 +1105,6 @@ export const useTodoStore = create<TodoState>((set, get) => {
       try {
         const updated = await api.updateTodoItem(effectiveInput);
         if (isLatestItemOp(effectiveInput.id, opSeq)) {
-          inFlightItemInputs.delete(effectiveInput.id);
           set((s) => {
             if (!s.items.some((i) => i.id === updated.id)) return s;
             const { view, showCompleted } = s.filter;
@@ -1113,9 +1131,6 @@ export const useTodoStore = create<TodoState>((set, get) => {
         scheduleCountsRefresh();
         pokeReminderScheduler();
       } catch (e) {
-        if (isLatestItemOp(effectiveInput.id, opSeq)) {
-          inFlightItemInputs.delete(effectiveInput.id);
-        }
         set((s) => ({
           // 旧请求失败但已有更新的写在途时不回滚（新写的乐观状态优先）；
           // item 已被其他并发操作移除时也不强行塞回
@@ -1125,6 +1140,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
           error: notifyError(e),
         }));
       } finally {
+        // 即使 toggle 已接管条目的写序号，保存结束也必须释放自己的字段补丁。
         if (inFlightUpdateItems.get(effectiveInput.id)?.promise === runUpdate) {
           inFlightUpdateItems.delete(effectiveInput.id);
         }
@@ -1132,7 +1148,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
         endWrite();
       }
     })();
-    inFlightUpdateItems.set(effectiveInput.id, { sig: updateSig, promise: runUpdate });
+    inFlightUpdateItems.set(effectiveInput.id, { sig: updateSig, input: effectiveInput, promise: runUpdate });
     return runUpdate;
   },
 
@@ -1252,7 +1268,8 @@ export const useTodoStore = create<TodoState>((set, get) => {
   // 删除待办：乐观移除（含本地可见的子任务级联）+ 撤销 toast（软删除，可恢复）。
   // 不再删除后整表 reload——后台静默校准即可，避免列表二次闪烁
   deleteItem: async (itemId, options) => {
-    const prevItems = get().items;
+    const snapshot = get();
+    const prevItems = snapshot.items;
     const target = prevItems.find((i) => i.id === itemId);
     const removedIds = collectDescendantIds(prevItems, itemId);
     set((s) => ({
@@ -1275,6 +1292,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
               void (async () => {
                 try {
                   await api.restoreTodoItem(itemId);
+                  set((s) => ({ trashItems: s.trashItems.filter((item) => item.id !== itemId) }));
                   await silentReloadCurrentView();
                   scheduleCountsRefresh();
                   pokeReminderScheduler();
@@ -1292,7 +1310,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
     } catch (e) {
       // 定向回滚：只把被乐观移除的条目按原相对顺序插回，
       // 已被并发操作更新/新增的其他条目保持现状
-      restoreItemsSnapshot(prevItems, removedIds);
+      restoreItemsSnapshot(snapshot, removedIds);
       set({ error: notifyError(e) });
       if (options?.undoCreation) throw e;
     } finally {
@@ -1306,23 +1324,17 @@ export const useTodoStore = create<TodoState>((set, get) => {
   // 子任务/隐藏的已完成项，拖拽排序必然被后端拒绝回滚。
   // 现在先拉全量 id 序列，把子集的新顺序嵌回原位置后做精确覆盖提交。
   reorderItems: async (orderedIds) => {
-    const listId = get().activeListId;
+    const snapshot = get();
+    const listId = snapshot.activeListId;
     if (!listId) return;
-    const prevItems = get().items;
-    const orderedSet = new Set(orderedIds);
-    const byId = new Map(prevItems.map((i) => [i.id, i]));
-    const reordered = orderedIds
-      .map((id) => byId.get(id))
-      .filter((i): i is TodoItem => Boolean(i));
-    const rest = prevItems.filter((i) => !orderedSet.has(i.id));
-    set({ items: [...reordered, ...rest] });
+    set({ items: reorderSubset(snapshot.items, orderedIds) });
     beginWrite();
     try {
       await writeList(listId, () => reorderSubsetExact(listId, orderedIds));
     } catch (e) {
       // 只回滚顺序：整表 set(prevItems) 会连带覆盖并发写的乐观状态、
       // 丢掉快照后新建的条目
-      restoreItemsOrder(prevItems);
+      restoreItemsOrder(snapshot, orderedIds);
       set({ error: notifyError(e) });
     } finally {
       endWrite();
@@ -1332,25 +1344,15 @@ export const useTodoStore = create<TodoState>((set, get) => {
   // 子任务拖拽重排：orderedIds 为某父任务直接子任务的新顺序；
   // 其余条目（顶层/其他父的子任务/已完成项）位置不变
   reorderSubtasks: async (parentId, orderedIds) => {
-    const prevItems = get().items;
+    const snapshot = get();
     const parent =
-      prevItems.find((i) => i.id === parentId) ?? (await api.getTodoItem(parentId));
+      snapshot.items.find((i) => i.id === parentId) ?? (await api.getTodoItem(parentId));
     if (!parent) return;
     const listId = parent.todoListId;
 
     // 乐观重排：本地可见的这些子任务按新顺序占据原有位置
-    const orderedSet = new Set(orderedIds);
-    const localQueue = orderedIds.filter((id) => prevItems.some((i) => i.id === id));
-    if (localQueue.length > 0) {
-      const queue = [...localQueue];
-      const byId = new Map(prevItems.map((i) => [i.id, i]));
-      set((s) => ({
-        items: s.items.map((i) => {
-          if (!orderedSet.has(i.id)) return i;
-          const nextId = queue.shift();
-          return nextId ? byId.get(nextId) ?? i : i;
-        }),
-      }));
+    if (get().itemsRequestVersion === snapshot.itemsRequestVersion) {
+      set((s) => ({ items: reorderSubset(s.items, orderedIds) }));
     }
     beginWrite();
     try {
@@ -1359,7 +1361,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
     } catch (e) {
       // 重排只动顺序，回滚也只还原顺序（不回退条目内容，
       // 避免覆盖并发 update/toggle 的乐观状态）
-      restoreItemsOrder(prevItems);
+      restoreItemsOrder(snapshot, orderedIds);
       set({ error: notifyError(e) });
     } finally {
       endWrite();
@@ -1371,10 +1373,9 @@ export const useTodoStore = create<TodoState>((set, get) => {
   // ★ 修复：后端移动的是整棵子树——本地级联同步（此前只动父项，
   // 移出当前清单时可见的子任务会悬挂残留到静默校准）
   moveItemToList: async (itemId, targetListId) => {
-    const prevSelectedItemId = get().selectedItemId;
-    const prevItems = get().items;
-    const target = prevItems.find((i) => i.id === itemId);
     const state = get();
+    const { selectedItemId: prevSelectedItemId, items: prevItems } = state;
+    const target = prevItems.find((i) => i.id === itemId);
     const leavesCurrentView =
       state.filter.view === 'all' &&
       state.activeListId !== null &&
@@ -1406,10 +1407,11 @@ export const useTodoStore = create<TodoState>((set, get) => {
       scheduleCountsRefresh();
     } catch (e) {
       // 定向回滚：只还原被移动的子树（乐观移除则按原相对顺序插回，仍在场则就地还原）
-      if (target) restoreItemsSnapshot(prevItems, movedIds);
+      if (target) restoreItemsSnapshot(state, movedIds);
       set((s) => ({
         selectedItemId:
-          leavesCurrentView && s.selectedItemId === null && prevSelectedItemId !== null &&
+          s.itemsRequestVersion === state.itemsRequestVersion && leavesCurrentView &&
+          s.selectedItemId === null && prevSelectedItemId !== null &&
           movedIds.has(prevSelectedItemId)
             ? prevSelectedItemId
             : s.selectedItemId,
@@ -1832,13 +1834,13 @@ export const useTodoStore = create<TodoState>((set, get) => {
   bulkCompleteItems: async (itemIds) => {
     const ids = sanitizeIds(itemIds);
     if (ids.length === 0) return { items: [], skippedIds: [] };
-    const prevItems = get().items;
+    const snapshot = get();
     const affected = new Set(ids);
     const nowIso = new Date().toISOString();
-    const { view, showCompleted } = get().filter;
+    const { view, showCompleted } = snapshot.filter;
     const keepCompleted = view === 'completed' || showCompleted;
     const today = localToday();
-    const newlyCompletedTodayCount = prevItems.filter(
+    const newlyCompletedTodayCount = snapshot.items.filter(
       (i) =>
         !i.parentId &&
         affected.has(i.id) &&
@@ -1873,9 +1875,9 @@ export const useTodoStore = create<TodoState>((set, get) => {
       pokeReminderScheduler();
       return result;
     } catch (e) {
-      restoreItemsSnapshot(prevItems, affected);
+      restoreItemsSnapshot(snapshot, affected);
       set((s) => ({
-        ...(newlyCompletedTodayCount > 0
+        ...(s.itemsRequestVersion === snapshot.itemsRequestVersion && newlyCompletedTodayCount > 0
           ? { todayCompletedCount: Math.max(0, s.todayCompletedCount - newlyCompletedTodayCount) }
           : {}),
         error: notifyError(e),
@@ -1889,7 +1891,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
   bulkRescheduleItems: async (itemIds, dueDate, dueTime) => {
     const ids = sanitizeIds(itemIds);
     if (ids.length === 0) return { items: [], skippedIds: [] };
-    const prevItems = get().items;
+    const snapshot = get();
     const affected = new Set(ids);
     const clearsDate =
       dueDate === null || dueDate === '' || (dueDate === undefined && dueTime === undefined);
@@ -1924,7 +1926,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
       pokeReminderScheduler();
       return result;
     } catch (e) {
-      restoreItemsSnapshot(prevItems, affected);
+      restoreItemsSnapshot(snapshot, affected);
       set({ error: notifyError(e) });
       return null;
     } finally {
@@ -1940,7 +1942,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
   bulkSetPriorityItems: async (itemIds, priority) => {
     const ids = sanitizeIds(itemIds);
     if (ids.length === 0) return { items: [], skippedIds: [] };
-    const prevItems = get().items;
+    const snapshot = get();
     const affected = new Set(ids);
     set((s) => ({
       items: s.items.map((i) => (affected.has(i.id) ? { ...i, priority } : i)),
@@ -1956,7 +1958,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
       void silentReloadCurrentView();
       return result;
     } catch (e) {
-      restoreItemsSnapshot(prevItems, affected);
+      restoreItemsSnapshot(snapshot, affected);
       set({ error: notifyError(e) });
       return null;
     } finally {
@@ -1967,7 +1969,6 @@ export const useTodoStore = create<TodoState>((set, get) => {
   bulkMoveItems: async (itemIds, targetListId) => {
     const ids = sanitizeIds(itemIds);
     if (ids.length === 0) return { items: [], skippedIds: [] };
-    const prevItems = get().items;
     const state = get();
     const leavesCurrentView =
       state.filter.view === 'all' &&
@@ -1976,7 +1977,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
     // 后端连同子树迁移：本地级联（多个根的子树并集）
     const movedIds = new Set<string>();
     for (const id of ids) {
-      for (const sub of collectDescendantIds(prevItems, id)) movedIds.add(sub);
+      for (const sub of collectDescendantIds(state.items, id)) movedIds.add(sub);
     }
     set((s) => ({
       items: leavesCurrentView
@@ -1999,7 +2000,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
       scheduleCountsRefresh();
       return result;
     } catch (e) {
-      restoreItemsSnapshot(prevItems, movedIds);
+      restoreItemsSnapshot(state, movedIds);
       set({ error: notifyError(e) });
       return null;
     } finally {
@@ -2010,10 +2011,10 @@ export const useTodoStore = create<TodoState>((set, get) => {
   bulkDeleteItems: async (itemIds) => {
     const ids = sanitizeIds(itemIds);
     if (ids.length === 0) return { affectedIds: [], skippedIds: [] };
-    const prevItems = get().items;
+    const snapshot = get();
     const removedIds = new Set<string>();
     for (const id of ids) {
-      for (const sub of collectDescendantIds(prevItems, id)) removedIds.add(sub);
+      for (const sub of collectDescendantIds(snapshot.items, id)) removedIds.add(sub);
     }
     set((s) => ({
       items: s.items.filter((i) => !removedIds.has(i.id)),
@@ -2030,7 +2031,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
       pokeReminderScheduler();
       return result;
     } catch (e) {
-      restoreItemsSnapshot(prevItems, removedIds);
+      restoreItemsSnapshot(snapshot, removedIds);
       set({ error: notifyError(e) });
       return null;
     } finally {
@@ -2229,11 +2230,12 @@ export const useTodoStore = create<TodoState>((set, get) => {
     }
     const run = (async () => {
     try {
-      const hadPriorUserSelection = Boolean(get().hasUserSelectedView && get().lists.length > 0);
       // 传入本地化标题，避免新库默认建出英文 "Inbox"
       await api.ensureInbox(i18n.t('todo:views.inbox'));
       await get().loadLists();
       const lists = get().lists;
+      // 初始化期间工作台启动参数或侧栏点击都可能已选定视图，以最新选择为准。
+      const hadPriorUserSelection = Boolean(get().hasUserSelectedView);
       const focus = pendingFocus && Date.now() - pendingFocus.at <= FOCUS_SURVIVES_INIT_MS
         ? pendingFocus.itemId
         : null;

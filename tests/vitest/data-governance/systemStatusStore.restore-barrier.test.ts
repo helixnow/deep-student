@@ -37,4 +37,20 @@ describe('restore maintenance barrier', () => {
       maintenanceRequiresRestart: false,
     });
   });
+
+  it('keeps the restore barrier when another sync starts late and runs its cleanup', () => {
+    const store = useSystemStatusStore.getState();
+    store.requireMaintenanceRestart('restore staged');
+    const generation = useSystemStatusStore.getState().maintenanceGeneration;
+
+    store.enterMaintenanceMode('syncing');
+    store.exitMaintenanceMode();
+
+    expect(useSystemStatusStore.getState()).toMatchObject({
+      maintenanceMode: true,
+      maintenanceReason: 'restore staged',
+      maintenanceRequiresRestart: true,
+      maintenanceGeneration: generation,
+    });
+  });
 });

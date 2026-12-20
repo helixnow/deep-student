@@ -8,9 +8,10 @@ import * as api from '../../api/mindmapApi';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import type { MindMapConflictSnapshot } from '../mindmapStoreTypes';
-import { normalizeStyleId } from '../mindmapStoreHelpers';
+import { areMindMapDocumentsEquivalent, normalizeStyleId } from '../mindmapStoreHelpers';
 import {
   readConflictSnapshot,
+  readDraft,
   removeConflictSnapshot,
   removeDraftFromStorage,
   writeConflictSnapshot,
@@ -54,6 +55,20 @@ export const createPersistenceSlice: MindMapSliceCreator<
     debounceSave,
   } = rt;
 
+  // 仅清理本次处理的版本。另存副本可能晚于另一窗口的新冲突或本窗口的新草稿完成。
+  const clearResolvedConflict = (snap: MindMapConflictSnapshot, clearMatchingDraft = false) => {
+    const current = readConflictSnapshot(snap.mindmapId);
+    if (current && !areMindMapDocumentsEquivalent(current.document, snap.document)) return;
+    removeConflictSnapshot(snap.mindmapId);
+    if (clearMatchingDraft && !get().isDirty && get().mindmapId === snap.mindmapId) {
+      const draft = readDraft(snap.mindmapId);
+      if (draft && areMindMapDocumentsEquivalent(draft.document, snap.document)) {
+        removeDraftFromStorage(snap.mindmapId);
+        lastDraftVersionByMindmap.delete(snap.mindmapId);
+      }
+    }
+  };
+
   return {
     // 保存（防竞态 + 冲突检测 + 自动重试）
     save: async (options) => {
@@ -71,6 +86,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
       const savingMindmapId = mindmapId;
       const savingVersion = _documentVersion;
       const savingGeneration = rt.documentGeneration;
+      const savingLoadSeq = get()._loadSeq;
       const expectedUpdatedAt = metadata?.updatedAt;
 
       if (rt.saveDebounceTimer) {
@@ -135,11 +151,14 @@ export const createPersistenceSlice: MindMapSliceCreator<
         if (rt.documentGeneration !== savingGeneration || get().mindmapId !== savingMindmapId) return true;
         if (rt.editedRootText === cleanDocument.root.text) rt.editedRootText = undefined;
 
-        removeConflictSnapshot(savingMindmapId);
+        // 只在本次实际写入了暂存版本时清理它。重载后再编辑产生的保存与旧冲突无关。
+        const conflict = get().conflictSnapshot;
+        const savedConflict = conflict && areMindMapDocumentsEquivalent(conflict.document, cleanDocument);
+        if (savedConflict) clearResolvedConflict(conflict);
         set((state) => {
           state.isSaving = false;
           state.lastSavedAt = Date.now();
-          state.conflictSnapshot = null; // 保存成功后清除暂存的冲突快照
+          if (savedConflict) state.conflictSnapshot = null;
           if (state.mindmapId === savingMindmapId) {
             state.metadata = updated;
           }
@@ -196,49 +215,56 @@ export const createPersistenceSlice: MindMapSliceCreator<
         // 再重载服务端版本并提供「另存为冲突副本 / 恢复覆盖 / 放弃」完整闭环
         if (errorMessage.includes('MINDMAP_UPDATE_CONFLICT')) {
           rt.saveRetryCount = 0;
-          const localSnapshot: MindMapConflictSnapshot | null = savingMindmapId
-            ? {
-                mindmapId: savingMindmapId,
-                document: stripTransientAutoFolds(get().document),
-                currentView: get().currentView,
-                focusedNodeId: get().focusedNodeId,
-                layoutId: get().layoutId,
-                layoutDirection: get().layoutDirection,
-                styleId: get().styleId,
-                edgeType: get().edgeType,
-                spacingTier: get().spacingTier,
-                taperedEdges: get().taperedEdges,
-              }
-            : null;
-          if (localSnapshot) {
-            writeConflictSnapshot(localSnapshot);
+          const state = get();
+          const localDocument = stripTransientAutoFolds(state.document);
+          if (state._loadSeq !== savingLoadSeq || state._documentVersion !== savingVersion ||
+              state.editingNodeId || state.editingNoteNodeId ||
+              (state.conflictSnapshot && !areMindMapDocumentsEquivalent(state.conflictSnapshot.document, localDocument))) {
+            persistDraftNow(true);
+            if (state._loadSeq === savingLoadSeq) {
+              if (state.editingNodeId || state.editingNoteNodeId) rt.pendingSaveRequested = true;
+              else if (state._documentVersion !== savingVersion) debounceSave();
+            }
+            showGlobalNotification('warning', i18next.t('store.externalUpdatedDirty', { ns: 'mindmap' }));
+            return false;
           }
-          // 自动重新加载服务端最新版本（仅在 loadMindMap 成功后才清理旧草稿槽）
-          if (get().mindmapId === savingMindmapId) {
-            const reloadSeq = get()._loadSeq + 1;
-            try {
-              await get().loadMindMap(savingMindmapId);
-              if (get()._loadSeq !== reloadSeq || get().mindmapId !== savingMindmapId) return false;
+          const localSnapshot: MindMapConflictSnapshot = {
+            mindmapId: savingMindmapId,
+            document: localDocument,
+            currentView: state.currentView,
+            focusedNodeId: (rt.searchOrigin() ?? state).focusedNodeId,
+            layoutId: state.layoutId,
+            layoutDirection: state.layoutDirection,
+            styleId: state.styleId,
+            edgeType: state.edgeType,
+            spacingTier: state.spacingTier,
+            taperedEdges: state.taperedEdges,
+          };
+          writeConflictSnapshot(localSnapshot);
+          const reloadSeq = state._loadSeq + 1;
+          try {
+            await state.loadMindMap(savingMindmapId, { conflictReloadVersion: savingVersion });
+            if (get()._loadSeq !== reloadSeq || get().mindmapId !== savingMindmapId) return false;
+            if (rt.documentGeneration === savingGeneration) {
+              if (!get().isDirty) {
+                clearResolvedConflict(localSnapshot);
+                return false;
+              }
+              // 等待刷新时用户继续编辑。先保全最新草稿，避免旧快照在重开时盖过它。
+              if (persistDraftNow(true)) clearResolvedConflict(localSnapshot);
+              if (get().editingNodeId || get().editingNoteNodeId) rt.pendingSaveRequested = true;
+              showGlobalNotification('warning', i18next.t('store.externalUpdatedDirty', { ns: 'mindmap' }));
+              return false;
+            }
+            if (!get().isDirty) {
               removeDraftFromStorage(savingMindmapId);
               lastDraftVersionByMindmap.delete(savingMindmapId);
-              if (localSnapshot && get().mindmapId === savingMindmapId) {
-                set((state) => {
-                  state.conflictSnapshot = localSnapshot;
-                });
-                showGlobalNotification('warning', i18next.t('store.conflictSnapshotKept', { ns: 'mindmap' }));
-              } else {
-                showGlobalNotification('success', i18next.t('store.conflictResolved', { ns: 'mindmap' }));
-              }
-            } catch (reloadError) {
-              if (get()._loadSeq !== reloadSeq) return false;
-              if (localSnapshot && get().mindmapId === savingMindmapId) {
-                set((state) => {
-                  state.conflictSnapshot = localSnapshot;
-                });
-              }
-              console.error('[MindMapStore] conflict auto-reload failed:', reloadError);
-              showGlobalNotification('error', i18next.t('store.conflictReloadFailed', { ns: 'mindmap' }));
             }
+          } catch (reloadError) {
+            if (get()._loadSeq !== reloadSeq) return false;
+            set({ conflictSnapshot: localSnapshot });
+            console.error('[MindMapStore] conflict auto-reload failed:', reloadError);
+            showGlobalNotification('error', i18next.t('store.conflictReloadFailed', { ns: 'mindmap' }));
           }
           return false;
         }
@@ -323,8 +349,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
       const nextState = get();
       if (nextState.mindmapId) {
         // 先同步落盘草稿再清冲突槽，保证任意时刻至少有一份持久化拷贝存活
-        persistDraftNow(true);
-        removeConflictSnapshot(snap.mindmapId);
+        if (persistDraftNow(true)) clearResolvedConflict(snap);
+        else set({ conflictSnapshot: snap });
       }
       // 以重载后的最新基线保存，使"我的修改"覆盖服务端
       debounceSave();
@@ -399,12 +425,10 @@ export const createPersistenceSlice: MindMapSliceCreator<
         defaultView: snap.currentView || 'mindmap',
       });
 
-      removeConflictSnapshot(snap.mindmapId);
-      if (get().mindmapId === snap.mindmapId && !get().isDirty) {
-        removeDraftFromStorage(snap.mindmapId);
-        lastDraftVersionByMindmap.delete(snap.mindmapId);
-      }
-      if (get().conflictSnapshot?.mindmapId === snap.mindmapId) {
+      const activeSnapshot = get().conflictSnapshot;
+      if (activeSnapshot?.mindmapId === snap.mindmapId && activeSnapshot !== snap) return created.id;
+      clearResolvedConflict(snap, true);
+      if (activeSnapshot === snap) {
         set((state) => {
           state.conflictSnapshot = null;
         });
@@ -414,13 +438,12 @@ export const createPersistenceSlice: MindMapSliceCreator<
 
     // 放弃暂存快照，采用已重载的服务端版本
     dismissConflictSnapshot: () => {
-      const targetId = get().conflictSnapshot?.mindmapId ?? get().mindmapId;
+      const currentId = get().mindmapId;
+      const snap = get().conflictSnapshot ?? (currentId ? readConflictSnapshot(currentId) : null);
       set((state) => {
         state.conflictSnapshot = null;
       });
-      if (targetId) {
-        removeConflictSnapshot(targetId);
-      }
+      if (snap) clearResolvedConflict(snap, true);
     },
 
     markDirty: () => {

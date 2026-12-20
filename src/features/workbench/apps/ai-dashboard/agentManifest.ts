@@ -17,11 +17,11 @@ import {
   stableRevision,
 } from '../agentManifestUtils';
 import {
-  getActiveAnkiTaskCount,
+  getAnkiTaskSnapshot,
   refreshAnkiTaskCount,
 } from '../system/ankiTaskSource';
 import {
-  getFlashcardsDueCount,
+  getFlashcardsDueSnapshot,
   refreshFlashcardsDueCount,
 } from '../system/flashcardsDueSource';
 import {
@@ -60,14 +60,25 @@ function computeTodoMetrics(): { pendingTodos: number; overdueTodos: number } {
 
 function observeMetrics() {
   const { pendingTodos, overdueTodos } = computeTodoMetrics();
+  const today = getTodayLearningSnapshot();
+  const agenda = getTodoAgendaSnapshot();
+  const dueFlashcards = getFlashcardsDueSnapshot();
+  const activeAnkiTasks = getAnkiTaskSnapshot();
+  const unavailableSources = [
+    ...(dueFlashcards == null ? ['cards'] : []),
+    ...(activeAnkiTasks == null ? ['ankiTasks'] : []),
+    ...(today.failed ?? []).filter((source) => source !== 'cards'),
+    ...(agenda.error != null ? ['todos'] : []),
+  ];
   return {
-    dueFlashcards: getFlashcardsDueCount(),
+    dueFlashcards: dueFlashcards ?? null,
     pendingTodos,
     overdueTodos,
-    activeAnkiTasks: getActiveAnkiTaskCount(),
-    dueMistakes: getTodayLearningSnapshot().mistakes,
-    dueNotes: getTodayLearningSnapshot().notes,
-    agendaLoading: getTodoAgendaSnapshot().isLoading,
+    activeAnkiTasks: activeAnkiTasks ?? null,
+    dueMistakes: today.mistakes,
+    dueNotes: today.notes,
+    agendaLoading: agenda.isLoading,
+    unavailableSources,
   };
 }
 
@@ -166,7 +177,7 @@ export const aiDashboardAgentManifest: AppAgentManifest = {
     const metrics = observeMetrics();
     const ref = dashboardRef();
     const availableActions = ['refreshBriefing', 'startReview', 'openQbank'];
-    if (metrics.activeAnkiTasks > 0) availableActions.push('openTaskDashboard');
+    if ((metrics.activeAnkiTasks ?? 0) > 0) availableActions.push('openTaskDashboard');
 
     return {
       revision: stableRevision(metrics),
@@ -208,11 +219,21 @@ export const aiDashboardAgentManifest: AppAgentManifest = {
           refreshAnkiTaskCount(),
           refreshTodayLearning(),
         ]);
+        const details = observeMetrics();
+        if (details.unavailableSources.length) {
+          return {
+            handled: false,
+            acknowledged: false,
+            code: 'REFRESH_FAILED',
+            hint: '部分学习简报数据未能刷新，请重试',
+            details,
+          };
+        }
         return {
           handled: true,
           changed: true,
           acknowledged: true,
-          details: observeMetrics(),
+          details,
         };
       }
       case 'launchAction': {

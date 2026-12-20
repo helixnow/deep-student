@@ -819,6 +819,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const [migrationStatus, setMigrationStatus] = useState<MigrationStatusResponse | null>(null);
   const [healthCheck, setHealthCheck] = useState<HealthCheckResponse | null>(null);
   const [backups, setBackups] = useState<BackupInfoResponse[]>([]);
+  const backupListGeneration = useRef(0);
+  const resumableListGeneration = useRef(0);
   const [hasLoadedBackups, setHasLoadedBackups] = useState(false);
   const hasLoadedBackupsRef = useRef(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null);
@@ -863,10 +865,40 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const [isBackupRunning, setIsBackupRunning] = useState(false);
   const currentJobOperationRef = useRef<BackupJobOperation | null>(null);
   const [currentJobOperation, setCurrentJobOperation] = useState<BackupJobOperation | null>(null);
+  const pendingPreflight = useRef<symbol | null>(null);
 
   const setJobOperation = useCallback((op: BackupJobOperation | null) => {
+    if (op) pendingPreflight.current = null;
     currentJobOperationRef.current = op;
     setCurrentJobOperation(op);
+  }, []);
+
+  // File pickers and disk checks precede the host job. Reserve the controls
+  // now, but never start a job from an obsolete picker or a closed dashboard.
+  const runBackupPreflight = useCallback(async <T,>(prepare: () => Promise<T>) => {
+    if (pendingPreflight.current || currentJobOperationRef.current) return null;
+    const token = Symbol();
+    pendingPreflight.current = token;
+    setBackupProgress(null);
+    setIsBackupRunning(true);
+    try {
+      const result = await prepare();
+      return pendingPreflight.current === token ? result : null;
+    } catch (error) {
+      if (pendingPreflight.current !== token) return null;
+      throw error;
+    } finally {
+      if (pendingPreflight.current === token) {
+        pendingPreflight.current = null;
+        setIsBackupRunning(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => () => {
+    pendingPreflight.current = null;
+    backupListGeneration.current++;
+    resumableListGeneration.current++;
   }, []);
 
   // 可恢复任务状态
@@ -999,13 +1031,16 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
   // 加载备份列表
   const loadBackups = useCallback(async () => {
+    const request = ++backupListGeneration.current;
     startTabLoading('backup');
     try {
       const list = await DataGovernanceApi.getBackupList();
+      if (request !== backupListGeneration.current) return;
       setBackups(list);
       hasLoadedBackupsRef.current = true;
       setHasLoadedBackups(true);
     } catch (error: unknown) {
+      if (request !== backupListGeneration.current) return;
       console.error('加载备份列表失败:', error);
       showGlobalNotification('error', getErrorMessage(error));
     } finally {
@@ -1015,10 +1050,13 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
   // 加载可恢复任务列表
   const loadResumableJobs = useCallback(async () => {
+    const request = ++resumableListGeneration.current;
     try {
       const jobs = await DataGovernanceApi.listResumableJobs();
+      if (request !== resumableListGeneration.current) return;
       setResumableJobs(jobs);
     } catch (error: unknown) {
+      if (request !== resumableListGeneration.current) return;
       console.error('加载可恢复任务失败:', error);
       showGlobalNotification(
         'warning',
@@ -1527,11 +1565,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     }
 
     try {
-      const savePath = isNativeMobile ? '' : await save({
+      const savePath = isNativeMobile ? '' : await runBackupPreflight(() => save({
         title: t('data:governance.save_zip'),
         defaultPath: `backup-${formatLocalDateYmd()}.zip`,
         filters: [{ name: 'ZIP', extensions: ['zip'] }],
-      });
+      }));
 
       if (savePath === null) {
         return;
@@ -1584,7 +1622,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setJobOperation(null);
       stopTabLoading('backup');
     }
-  }, [setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, t, i18n?.language, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
+  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, t, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
 
   // 取消备份
   const cancelBackup = useCallback(async () => {
@@ -1626,11 +1664,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
     try {
       // 让用户选择保存路径（独立移动壳跳过桌面保存对话框，手机 WebUI 仍走浏览器保存导出）
-      const savePath = isNativeMobile ? '' : await save({
+      const savePath = isNativeMobile ? '' : await runBackupPreflight(() => save({
         title: t('data:governance.save_zip'),
         defaultPath: `backup-${formatLocalDateYmd()}.zip`,
         filters: [{ name: 'ZIP', extensions: ['zip'] }],
-      });
+      }));
       
       if (savePath === null) {
         return;
@@ -1676,7 +1714,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setJobOperation(null);
       stopTabLoading('backup');
     }
-  }, [setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, t, i18n?.language, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
+  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, t, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
 
   // 从 ZIP 导入（异步）；WebUI/显式路径优先直接提交，否则走系统文件选择器；password 为加密备份密码
   const importZip = useCallback(async (password?: string, explicitPath?: string): Promise<BackupJobOutcome> => {
@@ -1692,11 +1730,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       let selected: string | string[] | null = trimmedExplicit || null;
       if (!selected) {
         // 让用户选择 ZIP 文件（独立移动壳使用 'mobile-picker:'，手机 WebUI 走浏览器文件选择与上传暂存）
-        selected = isNativeMobile ? 'mobile-picker:' : await open({
+        selected = isNativeMobile ? 'mobile-picker:' : await runBackupPreflight(() => open({
           title: t('data:governance.select_zip'),
           multiple: false,
           filters: [{ name: 'ZIP', extensions: ['zip'] }],
-        });
+        }));
       }
 
       // 完整的空值检查
@@ -1755,7 +1793,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       stopTabLoading('backup');
       return { success: false, error: msg };
     }
-  }, [setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, waitForBackupJobOutcome, t, i18n?.language, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
+  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, waitForBackupJobOutcome, t, i18n?.language, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
 
   // 删除备份
   const deleteBackup = useCallback(async (backupId: string) => {
@@ -1813,7 +1851,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     // Task 1: 恢复前磁盘空间检查
     startTabLoading('backup');
     try {
-      const spaceCheck = await DataGovernanceApi.checkDiskSpaceForRestore(backupId);
+      const spaceCheck = await runBackupPreflight(() => DataGovernanceApi.checkDiskSpaceForRestore(backupId));
+      if (!spaceCheck) {
+        stopTabLoading('backup');
+        return;
+      }
       if (!spaceCheck.has_enough_space) {
         const availableGB = (spaceCheck.available_bytes / 1024 / 1024 / 1024).toFixed(2);
         const requiredGB = (spaceCheck.required_bytes / 1024 / 1024 / 1024).toFixed(2);
@@ -1859,7 +1901,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setJobOperation(null);
       stopTabLoading('backup');
     }
-  }, [backups, verificationStatusMap, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, t, isBackupRunning, startTabLoading, stopTabLoading]);
+  }, [backups, verificationStatusMap, runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, t, isBackupRunning, startTabLoading, stopTabLoading]);
 
   // 执行云端同步（带进度事件）
   const runCloudSync = useCallback(async (
@@ -1897,6 +1939,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       );
     };
     let succeeded = false;
+    let syncMaintenanceGeneration: number | null = null;
 
     try {
       const cloudConfig = await loadCloudSyncConfig();
@@ -1936,7 +1979,12 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         }
       }
 
+      if (useSystemStatusStore.getState().maintenanceMode) {
+        showGlobalNotification('warning', t('common:maintenance.banner_description'));
+        return false;
+      }
       enterMaintenanceMode(t('data:governance.maintenance_sync'));
+      syncMaintenanceGeneration = useSystemStatusStore.getState().maintenanceGeneration;
 
       // 进度由应用级监听写入全局 store（不绑定本组件实例）；成功与否以命令
       // 返回结果为准
@@ -2025,7 +2073,9 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setIsSyncRunning(false);
       syncInFlightRef.current = false;
       useGlobalSyncStore.getState().endSync(finalProgress);
-      exitMaintenanceMode();
+      if (syncMaintenanceGeneration === useSystemStatusStore.getState().maintenanceGeneration) {
+        exitMaintenanceMode();
+      }
     }
   }, [
     isSyncRunning,

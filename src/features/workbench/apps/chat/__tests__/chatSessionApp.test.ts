@@ -52,7 +52,7 @@ vi.mock('@/features/chat/navigation/pendingChatNavigation', () => ({
 
 import { appRegistry } from '../../../core/appRegistry';
 import { useWindowStore, resetWindowStoreForTests } from '../../../core/windowStore';
-import { workbenchBus } from '../../../core/workbenchBus';
+import { markWindowActivationPending, markWindowActivationReady, workbenchBus } from '../../../core/workbenchBus';
 import {
   chatSessionAppDefinition,
   handleChatSessionActivation,
@@ -69,6 +69,8 @@ describe('workbench chat-session app', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
+    document.body.innerHTML = '';
     workbenchBus.setEnabled(false);
     resetWindowStoreForTests();
   });
@@ -144,5 +146,123 @@ describe('workbench chat-session app', () => {
         payload: { content: 'x' },
       }),
     ).resolves.toMatchObject({ handled: false, code: 'SESSION_ID_REQUIRED' });
+  });
+
+  it('rejects a conflicting payload instead of overwriting another session draft', async () => {
+    openChatSessionInNewWindow('bound');
+    const bound = makeFakeStore('bound');
+    const other = makeFakeStore('other');
+
+    const { result } = await workbenchBus.activateDetailed({
+      typeId: CHAT_SESSION_APP_TYPE_ID,
+      instanceKey: 'bound',
+      action: 'setInput',
+      payload: { sessionId: 'other', content: 'wrong target' },
+    });
+    expect(result).toMatchObject({ handled: false, code: 'INVALID_ARGS' });
+    expect(bound.getState().setInputValue).not.toHaveBeenCalled();
+    expect(other.getState().setInputValue).not.toHaveBeenCalled();
+  });
+
+  it('rejects a fallback launch bound to a different session', async () => {
+    const requested = makeFakeStore('requested');
+    const { result } = await workbenchBus.activateDetailed({
+      typeId: CHAT_SESSION_APP_TYPE_ID,
+      instanceKey: 'requested',
+      action: 'setInput',
+      payload: 'wrong fallback',
+      fallbackLaunch: { typeId: CHAT_SESSION_APP_TYPE_ID, instanceKey: 'other', reason: 'api' },
+    });
+    expect(result).toMatchObject({ handled: false, code: 'INVALID_ARGS' });
+    expect(requested.getState().setInputValue).not.toHaveBeenCalled();
+  });
+
+  it('drops a pending draft when the original window closes and the session reopens', async () => {
+    vi.useFakeTimers();
+    const windowId = openChatSessionInNewWindow('cold')!;
+    const pending = handleChatSessionActivation({
+      windowId, instanceKey: 'cold', action: 'setInput', payload: 'stale',
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    useWindowStore.getState().closeWindow(windowId);
+    const reopened = openChatSessionInNewWindow('cold')!;
+    const store = makeFakeStore('cold');
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toMatchObject({ handled: false });
+    expect(store.getState().setInputValue).not.toHaveBeenCalled();
+    await expect(handleChatSessionActivation({
+      windowId: reopened, instanceKey: 'cold', action: 'setInput',
+      payload: { sessionId: 'cold', content: 'fresh' },
+    })).resolves.toMatchObject({ handled: true });
+    expect(store.getState().setInputValue).toHaveBeenCalledWith('fresh');
+  });
+
+  it('does not route a queued command to the reopened window after a late ready signal', async () => {
+    const windowId = openChatSessionInNewWindow('queued')!;
+    markWindowActivationPending(windowId);
+    const pending = workbenchBus.activateDetailed({
+      typeId: CHAT_SESSION_APP_TYPE_ID, instanceKey: 'queued', action: 'setInput', payload: 'stale',
+    });
+    markWindowActivationReady(windowId);
+    useWindowStore.getState().closeWindow(windowId);
+    openChatSessionInNewWindow('queued');
+    const store = makeFakeStore('queued');
+    const { result } = await pending;
+    expect(result).toMatchObject({ handled: false, code: 'WINDOW_NOT_FOUND' });
+    expect(store.getState().setInputValue).not.toHaveBeenCalled();
+  });
+
+  it('waits for its own composer even if the main window already displays that session', async () => {
+    vi.useFakeTimers();
+    const windowId = openChatSessionInNewWindow('shared')!;
+    makeFakeStore('shared');
+    document.body.innerHTML = `
+      <div data-wb-window-id="main"><div data-wb-chat-session="shared">
+        <textarea data-testid="input-bar-v2-textarea"></textarea>
+      </div></div>
+      <div data-wb-window-id="${windowId}"><div data-wb-chat-session="shared"></div></div>`;
+    const main = document.querySelector('textarea')!;
+    const pending = handleChatSessionActivation({
+      windowId, instanceKey: 'shared', action: 'setInput', payload: { content: 'draft', focus: true },
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(main).not.toHaveFocus();
+    const input = main.cloneNode() as HTMLTextAreaElement;
+    document.querySelector(`[data-wb-window-id="${windowId}"] [data-wb-chat-session]`)!.append(input);
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toMatchObject({ handled: true });
+    expect(input).toHaveFocus();
+  });
+
+  it('does not let a cold-start retry overwrite a newer draft for the same session', async () => {
+    vi.useFakeTimers();
+    const windowId = openChatSessionInNewWindow('cold')!;
+    const ctx = { windowId, instanceKey: 'cold', action: 'setInput' };
+    const first = handleChatSessionActivation({ ...ctx, payload: 'old' });
+    await vi.advanceTimersByTimeAsync(50);
+    const store = makeFakeStore('cold');
+    await expect(handleChatSessionActivation({ ...ctx, payload: 'new' })).resolves.toMatchObject({
+      handled: true,
+    });
+    await vi.runAllTimersAsync();
+    await expect(first).resolves.toMatchObject({ handled: false });
+    expect(store.getState().setInputValue).toHaveBeenCalledTimes(1);
+    expect(store.getState().setInputValue).toHaveBeenCalledWith('new');
+  });
+
+  it('does not take focus back from a newly selected window when a composer mounts late', async () => {
+    vi.useFakeTimers();
+    const windowId = openChatSessionInNewWindow('cold')!;
+    makeFakeStore('cold');
+    const first = handleChatSessionActivation({ windowId, instanceKey: 'cold', action: 'focusInput' });
+    await vi.advanceTimersByTimeAsync(50);
+    openChatSessionInNewWindow('other');
+    document.body.innerHTML = `
+      <div data-wb-window-id="${windowId}"><div data-wb-chat-session="cold">
+        <textarea data-testid="input-bar-v2-textarea"></textarea>
+      </div></div>`;
+    await vi.runAllTimersAsync();
+    await expect(first).resolves.toMatchObject({ handled: false });
+    expect(document.querySelector('textarea')).not.toHaveFocus();
   });
 });

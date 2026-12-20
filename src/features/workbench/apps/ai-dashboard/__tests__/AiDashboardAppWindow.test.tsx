@@ -41,6 +41,7 @@ vi.mock('react-i18next', () => ({
 
 const {
   getUsageSummaryMock,
+  refreshHeatmapMock,
   getTodoStatsOverviewMock,
   invokeMock,
   launchMock,
@@ -54,8 +55,9 @@ const {
   const d = String(now.getDate()).padStart(2, '0');
   return {
     getUsageSummaryMock: vi.fn(),
+    refreshHeatmapMock: vi.fn(async () => {}),
     getTodoStatsOverviewMock: vi.fn(),
-    invokeMock: vi.fn(async () => null),
+    invokeMock: vi.fn(),
     launchMock: vi.fn(),
     setPendingSettingsRouteMock: vi.fn(),
     todayStr: `${y}-${m}-${d}`,
@@ -109,7 +111,7 @@ vi.mock('@/hooks/useLearningHeatmap', () => ({
     totalStudySeconds: 2700,
     studyDays: 1,
     maxStudySeconds: 2700,
-    refresh: vi.fn(),
+    refresh: refreshHeatmapMock,
   }),
 }));
 
@@ -134,19 +136,28 @@ vi.mock('../../../core/workbenchBus', () => ({
   },
 }));
 
+const counters = { cards: 3 as number | null | undefined, tasks: 0 as number | null };
+const retryCards = vi.fn();
+const retryTasks = vi.fn();
 vi.mock('../../system/flashcardsDueSource', () => ({
   getFlashcardsDueCount: () => 3,
+  getFlashcardsDueSnapshot: () => counters.cards,
+  refreshFlashcardsDueCount: () => retryCards(),
   subscribeFlashcardsDueCount: () => () => {},
 }));
 
-const agendaSnapshot = { isLoading: false, items: [] };
+let agendaSnapshot = { updatedAt: 1, isLoading: false, items: [] as { id: string; dueDate?: string }[], error: null as string | null };
+const refreshAgenda = vi.fn();
 vi.mock('../../system/todoAgendaSource', () => ({
   getTodoAgendaSnapshot: () => agendaSnapshot,
   subscribeTodoAgenda: () => () => {},
+  refreshTodoAgenda: () => refreshAgenda(),
 }));
 
 vi.mock('../../system/ankiTaskSource', () => ({
   getActiveAnkiTaskCount: () => 0,
+  getAnkiTaskSnapshot: () => counters.tasks,
+  refreshAnkiTaskCount: () => retryTasks(),
   subscribeAnkiTaskCount: () => () => {},
 }));
 
@@ -158,9 +169,24 @@ vi.mock('@/features/learning-today/todayLearningStore', () => ({
 
 import AiDashboardAppWindow from '../AiDashboardAppWindow';
 
+const dashboardProps = {
+  windowId: 'dashboard',
+  instanceKey: '',
+  launchPayload: undefined,
+  isActive: true,
+  isVisible: true,
+  requestClose: vi.fn(),
+  onTitleChange: vi.fn(),
+};
+
 describe('AiDashboardAppWindow insights and navigation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    counters.cards = 3;
+    counters.tasks = 0;
+    agendaSnapshot = { updatedAt: 1, isLoading: false, items: [], error: null };
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'pomodoro_stats_overview' ? { daily: [] } : { dailyReviews: [] });
     heatmapDataRef.current = null;
     getUsageSummaryMock.mockResolvedValue({
       startDate: todayStr,
@@ -295,6 +321,132 @@ describe('AiDashboardAppWindow insights and navigation', () => {
       expect(insights).toHaveTextContent('80%');
       expect(insights).toHaveTextContent('3.0k');
     });
+  });
+
+  it('does not show the previous range while usage is slow, or block ready todo results', async () => {
+    const insights = render(<AiDashboardAppWindow {...dashboardProps} />).getByTestId('wb-ai-dashboard-insights');
+    await waitFor(() => expect(insights).toHaveTextContent('1.1k'));
+    let resolveToday!: (value: unknown) => void;
+    getUsageSummaryMock.mockReturnValueOnce(new Promise((resolve) => { resolveToday = resolve; }));
+    fireEvent.click(screen.getByRole('radio', { name: '今日' }));
+    expect(insights).not.toHaveTextContent('1.1k');
+    expect(insights).not.toHaveTextContent('已复用');
+    expect(insights).not.toHaveTextContent('50%');
+    await waitFor(() => expect(insights).toHaveTextContent('33%'));
+    expect(insights).toHaveTextContent('加载中');
+
+    getUsageSummaryMock.mockResolvedValueOnce({ totalTokens: 3000, totalRequests: 30, totalPromptTokens: 0 });
+    fireEvent.click(screen.getByRole('radio', { name: '30 天' }));
+    await waitFor(() => expect(insights).toHaveTextContent('3.0k'));
+    await act(async () => resolveToday({ totalTokens: 9000, totalRequests: 90, totalPromptTokens: 0 }));
+    expect(insights).toHaveTextContent('3.0k');
+    expect(insights).not.toHaveTextContent('9.0k');
+  });
+
+  it('distinguishes failed requests from zero usage and retries only failed sources', async () => {
+    getUsageSummaryMock.mockRejectedValueOnce(new Error('usage unavailable'));
+    const insights = render(<AiDashboardAppWindow {...dashboardProps} />).getByTestId('wb-ai-dashboard-insights');
+    await waitFor(() => expect(insights).toHaveTextContent('50%'));
+    expect(insights).not.toHaveTextContent('0 次请求');
+    expect(insights).not.toHaveTextContent('暂无输入记录');
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    await waitFor(() => expect(insights).toHaveTextContent('1.1k'));
+    expect(getUsageSummaryMock).toHaveBeenCalledTimes(2);
+    expect(getTodoStatsOverviewMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+  });
+
+  it('keeps working study sources visible and retries a failed timer without rereading the others', async () => {
+    invokeMock.mockRejectedValueOnce(new Error('focus unavailable'));
+    const view = render(<AiDashboardAppWindow {...dashboardProps} />);
+    const studyCard = view.getByTestId('wb-ai-dashboard-study-card');
+    const retry = await screen.findByRole('button', { name: '重试' });
+    expect(studyCard).toHaveTextContent('45 分钟');
+    invokeMock.mockResolvedValueOnce({ daily: [{ date: todayStr, focusSeconds: 3300 }] });
+    fireEvent.click(retry);
+    await waitFor(() => expect(studyCard).toHaveTextContent('55 分钟'));
+    expect(invokeMock).toHaveBeenCalledTimes(3);
+    expect(invokeMock).toHaveBeenLastCalledWith('pomodoro_stats_overview', { days: 7 });
+    expect(getUsageSummaryMock).toHaveBeenCalledTimes(1);
+    expect(getTodoStatsOverviewMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes the same range on restore and ignores a late reply from before minimization', async () => {
+    let resolveOld!: (value: unknown) => void;
+    getUsageSummaryMock.mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }));
+    const view = render(<AiDashboardAppWindow {...dashboardProps} />);
+    view.rerender(<AiDashboardAppWindow {...dashboardProps} isVisible={false} />);
+    expect(getUsageSummaryMock).toHaveBeenCalledTimes(1);
+    view.rerender(<AiDashboardAppWindow {...dashboardProps} />);
+    const insights = screen.getByTestId('wb-ai-dashboard-insights');
+    await waitFor(() => expect(insights).toHaveTextContent('1.1k'));
+    await act(async () => resolveOld({ totalTokens: 9000, totalRequests: 90, totalPromptTokens: 0 }));
+    expect(insights).not.toHaveTextContent('9.0k');
+    expect(getUsageSummaryMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('updates completion when another window completes a task without switching the selected range', async () => {
+    agendaSnapshot.items = [{ id: 'a' }, { id: 'b' }];
+    const view = render(<AiDashboardAppWindow {...dashboardProps} />);
+    const insights = screen.getByTestId('wb-ai-dashboard-insights');
+    await waitFor(() => expect(insights).toHaveTextContent('50%'));
+    getTodoStatsOverviewMock.mockResolvedValueOnce({ totalCompleted: 3, totalPending: 1, completionTrend: [] });
+    agendaSnapshot = { ...agendaSnapshot, updatedAt: 2, items: [{ id: 'a' }] };
+    view.rerender(<AiDashboardAppWindow {...dashboardProps} />);
+    await waitFor(() => expect(insights).toHaveTextContent('75%'));
+    expect(getUsageSummaryMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets learners retry only the failed badge and clears the warning on recovery', async () => {
+    counters.cards = null;
+    const view = render(<AiDashboardAppWindow {...dashboardProps} />);
+    const card = () => view.container.querySelector('[data-block-id="dashboard-due-flashcards"]');
+    await waitFor(() => expect(card()).toHaveTextContent('暂时无法获取'), { timeout: 10000 });
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(retryCards).toHaveBeenCalledTimes(1);
+    expect(retryTasks).not.toHaveBeenCalled();
+    counters.cards = 3;
+    view.rerender(<AiDashboardAppWindow {...dashboardProps} />);
+    expect(card()).toHaveTextContent('3');
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+  });
+
+  it('allows a failed agenda to be retried without hiding cards or resetting the range', async () => {
+    agendaSnapshot = { ...agendaSnapshot, updatedAt: 0, error: 'read failed' };
+    const view = render(<AiDashboardAppWindow {...dashboardProps} />);
+    fireEvent.click(screen.getByRole('radio', { name: '今日' }));
+    const todoCard = () => view.container.querySelector('[data-block-id="dashboard-todos"]');
+    await waitFor(() => expect(todoCard()).toHaveTextContent('暂时无法获取'), { timeout: 10000 });
+    expect(view.container.querySelector('[data-block-id="dashboard-due-flashcards"]')).toHaveTextContent('3');
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(refreshAgenda).toHaveBeenCalledTimes(1);
+    agendaSnapshot = { ...agendaSnapshot, isLoading: true, error: null };
+    view.rerender(<AiDashboardAppWindow {...dashboardProps} />);
+    expect(view.container.querySelector('[data-block-id="dashboard-due-flashcards"]')).toHaveTextContent('3');
+    agendaSnapshot = { ...agendaSnapshot, isLoading: false, updatedAt: 2, items: [{ id: 'b' }] };
+    view.rerender(<AiDashboardAppWindow {...dashboardProps} />);
+    expect(todoCard()).toHaveTextContent('1');
+    expect(screen.getByTestId('wb-ai-dashboard-insights')).toHaveAttribute('data-range', '1');
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+  });
+
+  it('requests a new local range after waking up on a different day', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date(2026, 0, 31, 23, 59));
+      const view = render(<AiDashboardAppWindow {...dashboardProps} />);
+      await act(async () => {});
+      expect(getUsageSummaryMock).toHaveBeenLastCalledWith('2026-01-25', '2026-01-31');
+      vi.setSystemTime(new Date(2026, 1, 1, 0, 1));
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      expect(getUsageSummaryMock).toHaveBeenLastCalledWith('2026-01-26', '2026-02-01');
+      expect(getTodoStatsOverviewMock).toHaveBeenCalledTimes(2);
+      expect(refreshHeatmapMock).toHaveBeenCalledTimes(1);
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('S4-11: avoids contradicting "学习时长 不到 1 分钟" alongside "活跃 2 天" when active days come from non-timed study activities', async () => {

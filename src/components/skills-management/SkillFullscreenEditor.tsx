@@ -132,6 +132,8 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
   draftRef,
   positionRef,
   onDirtyChange,
+  saveState,
+  deleteConfirmation,
 }) => {
   const { t } = useTranslation(['skills', 'common']);
   const isEdit = Boolean(skill);
@@ -141,12 +143,11 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
   const contentTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   // 表单状态
-  const { formData, setFormData, isDirty, confirmDiscard, setConfirmDiscard } =
-    useSkillEditorDraft(open, skill, { draftRef, onDirtyChange });
+  const {
+    formData, setFormData, isDirty, confirmDiscard, setConfirmDiscard, isSaving, setIsSaving, savingRef,
+  } = useSkillEditorDraft(open, skill, { draftRef, onDirtyChange, saveState });
   const { fieldId, fieldEvents } = useSkillEditorPosition(open, positionRef, isEdit ? 'name' : 'id');
   const [errors, setErrors] = useState<ValidationErrors>({});
-  const [isSaving, setIsSaving] = useState(false);
-  const savingRef = useRef(false);
   const [activeTab, setActiveTab] = useState<string>('basic');
   // 桌面全屏编辑器默认直接提供可编辑 <Textarea> 承载 SKILL.md 正文，保留语法高亮按需切换
   const [useHighlightEditor, setUseHighlightEditor] = useState(false);
@@ -182,18 +183,19 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
     field: K,
     value: SkillFormData[K]
   ) => {
+    if (savingRef.current || deleteConfirmation) return;
     setFormData((prev) => ({ ...prev, [field]: value }));
     if (errors[field as keyof ValidationErrors]) {
       setErrors((prev) => ({ ...prev, [field]: undefined }));
     }
-  }, [errors]);
+  }, [errors, savingRef, deleteConfirmation, setFormData]);
 
   const isBuiltinSkill = skill?.isBuiltin === true;
 
   // 处理保存
   const handleSubmit = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
-    if (savingRef.current || isSaving) return;
+    if (savingRef.current || isSaving || deleteConfirmation) return;
 
     const validationErrors = validateForm(formData, isEdit, isBuiltinSkill, t as any);
     if (Object.keys(validationErrors).length > 0) {
@@ -239,16 +241,20 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
       savingRef.current = false;
       setIsSaving(false);
     }
-  }, [formData, isEdit, isBuiltinSkill, isSaving, onSave, onClose, t]);
+  }, [formData, isEdit, isBuiltinSkill, isSaving, savingRef, setIsSaving, deleteConfirmation, onSave, onClose, t]);
 
   const handleCloseRequest = useCallback(() => {
     if (savingRef.current || isSaving) return;
+    if (deleteConfirmation) {
+      deleteConfirmation.onCancel();
+      return;
+    }
     if (isDirty) {
       setConfirmDiscard(true);
       return;
     }
     onClose();
-  }, [isDirty, isSaving, onClose, setConfirmDiscard]);
+  }, [isDirty, isSaving, savingRef, deleteConfirmation, onClose, setConfirmDiscard]);
 
   useEffect(() => {
     if (!requestCloseRef) return;
@@ -316,7 +322,13 @@ export const SkillFullscreenEditor: React.FC<SkillFullscreenEditorProps> = ({
               onDiscard={onClose}
             />
           )}
-          <form onSubmit={handleSubmit} className="h-full flex flex-col">
+          {deleteConfirmation?.content}
+          <form
+            ref={(node) => { node?.toggleAttribute('inert', isSaving); }}
+            aria-busy={isSaving}
+            onSubmit={handleSubmit}
+            className={cn('h-full flex flex-col', deleteConfirmation && '!hidden')}
+          >
             {/* 顶部工具栏 */}
             <div className="flex-none flex items-center justify-between px-5 py-2 border-b border-border/20 bg-background sm:px-6 lg:px-7">
               <h2 className="text-sm font-medium text-foreground/80 truncate">

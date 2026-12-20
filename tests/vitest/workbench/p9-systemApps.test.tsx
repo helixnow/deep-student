@@ -29,6 +29,7 @@ import {
   ankiTaskBadgeSource,
   refreshAnkiTaskCount,
   getActiveAnkiTaskCount,
+  getAnkiTaskSnapshot,
   ANKI_TASKS_INSTANCE_KEY,
   ankiTaskProjectionSource,
   stopAnkiTaskWatcher,
@@ -156,6 +157,23 @@ describe('P9 anki task source', () => {
 
   afterEach(() => {
     stopAnkiTaskWatcher();
+  });
+
+  it('preserves the last badge on malformed sessions and distinguishes failure from a valid zero', async () => {
+    invokeMock.mockResolvedValue([{ activeTasks: 2 }]);
+    await refreshAnkiTaskCount();
+    for (const invalid of [null, [{ activeTasks: -1 }], [{ activeTasks: '3' }], [{}]]) {
+      invokeMock.mockResolvedValue(invalid);
+      await refreshAnkiTaskCount();
+      expect(getActiveAnkiTaskCount()).toBe(2);
+      expect(getAnkiTaskSnapshot()).toBeNull();
+    }
+    invokeMock.mockResolvedValue([]);
+    await refreshAnkiTaskCount();
+    expect(getAnkiTaskSnapshot()).toBe(0);
+    invokeMock.mockRejectedValueOnce(new Error('offline'));
+    await refreshAnkiTaskCount();
+    expect(getAnkiTaskSnapshot()).toBeNull();
   });
 
   it('活跃任务数 = activeTasks 求和；badge 为 count；归零后 badge 消失', async () => {

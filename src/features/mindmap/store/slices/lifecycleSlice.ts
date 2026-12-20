@@ -99,16 +99,19 @@ export const createLifecycleSlice: MindMapSliceCreator<
 
   return {
     // 加载知识导图（修复: 完整重置所有状态字段）
-    loadMindMap: async (mindmapId: string, opts?: { preserveViewports?: boolean; preserveLocalChanges?: boolean }) => {
+    loadMindMap: async (mindmapId, opts) => {
       const initialState = get();
-      const hasLocalChanges = () => {
+      const shouldPreserveEdits = () => {
+        if (!opts?.preserveLocalChanges && opts?.conflictReloadVersion === undefined) return false;
         const current = get();
-        return current.isDirty || current.isSaving ||
+        // 冲突刷新允许已有的脏版本，但不能覆盖请求期间新增的编辑。
+        return (opts.preserveLocalChanges && current.isDirty) || current.isSaving ||
+          current.metadata !== initialState.metadata ||
           current.editingNodeId !== null || current.editingNoteNodeId !== null ||
           current.document !== initialState.document ||
-          current._documentVersion !== initialState._documentVersion;
+          current._documentVersion !== (opts.conflictReloadVersion ?? initialState._documentVersion);
       };
-      if (opts?.preserveLocalChanges && hasLocalChanges()) return;
+      if (shouldPreserveEdits()) return;
 
       // 清除 pending timer，防止跨文档保存/重试
       clearPendingTimers();
@@ -131,8 +134,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
         ]);
 
         // 请求返回后检查序列号，若已有更新的请求发出则丢弃旧结果
-        if (get()._loadSeq !== seq!) return;
-        if (opts?.preserveLocalChanges && hasLocalChanges()) return;
+        if (get()._loadSeq !== seq! || shouldPreserveEdits()) return;
 
         if (!metadata) {
           throw new Error(`MindMap not found: ${mindmapId}`);
@@ -155,7 +157,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
 
         let recoveredDraft = false;
         const localDraft = readDraft(mindmapId);
-        if (localDraft) {
+        if (localDraft && opts?.conflictReloadVersion === undefined) {
           if (localDraft.baseUpdatedAt !== undefined && localDraft.baseUpdatedAt === metadata.updatedAt) {
             document = localDraft.document;
             recoveredDraft = true;
@@ -169,7 +171,8 @@ export const createLifecycleSlice: MindMapSliceCreator<
 
         rt.documentGeneration += 1;
         rt.autoFoldedNodeIds.clear();
-        const persistedConflict = !recoveredDraft ? readConflictSnapshot(mindmapId) : null;
+        // 重载后的新编辑草稿与尚未处理的旧冲突属于两个版本，可以同时存在。
+        const persistedConflict = readConflictSnapshot(mindmapId);
         const hasValidPersistedConflict = Boolean(
           persistedConflict &&
             !areMindMapDocumentsEquivalent(persistedConflict.document, document),
@@ -292,7 +295,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
           }
         }
       } catch (error) {
-        if (get()._loadSeq !== seq!) return;
+        if (get()._loadSeq !== seq! || shouldPreserveEdits()) return;
         console.error('[MindMapStore] loadMindMap failed:', error);
         throw error;
       }

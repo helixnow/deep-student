@@ -72,10 +72,11 @@ export function useStatisticsData<T>(
     }
     setError(null);
 
+    let ownedRequest: Promise<T> | undefined;
     try {
       // 尝试从缓存获取
       const cached = getFromCache();
-      if (cached && !isBackground) {
+      if (cached && !isBackground && !inflightRequests.has(cacheKey)) {
         setData(cached);
         setLoading(false);
         return cached;
@@ -85,6 +86,7 @@ export function useStatisticsData<T>(
       let request = inflightRequests.get(cacheKey) as Promise<T> | undefined;
       if (!request) {
         request = fetcherRef.current();
+        ownedRequest = request;
         inflightRequests.set(cacheKey, request as Promise<unknown>);
       }
       const result = await request;
@@ -97,7 +99,9 @@ export function useStatisticsData<T>(
       onErrorRef.current?.(error);
       throw error;
     } finally {
-      inflightRequests.delete(cacheKey);
+      if (ownedRequest && inflightRequests.get(cacheKey) === ownedRequest) {
+        inflightRequests.delete(cacheKey);
+      }
       setLoading(false);
       setIsRefreshing(false);
     }
@@ -107,8 +111,13 @@ export function useStatisticsData<T>(
   const refresh = useCallback(() => fetchData(true), [fetchData]);
 
   // 设置自动刷新
+  const wasActive = useRef(autoRefresh);
   useEffect(() => {
+    const resumed = !wasActive.current && autoRefresh;
+    wasActive.current = autoRefresh;
     if (!autoRefresh) return;
+    // 保活视图恢复时立即读取，避免继续展示切走前的统计直到下一次轮询。
+    if (resumed) void fetchData(true).catch(() => {});
     // 避免重建多个 interval：先清理再设置
     if (intervalRef.current) clearInterval(intervalRef.current);
     intervalRef.current = setInterval(() => {
@@ -174,25 +183,10 @@ export function useReviewStatistics(options?: UseStatisticsDataOptions) {
 
 // 组合所有统计数据
 export function useAllStatistics(options?: UseStatisticsDataOptions) {
-  const enhanced = useEnhancedStatistics(options);
-  const review = useReviewStatistics(options);
-
-  const loading = enhanced.loading || review.loading;
-  const error = enhanced.error || review.error;
-  const isRefreshing = enhanced.isRefreshing || review.isRefreshing;
-
-  const refresh = useCallback(async () => {
-    await Promise.all([
-      enhanced.refresh(),
-      review.refresh()
-    ]);
-  }, [enhanced, review]);
-
-  // 关键修复：对组合数据进行 memo，避免每次渲染生成新对象导致依赖抖动
-  const dataCombined = useMemo(() => ({
-    enhanced: enhanced.data,
-    review: review.data,
-  }), [enhanced.data, review.data]);
+  // 两个导出字段均来自 get_enhanced_statistics，只安排一次初始加载和轮询。
+  const { data, loading, error, isRefreshing, refresh: reload } = useEnhancedStatistics(options);
+  const refresh = useCallback(async () => { await reload(); }, [reload]);
+  const dataCombined = useMemo(() => data == null ? null : { enhanced: data, review: data }, [data]);
 
   return {
     data: dataCombined,

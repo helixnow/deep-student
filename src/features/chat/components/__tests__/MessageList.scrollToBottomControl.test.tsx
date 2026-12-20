@@ -125,7 +125,7 @@ vi.mock('@/features/chat/components/ui/ThreadEmptyStateShell', () => ({
 import { MessageList } from '@/features/chat/components/MessageList';
 import { getChatMessageListScrollHandle, whenChatMessageListReady } from '../messageListScrollRegistry';
 
-function renderMessageList(overrides: Partial<ChatStore> = {}) {
+function renderMessageList(overrides: Partial<ChatStore> = {}, windowId?: string) {
   const store = {
     getState: () => ({
       sessionId: 'session-scroll',
@@ -141,7 +141,9 @@ function renderMessageList(overrides: Partial<ChatStore> = {}) {
     destroy: vi.fn(),
   } as unknown as StoreApi<ChatStore>;
   return {
-    ...render(<MessageList store={store} />),
+    ...render(windowId
+      ? <div data-wb-window-id={windowId}><MessageList store={store} /></div>
+      : <MessageList store={store} />),
     store,
   };
 }
@@ -252,6 +254,15 @@ describe('MessageList scroll-to-bottom control', () => {
       element: requireViewport().querySelector('[data-chat-message-id="message-1"]'),
     })));
     cancel();
+  });
+
+  it.each([true, false])('registers a window-specific scroll handle, empty=%s', (empty) => {
+    if (empty) mockMessageOrder = [];
+    const list = renderMessageList({}, 'detached');
+    expect(getChatMessageListScrollHandle('session-scroll', 'detached')).not.toBeNull();
+    expect(getChatMessageListScrollHandle('session-scroll', 'main')).toBeNull();
+    list.unmount();
+    expect(getChatMessageListScrollHandle('session-scroll', 'detached')).toBeNull();
   });
 
   it('waits for a pending history page and distinguishes no progress from exhausted history', async () => {

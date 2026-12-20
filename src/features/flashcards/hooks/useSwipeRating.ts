@@ -109,6 +109,12 @@ export function useSwipeRating({
     reset();
   }, [resetKey, reset]);
 
+  // Editing or leaving the view can detach pointer handlers before pointerup.
+  // Keep completed flyouts intact while the rating is being saved.
+  React.useLayoutEffect(() => {
+    if (!enabled && gestureRef.current.pointerId !== null) reset();
+  }, [enabled, reset]);
+
   const onPointerDown = React.useCallback<React.PointerEventHandler<HTMLElement>>((event) => {
     if (!enabled) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
@@ -116,6 +122,7 @@ export function useSwipeRating({
     if (event.target instanceof Element && event.target.closest('.os-scrollbar')) return;
     const gesture = gestureRef.current;
     if (gesture.pointerId !== null) return;
+    gesture.suppressClick = false;
     gesture.pointerId = event.pointerId;
     gesture.startX = event.clientX;
     gesture.startY = event.clientY;
@@ -153,8 +160,8 @@ export function useSwipeRating({
       event.currentTarget.releasePointerCapture?.(event.pointerId);
     }
     if (!gesture.moved) return;
-    // 拖动过就吞掉随后的合成 click，避免翻回正面
-    gesture.suppressClick = true;
+    // A browser-cancelled scroll produces no click. Don't swallow the next tap.
+    gesture.suppressClick = !cancelled;
     gesture.moved = false;
 
     if (cancelled) {

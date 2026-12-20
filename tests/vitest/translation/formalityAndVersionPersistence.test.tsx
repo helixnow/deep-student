@@ -10,12 +10,13 @@ import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { TranslationSession } from '@/dstu/adapters/translationDstuAdapter';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   translate: vi.fn(),
   registerContentDirtyChecker: vi.fn(() => () => {}),
-  registerContentSaveHandler: vi.fn(() => () => {}),
+  registerContentSaveHandler: vi.fn((_type: string, _id: string, _save: () => Promise<void>) => () => {}),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
@@ -150,6 +151,208 @@ describe('TranslateWorkbench S3-11 Round 5 P1 fixes', () => {
     window.localStorage.clear();
     mocks.invoke.mockReset();
     mocks.translate.mockReset();
+    vi.mocked(showGlobalNotification).mockClear();
+  });
+
+  it.each([false, true])('restores only the generating glossary after remount and exports it (original terms: %s)', async (hadTerms) => {
+    const glossary: Array<[string, string]> = hadTerms ? [['Recall', '查全率']] : [];
+    const sourceText = 'Recall rose by 2.5 points.\n\nPrecision was unchanged.';
+    const first = '查全率提高了2.5个百分点。查准率没有变化。';
+    const second = '召回率提高了2.5个百分点。查准率没有变化。';
+    const session = makeSession({ id: 'tr-glossary', sourceText, glossary });
+    const saved: TranslationSession[] = [];
+    const onSessionSave = async (value: TranslationSession) => { saved.push(value); };
+    const mount = (value: TranslationSession) => render(
+      <TranslateWorkbench externalSettingsNavigation dstuMode={{ resourceId: value.id, session: value, onSessionSave }} />,
+    );
+    mocks.translate
+      .mockResolvedValueOnce({ outcome: 'completed', translatedText: first, translationId: 'v1' })
+      .mockResolvedValueOnce({ outcome: 'completed', translatedText: second, translationId: 'v2' });
+
+    const start = mount(session);
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: /翻译/ })[0]!); });
+    const firstSave = saved[saved.length - 1]!;
+    start.unmount();
+    const reload = mount(firstSave);
+    fireEvent.click(screen.getByRole('button', { name: 'translation:prompt_editor.glossary_title' }));
+    fireEvent.change(screen.getByPlaceholderText('translation:prompt_editor.glossary_source'), { target: { value: 'Recall' } });
+    fireEvent.change(screen.getByPlaceholderText('translation:prompt_editor.glossary_target'), { target: { value: '召回率' } });
+    fireEvent.click(screen.getByRole('button', { name: 'translation:prompt_editor.glossary_add' }));
+    fireEvent.click(screen.getByRole('button', { name: 'translation:prompt_panel.back_to_translate' }));
+    await act(async () => { fireEvent.click(screen.getByTestId('translation-outdated-save-new-version-btn')); });
+    expect(mocks.translate).toHaveBeenLastCalledWith(expect.objectContaining({ glossary: [['Recall', '召回率']] }));
+    expect(screen.getByTestId('translation-output')).toHaveTextContent(second);
+    reload.unmount();
+    expect(readPersistedWorkbenchState([session.id])?.versionHistory[0]?.glossary).toEqual(glossary);
+
+    const afterRetranslate = mount(saved[saved.length - 1]!);
+    await act(async () => { fireEvent.click(screen.getByTestId('translation-restore-previous-banner-button')); });
+    const restored = saved[saved.length - 1]!;
+    expect(restored).toMatchObject({ translatedText: first, glossary, lastTranslatedMeta: { glossary } });
+    expect(readTranslationDraftSnapshot(session.id)?.lastTranslatedMeta?.glossary).toEqual(glossary);
+    expect(readTranslationDraftSnapshot(session.id)?.glossary).toEqual(glossary);
+    expect(readPersistedWorkbenchState([session.id])?.activeMeta?.glossary).toEqual(glossary);
+    expect(showGlobalNotification).not.toHaveBeenCalledWith('warning', expect.anything());
+    afterRetranslate.unmount();
+    mount(restored);
+    expect(screen.queryByTestId('translation-outdated-banner')).toBeNull();
+    const blobUrl = vi.fn((_blob: Blob) => 'blob:translation');
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: blobUrl, revokeObjectURL: vi.fn() }));
+    try {
+      await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'translation:target_section.export' })[0]!); });
+      vi.advanceTimersByTime(1000);
+      const markdown = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = reject;
+        reader.readAsText(blobUrl.mock.calls[0]![0]);
+      });
+      expect(markdown).toContain(sourceText);
+      expect(markdown).toContain(first);
+      expect(markdown).not.toContain('召回率');
+      expect(markdown.includes('| Recall | 查全率 |')).toBe(hadTerms);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      click.mockRestore();
+    }
+  });
+
+  it('warns on a legacy version with unknown terms without attributing the current glossary to it', async () => {
+    const session = makeSession({ id: 'legacy-terms', translatedText: '召回率', glossary: [['Recall', '召回率']] });
+    localStorage.setItem('ds.translation.versions.v1.legacy-terms', JSON.stringify({
+      versionHistory: [{ translatedText: '查全率', sourceText: session.sourceText, srcLang: 'en', tgtLang: 'zh-CN' }],
+    }));
+    const onSessionSave = vi.fn().mockResolvedValue(undefined);
+    render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave }} />);
+    expect(screen.getByText('translation:workbench_ui.unknown_glossary_hint')).toBeInTheDocument();
+    await act(async () => { fireEvent.click(screen.getByTestId('translation-restore-previous-banner-button')); });
+    expect(onSessionSave).toHaveBeenCalledWith(expect.objectContaining({ glossary: [], translatedText: '查全率' }));
+    expect(showGlobalNotification).toHaveBeenCalledWith('warning', 'translation:workbench_ui.restored_unknown_glossary');
+  });
+
+  it('retains the restored draft but reports the failed write when storage is unavailable', async () => {
+    const session = makeSession({ id: 'retry-terms', translatedText: '召回率', glossary: [['Recall', '召回率']] });
+    localStorage.setItem('ds.translation.versions.v1.retry-terms', JSON.stringify({
+      versionHistory: [{ translatedText: '查全率', sourceText: session.sourceText, srcLang: 'en', tgtLang: 'zh-CN', glossary: [] }],
+    }));
+    const onSessionSave = vi.fn().mockRejectedValue(new Error('disk full'));
+    render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave }} />);
+    await act(async () => { fireEvent.click(screen.getByTestId('translation-restore-previous-banner-button')); });
+    expect(readTranslationDraftSnapshot(session.id)).toMatchObject({ translatedText: '查全率', glossary: [] });
+    expect(showGlobalNotification).toHaveBeenCalledWith('error', 'translation:toast.update_failed');
+    expect(showGlobalNotification).not.toHaveBeenCalledWith('success', expect.anything());
+  });
+
+  it('keeps edits made during translation, while tagging the result with the submitted source', async () => {
+    const session = makeSession({ sourceText: 'Submitted source' });
+    const onSessionSave = vi.fn().mockResolvedValue(undefined);
+    let finish!: () => void;
+    mocks.translate.mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ outcome: 'completed', translatedText: '原稿译文', translationId: 'v1' });
+    }));
+    render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave }} />);
+    fireEvent.click(screen.getAllByRole('button', { name: '翻译' })[0]!);
+    const source = screen.getByDisplayValue(session.sourceText);
+    fireEvent.change(source, { target: { value: 'Revised source' } });
+    await act(async () => finish());
+    const expected = {
+      sourceText: 'Revised source', translatedText: '原稿译文',
+      lastTranslatedMeta: { sourceText: 'Submitted source' },
+    };
+    expect(onSessionSave.mock.calls.at(-1)?.[0]).toMatchObject(expected);
+    expect(readTranslationDraftSnapshot(session.id)).toMatchObject(expected);
+    expect(screen.getByTestId('translation-outdated-banner')).toBeVisible();
+  });
+
+  it('does not put older text back in the local draft when an autosave finishes after another edit', async () => {
+    const session = makeSession({ sourceText: 'Before' });
+    let finish!: () => void;
+    const onSessionSave = vi.fn().mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const view = render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave }} />);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const source = screen.getByDisplayValue('Before');
+      fireEvent.change(source, { target: { value: 'First' } });
+      await act(async () => { vi.advanceTimersByTime(160); });
+      expect(onSessionSave).toHaveBeenCalledTimes(1);
+      fireEvent.change(source, { target: { value: 'Second' } });
+      await act(async () => finish());
+      expect(readTranslationDraftSnapshot(session.id)?.sourceText).toBe('Second');
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves unconfirmed target edits out of source autosaves and local recovery after Escape', async () => {
+    const session = makeSession({ sourceText: 'Source', translatedText: '已确认的译文' });
+    const onSessionSave = vi.fn().mockResolvedValue(undefined);
+    const view = render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'translation:target_section.edit' }));
+    const edit = screen.getByRole('textbox', { name: 'translation:target_section.edit' });
+    fireEvent.change(edit, { target: { value: '准备取消的改写' } });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      fireEvent.change(screen.getByDisplayValue('Source'), { target: { value: 'Revised' } });
+      await act(async () => { vi.advanceTimersByTime(160); });
+      fireEvent.keyDown(edit, { key: 'Escape' });
+      const expected = { sourceText: 'Revised', translatedText: session.translatedText };
+      expect(onSessionSave).toHaveBeenCalledWith(expect.objectContaining(expected));
+      expect(readTranslationDraftSnapshot(session.id)).toMatchObject(expected);
+      expect(screen.getByTestId('translation-output')).toHaveTextContent(session.translatedText);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it('includes active target edits when explicitly saving and closing the document', async () => {
+    const session = makeSession({ translatedText: '已确认的译文' });
+    const onSessionSave = vi.fn().mockResolvedValue(undefined);
+    mocks.registerContentSaveHandler.mockClear();
+    render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'translation:target_section.edit' }));
+    const edit = screen.getByRole('textbox', { name: 'translation:target_section.edit' });
+    fireEvent.change(edit, { target: { value: '保存并关闭' } });
+    const save = mocks.registerContentSaveHandler.mock.calls.at(-1)![2];
+    await act(async () => save());
+    expect(onSessionSave).toHaveBeenCalledWith(expect.objectContaining({ translatedText: '保存并关闭' }));
+  });
+
+  it('does not resurrect the version stack when the translation save finishes after clear', async () => {
+    const session = makeSession({ translatedText: '旧译文' });
+    let finish!: () => void;
+    const onSessionSave = vi.fn().mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    mocks.translate.mockResolvedValueOnce({ outcome: 'completed', translatedText: '新译文', translationId: 'v2' });
+    render(<TranslateWorkbench dstuMode={{ resourceId: session.id, session, onSessionSave }} />);
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: '翻译' })[0]!); });
+    expect(readPersistedWorkbenchState([session.id])?.versionHistory[0]?.translatedText).toBe('旧译文');
+    fireEvent.click(screen.getAllByRole('button', { name: '清空' })[0]!);
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: '清空' })[0]!); });
+    expect(readPersistedWorkbenchState([session.id])).toBeNull();
+    await act(async () => finish());
+    expect(readPersistedWorkbenchState([session.id])).toBeNull();
+  });
+
+  it('does not interpret missing draft text as an intentional deletion', () => {
+    const id = 'tr-incomplete-draft';
+    localStorage.setItem(`ds.translation.draft.${id}`, JSON.stringify({
+      id, srcLang: 'en', tgtLang: 'zh-CN', sourceText: 'Source', updatedAt: Date.now(),
+    }));
+    expect(readTranslationDraftSnapshot(id)).toBeNull();
+  });
+
+  it('keeps versions with identical text and different glossaries distinct', () => {
+    const base = {
+      id: 'first', translatedText: '查全率', sourceText: 'Recall', srcLang: 'en', tgtLang: 'zh-CN',
+      formality: 'auto' as const, domain: 'general', savedAt: 1,
+    };
+    const history = pushTranslationVersion([], { ...base, glossary: [] });
+    const next = pushTranslationVersion(history, { ...base, glossary: [['Recall', '查全率']], savedAt: 2 });
+    expect(next.map(version => version.glossary)).toEqual([[['Recall', '查全率']], []]);
   });
 
   it('keeps IME input in the translation editor and saves edits without retranslating', async () => {

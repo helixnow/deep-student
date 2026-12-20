@@ -10,6 +10,7 @@
 import {
   computeTranslationSourceHash,
   normalizeFormalityValue,
+  sanitizeSyncedGlossary,
   sanitizeTranslationSyncedMeta,
   type TranslationFormality,
   type TranslationSyncedMeta,
@@ -74,6 +75,7 @@ export interface TranslationDraftSnapshot {
   tgtLang: string;
   formality?: TranslationFormality;
   domain?: string;
+  glossary?: Array<[string, string]>;
   sourceText: string;
   translatedText: string;
   lastTranslatedMeta?: TranslationSyncedMeta;
@@ -102,17 +104,21 @@ export function readTranslationDraftSnapshot(id: string | undefined): Translatio
     const parsed = JSON.parse(raw) as Partial<TranslationDraftSnapshot> | null;
     if (!parsed || typeof parsed !== 'object') return null;
     if (typeof parsed.srcLang !== 'string' || typeof parsed.tgtLang !== 'string') return null;
+    // 只有明确保存的空字符串才表示删除，残缺快照不能清空正文。
+    if (typeof parsed.sourceText !== 'string' || typeof parsed.translatedText !== 'string') return null;
     const formality = normalizeFormalityValue(parsed.formality);
     const domain = typeof parsed.domain === 'string' && parsed.domain ? parsed.domain : undefined;
     const lastTranslatedMeta = sanitizeTranslationSyncedMeta(parsed.lastTranslatedMeta);
+    const glossary = sanitizeSyncedGlossary(parsed.glossary);
     return {
       id,
       srcLang: parsed.srcLang,
       tgtLang: parsed.tgtLang,
       ...(formality ? { formality } : {}),
       ...(domain ? { domain } : {}),
-      sourceText: typeof parsed.sourceText === 'string' ? parsed.sourceText : '',
-      translatedText: typeof parsed.translatedText === 'string' ? parsed.translatedText : '',
+      ...(glossary ? { glossary } : {}),
+      sourceText: parsed.sourceText,
+      translatedText: parsed.translatedText,
       ...(lastTranslatedMeta ? { lastTranslatedMeta } : {}),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
     };

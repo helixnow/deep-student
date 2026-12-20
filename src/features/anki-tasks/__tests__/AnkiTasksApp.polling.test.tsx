@@ -31,6 +31,7 @@ vi.mock('@/debug-panel/debugMasterSwitch', () => ({
 }));
 
 import { AnkiTasksApp } from '../AnkiTasksApp';
+import { getTaskDashboardAgentSurface } from '@/features/workbench/apps/system/agentSurfaceRegistry';
 
 interface TestSession {
   documentId: string;
@@ -89,16 +90,23 @@ const emptyStats: TestStats = {
 describe('AnkiTasksApp visibility, polling, and request ordering', () => {
   let sessionResponses: Array<Promise<TestSession[]>>;
   let statsResponses: Array<Promise<TestStats>>;
+  let cards: { id: string; front: string }[];
+  let recovery: ReturnType<typeof deferred<number>>;
   let mediaListenerCount: number;
 
   beforeEach(() => {
     sessionResponses = [];
     statsResponses = [];
+    cards = [];
+    recovery = deferred<number>();
     mediaListenerCount = 0;
     visibilityMock.mockClear();
     visibilityMock.mockReturnValue({ isActive: false });
     invokeMock.mockReset();
     invokeMock.mockImplementation((command: string) => {
+      if (command === 'recover_stuck_document_tasks') return recovery.promise;
+      if (command === 'get_document_cards') return Promise.resolve(cards);
+      if (command === 'get_all_custom_templates') return Promise.resolve([]);
       if (command === 'get_prevent_sleep' || command === 'set_prevent_sleep') {
         return Promise.resolve(false);
       }
@@ -189,6 +197,80 @@ describe('AnkiTasksApp visibility, polling, and request ordering', () => {
     });
     expect(screen.queryByText('stale visibility')).not.toBeInTheDocument();
     expect(screen.getByText('latest visibility')).toBeInTheDocument();
+  });
+
+  it('defers refreshing after recovery if the window has been hidden meanwhile', async () => {
+    sessionResponses.push(Promise.resolve([makeSession('before')]), Promise.resolve([makeSession('after')]));
+    statsResponses.push(Promise.resolve(emptyStats), Promise.resolve(emptyStats));
+    const view = render(<AnkiTasksApp isVisible />);
+    await screen.findByText('before');
+    fireEvent.click(screen.getByRole('button', { name: 'taskDashboard.recoverStuck' }));
+    view.rerender(<AnkiTasksApp isVisible={false} />);
+    await act(async () => recovery.resolve(1));
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'list_document_sessions')).toHaveLength(1);
+    view.rerender(<AnkiTasksApp isVisible />);
+    expect(await screen.findByText('after')).toBeInTheDocument();
+  });
+
+  it('refreshes the expanded card preview on return even if only the cards changed', async () => {
+    const doc = { ...makeSession('preview'), totalCards: 1 };
+    sessionResponses.push(Promise.resolve([doc]), Promise.resolve([doc]));
+    statsResponses.push(Promise.resolve(emptyStats), Promise.resolve(emptyStats));
+    cards = [{ id: 'card', front: 'old preview' }];
+    const view = render(<AnkiTasksApp isVisible />);
+    await screen.findAllByText('preview');
+    fireEvent.click(view.container.querySelector('.wb-at-row-main')!);
+    await screen.findByText('old preview');
+    view.rerender(<AnkiTasksApp isVisible={false} />);
+    cards = [{ id: 'card', front: 'new preview' }];
+    view.rerender(<AnkiTasksApp isVisible />);
+    expect(await screen.findByText('new preview')).toBeInTheDocument();
+    expect(screen.queryByText('old preview')).toBeNull();
+  });
+
+  it('invalidates the outstanding list read on document hide and reloads on return', async () => {
+    const slow = deferred<TestSession[]>();
+    sessionResponses.push(slow.promise, Promise.resolve([makeSession('back')]));
+    statsResponses.push(Promise.resolve(emptyStats), Promise.resolve(emptyStats));
+    render(<AnkiTasksApp isVisible />);
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    fireEvent(document, new Event('visibilitychange'));
+    await act(async () => slow.resolve([makeSession('outdated')]));
+    expect(screen.queryByText('outdated')).toBeNull();
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    fireEvent(document, new Event('visibilitychange'));
+    expect(await screen.findByText('back')).toBeInTheDocument();
+  });
+
+  it('clears focus if the selected session disappears on refresh', async () => {
+    sessionResponses.push(Promise.resolve([makeSession('removed')]), Promise.resolve([]));
+    statsResponses.push(Promise.resolve(emptyStats), Promise.resolve(emptyStats));
+    render(<AnkiTasksApp isVisible workbenchWindowId="tasks" />);
+    fireEvent.click(await screen.findByText('removed'));
+    const surface = getTaskDashboardAgentSurface('tasks')!;
+    expect(surface.snapshot().focusedSessionId).toBe('doc-removed');
+    fireEvent(document, new Event('visibilitychange'));
+    await screen.findByText('taskDashboard.empty');
+    expect(surface.snapshot().focusedSessionId).toBeNull();
+  });
+
+  it('does not report all tasks as done if a stopped session has failures', async () => {
+    sessionResponses.push(Promise.resolve([{ ...makeSession('failed'), failedTasks: 1, completedTasks: 0 }]));
+    statsResponses.push(Promise.resolve(emptyStats));
+    render(<AnkiTasksApp isVisible />);
+    await screen.findByText('failed');
+    expect(screen.queryByText('taskDashboard.allDone')).toBeNull();
+    expect(screen.getByText('taskDashboard.sectionAttention')).toBeInTheDocument();
+  });
+
+  it('trims pasted document IDs in the task search', async () => {
+    sessionResponses.push(Promise.resolve([makeSession('wanted'), makeSession('other')]));
+    statsResponses.push(Promise.resolve(emptyStats));
+    render(<AnkiTasksApp isVisible />);
+    await screen.findByText('wanted');
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: '  DOC-WANTED  ' } });
+    expect(screen.queryByText('other')).toBeNull();
+    expect(screen.getByText('wanted')).toBeInTheDocument();
   });
 
   it('waits for the initial result, then uses 5s for active and 30s for idle', async () => {

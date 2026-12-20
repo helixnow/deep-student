@@ -8,6 +8,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, CircleNotch, SpeakerHigh } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { isWebUiShell } from '@/utils/platform';
@@ -75,6 +76,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
   const { t } = useTranslation(['mediaStudio', 'common']);
   const [node, setNode] = useState<DstuNode | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [activeTab, setActiveTab] = useState<string>(MEDIA_STUDY_TRANSCRIPT_TAB);
   const [mutedAutoplayNotice, setMutedAutoplayNotice] = useState(false);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
@@ -111,9 +113,11 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
       if (cancelled) return;
       if (result.ok && result.value) setNode(result.value);
       else setError(result.ok ? t('mediaStudio:study.notFound') : result.error.toUserMessage());
+    }).catch((err: unknown) => {
+      if (!cancelled) setError(getErrorMessage(err) || t('mediaStudio:study.loadFailed'));
     });
     return () => { cancelled = true; };
-  }, [resourceId, t]);
+  }, [resourceId, loadAttempt, t]);
 
   useEffect(() => {
     const container = studyContainerRef.current;
@@ -166,7 +170,8 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
       } else if (!rewrote && el.error) {
         inspectMediaElementError(el);
       }
-      const rawPlay = el.play.bind(el);
+      const originalPlay = el.play;
+      const rawPlay = originalPlay.bind(el);
       el.play = () => {
         clearPlaybackError();
         normalizeElementSource(el);
@@ -198,7 +203,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
           playPromise = rawPlay();
         } catch (err) {
           const errName = (err as DOMException | null)?.name;
-          if (errName === 'NotAllowedError' && !el.muted) {
+          if (errName === 'NotAllowedError' && !el.muted && container.contains(el) && el.isConnected) {
             el.muted = true;
             setMutedAutoplayNotice(true);
             try {
@@ -224,12 +229,12 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
         }
         return playPromise
           .then((value) => {
-            if (el.error) inspectMediaElementError(el);
+            if (el.isConnected && el.error) inspectMediaElementError(el);
             return value;
           })
           .catch((err: unknown) => {
             const errName = (err as DOMException | null)?.name;
-            if (errName === 'NotAllowedError' && !el.muted) {
+            if (errName === 'NotAllowedError' && !el.muted && container.contains(el) && el.isConnected) {
               el.muted = true;
               setMutedAutoplayNotice(true);
               return rawPlay().catch((mutedErr: unknown) => {
@@ -257,6 +262,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
       el.addEventListener('playing', onPlaying);
       el.addEventListener('volumechange', onVolumeChange);
       cleanups.push(() => {
+        el.play = originalPlay;
         el.removeEventListener('loadedmetadata', onMediaReady);
         el.removeEventListener('loadeddata', onMediaReady);
         el.removeEventListener('canplay', onMediaReady);
@@ -555,9 +561,14 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
           <div className="study-shell-empty-state m-6" role="alert">
             <p className="study-shell-empty-state__title">{t('mediaStudio:study.loadFailed')}</p>
             <p className="study-shell-empty-state__description break-words">{error}</p>
-            <DsButton variant="ghost" size="sm" className="mt-3" onClick={onBack}>
-              {t('mediaStudio:study.back')}
-            </DsButton>
+            <div className="mt-3 flex flex-wrap justify-center gap-2">
+              <DsButton variant="ghost" size="sm" onClick={onBack}>
+                {t('mediaStudio:study.back')}
+              </DsButton>
+              <DsButton variant="primary" size="sm" onClick={() => setLoadAttempt((n) => n + 1)}>
+                {t('common:retry')}
+              </DsButton>
+            </div>
           </div>
         ) : !node ? (
           <div className="flex h-full items-center justify-center text-muted-foreground" role="status" aria-label={t('common:loading')}>

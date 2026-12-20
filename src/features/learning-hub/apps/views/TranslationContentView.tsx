@@ -56,40 +56,20 @@ function mergeWithLocalTranslationDraft(
 ): TranslationSession {
   const draft = readTranslationDraftSnapshot(session.id);
   if (!draft) return session;
-  const serverMs = toEpochMs(session.updatedAt);
-  const preferDraft = draft.updatedAt > serverMs;
-  if (
-    preferDraft ||
-    (!session.srcLang && draft.srcLang) ||
-    (!session.tgtLang && draft.tgtLang) ||
-    (!session.formality && draft.formality) ||
-    (!session.domain && draft.domain) ||
-    (!session.sourceText && draft.sourceText) ||
-    (!session.lastTranslatedMeta && draft.lastTranslatedMeta)
-  ) {
-    return {
-      ...session,
-      srcLang: preferDraft ? (draft.srcLang || session.srcLang) : (session.srcLang || draft.srcLang),
-      tgtLang: preferDraft ? (draft.tgtLang || session.tgtLang) : (session.tgtLang || draft.tgtLang),
-      formality: preferDraft
-        ? (draft.formality ?? session.formality)
-        : (session.formality ?? draft.formality),
-      domain: preferDraft
-        ? (draft.domain ?? session.domain)
-        : (session.domain ?? draft.domain),
-      sourceText: preferDraft
-        ? (draft.sourceText !== '' ? draft.sourceText : session.sourceText)
-        : (session.sourceText !== '' ? session.sourceText : draft.sourceText),
-      translatedText: preferDraft
-        ? (draft.translatedText !== '' ? draft.translatedText : session.translatedText)
-        : (session.translatedText !== '' ? session.translatedText : draft.translatedText),
-      lastTranslatedMeta: preferDraft
-        ? (draft.lastTranslatedMeta ?? session.lastTranslatedMeta)
-        : (session.lastTranslatedMeta ?? draft.lastTranslatedMeta),
-      updatedAt: preferDraft ? draft.updatedAt : session.updatedAt,
-    };
-  }
-  return session;
+  if (draft.updatedAt <= toEpochMs(session.updatedAt)) return session;
+  // 双栏文本和生成信息属于同一版。空字符串表示用户删掉了内容，不能从旧版补回。
+  return {
+    ...session,
+    srcLang: draft.srcLang || session.srcLang,
+    tgtLang: draft.tgtLang || session.tgtLang,
+    formality: draft.formality ?? session.formality,
+    domain: draft.domain ?? session.domain,
+    glossary: draft.glossary ?? session.glossary,
+    sourceText: draft.sourceText,
+    translatedText: draft.translatedText,
+    lastTranslatedMeta: draft.lastTranslatedMeta,
+    updatedAt: draft.updatedAt,
+  };
 }
 
 /** 段落数：按空行/换行切分后剔除空白段（供 agent 观察投影） */
@@ -108,6 +88,9 @@ const createWorkbenchLazy = () =>
 
 // 模块级共享实例：多个翻译标签页复用同一 chunk 请求
 let sharedWorkbenchLazy = createWorkbenchLazy();
+
+// 一次保存包含元数据和正文两次写入。按资源排队，关闭后立即重开也不能交错写入。
+const pendingWrites = new Map<string, ReturnType<typeof translationDstuAdapter.updateTranslation>>();
 
 // 划词（解释 / 翻译 / 存为笔记 / 制卡 / 引用到聊天）与 PDF / EPUB / Office 预览共用一套
 const SelectionActions = lazy(() =>
@@ -357,8 +340,9 @@ const TranslationContentView: React.FC<ContentViewProps> = ({
     setWorkbenchEpoch(v => v + 1);
   }, []);
 
-  // 记录当前 node ID，用于丢弃切换节点后才完成的过期加载/保存
-  const currentNodeIdRef = useRef<string>(node.id);
+  // 每次打开都有独立对象，A → B → A 时也能区分同一节点前后两次打开的回调。
+  const [trackedNode, setTrackedNode] = useState({ id: node.id });
+  const currentNodeRef = useRef(trackedNode);
   const nodeNameRef = useRef(node.name);
   nodeNameRef.current = node.name;
   const sessionRef = useRef<TranslationSession | null>(session);
@@ -369,14 +353,13 @@ const TranslationContentView: React.FC<ContentViewProps> = ({
   // 避免整屏 loading/错误屏卸载工作台导致用户输入丢失
   // （同步初始化成功时挂载即视为已加载）
   const loadedNodeIdRef = useRef<string | null>(session ? node.id : null);
-  const lastLocalSaveAtRef = useRef<number>(0);
+  const loadSequenceRef = useRef(0);
 
   // 节点切换时在渲染阶段同步重置状态（React "adjusting state during render" 模式）：
   // 保证 key 切换后的工作台首帧即拿到正确的初始会话，不会闪现上一节点内容
-  const [trackedNodeId, setTrackedNodeId] = useState(node.id);
-  if (trackedNodeId !== node.id) {
-    setTrackedNodeId(node.id);
-    currentNodeIdRef.current = node.id;
+  if (trackedNode.id !== node.id) {
+    currentNodeRef.current = { id: node.id };
+    setTrackedNode(currentNodeRef.current);
     let next: TranslationSession | null = null;
     try {
       const converted = mergeWithLocalTranslationDraft(dstuNodeToTranslationSession(node));
@@ -393,44 +376,28 @@ const TranslationContentView: React.FC<ContentViewProps> = ({
     // 保存状态与引导条均为节点级状态，切换后重置
     setSaveState({ status: 'idle' });
     pendingSaveRef.current = null;
-    lastLocalSaveAtRef.current = 0;
     setEmptyHintDismissed(false);
   }
 
   // 加载翻译数据
   const loadSession = useCallback(async () => {
-    // 捕获本次加载对应的 node ID：若加载期间切换了节点，丢弃过期结果，防止串数据
+    // 再次打开同一节点、重复刷新也要丢弃前一次读取的结果。
     const requestNodeId = node.id;
-    const requestStartedAt = Date.now();
-    const isStale = () => currentNodeIdRef.current !== requestNodeId;
+    const sequence = ++loadSequenceRef.current;
+    const isStale = () => currentNodeRef.current !== trackedNode || sequence !== loadSequenceRef.current;
     // 该节点是否已成功展示过：是则本次为静默刷新，
     // 不得进入整屏 loading/错误屏（会卸载工作台，丢失用户正在输入的内容）
     const isFirstLoad = loadedNodeIdRef.current !== requestNodeId;
     if (isFirstLoad) {
       setLoadError(null);
+      setIsLoading(true);
     }
     try {
-      // 先从 node.metadata 构建首帧会话（并合并本地未同步草稿），避免空白闪烁
-      const converted = mergeWithLocalTranslationDraft(dstuNodeToTranslationSession(node));
-
-      if (converted.sourceText || converted.srcLang || converted.tgtLang) {
-        setSession(prev => {
-          if (prev && prev.id === converted.id && lastLocalSaveAtRef.current >= requestStartedAt) {
-            return prev;
-          }
-          if (
-            prev &&
-            prev.id === converted.id &&
-            toEpochMs(prev.updatedAt) > toEpochMs(converted.updatedAt)
-          ) {
-            return prev;
-          }
-          return converted;
-        });
-        loadedNodeIdRef.current = requestNodeId;
-      } else if (isFirstLoad) {
-        // 需要异步获取时才进入 loading（仅首次；静默刷新保持工作台挂载）
-        setIsLoading(true);
+      // 首帧已同步读取过缓存。刷新时保留现有会话，不用列表里的语向或空字段覆盖正文。
+      const pending = pendingWrites.get(requestNodeId);
+      if (pending) {
+        await pending.catch(() => undefined);
+        if (isStale()) return;
       }
 
       // ★ S3-11 修复：始终拉取 DSTU 正文 SSOT（v2 JSON 含精确 srcLang/tgtLang/source/translated），
@@ -440,9 +407,6 @@ const TranslationContentView: React.FC<ContentViewProps> = ({
       if (result.ok && result.value) {
         const fetched = mergeWithLocalTranslationDraft(dstuNodeToTranslationSession(result.value));
         setSession(prev => {
-          if (prev && prev.id === fetched.id && lastLocalSaveAtRef.current >= requestStartedAt) {
-            return prev;
-          }
           if (
             prev &&
             prev.id === fetched.id &&
@@ -457,17 +421,13 @@ const TranslationContentView: React.FC<ContentViewProps> = ({
         // S-018 修复：加载失败时进入错误态，阻止保存操作，防止空内容覆盖真实数据
         const errMsg = 'error' in result ? getErrorMessage(result.error) : t('translation:errors.load_failed_generic');
         console.error('[TranslationContentView] Failed to load translation from DSTU:', errMsg);
-        if (isFirstLoad && !converted.sourceText) {
+        if (isFirstLoad) {
           setLoadError(errMsg);
           setSession(null);
         }
         return;
-      } else if (!converted.sourceText) {
-        // 空文件：设置为带 node.id 的空会话（保留本地草稿语向若有）
-        setSession({
-          ...converted,
-          id: node.id,
-        });
+      } else if (isFirstLoad) {
+        setSession(mergeWithLocalTranslationDraft(dstuNodeToTranslationSession(node)));
         loadedNodeIdRef.current = requestNodeId;
       }
     } catch (error: unknown) {
@@ -484,47 +444,56 @@ const TranslationContentView: React.FC<ContentViewProps> = ({
         setIsLoading(false);
       }
     }
-  }, [node, t]);
+  }, [node, t, trackedNode]);
 
   useEffect(() => {
-    currentNodeIdRef.current = node.id;
     void loadSession();
-  }, [node, loadSession]);
+  }, [loadSession]);
 
   // 执行保存：检查 Result，失败时抛错（工作台据此保留 dirty 标记并提示），
   // 同时在视图层记录失败快照供内联重试
   const performSave = useCallback(async (sessionToSave: TranslationSession) => {
     const boundNodeId = sessionToSave.id;
-    const isCurrent = () => currentNodeIdRef.current === boundNodeId;
-    if (isCurrent()) {
+    if (currentNodeRef.current === trackedNode) {
       setSaveState({ status: 'saving' });
     }
+    const previous = pendingWrites.get(boundNodeId);
+    const write = () => translationDstuAdapter.updateTranslation(sessionToSave);
+    const pending = previous ? previous.then(write, write) : write();
+    pendingWrites.set(boundNodeId, pending);
+    const isLatest = () => pendingWrites.get(boundNodeId) === pending;
+    const isCurrent = () => isLatest() && currentNodeRef.current === trackedNode;
     try {
-      const result = await translationDstuAdapter.updateTranslation(sessionToSave);
+      const result = await pending;
       if (!result.ok) {
         // ★ 修复：保存失败不再静默成功。抛出后工作台不会调用
         // markTranslationPersisted，dirty 标记保留，本地视图也不做乐观更新
         throw result.error;
       }
-      lastLocalSaveAtRef.current = Date.now();
+      if (!isLatest()) return;
       const prevSession = sessionRef.current;
       const isEmptySession = !sessionToSave.sourceText.trim() && !sessionToSave.translatedText.trim();
-      if (isEmptySession) {
+      // 下一次输入尚处于防抖窗口时，草稿已经更新，不能让旧保存完成后将其写回或清除。
+      const draft = readTranslationDraftSnapshot(boundNodeId);
+      const hasNewerDraft = draft && draft.updatedAt > toEpochMs(sessionToSave.updatedAt);
+      if (!hasNewerDraft && isEmptySession) {
         clearTranslationDraftSnapshot(sessionToSave.id);
-      } else {
+      } else if (!hasNewerDraft) {
         saveTranslationDraftSnapshot({
           id: sessionToSave.id,
           srcLang: sessionToSave.srcLang || 'auto',
           tgtLang: sessionToSave.tgtLang || 'zh-CN',
           formality: sessionToSave.formality,
           domain: sessionToSave.domain,
+          glossary: sessionToSave.glossary,
           sourceText: sessionToSave.sourceText,
           translatedText: sessionToSave.translatedText,
           lastTranslatedMeta: sessionToSave.lastTranslatedMeta,
-          updatedAt: toEpochMs(sessionToSave.updatedAt) || lastLocalSaveAtRef.current,
+          updatedAt: toEpochMs(sessionToSave.updatedAt) || Date.now(),
         });
       }
       if (isCurrent()) {
+        loadSequenceRef.current++;
         pendingSaveRef.current = null;
         sessionRef.current = sessionToSave;
         setSession(sessionToSave);
@@ -566,13 +535,15 @@ const TranslationContentView: React.FC<ContentViewProps> = ({
       }
       // 重新抛出，由工作台各调用点统一展示保存失败提示（避免双重 toast）
       throw error;
+    } finally {
+      if (isLatest()) pendingWrites.delete(boundNodeId);
     }
-  }, []);
+  }, [trackedNode]);
 
   // 内联错误条重试：重放最近一次失败的保存
   const retrySave = useCallback(() => {
     const pending = pendingSaveRef.current;
-    if (!pending || pending.id !== currentNodeIdRef.current) return;
+    if (!pending || pending.id !== currentNodeRef.current.id) return;
     // 失败状态已由 performSave 写回，这里吞掉重抛避免 unhandled rejection
     void performSave(pending).catch(() => undefined);
   }, [performSave]);

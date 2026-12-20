@@ -1,6 +1,6 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 const mocks = vi.hoisted(() => ({
   listCards: vi.fn(),
@@ -109,5 +109,17 @@ describe('DeckReviewPanel', () => {
     expect(container).toBeEmptyDOMElement();
     rerender(<DeckReviewPanel decks={null} />);
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it('does not replace a newer screen when the deck lookup completes after leaving Today', async () => {
+    let finish!: (value: unknown) => void;
+    mocks.listCards.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const view = render(<DeckReviewPanel decks={decks} />);
+    fireEvent.click(screen.getByRole('button', { name: '复习「数学」的 3 张到期卡' }));
+    await waitFor(() => expect(mocks.listCards).toHaveBeenCalledTimes(1));
+    view.unmount();
+    await act(async () => finish({ items: [{ id: 'late', front: 'F', back: 'B' }] }));
+    expect(mocks.startBatchSession).not.toHaveBeenCalled();
+    expect(mocks.notify).not.toHaveBeenCalled();
   });
 });

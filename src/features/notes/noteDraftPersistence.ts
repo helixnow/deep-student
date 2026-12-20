@@ -47,7 +47,9 @@ export async function loadNoteDrafts(noteId: string): Promise<DurableNoteDraft[]
 export function deleteNoteDraft(noteId: string, draft: DurableNoteDraft): Promise<void> {
   const key = keyFor(noteId, draft.persistenceId);
   return serialized(key, async () => {
-    const expected = revisions.get(key) ?? draft.persistenceRevision;
+    // A selected version may have been replaced by another editor since it
+    // was loaded. Never borrow a newer writer's token for its deletion.
+    const expected = draft.persistenceRevision ?? revisions.get(key);
     if (expected === undefined) throw new Error(i18n.t('notes:draftPersistence.save_before_discard', { defaultValue: '草稿尚未持久化，请先重试保存再丢弃。' }));
     const row = await invoke<DraftRow>('notes_state_delete', { request: {
       note_id: noteId, type: 'draft', key: draft.persistenceId, expected_revision: expected,
