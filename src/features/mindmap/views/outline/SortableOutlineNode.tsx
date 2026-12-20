@@ -25,6 +25,7 @@ import { useDraggable, useDroppable } from '@dnd-kit/core';
 import { motion } from 'framer-motion';
 import TextareaAutosize from 'react-textarea-autosize';
 import { DotsSixVertical, MagnifyingGlassPlus, Plus } from '@phosphor-icons/react';
+import { clsx } from 'clsx';
 import { cn } from '@/utils/cn';
 import { isMacOS } from '@/utils/platform';
 import { DsButton } from '@/components/ui/DsButton';
@@ -1392,7 +1393,8 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       style={rowStyle}
       data-node-id={node.id}
       data-outline-node-id={node.id}
-      className={cn(
+      className={clsx(
+        // Both outline-* classes are semantic. Tailwind's merger drops the row layout.
         "outline-node-row group",
         isCoarsePointer && !isRoot && "outline-touch-row",
         isFocused && "focused",
@@ -1855,9 +1857,9 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
       </div>
 
       {/* 悬停操作栏 */}
-      {!reciteMode && !isSelectMode && (
+      {!isRoot && !reciteMode && !isSelectMode && (
         <div className="node-actions">
-          {!isRoot && (
+          {!isCoarsePointer && (
             <>
               <DsButton variant="ghost"
                 className="action-btn"
@@ -1880,18 +1882,19 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
               >
                 <MagnifyingGlassPlus size={16} />
               </DsButton>
-              <OutlineNodeMenu
-                node={node}
-                isRoot={isRoot}
-                parentId={parentId}
-                indexInParent={indexInParent}
-                keymap={keymap}
-                onEditNote={handleOpenEditNote}
-                onOpenResourcePicker={onOpenResourcePicker}
-                onEnterSelectModeForNode={onEnterSelectMode}
-              />
             </>
           )}
+          <OutlineNodeMenu
+            node={node}
+            isRoot={isRoot}
+            parentId={parentId}
+            indexInParent={indexInParent}
+            keymap={keymap}
+            onZoomIn={onZoomIn}
+            onEditNote={handleOpenEditNote}
+            onOpenResourcePicker={onOpenResourcePicker}
+            onEnterSelectModeForNode={onEnterSelectMode}
+          />
         </div>
       )}
 

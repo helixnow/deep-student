@@ -38,6 +38,7 @@ import {
 } from '../cardSource';
 import {
   getReviewCardEditValues,
+  restoreLibraryTemplateFields,
   isClozeReviewCard,
   type EditableReviewCard,
   type ReviewEditTemplate,
@@ -219,7 +220,8 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
     templateId: card.template_id ?? null,
     extraFields: { ...(card.fields ?? {}), ...(card.extra_fields ?? {}) },
   }), [card]);
-  const isCloze = isClozeReviewCard(editable, template);
+  const previewCard = useMemo(() => restoreLibraryTemplateFields(card, template), [card, template]);
+  const isCloze = isClozeReviewCard(editable, previewCard.template_id ? template : null);
   const [draftClozeMode, setDraftClozeMode] = useState(false);
   const effectiveIsCloze = isCloze || draftClozeMode;
   const editValues = useMemo(
@@ -650,7 +652,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
               <>
                 {template ? (
                   /* 带模板的卡片：模板化正反面预览（含字段/标签与内嵌媒体），替代纯文本卡面 */
-                  <AnkiCardPreviewPanel card={card} template={template} />
+                  <AnkiCardPreviewPanel card={previewCard} template={previewCard.template_id ? template : null} />
                 ) : hasEmbeddedMedia ? (
                   /* 带嵌入式图片/音频的导入卡：展开时渲染真实图片与可播放音频 */
                   <div className="fc-lib-paper">

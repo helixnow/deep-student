@@ -465,15 +465,17 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
               onClick={onToggleCourseBase}
             ><Table size={14} /></IconButton>
           )}
-          <ExplorerOverflowMenu
-            label={t('notes:chrome.create')}
-            triggerText={t('notes:chrome.create')}
-            actions={explorerCreateActions}
-          />
-          <ExplorerOverflowMenu
-            label={t('notesWorkspace.explorer.moreActions', 'More actions')}
-            actions={explorerTailActions}
-          />
+          <div className="notes-explorer-menus">
+            <ExplorerOverflowMenu
+              label={t('notes:chrome.create')}
+              triggerText={t('notes:chrome.create')}
+              actions={explorerCreateActions}
+            />
+            <ExplorerOverflowMenu
+              label={t('notesWorkspace.explorer.moreActions', 'More actions')}
+              actions={explorerTailActions}
+            />
+          </div>
         </div>
       </header>
       <div className="notes-search">

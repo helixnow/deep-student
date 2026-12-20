@@ -38,7 +38,7 @@ describe('weekly report', () => {
     };
     expect(weeklyReportTitle(data, t)).toBe('学习周报 09.25–10.01');
     const md = buildWeeklyReportMarkdown(data, t);
-    expect(md).toContain('做题：20 道，正确率 40%（比上周 +100%）');
+    expect(md).toContain('做题：20 道，答对过的占 40%（同题每天只计一次）（比上周 +100%）');
     expect(md).toContain('番茄专注：50 分钟（完成 2 个番茄）（上周无记录）');
     expect(md).toContain('洛必达法则：掌握度 42%');
     expect(md).toContain('卡片 3 张、错题 2 道、笔记 1 篇');

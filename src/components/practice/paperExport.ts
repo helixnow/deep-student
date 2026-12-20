@@ -676,7 +676,6 @@ export async function exportPaperToFile(
       .replace(/[\\/:*?"<>|\r\n]/g, ' ')
       .trim()
       .slice(0, 80) || 'paper';
-  showGlobalNotification('info', t('batch.exporting'));
   const data = await buildPaperFile(paper, options);
   const extension =
     options.format === 'word' ? 'docx' : options.format === 'markdown' ? 'md' : 'pdf';

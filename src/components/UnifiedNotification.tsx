@@ -58,7 +58,9 @@ const shouldShowProgress = (progress: GlobalNotificationProgressMode | undefined
 export const UnifiedNotification: React.FC<NotificationProps> = ({ notification, onClose }) => {
   const { t } = useTranslation('common');
   const baseDuration = Math.min(6000 + (notification.message?.length ?? 0) * 20, 15000);
-  const DURATION = notification.action ? Math.max(12000, baseDuration) : baseDuration;
+  const passive = notification.type === 'success' && !notification.action && !notification.progress && !notification.title;
+  const DURATION = notification.action ? Math.max(12000, baseDuration)
+    : passive ? Math.min(3000 + notification.message.length * 35, baseDuration) : baseDuration;
   const [isClosing, setIsClosing] = useState(false);
   const [isActionPending, setIsActionPending] = useState(false);
   const [isHoverExpanded, setIsHoverExpanded] = useState(false);
@@ -205,6 +207,8 @@ export const UnifiedNotification: React.FC<NotificationProps> = ({ notification,
   }, []);
 
   const handleMouseEnter = () => {
+    // Taps also synthesize mouseenter, often without a matching mouseleave.
+    if (window.matchMedia?.('(hover: none)').matches) return;
     hoverRef.current = true;
     pauseTimer();
     if (collapseRef.current) { clearTimeout(collapseRef.current); collapseRef.current = null; }
@@ -246,15 +250,7 @@ export const UnifiedNotification: React.FC<NotificationProps> = ({ notification,
     if ((e.target as HTMLElement | null)?.closest('button')) return;
     if (expandRef.current) { clearTimeout(expandRef.current); expandRef.current = null; }
     if (collapseRef.current) { clearTimeout(collapseRef.current); collapseRef.current = null; }
-    setIsHoverExpanded((prev) => {
-      const next = !prev;
-      if (next) {
-        pauseTimer();
-      } else {
-        maybeResume();
-      }
-      return next;
-    });
+    setIsHoverExpanded((prev) => !prev);
   };
 
   if (!notification.visible) return null;
@@ -288,6 +284,7 @@ export const UnifiedNotification: React.FC<NotificationProps> = ({ notification,
     <div
       className={`unified-notification ${typeClass} ${borderClass} ${isClosing ? 'hide' : 'show'} ${isHoverExpanded ? 'expanded' : ''}`}
       style={progressStyle}
+      data-passive={passive || undefined}
       onClick={handleTapToggleExpand}
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}

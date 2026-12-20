@@ -652,7 +652,12 @@ export default definePlugin<{ recoveryOnly?: boolean }>({
           if (importedZip !== null) await ctx.files.rm(importedZip, { force: true }).catch(() => undefined);
           if (!keepLocal && createdPath !== null) await ctx.files.rm(createdPath, { force: true }).catch(() => undefined);
         }
-      })().catch((error: unknown) => job.fail(`ZIP 导出失败: ${error instanceof Error ? error.message : String(error)}`, error));
+      })().catch((error: unknown) => job.fail(
+        `ZIP 导出失败: ${error instanceof Error ? error.message : String(error)}`, error,
+        // A cancelled picker can leave a completed snapshot. Only report it
+        // after capture has succeeded and the local copy was retained.
+        keepLocal && createdPath !== null ? { backup_id: id, add_to_backup_list: true } : undefined,
+      ));
       return { job_id: job.id, kind: 'export', status: 'queued', message: 'ZIP 导出任务已启动，请通过 backup-job-progress 事件监听进度' };
     };
 

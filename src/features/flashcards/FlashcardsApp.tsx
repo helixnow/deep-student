@@ -162,9 +162,10 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
     const pending = consumePendingCardsHubScreen();
     if (pending) {
       if (screen === 'session') endSession();
-      setScreen(pending);
+      if (pending === 'compose') handleQuickNewCard();
+      else setScreen(pending);
     }
-  }, [applyLaunchPayload, embedded, endSession, screen, setScreen]);
+  }, [applyLaunchPayload, embedded, endSession, screen, setScreen, handleQuickNewCard]);
 
   useEventRegistry(
     !embedded
@@ -188,22 +189,24 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
             target: 'window',
             type: CARDS_HUB_SELECT_SCREEN_EVENT,
             listener: (event) => {
-              const targetScreen = (event as CustomEvent<{ screen?: CardsHubReviewScreen }>).detail?.screen;
+              const targetScreen = (event as CustomEvent<{ screen?: CardsHubReviewScreen | 'compose' }>).detail?.screen;
               if (
-                targetScreen === 'today'
+                targetScreen === 'compose'
+                || targetScreen === 'today'
                 || targetScreen === 'library'
                 || targetScreen === 'settings'
                 || targetScreen === 'scheduler'
               ) {
                 consumePendingCardsHubScreen();
                 if (screen === 'session') endSession();
-                setScreen(targetScreen);
+                if (targetScreen === 'compose') handleQuickNewCard();
+                else setScreen(targetScreen);
               }
             },
           },
         ]
       : [],
-    [embedded, screen, endSession, setScreen],
+    [embedded, screen, endSession, setScreen, handleQuickNewCard],
   );
   const screenTitle = screen === 'session'
     ? t('flashcards:session.title', { defaultValue: t('sidebar:navigation.cards_hub.review', { defaultValue: '复习' }) })

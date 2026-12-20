@@ -146,6 +146,20 @@ describe('ActivityTimeline thinking summary', () => {
     expect(summaryRow?.className).not.toContain('thinking-summary-row--pinned');
   });
 
+  it('keeps reasoning collapsed on narrow screens when a step fails and allows manual expansion', () => {
+    const original = window.matchMedia;
+    window.matchMedia = ((query: string) => ({ matches: query.includes('max-width') })) as typeof window.matchMedia;
+    try {
+      render(<ActivityTimeline blocks={[createThinkingBlock({ status: 'error', error: 'Timeout' })]} isStreaming={false} />);
+      const summary = screen.getByRole('button', { name: 'timeline.thinking.collapsed' });
+      expect(summary).toHaveAttribute('aria-expanded', 'false');
+      fireEvent.click(summary);
+      expect(summary).toHaveAttribute('aria-expanded', 'true');
+    } finally {
+      window.matchMedia = original;
+    }
+  });
+
   it('pins the summary row while the thinking chain is expanded', () => {
     render(<ActivityTimeline blocks={[createThinkingBlock()]} isStreaming={false} />);
 

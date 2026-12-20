@@ -43,6 +43,7 @@
     "replace_tag": "Rewrite",
     "error_tag": "Error",
     "replace_prompt": "Fix the problem in this sentence:\n{{text}}",
+    "context_prompt": "Identify and correct the problem with “{{focus}}” in this sentence.\n{{sentence}}",
     "error_prompt": "Find and fix the error in:\n{{text}}",
     "error_answer": "{{type}}: {{explanation}}",
     "saved": "Saved {{count}} error(s) to \"Essay mistakes\" for practice and review",

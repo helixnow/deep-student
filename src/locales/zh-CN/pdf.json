@@ -94,6 +94,7 @@
     "thumbnails": "缩略图",
     "highlight": "高亮",
     "highlight_mode_active": "高亮模式 · 划选文字即可高亮",
+    "highlight_mode_touch": "长按高亮",
     "highlight_mode_exit": "完成",
     "highlight_yellow": "黄色",
     "highlight_green": "绿色",

@@ -90,7 +90,7 @@ interface ResultPanelProps {
   /** 错误点入错题本 */
   onSaveMistakes?: (options?: { includeSuggestions?: boolean }) => void;
   isSavingMistakes?: boolean;
-  mistakesFeedback?: { tone: 'success' | 'info'; message: string } | null;
+  mistakesFeedback?: { tone: 'success' | 'info'; message: string; onOpen?: () => void } | null;
   onDismissMistakesFeedback?: () => void;
   roundNavigation?: {
     currentIndex: number;
@@ -351,8 +351,8 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
   }, [gradingResult]);
 
   const mistakeClassification = useMemo(
-    () => (gradingResult ? classifyEssayMistakeItems(gradingResult) : { errors: [], suggestions: [], all: [] }),
-    [gradingResult],
+    () => (gradingResult ? classifyEssayMistakeItems(gradingResult, originalText) : { errors: [], suggestions: [], all: [] }),
+    [gradingResult, originalText],
   );
   const eligibleMistakeCount =
     mistakeClassification.errors.length +
@@ -948,6 +948,11 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
               )}
             >
               <span className="min-w-0 break-words">{mistakesFeedback.message}</span>
+              {mistakesFeedback.onOpen && (
+                <DsButton size="sm" variant="ghost" className="shrink-0 [@media(pointer:coarse)]:min-h-11" onClick={mistakesFeedback.onOpen}>
+                  {t('essay_grading:mistakes.open')}
+                </DsButton>
+              )}
               {onDismissMistakesFeedback && (
                 <DsButton
                   type="button"

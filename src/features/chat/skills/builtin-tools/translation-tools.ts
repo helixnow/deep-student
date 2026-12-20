@@ -79,6 +79,8 @@ export const translationToolsSkill: SkillDefinition = {
 
 ## 标准工作流
 
+先划定原文边界。用户给出的引文、选区或资源正文是待译内容。把对术语、语气、保存位置的要求与原文分开，术语要求传入 terms。若末句既可能属于正文，又可能是给译者的指令，先向用户展示拟翻译的范围并确认，确认后再翻译和保存。
+
 1. 从用户文本或资源读取工具取得原文。用户指定资源库文档或页范围时，先 \`load_skills(["learning-resource"])\`，再用 \`builtin-resource_read\` 的 \`page_start/page_end\` 读取正文；不要把文件路径当成待翻译文本。
 2. 调用 translate_text。术语约束只使用内联 \`terms: [{src, dst}]\`；仓库没有可供 Agent 使用的 glossary 存取后端，因此不存在 \`glossary_id\` 参数，也不得编造该 ID。
 3. 检查返回的 \`translated_preview\`、\`translated_truncated\`、字符数与分段数。完整译文不超过安全输出上限时，返回还会带 \`translated\`；长译文不直接注入上下文，需要全文时用 translation_result_read 按 \`next_offset_chars\` 读到 \`has_more=false\`（失败或取消的部分结果同样可读，\`partial=true\`）。

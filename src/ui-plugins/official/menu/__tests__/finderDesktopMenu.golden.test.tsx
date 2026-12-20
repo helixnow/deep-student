@@ -5,11 +5,11 @@
  * Per shortcut kind (resource, resource without a type, folder, quick access, app, textbook app) and for the blank
  * area (default and configured desktop root): the menu DOM and rows, and for every row what clicking it does (the view's
  * navigation callbacks, the store, the rename field, the add-shortcut dialog, the root folder picker) and the menu
- * after. Touch layout (bottom sheet, the card's "more" button, the add tile), and the ways the menu closes or moves:
- * Escape (before and after its listeners attach), pointer down inside and outside, touch outside, scroll inside and
+ * after. Touch layout (long press, the compact menu, the add tile), and the ways the menu closes or moves:
+ * Escape (immediately and after a flush), pointer down inside and outside, touch outside, scroll inside and
  * outside, Android back, right-click on the menu, right-click on another card and on the blank area while open.
  * Labels come from the evidence zh-CN i18n double. Recorded without and with a UI kernel holding the official plugins;
- * both must equal the golden. Captured before the migration; the golden is never rewritten.
+ * both must equal the checked-in menu contract. Capture never overwrites an existing file.
  */
 import React from 'react';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -75,6 +75,8 @@ async function flush(rounds = 4) {
 beforeAll(() => { setTouch(false); });
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   useDesktopStore.setState({ shortcuts: [], desktopRoot: { ...DEFAULT_ROOT } });
   effects.log = [];
   setTouch(false);
@@ -119,6 +121,10 @@ function describeRows(panel: Element) {
 
 function menuState() {
   const panel = menu();
+  if (panel) {
+    expect(panel.parentElement?.className).toBe('finder-menu-layer');
+    expect(panel.parentElement?.style.zIndex).toBe('9050');
+  }
   return panel ? { className: panel.className, style: panel.getAttribute('style'), rows: describeRows(panel) } : null;
 }
 
@@ -165,26 +171,62 @@ async function recordMenu(open: Opener, options: { touch?: boolean; root?: Deskt
 }
 
 async function recordTouch() {
+  vi.stubGlobal('visualViewport', Object.assign(new EventTarget(), { width: 320, height: 568, offsetLeft: 0, offsetTop: 0 }));
   await renderView({ touch: true });
-  const more = card('线代笔记').querySelector<HTMLElement>('button')!;
-  const moreLabel = more.getAttribute('aria-label');
-  fireEvent.click(more, { clientX: 300, clientY: 200 });
+  const note = card('线代笔记');
+  expect(note.querySelector('button')).toBeNull();
+  expect(note.getAttribute('aria-haspopup')).toBe('menu');
+  const point = { clientX: 120, clientY: 140 };
+  const press = () => {
+    fireEvent.pointerDown(note, { ...point, pointerType: 'touch' });
+    fireEvent.touchStart(note, { touches: [point] });
+  };
+  vi.useFakeTimers();
+  try {
+    press();
+    fireEvent.pointerCancel(note);
+    fireEvent.touchCancel(note);
+    act(() => { vi.advanceTimersByTime(450); });
+    expect(menu()).toBeNull();
+
+    press();
+    act(() => { vi.advanceTimersByTime(449); });
+    expect(menu()).toBeNull();
+    act(() => { vi.advanceTimersByTime(1); });
+    const opened = menu();
+    expect(opened).not.toBeNull();
+    expect(opened?.parentElement?.dataset.compact).toBe('true');
+    // A WebView may send a native contextmenu and a compatibility click on release.
+    fireEvent.contextMenu(note, point);
+    fireEvent.pointerUp(note, { ...point, pointerType: 'touch' });
+    fireEvent.touchEnd(note);
+    fireEvent.click(note, { ...point, detail: 1 });
+    expect(document.querySelectorAll('[role=menu]')).toHaveLength(1);
+    expect(menu()).toBe(opened);
+  } finally {
+    vi.useRealTimers();
+  }
   await flush();
-  const shortcut = { moreLabel, html: menu()?.outerHTML ?? null, menu: menuState(), effects: [...effects.log] };
-  fireEvent.click(menuItems()[1]);
+  const shortcut = { html: menu()?.outerHTML ?? null, menu: menuState(), effects: [...effects.log] };
+  fireEvent.pointerDown(menuItems()[1], { pointerType: 'touch' });
+  fireEvent.click(menuItems()[1], { detail: 1 });
   await flush();
   const afterRename = { menu: menuState(), view: viewState() };
   cleanup();
 
   await renderView({ touch: true, root: CUSTOM_ROOT });
   const addTile = document.querySelector<HTMLElement>('button[aria-haspopup="menu"]')!;
+  vi.spyOn(addTile, 'getBoundingClientRect').mockReturnValue(new DOMRect(28, 160, 116, 108));
   fireEvent.click(addTile);
   await flush();
   const blank = { tile: addTile.outerHTML, html: menu()?.outerHTML ?? null, menu: menuState() };
   const steps: unknown[] = [];
   fireEvent.touchStart(menuItems()[0]);
   steps.push(['touch inside', menuState() !== null]);
-  fireEvent.touchStart(document.body);
+  const backdrop = document.querySelector('.finder-menu-dismiss')!;
+  fireEvent.touchStart(backdrop);
+  fireEvent.touchEnd(backdrop);
+  fireEvent.click(backdrop, { detail: 1 });
   steps.push(['touch outside', menuState() !== null]);
   fireEvent.click(addTile);
   await flush();
@@ -192,6 +234,7 @@ async function recordTouch() {
   await flush();
   steps.push(['add shortcut', menuState() !== null, viewState().dialog]);
   cleanup();
+  vi.unstubAllGlobals();
   return { shortcut, afterRename, blank, steps };
 }
 
@@ -203,12 +246,15 @@ async function recordDismissal() {
   await renderView();
   openShortcut('资料夹')();
   fireEvent.keyDown(document, { key: 'Escape' });
-  step('escape before listeners attach');
+  step('escape before flush');
+  await flush();
+  expect(menu()).toBeNull();
+  openShortcut('资料夹')();
   await flush();
   step('after flush');
   fireEvent.keyDown(document, { key: 'Enter' });
   step('other key');
-  fireEvent.mouseDown(menuItems()[0]);
+  fireEvent.pointerDown(menuItems()[0], { pointerType: 'mouse' });
   step('pointer down inside');
   fireEvent.scroll(menu()!);
   step('scroll inside');
@@ -226,7 +272,7 @@ async function recordDismissal() {
 
   openShortcut('资料夹')();
   await flush();
-  fireEvent.mouseDown(document.body);
+  fireEvent.pointerDown(document.body, { pointerType: 'mouse' });
   step('pointer down outside');
 
   openShortcut('资料夹')();
@@ -236,6 +282,7 @@ async function recordDismissal() {
 
   openShortcut('资料夹')();
   await flush();
+  fireEvent.pointerDown(document.body, { pointerType: 'touch' });
   fireEvent.touchStart(document.body);
   step('touch outside');
 
@@ -268,6 +315,7 @@ it('records the resource library desktop view menus for every shortcut kind and 
     expect(kernel.list()).toContain('dstu.ui.menu');
     const withKernel = await recordAll();
     if (process.env.FE_B9_CAPTURE_GOLDEN === '1') writeFileSync(GOLDEN, `${JSON.stringify(result, null, 2)}\n`, { flag: 'wx' });
+    expect(withKernel).toEqual(result);
     expect(withKernel).toEqual(JSON.parse(readFileSync(GOLDEN, 'utf8')));
   } finally {
     await kernel.dispose();

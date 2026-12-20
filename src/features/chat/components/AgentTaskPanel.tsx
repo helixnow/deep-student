@@ -39,10 +39,16 @@ import {
   DownloadSimple,
   SquaresFour,
   CardsThree,
+  TreeStructure,
+  Translate,
+  Exam,
+  PenNib,
 } from '@phosphor-icons/react';
 import type { Icon } from '@phosphor-icons/react';
 import type { StoreApi } from 'zustand';
 import { cn } from '@/utils/cn';
+import { getOfficialResourceTypeUi } from '@/shared/resource-types/lookup';
+import type { ResourceTypeUi } from '@/shared/resource-types/official';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassFor28, coarseHitClassForBadge16 } from '@/components/ui/coarseHit';
@@ -122,19 +128,22 @@ const ORIGIN_ICONS: Record<string, Icon> = {
   tool: MagnifyingGlass,
 };
 
-const ARTIFACT_KIND_ICONS: Record<ArtifactKind, Icon> = {
-  'generative-ui': SquaresFour,
-  'anki-cards': CardsThree,
-  note: Notebook,
-  file: FileIcon,
+const ARTIFACT_RESOURCE_ICONS: Record<ResourceTypeUi['refIconToken'], Icon> = {
+  NoteIcon: Notebook,
+  TextbookIcon: BookOpen,
+  ExamIcon: Exam,
+  EssayIcon: PenNib,
+  TranslationIcon: Translate,
+  MindmapIcon: TreeStructure,
+  GenericFileIcon: FileIcon,
 };
 
-const ARTIFACT_KIND_LABEL_KEYS: Record<ArtifactKind, string> = {
-  'generative-ui': 'generativeUi',
-  'anki-cards': 'ankiCards',
-  note: 'note',
-  file: 'file',
-};
+function artifactPresentation(kind: ArtifactKind) {
+  if (kind === 'generative-ui') return { icon: SquaresFour, labelKey: 'generativeUi' };
+  if (kind === 'anki-cards') return { icon: CardsThree, labelKey: 'ankiCards' };
+  const token = getOfficialResourceTypeUi(kind)?.refIconToken;
+  return { icon: token ? ARTIFACT_RESOURCE_ICONS[token] : FileIcon, labelKey: kind };
+}
 
 /** 产物分区行尾的相对时间（刚刚 / N 分钟前 / N 小时前 / N 天前） */
 function relativeTimeLabel(ts: number, t: TFunction): string {
@@ -810,12 +819,12 @@ export const AgentTaskPanel: React.FC<Props> = ({
                   )}
                   <div className="min-w-0 px-2 pb-2 [container-type:inline-size] md:px-4">
                     {artifacts.map((entry) => {
-                      const ArtifactIcon = ARTIFACT_KIND_ICONS[entry.kind];
+                      const { icon: ArtifactIcon, labelKey } = artifactPresentation(entry.kind);
                       const expandable = entry.kind === 'generative-ui' || entry.kind === 'anki-cards';
                       const isOpen = openArtifactId === entry.artifactId;
                       const kindLabel = entry.kind === 'anki-cards' && entry.cardCount !== undefined
                         ? t('artifacts.fallbackTitle.ankiCards', { count: entry.cardCount })
-                        : t(`artifacts.kind.${ARTIFACT_KIND_LABEL_KEYS[entry.kind]}`);
+                        : t(`artifacts.kind.${labelKey}`);
                       return (
                         <div key={entry.artifactId}>
                           <DsButton

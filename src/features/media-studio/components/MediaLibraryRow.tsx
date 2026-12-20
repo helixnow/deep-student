@@ -1,7 +1,7 @@
 /**
  * 音视频库列表行：16:9 缩略图（B 站封面 / 类型图标，底边是观看进度）· 名称 · 时长 / 最近观看 ·
  * 转写状态徽章 · ⋯ 菜单。进度条画在缩略图里，各行高度一致。
- * 触屏：整行 ≥ 64px、⋯ 按钮 44px；长按进入多选并勾选该行（页面未接多选时退回打开 ⋯ 菜单）。
+ * 触屏：轻触打开，长按显示行菜单，可从菜单直接选择当前条目。
  * 多选模式：行首显示勾选框，点整行切换勾选（不进入学习页），隐藏 ⋯ 菜单。
  */
 import React, { memo, useCallback, useState } from 'react';
@@ -9,6 +9,7 @@ import { useTranslation } from 'react-i18next';
 import {
   Check,
   CheckCircle,
+  CheckSquare,
   CircleNotch,
   DotsThree,
   FileArrowDown,
@@ -157,8 +158,9 @@ export interface MediaLibraryRowProps {
   selectMode?: boolean;
   selected?: boolean;
   onToggleSelect?: (item: MediaLibraryItem) => void;
-  /** 长按进入多选（并勾选该行）；不传时长按打开 ⋯ 菜单 */
-  onLongPressSelect?: (item: MediaLibraryItem) => void;
+  touchPrimary: boolean;
+  /** 进入多选并勾选该行 */
+  onSelectItem: (item: MediaLibraryItem) => void;
   /** 分组视图：所在分组已在分组标题里，元信息不再重复文件夹名 */
   hideFolder?: boolean;
 }
@@ -185,17 +187,19 @@ export const MediaLibraryRow = memo(function MediaLibraryRow({
   selectMode = false,
   selected = false,
   onToggleSelect,
-  onLongPressSelect,
+  touchPrimary,
+  onSelectItem,
   hideFolder = false,
 }: MediaLibraryRowProps) {
   const { t, i18n } = useTranslation(['mediaStudio', 'learningHub', 'common']);
-  const [menuOpen, setMenuOpen] = useState(false);
   // 状态徽章只渲染一处：手机与元信息同行，桌面在行尾（不能靠 sm:hidden——
   // study-shell-badge 自带 display 会盖掉 hidden，导致两处同时出现）
   const { isSmallScreen } = useBreakpoint();
-  const longPress = useLongPress({
-    onLongPress: () => (onLongPressSelect ? onLongPressSelect(item) : setMenuOpen(true)),
-    disabled: selectMode,
+  const inlineChip = isSmallScreen || touchPrimary;
+  const touchMenu = touchPrimary && !selectMode;
+  const desktopSelect = useLongPress({
+    onLongPress: () => onSelectItem(item),
+    disabled: touchPrimary || selectMode,
   });
 
   const duration = formatDuration(item.durationMs);
@@ -216,6 +220,34 @@ export const MediaLibraryRow = memo(function MediaLibraryRow({
   const displayName = item.isLink ? stripBilibiliExtension(item.name) : item.name;
   const act = useCallback((action: MediaRowAction) => onAction(item, action), [item, onAction]);
 
+  const rowButton = (
+    <DsButton
+      variant="ghost"
+      onClick={() => (selectMode ? onToggleSelect?.(item) : onOpen(item))}
+      {...(!touchPrimary ? desktopSelect.bind : undefined)}
+      {...(selectMode
+        ? { role: 'checkbox', 'aria-checked': selected, 'aria-label': t('mediaStudio:select.row', { name: displayName }) }
+        : { 'aria-label': t('mediaStudio:row.open', { name: displayName }) })}
+      className="!h-auto min-w-0 flex-1 !justify-start gap-3 !p-0 text-left hover:!bg-transparent"
+    >
+      {selectMode ? <SelectMark checked={selected} /> : null}
+      <MediaThumb item={item} icon={<Icon size={20} weight="duotone" />} ratio={finished ? null : ratio} duration={duration} />
+      <span className="flex min-w-0 flex-1 flex-col gap-1">
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="min-w-0 truncate text-sm font-medium text-foreground">{displayName}</span>
+          {finished ? (
+            <CheckCircle size={14} weight="fill" className="shrink-0 text-success" aria-label={t('mediaStudio:row.finished')} />
+          ) : null}
+        </span>
+        <span className="flex min-w-0 items-center gap-2">
+          {/* 手机：状态徽章与元信息同一行（桌面在行尾） */}
+          {inlineChip ? <MediaStatusChip item={item} /> : null}
+          <span className="min-w-0 truncate text-xs text-muted-foreground tabular-nums">{meta}</span>
+        </span>
+      </span>
+    </DsButton>
+  );
+
   return (
     <li data-media-row={item.id}>
       <div
@@ -224,50 +256,34 @@ export const MediaLibraryRow = memo(function MediaLibraryRow({
           selectMode && selected && 'rounded-lg border-transparent bg-primary/[0.06] ring-1 ring-inset ring-primary/45',
         )}
       >
-        {/* 主体：整块可点进入学习页；多选模式下切换勾选 */}
-        <DsButton
-          variant="ghost"
-          onClick={() => (selectMode ? onToggleSelect?.(item) : onOpen(item))}
-          {...longPress.bind}
-          {...(selectMode
-            ? { role: 'checkbox', 'aria-checked': selected, 'aria-label': t('mediaStudio:select.row', { name: displayName }) }
-            : { 'aria-label': t('mediaStudio:row.open', { name: displayName }) })}
-          className="!h-auto min-w-0 flex-1 !justify-start gap-3 !p-0 text-left hover:!bg-transparent"
-        >
-          {selectMode ? <SelectMark checked={selected} /> : null}
-          <MediaThumb item={item} icon={<Icon size={20} weight="duotone" />} ratio={finished ? null : ratio} duration={duration} />
-          <span className="flex min-w-0 flex-1 flex-col gap-1">
-            <span className="flex min-w-0 items-center gap-2">
-              <span className="min-w-0 truncate text-sm font-medium text-foreground">{displayName}</span>
-              {finished ? (
-                <CheckCircle size={14} weight="fill" className="shrink-0 text-success" aria-label={t('mediaStudio:row.finished')} />
-              ) : null}
-            </span>
-            <span className="flex min-w-0 items-center gap-2">
-              {/* 手机：状态徽章与元信息同一行（桌面在行尾） */}
-              {isSmallScreen ? <MediaStatusChip item={item} /> : null}
-              <span className="min-w-0 truncate text-xs text-muted-foreground tabular-nums">{meta}</span>
-            </span>
-          </span>
-        </DsButton>
-
-        {isSmallScreen ? null : <MediaStatusChip item={item} />}
+        {!touchMenu && rowButton}
+        {!inlineChip && <MediaStatusChip item={item} />}
 
         {selectMode ? null : (
-          <AppMenu open={menuOpen} onOpenChange={setMenuOpen}>
-            <AppMenuTrigger asChild>
-              <DsButton
-                variant="ghost"
-                size="icon"
-                iconOnly
-                aria-label={t('mediaStudio:row.more', { name: displayName })}
-                title={t('common:more')}
-                className="!h-8 !w-8 shrink-0 text-muted-foreground"
-              >
-                <DotsThree size={18} weight="bold" aria-hidden="true" />
-              </DsButton>
+          <AppMenu
+            mode={touchMenu ? 'context' : 'dropdown'}
+            className={touchMenu ? 'min-w-0 flex-1' : undefined}
+          >
+            <AppMenuTrigger asChild longPress={touchMenu}>
+              {touchMenu ? rowButton : (
+                <DsButton
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
+                  aria-label={t('mediaStudio:row.more', { name: displayName })}
+                  title={t('common:more')}
+                  className="!h-8 !w-8 shrink-0 text-muted-foreground"
+                >
+                  <DotsThree size={18} weight="bold" aria-hidden="true" />
+                </DsButton>
+              )}
             </AppMenuTrigger>
-            <AppMenuContent align="end" width={220}>
+            <AppMenuContent align="end" width={220} maxHeight={touchMenu ? 'min(320px, 60dvh)' : undefined}>
+              {touchMenu && (
+                <AppMenuItem icon={<CheckSquare size={15} aria-hidden="true" />} onClick={() => onSelectItem(item)}>
+                  {t('mediaStudio:select.toggle')}
+                </AppMenuItem>
+              )}
               <AppMenuItem icon={<FileArrowUp size={15} aria-hidden="true" />} onClick={() => act({ type: 'importSubtitle' })}>
                 {t('learningHub:mediaTranscript.import')}
               </AppMenuItem>
@@ -287,22 +303,22 @@ export const MediaLibraryRow = memo(function MediaLibraryRow({
                       : format === 'vtt'
                         ? 'learningHub:mediaTranscript.exportVtt'
                         : 'learningHub:mediaTranscript.exportTxt',
-                )}
+                  )}
+                </AppMenuItem>
+              ))}
+              <AppMenuSeparator />
+              <AppMenuItem icon={<PencilSimple size={15} aria-hidden="true" />} onClick={() => act({ type: 'rename' })}>
+                {t('mediaStudio:row.rename')}
               </AppMenuItem>
-            ))}
-            <AppMenuSeparator />
-            <AppMenuItem icon={<PencilSimple size={15} aria-hidden="true" />} onClick={() => act({ type: 'rename' })}>
-              {t('mediaStudio:row.rename')}
-            </AppMenuItem>
-            <AppMenuItem icon={<FolderOpen size={15} aria-hidden="true" />} onClick={() => act({ type: 'reveal' })}>
-              {t('mediaStudio:row.reveal')}
-            </AppMenuItem>
-            <AppMenuSeparator />
-            <AppMenuItem icon={<Trash size={15} aria-hidden="true" />} destructive onClick={() => act({ type: 'delete' })}>
-              {t('mediaStudio:row.delete')}
-            </AppMenuItem>
-          </AppMenuContent>
-        </AppMenu>
+              <AppMenuItem icon={<FolderOpen size={15} aria-hidden="true" />} onClick={() => act({ type: 'reveal' })}>
+                {t('mediaStudio:row.reveal')}
+              </AppMenuItem>
+              <AppMenuSeparator />
+              <AppMenuItem icon={<Trash size={15} aria-hidden="true" />} destructive onClick={() => act({ type: 'delete' })}>
+                {t('mediaStudio:row.delete')}
+              </AppMenuItem>
+            </AppMenuContent>
+          </AppMenu>
         )}
       </div>
     </li>

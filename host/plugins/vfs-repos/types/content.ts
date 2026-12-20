@@ -414,7 +414,7 @@ export interface EssayRepository {
   getEssay(conn: SqlExecutor, essayId: string): VfsEssay | null;
   getEssayContent(conn: SqlExecutor, essayId: string): string | null;
   searchEssays(conn: SqlExecutor, query: string, limit: number): VfsEssay[];
-  createEssay(conn: SqlExecutor, params: VfsCreateEssayParams): VfsEssay;
+  createEssay(conn: SqlExecutor, params: VfsCreateEssayParams, newSessionTitle?: string): VfsEssay;
   createEssayWithConn(conn: SqlExecutor, params: VfsCreateEssayParams): VfsEssay;
   updateGradingResult(conn: SqlExecutor, essayId: string, gradingResult: JsonValue,
     score: number | null): void;

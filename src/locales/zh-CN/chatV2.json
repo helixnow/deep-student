@@ -141,6 +141,7 @@
     "sessionLoadFailedMessage": "已自动创建新会话，如有需要请检查网络或重启应用",
     "sessionLoadFailed": "会话加载失败",
     "streamInterrupted": "流式响应中断",
+    "streamTimeout": "等待模型回复超时。已收到的内容会保留，请在原消息处继续生成或重试。",
     "contextWindowExceeded": "当前输入仍超过模型的上下文预算。已尝试回收历史内容；请减少当前附件、手动压缩上下文，或选择更大窗口的模型后重试。",
     "chooseLargerModel": "选择更大窗口模型",
     "abortFailed": "中断失败",
@@ -902,6 +903,7 @@
       "citationsCount": "引用 {{count}}"
     },
     "mcpTool": {
+      "invalidArguments": "这次操作的参数格式不完整，未能执行。",
       "title": "工具调用",
       "unknownTool": "未知工具",
       "input": "输入参数",
@@ -3084,6 +3086,10 @@
       "ankiCardLabel": "卡片 {{id}}（{{fields}}）"
     },
     "kind": {
+      "mindmap": "思维导图",
+      "translation": "翻译",
+      "exam": "题目集",
+      "essay": "作文批改",
       "generativeUi": "生成式 UI",
       "ankiCards": "Anki 卡片",
       "note": "笔记",

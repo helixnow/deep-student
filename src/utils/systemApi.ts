@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { readShellPlatform } from '../ui-kernel/services/shell-platform';
 import { BACKUP_LOCALSTORAGE_KEYS, BACKUP_LOCALSTORAGE_PREFIXES, isBackupEligibleKey } from '../../contracts/backup-preferences';
 import { getErrorMessage } from './errorUtils';
 import { t } from './i18n';
@@ -242,6 +243,12 @@ export async function clearTestSlots(): Promise<string> {
 }
 
 export async function restartApp(): Promise<void> {
+  // The mobile Host lives in a page Worker. Reload creates a new Worker and
+  // runs all startup gates again, including pending restore activation.
+  if (readShellPlatform()?.kind === 'mobile') {
+    window.location.reload();
+    return;
+  }
   return invoke<void>('restart_app');
 }
 

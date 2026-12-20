@@ -205,6 +205,7 @@ export function AppShellChrome(props: AppShellChromeProps) {
   } = interactions;
 
   const [chatPaneTarget, setChatPaneTarget] = useState<HTMLDivElement | null>(null);
+  const [pomodoroDock, setPomodoroDock] = useState<HTMLDivElement | null>(null);
   const headerPortalValue = React.useMemo(() => ({
     ...desktopShellHeaderPortalValue,
     chatPaneTarget,
@@ -559,6 +560,8 @@ export function AppShellChrome(props: AppShellChromeProps) {
 
             </div>
           </main>
+          <DailySprintHost />
+          <div ref={setPomodoroDock} data-shell-slot="pomodoro" className="shrink-0 empty:hidden" />
         </div>
 
       </div>
@@ -610,11 +613,10 @@ export function AppShellChrome(props: AppShellChromeProps) {
       <CommandPaletteOutlet />
 
       {/* Global Pomodoro Timer（workbench 激活时药丸让位给菜单栏/番茄窗投射） */}
-      <GlobalPomodoroWidget workbenchActive={workbenchActive} />
+      <GlobalPomodoroWidget workbenchActive={workbenchActive} dockTarget={pomodoroDock} />
 
       {/* 跨题目集的到期错题复习（「今日待复习 · 错题」各入口共用，两种壳都挂在这里） */}
       <DueMistakesReviewHost />
-      <DailySprintHost />
 
       {/* 🆕 首启欢迎引导（协议同意后、未配置 AI 服务时展示一次） */}
       {welcomeOnboardingOpen && (

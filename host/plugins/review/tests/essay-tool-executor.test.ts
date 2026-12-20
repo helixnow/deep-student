@@ -57,15 +57,16 @@ async function installReview(withVfs = true) {
   const repo = new EssayRepo();
   const script: GradingScript = { requests: [], next: 'ok' };
   const grading = {
-    async stream(request: Wire.GradingRequest): Promise<Wire.GradingResponse | null> {
+    async stream(request: Wire.GradingRequest, _emit: unknown, _signal: AbortSignal, newSessionTitle?: string): Promise<Wire.GradingResponse | null> {
       script.requests.push(request);
       if (script.next === 'pending') return new Promise(() => undefined);
       if (script.next === 'fail') throw Object.assign(new Error('raw'), { value: { error_type: 'LLM', message: '模型调用失败', details: null } });
       const essay = repo.createEssay(conn, {
         content: request.input_text, sessionId: request.session_id, roundNumber: request.round_number,
+        essayType: request.essay_type, gradeLevel: request.grade_level, customPrompt: request.custom_prompt,
         gradingResult: { result: `## 第${request.round_number}轮批改\n结构清晰`, overall_score: 85.3 },
         score: 85, dimensionScores: [{ name: '内容', score: 50 }],
-      });
+      }, newSessionTitle);
       return { round_id: essay.id, session_id: request.session_id, round_number: request.round_number,
         grading_result: '', overall_score: Math.fround(85.3), dimension_scores_json: null, created_at: essay.createdAt };
     },
@@ -155,6 +156,19 @@ describe('EssayGradingExecutor definition', () => {
 });
 
 describe('EssayGradingExecutor through the review plugin', () => {
+  it('distinguishes a shortened tool preview from the stored grading', async () => {
+    const { executor, repo, conn } = await installReview();
+    const session = repo.createSession(conn, { title: 'Report' });
+    const result = '段落'.repeat(1200) + '结尾';
+    const essay = repo.createEssay(conn, {
+      content: 'My report', sessionId: session.id, roundNumber: 1, gradingResult: { result },
+    });
+    const waited = await call(executor, 'essay_grade_wait', { session_id: session.id, round_number: 1 });
+    expect(waited.output.gradingResultTruncated).toBe(true);
+    expect(waited.output.grading_result).not.toContain('结尾');
+    expect(repo.getEssay(conn, essay.id)?.gradingResult).toMatchObject({ result });
+  });
+
   it('grades in the background, waits for completion and reads sessions, rounds and results', async () => {
     const { executor, script } = await installReview();
     const started = await call(executor, 'builtin-essay_grade', {
@@ -171,6 +185,7 @@ describe('EssayGradingExecutor through the review plugin', () => {
     const waited = await call(executor, 'essay_grade_wait', { task_id: started.output.task_id });
     expect(waited.output).toMatchObject({
       task_id: started.output.task_id, status: 'completed', session_id: started.output.session_id, round_number: 1,
+      gradingResultTruncated: false,
       overall_score: 85.3, grading_result: '## 第1轮批改\n结构清晰', dimension_scores: [{ name: '内容', score: 50 }],
     });
     expect(typeof waited.output.finished_at_ms).toBe('number');
@@ -225,6 +240,7 @@ describe('EssayGradingExecutor through the review plugin', () => {
     const failed = await call(executor, 'essay_grade_wait', { task_id: failing.output.task_id });
     expect(failed.result).toMatchObject({ success: false, error: '批改任务失败：模型调用失败' });
 
+    expect(conn.pluck('SELECT COUNT(*) FROM essay_sessions')).toBe(0);
     script.next = 'pending';
     const pending = await call(executor, 'essay_grade', { text: '内容' });
     const timeout = await call(executor, 'essay_grade_wait', { task_id: pending.output.task_id, timeout_ms: 0 });

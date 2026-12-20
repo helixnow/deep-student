@@ -741,7 +741,7 @@
     "usedReferences": "已使用 {{count}} 项参考资料",
     "modelLabel": "出题模型（可选）",
     "modelFollowSettings": "跟随设置",
-    "modelHint": "留空则使用「设置 → 模型分配 → AI 出题模型」中配置的模型",
+    "modelHint": "留空将使用默认对话模型。要用其他模型，请在此选择。",
     "skipReason": {
       "text_extract_failed": "未提取到文本，且没有可用的页面图",
       "file_not_found": "文件不存在",
@@ -860,7 +860,7 @@
     "errorCausePrefix": "错因：",
     "tagsPrefix": "考点：",
     "errorCause": {
-      "neverCorrect": "从未答对",
+      "neverCorrect": "练习未答对",
       "repeatedErrors": "反复出错",
       "highErrorRate": "高错误率",
       "stale": "久未复习"

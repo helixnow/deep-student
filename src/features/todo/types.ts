@@ -46,6 +46,12 @@ export interface TodoItem {
 export type TodoStatus = 'pending' | 'completed' | 'cancelled';
 export type TodoPriority = 'none' | 'low' | 'medium' | 'high' | 'urgent';
 
+/** 子任务从父任务进入时，返回到仍在当前视图中的父项。 */
+export function detailBackTarget(items: readonly TodoItem[], selected?: TodoItem | null): string | null {
+  const parentId = selected?.parentId;
+  return parentId && items.some((item) => item.id === parentId) ? parentId : null;
+}
+
 export interface TodoActiveSummary {
   todayItems: TodoSummaryItem[];
   overdueItems: TodoSummaryItem[];

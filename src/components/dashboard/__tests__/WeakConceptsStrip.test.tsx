@@ -30,6 +30,16 @@ describe('WeakConceptsStrip', () => {
     expect(detail.content).toContain('题目集');
   });
 
+  it('updates mastery on settlement while the home page remains mounted', async () => {
+    invoke.mockResolvedValueOnce({ weakest: [{ conceptKey: '速度', score: 0.41 }] })
+      .mockResolvedValueOnce({ weakest: [{ conceptKey: '速度', score: 0.58 }] });
+    render(<WeakConceptsStrip />);
+    expect(await screen.findByText('41%')).toBeInTheDocument();
+    window.dispatchEvent(new CustomEvent('learning-today:refresh'));
+    expect(await screen.findByText('58%')).toBeInTheDocument();
+    expect(screen.queryByText('41%')).toBeNull();
+  });
+
   it('renders nothing without mastery data', async () => {
     invoke.mockRejectedValue(new Error('no db'));
     const { container } = render(<WeakConceptsStrip />);

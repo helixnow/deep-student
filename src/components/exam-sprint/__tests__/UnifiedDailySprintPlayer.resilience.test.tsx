@@ -280,6 +280,7 @@ describe('UnifiedDailySprintPlayer resilience, mobile UX, rescue tools, images &
     // Mobile docked state: collapsed compact return bar, not fullscreen dialog
     const docked = screen.getByTestId('unified-daily-sprint-player');
     expect(docked.getAttribute('data-mobile-docked')).toBe('true');
+    expect(docked.classList.contains('fixed')).toBe(false);
     expect(screen.getByTestId('sprint-return-from-source').textContent).toContain('正在查看来源 · 回到冲刺');
 
     // Android back first returns from source view back into the sprint without closing

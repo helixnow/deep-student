@@ -6,6 +6,7 @@
  * to the persisted rounds. Session and round reads go straight to the VFS essay repository
  * (Rust `VfsEssayRepo`); the pipeline and grading modes come from the `essayGrading` service.
  */
+import { nanoid } from 'nanoid';
 import type * as Wire from '../../../../contracts/ipc/generated/L15-review-analytics.ts';
 import type { ExecutionContext, ToolCall, ToolExecutor, ToolResultInfo, ToolSensitivity } from '../../chat/api.ts';
 import { AppError, strip_tool_namespace } from '../../../platform/errors/api.ts';
@@ -33,7 +34,7 @@ export const ESSAY_TOOL_NAMES = [
 
 export interface EssayToolGrading {
   stream(request: Wire.GradingRequest, emit: (event: string, payload: unknown) => void,
-    signal: AbortSignal): Promise<Wire.GradingResponse | null>;
+    signal: AbortSignal, newSessionTitle?: string): Promise<Wire.GradingResponse | null>;
   getModes(): Promise<Wire.GradingMode[]>;
   /** `CustomModeManager::list_modes` (custom modes and built-in overrides). */
   listCustomModes(): Promise<Wire.GradingMode[]>;
@@ -264,6 +265,7 @@ export class EssayGradingExecutor implements ToolExecutor {
     const sessionArg = asStr(args.session_id);
 
     let sessionId: string;
+    let newSessionTitle: string | undefined;
     let roundNumber: number;
     let previousResult: string | null = null;
     let previousInput: string | null = null;
@@ -291,15 +293,9 @@ export class EssayGradingExecutor implements ToolExecutor {
       roundNumber = latest + 1;
     } else {
       const rawTitle = asStr(args.title);
-      const title = rawTitle !== null && rustTrim(rawTitle) !== '' ? rustTrim(rawTitle) : `作文批改：${takeChars(text, 20)}`;
-      let session;
-      try {
-        session = essays.repo.createSession(essays.conn, {
-          title, essayType: essayType === '' ? null : essayType, gradeLevel: gradeLevel === '' ? null : gradeLevel,
-          customPrompt,
-        });
-      } catch (error) { throw new Error(`创建批改会话失败: ${toolErrorText(error)}`); }
-      sessionId = session.id;
+      newSessionTitle = rawTitle !== null && rustTrim(rawTitle) !== '' ? rustTrim(rawTitle) : `作文批改：${takeChars(text, 20)}`;
+      // Reserve the ID for task polling. The streaming service persists it only on success.
+      sessionId = `essay_session_${nanoid(10)}`;
       roundNumber = 1;
     }
 
@@ -318,7 +314,7 @@ export class EssayGradingExecutor implements ToolExecutor {
     const emit = (event: string, payload: unknown): void => { if (windowed) this.deps.emit(event, payload); };
     this.deps.spawn(async () => {
       let outcome: { response: Wire.GradingResponse | null } | { error: string };
-      try { outcome = { response: await grading.stream(request, emit, new AbortController().signal) }; }
+      try { outcome = { response: await grading.stream(request, emit, new AbortController().signal, newSessionTitle) }; }
       catch (error) { outcome = { error: essayErrorText(error) }; }
       const state = this.tasks.get(taskId);
       if (state === undefined) return;
@@ -414,7 +410,9 @@ export class EssayGradingExecutor implements ToolExecutor {
           let essay: VfsEssay | null = null;
           try { essay = this.round(essays, sid, round); } catch { essay = null; }
           if (essay !== null) {
-            payload.grading_result = truncateEssayChars(extractResultText(essay.gradingResult), MAX_RESULT_CHARS_IN_TOOL_OUTPUT);
+            const resultText = extractResultText(essay.gradingResult);
+            payload.grading_result = truncateEssayChars(resultText, MAX_RESULT_CHARS_IN_TOOL_OUTPUT);
+            payload.gradingResultTruncated = charCount(resultText) > MAX_RESULT_CHARS_IN_TOOL_OUTPUT;
             if (essay.dimensionScores !== undefined && essay.dimensionScores !== null) {
               payload.dimension_scores = essay.dimensionScores;
             }

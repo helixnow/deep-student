@@ -452,6 +452,11 @@
     "operationFailed": "Operation failed",
     "listDeleted": "Deleted list \"{{title}}\"",
     "itemDeleted": "Deleted \"{{title}}\"",
+    "itemCompleted": "Completed “{{title}}”",
+    "completedWithChildren": "{{count}} subtasks still open. Marked “{{title}}” complete.",
+    "completedWithChildren_one": "One subtask still open. Marked “{{title}}” complete.",
+    "completedWithChildren_other": "{{count}} subtasks still open. Marked “{{title}}” complete.",
+    "reopenOccurrence": "Reopen this task",
     "undo": "Undo"
   },
   "apiErrors": {
@@ -487,6 +492,7 @@
     "showCompleted": "Show Completed",
     "priority": "Priority",
     "allPriorities": "All priorities",
+    "priorityActive": "Filtering by {{priority}} priority",
     "viewOptions": "View",
     "display": "Display",
     "clearFilter": "Clear filter"
@@ -529,6 +535,7 @@
     "inboxClearWithToday": "Inbox is clear · {{count}} due today",
     "listEmptyWithToday": "\"{{list}}\" is empty · {{count}} due today",
     "inboxClearWithTodayHint": "Your active tasks are scheduled in Today or other lists.",
+    "otherPendingLists": "These lists have unfinished tasks",
     "viewTodayWithCount": "View Today ({{count}})",
     "upcomingClear": "Nothing due in the next 7 days",
     "upcomingClearHint": "Use quick add to leave a note for your future self.",
@@ -544,6 +551,7 @@
     "continueEditing": "Keep editing",
     "discardChanges": "Discard changes",
     "title": "Details",
+    "focusDurationHint": "The timer uses your Pomodoro settings. Estimates in the description do not change it.",
     "updatedAt": "Updated {{date}}",
     "reminderAtTime": "At due time",
     "reminderBefore15": "15 min before",

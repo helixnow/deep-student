@@ -20,6 +20,7 @@ const {
   loadMasteryMock,
   lastMindMapViewProps,
   useMobileScreenMock,
+  useCoarsePointerMock,
   backHandlers,
   registerBackHandlerMock,
   stableT,
@@ -36,6 +37,7 @@ const {
       current: null as Record<string, unknown> | null,
     },
     useMobileScreenMock: vi.fn(() => false),
+    useCoarsePointerMock: vi.fn(() => false),
     backHandlers: handlers,
     registerBackHandlerMock: vi.fn((handler: () => boolean, priority = 10) => {
       const entry = { handler, priority, seq: ++seq };
@@ -207,7 +209,7 @@ vi.mock('../hooks/useMindMapClipboard', () => ({
 }));
 
 vi.mock('../hooks/useCoarsePointer', () => ({
-  useCoarsePointer: () => false,
+  useCoarsePointer: () => useCoarsePointerMock(),
   useMobileScreen: () => useMobileScreenMock(),
 }));
 
@@ -244,8 +246,8 @@ import {
   requestFlashcardsDueRefresh,
 } from '@/events/flashcards';
 import { DS_MINDMAP_FLASHCARD_PROJECTED_EVENT } from '../interop/mindmapCardProjection';
-import { createMindMapStore, MindMapStoreContext } from '../store';
-import { MindMapContentView } from '../MindMapContentView';
+import { createMindMapStore, getMindMapStoreForResource, MindMapStoreContext } from '../store';
+import { MindMapContentView, type MindMapContentViewHandle } from '../MindMapContentView';
 import { MindMapToolbar } from '../components/shell/MindMapToolbar';
 import {
   MindMapFormatDock,
@@ -320,6 +322,7 @@ describe('MindMapContentView shell modules', () => {
     loadMasteryMock.mockReset().mockResolvedValue({});
     lastMindMapViewProps.current = null;
     useMobileScreenMock.mockReset().mockReturnValue(false);
+    useCoarsePointerMock.mockReset().mockReturnValue(false);
     backHandlers.splice(0);
     registerBackHandlerMock.mockClear();
   });
@@ -672,6 +675,42 @@ describe('MindMapContentView shell modules', () => {
       );
 
       expect(screen.getByTestId('mock-format-bar')).toBeInTheDocument();
+    });
+
+    it.each(['outline', 'mindmap'] as const)('restores edits from the touch history controls in %s', (currentView) => {
+      const store = createMindMapStore();
+      store.setState({ document: createSampleDocument() });
+      const onOverlayPanelChange = vi.fn();
+      render(
+        <MindMapStoreContext.Provider value={store}>
+          <MindMapMobileSubviews
+            currentView={currentView}
+            keymap="deep-student"
+            overlayPanel="more"
+            onOverlayPanelChange={onOverlayPanelChange}
+            showMasteryOverlay={false}
+            onOpenSearch={vi.fn()}
+            onEnterPresentation={vi.fn()}
+            onToggleMasteryOverlay={vi.fn()}
+            onStartAssociation={vi.fn()}
+            onImport={vi.fn()}
+            onExport={vi.fn()}
+          />
+        </MindMapStoreContext.Provider>,
+      );
+
+      const undo = screen.getByRole('button', { name: 'mindmap:toolbar.undo' });
+      const redo = screen.getByRole('button', { name: 'mindmap:toolbar.redo' });
+      expect(undo).toBeDisabled();
+      expect(redo).toBeDisabled();
+      act(() => { store.getState().updateNode('b1', { text: '图与遍历' }); });
+      fireEvent.click(undo);
+      expect(onOverlayPanelChange).toHaveBeenCalledWith(null);
+      expect(store.getState().document.root.children[0].text).toBe('树与图');
+      expect(redo).toBeEnabled();
+      fireEvent.click(redo);
+      expect(store.getState().document.root.children[0].text).toBe('图与遍历');
+      expect(redo).toBeDisabled();
     });
 
     it('hides canvas-only rows and panels in MindMapMobileSubviews during outline mode', () => {
@@ -1222,6 +1261,24 @@ describe('MindMapContentView shell modules', () => {
       expect(screen.getByTestId('mock-mindmap-view')).toBeInTheDocument();
       expect(screen.getByTestId('mock-format-bar')).toBeInTheDocument();
       expect(screen.getByTestId('mock-style-settings')).toHaveAttribute('data-open', 'false');
+    });
+
+    it.each([true, false])('preserves the camera on plain switches and refits edited touch outlines (touch %s)', async (touch) => {
+      useCoarsePointerMock.mockReturnValue(touch);
+      const ref = React.createRef<MindMapContentViewHandle>();
+      const id = 'mm-viewport-test';
+      render(<MindMapContentView ref={ref} resourceId={id} isActive />);
+      await screen.findByTestId('mock-mindmap-view');
+      const store = getMindMapStoreForResource(id)!;
+      const viewport = { x: -200, y: 150, zoom: 1 };
+      act(() => { store.getState().setViewViewport('mindmap', viewport); });
+      act(() => { ref.current!.switchView('outline'); });
+      act(() => { ref.current!.switchView('mindmap'); });
+      expect(lastMindMapViewProps.current?.initialViewport).toEqual(viewport);
+      act(() => { ref.current!.switchView('outline'); });
+      act(() => { store.getState().addNode('root', 0); });
+      act(() => { ref.current!.switchView('mindmap'); });
+      expect(lastMindMapViewProps.current?.initialViewport).toEqual(touch ? null : viewport);
     });
 
     it('starts with the mobile format dock collapsed and closes it by toolbar or blank canvas tap', async () => {

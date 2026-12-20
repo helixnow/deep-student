@@ -220,7 +220,7 @@ export const InlineEditText = React.memo(function InlineEditText({
       aria-label={ariaLabel}
       placeholder={placeholder}
       style={autoSize ? {
-        width: `min(calc(${getTextWidthEm(editValue)}em + 10px), 100%)`,
+        width: `min(calc(${getTextWidthEm(editValue || placeholder || '')}em + 10px), 100%)`,
       } : undefined}
       className={cn(
         // 基础样式 - 继承父元素字体

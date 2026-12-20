@@ -9,6 +9,9 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { cn } from '@/utils/cn';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
+import { registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBackCoordinator';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassFor24, coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
@@ -152,6 +155,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
   const { t } = useTranslation(['exam_sheet', 'common', 'practice', 'learningHub']);
   // 容器实宽 <768：表格自动切紧凑卡片流（兼顾 480px 学习桌面分屏子窗与手机），确认改行内条
   const { isSmallScreen, isCompact, isLg } = useBreakpoint();
+  const touchMenus = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const isCompactContainer = isCompact ?? isSmallScreen;
   const showWideColumns = isLg ?? !isSmallScreen;
   
@@ -159,14 +163,35 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
   const [filters, setFilters] = useState<QuestionFilters>(controlledFilters ?? {});
   const [showFilters, setShowFilters] = useState(false);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
-  // 移动端卡片操作区行内展开的题目 id（一次只展开一张卡）
-  const [expandedActionId, setExpandedActionId] = useState<string | null>(null);
   
   // 内联二次确认状态（吸底确认条，桌面/移动端统一，不用模态框）
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [singleDeleteId, setSingleDeleteId] = useState<string | null>(null);
   const [singleResetId, setSingleResetId] = useState<string | null>(null);
+  const viewRef = useRef<HTMLDivElement>(null);
+  const cancelConfirmation = useCallback(() => {
+    setDeleteConfirmOpen(false);
+    setResetConfirmOpen(false);
+    setSingleDeleteId(null);
+    setSingleResetId(null);
+  }, []);
+
+  // A pending confirmation must never follow the user to a different selection or page.
+  useEffect(cancelConfirmation, [cancelConfirmation, selectedIds, filters, pagination?.page]);
+  useEffect(() => {
+    if (!deleteConfirmOpen && !resetConfirmOpen) return;
+    const target = singleDeleteId ?? singleResetId;
+    if (target && !questions.some(question => question.id === target)) {
+      cancelConfirmation();
+      return;
+    }
+    return registerVisibilityGuardedBackHandler(viewRef, () => {
+      cancelConfirmation();
+      return true;
+    });
+  }, [cancelConfirmation, deleteConfirmOpen, resetConfirmOpen, singleDeleteId, singleResetId, questions]);
+
   // 批量删除倒计时：确认按钮短暂禁用，防止连点误删（危险操作二段式的第二重保护）
   const [deleteCountdown, setDeleteCountdown] = useState(0);
   // 批量改难度 / 改标签 的内联面板（吸底展开，不用弹窗）
@@ -485,6 +510,60 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
     }
   }, [singleResetId, selectedIds, onResetProgress, onSelect, t]);
 
+  const renderActions = (q: Question) => (
+    <AppMenuContent align="end" width={touchMenus ? 208 : 160} collisionPadding={touchMenus ? 16 : 8}>
+      <AppMenuItem
+        onClick={() => onViewHistory?.(q.id)}
+        icon={<ClockCounterClockwise size={16} />}
+      >
+        {t('exam_sheet:questionBank.history.title')}
+      </AppMenuItem>
+      <AppMenuSeparator />
+      <AppMenuItem
+        onClick={() => void handleToggleFavoriteAction(q.id)}
+        disabled={!canToggleFavorite || actionLoading === `favorite:${q.id}` || isLoading}
+        icon={<Star size={16} weight={q.isFavorite ? 'fill' : 'regular'} className={q.isFavorite ? 'text-warning' : undefined} />}
+      >
+        {q.isFavorite
+          ? t('exam_sheet:questionBank.unfavorite')
+          : t('exam_sheet:questionBank.favorite')}
+      </AppMenuItem>
+      <AppMenuSeparator />
+      <AppMenuItem
+        onClick={() => handleSingleResetClick(q.id)}
+        disabled={!canReset}
+        icon={<ArrowCounterClockwise size={16} />}
+      >
+        {t('exam_sheet:questionBank.resetProgress')}
+      </AppMenuItem>
+      <AppMenuItem
+        onClick={() => handleSingleDeleteClick(q.id)}
+        disabled={!canDelete}
+        destructive
+        icon={<Trash size={16} />}
+      >
+        {t('common:delete')}
+      </AppMenuItem>
+    </AppMenuContent>
+  );
+
+  const renderMoreButton = (q: Question) => (
+    <AppMenu onOpenChange={(open) => { if (open) cancelConfirmation(); }}>
+      <AppMenuTrigger asChild>
+        <DsButton
+          variant="ghost"
+          iconOnly
+          size="sm"
+          className={isSmallScreen ? '!h-11 !w-11 -mr-1 -mt-1 text-muted-foreground' : cn('!w-8 !h-8 !min-h-0 !min-w-0', coarseHitClassFor28)}
+          aria-label={t('common:more')}
+        >
+          <DotsThree size={isSmallScreen ? 18 : 16} />
+        </DsButton>
+      </AppMenuTrigger>
+      {renderActions(q)}
+    </AppMenu>
+  );
+
   const totalPages = pagination ? Math.ceil(pagination.total / pagination.pageSize) : 1;
   const activeFilterCount =
     (filters.status?.length ? 1 : 0) +
@@ -492,7 +571,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
     (filters.questionType?.length ? 1 : 0);
 
   return (
-    <div className="flex h-full w-full min-w-0 max-w-full flex-col">
+    <div ref={viewRef} className="flex h-full w-full min-w-0 max-w-full flex-col">
       {/* 紧凑单行工具栏：宽容器内联状态/难度胶囊，筛选按钮打开全量筛选 Popover */}
       <div className={cn('@container/qbank-manage w-full min-w-0 max-w-full flex-shrink-0 border-b border-border/35 py-1.5', isSmallScreen ? 'px-3' : 'px-4')}>
         <div className="flex min-w-0 max-w-full flex-nowrap items-center gap-1.5">
@@ -771,9 +850,8 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
               </>
             )}
           </div>
-        ) : isSmallScreen ? (
-          /* <768：卡片列表（表格的 hidden md: 列在窄屏信息残缺）。
-             每题一卡：题干摘要 + 标签 + 状态；操作经「⋯」行内展开，不用浮层 */
+        ) : isSmallScreen || touchMenus ? (
+          /* 窄屏和触屏使用卡片列表，复选框与题目菜单分开，长按不影响批量选择。 */
           <div
             className="space-y-2 px-3 py-2"
             style={{
@@ -795,7 +873,63 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
             </label>
 
             {questions.map((q, index) => {
-              const actionsExpanded = expandedActionId === q.id;
+              const preview = (
+                <div
+                  role="button"
+                  tabIndex={0}
+                  className="min-w-0 flex-1 cursor-pointer rounded-md text-left focus-visible:outline-ring"
+                  onClick={() => { cancelConfirmation(); onViewDetail?.(q); }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      cancelConfirmation();
+                      onViewDetail?.(q);
+                    }
+                  }}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-xs text-muted-foreground">
+                      {q.questionLabel || q.cardId}
+                    </span>
+                    {q.isCorrect === true && (
+                      <CheckCircle size={14} className="flex-shrink-0 text-success" />
+                    )}
+                    {q.isCorrect === false && (
+                      <XCircle size={14} className="flex-shrink-0 text-destructive" />
+                    )}
+                  </div>
+                  <p className="mt-1 text-sm leading-snug line-clamp-2">
+                    <QuestionPreviewSnippet text={q.content} query={filters.search} />
+                  </p>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className={cn('w-1.5 h-1.5 rounded-full flex-shrink-0', statusDots[q.status])} aria-hidden="true" />
+                      <span>{t(statusLabelKeys[q.status])}</span>
+                    </span>
+                    {q.difficulty && (
+                      <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
+                        {t(difficultyLabelKeys[q.difficulty])}
+                      </span>
+                    )}
+                    {q.questionType && q.questionType !== 'other' && (
+                      <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
+                        {t(getQuestionTypeMeta(q.questionType).labelKey)}
+                      </span>
+                    )}
+                    <span className="font-mono tabular-nums text-muted-foreground">
+                      {q.correctCount}/{q.attemptCount}
+                    </span>
+                    {q.tags?.slice(0, 3).map((tag) => (
+                      <span
+                        key={tag}
+                        className="max-w-[8rem] truncate rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground"
+                      >
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              );
               return (
                 <div
                   key={q.id}
@@ -808,7 +942,6 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                       ? 'border-primary/40 bg-muted/30'
                       : 'border-border/60',
                   )}
-                  onClick={() => onViewDetail?.(q)}
                 >
                   <div className="flex items-start gap-2.5">
                     <span
@@ -822,117 +955,20 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                         onCheckedChange={(checked) => handleSelectOne(q.id, !!checked, index)}
                       />
                     </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-mono text-xs text-muted-foreground">
-                          {q.questionLabel || q.cardId}
-                        </span>
-                        {q.isCorrect === true && (
-                          <CheckCircle size={14} className="flex-shrink-0 text-success" />
-                        )}
-                        {q.isCorrect === false && (
-                          <XCircle size={14} className="flex-shrink-0 text-destructive" />
-                        )}
-                      </div>
-                      <p className="mt-1 text-sm leading-snug line-clamp-2">
-                        <QuestionPreviewSnippet text={q.content} query={filters.search} />
-                      </p>
-                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                        <span className="inline-flex items-center gap-1.5">
-                          <span className={cn('w-1.5 h-1.5 rounded-full flex-shrink-0', statusDots[q.status])} aria-hidden="true" />
-                          <span>{t(statusLabelKeys[q.status])}</span>
-                        </span>
-                        {q.difficulty && (
-                          <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
-                            {t(difficultyLabelKeys[q.difficulty])}
-                          </span>
-                        )}
-                        {q.questionType && q.questionType !== 'other' && (
-                          <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
-                            {t(getQuestionTypeMeta(q.questionType).labelKey)}
-                          </span>
-                        )}
-                        <span className="font-mono tabular-nums text-muted-foreground">
-                          {q.correctCount}/{q.attemptCount}
-                        </span>
-                        {q.tags?.slice(0, 3).map((tag) => (
-                          <span
-                            key={tag}
-                            className="max-w-[8rem] truncate rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground"
-                          >
-                            {tag}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                    <DsButton
-                      variant="ghost"
-                      iconOnly
-                      size="sm"
-                      className="!h-11 !w-11 -mr-1 -mt-1 flex-shrink-0 text-muted-foreground"
-                      aria-label={t('common:more')}
-                      aria-expanded={actionsExpanded}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setExpandedActionId(actionsExpanded ? null : q.id);
-                      }}
-                    >
-                      <DotsThree size={18} weight="bold" />
-                    </DsButton>
+                    {touchMenus ? (
+                      <AppMenu mode="context" className="min-w-0 flex-1" onOpenChange={(open) => { if (open) cancelConfirmation(); }}>
+                        <AppMenuTrigger asChild longPress aria-keyshortcuts="Shift+F10">
+                          {preview}
+                        </AppMenuTrigger>
+                        {renderActions(q)}
+                      </AppMenu>
+                    ) : (
+                      <>
+                        {preview}
+                        {renderMoreButton(q)}
+                      </>
+                    )}
                   </div>
-
-                  {/* 行内展开的操作区 */}
-                  {actionsExpanded && (
-                    <div
-                      className="mt-2 grid grid-cols-4 gap-1 border-t border-border/40 pt-2"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <DsButton
-                        variant="ghost"
-                        size="sm"
-                        className="!h-11 flex-col gap-0.5 px-1 text-2xs text-muted-foreground"
-                        onClick={() => { setExpandedActionId(null); onViewHistory?.(q.id); }}
-                      >
-                        <ClockCounterClockwise size={16} />
-                        {t('exam_sheet:questionBank.history.title')}
-                      </DsButton>
-                      <DsButton
-                        variant="ghost"
-                        size="sm"
-                        className={cn(
-                          '!h-11 flex-col gap-0.5 px-1 text-2xs',
-                          q.isFavorite ? 'text-warning' : 'text-muted-foreground',
-                        )}
-                        disabled={!canToggleFavorite || actionLoading === `favorite:${q.id}` || isLoading}
-                        onClick={() => void handleToggleFavoriteAction(q.id)}
-                      >
-                        <Star size={16} weight={q.isFavorite ? 'fill' : 'regular'} />
-                        {q.isFavorite
-                          ? t('exam_sheet:questionBank.unfavorite')
-                          : t('exam_sheet:questionBank.favorite')}
-                      </DsButton>
-                      <DsButton
-                        variant="ghost"
-                        size="sm"
-                        className="!h-11 flex-col gap-0.5 px-1 text-2xs text-muted-foreground"
-                        disabled={!canReset}
-                        onClick={() => { setExpandedActionId(null); handleSingleResetClick(q.id); }}
-                      >
-                        <ArrowCounterClockwise size={16} />
-                        {t('exam_sheet:questionBank.resetProgress')}
-                      </DsButton>
-                      <DsButton
-                        variant="ghost"
-                        size="sm"
-                        className="!h-11 flex-col gap-0.5 px-1 text-2xs text-destructive hover:bg-destructive/10"
-                        disabled={!canDelete}
-                        onClick={() => { setExpandedActionId(null); handleSingleDeleteClick(q.id); }}
-                      >
-                        <Trash size={16} />
-                        {t('common:delete')}
-                      </DsButton>
-                    </div>
-                  )}
                 </div>
               );
             })}
@@ -968,7 +1004,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                     'ui-rise-in cursor-pointer hover:bg-[var(--interactive-hover)]',
                     selectedIds.has(q.id) && 'bg-muted/30'
                   )}
-                  onClick={() => onViewDetail?.(q)}
+                  onClick={() => { cancelConfirmation(); onViewDetail?.(q); }}
                 >
                   <TableCell
                     onClick={(e) => e.stopPropagation()}
@@ -1021,47 +1057,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                     {q.correctCount}/{q.attemptCount}
                   </TableCell>
                   <TableCell onClick={(e) => e.stopPropagation()}>
-                    <AppMenu>
-                      <AppMenuTrigger asChild>
-                        <DsButton variant="ghost" iconOnly size="sm" className={cn('!w-8 !h-8 !min-h-0 !min-w-0', coarseHitClassFor28)} aria-label={t('common:more')}>
-                          <DotsThree size={16} />
-                        </DsButton>
-                      </AppMenuTrigger>
-                      <AppMenuContent align="end" width={160}>
-                        <AppMenuItem
-                          onClick={() => onViewHistory?.(q.id)}
-                          icon={<ClockCounterClockwise size={16} />}
-                        >
-                          {t('exam_sheet:questionBank.history.title')}
-                        </AppMenuItem>
-                        <AppMenuSeparator />
-                        <AppMenuItem
-                          onClick={() => void handleToggleFavoriteAction(q.id)}
-                          disabled={!canToggleFavorite || actionLoading === `favorite:${q.id}` || isLoading}
-                          icon={<Star size={16} weight={q.isFavorite ? 'fill' : 'regular'} className={q.isFavorite ? 'text-warning' : undefined} />}
-                        >
-                          {q.isFavorite
-                            ? t('exam_sheet:questionBank.unfavorite')
-                            : t('exam_sheet:questionBank.favorite')}
-                        </AppMenuItem>
-                        <AppMenuSeparator />
-                        <AppMenuItem
-                          onClick={() => handleSingleResetClick(q.id)}
-                          disabled={!canReset}
-                          icon={<ArrowCounterClockwise size={16} />}
-                        >
-                          {t('exam_sheet:questionBank.resetProgress')}
-                        </AppMenuItem>
-                        <AppMenuItem
-                          onClick={() => handleSingleDeleteClick(q.id)}
-                          disabled={!canDelete}
-                          destructive
-                          icon={<Trash size={16} />}
-                        >
-                          {t('common:delete')}
-                        </AppMenuItem>
-                      </AppMenuContent>
-                    </AppMenu>
+                    {renderMoreButton(q)}
                   </TableCell>
                 </TableRow>
               ))}
@@ -1104,15 +1100,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 variant="ghost"
                 size="sm"
                 className="h-8 px-3 text-xs"
-                onClick={() => {
-                  if (deleteConfirmOpen) {
-                    setDeleteConfirmOpen(false);
-                    setSingleDeleteId(null);
-                  } else {
-                    setResetConfirmOpen(false);
-                    setSingleResetId(null);
-                  }
-                }}
+                onClick={cancelConfirmation}
               >
                 {t('common:cancel')}
               </DsButton>
@@ -1121,7 +1109,8 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 size="sm"
                 className="h-8 px-3 text-xs"
                 disabled={
-                  actionLoading === 'delete'
+                  (!deleteConfirmOpen && !resetConfirmOpen)
+                  || actionLoading === 'delete'
                   || actionLoading === 'reset'
                   || (deleteConfirmOpen && deleteCountdown > 0)
                 }

@@ -670,6 +670,10 @@ it('separates mobile fold and task controls and keeps one drag target on each no
     );
     const row = (id: string) => container.querySelector<HTMLElement>(`[data-node-id="${id}"]`)!;
     expect(container.querySelector('.outline-drag-handle')).toBeNull();
+    expect(row('ch_1')).toHaveClass('outline-node-row', 'outline-touch-row');
+    expect(row('sec_2_1')).toHaveClass('outline-node-row', 'outline-touch-row');
+    expect(row('ch_1').querySelectorAll('.node-actions button')).toHaveLength(1);
+    expect(row('ch_1').querySelector('.node-actions [aria-haspopup="menu"]')).toBeTruthy();
     expect(row('ch_1').querySelector('.node-bullet-container')).toBeNull();
     const arrow = row('ch_1').querySelector('button.collapse-toggle')!;
     expect(arrow.getAttribute('aria-expanded')).toBe('false');

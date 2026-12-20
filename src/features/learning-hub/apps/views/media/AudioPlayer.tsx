@@ -165,7 +165,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
 
   return (
     <div className="h-full min-h-0 overflow-auto bg-background">
-      <div className={cn('flex min-h-full min-w-full items-center justify-center', compact ? 'p-2 sm:p-3' : 'p-3 sm:p-6')}>
+      <div className={cn('flex min-h-full min-w-full items-center justify-center max-[360px]:!px-[4px]', compact ? 'p-2 sm:p-3' : 'p-3 sm:p-6')}>
         <div
           role="group"
           aria-label={fileName}
@@ -174,6 +174,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
           className={cn(
             '@container/audio-player ui-rise-in w-full max-w-md rounded-2xl border border-border/30 bg-foreground/[0.015]',
             compact ? 'p-2.5 sm:p-3.5' : 'p-3.5 sm:p-6',
+            'max-[360px]:!px-[6px]',
             'outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
           )}
         >
@@ -218,8 +219,8 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
           </div>
 
           {/* 控制条：弹性单行排布（替代三等分 grid-cols-3，消除 360px 窄屏下中栏溢出与相邻按钮 4px 重叠） */}
-          <div className="flex w-full min-w-0 items-center justify-between gap-1">
-            <div className="flex shrink-0 items-center gap-1">
+          <div className="flex w-full min-w-0 items-center justify-between gap-1 max-[360px]:gap-[2px]">
+            <div className="flex shrink-0 items-center gap-1 max-[360px]:gap-[2px]">
               <PlaybackRateMenu rate={rate} onRateChange={setRate} />
               <DsButton
                 variant="ghost"
@@ -238,7 +239,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
               </DsButton>
             </div>
 
-            <div className="flex shrink-0 items-center justify-center gap-1 @[360px]/audio-player:gap-2">
+            <div className="flex shrink-0 items-center justify-center gap-1 max-[360px]:gap-[2px] @[360px]/audio-player:gap-2">
               <DsButton
                 variant="ghost"
                 size="sm"

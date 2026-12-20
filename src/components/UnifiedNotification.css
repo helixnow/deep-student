@@ -349,10 +349,16 @@
    置于顶部安全区与 UnifiedMobileHeader 下方居中，绝不压盖底部聊天输入框、资源选择框或侧栏底部导航 */
 @media (max-width: 767.98px) {
   .notification-container {
-    inset: calc(var(--mobile-safe-area-top, var(--android-safe-area-top, env(safe-area-inset-top, 0px))) + 56px) auto auto 50%;
+    inset: calc(max(var(--mobile-storage-warning-height, 0px), var(--mobile-safe-area-top, var(--android-safe-area-top, env(safe-area-inset-top, 0px)))) + 60px) auto auto 50%;
     width: calc(100vw - 20px);
     transform: translateX(-50%);
     align-items: center;
+  }
+
+  /* Keep the player's back and background-play controls available after saving an excerpt. */
+  body:has([data-media-source-kind]:not([inert] *, [aria-hidden="true"] *)) .notification-container {
+    top: auto;
+    bottom: calc(72px + max(var(--mobile-safe-area-bottom, 0px), var(--keyboard-inset, 0px)));
   }
 
   .unified-notification {
@@ -371,6 +377,16 @@
 
   .unified-notification.show {
     animation: notificationSlideDown 200ms ease-out;
+  }
+
+  /* Acknowledgements must never steal taps from the next task. */
+  .unified-notification[data-passive] {
+    pointer-events: none;
+    min-height: 36px;
+  }
+
+  .unified-notification[data-passive] .unified-notification-close {
+    display: none;
   }
 
   .unified-notification.hide {

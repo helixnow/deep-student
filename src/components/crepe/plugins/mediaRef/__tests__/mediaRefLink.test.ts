@@ -27,6 +27,15 @@ describe('mediaref:// protocol', () => {
 });
 
 describe('findMediaRefMarkers', () => {
+  it('recovers legacy escaped recording links without accepting arbitrary paths', () => {
+    const text = '[00:04 · 此处待复盘](mediaref://notes_assets%2F_global%2Fnote_1%2Fclip.ogg?t=4)';
+    expect(findMediaRefMarkers(text)).toEqual([{
+      resourceId: 'notes_assets/_global/note_1/clip.ogg', seconds: 4, from: 0, to: text.length,
+    }]);
+    expect(findMediaRefMarkers(text.replace('note_1', '..'))).toEqual([]);
+    expect(findMediaRefMarkers(text.replace('clip.ogg', 'notes.db'))).toEqual([]);
+  });
+
   it('finds plain-text markers with offsets', () => {
     const text = '一、引言 [媒体@file_9:01:05] 二、[媒体@file_9:1:00:00]';
     const found = findMediaRefMarkers(text);

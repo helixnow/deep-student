@@ -22,6 +22,7 @@ vi.mock('@/components/shared/UnifiedDragDropZone', () => ({
 }));
 vi.mock('@/dstu', () => ({ dstu: { rename: vi.fn(), delete: vi.fn() } }));
 
+import * as platform from '@/utils/platform';
 import type { MediaLibraryItem } from '../api';
 import type { MediaLibraryState } from '../useMediaLibrary';
 import type { MediaImportController } from '../useMediaImport';
@@ -68,7 +69,10 @@ function importer(usesFileInput: boolean): MediaImportController {
   };
 }
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe('MediaLibraryPage', () => {
   it('empty library shows restrained title, hint, and import actions (desktop)', () => {
@@ -149,8 +153,33 @@ describe('MediaLibraryPage', () => {
     expect(input.multiple).toBe(true);
     expect(input.accept.startsWith('audio/*,video/*')).toBe(true);
     expect(screen.getByTestId('dropzone').dataset.enabled).toBe('false');
-    // 每行的 ⋯ 菜单按钮可达
+    // 桌面窄窗仍保留鼠标可点的菜单。
     expect(screen.getByRole('button', { name: 'mediaStudio:row.more' })).toBeTruthy();
+  });
+
+  it('touch: tap opens, hold presents actions without opening, selection remains explicit', async () => {
+    vi.spyOn(platform, 'isMobilePlatform').mockReturnValue(true);
+    const onOpen = vi.fn();
+    render(<MediaLibraryPage library={library([item('a')])} importer={importer(false)} onOpen={onOpen} isSmallScreen titlebarTarget={null} />);
+    const row = screen.getByRole('button', { name: 'mediaStudio:row.open' });
+    expect(screen.queryByRole('button', { name: 'mediaStudio:row.more' })).toBeNull();
+    fireEvent.click(row);
+    expect(onOpen).toHaveBeenCalledOnce();
+    const touch = { clientX: 96, clientY: 137 };
+    fireEvent.pointerDown(row, { ...touch, pointerType: 'touch' });
+    fireEvent.touchStart(row, { touches: [touch] });
+    const select = await screen.findByRole('menuitem', { name: 'mediaStudio:select.toggle' });
+    fireEvent.pointerUp(row, { ...touch, pointerType: 'touch' });
+    fireEvent.touchEnd(row, { touches: [] });
+    fireEvent.click(row, { detail: 1 });
+    expect(onOpen).toHaveBeenCalledOnce();
+    expect(screen.getByRole('menuitem', { name: 'mediaStudio:row.rename' })).toBeTruthy();
+    fireEvent.click(select);
+    const box = screen.getByRole('checkbox', { name: 'mediaStudio:select.row' });
+    expect(box.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(box);
+    expect(box.getAttribute('aria-checked')).toBe('false');
+    expect(onOpen).toHaveBeenCalledOnce();
   });
 
   it('Bilibili link button opens the import dialog; link rows show a badge without the .bilibili suffix', () => {

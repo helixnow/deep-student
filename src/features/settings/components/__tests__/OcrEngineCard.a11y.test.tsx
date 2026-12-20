@@ -13,7 +13,7 @@ import React from 'react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import zhSettings from '@/locales/zh-CN/settings.json';
 import zhForms from '@/locales/zh-CN/forms.json';
@@ -110,9 +110,10 @@ import { OcrEngineCard } from '../OcrEngineCard';
 
 const zhOcr = (zhSettings as { ocr: Record<string, string> }).ocr;
 
-function renderCard() {
+function renderCard(onConfiguredChange?: (ready: boolean) => void) {
   return render(
     <OcrEngineCard
+      onConfiguredChange={onConfiguredChange}
       apiConfigs={[]}
       toUnifiedModelInfo={() => []}
       getAllEnabledApis={() => []}
@@ -121,6 +122,21 @@ function renderCard() {
 }
 
 describe('OcrEngineCard a11y & i18n', () => {
+  it('reports only enabled engines to the assignment summary', async () => {
+    const report = vi.fn();
+    renderCard(report);
+    await waitFor(() => expect(report).toHaveBeenLastCalledWith(true));
+    const toggles = ['Qwen VL', 'System OCR'].map((name) =>
+      screen.getByRole('group', { name }).querySelector('[role="switch"]')!);
+    for (const toggle of toggles) {
+      fireEvent.click(toggle);
+      await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'false'));
+    }
+    await waitFor(() => expect(report).toHaveBeenLastCalledWith(false));
+    fireEvent.click(toggles[0]!);
+    await waitFor(() => expect(report).toHaveBeenLastCalledWith(true));
+  });
+
   it('move up/down buttons expose localized aria-labels, not hardcoded English', async () => {
     renderCard();
 

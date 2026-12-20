@@ -34,10 +34,6 @@ vi.mock('@/hooks/useBreakpoint', () => ({
   useIsMobile: () => false,
 }));
 
-vi.mock('@/hooks/useEventRegistry', () => ({
-  useEventRegistry: vi.fn(),
-}));
-
 vi.mock('../../useFlashcardsMobileChrome', () => ({
   useFlashcardsMobileChrome: () => false,
 }));

@@ -71,8 +71,8 @@ it.each([false, true])('matches original menu lists, conditions, icons and timin
         disabled: button.disabled, danger: button.classList.contains('wb-desk-menu-item--danger'), immediate, before50, after50 };
     });
     cases.push({ name, touch: state.touch, added: state.added, rows,
-      touchPanel: menu.className.includes('rounded-t-2xl'), bottom: (menu as HTMLElement).style.bottom,
-      title: menu.querySelector('.break-all')?.textContent ?? null });
+      touchPanel: menu.parentElement?.dataset.compact === 'true', bottom: (menu as HTMLElement).style.bottom,
+      title: menu.querySelector('[title]')?.textContent ?? null });
     view.unmount();
     act(() => { vi.runOnlyPendingTimers(); });
   }

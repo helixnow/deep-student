@@ -488,7 +488,7 @@
       "view_unavailable": "The full-note editor is not ready yet. Please try again.",
       "materialize_failed": "Could not load the complete note. Please try again.",
       "baseline_changed": "The note changed or you switched notes, so suggestions for the earlier version were not applied. Copy the proposed content, then generate new suggestions.",
-      "content_too_large": "The content exceeds the 1 MB limit. It has been kept so you can copy it or shorten it and try again.",
+      "content_too_large": "The content exceeds the 5 MiB limit. It has been kept so you can copy it or shorten it and try again.",
       "stale_editor": "You switched notes. Writing to the previous editor was blocked.",
       "read_unavailable": "The complete note cannot be read yet. Load the full note and try again.",
       "read_only": "Notes cannot be modified in reading mode.",
@@ -1640,7 +1640,7 @@
     "save_success": "Saved successfully",
     "save_failed": "Save failed",
     "auto_save_failed": "Auto-save failed. Please try saving manually (Ctrl+S) or copy your content somewhere safe.",
-    "content_too_large": "Note content exceeds the 1MB limit and cannot be saved. Please trim the content or split it into multiple notes.",
+    "content_too_large": "Note content exceeds the 5 MiB limit and cannot be saved. Please trim the content or split it into multiple notes.",
     "title_save_failed": "Content saved, but title update failed",
     "update_failed": "Update failed",
     "rename_failed": "Rename failed",
@@ -2675,6 +2675,9 @@
     }
   },
   "lectureRecorder": {
+    "playback": "Play lecture recording",
+    "closePlayback": "Close recording playback",
+    "playbackError": "Unable to play this recording. Check that the note attachment is available.",
     "closeAction": "Close lecture recorder",
     "confusedSpotLabel": "Review this spot",
     "errors": {

@@ -577,7 +577,7 @@ describe('NotesCrepeEditor Study Enhancements Host Integration', () => {
       // Insert confused spot at cursor without unpersisted dead link
       const spot: LectureConfusedSpot = {
         id: 'spot-1',
-        markedAtMs: 84_000,
+        createdElapsedMs: 84_000,
         seekSeconds: 79,
         formattedTime: '01:24',
         label: '01:24 · 此处待复盘',

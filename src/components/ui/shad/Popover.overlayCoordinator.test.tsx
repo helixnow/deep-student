@@ -12,6 +12,23 @@ describe('Popover overlay coordination', () => {
     vi.unstubAllGlobals();
   });
 
+  it('keeps touches inside the portal and closes when a different row is pressed', () => {
+    render(
+      <>
+        <Popover>
+          <PopoverTrigger>Task</PopoverTrigger>
+          <PopoverContent><button>Rename</button></PopoverContent>
+        </Popover>
+        <button onTouchStart={event => event.stopPropagation()}>Subtask</button>
+      </>,
+    );
+    fireEvent.click(screen.getByText('Task'));
+    fireEvent.touchStart(screen.getByText('Rename'));
+    expect(screen.getByRole('dialog')).toBeVisible();
+    fireEvent.touchStart(screen.getByText('Subtask'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
   it('suppresses trigger tooltips while the popover is open', () => {
     render(
       <OverlayCoordinatorProvider>

@@ -37,6 +37,7 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { DsButton } from '@/components/ui/DsButton';
 import { AppMenu, AppMenuContent, AppMenuItem, AppMenuTrigger } from '@/components/ui/app-menu/AppMenu';
 import { useTodoSubmission } from '../useTodoSubmission';
+import { useTodoRowMenu } from '../../useTodoRowMenu';
 import { Input } from '@/components/ui/shad/Input';
 import { springSoft, tweenFast } from '@/styles/motion-springs';
 import { useTodoStore } from '../../../stores/useTodoStore';
@@ -73,6 +74,7 @@ const SubtaskRow: React.FC<{
   const { t } = useTranslation(['todo']);
   const dragControls = useDragControls();
   const [dragging, setDragging] = useState(false);
+  const { touch, trigger, bind } = useTodoRowMenu(dragging);
   useEffect(() => {
     if (!dragging) return;
     const cancel = (event: Event) => {
@@ -160,19 +162,24 @@ const SubtaskRow: React.FC<{
           </span>
         </button>
 
-        {/* 点击子任务标题直接切换勾选状态，不跳离父任务详情；已完成项清晰呈现删除线 */}
+        {/* 与主任务一致，点标题查看详情，只有勾选框改变完成状态。 */}
         <button
           type="button"
+          {...bind}
           onClick={(e) => {
             e.stopPropagation();
-            onToggle(sub);
+            onOpen(sub.id);
           }}
-          className="min-w-0 flex-1 bg-transparent p-0 text-left focus:outline-none focus-visible:underline"
+          className={cn(
+            'min-w-0 flex-1 bg-transparent p-0 text-left focus:outline-none focus-visible:underline max-md:min-h-11 [@media(pointer:coarse)]:min-h-11',
+            touch && 'select-none [-webkit-touch-callout:none]',
+          )}
+          title={t('todo:subtasks.openDetail')}
         >
           <span
             data-testid={`subtask-title-${sub.id}`}
             className={cn(
-              'block truncate text-ui transition-colors duration-150',
+              'block whitespace-normal [overflow-wrap:anywhere] text-ui transition-colors duration-150',
               isCompleted
                 ? 'text-muted-foreground line-through'
                 : 'text-foreground',
@@ -182,8 +189,8 @@ const SubtaskRow: React.FC<{
           </span>
         </button>
 
-        <AppMenu>
-          <AppMenuTrigger asChild>
+        <AppMenu className={touch ? 'sr-only !absolute right-1.5 focus-within:not-sr-only focus-within:!relative' : undefined}>
+          <AppMenuTrigger asChild ref={trigger}>
             <DsButton variant="ghost" size="sm" iconOnly
               className="shrink-0 [@media(pointer:coarse)]:!size-11"
               aria-label={t('todo:subtasks.actions', { title: sub.title })}>

@@ -32,6 +32,7 @@ export interface LocalWriteHandle {
 }
 
 export interface QbankLocalRuntime {
+  preparePickedFile?(path: string): Promise<void>;
   exists(path: string): boolean;
   stat(path: string): LocalStat;
   /** `unlinkSync`：不存在时报错。 */

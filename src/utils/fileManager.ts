@@ -257,7 +257,7 @@ export const fileManager = {
     if (usesAndroidSaf()) return fileManager.saveBinaryFile({
       ...options, data: new TextEncoder().encode(options.content), mimeType: 'text/plain',
     });
-    if (isWebUiShell() && typeof document !== 'undefined') {
+    if ((isWebUiShell() || readShellPlatform()?.kind === 'mobile') && typeof document !== 'undefined') {
       const fileName = options.defaultFileName || buildDefaultPath(options) || 'deep-student-export.txt';
       return triggerWebBrowserDownload(new TextEncoder().encode(options.content), fileName, 'text/plain;charset=utf-8');
     }

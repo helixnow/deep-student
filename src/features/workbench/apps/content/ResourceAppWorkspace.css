@@ -342,21 +342,10 @@
     min-height: 44px;
   }
 
-  .wb-resource-workspace-row-menu-trigger {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
-  }
-
   .wb-resource-workspace-rename-input {
     height: 44px;
     min-height: 44px;
     font-size: 16px;
-  }
-
-  .wb-resource-workspace-row-actions {
-    opacity: 1;
   }
 
   /* font: inherit 继承 13px，低于 iOS Safari 16px 阈值会触发聚焦自动缩放 */

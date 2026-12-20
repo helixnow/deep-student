@@ -30,6 +30,17 @@ const GRADING = [
 ].join('\n');
 
 describe('essay mistakes', () => {
+  it('keeps the submitted sentence and target without exposing the correction', () => {
+    const originalText = 'I think it helps. At first I think B was better. Each group show a difference.';
+    const raw = 'I think it helps. At first I <err type="grammar" explanation="thought">think</err> B was better. Each group <replace old="show" new="shows"/> a difference.';
+    const drafts = buildEssayMistakeDrafts(raw, { originalText });
+    expect(drafts[0].content).toContain('At first I think B was better.');
+    expect(drafts[0].content).not.toContain('I think it helps.');
+    expect(drafts[0].content).not.toContain('thought');
+    expect(drafts[1].content).toContain('Each group show a difference.');
+    expect(drafts[1].content).not.toContain('shows');
+  });
+
   beforeEach(() => {
     invokeMock.mockReset();
     ensureMock.mockReset().mockResolvedValue('exam_essay');

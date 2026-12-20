@@ -35,6 +35,7 @@ export const canvasNoteSkill: SkillDefinition = {
 - **builtin-notes_import**: 导入笔记库 zip（先加载 workspace-tools 用 attachment_stage 物化，再传 root_id + relative_path 与 conflict_strategy；禁止手工 unzip）
 
 ## 关键约束
+引用笔记时，用工具返回的真实笔记 ID 组成链接 \`[笔记标题](note:note_xxx)\`，用实际标题与 ID 替换示例。缺少 ID 时只写标题。引导查找时使用跨端入口“资料库”，不要假设手机上存在桌面侧栏。
 1. 任何已有笔记写入、改标签或删除前必须先 \`note_read\` 并原样传 \`updatedAt\` 作 \`expected_updated_at\`；增量修改优先 \`note_append\` / \`note_replace\`。
 2. **正文禁止重复标题**：\`note_create\` / \`note_set\` 的 \`content\` 直接以正文或二级标题（\`##\`）开头，不得在开头重复笔记标题或写 \`# 标题\`。
 3. **可见操作演示**：当用户要求“展示/演示/让我看你操作”时，同时加载 \`workbench-tools\`（能力查询用 \`typeId:"notes"\`），先 \`builtin-note_list\` 定位并打开并聚焦已有笔记窗口；未授权改稿时仅做无损浏览演示，已授权时调用带 \`expected_updated_at\` 的 \`note_append\` / \`note_replace\`（probe 为 \`hot\` 时前端 \`waitWhileNoteHot\` 自动等待，勿改走后台），不得为了演示而自行创建笔记、编造笔记主题、覆盖整篇内容，写后核实结果。

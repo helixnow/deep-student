@@ -1,0 +1,59 @@
+.finder-menu-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+.finder-menu-layer[data-compact='true'] {
+  padding: var(--mobile-header-total-height, var(--mobile-safe-area-top, 0))
+    var(--mobile-safe-area-right, 0)
+    var(--mobile-safe-area-bottom, 0)
+    var(--mobile-safe-area-left, 0);
+}
+
+.finder-menu-dismiss {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.wb-desk-menu.finder-context-menu {
+  position: fixed;
+  width: max-content;
+  min-width: min(224px, 100%);
+  box-sizing: border-box;
+  pointer-events: auto;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
+
+.finder-context-menu[data-phase='closing'] {
+  pointer-events: none;
+}
+
+.finder-menu-layer[data-compact='true'] .finder-context-menu {
+  width: clamp(222px, 64vw, 252px);
+  min-width: 0;
+  background: hsl(var(--popover));
+  color: hsl(var(--popover-foreground));
+  border-color: hsl(var(--border) / 65%);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 14%), 0 1px 4px rgb(0 0 0 / 8%);
+  backdrop-filter: none;
+}
+
+.finder-menu-layer[data-compact='true'] .wb-desk-menu-item {
+  min-height: 44px;
+  padding: 9px 10px;
+  font-size: var(--font-size-base, 14px);
+  white-space: normal;
+}
+
+.finder-menu-layer[data-compact='true'] .wb-desk-menu-item-label {
+  overflow-wrap: anywhere;
+}
+
+.finder-menu-layer[data-compact='true'] .finder-context-menu .wb-desk-menu-item-icon {
+  color: inherit;
+}

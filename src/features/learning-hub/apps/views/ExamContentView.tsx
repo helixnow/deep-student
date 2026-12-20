@@ -70,7 +70,7 @@ import { ExamHeaderAndTabs } from './exam/ExamHeaderAndTabs';
 import {
   clearPendingExamQuestionFocus,
   peekPendingExamQuestionFocus,
-} from '../../mistakeBook/mistakeBookNavigation';
+} from '@/events/examQuestionFocus';
 
 const ExamSheetUploader = lazy(() => import('@/components/ExamSheetUploader'));
 const QuestionImportAuditPanel = lazy(() => import('@/components/QuestionImportAuditPanel'));
@@ -336,8 +336,15 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     if (!pending) return;
     const targetIndex = questions.findIndex((question) => question.id === pending.questionId);
     clearPendingExamQuestionFocus(sessionId, pending.questionId);
-    if (targetIndex < 0) return;
-    requestViewMode('practice', () => navigate(targetIndex));
+    if (targetIndex < 0) {
+      pending.acknowledge?.(false);
+      return;
+    }
+    requestViewMode(pending.browseOnly ? 'browse' : 'practice', () => {
+      if (pending.browseOnly) setBrowseQuestionId(pending.questionId);
+      else navigate(targetIndex);
+      pending.acknowledge?.(true);
+    });
   }, [isLoading, navigate, questions, requestViewMode, sessionId]);
 
   // 管理视图筛选（搜索逐键触发大列表过滤）降级为 transition，保持输入流畅
@@ -1457,8 +1464,8 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     );
   }
 
-  // 会话详情未就绪，或题目仍在首次加载
-  if (!sessionDetail || (isLoading && !hasQuestions && !isResuming)) {
+  // 空题库首次导入后会刷新题目，保留 CSV 面板及其导入结果，直到用户关闭。
+  if (!sessionDetail || (isLoading && !hasQuestions && !isResuming && viewMode !== 'csvImport')) {
     return (
       <div className="h-full ui-fade-in-slow">
         <ViewSkeleton />

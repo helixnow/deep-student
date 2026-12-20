@@ -19,6 +19,21 @@ const renderShell = () => render(<ComponentRecoveryShell components={[{ componen
 
 // Rust 版：两个标签只是普通 <button>，读屏软件不知道它们是一组标签页、哪一个被选中，面板也没有归属。
 describe('RF-W09-recovery-shell-tab-roles: ComponentRecoveryShell tabs', () => {
+  it('shows retry first on a stalled mobile startup, keeping diagnostic details available without desktop export', () => {
+    vi.stubGlobal('__DS_PLATFORM__', { kind: 'mobile', os: 'android' });
+    try {
+      render(<ComponentRecoveryShell components={[{ component: 'maintenance_status', status: 'degraded', reason: 'timed out' }]} />);
+      expect(screen.getByRole('button', { name: 'data:recovery.retry_startup' })).toBeEnabled();
+      expect(screen.queryByRole('button', { name: 'data:recovery.export_diagnostic' })).not.toBeInTheDocument();
+      expect(screen.getByText('data:recovery.startup_mobile_next')).toBeVisible();
+      fireEvent.click(screen.getByRole('tab', { name: 'data:recovery.component_tab_status' }));
+      fireEvent.click(screen.getByText('data:recovery.startup_diagnostics'));
+      expect(screen.getByText('maintenance_status · timed out')).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('exposes a labelled tablist with selectable tabs and a panel owned by the selected tab', () => {
     renderShell();
     const list = screen.getByRole('tablist', { name: 'data:recovery.component_recovery_title' });

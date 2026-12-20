@@ -198,7 +198,7 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
         onValueChange={setActiveCategory}
         size="compact"
         className="flex w-full items-center gap-1 overflow-x-auto scrollbar-none sm:w-auto [&_.study-shell-segmented-thumb]:border-transparent"
-        itemClassName="!h-auto !min-h-9 flex-1 justify-center !px-2.5 max-[350px]:!px-1.5 !py-1.5 text-xs font-medium whitespace-nowrap sm:!min-h-0 sm:flex-initial sm:!px-2.5 sm:!py-1"
+        itemClassName="!h-auto !min-h-9 flex-1 justify-center !px-1.5 !py-1.5 text-xs font-medium whitespace-nowrap [&_svg]:shrink-0 sm:!min-h-0 sm:flex-initial sm:!px-2.5 sm:!py-1"
         options={[
           {
             value: 'learning',

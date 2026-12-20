@@ -2053,6 +2053,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   const [mistakesFeedback, setMistakesFeedback] = useState<{
     tone: 'success' | 'info';
     message: string;
+    onOpen?: () => void;
   } | null>(null);
   const savingMistakesRef = useRef(false);
   useEffect(() => {
@@ -2066,25 +2067,23 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       const { saveEssayMistakesWithDetails } = await import('../essay-grading/essayMistakes');
       const { count, examId, examName, savedTitles } = await saveEssayMistakesWithDetails(
         gradingResult,
-        { includeSuggestions: options?.includeSuggestions ?? false },
+        {
+          includeSuggestions: options?.includeSuggestions ?? false,
+          originalText: currentRound?.input_text ?? (lastGradedInputRef.current || inputText),
+        },
       );
       if (!examId) {
         const msg = t('essay_grading:mistakes.none_available', {
           defaultValue: '暂无可入库错误点',
         });
         setMistakesFeedback({ tone: 'info', message: msg });
-        showGlobalNotification('info', msg);
         return;
       }
+      const onOpen = () => {
+        window.dispatchEvent(new CustomEvent('navigateToExamSheet', { detail: { sessionId: examId } }));
+      };
       if (count === 0) {
-        const msg = t('essay_grading:mistakes.already_saved');
-        setMistakesFeedback({ tone: 'info', message: msg });
-        showGlobalNotification('info', msg, undefined, {
-          action: {
-            label: t('essay_grading:mistakes.open'),
-            onClick: () => window.dispatchEvent(new CustomEvent('navigateToExamSheet', { detail: { sessionId: examId } })),
-          },
-        });
+        setMistakesFeedback({ tone: 'info', message: t('essay_grading:mistakes.already_saved'), onOpen });
         return;
       }
       const previewTitles =
@@ -2097,13 +2096,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
             titles: previewTitles,
           })
         : t('essay_grading:mistakes.saved', { count });
-      setMistakesFeedback({ tone: 'success', message: msg });
-      showGlobalNotification('success', msg, undefined, {
-        action: {
-          label: t('essay_grading:mistakes.open'),
-          onClick: () => window.dispatchEvent(new CustomEvent('navigateToExamSheet', { detail: { sessionId: examId } })),
-        },
-      });
+      setMistakesFeedback({ tone: 'success', message: msg, onOpen });
     } catch (error: unknown) {
       console.error('[EssayGrading] Save mistakes failed:', error);
       showGlobalNotification('error', t('essay_grading:mistakes.failed'));
@@ -2111,7 +2104,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       savingMistakesRef.current = false;
       setIsSavingMistakes(false);
     }
-  }, [isGrading, gradingResult, isSavingMistakes, t]);
+  }, [isGrading, gradingResult, isSavingMistakes, t, currentRound, inputText]);
 
   // 字符统计（统一使用 Unicode 字符口径，避免 UTF-16 length 偏差）
   // ★ 性能：统计基于 deferred 值计算——超长文本快速键入时统计滞后渲染，不阻塞输入本身

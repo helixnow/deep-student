@@ -25,6 +25,7 @@ export interface GradingRuntime {
 export async function runGrading(
   wire: Wire.GradingRequest, runtime: GradingRuntime,
   emit: (event: string, payload: unknown) => void, signal: AbortSignal,
+  newSessionTitle?: string,
 ): Promise<Wire.GradingResponse | null> {
   if (wire.session_id.trim() === '') throw new CommandError(AppError.validation('session_id 不能为空'));
   const request = gradingRequestFromWire(wire);
@@ -99,7 +100,12 @@ export async function runGrading(
     const repo = runtime.repository;
     const conn = runtime.connection();
     let session;
-    try { session = repo.getSession(conn, request.sessionId); }
+    try {
+      session = newSessionTitle === undefined ? repo.getSession(conn, request.sessionId) : {
+        title: newSessionTitle, essay_type: request.essayType, grade_level: request.gradeLevel,
+        custom_prompt: request.customPrompt,
+      };
+    }
     catch (error) { throw AppError.database(`获取会话失败: ${errorText(error)}`); }
     if (session === null) throw AppError.not_found(`会话不存在: ${request.sessionId}`);
     let essay;
@@ -111,7 +117,7 @@ export async function runGrading(
         customPrompt: request.customPrompt?.trim() || session.custom_prompt,
         gradingResult: { result: accumulated, overall_score: overall, dimension_scores: parsedJson },
         score: overall === null ? null : Math.round(overall), dimensionScores: parsedWire,
-      });
+      }, newSessionTitle);
     } catch (error) { throw AppError.database(`VFS 保存失败: ${errorText(error)}`); }
     logInfo(`[EssayGrading] VFS 保存成功: essay_id=${essay.id}`);
     send({ type: 'complete', round_id: essay.id, grading_result: accumulated,

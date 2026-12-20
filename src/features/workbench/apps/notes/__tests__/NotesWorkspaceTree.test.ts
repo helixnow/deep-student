@@ -49,6 +49,39 @@ describe('Notes workspace tree', () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it('opens a touch row menu without dragging, selecting a command, or following the release click', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }));
+    vi.stubGlobal('PointerEvent', undefined);
+    const onOpen = vi.fn();
+    const onContextMenuOpen = vi.fn();
+    const items: NotesWorkspaceTreeItem[] = [{ id: 'chapter', kind: 'note', name: '第一章' }];
+    render(React.createElement(NotesWorkspaceTree, {
+      items,
+      selectedId: null,
+      expandedIds: new Set<string>(),
+      onSelect: vi.fn(),
+      onToggleExpand: vi.fn(),
+      onOpen,
+      onRename: vi.fn(),
+      onContextMenuOpen,
+      getMenuItems: () => [{ id: 'open', label: '打开笔记', onSelect: onOpen }],
+    }));
+
+    const row = screen.getByRole('treeitem', { name: /第一章/ });
+    expect(row.querySelector('.nwt-row-more')).toBeNull();
+    const label = screen.getByText('第一章');
+    fireEvent.touchStart(label, { touches: [{ clientX: 115, clientY: 80 }] });
+    const command = await screen.findByRole('menuitem', { name: '打开笔记' });
+    expect(row).not.toHaveAttribute('data-dragging');
+    fireEvent.touchEnd(label);
+    fireEvent.click(label, { detail: 1 });
+    expect(onContextMenuOpen).toHaveBeenCalledTimes(1);
+    expect(onOpen).not.toHaveBeenCalled();
+    fireEvent.click(command);
+    expect(onOpen).toHaveBeenCalledTimes(1);
   });
 
   it('keeps same-named folders separate by stable folder identity', () => {

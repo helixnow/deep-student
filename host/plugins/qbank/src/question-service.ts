@@ -10,7 +10,7 @@ import type { QuestionRepository } from '../../vfs-repos/api.ts';
 import type { QbankPorts } from './ports.ts';
 import { checkAnswerCorrectness } from './answer-correctness.ts';
 import { toStatus } from './question-enums.ts';
-import { localDate, utcNow, type MistakeListFilters, type MistakeListResult } from '../repository/questions.ts';
+import { attachPracticeVerdicts, localDate, utcNow, type MistakeListFilters, type MistakeListResult } from '../repository/questions.ts';
 import { advanceDueReviewPlan, ensureReviewPlan, type ReviewPlanHost } from './review-plan-effects.ts';
 import { vfsCreateParams, vfsFilters, vfsSearchFilters, vfsUpdateParams } from './question-repository-adapter.ts';
 
@@ -82,7 +82,11 @@ function withDatabase<T>(operation: () => T): T {
 
 export function listQuestions(host: QuestionServiceHost, examId: string, filters: QuestionFilters,
   page: number, pageSize: number): QuestionListResult {
-  return withDatabase(() => host.questions.listQuestions(host.db, examId, vfsFilters(filters), page, pageSize));
+  return withDatabase(() => {
+    const pageResult = host.questions.listQuestions(host.db, examId, vfsFilters(filters), page, pageSize);
+    attachPracticeVerdicts(host.db, pageResult.questions);
+    return pageResult;
+  });
 }
 export function listMistakes(host: QuestionServiceHost, filters: MistakeListFilters,
   page: number, pageSize: number): MistakeListResult {
@@ -96,7 +100,11 @@ export function rebuildFtsIndex(host: QuestionServiceHost): number {
   return withDatabase(() => host.questions.rebuildFtsIndex(host.db));
 }
 export function getQuestion(host: QuestionServiceHost, questionId: string): Question | null {
-  return withDatabase(() => host.questions.getQuestion(host.db, questionId));
+  return withDatabase(() => {
+    const question = host.questions.getQuestion(host.db, questionId);
+    if (question) attachPracticeVerdicts(host.db, [question]);
+    return question;
+  });
 }
 export function getQuestionByCardId(host: QuestionServiceHost, examId: string, cardId: string): Question | null {
   return withDatabase(() => host.questions.getQuestionByCardId(host.db, examId, cardId));

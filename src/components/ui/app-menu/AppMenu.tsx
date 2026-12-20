@@ -21,14 +21,17 @@ import { CustomScrollArea } from '../../custom-scroll-area';
 import { useOverlayCoordinator } from '../../shared/OverlayCoordinator';
 import { useNestedOverlayZ } from '../../shared/OverlayLayer';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import { menuBounds, subscribeMenuBounds } from '../menuBounds';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { addVisualViewportChangeListener, getVisualViewportSize } from '../visualViewport';
+import { registerOverlayDismiss } from '../overlayDismiss';
 import {
   subscribeWorkbenchGestureFrames,
   type WorkbenchGestureFrameSignal,
 } from '@/features/workbench/core/workbenchGestureFollowers';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMenuControl, useLongPressMenu } from '@/hooks/mobile/useLongPressMenu';
 import './AppMenu.css';
 
 // ============ Context ============
@@ -190,7 +193,7 @@ export function AppMenu({ open, onOpenChange, mode = 'dropdown', overlayOwnerId,
 
   React.useEffect(() => {
     if (!actualOpen) return;
-    const handleClick = (event: MouseEvent) => {
+    const handlePress = (event: Event) => {
       const target = event.target as Node;
       const targetElement = target instanceof Element ? target : null;
       if (targetElement?.closest(`[data-app-menu-id="${menuId}"]`)) return;
@@ -198,13 +201,23 @@ export function AppMenu({ open, onOpenChange, mode = 'dropdown', overlayOwnerId,
       if (contentRef.current && contentRef.current.contains(target)) return;
       setOpen(false);
     };
-    document.addEventListener('mousedown', handleClick);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handleClick);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [actualOpen, handleKeyDown, setOpen]);
+    return registerOverlayDismiss(handlePress, handleKeyDown);
+  }, [actualOpen, handleKeyDown, menuId, setOpen]);
+
+  React.useEffect(() => {
+    if (!actualOpen || mode !== 'context') return;
+    // Coordinates belong to the pressed row. When its list moves they can
+    // point at a different row. Menu and submenu scrollers are not ancestors.
+    return registerEventEntries([{
+      target: 'window',
+      type: 'scroll',
+      options: { capture: true, passive: true },
+      listener: ({ target }) => {
+        const row = containerRef.current;
+        if (row && target instanceof Node && target.contains(row)) setOpen(false);
+      },
+    }]);
+  }, [actualOpen, mode, setOpen]);
 
   return (
     <AppMenuContext.Provider value={{ open: actualOpen, setOpen, triggerRef: containerRef, contentRef, menuId, mode, position, setPosition, openIntentRef, overlayOwnerId: resolvedOverlayOwnerId }}>
@@ -219,12 +232,16 @@ export function AppMenu({ open, onOpenChange, mode = 'dropdown', overlayOwnerId,
 
 export interface AppMenuTriggerProps extends React.HTMLAttributes<HTMLElement> {
   asChild?: boolean;
+  /** Treat a touch hold on this item as a context click. */
+  longPress?: boolean;
   children: React.ReactNode;
 }
 
 export const AppMenuTrigger = React.forwardRef<HTMLElement, AppMenuTriggerProps>(
-  ({ asChild, children, className, onClick, onContextMenu, onKeyDown, ...rest }, ref) => {
+  ({ asChild, longPress, children, className, onClick, onContextMenu, onKeyDown, ...rest }, ref) => {
   const ctx = React.useContext(AppMenuContext);
+  const touchMenu = longPress && ctx?.mode === 'context';
+  const press = useLongPressMenu(undefined, !touchMenu);
   if (!ctx) return <>{children}</>;
 
   // 防止双 <button> 嵌套：
@@ -258,6 +275,12 @@ export const AppMenuTrigger = React.forwardRef<HTMLElement, AppMenuTriggerProps>
   };
 
   const handleContextMenu = (e: React.MouseEvent) => {
+    if (touchMenu) {
+      if (isMenuControl(e)) return;
+      press.onContextMenu(e);
+      if (e.isPropagationStopped()) return;
+      e.stopPropagation();
+    }
     onContextMenu?.(e as React.MouseEvent<HTMLElement>);
     if (e.defaultPrevented && ctx.mode !== 'context') return;
 
@@ -301,6 +324,7 @@ export const AppMenuTrigger = React.forwardRef<HTMLElement, AppMenuTriggerProps>
       type={useSlot || useNonButtonWrapper ? undefined : 'button'}
       aria-haspopup="menu"
       aria-expanded={ctx.open}
+      {...(touchMenu ? press : undefined)}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
       onKeyDown={handleTriggerKeyDown}
@@ -433,6 +457,7 @@ export function AppMenuContent({
       // 只有 visualViewport.height 缩小），桌面端两者相等、行为不变。
       const viewport = getVisualViewportSize();
       const pad = Math.max(0, collisionPadding);
+      const bounds = menuBounds(viewport.height, pad);
       const gap = 6;
       let top: number;
       let left: number;
@@ -442,7 +467,7 @@ export function AppMenuContent({
       if (menuMode === 'context') {
         // 默认以点击点为左上角向下展开；下方空间不足时，改用同一点击点
         // 作为左下角向上展开。最后仍走统一边界钳位，处理菜单高于视口等极端情况。
-        const fitsBelow = contextPositionY + contentRect.height <= viewport.height - pad;
+        const fitsBelow = contextPositionY + contentRect.height <= bounds.bottom;
         top = fitsBelow ? contextPositionY : contextPositionY - contentRect.height;
         left = contextPositionX;
         if (!fitsBelow) origin = 'bottom';
@@ -461,8 +486,8 @@ export function AppMenuContent({
         const overflow = inner ? Math.max(0, inner.scrollHeight - inner.clientHeight) : 0;
         const desiredHeight = Math.max(contentRect.height + overflow, contentEl.scrollHeight);
         const naturalHeight = typeof maxHeight === 'number' ? Math.min(maxHeight, desiredHeight) : desiredHeight;
-        const spaceBelow = viewport.height - pad - (triggerRect.bottom + gap);
-        const spaceAbove = triggerRect.top - gap - pad;
+        const spaceBelow = bounds.bottom - (triggerRect.bottom + gap);
+        const spaceAbove = triggerRect.top - gap - bounds.top;
         if (naturalHeight <= spaceBelow) {
           top = triggerRect.bottom + gap;
         } else if (naturalHeight <= spaceAbove) {
@@ -491,9 +516,9 @@ export function AppMenuContent({
       const maxLeft = viewport.width - contentRect.width - pad;
       left = Math.min(Math.max(pad, left), maxLeft < pad ? pad : maxLeft);
       
-      const maxTop = viewport.height - contentRect.height - pad;
-      top = Math.min(Math.max(pad, top), maxTop < pad ? pad : maxTop);
-      const remainingToBottom = Math.max(0, Math.floor(viewport.height - pad - top));
+      const maxTop = bounds.bottom - contentRect.height;
+      top = Math.max(bounds.top, Math.min(top, maxTop));
+      const remainingToBottom = Math.max(0, Math.floor(bounds.bottom - top));
       const availableHeight = constrainedHeight !== null
         ? Math.min(constrainedHeight, remainingToBottom)
         : remainingToBottom;
@@ -565,6 +590,7 @@ export function AppMenuContent({
     // 软键盘弹出/收起只反映在 visualViewport 上（对照 ComposerPanelOverlay）；
     // window 监听保留作兜底，桌面无 visualViewport 变化时行为等价。
     const removeVisualViewportListener = addVisualViewportChangeListener(updatePosition);
+    const removeBoundsListener = subscribeMenuBounds(updatePosition);
     const unsubscribeGestureFrames = subscribeWorkbenchGestureFrames(handleGestureFrame, () => triggerRef?.current);
     return () => {
       cancelAnimationFrame(rafId);
@@ -572,6 +598,7 @@ export function AppMenuContent({
       window.removeEventListener('scroll', updatePosition, true);
       resizeObserver?.disconnect();
       removeVisualViewportListener();
+      removeBoundsListener();
       unsubscribeGestureFrames();
     };
   }, [align, collisionPadding, contentRef, contextPositionX, contextPositionY, maxHeight, menuMode, shouldRender, triggerRef]);
@@ -1225,14 +1252,14 @@ export function AppMenuSubContent({
       const left = Math.min(Math.max(viewportPadding, preferredLeft), maxLeft);
 
       const preferredTop = triggerRect.top - 4;
-      const fitsBelow = preferredTop + contentRect.height <= viewport.height - viewportPadding;
+      const bounds = menuBounds(viewport.height, viewportPadding);
+      const fitsBelow = preferredTop + contentRect.height <= bounds.bottom;
       const flippedUpTop = triggerRect.bottom + 4 - contentRect.height;
       const targetTop = fitsBelow
         ? preferredTop
-        : (flippedUpTop >= viewportPadding ? flippedUpTop : viewport.height - contentRect.height - viewportPadding);
-      const maxTop = Math.max(viewportPadding, viewport.height - contentRect.height - viewportPadding);
-      const top = Math.min(Math.max(viewportPadding, targetTop), maxTop);
-      const availableHeight = Math.max(0, viewport.height - viewportPadding * 2);
+        : (flippedUpTop >= bounds.top ? flippedUpTop : bounds.bottom - contentRect.height);
+      const top = Math.max(bounds.top, Math.min(targetTop, bounds.bottom - contentRect.height));
+      const availableHeight = Math.max(0, bounds.bottom - bounds.top);
       const overlapsTrigger = left < triggerRect.right && left + contentRect.width > triggerRect.left;
 
       setPosition((prev) => (
@@ -1251,6 +1278,7 @@ export function AppMenuSubContent({
     window.addEventListener('resize', updatePosition, { passive: true });
     window.addEventListener('scroll', updatePosition, { capture: true, passive: true });
     const removeVisualViewportListener = addVisualViewportChangeListener(updatePosition);
+    const removeBoundsListener = subscribeMenuBounds(updatePosition);
 
     // 异步子面板（如「+ -> 技能」面板）内容撑高后重新计算定位并自动向上翻转，防止底部裁切
     let resizeObserver: ResizeObserver | null = null;
@@ -1271,6 +1299,7 @@ export function AppMenuSubContent({
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
       removeVisualViewportListener();
+      removeBoundsListener();
       resizeObserver?.disconnect();
     };
   }, [presence.mounted, subCtx]);

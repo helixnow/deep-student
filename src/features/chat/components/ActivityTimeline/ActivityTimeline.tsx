@@ -797,8 +797,8 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
   const autoCollapseEnabled = readAutoCollapseSetting();
   const isNarrowViewport = isNarrowTimelineViewport();
   const [isExpanded, setIsExpanded] = useState(() => {
-    if (hasError) return true;
     if (isNarrowTimelineViewport()) return false;
+    if (hasError) return true;
     if (node.isThinking) return true;
     return !autoCollapseEnabled;
   });
@@ -811,12 +811,10 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
 
   useEffect(() => {
     if (isManuallyControlled.current) return;
-    if (hasError) {
-      setIsExpanded(true);
-    } else if (isNarrowViewport) {
-      // 窄屏（<640px）默认折叠为单行「已思考用时 X 秒」，不霸占首屏正文视口
+    if (isNarrowViewport) {
+      // 工具错误由对应的工具节点展示，不能连带展开整条消息的思考内容。
       setIsExpanded(false);
-    } else if (node.isThinking || node.isAborted) {
+    } else if (hasError || node.isThinking || node.isAborted) {
       // 用户主动「停止生成」时保留已流式展示的思考内容，不自动折叠成孤立的「已停止思考」一行
       setIsExpanded(true);
     } else if (autoCollapseEnabled && shouldAutoCollapseTimelineOnComplete(hasError, isManuallyControlled.current)) {

@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { TodoItem } from '../../types';
 
 const mediaQueryState = { coarse: true };
@@ -48,6 +48,8 @@ vi.mock('@/features/pomodoro', async (importOriginal) => ({
 }));
 
 import { TodoItemRow } from '../main/TodoItemRow';
+import { SubtaskSection } from '../main/detail/SubtaskSection';
+import { TodoSidebar } from '../TodoSidebar';
 import { MatrixBoard } from '../main/MatrixBoard';
 import { TodoMainPanel } from '../TodoMainPanel';
 import { useTodoStore } from '../../stores/useTodoStore';
@@ -91,6 +93,57 @@ describe('Todo mobile anti-accidental-delete, MatrixBoard, and Today hierarchy',
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
+  });
+
+  function pressTitle(title: Element) {
+    const point = { clientX: 118, clientY: 96 };
+    fireEvent.pointerDown(title, { pointerType: 'touch', ...point });
+    fireEvent.touchStart(title, { touches: [point] });
+    act(() => vi.advanceTimersByTime(500));
+    fireEvent.contextMenu(title, point);
+    fireEvent.pointerUp(title);
+    fireEvent.touchEnd(title);
+    fireEvent.click(title, { detail: 1 });
+  }
+
+  it('opens task actions on a title hold without opening details, even on release', () => {
+    vi.useFakeTimers();
+    const select = vi.fn();
+    render(<TodoItemRow item={makeTodo()} onToggle={vi.fn()} onSelect={select} onDelete={vi.fn()} isSelected={false} />);
+    expect(screen.getByTestId('todo-row-more-todo-1').closest('.sr-only')).toBeTruthy();
+    pressTitle(screen.getByText('复习高数微积分'));
+    expect(screen.getAllByRole('menu')).toHaveLength(1);
+    expect(screen.getByTestId('todo-row-toggle-todo-1').querySelector('svg')).toBeNull();
+    expect(select).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('todo-row-more-detail-todo-1'));
+    expect(select).toHaveBeenCalledWith('todo-1');
+  });
+
+  it('keeps the subtask checkbox separate from a long press on its title', () => {
+    vi.useFakeTimers();
+    const parent = makeTodo();
+    const sub = makeTodo({ id: 'sub', parentId: parent.id, title: '微分方程错题' });
+    render(<SubtaskSection item={parent} subtasks={[sub]} />);
+    pressTitle(screen.getByTestId('subtask-title-sub'));
+    expect(screen.getByText('todo:subtasks.promote')).toBeInTheDocument();
+    expect(useTodoStore.getState().selectItem).not.toHaveBeenCalled();
+    expect(useTodoStore.getState().toggleItem).not.toHaveBeenCalled();
+  });
+
+  it('separates the list menu from list navigation and the drag handle', () => {
+    vi.useFakeTimers();
+    const inbox = useTodoStore.getState().lists[0];
+    const select = vi.fn();
+    useTodoStore.setState({
+      lists: [inbox, { ...inbox, id: 'l1', isDefault: false, title: '微积分' }, { ...inbox, id: 'l2', isDefault: false, title: '概率论' }],
+      refreshCounts: vi.fn(), refreshTrashCounts: vi.fn(), setActiveList: select,
+    });
+    render(<TodoSidebar />);
+    expect(screen.getAllByRole('button', { name: 'todo:sidebar.dragHandle' })).toHaveLength(2);
+    pressTitle(screen.getByText('概率论'));
+    expect(screen.getByText('todo:actions.renameList')).toBeInTheDocument();
+    expect(select).not.toHaveBeenCalled();
   });
 
   it('isolates delete inside More menu with 2-step confirmation and removes -m-2 overlap on touch', () => {

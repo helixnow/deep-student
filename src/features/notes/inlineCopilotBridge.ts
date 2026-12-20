@@ -169,6 +169,7 @@ export function extractInlineCopilotContext(options: {
 export function insertMarkdownSnippetAtCursor(options: {
   editorApi: CrepeEditorApi | null;
   snippet: string;
+  outsideHeading?: boolean;
   sourceMode?: boolean;
   sourceDraft?: string;
   onSourceChange?: (nextMarkdown: string) => void;
@@ -200,6 +201,14 @@ export function insertMarkdownSnippetAtCursor(options: {
           firstChild && firstChild.isTextblock ? firstChild.content : parsedDoc.content;
 
         const { from, $from } = view.state.selection;
+        if (options.outsideHeading && ($from.parent.type.name === 'heading' || $from.parent.type.spec.code)) {
+          // The default selection on opening a note can land at the start of its heading.
+          // Keep a lecture marker out of both the heading slug and literal code.
+          const paragraph = view.state.schema.nodes.paragraph.create(null, inlineContent);
+          view.dispatch(view.state.tr.insert($from.after(), paragraph).scrollIntoView());
+          inserted = true;
+          return;
+        }
         if ($from.parent.type.spec.code) {
           const tr = view.state.tr
             .insertText(cleanSnippet, from, view.state.selection.to)
@@ -378,7 +387,8 @@ export async function dispatchInlineCopilotIntent(
 }
 
 export function inferLectureAudioExt(mimeType: string): string {
-  const lower = mimeType.toLowerCase();
+  // "audio/webm;codecs=opus" is WebM. Opus describes the codec, not the container.
+  const lower = mimeType.split(';')[0].trim().toLowerCase();
   if (lower.includes('mp4') || lower.includes('m4a') || lower.includes('aac')) return 'm4a';
   if (lower.includes('ogg') || lower.includes('opus')) return 'ogg';
   if (lower.includes('wav')) return 'wav';

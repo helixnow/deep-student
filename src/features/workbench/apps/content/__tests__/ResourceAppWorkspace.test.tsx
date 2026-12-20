@@ -847,6 +847,37 @@ describe('ResourceAppWorkspace', () => {
     unregister();
   });
 
+  it('long-presses a touch resource title to rename without navigating or closing the drawer', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }));
+    vi.stubGlobal('PointerEvent', undefined);
+    const setWidth = stubWorkspaceWidth();
+    render(<ResourceAppWorkspace type="essay" isActive onTitleChange={vi.fn()} />);
+    await screen.findByText('Synthetic essay');
+    setWidth(320);
+    fireEvent.click(screen.getByRole('button', { name: '显示导航' }));
+    const title = within(screen.getByRole('dialog')).getByText('Synthetic essay');
+    expect(screen.queryByRole('button', { name: 'Synthetic essay 的更多操作' })).toBeNull();
+    fireEvent.touchStart(title, { touches: [{ clientX: 116, clientY: 143 }] });
+    const rename = await screen.findByRole('menuitem', { name: /重命名/ });
+    fireEvent.touchEnd(title);
+    fireEvent.click(title, { detail: 1 });
+    expect(screen.getByTestId('wb-essay-workspace')).toHaveAttribute('data-sidebar-open', 'true');
+    expect(screen.queryByTestId('resource-content')).toBeNull();
+    fireEvent.click(rename);
+    const input = await screen.findByDisplayValue('Synthetic essay');
+    expect(input).toBeVisible();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(input).not.toBeInTheDocument();
+    expect(screen.getByTestId('wb-essay-workspace')).toHaveAttribute('data-sidebar-open', 'true');
+
+    const row = screen.getByRole('button', { name: 'Synthetic essay' });
+    fireEvent.keyDown(row, { key: 'F10', shiftKey: true });
+    fireEvent.keyDown(await screen.findByRole('menuitem', { name: /重命名/ }), { key: 'Escape' });
+    expect(screen.getByTestId('wb-essay-workspace')).toHaveAttribute('data-sidebar-open', 'true');
+    fireEvent.keyDown(row, { key: 'Escape' });
+    expect(screen.getByTestId('wb-essay-workspace')).toHaveAttribute('data-sidebar-open', 'false');
+  });
+
   it('keeps the compact drawer open when opening the row action menu and displays delete errors inline', async () => {
     const setWidth = stubWorkspaceWidth();
     const translation = {

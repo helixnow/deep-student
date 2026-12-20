@@ -87,6 +87,7 @@
     "unmute": "取消静音",
     "playbackFailed": "播放失败：{{message}}",
     "backgroundPlaybackEnabled": "已开启后台听课：切换页面后音频将继续播放",
+    "stopListening": "停止后台听课",
     "backgroundPlaybackDisabled": "已关闭后台听课：离开页面时将自动暂停",
     "playbackFailedTitle": "音视频播放失败",
     "errorNotReady": "媒体资源尚未加载完成或无法播放，请重试",

@@ -13,6 +13,7 @@ import { useTranslation } from 'react-i18next';
 import {
   CaretRight,
   CaretDown,
+  MagnifyingGlassPlus,
   Plus,
   DotsThree,
   Trash,
@@ -93,6 +94,7 @@ export interface OutlineNodeMenuProps {
   indexInParent: number;
   keymap: MindMapKeymap;
   onEditNote: () => void;
+  onZoomIn?: (nodeId: string) => void;
   onOpenResourcePicker: (nodeId: string) => void;
   /** 进入触屏多选模式；仅粗指针设备显示入口 */
   onEnterSelectMode?: () => void;
@@ -112,6 +114,7 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
   indexInParent,
   keymap,
   onEditNote,
+  onZoomIn,
   onOpenResourcePicker,
   onEnterSelectMode,
   onEnterSelectModeForNode,
@@ -277,6 +280,7 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
         <DsButton
           variant="ghost"
           className="action-btn"
+          aria-label={t('toolbar.moreActions')}
           onClick={(e) => e.stopPropagation()}
         >
           <DotsThree size={16} />
@@ -303,6 +307,14 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
             }}
           >
             {t('contextMenu.addSibling')}
+          </AppMenuItem>
+        )}
+        {isCoarsePointer && onZoomIn && (
+          <AppMenuItem
+            icon={<MagnifyingGlassPlus size={16} />}
+            onClick={() => onZoomIn(node.id)}
+          >
+            {t('outline.enterFocusMode')}
           </AppMenuItem>
         )}
         <AppMenuItem
@@ -675,7 +687,8 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
             <AppMenuSeparator />
             {confirmingDelete ? (
               <div
-                className="flex items-center gap-1.5 px-2 py-1.5"
+                className="mm-node-delete-confirm flex items-center gap-1.5 px-2 py-1.5"
+                onFocus={(event) => event.currentTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })}
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') {
                     e.preventDefault();
@@ -734,6 +747,7 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
 };
 
 const OutlineNodeMenuShell: React.FC<OutlineNodeMenuProps> = (props) => {
+  const { t } = useTranslation('mindmap');
   const [open, setOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
   const closeTimerRef = useRef<number | null>(null);
@@ -796,6 +810,7 @@ const OutlineNodeMenuShell: React.FC<OutlineNodeMenuProps> = (props) => {
       <DsButton
         variant="ghost"
         className="action-btn app-menu-trigger"
+        aria-label={t('toolbar.moreActions')}
         aria-haspopup="menu"
         aria-expanded={false}
         onClick={handleTriggerClick}

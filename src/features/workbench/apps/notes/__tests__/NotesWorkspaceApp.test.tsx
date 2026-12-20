@@ -1393,6 +1393,14 @@ describe('NotesWorkspaceApp', () => {
     });
     expect(drawer).toHaveAttribute('aria-hidden', 'true');
 
+    const menus = document.querySelector<HTMLElement>('[data-notes-files-subscreen] .notes-explorer-menus')!;
+    const [create, more] = within(menus).getAllByRole('button');
+    expect(create).toHaveAccessibleName(/新建|New/);
+    expect(more).toHaveAccessibleName(/更多操作|More actions/);
+    fireEvent.click(more);
+    expect(within(menus).getByRole('menu')).toBeVisible();
+    fireEvent.click(more);
+
     fireEvent.click(screen.getByRole('button', { name: /关闭文件|Close files/ }));
     await waitFor(() => {
       expect(document.querySelector('[data-notes-files-subscreen]')).toBeNull();

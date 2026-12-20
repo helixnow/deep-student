@@ -818,7 +818,7 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
         </div>
 
         <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
-          <label className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted-foreground sm:w-auto sm:flex-initial">
+          <label className="flex w-full min-w-0 basis-full items-center gap-2 text-xs text-muted-foreground sm:w-auto sm:basis-auto">
             <span className="shrink-0">{t('occlusion.deckLabel')}</span>
             <Input
               value={deckName}

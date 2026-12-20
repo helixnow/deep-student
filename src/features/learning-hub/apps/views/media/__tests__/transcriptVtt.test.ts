@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { TranscriptSegment } from '../mediaTranscriptApi';
+import { formatTranscriptForWebExport } from '../transcriptExport';
 import {
   buildWebVtt,
   createCueSynchronizer,
@@ -16,6 +17,13 @@ const seg = (idx: number, startMs: number, endMs: number, text: string, status: 
   endMs,
   text,
   status,
+});
+
+it('exports completed cues with their original timing and no player-only placement settings', () => {
+  const cues = [seg(3, 23456, 32001, '分母是报警次数'), seg(4, 32001, 34000, '')];
+  expect(formatTranscriptForWebExport(cues, 'srt')).toBe('1\n00:00:23,456 --> 00:00:32,001\n分母是报警次数');
+  expect(formatTranscriptForWebExport(cues, 'vtt')).toBe('WEBVTT\n\n00:00:23.456 --> 00:00:32.001\n分母是报警次数\n');
+  expect(formatTranscriptForWebExport(cues, 'txt')).toBe('分母是报警次数');
 });
 
 class FakeTrack implements CueTrackLike {

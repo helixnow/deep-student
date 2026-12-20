@@ -7,6 +7,9 @@ import { useOverlayCoordinator } from '../../shared/OverlayCoordinator';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { registerOverlayDismiss } from '../overlayDismiss';
+import { menuBounds, subscribeMenuBounds } from '../menuBounds';
+import { addVisualViewportChangeListener, getVisualViewportSize } from '../visualViewport';
 
 interface PopoverContextValue {
   open: boolean;
@@ -75,18 +78,13 @@ export function Popover({ open, onOpenChange, children }: PopoverProps) {
 
   React.useEffect(() => {
     if (!actualOpen) return;
-    const handleClick = (event: MouseEvent) => {
+    const handlePress = (event: Event) => {
       const target = event.target as Node;
       if (containerRef.current && containerRef.current.contains(target)) return;
       if (contentRef.current && contentRef.current.contains(target)) return;
       setOpen(false);
     };
-    document.addEventListener('mousedown', handleClick);
-    document.addEventListener('keydown', closeWithEscape);
-    return () => {
-      document.removeEventListener('mousedown', handleClick);
-      document.removeEventListener('keydown', closeWithEscape);
-    };
+    return registerOverlayDismiss(handlePress, closeWithEscape);
   }, [actualOpen, setOpen, closeWithEscape]);
 
   return (
@@ -153,6 +151,7 @@ export interface PopoverPositionInput {
   contentHeight: number;
   viewportWidth: number;
   viewportHeight: number;
+  verticalBounds?: { top: number; bottom: number };
   align: 'start' | 'center' | 'end';
   side: 'top' | 'bottom';
   sideOffset: number;
@@ -179,6 +178,7 @@ export function resolvePopoverPosition({
   side,
   sideOffset,
   collisionPadding,
+  verticalBounds = { top: collisionPadding, bottom: viewportHeight - collisionPadding },
 }: PopoverPositionInput): PopoverPosition {
   let anchoredLeft = triggerRect.left;
   if (align === 'center') {
@@ -195,8 +195,8 @@ export function resolvePopoverPosition({
 
   const above = triggerRect.top - contentHeight - sideOffset;
   const below = triggerRect.bottom + sideOffset;
-  const fitsAbove = above >= collisionPadding;
-  const fitsBelow = below + contentHeight <= viewportHeight - collisionPadding;
+  const fitsAbove = above >= verticalBounds.top;
+  const fitsBelow = below + contentHeight <= verticalBounds.bottom;
   const anchoredTop = side === 'bottom'
     ? (fitsBelow || !fitsAbove ? below : above)
     : (fitsAbove || !fitsBelow ? above : below);
@@ -205,8 +205,8 @@ export function resolvePopoverPosition({
     left,
     top: clampToViewport(
       anchoredTop,
-      collisionPadding,
-      viewportHeight - collisionPadding - contentHeight,
+      verticalBounds.top,
+      verticalBounds.bottom - contentHeight,
     ),
     // `left` is already the visible content edge, not an anchor point.
     translateX: 0,
@@ -218,7 +218,8 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
   forwardedRef,
 ) {
   const ctx = React.useContext(PopoverContext);
-  const [position, setPosition] = React.useState<PopoverPosition | null>(null);
+  const isMenu = rest.role === 'menu';
+  const [position, setPosition] = React.useState<(PopoverPosition & { maxHeight?: number }) | null>(null);
   const localContentRef = React.useRef<HTMLDivElement | null>(null);
 
   const assignContentRef = React.useCallback((node: HTMLDivElement | null) => {
@@ -238,8 +239,11 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
     if (!ctx?.containerRef.current || !localContentRef.current) return;
 
     const rect = ctx.containerRef.current.getBoundingClientRect();
-    const viewportWidth = window.innerWidth;
-    const viewportHeight = window.innerHeight;
+    const { width: viewportWidth, height: viewportHeight } = isMenu
+      ? getVisualViewportSize()
+      : { width: window.innerWidth, height: window.innerHeight };
+    const bounds = isMenu ? menuBounds(viewportHeight, collisionPadding) : undefined;
+    const maxHeight = bounds && Math.max(0, bounds.bottom - bounds.top);
 
     // offset* is unaffected by ui-zoom-fade-in scale/translate. Using the
     // transformed rect here makes overflow collision placement visibly jump.
@@ -249,6 +253,7 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
       contentHeight: localContentRef.current.offsetHeight,
       viewportWidth,
       viewportHeight,
+      verticalBounds: bounds,
       align,
       side,
       sideOffset,
@@ -259,11 +264,12 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
       current
       && current.left === nextPosition.left
       && current.top === nextPosition.top
+      && current.maxHeight === maxHeight
       && current.translateX === nextPosition.translateX
         ? current
-        : nextPosition
+        : { ...nextPosition, maxHeight }
     ));
-  }, [ctx?.containerRef, align, side, sideOffset, collisionPadding]);
+  }, [ctx?.containerRef, align, side, sideOffset, collisionPadding, isMenu]);
 
   const presence = useMotionPresence(!!ctx?.open, {
     exitMs: readCssDurationMs('--dropdown-close-dur', 150),
@@ -321,14 +327,18 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
       }
     });
     window.addEventListener('resize', handleResize, { passive: true });
+    const removeBounds = isMenu ? subscribeMenuBounds(updatePosition) : undefined;
+    const removeViewport = isMenu ? addVisualViewportChangeListener(updatePosition) : undefined;
 
     return () => {
+      removeBounds?.();
+      removeViewport?.();
       cancelAnimationFrame(frameId);
       resizeObserver?.disconnect();
       scrollParents.forEach((parent) => parent.removeEventListener('scroll', handleScroll));
       window.removeEventListener('resize', handleResize);
     };
-  }, [ctx?.open, ctx?.containerRef, portal, updatePosition]);
+  }, [ctx?.open, ctx?.containerRef, portal, updatePosition, isMenu]);
 
   if (!ctx || !presence.mounted) return null;
 
@@ -368,6 +378,7 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
           zIndex: Math.max(Z_INDEX.popover, parentZIndex + 1),
           left: finalLeft,
           top: finalTop,
+          ...(isMenu ? { maxHeight: position?.maxHeight, overflowY: 'auto' } : {}),
           ...(finalTranslateX !== 0 ? { transform: `translateX(${finalTranslateX}%)` } : {}),
           ...style,
         }}

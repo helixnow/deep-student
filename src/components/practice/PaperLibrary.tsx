@@ -13,6 +13,10 @@ import {
 import { onPracticeSubmitted, practiceApi, type PracticeSummary } from '@/api/practiceApi';
 import type { GeneratedPaper } from '@/stores/questionBankStore';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem } from '@/components/ui/app-menu/AppMenu';
+import { registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBackCoordinator';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { MarkdownRenderer } from '@/features/chat/components/renderers';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
@@ -21,6 +25,12 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import PracticeRecords from './PracticeRecords';
 
 const PaperGenerator = lazy(() => import('./PaperGenerator'));
+
+// A row at the bottom can grow beyond the viewport when editing or confirming.
+const revealPaperAction = (row: HTMLDivElement | null) => {
+  row?.scrollIntoView?.({ block: 'nearest' });
+};
+
 interface Props {
   examId: string;
   readOnly?: boolean;
@@ -29,6 +39,7 @@ interface Props {
 }
 export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPractice }: Props) {
   const { t } = useTranslation('practice');
+  const touchMenus = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const [papers, setPapers] = useState<GeneratedPaper[]>([]);
   const [records, setRecords] = useState<PracticeSummary[]>([]);
   const [revision, setRevision] = useState(0);
@@ -45,9 +56,40 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
   const renamingBusyRef = useRef(false);
   const [deletingBusy, setDeletingBusy] = useState(false);
   const deletingBusyRef = useRef(false);
-  const [format, setFormat] = useState<'pdf' | 'word' | 'markdown'>('pdf');
-  const [answers, setAnswers] = useState(true);
-  const [explanations, setExplanations] = useState(true);
+  const showingPaper = Boolean(selected);
+  const libraryRef = useRef<HTMLDivElement>(null);
+  const renameFormRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    if (!renaming && !deleting && !creating && !showingPaper) return;
+    return registerVisibilityGuardedBackHandler(libraryRef, () => {
+      if (renaming || deleting) {
+        setRenaming(null);
+        setDeleting(null);
+      } else {
+        setCreating(false);
+        setSelected(null);
+      }
+      return true;
+    });
+  }, [renaming, deleting, creating, showingPaper]);
+  useEffect(() => {
+    if (!renaming) return;
+    const viewport = window.visualViewport ?? window;
+    const reveal = () => renameFormRef.current?.scrollIntoView?.({ block: 'nearest' });
+    viewport.addEventListener('resize', reveal);
+    return () => viewport.removeEventListener('resize', reveal);
+  }, [renaming]);
+
+  const openPaper = (paper: GeneratedPaper) => {
+    setRenaming(null);
+    setDeleting(null);
+    setSelected(paper);
+  };
+  const format = selected?.config?.export_format;
+  const exportFormat = format === 'word' || format === 'markdown' ? format : 'pdf';
+  const updateExport = (changes: Partial<GeneratedPaper['config']>) => {
+    setSelected(paper => paper && { ...paper, config: { ...paper.config, ...changes } });
+  };
   useEffect(() => {
     setSelected(null);
     setCreating(false);
@@ -80,9 +122,9 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
     try {
       const { exportPaperToFile } = await import('./paperExport');
       await exportPaperToFile(paper, {
-        format,
-        includeAnswers: answers,
-        includeExplanations: explanations,
+        format: exportFormat,
+        includeAnswers: paper.config?.include_answers === true,
+        includeExplanations: paper.config?.include_explanations === true,
       });
     } catch (error) {
       showGlobalNotification('error', getErrorMessage(error));
@@ -93,6 +135,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
   };
   return (
     <ScrollArea
+      ref={libraryRef}
       className="h-full"
       viewportClassName="h-full space-y-4 p-4"
       applyDefaultViewportClassName={false}
@@ -116,7 +159,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
           {selected?.title ?? t('batch.papers')}
         </h3>
         {!readOnly && !creating && (
-          <DsButton size="sm" variant="outline" onClick={() => setCreating(true)}>
+          <DsButton size="sm" variant="outline" onClick={() => { setRenaming(null); setDeleting(null); setCreating(true); }}>
             <Plus size={16} />
             {t('paper.generate')}
           </DsButton>
@@ -150,8 +193,9 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
             )}
             <select
               aria-label={t('paper.exportFormat')}
-              value={format}
-              onChange={(e) => setFormat(e.target.value as typeof format)}
+              value={exportFormat}
+              onChange={(e) => updateExport({ export_format: e.target.value as typeof exportFormat })}
+              disabled={busy}
               className="min-h-[var(--touch-target-size)] sm:min-h-8 rounded-lg border border-border/50 bg-background px-2.5 text-base sm:text-xs"
             >
               {['pdf', 'word', 'markdown'].map((f) => (
@@ -163,16 +207,18 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
               <input
                 type="checkbox"
-                checked={answers}
-                onChange={(e) => setAnswers(e.target.checked)}
+                checked={selected.config?.include_answers === true}
+                onChange={(e) => updateExport({ include_answers: e.target.checked })}
+                disabled={busy}
               />
               {t('paper.includeAnswers')}
             </label>
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
               <input
                 type="checkbox"
-                checked={explanations}
-                onChange={(e) => setExplanations(e.target.checked)}
+                checked={selected.config?.include_explanations === true}
+                onChange={(e) => updateExport({ include_explanations: e.target.checked })}
+                disabled={busy}
               />
               {t('paper.includeExplanations')}
             </label>
@@ -183,7 +229,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
               onClick={() => void exportPaper(selected)}
             >
               {busy ? <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" /> : <Download size={16} />}
-              {t('paper.export')}
+              {busy ? t('batch.exporting') : t('paper.export')}
             </DsButton>
           </div>
           <div className="mx-auto w-full max-w-[52rem]">
@@ -223,13 +269,55 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
             </div>
           )}
           <div className="space-y-2">
-          {papers.map((paper) => (
-              <div key={paper.id} className="flex flex-wrap items-center gap-3 rounded-xl border border-border/40 bg-card/30 px-4 py-3 transition-colors hover:border-border/70 hover:bg-foreground/[0.03]">
-                <FileText size={18} className="shrink-0 text-muted-foreground" />
-                <div className="min-w-0 flex-1">
+            {papers.map((paper) => {
+              const rename = () => {
+                setDeleting(null);
+                setRenaming(paper.id);
+                setTitle(paper.title);
+              };
+              const requestDelete = () => {
+                setRenaming(null);
+                setDeleting(paper.id);
+              };
+              const attempts = records.filter((record) => record.paper_id === paper.id);
+              const latest = attempts.filter((record) => record.status !== 'draft')
+                .sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
+              const metadata = (
+                <>
+                  <span className="block font-mono text-xs font-normal tabular-nums text-muted-foreground">
+                    {paper.questions.length} {t('paper.questions')} ·{' '}
+                    {new Date(paper.created_at).toLocaleString()}
+                  </span>
+                  <span className="block font-mono text-xs font-normal tabular-nums text-muted-foreground">
+                    {attempts.some((record) => record.status === 'draft') ? t('batch.inProgress') : latest ? t('batch.viewResult') : t('batch.notStarted')}
+                    {latest && ` · ${t('batch.lastResult', { correct: latest.correct_count, total: latest.question_count })}`}
+                  </span>
+                </>
+              );
+              const paperLink = (
+                <DsButton
+                  variant="ghost"
+                  className="!h-auto w-full !justify-start gap-3 !whitespace-normal !px-0 !text-left leading-normal text-foreground"
+                  aria-label={paper.title}
+                  onClick={() => openPaper(paper)}
+                >
+                  <FileText size={18} className="shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{paper.title}</span>
+                    {metadata}
+                  </span>
+                </DsButton>
+              );
+              return (
+                <div
+                  key={paper.id}
+                  ref={renaming === paper.id || deleting === paper.id ? revealPaperAction : undefined}
+                  className="flex scroll-my-2 flex-wrap items-center gap-3 rounded-xl border border-border/40 bg-card/30 px-4 py-3 transition-colors hover:border-border/70 hover:bg-foreground/[0.03]"
+                >
                   {renaming === paper.id ? (
                     <form
-                      className="flex flex-wrap gap-2"
+                      ref={renameFormRef}
+                      className="flex w-full flex-wrap gap-2"
                       onSubmit={async (e) => {
                         e.preventDefault();
                         const trimmedTitle = title.trim();
@@ -250,7 +338,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
                     >
                       <input
                         aria-label={t('paper.paperTitle')}
-                        className="min-w-0 flex-1 rounded-lg border border-border/50 bg-background px-2.5 py-1 text-base sm:text-sm"
+                        className="min-h-11 w-full min-w-0 rounded-lg border border-border/50 bg-background px-2.5 py-1 text-base sm:min-h-8 sm:flex-1 sm:text-sm"
                         value={title}
                         maxLength={200}
                         disabled={renamingBusy}
@@ -263,94 +351,99 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
                         {t('common:cancel')}
                       </DsButton>
                     </form>
+                  ) : touchMenus && !readOnly && deleting !== paper.id ? (
+                    <AppMenu mode="context" className="w-full min-w-0">
+                      <AppMenuTrigger asChild longPress aria-keyshortcuts="Shift+F10">
+                        {paperLink}
+                      </AppMenuTrigger>
+                      <AppMenuContent collisionPadding={16} width={192}>
+                        <AppMenuItem
+                          disabled={renamingBusy || deletingBusy}
+                          icon={<PencilSimple size={16} />}
+                          onClick={rename}
+                        >
+                          {t('batch.rename')}
+                        </AppMenuItem>
+                        <AppMenuItem
+                          destructive
+                          disabled={renamingBusy || deletingBusy}
+                          icon={<Trash size={16} />}
+                          onClick={requestDelete}
+                        >
+                          {t('common:delete')}
+                        </AppMenuItem>
+                      </AppMenuContent>
+                    </AppMenu>
                   ) : (
+                    <div className="min-w-0 flex-1">{paperLink}</div>
+                  )}
+                  {!touchMenus && renaming !== paper.id && (
+                    <DsButton variant="outline" size="sm" onClick={() => openPaper(paper)}>
+                      <FileText size={16} />
+                      {t('batch.openPaper')}
+                    </DsButton>
+                  )}
+                  {!touchMenus && !readOnly && renaming !== paper.id && (
                     <>
                       <DsButton
                         variant="ghost"
-                        size="sm"
-                        className="!h-auto !max-w-full !justify-start !px-0 !text-left font-medium text-foreground"
-                        onClick={() => setSelected(paper)}
+                        size="icon"
+                        iconOnly
+                        disabled={renamingBusy || deletingBusy}
+                        aria-label={t('batch.rename')}
+                        title={t('batch.rename')}
+                        onClick={rename}
                       >
-                        <span className="truncate">{paper.title}</span>
+                        <PencilSimple size={16} />
                       </DsButton>
-                      <p className="font-mono text-xs tabular-nums text-muted-foreground">
-                        {paper.questions.length} {t('paper.questions')} ·{' '}
-                        {new Date(paper.created_at).toLocaleString()}
-                      </p>
-                    <p className="font-mono text-xs tabular-nums text-muted-foreground">{records.some(r => r.paper_id === paper.id && r.status === 'draft') ? t('batch.inProgress') : records.some(r => r.paper_id === paper.id) ? t('batch.viewResult') : t('batch.notStarted')}{(() => {
-                      const latest = records.filter(r => r.paper_id === paper.id && r.status !== 'draft').sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
-                      return latest ? ` · ${t('batch.lastResult', { correct: latest.correct_count, total: latest.question_count })}` : '';
-                    })()}</p>
+                      <DsButton
+                        variant="ghost"
+                        size="icon"
+                        iconOnly
+                        disabled={renamingBusy || deletingBusy}
+                        aria-label={t('common:delete')}
+                        title={t('common:delete')}
+                        onClick={requestDelete}
+                      >
+                        <Trash size={16} />
+                      </DsButton>
                     </>
                   )}
+                  {deleting === paper.id && (
+                    <div className="flex w-full items-center justify-end gap-2">
+                      <span className="mr-auto text-xs text-muted-foreground">
+                        {t('batch.deletePaper')}
+                      </span>
+                      <DsButton variant="ghost" size="sm" disabled={deletingBusy} onClick={() => setDeleting(null)}>
+                        {t('common:cancel')}
+                      </DsButton>
+                      <DsButton
+                        variant="danger"
+                        size="sm"
+                        disabled={deletingBusy}
+                        onClick={async () => {
+                          if (deletingBusyRef.current) return;
+                          deletingBusyRef.current = true;
+                          setDeletingBusy(true);
+                          try {
+                            await practiceApi.updatePaper(paper.id, null, true);
+                            setDeleting(null);
+                            setRevision((r) => r + 1);
+                          } catch (error) {
+                            setError(getErrorMessage(error));
+                          } finally {
+                            deletingBusyRef.current = false;
+                            setDeletingBusy(false);
+                          }
+                        }}
+                      >
+                        {t('common:delete')}
+                      </DsButton>
+                    </div>
+                  )}
                 </div>
-                <DsButton variant="outline" size="sm" onClick={() => setSelected(paper)}>
-                  <FileText size={16} />
-                  {t('batch.openPaper')}
-                </DsButton>
-                {!readOnly && (
-                  <>
-                    <DsButton
-                      variant="ghost"
-                      size="icon"
-                      iconOnly
-                      disabled={renamingBusy || deletingBusy}
-                      aria-label={t('batch.rename')}
-                      title={t('batch.rename')}
-                      onClick={() => {
-                        setRenaming(paper.id);
-                        setTitle(paper.title);
-                      }}
-                    >
-                      <PencilSimple size={16} />
-                    </DsButton>
-                    <DsButton
-                      variant="ghost"
-                      size="icon"
-                      iconOnly
-                      disabled={renamingBusy || deletingBusy}
-                      aria-label={t('common:delete')}
-                      title={t('common:delete')}
-                      onClick={() => setDeleting(paper.id)}
-                    >
-                      <Trash size={16} />
-                    </DsButton>
-                  </>
-                )}
-                {deleting === paper.id && (
-                  <div className="flex w-full items-center justify-end gap-2">
-                    <span className="mr-auto text-xs text-muted-foreground">
-                      {t('batch.deletePaper')}
-                    </span>
-                    <DsButton variant="ghost" size="sm" disabled={deletingBusy} onClick={() => setDeleting(null)}>
-                      {t('common:cancel')}
-                    </DsButton>
-                    <DsButton
-                      variant="danger"
-                      size="sm"
-                      disabled={deletingBusy}
-                      onClick={async () => {
-                        if (deletingBusyRef.current) return;
-                        deletingBusyRef.current = true;
-                        setDeletingBusy(true);
-                        try {
-                          await practiceApi.updatePaper(paper.id, null, true);
-                          setDeleting(null);
-                          setRevision((r) => r + 1);
-                        } catch (error) {
-                          setError(getErrorMessage(error));
-                        } finally {
-                          deletingBusyRef.current = false;
-                          setDeletingBusy(false);
-                        }
-                      }}
-                    >
-                      {t('common:delete')}
-                    </DsButton>
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

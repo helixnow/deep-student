@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('@/data/ankiTemplates', () => ({
+  templateManager: {
+    loadTemplates: async () => undefined,
+    getAllTemplates: () => [{ id: 'design-footnote', fields: ['Question', 'Answer', 'Source'], note_type: 'Basic' }],
+  },
+}));
 const listMock = vi.fn();
 const exportMock = vi.fn();
 vi.mock('@/utils/chatApi', () => ({ listAnkiLibraryCards: (...a: unknown[]) => listMock(...a) }));
@@ -13,6 +19,14 @@ describe('exportLibraryApkg', () => {
   beforeEach(() => {
     listMock.mockReset();
     exportMock.mockReset().mockResolvedValue({ success: true, filePath: '/x.apkg', skippedErrorCards: 0 });
+  });
+
+  it('exports older manual notes with the actual model fields populated', async () => {
+    const item = { ...card('问题'), back: '答案', template_id: 'design-footnote', extra_fields: { _source_origin: 'manual' } };
+    await exportLibraryApkg([item] as never, 'Deck');
+    const [sent] = exportMock.mock.calls[0][0].cards;
+    expect(sent.fields).toMatchObject({ Question: '问题', Answer: '答案' });
+    expect(sent.extra_fields).toMatchObject({ Question: '问题', Answer: '答案' });
   });
 
   it('exports only the selection when cards are selected', async () => {

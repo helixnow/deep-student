@@ -60,6 +60,7 @@ import {
   type NoteInlineCopilotIntentPayload,
 } from './components/NoteInlineCopilotBar';
 import { NoteLectureRecorderBar } from './components/NoteLectureRecorderBar';
+import { lectureTarget, NoteLecturePlayback } from './components/NoteLecturePlayback';
 import type { NoteSourceEditorHandle } from './components/NoteSourceEditor';
 import { NotesConflictBanner } from './components/NotesConflictBanner';
 import { NotesEditorHeader, type NoteBreadcrumbItem } from './components/NotesEditorHeader';
@@ -355,6 +356,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const [inlineCopilotContext, setInlineCopilotContext] = useState<InlineCopilotContextSnapshot>({ selectedText: '' });
   const [activeRecallOpen, setActiveRecallOpen] = useState(false);
   const [lectureRecorderOpen, setLectureRecorderOpen] = useState(false);
+  const [lecturePlayback, setLecturePlayback] = useState<ReturnType<typeof lectureTarget>>(null);
   const [lectureSessionActive, setLectureSessionActive] = useState(false);
   const lectureSessionActiveRef = useRef(false);
   const [generatingCards, setGeneratingCards] = useState(false);
@@ -364,6 +366,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
   const handleLectureSessionActiveChange = useCallback((active: boolean) => {
     lectureSessionActiveRef.current = active;
+    if (active) setLecturePlayback(null);
     setLectureSessionActive(active);
   }, []);
 
@@ -514,6 +517,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     setInlineCopilotContext({ selectedText: '' });
     setActiveRecallOpen(false);
     setLectureRecorderOpen(false);
+    setLecturePlayback(null);
     lectureSessionActiveRef.current = false;
     setLectureSessionActive(false);
     sourceModeRef.current = false;
@@ -1112,6 +1116,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     insertMarkdownSnippetAtCursor({
       editorApi,
       snippet: markdownLink,
+      outsideHeading: true,
       sourceMode: sourceModeRef.current,
       sourceDraft: sourceDraftRef.current,
       onSourceChange: handleSourceChange,
@@ -1902,12 +1907,34 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   }, [editorApi, noteId, hostInstanceId, acrWindowId, contentRef, isCurrentNoteDirty, cancelDebounce, pendingSaveQueueRef, inFlightSaveRef, lockedNotesRef, invalidNotesRef, privilegedFlushRef, t]);
 
   // ── 窗口化滚动加载、大纲滚动跟随与移动端工具条收起 ──
+  // Android WebView can report a fine pointer. When the IME owns focus it can
+  // cancel scrollIntoView's animation, so move only the editor's own scroller.
+  const revealSearchMatch = useCallback((target?: HTMLElement) => {
+    const viewport = scrollViewportRef.current;
+    const hit = target ?? viewport?.querySelector<HTMLElement>('.notes-search-match--active');
+    if (!viewport || !hit || !viewport.contains(hit)) return false;
+    const rect = hit.getBoundingClientRect();
+    const box = viewport.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const top = Math.max(box.top, vv?.offsetTop ?? 0);
+    const bottom = Math.min(box.bottom, vv ? vv.offsetTop + vv.height : window.innerHeight);
+    if (bottom <= top || !rect.height) return false;
+    if (target || rect.top < top || rect.bottom > bottom) {
+      viewport.scrollTop += rect.top - top - Math.max(0, (bottom - top - rect.height) / 2);
+    }
+    return true;
+  }, []);
+
   // Android adjustResize can leave the selection underneath a fixed toolbar after
   // rotation. Scroll the editor viewport only, not the whole app or its drawers.
   useEffect(() => {
     const viewport = scrollViewportRef.current;
-    if (!viewport || !showMobileToolbar || typeof ResizeObserver === 'undefined') return;
+    if (!viewport || (!showMobileToolbar && !isFindReplaceOpen) || typeof ResizeObserver === 'undefined') return;
     const revealCaret = () => {
+      if (isFindReplaceOpen) {
+        revealSearchMatch();
+        return;
+      }
       const field = document.activeElement;
       if (!(field instanceof HTMLElement) || !viewport.contains(field)) return;
       const range = window.getSelection();
@@ -1928,8 +1955,11 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     observer.observe(viewport);
     const toolbar = document.querySelector('.mobile-editor-toolbar');
     if (toolbar) observer.observe(toolbar);
-    return () => observer.disconnect();
-  }, [showMobileToolbar, noteId]);
+    const unlisten = isFindReplaceOpen && window.visualViewport
+      ? registerEventEntries([{ target: window.visualViewport, type: 'resize', listener: revealCaret }])
+      : undefined;
+    return () => { observer.disconnect(); unlisten?.(); };
+  }, [showMobileToolbar, isFindReplaceOpen, noteId, revealSearchMatch]);
 
   const captureViewportMetrics = useCallback(() => {
     const viewport = scrollViewportRef.current;
@@ -2032,7 +2062,8 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     const delta = top - lastScrollTopRef.current;
     lastScrollTopRef.current = top;
     const nearEdge = top < 24 || top + viewport.clientHeight >= viewport.scrollHeight - 24;
-    if (nearEdge || delta < -4) setMobileToolbarCollapsed(false);
+    // 跟随输入光标滚动时，编辑命令仍要留在手边。
+    if (nearEdge || delta < -4 || viewport.contains(document.activeElement)) setMobileToolbarCollapsed(false);
     else if (delta > 12) setMobileToolbarCollapsed(true);
   }, [showMobileToolbar]);
   useEffect(() => { if (!showMobileToolbar) setMobileToolbarCollapsed(false); }, [showMobileToolbar]);
@@ -2683,6 +2714,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           {isFindReplaceOpen && (
             <FindReplacePanel
               editorApi={editorApi}
+              onRevealMatch={isTouchEditingSurface ? revealSearchMatch : undefined}
               onClose={handleFindReplaceClose}
               readOnly={effectiveReadOnly}
               initialQuery={findInitialQuery}
@@ -2701,6 +2733,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           hideCloseButton={hideRecallClose}
         />
 
+        {lecturePlayback && (
+          <NoteLecturePlayback target={lecturePlayback} onClose={() => setLecturePlayback(null)} />
+        )}
         {!readOnly && (
           <NoteLectureRecorderBar
             open={lectureRecorderOpen && !effectiveReadOnly}
@@ -2843,14 +2878,17 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           applyDefaultViewportClassName={false}
           viewportClassName="scroll-area__viewport overflow-x-visible"
           viewportRef={scrollViewportRef}
-          viewportProps={{ onScroll: handleViewportScroll }}
+          viewportProps={{
+            onScroll: handleViewportScroll,
+            style: isFindReplaceOpen ? { scrollPaddingBottom: 'var(--keyboard-inset, 0px)' } : undefined,
+          }}
         >
           <div
             className="notes-editor-content notes-column w-full min-w-0 min-h-full relative flex flex-col"
             style={{
               paddingBottom: showMobileToolbar
                 ? 'calc(var(--mobile-toolbar-height, 52px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--mobile-safe-area-bottom, 0px) + 12vh)'
-                : '30vh',
+                : isFindReplaceOpen ? 'calc(30vh + var(--keyboard-inset, 0px))' : '30vh',
             }}
             data-studying={activeRecallOpen || isFindReplaceOpen || undefined}
             ref={attachEditorSurfaceRefs}
@@ -2873,6 +2911,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
               view.dispatch(view.state.tr.setNodeAttribute(pos, 'checked', !checked));
             }}
             onFocusCapture={(event) => {
+              setMobileToolbarCollapsed(false);
               if (isFindReplaceOpen && findReadFirst && !effectiveReadOnly &&
                 event.target.matches('.ProseMirror, .notes-document-title')) {
                 handleFindReplaceClose();
@@ -2979,7 +3018,17 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
                 />
               </React.Suspense>
             )}
-            <div className={cn('w-full min-w-0 flex-1 flex-col min-h-0', sourceMode ? 'hidden' : 'flex')} hidden={sourceMode}>
+            <div
+              className={cn('w-full min-w-0 flex-1 flex-col min-h-0', sourceMode ? 'hidden' : 'flex')}
+              hidden={sourceMode}
+              onClickCapture={(event) => {
+                const target = lectureTarget(event.target);
+                if (!target) return;
+                event.preventDefault();
+                event.stopPropagation();
+                setLecturePlayback(target);
+              }}
+            >
               <CrepeEditor
                 key={contentVersionKey} noteId={noteId} className="w-full min-w-0 max-w-full flex-1 min-h-[40vh] ui-rise-in"
                 defaultValue={initialContent} onChange={handleRichEditorChange}

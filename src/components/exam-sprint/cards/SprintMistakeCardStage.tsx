@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CaretDown, CaretUp, Check, GitBranch, X } from '@phosphor-icons/react';
+import { practiceAnswerText } from '@/components/practice/practiceAnswerText';
 import { QuestionSourceImages } from '@/components/question-bank/QuestionImages';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import { normalizeQuestionImageRole } from '@/api/questionBankApi';
@@ -404,7 +405,12 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
                 </div>
                 {item.answer ? (
                   <div className="font-mono text-sm font-semibold tabular-nums text-foreground">
-                    <SprintMathOrPlainText text={item.answer} className="font-sans" />
+                    <SprintMathOrPlainText
+                      text={item.questionType === 'fill_blank'
+                        ? practiceAnswerText({ questionType: 'fill_blank' }, item.answer)
+                        : item.answer}
+                      className="whitespace-pre-wrap font-sans"
+                    />
                   </div>
                 ) : null}
                 {answerImages.length > 0 ? (

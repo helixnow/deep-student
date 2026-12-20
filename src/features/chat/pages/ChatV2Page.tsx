@@ -811,6 +811,23 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   // CHAT_OPEN_ATTACHMENT_PREVIEW 或 openResource）→ 视为"从聊天打开"；
   // 右屏已展开时在资源库列表里点开 → 视为"从资源库打开"
   const mobileOpenAppFromChatRef = useRef(false);
+  const mobilePreviewPanelRef = useRef<HTMLDivElement>(null);
+  const [departingPreview, setDepartingPreview] = useState<OpenApp | null>(null);
+  // 右屏滑出期间保留原预览，避免在返回会话前先露出文件列表的空态。
+  useEffect(() => {
+    if (!departingPreview) return;
+    const panel = mobilePreviewPanelRef.current;
+    if (!panel || mobileResourcePanelOpen || typeof IntersectionObserver === 'undefined') {
+      setDepartingPreview(null);
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry && entry.intersectionRect.width === 0) setDepartingPreview(null);
+    }, { threshold: Number.EPSILON });
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [departingPreview, mobileResourcePanelOpen, isSmallScreen]);
+  const mobilePreview = openApp ?? (mobileResourcePanelOpen ? null : departingPreview);
   const prevMobileResourcePanelOpenRef = useRef(mobileResourcePanelOpen);
   const prevOpenAppRef = useRef<OpenApp | null>(openApp);
   useEffect(() => {
@@ -830,10 +847,11 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   const closeMobileOpenApp = useCallback(() => {
     setOpenApp(null);
     if (mobileOpenAppFromChatRef.current) {
+      setDepartingPreview(openApp);
       mobileOpenAppFromChatRef.current = false;
       setMobileResourcePanelOpen(false);
     }
-  }, []);
+  }, [openApp]);
 
   // ===== Android 返回键：中屏子视图（会话浏览 / 分组编辑器）逐层返回 =====
   // 左/右屏由 MobileSlidingLayout 以 overlay 优先级先行消费，这里只处理中屏内容
@@ -1674,6 +1692,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
           }
           rightPanel={
             <div
+              ref={mobilePreviewPanelRef}
               className="study-shell-panel h-full flex flex-col"
               style={{
                 paddingBottom: 'var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))',
@@ -1691,9 +1710,10 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
                   onClose={handleCloseSandbox}
                   ownerKey={sandboxOwnerKey}
                 />
-              ) : openApp ? (
+              ) : mobilePreview ? (
                 renderOpenAppPanel({
                   fullScreen: true,
+                  openAppOverride: mobilePreview,
                   onClose: closeMobileOpenApp,
                 })
               ) : (
@@ -1734,6 +1754,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
           }
           onScreenPositionChange={(pos: ScreenPosition) => {
             if (pos !== 'right' && openApp && !sandboxWorkbenchOpen) {
+              setDepartingPreview(openApp);
               setOpenApp(null);
             }
             setSessionSheetOpen(pos === 'left');

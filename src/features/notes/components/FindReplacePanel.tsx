@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback, useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { MagnifyingGlass, X, CaretUp, CaretDown, CaretRight, SlidersHorizontal } from '@phosphor-icons/react';
+import { ArrowCounterClockwise, MagnifyingGlass, X, CaretUp, CaretDown, CaretRight, SlidersHorizontal } from '@phosphor-icons/react';
 import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { Input } from '@/components/ui/shad/Input';
 import { DsButton } from '@/components/ui/DsButton';
@@ -29,6 +29,7 @@ import './FindReplacePanel.css';
 
 export interface FindReplacePanelProps {
   editorApi: CrepeEditorApi | null;
+  onRevealMatch?: (target: HTMLElement) => boolean;
   onClose: () => void;
   className?: string;
   /** 只读 / 阅读模式：保留查找，禁用替换 */
@@ -75,6 +76,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   initialQuery = '',
   initialMatch,
   readFirst = false,
+  onRevealMatch,
   focusSignal,
   hideCloseButton = false,
 }) => {
@@ -289,15 +291,16 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         ancestor = ancestor.parentElement;
       }
       restoreFoldsRef.current = () => restores.reverse().forEach((restore) => restore());
-      const activeHit = view.dom?.querySelector('.notes-search-match--active');
-      (activeHit ?? el)?.scrollIntoView({
+      const target = view.dom?.querySelector<HTMLElement>('.notes-search-match--active') ?? el;
+      if (target && onRevealMatch?.(target)) return;
+      target?.scrollIntoView({
         block: 'center',
-        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+        behavior: prefersReducedMotion() ? 'instant' : 'smooth',
       });
     } catch {
       // 位置失效时忽略（文档可能正被编辑）
     }
-  }, [getView]);
+  }, [getView, onRevealMatch]);
 
   // 正则模式下查询是否为非法表达式（面板显示"无效正则"而非"无匹配"）
   const regexInvalid =
@@ -619,10 +622,6 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
               <span>{t('notes:findReplace.searchingFullDraft', { defaultValue: '正在处理全文…' })}</span>
             ) : regexInvalid ? (
               <span key="invalid-regex" className="inline-block ui-rise-in">{noMatchText}</span>
-            ) : replaceFeedback ? (
-              <span key={replaceFeedback} className="inline-block ui-rise-in">
-                {replaceFeedback}
-              </span>
             ) : matchCount > 0 ? (
               <span key={`${currentIndex}-${matchCount}`} className="inline-block ui-rise-in">
                 {`${currentIndex + 1}/${matchCount}`}
@@ -636,7 +635,9 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         )}
 
         {replaceFeedback && !readOnly && (
-          <DsButton variant="ghost" size="sm" disabled={busy} onClick={() => {
+          <DsButton variant="ghost" size="sm" disabled={busy}
+            aria-label={t('notes:findReplace.undoReplace')}
+            className="notes-find-replace__undo" onClick={() => {
             const view = getView();
             if (view && view.state.doc === replacedDocRef.current) {
               pmUndo(view.state, view.dispatch);
@@ -644,7 +645,10 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             }
             replacedDocRef.current = null;
             setReplaceFeedback(null);
-          }}>{t('notes:findReplace.undoReplace')}</DsButton>
+          }}>
+            <ArrowCounterClockwise size={16} aria-hidden="true" />
+            <span>{t('notes:findReplace.undoReplace')}</span>
+          </DsButton>
         )}
         <div className="notes-find-replace__actions ml-auto flex flex-shrink-0 flex-wrap items-center gap-0.5">
           <div className="notes-find-replace__options flex items-center gap-0.5">
@@ -767,7 +771,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         </div>
       )}
       <p id={scopeHintId} className="notes-find-replace__scope px-3 pb-1 text-xs text-muted-foreground" aria-live="polite">
-        {scopeHint}
+        {replaceFeedback ? <><span className="text-success">{replaceFeedback}</span><span className="sr-only">{scopeHint}</span></> : scopeHint}
       </p>
       {searchError && <p role="alert" className="px-3 pb-1 text-xs text-destructive">{t(`notes:findReplace.errors.${searchError}`, {
         defaultValue: searchError === 'search_timeout' ? '正则搜索超时，已终止。请简化表达式。'

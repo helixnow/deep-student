@@ -188,7 +188,7 @@ class MobileBackupJobs {
     return [...this.states.values()].some(state => state.status === 'queued' || state.status === 'running');
   }
 
-  create(operation: 'backup' | 'restore' | 'zip_export' | 'zip_import'): { id: string; update(update: Partial<JobState>): void; complete(result: JobResultPayload): void; check(): void; fail(message: string, cause?: unknown): void } {
+  create(operation: 'backup' | 'restore' | 'zip_export' | 'zip_import'): { id: string; update(update: Partial<JobState>): void; complete(result: JobResultPayload): void; check(): void; fail(message: string, cause?: unknown, stats?: JobResultPayload['stats']): void } {
     if (this.busy) throw new CommandError('已有备份任务运行，请等待完成');
     const id = `mobile-${this.ctx.crypto.randomUUID()}`;
     const permit = mobileOperations.tryAcquire(operation, id);
@@ -220,11 +220,12 @@ class MobileBackupJobs {
       update,
       complete: result => finish('completed', result.message ?? '完成', result),
       check: () => { if (state.cancelRequested) throw new MobileBackupCancelled('已取消备份任务'); },
-      fail: (message, cause) => {
+      fail: (message, cause, stats) => {
         const cancelled = cause instanceof MobileBackupCancelled || state.cancelRequested;
         if (cancelled) message = cause instanceof MobileBackupCancelled ? cause.message : '已取消备份任务';
         finish(cancelled ? 'cancelled' : 'failed', message, {
           success: false, output_path: null, message, error: cancelled ? null : message,
+          ...(stats === undefined ? {} : { stats }),
           duration_ms: this.duration(id), requires_restart: false,
         });
       },

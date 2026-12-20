@@ -242,8 +242,6 @@ export default function BatchPracticeWorkspace({
   const prevGradingSnapshotRef = useRef<{
     attemptId: string;
     pendingCount: number;
-    initialPendingScore: number;
-    lastScore: number;
   } | null>(null);
   const mounted = useRef(true);
   const callbackRef = useRef(onChanged);
@@ -613,6 +611,28 @@ export default function BatchPracticeWorkspace({
   React.useLayoutEffect(() => {
     if (viewportRef.current) viewportRef.current.scrollTop = 0;
   }, [current?.id, attempt?.id, draft?.id]);
+  // Android can resize the answer viewport after focus, or move to another blank
+  // with the IME already open. Scroll only this pane, never the app shell.
+  React.useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || !draft?.id || attempt?.id || !isSmallScreen) return;
+    const revealInput = () => {
+      const input = document.activeElement;
+      if (!(input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement) || !viewport.contains(input)) return;
+      const bounds = viewport.getBoundingClientRect();
+      const field = input.getBoundingClientRect();
+      const gap = 12;
+      if (field.bottom > bounds.bottom - gap) viewport.scrollTop += field.bottom - bounds.bottom + gap;
+      else if (field.top < bounds.top + gap) viewport.scrollTop += field.top - bounds.top - gap;
+    };
+    viewport.addEventListener('focusin', revealInput);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(revealInput);
+    observer?.observe(viewport);
+    return () => {
+      observer?.disconnect();
+      viewport.removeEventListener('focusin', revealInput);
+    };
+  }, [draft?.id, attempt?.id, isSmallScreen]);
   const results = attempt?.results ?? [];
   const result = results.find((r) => r.question_id === current?.id);
   const canLoadAnalysis = Boolean(attempt && result?.source_available === true && !readOnly);
@@ -682,6 +702,9 @@ export default function BatchPracticeWorkspace({
     const cls = classifyAttemptResult(r);
     return cls === 'pending' || cls === 'failed';
   }).length;
+  const gradingProgress = pendingCount > 0
+    ? t('batch.gradingProgress', { graded: results.length - pendingCount, total: results.length })
+    : null;
   const hasPartialScores = partialCount > 0 || results.some(
     (r) => typeof r.score === 'number' && r.score > 0 && r.score < 100,
   );
@@ -713,53 +736,14 @@ export default function BatchPracticeWorkspace({
       return;
     }
     const prev = prevGradingSnapshotRef.current;
-    if (!prev || prev.attemptId !== attempt.id) {
-      prevGradingSnapshotRef.current = {
-        attemptId: attempt.id,
-        pendingCount,
-        initialPendingScore: totalEarnedScorePercent,
-        lastScore: totalEarnedScorePercent,
-      };
-      setGradingCompleteBanner((curr) => (curr?.attemptId === attempt.id ? curr : null));
-      return;
-    }
-    if (prev.pendingCount > 0 && pendingCount === 0) {
-      if (!suppressCompletionToastRef.current) {
-        const message = t('batch.subjectiveGradingComplete', {
-          from: prev.initialPendingScore,
-          to: totalEarnedScorePercent,
-        });
-        showGlobalNotification('success', message);
-        setGradingCompleteBanner({ attemptId: attempt.id, message });
-      }
-      suppressCompletionToastRef.current = false;
-      prevGradingSnapshotRef.current = {
-        attemptId: attempt.id,
-        pendingCount: 0,
-        initialPendingScore: totalEarnedScorePercent,
-        lastScore: totalEarnedScorePercent,
-      };
-      return;
+    prevGradingSnapshotRef.current = { attemptId: attempt.id, pendingCount };
+    if (!prev || prev.attemptId !== attempt.id || aiGradingCount > 0) {
+      setGradingCompleteBanner(null);
+    } else if (prev.pendingCount > 0 && pendingCount === 0 && !suppressCompletionToastRef.current) {
+      const message = t('batch.subjectiveGradingComplete', { to: totalEarnedScorePercent });
+      setGradingCompleteBanner({ attemptId: attempt.id, message });
     }
     suppressCompletionToastRef.current = false;
-    if (pendingCount > 0) {
-      if (aiGradingCount > 0) {
-        setGradingCompleteBanner(null);
-      }
-      prevGradingSnapshotRef.current = {
-        attemptId: attempt.id,
-        pendingCount,
-        initialPendingScore: prev.pendingCount === 0 ? prev.lastScore : prev.initialPendingScore,
-        lastScore: totalEarnedScorePercent,
-      };
-    } else {
-      prevGradingSnapshotRef.current = {
-        attemptId: attempt.id,
-        pendingCount: 0,
-        initialPendingScore: totalEarnedScorePercent,
-        lastScore: totalEarnedScorePercent,
-      };
-    }
   }, [attempt, pendingCount, aiGradingCount, totalEarnedScorePercent, t]);
 
   useEffect(() => {
@@ -1199,7 +1183,7 @@ export default function BatchPracticeWorkspace({
                 data-testid="batch-total-score-summary"
                 className="font-mono font-semibold tabular-nums text-primary"
               >
-                {t('batch.mobileScoreCompact', {
+                {gradingProgress ?? t('batch.mobileScoreCompact', {
                   defaultValue: '{{score}}分',
                   score: totalEarnedScorePercent,
                 })}
@@ -1301,7 +1285,7 @@ export default function BatchPracticeWorkspace({
                   data-testid="batch-total-score-summary"
                   className="inline-flex items-center gap-1 font-mono font-semibold tabular-nums text-primary"
                 >
-                  {hasPartialScores
+                  {gradingProgress ?? (hasPartialScores
                     ? t('batch.totalScoreSummaryPartial', {
                         defaultValue: '综合得分 {{score}}分 · 得分率 {{rate}}%（满分率 {{fullRate}}%）',
                         score: totalEarnedScorePercent,
@@ -1312,7 +1296,7 @@ export default function BatchPracticeWorkspace({
                         defaultValue: '得分 {{score}}分 · 准确率 {{rate}}%',
                         score: totalEarnedScorePercent,
                         rate: fullCorrectRatePercent,
-                      })}
+                      }))}
                 </span>
                 <span className="font-mono tabular-nums text-success">
                   {t('batch.correctCount', { count: correctCount })}
@@ -1908,7 +1892,9 @@ export default function BatchPracticeWorkspace({
                           <MarkdownRenderer content={normalizePracticeFeedbackMarkdown(saved.feedback)} />
                         </div>
                       )}
-                      <p className="break-words text-destructive">{saved.error}</p>
+                      {(draftIndex !== drafts.length - 1 || saved.error !== result.error) && (
+                        <p className="break-words text-destructive">{saved.error}</p>
+                      )}
                       <GradingDiagnosticsView diagnostics={saved.diagnostics} />
                     </div>
                   </details>

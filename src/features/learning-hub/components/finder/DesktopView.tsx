@@ -10,18 +10,15 @@
  * @since 2026-01-31
  */
 
-import React, { useCallback, useState, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
-import { createPortal } from 'react-dom';
-import { Z_INDEX } from '@/config/zIndex';
+import React, { useCallback, useState, useEffect, useMemo } from 'react';
+import { useFinderItemMenu } from './useFinderItemMenu';
+import { FinderContextMenuSurface, finderMenuPosition, type FinderMenuPosition } from '../FinderContextMenuSurface';
+import { isMobilePlatform } from '@/utils/platform';
 import { useTranslation } from 'react-i18next';
-import { Plus, Check, X, FolderOpen, DotsThree } from '@phosphor-icons/react';
+import { Plus, Check, X, FolderOpen } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
-import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
-import { useLiquidGlassLens, WallpaperReplica } from '@/features/workbench/core/liquidGlassLens';
-import '@/features/workbench/styles/workbench.tokens.css';
-import '@/features/workbench/components/DesktopContextMenu.css';
 import { IllustratedGenericFileIcon } from '../../icons';
 import { APP_TYPE_ICONS, QUICK_ACCESS_ICONS, getShortcutIcon } from './shortcutIcons';
 import { useShallow } from 'zustand/react/shallow';
@@ -70,7 +67,7 @@ interface DesktopViewProps {
 
 interface ContextMenuState {
   open: boolean;
-  position: { x: number; y: number };
+  position: FinderMenuPosition;
   target: DesktopShortcut | null; // null 表示空白区域
 }
 
@@ -96,7 +93,7 @@ function DesktopMenuRow({ row, onDone }: { row: ResolvedAppMenuRow; onDone: () =
       type="button"
       role={row.radio ? 'menuitemradio' : row.checked !== undefined ? 'menuitemcheckbox' : 'menuitem'}
       aria-checked={row.checked}
-      className={cn('wb-desk-menu-item [@media(pointer:coarse)]:min-h-11', row.danger && 'wb-desk-menu-item--danger')}
+      className={cn('wb-desk-menu-item', row.danger && 'wb-desk-menu-item--danger')}
       disabled={row.disabled}
       data-testid={row.testId}
       onClick={() => {
@@ -161,121 +158,10 @@ function DesktopContextMenu({
   onSetDesktopRoot,
 }: DesktopContextMenuProps) {
   const { t } = useTranslation('learningHub');
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [menuPosition, setMenuPosition] = useState(state.position);
-  const isTouchPrimary = useMediaQuery('(pointer: coarse)');
-
-  // 液态玻璃透镜（学习桌面菜单同款材质）
-  useLiquidGlassLens(menuRef, state.open);
-
-  // 边界检测（useLayoutEffect：在绘制前完成定位，避免菜单先出现在旧位置再跳动）
-  useLayoutEffect(() => {
-    if (!state.open || !menuRef.current || isTouchPrimary) return;
-
-    const rect = menuRef.current.getBoundingClientRect();
-    const viewportWidth = window.innerWidth;
-    const viewportHeight = window.innerHeight;
-
-    let x = state.position.x;
-    let y = state.position.y;
-
-    if (x + rect.width > viewportWidth - 8) {
-      x = viewportWidth - rect.width - 8;
-    }
-    if (y + rect.height > viewportHeight - 8) {
-      y = state.position.y - rect.height;
-    }
-    x = Math.max(8, x);
-    y = Math.max(8, y);
-
-    setMenuPosition({ x, y });
-  }, [isTouchPrimary, state.open, state.position]);
-
-  // 点击外部关闭；触屏补充：菜单外 touchstart（capture）或背景滚动时关闭，避免滚动穿透时菜单悬空
-  useEffect(() => {
-    if (!state.open) return;
-
-    const handleClickOutside = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-
-    const handleTouchOutside = (e: TouchEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-
-    const handleScroll = (event: Event) => {
-      if (menuRef.current?.contains(event.target as Node)) return;
-      onClose();
-    };
-
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-
-    const timer = setTimeout(() => {
-      document.addEventListener('mousedown', handleClickOutside);
-      document.addEventListener('touchstart', handleTouchOutside, { capture: true, passive: true });
-      window.addEventListener('scroll', handleScroll, { capture: true, passive: true });
-      document.addEventListener('keydown', handleEscape);
-    }, 0);
-
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('touchstart', handleTouchOutside, { capture: true });
-      window.removeEventListener('scroll', handleScroll, { capture: true });
-      document.removeEventListener('keydown', handleEscape);
-    };
-  }, [state.open, onClose]);
-
-  // 📱 Android 返回键：自绘浮层菜单打开时先关闭菜单（契约第 4 条）
-  useEffect(() => {
-    if (!state.open) return;
-    return registerBackHandler(() => {
-      onClose();
-      return true;
-    }, BACK_PRIORITY.overlay);
-  }, [state.open, onClose]);
-
   if (!state.open) return null;
 
-  return createPortal(
-    <div
-      ref={menuRef}
-      role="menu"
-      data-wb-blur-surface
-      className={cn(
-        'scroll-area--native wb-desk-menu wb-glass-lens max-h-[calc(100vh-16px)] overflow-y-auto overflow-x-hidden',
-        isTouchPrimary && 'max-w-none rounded-t-2xl',
-      )}
-      style={isTouchPrimary
-        ? {
-            position: 'fixed',
-            left: 8,
-            right: 8,
-            bottom: 0,
-            top: 'auto',
-            width: 'auto',
-            maxHeight: 'calc(100dvh - var(--mobile-header-total-height, 56px) - 8px)',
-            paddingBottom: 'var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px))',
-            zIndex: Z_INDEX.contextMenu,
-          }
-        : {
-            // .wb-desk-menu 默认 absolute；此处 Portal 到 body，用 fixed
-            position: 'fixed',
-            left: menuPosition.x,
-            top: menuPosition.y,
-            zIndex: Z_INDEX.contextMenu,
-          }}
-    >
-      <WallpaperReplica hostRef={menuRef} enabled={state.open} />
-      {isTouchPrimary && (
-        <div aria-hidden className="mx-auto my-2 h-1 w-10 rounded-full bg-muted-foreground/25" />
-      )}
+  return (
+    <FinderContextMenuSurface position={state.position} onClose={onClose}>
       {state.target ? (
         <ShortcutMenuRows
           shortcut={state.target}
@@ -303,8 +189,7 @@ function DesktopContextMenu({
           </div>
         </>
       )}
-    </div>,
-    document.body
+    </FinderContextMenuSurface>
   );
 }
 
@@ -332,8 +217,7 @@ function ShortcutCard({
   const displayName = useDesktopShortcutName(shortcut);
   const [editName, setEditName] = useState(displayName);
   const Icon = getShortcutIcon(shortcut);
-  // 触屏无右键：管理入口（打开/重命名/移除）需要常显「更多」按钮
-  const isTouchPrimary = useMediaQuery('(pointer: coarse)');
+  const menu = useFinderItemMenu(onContextMenu, isEditing);
 
   useEffect(() => {
     if (isEditing) {
@@ -374,28 +258,15 @@ function ShortcutCard({
       )}
       onClick={isEditing ? undefined : onClick}
       onKeyDown={(e) => {
-        if (isEditing) return;
+        if (isEditing || e.target !== e.currentTarget) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           onClick();
         }
       }}
-      onContextMenu={onContextMenu}
+      aria-haspopup={isEditing ? undefined : 'menu'}
+      {...menu}
     >
-      {/* 触屏常显「更多」入口：快捷方式的重命名/移除原本只有右键菜单可达 */}
-      {isTouchPrimary && !isEditing && (
-        <DsButton
-          variant="ghost"
-          size="icon"
-          iconOnly
-          className="absolute right-0 top-0 z-10 !h-9 !w-9 !p-2 hover:bg-[var(--interactive-hover)] before:absolute before:-inset-2 before:content-['']"
-          onClick={(e) => { e.stopPropagation(); onContextMenu(e); }}
-          aria-label={t('more')}
-        >
-          <DotsThree size={18} className="text-muted-foreground/70" />
-        </DsButton>
-      )}
-
       {/* 图标：统一 52px 网格规格 */}
       <div className="relative flex h-[52px] w-[52px] shrink-0 items-center justify-center">
         <Icon size={52} />
@@ -550,7 +421,7 @@ export function DesktopView({
   const { t } = useTranslation('learningHub');
   const { isSmallScreen } = useBreakpoint();
   // 触屏无右键：非空态也需要常显的「添加快捷方式/设置根目录」入口（F7）
-  const isTouchPrimary = useMediaQuery('(pointer: coarse)');
+  const isTouchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const {
     removeShortcut,
     renameShortcut,
@@ -659,7 +530,7 @@ export function DesktopView({
     e.preventDefault();
     setContextMenu({
       open: true,
-      position: { x: e.clientX, y: e.clientY },
+      position: finderMenuPosition(e),
       target: null,
     });
   }, []);
@@ -670,7 +541,7 @@ export function DesktopView({
     e.stopPropagation();
     setContextMenu({
       open: true,
-      position: { x: e.clientX, y: e.clientY },
+      position: finderMenuPosition(e),
       target: shortcut,
     });
   }, []);
@@ -748,10 +619,9 @@ export function DesktopView({
                     'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40'
                   )}
                   onClick={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect();
                     setContextMenu({
                       open: true,
-                      position: { x: rect.left, y: rect.bottom + 4 },
+                      position: finderMenuPosition(e),
                       target: null,
                     });
                   }}

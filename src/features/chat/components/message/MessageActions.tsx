@@ -46,6 +46,8 @@ export interface MessageActionsProps {
   onBranchSession?: () => Promise<void>;
   /** 移动端紧凑模式：仅展示主操作，其余进入更多菜单 */
   compactMobile?: boolean;
+  /** 长按操作条已接管复制与重试，保留其余操作的菜单入口。 */
+  primaryInTouchBar?: boolean;
   /** M-1: 移动端 Token 用量入口——桌面在操作行内联展示，移动端放进更多菜单 */
   tokenUsage?: TokenUsage;
   className?: string;
@@ -74,6 +76,7 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
   reading,
   onBranchSession,
   compactMobile = false,
+  primaryInTouchBar = false,
   tokenUsage,
   className,
 }) => {
@@ -446,35 +449,39 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
   if (compactMobile) {
     return (
       <div className={cn('flex shrink-0 items-center gap-0.5 whitespace-nowrap', className)}>
-        <DsButton
-          variant="ghost"
-          size="icon"
-          iconOnly
-          className={compactButtonClassName}
-          onClick={handleCopy}
-          aria-label={t('messageItem.actions.copy')}
-          title={t('messageItem.actions.copy')}
-        >
-          <IconSwap
-            active={copied}
-            a={<CopySimple className="w-4 h-4" />}
-            b={<Check className="w-4 h-4 text-success" />}
-          />
-        </DsButton>
-        {!isUser && onRetry && (
-          <DsButton
-            variant="ghost"
-            size="icon"
-            iconOnly
-            className={compactButtonClassName}
-            onClick={handleRetry}
-            disabled={isLocked || isRetrying}
-            aria-label={t('messageItem.actions.regenerate')}
-            title={t('messageItem.actions.regenerate')}
-            data-testid="message-regenerate-button"
-          >
-            <ArrowCounterClockwise className={cn('w-4 h-4', isRetrying && 'animate-spin')} />
-          </DsButton>
+        {!primaryInTouchBar && (
+          <>
+            <DsButton
+              variant="ghost"
+              size="icon"
+              iconOnly
+              className={compactButtonClassName}
+              onClick={handleCopy}
+              aria-label={t('messageItem.actions.copy')}
+              title={t('messageItem.actions.copy')}
+            >
+              <IconSwap
+                active={copied}
+                a={<CopySimple className="w-4 h-4" />}
+                b={<Check className="w-4 h-4 text-success" />}
+              />
+            </DsButton>
+            {!isUser && onRetry && (
+              <DsButton
+                variant="ghost"
+                size="icon"
+                iconOnly
+                className={compactButtonClassName}
+                onClick={handleRetry}
+                disabled={isLocked || isRetrying}
+                aria-label={t('messageItem.actions.regenerate')}
+                title={t('messageItem.actions.regenerate')}
+                data-testid="message-regenerate-button"
+              >
+                <ArrowCounterClockwise className={cn('w-4 h-4', isRetrying && 'animate-spin')} />
+              </DsButton>
+            )}
+          </>
         )}
         {actionsMenu}
       </div>

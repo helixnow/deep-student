@@ -46,6 +46,21 @@ describe('MessageItem mobile actions source', () => {
     expect(messageActionsSource).toContain('<DotsThree');
   });
 
+  it('does not duplicate the touch bar controls or remount the overflow trigger mid-tap', async () => {
+    const props = {
+      messageId: 'm1', isUser: false, isLocked: false, canEdit: false, canDelete: true,
+      compactMobile: true, onCopy: async () => {}, onDelete: async () => {}, onRetry: async () => {},
+    };
+    const { rerender } = render(createElement(MessageActions, { ...props, primaryInTouchBar: true }));
+    const trigger = screen.getByRole('button', { name: 'common:more' });
+    expect(screen.getAllByRole('button')).toEqual([trigger]);
+    rerender(createElement(MessageActions, props));
+    expect(screen.getByRole('button', { name: 'common:more' })).toBe(trigger);
+    expect(screen.getAllByRole('button')).toHaveLength(3);
+    await userEvent.setup().click(trigger);
+    expect(await screen.findByRole('menu')).toBeInTheDocument();
+  });
+
   it.each([
     { compactMobile: true, minWidth: 168 },
     { compactMobile: false, minWidth: 188 },

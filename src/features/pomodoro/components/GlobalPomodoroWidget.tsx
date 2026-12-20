@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { AnimatePresence, motion, useMotionValue, animate } from 'framer-motion';
 import { Pause, Play, Square, Coffee, Brain, ArrowsOut, PictureInPicture, CaretLeft, CaretRight, SkipForward, X } from '@phosphor-icons/react';
@@ -8,7 +9,7 @@ import { useViewStore } from '@/stores/viewStore';
 import { useWindowStore } from '@/features/workbench/core/windowStore';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { useKeyboardInset } from '@/hooks/useKeyboardHeight';
+import { useIsKeyboardShown, useKeyboardInset } from '@/hooks/useKeyboardHeight';
 import { useComposerDockHeight } from '@/hooks/useComposerDockHeight';
 import { useMobileHeaderContextSafe } from '@/components/layout/MobileHeaderContext';
 import { Z_INDEX } from '@/config/zIndex';
@@ -152,10 +153,13 @@ export interface GlobalPomodoroWidgetProps {
    * tick 驱动 / 沉浸模式 / 置顶小窗桥接不受影响，仍全局常驻。
    */
   workbenchActive?: boolean;
+  /** 小屏让计时条与工作区共享可用高度，避免遮挡题目、输入框或底部操作。 */
+  dockTarget?: HTMLElement | null;
 }
 
 export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
   workbenchActive = false,
+  dockTarget,
 }) => {
   const { t } = useTranslation('todo');
   const {
@@ -174,9 +178,12 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
   const hasVisibleWindowHost = useWindowStore((s) => Object.values(s.windows).some(
     (win) => !win.minimized && POMODORO_HOST_TYPE_IDS.has(win.typeId),
   ));
-  // P-1/P-2: 触屏与紧凑视口（390×844 / 768×1024）上抬高药丸避开底部输入栏/发送键/设置控件
-  const isTouchPrimary = useMediaQuery('(pointer: coarse)');
+  const coarsePointer = useMediaQuery('(pointer: coarse)');
   const isCompactViewport = useMediaQuery('(max-width: 1024px)');
+  const docked = dockTarget != null && (coarsePointer || isCompactViewport);
+  // 接鼠标的移动设备仍需常显控制，不能依赖 hover。
+  const isTouchPrimary = coarsePointer || docked;
+  const keyboardShown = useIsKeyboardShown();
   const mobileDrawerOpen = useMobileHeaderContextSafe()?.drawerOpen ?? false;
   // 移动端可收起：设置页或小屏默认折叠紧凑，减少对表单与底栏内容的遮挡
   const [collapsed, setCollapsed] = useState(false);
@@ -362,7 +369,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  const progress = phaseProgress(mode, timeLeft, countUpWork, settings, phaseExtraSeconds);
+  const progress = phaseProgress(mode, timeLeft, countUpWork, settings, phaseExtraSeconds, sessionDuration);
 
   // 阶段语义色（与沉浸模式一致：work = primary，short_break = success，long_break = info）
   const modeColorClass =
@@ -464,7 +471,8 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
     !hasVisiblePomodoroHost &&
     !workbenchActive &&
     !miniWindowOpen &&
-    !mobileDrawerOpen;
+    !mobileDrawerOpen &&
+    !(docked && keyboardShown);
   const isBreak = mode === 'short_break' || mode === 'long_break';
   const avoidBottomDock = isTouchPrimary || isCompactViewport || Boolean(composerDockHeight);
 
@@ -472,20 +480,14 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
     if (showPill && !isTouchPrimary) clampIntoViewport(false);
   }, [showPill, isTouchPrimary, composerDockHeight, clampIntoViewport]);
 
-  return (
-    <>
-      <AnimatePresence>
-        {isImmersive && (
-          <ImmersiveFocusMode key="immersive" onClose={() => setImmersive(false)} />
-        )}
-      </AnimatePresence>
-
+  const pill = (
       <AnimatePresence>
         {showPill && (
           <motion.div
             key="pill"
             ref={pillRef}
             data-testid="global-pomodoro-pill"
+            data-docked={docked || undefined}
             initial={{ opacity: 0, scale: 0.85 }}
             animate={{ opacity: 1, scale: 1, transition: motionSafe(springSoft) }}
             exit={{ opacity: 0, scale: 0.9, transition: motionSafe(tweenFast) }}
@@ -494,12 +496,17 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
             onDragStart={handleDragStart}
             onDragEnd={handleDragEnd}
             className={cn(
-              'fixed right-6 flex items-center gap-2 rounded-full border border-border bg-background px-3 shadow-xl',
+              'flex items-center border-border bg-background',
               'transition-shadow duration-200 motion-reduce:transition-none',
-              isTouchPrimary ? 'h-14 max-w-[calc(100vw-3rem)]' : 'h-12 max-w-[calc(100vw-3rem)] cursor-grab active:cursor-grabbing hover:shadow-2xl',
-              expanded && 'pr-2',
+              docked ? 'min-h-12 w-full gap-1 border-t px-2' : [
+                'fixed right-6 gap-2 rounded-full border px-3 shadow-xl',
+                isTouchPrimary ? 'h-14 max-w-[calc(100vw-3rem)]' : 'h-12 max-w-[calc(100vw-3rem)] cursor-grab active:cursor-grabbing hover:shadow-2xl',
+                expanded && 'pr-2',
+              ],
             )}
-            style={{
+            style={docked ? {
+              paddingBottom: 'var(--mobile-safe-area-bottom, var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)))',
+            } : {
               x,
               y,
               zIndex: Z_INDEX.fullscreenContent,
@@ -520,12 +527,12 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
             }
           >
             {/* 触屏：收起/展开开关（左端，44×44 触控带） */}
-            {isTouchPrimary && (
+            {isTouchPrimary && !(docked && confirmAbandon) && (
               <button
                 type="button"
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={() => setCollapsed((v) => !v)}
-                className="-mx-2 flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-full text-muted-foreground"
+                className={cn('flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-full text-muted-foreground', !docked && '-mx-2')}
                 title={collapsed ? t('common:actions.expand') : t('common:actions.collapse')}
                 aria-label={collapsed ? t('common:actions.expand') : t('common:actions.collapse')}
                 aria-expanded={!collapsed}
@@ -538,7 +545,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
             <button
               type="button"
               onClick={handleEnterImmersive}
-              className="flex min-w-0 items-center gap-2.5 rounded-full py-1 pr-1 text-left [@media(pointer:coarse)]:!min-h-11"
+              className={cn('flex min-w-0 items-center rounded-full py-1 pr-1 text-left [@media(pointer:coarse)]:!min-h-11', docked ? 'min-h-11 flex-1 gap-1.5 overflow-hidden' : 'gap-2.5')}
               title={t('pomodoro.controls.enterImmersive')}
               aria-label={t('pomodoro.controls.enterImmersive')}
             >
@@ -553,7 +560,9 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
               >
                 {formatTime(timeLeft)}
               </span>
-              {currentTaskTitle && (
+              {currentTaskTitle && (docked ? (
+                <span className="min-w-0 truncate text-xs text-muted-foreground" title={currentTaskTitle}>{currentTaskTitle}</span>
+              ) : (
                 <InlineRevealX open={expanded}>
                   <span
                     className="block min-w-0 max-w-full sm:max-w-[140px] truncate pr-0.5 text-xs text-muted-foreground"
@@ -562,14 +571,14 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
                     {currentTaskTitle}
                   </span>
                 </InlineRevealX>
-              )}
+              ))}
             </button>
 
             {/* 快捷控制（hover / 展开 / 停止确认态时横向滑出；显式阻止 pointerdown 冒泡防止拖拽吞点击） */}
-            <InlineRevealX open={expanded} className="flex-shrink-0">
+            {(!docked || expanded) && <InlineRevealX open={expanded} className="flex-shrink-0">
               <span className="flex items-center gap-1">
                 {/* 严格模式专注中不显示暂停（store 同样拦截） */}
-                {!(settings.strictMode && mode === 'work' && status === 'running') && (
+                {!(docked && confirmAbandon) && !(settings.strictMode && mode === 'work' && status === 'running') && (
                   <button
                     type="button"
                     onPointerDown={(e) => e.stopPropagation()}
@@ -604,7 +613,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
                       data-testid="pomodoro-pill-stop-confirm-btn"
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={handleStop}
-                      className="ui-rise-in flex-shrink-0 rounded-full px-2.5 text-xs font-medium"
+                      className={cn('ui-rise-in flex-shrink-0 rounded-full px-2.5 text-xs font-medium', docked && '!min-h-11 !min-w-11')}
                       title={t('pomodoro.controls.abandonConfirm', { defaultValue: '放弃本次专注？' })}
                       aria-label={t('pomodoro.controls.abandonConfirm', { defaultValue: '放弃本次专注？' })}
                     >
@@ -620,7 +629,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
                         e.stopPropagation();
                         resetConfirmAbandon();
                       }}
-                      className="flex-shrink-0 rounded-full text-muted-foreground hover:text-foreground"
+                      className={cn('flex-shrink-0 rounded-full text-muted-foreground hover:text-foreground', docked && '!size-11')}
                       title={t('common:actions.cancel')}
                       aria-label={t('common:actions.cancel')}
                     >
@@ -640,7 +649,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
                     <Square size={controlIconSize} weight="fill" aria-hidden="true" />
                   </button>
                 )}
-                <button
+                {!docked && <button
                   type="button"
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => { e.stopPropagation(); setImmersive(true); }}
@@ -649,7 +658,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
                   aria-label={t('pomodoro.controls.immersive')}
                 >
                   <ArrowsOut size={controlIconSize} />
-                </button>
+                </button>}
                 {/* ★ 3.2 弹出置顶小窗（仅桌面原生壳；WebUI 壳下不支持多窗口，隐藏该按钮） */}
                 {!isTouchPrimary && !isWebUiShell() && (window as any).__TAURI_INTERNALS__ && (
                   <button
@@ -664,10 +673,20 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
                   </button>
                 )}
               </span>
-            </InlineRevealX>
+            </InlineRevealX>}
           </motion.div>
         )}
       </AnimatePresence>
+  );
+
+  return (
+    <>
+      <AnimatePresence>
+        {isImmersive && (
+          <ImmersiveFocusMode key="immersive" onClose={() => setImmersive(false)} />
+        )}
+      </AnimatePresence>
+      {docked ? (showPill && createPortal(pill, dockTarget)) : pill}
     </>
   );
 };

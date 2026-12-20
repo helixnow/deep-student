@@ -13,6 +13,7 @@ export interface BootCase {
   tauri?: boolean;
   production?: boolean;
   strict?: boolean;
+  nativeMobile?: boolean;
   width?: number;
 }
 
@@ -85,7 +86,7 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
       arrangeDemoDesktop: async () => { trace.push(['desktop.arrange']); },
     },
     './reactRoot': { getOrCreateReactRoot: () => root },
-    './utils/platform': { initPlatformClasses() {} },
+    './utils/platform': { initPlatformClasses() {}, isNativeMobileShell: () => Boolean(input.nativeMobile) },
     './features/workbench/core/materialTier': { getMaterialTier() {} },
     './utils/chatV2DomainEventBridge': { installChatV2DomainEventBridge() {} },
     './logging/errorReporter': { installGlobalErrorReporter: () => () => {}, reportFrontendError: async () => {}, serializeUnknown: (v: any) => v },

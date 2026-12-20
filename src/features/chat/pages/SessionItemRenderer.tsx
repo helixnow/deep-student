@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { PencilSimple, Check, X, CircleNotch, PushPin, PushPinSlash, Archive, DotsThree, Trash, FolderSimple, Folder, Export, FileText, BracketsCurly } from '@phosphor-icons/react';
+import { PencilSimple, Check, X, CircleNotch, PushPin, PushPinSlash, Archive, Trash, FolderSimple, Folder, Export, FileText, BracketsCurly } from '@phosphor-icons/react';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useSwipeGesture } from '@/hooks/mobile/useSwipeGesture';
 import { type DraggableAttributes, type DraggableSyntheticListeners } from '@dnd-kit/core';
@@ -139,6 +140,7 @@ const SwipeableSessionRow: React.FC<SwipeableSessionRowProps> = ({
   /** 跟手中的实时位移；null 表示不在拖动（吸附到 open/closed 基准位） */
   const [dragOffset, setDragOffset] = useState<number | null>(null);
   const rootRef = React.useRef<HTMLDivElement | null>(null);
+  const menuConsumedGesture = React.useRef(false);
 
   const actionsTotalWidth = showPinAction ? SWIPE_ACTIONS_TOTAL_WIDTH : SWIPE_ACTION_WIDTH;
   const actionsTotalWidthRef = React.useRef(actionsTotalWidth);
@@ -164,7 +166,7 @@ const SwipeableSessionRow: React.FC<SwipeableSessionRowProps> = ({
     enabled: gestureActive,
     threshold: SWIPE_OPEN_THRESHOLD,
     onSwipeMove: (dx) => {
-      if (!gestureActive) return;
+      if (!gestureActive || menuConsumedGesture.current) return;
       // 左滑为负；越过全开位置后有 16px 的橡皮筋余量
       const next = Math.max(
         -actionsTotalWidthRef.current - 16,
@@ -174,7 +176,7 @@ const SwipeableSessionRow: React.FC<SwipeableSessionRowProps> = ({
     },
     onSwipeEnd: ({ delta, isFling, direction }) => {
       setDragOffset(null);
-      if (!gestureActive) return;
+      if (!gestureActive || menuConsumedGesture.current) return;
       const passed = Math.abs(delta) > SWIPE_OPEN_THRESHOLD || isFling;
       if (!passed) return;
       if (direction < 0) setOpen(true);
@@ -260,6 +262,14 @@ const SwipeableSessionRow: React.FC<SwipeableSessionRowProps> = ({
           transition: isDragging ? 'none' : 'transform var(--chat-motion-base, 200ms) var(--chat-motion-ease, cubic-bezier(0.22, 1, 0.36, 1))',
         }}
         className="motion-reduce:!transition-none"
+        onTouchStartCapture={() => { menuConsumedGesture.current = false; }}
+        onMouseDownCapture={() => { menuConsumedGesture.current = false; }}
+        onContextMenuCapture={() => {
+          // 长按已经打开菜单，松手前的横移不能再露出置顶和删除。
+          menuConsumedGesture.current = true;
+          setDragOffset(null);
+          setOpen(false);
+        }}
         onClickCapture={open ? (e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -331,23 +341,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
     [groups]
   );
 
-  // C-7: 触屏设备无右键/hover，提供常显"…"按钮打开会话操作菜单
-  const isTouchPrimary = useMediaQuery('(pointer: coarse)');
-  const openSessionMenuFromButton = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const button = e.currentTarget as HTMLElement;
-    const rect = button.getBoundingClientRect();
-    const clientX = e.clientX || rect.left + rect.width / 2;
-    const clientY = e.clientY || rect.top + rect.height / 2;
-    // 合成 contextmenu 事件交给 AppMenuTrigger（mode="context"）打开菜单
-    button.dispatchEvent(new MouseEvent('contextmenu', {
-      bubbles: true,
-      cancelable: true,
-      clientX,
-      clientY,
-    }));
-  }, []);
+  const isTouchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
 
   // 渲染单个会话项 - 简洁风格
   const renderSessionItem = (session: ChatSession, drag?: SessionDragState, options?: SessionItemRenderOptions) => {
@@ -520,6 +514,9 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
       );
     }
 
+    // 触屏留给滚动、左滑和长按菜单，移动分组由菜单完成。保留鼠标和键盘拖拽。
+    const { onTouchStart: _touchDrag, ...dragListeners } = drag?.listeners ?? {};
+
     return (
       <SwipeableSessionRow
         // 触屏才渲染滑动容器；拖拽中仅禁手势，DOM 保持稳定（dnd 拖拽不 remount）
@@ -532,219 +529,199 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
         onTogglePin={() => { void togglePinSession(session.id, !pinned, session.metadata); }}
         onRequestDelete={() => requestDeleteConfirmation(session.id)}
       >
-      <AppMenu mode="context" className="flex w-full min-w-0">
-        <AppMenuTrigger asChild>
-          <div
-            ref={drag?.setNodeRef}
-            style={drag?.style}
-            data-session-variant={options?.variant}
-            onMouseEnter={() => beginSessionHoverPrefetch(session.id)}
-            onMouseLeave={() => cancelSessionHoverPrefetch(session.id)}
-            className={getSidebarStudyRowClassName({
-              variant: 'session',
-              selected: currentSessionId === session.id,
-              draggable: !!drag,
-              dragging: !!drag?.isDragging,
-            })}
-          >
-      <div
-        {...drag?.attributes}
-        {...drag?.listeners}
-        // P3-11 语义与键盘激活：将可点击主体与触屏尾部的操作按钮拆分为兄弟节点，
-        // 避免交互控件嵌套；Enter 始终激活，Space 仅在拖拽关闭时激活。
-        role="button"
-        tabIndex={0}
-        onClick={() => {
-          resetDeleteConfirmation();
-          markSessionSidebarIndicatorSeen(session.id);
-          setCurrentSessionId(session.id);
-          // B3: 移动端点会话条目后收起抽屉，直接回到聊天中屏
-          onSessionActivated?.();
-        }}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
-          const dragEnabled = !!drag;
-          if (e.key === 'Enter' || (!dragEnabled && e.key === ' ')) {
-            e.preventDefault();
-            e.currentTarget.click();
-          }
-        }}
-        className="flex min-w-0 flex-1 items-center focus-visible:outline-none"
-      >
-      <div className="flex-1 min-w-0 overflow-hidden">
-        {pinned ? (
-            <div className="min-w-0 flex-1 space-y-0.5">
-              <div className="flex min-w-0 items-center gap-2 text-[16px] font-normal leading-5 text-foreground/90">
-                <PushPin size={12} weight="fill" className="h-3 w-3 shrink-0 text-[color:var(--sidebar-muted)]" />
-                <span className="min-w-0 flex-1 truncate">{sessionTitle}</span>
-                {isSuper && (
-                  <span
-                    data-testid="mobile-sidebar-super-session-badge"
-                    title={t('superAgent:sidebar.badgeLabel')}
-                    className="inline-flex min-h-5 shrink-0 items-center rounded-full border border-foreground/15 bg-foreground/[0.06] px-1.5 text-2xs font-medium leading-none text-foreground/80"
-                  >
-                    {t('superAgent:sidebar.badge')}
-                  </span>
+        <AppMenu mode="context" className="flex w-full min-w-0">
+          <AppMenuTrigger asChild longPress>
+            <div
+              {...drag?.attributes}
+              {...dragListeners}
+              role="button"
+              tabIndex={0}
+              ref={drag?.setNodeRef}
+              style={drag?.style}
+              data-session-variant={options?.variant}
+              onMouseEnter={() => beginSessionHoverPrefetch(session.id)}
+              onMouseLeave={() => cancelSessionHoverPrefetch(session.id)}
+              className={getSidebarStudyRowClassName({
+                variant: 'session',
+                selected: currentSessionId === session.id,
+                draggable: !!drag,
+                dragging: !!drag?.isDragging,
+                className: 'select-none',
+              })}
+              onClick={() => {
+                resetDeleteConfirmation();
+                markSessionSidebarIndicatorSeen(session.id);
+                setCurrentSessionId(session.id);
+                onSessionActivated?.();
+              }}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || (!drag && e.key === ' ')) {
+                  e.preventDefault();
+                  e.currentTarget.click();
+                } else {
+                  dragListeners.onKeyDown?.(e);
+                }
+              }}
+            >
+              <div className="flex-1 min-w-0 overflow-hidden">
+                {pinned ? (
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex min-w-0 items-center gap-2 text-[16px] font-normal leading-5 text-foreground/90">
+                      <PushPin size={12} weight="fill" className="h-3 w-3 shrink-0 text-[color:var(--sidebar-muted)]" />
+                      <span className="min-w-0 flex-1 truncate">{sessionTitle}</span>
+                      {isSuper && (
+                        <span
+                          data-testid="mobile-sidebar-super-session-badge"
+                          title={t('superAgent:sidebar.badgeLabel')}
+                          className="inline-flex min-h-5 shrink-0 items-center rounded-full border border-foreground/15 bg-foreground/[0.06] px-1.5 text-2xs font-medium leading-none text-foreground/80"
+                        >
+                          {t('superAgent:sidebar.badge')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex min-w-0 items-center gap-1.5 text-ui font-normal leading-4 text-muted-foreground">
+                      {/* Super-agent 会话不归属分组：副标题只显示时间 */}
+                      {!isSuper && (
+                        <>
+                          <span className="truncate">{groupLabel}</span>
+                          <span aria-hidden="true">·</span>
+                        </>
+                      )}
+                      <span className="shrink-0 whitespace-nowrap tabular-nums">{formatTime(session.updatedAt)}</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className={cn(
+                    'min-w-0 flex-1 truncate text-[16px] font-normal leading-5 transition-colors',
+                    currentSessionId === session.id
+                      ? 'text-foreground'
+                      : 'text-foreground/88'
+                  )}>
+                    {sessionTitle}
+                  </div>
                 )}
               </div>
-              <div className="flex min-w-0 items-center gap-1.5 text-ui font-normal leading-4 text-muted-foreground">
-                {/* Super-agent 会话不归属分组：副标题只显示时间 */}
-                {!isSuper && (
-                  <>
-                    <span className="truncate">{groupLabel}</span>
-                    <span aria-hidden="true">·</span>
-                  </>
-                )}
-                <span className="shrink-0 whitespace-nowrap tabular-nums">{formatTime(session.updatedAt)}</span>
-              </div>
+              {(!pinned || isSessionStreaming || hasBlockingInteraction || hasUnreadAssistantReply) && (
+                <div className="ml-2 flex min-h-6 shrink-0 items-center justify-end gap-1 transition-opacity duration-150 opacity-100">
+                  {/* 后台状态优先于时间戳：流式 > 等待继续 > 未读 */}
+                  {isSessionStreaming ? (
+                    <span data-testid="mobile-sidebar-streaming-indicator" className="inline-flex h-4 w-4 items-center justify-center" aria-label={t('messageList.waiting')}>
+                      <CircleNotch size={14} className="animate-spin text-muted-foreground" aria-hidden="true" />
+                    </span>
+                  ) : hasBlockingInteraction ? (
+                    <span
+                      data-testid="mobile-sidebar-blocking-indicator"
+                      className="inline-flex min-h-5 shrink-0 items-center whitespace-nowrap rounded-full border border-foreground/15 bg-foreground/[0.06] px-1.5 text-2xs font-medium leading-none text-foreground/80"
+                    >
+                      {t('tool_limit.continue')}
+                    </span>
+                  ) : hasUnreadAssistantReply ? (
+                    <span data-testid="mobile-sidebar-unread-indicator" className="inline-flex h-4 w-4 items-center justify-center" aria-hidden="true">
+                      <span className="h-2 w-2 rounded-full bg-[hsl(var(--ring))]" />
+                    </span>
+                  ) : !pinned && (
+                    <span className="shrink-0 whitespace-nowrap text-ui tabular-nums text-muted-foreground/80">
+                      {formatTime(session.updatedAt)}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
-          ) : (
-            <div className={cn(
-              'min-w-0 flex-1 truncate text-[16px] font-normal leading-5 transition-colors',
-              currentSessionId === session.id
-                ? 'text-foreground'
-                : 'text-foreground/88'
-            )}>
-                {sessionTitle}
-            </div>
-          )}
-      </div>
-      {(!pinned || isSessionStreaming || hasBlockingInteraction || hasUnreadAssistantReply) && (
-        <div className="ml-2 flex min-h-6 shrink-0 items-center justify-end gap-1 transition-opacity duration-150 opacity-100">
-          {/* 后台状态优先于时间戳：流式 > 等待继续 > 未读 */}
-          {isSessionStreaming ? (
-            <span data-testid="mobile-sidebar-streaming-indicator" className="inline-flex h-4 w-4 items-center justify-center" aria-label={t('messageList.waiting')}>
-              <CircleNotch size={14} className="animate-spin text-muted-foreground" aria-hidden="true" />
-            </span>
-          ) : hasBlockingInteraction ? (
-            <span
-              data-testid="mobile-sidebar-blocking-indicator"
-              className="inline-flex min-h-5 shrink-0 items-center whitespace-nowrap rounded-full border border-foreground/15 bg-foreground/[0.06] px-1.5 text-2xs font-medium leading-none text-foreground/80"
-            >
-              {t('tool_limit.continue')}
-            </span>
-          ) : hasUnreadAssistantReply ? (
-            <span data-testid="mobile-sidebar-unread-indicator" className="inline-flex h-4 w-4 items-center justify-center" aria-hidden="true">
-              <span className="h-2 w-2 rounded-full bg-[hsl(var(--ring))]" />
-            </span>
-          ) : !pinned && (
-            <span className="shrink-0 whitespace-nowrap text-ui tabular-nums text-muted-foreground/80">
-              {formatTime(session.updatedAt)}
-            </span>
-          )}
-        </div>
-      )}
-      </div>
-      {isTouchPrimary && (
-        <div className="ml-1 flex min-h-6 shrink-0 items-center justify-end">
-          <DsButton
-            variant="ghost"
-            size="icon"
-            iconOnly
-            // 视觉 36px、命中区 44px（before 伪元素外扩，满足移动端触控目标）
-            className="relative !h-9 !w-9 !p-1.5 before:absolute before:-inset-1 before:content-['']"
-            onClick={openSessionMenuFromButton}
-            aria-label={t('page.sessionActions')}
-          >
-            <DotsThree size={18} className="text-muted-foreground/70" />
-          </DsButton>
-        </div>
-      )}
-          </div>
-        </AppMenuTrigger>
-        <AppMenuContent align="end" width={200}>
-          <AppMenuGroup>
-            <AppMenuItem
-              icon={<PencilSimple size={16} />}
-              onClick={() => startEditSession(session, { stopPropagation() {} } as React.MouseEvent)}
-            >
-              {t('page.renameSession')}
-            </AppMenuItem>
-            {!isSuper && (
+          </AppMenuTrigger>
+          <AppMenuContent align="end" width={200}>
+            <AppMenuGroup>
               <AppMenuItem
-                icon={<PushPin size={16} />}
-                onClick={() => togglePinSession(session.id, !pinned, session.metadata)}
+                icon={<PencilSimple size={16} />}
+                onClick={() => startEditSession(session, { stopPropagation() {} } as React.MouseEvent)}
               >
-                {pinned ? t('page.unpinSession') : t('page.pinSession')}
+                {t('page.renameSession')}
               </AppMenuItem>
-            )}
-            {!isSuper && moveTargetGroups.length > 0 && (
-              <AppMenuSub openOnClick>
-                <AppMenuSubTrigger icon={<FolderSimple size={16} />}>
-                  {t('page.moveToGroup')}
-                </AppMenuSubTrigger>
-                <AppMenuSubContent>
-                  {moveTargetGroups.map((group) => (
+              {!isSuper && (
+                <AppMenuItem
+                  icon={<PushPin size={16} />}
+                  onClick={() => togglePinSession(session.id, !pinned, session.metadata)}
+                >
+                  {pinned ? t('page.unpinSession') : t('page.pinSession')}
+                </AppMenuItem>
+              )}
+              {!isSuper && moveTargetGroups.length > 0 && (
+                <AppMenuSub openOnClick>
+                  <AppMenuSubTrigger icon={<FolderSimple size={16} />}>
+                    {t('page.moveToGroup')}
+                  </AppMenuSubTrigger>
+                  <AppMenuSubContent>
+                    {moveTargetGroups.map((group) => (
+                      <AppMenuItem
+                        key={group.id}
+                        icon={<Folder size={16} />}
+                        checked={session.groupId === group.id}
+                        onClick={() => {
+                          if (session.groupId !== group.id) {
+                            void moveSessionToGroup(session.id, group.id);
+                          }
+                        }}
+                      >
+                        {group.name}
+                      </AppMenuItem>
+                    ))}
+                    <AppMenuSeparator />
                     <AppMenuItem
-                      key={group.id}
-                      icon={<Folder size={16} />}
-                      checked={session.groupId === group.id}
+                      icon={<FolderSimple size={16} />}
+                      checked={!session.groupId}
                       onClick={() => {
-                        if (session.groupId !== group.id) {
-                          void moveSessionToGroup(session.id, group.id);
+                        if (session.groupId) {
+                          void moveSessionToGroup(session.id, undefined);
                         }
                       }}
                     >
-                      {group.name}
+                      {t('page.ungrouped')}
                     </AppMenuItem>
-                  ))}
-                  <AppMenuSeparator />
+                  </AppMenuSubContent>
+                </AppMenuSub>
+              )}
+              <AppMenuSub openOnClick>
+                <AppMenuSubTrigger icon={<Export size={16} />}>
+                  {t('page.exportSession')}
+                </AppMenuSubTrigger>
+                <AppMenuSubContent>
                   <AppMenuItem
-                    icon={<FolderSimple size={16} />}
-                    checked={!session.groupId}
+                    icon={<FileText size={16} />}
                     onClick={() => {
-                      if (session.groupId) {
-                        void moveSessionToGroup(session.id, undefined);
-                      }
+                      void exportSessionToFile({ sessionId: session.id, title: sessionTitle, format: 'markdown' });
                     }}
                   >
-                    {t('page.ungrouped')}
+                    Markdown
+                  </AppMenuItem>
+                  <AppMenuItem
+                    icon={<BracketsCurly size={16} />}
+                    onClick={() => {
+                      void exportSessionToFile({ sessionId: session.id, title: sessionTitle, format: 'json' });
+                    }}
+                  >
+                    JSON
                   </AppMenuItem>
                 </AppMenuSubContent>
               </AppMenuSub>
-            )}
-            <AppMenuSub openOnClick>
-              <AppMenuSubTrigger icon={<Export size={16} />}>
-                {t('page.exportSession')}
-              </AppMenuSubTrigger>
-              <AppMenuSubContent>
+              {!isSuper && (
                 <AppMenuItem
-                  icon={<FileText size={16} />}
-                  onClick={() => {
-                    void exportSessionToFile({ sessionId: session.id, title: sessionTitle, format: 'markdown' });
-                  }}
+                  icon={<Archive size={16} />}
+                  onClick={() => archiveSession(session.id)}
                 >
-                  Markdown
+                  {t('page.archiveSession')}
                 </AppMenuItem>
-                <AppMenuItem
-                  icon={<BracketsCurly size={16} />}
-                  onClick={() => {
-                    void exportSessionToFile({ sessionId: session.id, title: sessionTitle, format: 'json' });
-                  }}
-                >
-                  JSON
-                </AppMenuItem>
-              </AppMenuSubContent>
-            </AppMenuSub>
-            {!isSuper && (
+              )}
+              <AppMenuSeparator />
               <AppMenuItem
-                icon={<Archive size={16} />}
-                onClick={() => archiveSession(session.id)}
+                icon={<Trash size={16} />}
+                destructive
+                onClick={() => requestDeleteConfirmation(session.id)}
               >
-                {t('page.archiveSession')}
+                {t('page.deleteSession')}
               </AppMenuItem>
-            )}
-            <AppMenuSeparator />
-            <AppMenuItem
-              icon={<Trash size={16} />}
-              destructive
-              onClick={() => requestDeleteConfirmation(session.id)}
-            >
-              {t('page.deleteSession')}
-            </AppMenuItem>
-          </AppMenuGroup>
-        </AppMenuContent>
-      </AppMenu>
+            </AppMenuGroup>
+          </AppMenuContent>
+        </AppMenu>
       </SwipeableSessionRow>
     );
   };

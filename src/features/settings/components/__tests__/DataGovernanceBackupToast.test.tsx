@@ -94,6 +94,26 @@ describe('G11c DataGovernanceDashboard atomic backup toast replacement', () => {
     capturedListener.onCancelled = null;
   });
 
+  it('refreshes the snapshot list if the picker is cancelled after local capture', async () => {
+    const { result } = renderHook(() => useUnifiedNotification());
+    render(<DataGovernanceDashboard tabTarget={{ tab: 'backup', seq: 1 }} />);
+    await screen.findByTestId('trigger-local-backup');
+    const before = apiMocks.getBackupList.mock.calls.length;
+    act(() => capturedListener.onCancelled?.({
+      job_id: 'cancelled-save',
+      kind: 'export',
+      status: 'cancelled',
+      progress: 100,
+      result: { success: false, stats: { backup_id: 'backup-1', add_to_backup_list: true } },
+    } as BackupJobEvent));
+    await waitFor(() => expect(apiMocks.getBackupList.mock.calls.length).toBeGreaterThan(before));
+    expect(result.current.notifications).toContainEqual(expect.objectContaining({
+      message: '本机备份已创建，ZIP 导出已取消。',
+      type: 'info',
+      replaceKey: 'data-governance:backup-job',
+    }));
+  });
+
   it('replaces the in-progress backup info toast atomically with the completion success toast instead of stacking both', async () => {
     const { result: toastState } = renderHook(() => useUnifiedNotification());
 

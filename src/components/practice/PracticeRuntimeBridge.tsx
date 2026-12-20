@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { practiceApi } from '@/api/practiceApi';
+import { getPracticeRuntimes } from './practiceRuntime';
 import type { GeneratedPaper } from '@/stores/questionBankStore';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -46,6 +47,9 @@ export default function PracticeRuntimeBridge() {
     const completion = listen<string>('qbank-practice-updated', async ({ payload }) => {
       try {
         const attempt = await practiceApi.getAttempt(payload);
+        // The open workspace reports progress and completion inline. Only notify
+        // when grading finishes in the background.
+        if (getPracticeRuntimes(attempt.scope_id).some(session => session.id === attempt.id)) return;
         if (attempt.status !== 'grading')
           showGlobalNotification(
             attempt.status === 'completed' ? 'success' : 'warning',

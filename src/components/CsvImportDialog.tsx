@@ -40,6 +40,7 @@ import {
 import { cn } from '@/lib/utils';
 import { fileManager, extractFileName } from '@/utils/fileManager';
 import { isWebUiShell } from '@/utils/platform';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from './UnifiedNotification';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import CsvFieldMapper, { FieldMapping } from './CsvFieldMapper';
@@ -409,7 +410,7 @@ const CsvImportFlow: React.FC<CsvImportFlowProps> = ({
     } catch (error: unknown) {
       console.error('[CsvImport] preview failed:', error);
       setImportError(t('exam_sheet:csv.preview_failed', {
-        error: String(error),
+        error: getErrorMessage(error),
       }));
     } finally {
       setIsLoadingPreview(false);
@@ -443,7 +444,7 @@ const CsvImportFlow: React.FC<CsvImportFlowProps> = ({
       setCurrentStep('mapping');
     } catch (error: unknown) {
       console.error('[CsvImport] web preview failed:', error);
-      setImportError(t('exam_sheet:csv.preview_failed', { error: String(error) }));
+      setImportError(t('exam_sheet:csv.preview_failed', { error: getErrorMessage(error) }));
     } finally {
       setIsLoadingPreview(false);
     }
@@ -637,14 +638,6 @@ const CsvImportFlow: React.FC<CsvImportFlowProps> = ({
           failed: failedCount,
         });
         onImportComplete?.(webResult);
-        showGlobalNotification(
-          failedCount > 0 ? 'warning' : 'success',
-          t('exam_sheet:csv.import_complete', {
-            success: batchQuestions.length,
-            skipped: 0,
-            failed: failedCount,
-          }),
-        );
         return;
       }
 
@@ -692,23 +685,11 @@ const CsvImportFlow: React.FC<CsvImportFlowProps> = ({
       } else {
         // 回调通知
         onImportComplete?.(result);
-
-        showGlobalNotification(
-          result.failed_count > 0 ? 'warning' : 'success',
-          t('exam_sheet:csv.import_complete', {
-            success: result.success_count,
-            skipped: result.skipped_count,
-            failed: result.failed_count,
-          })
-        );
       }
     } catch (error: unknown) {
       if (isStale()) return;
       console.error('[CsvImport] import failed:', error);
-      setImportError(String(error));
-      showGlobalNotification('error', t('exam_sheet:csv.import_failed', {
-        error: String(error),
-      }));
+      setImportError(t('exam_sheet:csv.import_failed', { error: getErrorMessage(error) }));
     } finally {
       // 过期会话不清监听器：此时 ref 可能已指向新会话，误清会让新会话收不到进度。
       if (!isStale()) {
@@ -813,7 +794,7 @@ const CsvImportFlow: React.FC<CsvImportFlowProps> = ({
 
   // 渲染步骤指示器
   const renderStepIndicator = () => (
-    <div className="mt-3 flex items-center justify-center gap-2">
+    <div className="@container mt-3 flex items-center justify-center gap-1">
       {STEPS.map((step, index) => {
         const isActive = index === stepIndex;
         const isCompleted = index < stepIndex;
@@ -823,14 +804,16 @@ const CsvImportFlow: React.FC<CsvImportFlowProps> = ({
             {index > 0 && (
               <div
                 className={cn(
-                  'w-8 h-0.5 rounded',
+                  'hidden @[620px]:block w-8 h-0.5 rounded',
                   isCompleted ? 'bg-primary' : 'bg-border'
                 )}
 />
             )}
             <div
+              aria-current={isActive ? 'step' : undefined}
               className={cn(
-                'flex items-center gap-2 px-3 py-1.5 rounded-full transition-colors',
+                'flex min-w-0 items-center gap-1.5 px-1 @[620px]:px-3 py-1.5 rounded-full transition-colors',
+                !isActive && 'hidden @[620px]:flex',
                 isActive && 'bg-primary/10 text-primary font-medium',
                 isCompleted && 'text-primary',
                 !isActive && !isCompleted && 'text-muted-foreground'
@@ -838,7 +821,8 @@ const CsvImportFlow: React.FC<CsvImportFlowProps> = ({
             >
               <span
                 className={cn(
-                  'w-6 h-6 rounded-full flex items-center justify-center text-xs font-medium',
+                  'shrink-0 rounded-full flex items-center justify-center text-xs font-medium',
+                  isActive ? 'min-w-6 h-6 px-1.5 @[620px]:px-0' : 'size-6',
                   isActive && 'bg-primary text-primary-foreground',
                   isCompleted && 'bg-primary text-primary-foreground',
                   !isActive && !isCompleted && 'bg-muted text-muted-foreground'
@@ -847,10 +831,10 @@ const CsvImportFlow: React.FC<CsvImportFlowProps> = ({
                 {isCompleted ? (
                   <CheckCircle size={16} />
                 ) : (
-                  index + 1
+                  <>{index + 1}<span className="@[620px]:hidden">/{STEPS.length}</span></>
                 )}
               </span>
-              <span className={cn('text-xs sm:text-sm', !isActive && 'hidden sm:inline')}>
+              <span className="text-xs sm:text-sm">
                 {t(`exam_sheet:csv.steps.${step.key}`)}
               </span>
             </div>
@@ -1089,7 +1073,7 @@ const CsvImportFlow: React.FC<CsvImportFlowProps> = ({
       {/* 结果展示 */}
       {importResult && !isImporting && (
         <div className="space-y-4 ui-rise-in">
-          <div className={cn(
+          <div role="status" className={cn(
             'flex items-center gap-3 rounded-md p-4',
             importResult.cancelled || importResult.failed_count > 0 ? 'bg-warning/10' : 'bg-success/10'
           )}>

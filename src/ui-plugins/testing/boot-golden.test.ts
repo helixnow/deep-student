@@ -10,7 +10,7 @@ import { memoryRegistryAdapters } from './registries';
 export const bootCases: Record<string, BootCase> = {
   normal: { entry: 'main' },
   production: { entry: 'main', production: true, tauri: true },
-  'mobile-strict': { entry: 'main', width: 390, strict: true },
+  'mobile-strict': { entry: 'main', width: 390, strict: true, nativeMobile: true },
   recovery: { entry: 'main', scenario: 'recovery', tauri: true },
   blocked: { entry: 'main', scenario: 'blocked', tauri: true },
   'preflight-desktop-error': { entry: 'main', scenario: 'preflight-error', tauri: true },

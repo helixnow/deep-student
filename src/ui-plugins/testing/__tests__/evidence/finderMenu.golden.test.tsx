@@ -172,8 +172,8 @@ describe('FE-B9 evidence: Finder context menu wiring', () => {
         }
         cases[`${conditionName}/${targetName}`] = {
           open: !!menu(),
-          touchPanel: (menu()?.className ?? '').includes('rounded-t-2xl'),
-          title: menu()?.querySelector('.break-all')?.textContent ?? null,
+          touchPanel: menu()?.parentElement?.dataset.compact === 'true',
+          title: menu()?.querySelector('[title]')?.textContent ?? null,
           rows,
           actions,
         };

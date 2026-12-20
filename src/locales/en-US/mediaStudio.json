@@ -89,6 +89,7 @@
     "unmute": "Unmute",
     "playbackFailed": "Playback failed: {{message}}",
     "backgroundPlaybackEnabled": "Background listening enabled: audio keeps playing when you switch views",
+    "stopListening": "Stop background listening",
     "backgroundPlaybackDisabled": "Background listening off: playback pauses when you leave this view",
     "playbackFailedTitle": "Media playback failed",
     "errorNotReady": "Media is not ready or cannot be played yet. Please try again.",

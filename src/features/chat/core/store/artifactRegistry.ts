@@ -52,7 +52,7 @@ function artifactFallbackTitle(
 // 类型
 // ============================================================================
 
-export type ArtifactKind = 'generative-ui' | 'anki-cards' | 'note' | 'file';
+export type ArtifactKind = 'generative-ui' | 'anki-cards' | 'note' | 'file' | 'exam' | 'mindmap' | 'translation' | 'essay';
 
 export interface ArtifactEntry {
   /** = blockId（全局唯一、已持久化） */
@@ -113,7 +113,14 @@ function getBucket(sessionId: string): Map<string, ArtifactEntry> {
 export function getSessionArtifacts(sessionId: string): ArtifactEntry[] {
   const bucket = registry.get(sessionId);
   if (!bucket) return [];
-  return [...bucket.values()].sort((a, b) => b.createdAt - a.createdAt);
+  const essays = new Set<string>();
+  return [...bucket.values()].sort((a, b) => b.createdAt - a.createdAt).filter(entry => {
+    if (entry.kind !== 'essay' || !entry.targetId) return true;
+    // The same grading job can finish via a wait and a status check.
+    if (essays.has(entry.targetId)) return false;
+    essays.add(entry.targetId);
+    return true;
+  });
 }
 
 export function clearSessionArtifacts(sessionId: string): void {
@@ -241,6 +248,35 @@ export function deriveArtifactFromBlock(
       targetId: noteId,
       ...findRefreshSnapshot(state, block.messageId),
     };
+  }
+
+  // Only expose persisted resources. A translation preview, a pending grading
+  // task, or an uncommitted import draft is not an editable document yet.
+  const tool = block.toolName.replace(/^builtin-/, '');
+  const data = unwrapToolData(block.toolOutput);
+  const resource = (kind: ArtifactKind, targetId?: string, title?: string): ArtifactEntry | null => {
+    if (!targetId || data.success === false) return null;
+    return {
+      artifactId: block.id, kind, targetId,
+      title: title ?? i18n.t(`chatV2:artifacts.kind.${kind}`, { defaultValue: targetId }),
+      createdAt, sourceMessageId: block.messageId,
+      ...findRefreshSnapshot(state, block.messageId),
+    };
+  };
+  switch (tool) {
+    case 'mindmap_create': {
+      const map = asRecord(data.mindmap);
+      return resource('mindmap', firstString(map?.id, data.mindmap_id), firstString(map?.title, block.toolInput?.title));
+    }
+    case 'qbank_batch_import':
+      if (data.committed === false || data.status === 'needs_review') return null;
+      return resource('exam', firstString(data.session_id, data.exam_id), firstString(data.name, block.toolInput?.name));
+    case 'translation_save':
+      return resource('translation', firstString(data.translation_id), firstString(data.title, block.toolInput?.title));
+    case 'essay_grade_wait':
+    case 'essay_grade_status':
+      if (data.status !== 'completed') return null;
+      return resource('essay', firstString(data.session_id), firstString(data.title));
   }
 
   if (isFileProducingTool(block.toolName)) {

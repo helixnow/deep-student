@@ -738,8 +738,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
           'info',
           t('settings:notifications.auto_assigned_slots', {
             count: result.assignedCount,
-            models: result.assignedModelNames.join('、'),
-            defaultValue: '已自动为 {{count}} 个空槽位分配默认模型：{{models}}',
+            models: [...new Set(result.assignedModelNames)].join('、'),
           }),
         );
       }

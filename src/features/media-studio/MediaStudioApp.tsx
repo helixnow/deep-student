@@ -10,7 +10,7 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CheckSquare, CircleNotch, FilmStrip, MusicNotes, Television, UploadSimple } from '@phosphor-icons/react';
+import { CheckSquare, CircleNotch, FilmStrip, Headphones, MusicNotes, Stop, Television, UploadSimple } from '@phosphor-icons/react';
 import { stripBilibiliExtension } from '@/features/learning-hub/apps/views/media/bilibiliLinkApi';
 import { useMobileHeader } from '@/components/layout/MobileHeaderContext';
 import {
@@ -73,6 +73,7 @@ export const MediaStudioApp: React.FC<MediaStudioAppProps> = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [studyTitle, setStudyTitle] = useState<string | null>(null);
+  const [listeningId, setListeningId] = useState<string | null>(null);
   const libraryPosition = useRef<MediaLibraryPosition>({ filter: 'all', query: '', scrollTop: 0 });
   const [librarySelectMode, setLibrarySelectMode] = useState(false);
   const [bilibiliRequestSeq, setBilibiliRequestSeq] = useState(0);
@@ -95,8 +96,17 @@ export const MediaStudioApp: React.FC<MediaStudioAppProps> = ({
   const handleOpen = useCallback((item: MediaLibraryItem) => openStudy(item.id), [openStudy]);
   const refreshLibrary = library.refresh;
   const handleBack = useCallback(() => {
+    const player = rootRef.current?.querySelector<HTMLMediaElement>(
+      '[data-background-playback="true"] [data-ds-managed-media="true"]',
+    );
+    if (isSmallScreen && activeResourceId && player && !player.paused && !player.ended) {
+      setListeningId(activeResourceId);
+    }
     closeStudy();
-  }, [closeStudy]);
+  }, [activeResourceId, closeStudy, isSmallScreen]);
+  useEffect(() => {
+    if (activeResourceId) setListeningId(null);
+  }, [activeResourceId]);
   const refreshAfterProgress = useCallback(() => {
     if (rootRef.current && !useMediaStudioNavStore.getState().activeResourceId) void refreshLibrary();
   }, [refreshLibrary]);
@@ -206,35 +216,64 @@ export const MediaStudioApp: React.FC<MediaStudioAppProps> = ({
 
   const hideInternalTitle = embedded && !isSmallScreen;
 
-  const content = inStudy && activeResourceId ? (
-    <MediaStudyPage
-      key={activeResourceId}
-      resourceId={activeResourceId}
-      isActive={isActive}
-      isSmallScreen={isSmallScreen}
-      titlebarTarget={titlebarTarget}
-      useClassicDesktopHeader={useClassicDesktopHeader}
-      hideInternalTitle={hideInternalTitle}
-      onBack={handleBack}
-      onProgressSettled={refreshAfterProgress}
-      onTitleChange={setStudyTitle}
-    />
-  ) : (
-    <MediaLibraryPage
-      positionRef={libraryPosition}
-      library={library}
-      importer={importer}
-      onOpen={handleOpen}
-      onOpenId={openStudy}
-      isSmallScreen={isSmallScreen}
-      titlebarTarget={titlebarTarget}
-      useClassicDesktopHeader={useClassicDesktopHeader}
-      hideInternalTitle={hideInternalTitle}
-      selectMode={librarySelectMode}
-      onSelectModeChange={setLibrarySelectMode}
-      bilibiliRequestSeq={bilibiliRequestSeq}
-      mobileHeaderActionsActive={isSmallScreen && !embedded}
-    />
+  const mountedResourceId = activeResourceId ?? listeningId;
+  const content = (
+    <div className="flex h-full min-h-0 flex-col">
+      {mountedResourceId && (
+        <div
+          hidden={!inStudy}
+          className={inStudy ? 'min-h-0 flex-1' : 'hidden'}
+          onEndedCapture={() => setListeningId(null)}
+        >
+          <MediaStudyPage
+            key={mountedResourceId}
+            resourceId={mountedResourceId}
+            isActive={isActive && inStudy}
+            isSmallScreen={isSmallScreen}
+            titlebarTarget={titlebarTarget}
+            useClassicDesktopHeader={useClassicDesktopHeader}
+            hideInternalTitle={hideInternalTitle}
+            onBack={handleBack}
+            onProgressSettled={refreshAfterProgress}
+            onTitleChange={setStudyTitle}
+          />
+        </div>
+      )}
+      {!inStudy && listeningId && (
+        <div className="flex shrink-0 items-center gap-1 border-b border-border/35 bg-background px-2">
+          <DsButton
+            variant="ghost"
+            className="min-w-0 flex-1 justify-start gap-2"
+            onClick={() => openStudy(listeningId)}
+          >
+            <Headphones size={16} className="shrink-0 text-primary" aria-hidden="true" />
+            <span className="truncate">{studyTitle || t('mediaStudio:title')}</span>
+          </DsButton>
+          <DsButton variant="ghost" iconOnly aria-label={t('mediaStudio:study.stopListening')} onClick={() => setListeningId(null)}>
+            <Stop size={16} aria-hidden="true" />
+          </DsButton>
+        </div>
+      )}
+      {!inStudy && (
+        <div className="min-h-0 flex-1">
+          <MediaLibraryPage
+            positionRef={libraryPosition}
+            library={library}
+            importer={importer}
+            onOpen={handleOpen}
+            onOpenId={openStudy}
+            isSmallScreen={isSmallScreen}
+            titlebarTarget={titlebarTarget}
+            useClassicDesktopHeader={useClassicDesktopHeader}
+            hideInternalTitle={hideInternalTitle}
+            selectMode={librarySelectMode}
+            onSelectModeChange={setLibrarySelectMode}
+            bilibiliRequestSeq={bilibiliRequestSeq}
+            mobileHeaderActionsActive={isSmallScreen && !embedded}
+          />
+        </div>
+      )}
+    </div>
   );
 
   const drawer = (

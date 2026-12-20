@@ -993,6 +993,7 @@ export type Question = {
   status: dstu_vfs__vfs__repos__question_repo__QuestionStatus;
   user_answer: string | null;
   is_correct: boolean | null;
+  last_practice_status?: "partial" | "failed";
   attempt_count: number;
   correct_count: number;
   last_attempt_at: string | null;

@@ -127,6 +127,34 @@ describe('TodoMainPanel Inbox empty scope clarity & initial Today fallback (S4-0
     expect(screen.getByTestId('todo-empty-view-today')).toHaveTextContent('查看今日待办 (3)');
   });
 
+  it('opens a nonempty course list from an empty Inbox even with nothing due today', () => {
+    const original = useTodoStore.getState().setActiveList;
+    const selectList = vi.fn();
+    const course = { id: 'course', title: '概率论期末复习', sortOrder: 0, isDefault: false, isFavorite: false, createdAt: '', updatedAt: '' };
+    useTodoStore.setState({
+      setActiveList: selectList,
+      lists: [course, { ...course, id: 'empty', title: '无任务课程' }],
+      counts: { todayCount: 0, upcomingCount: 0, inboxCount: 0, allPendingCount: 2,
+        perList: [{ listId: 'course', pendingCount: 2 }, { listId: 'empty', pendingCount: 0 }] },
+    });
+    try {
+      render(<TodoMainPanel />);
+      expect(screen.queryByText('无任务课程')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: /概率论期末复习/ }));
+      expect(selectList).toHaveBeenCalledWith('course');
+    } finally {
+      useTodoStore.setState({ setActiveList: original });
+    }
+  });
+
+  it('distinguishes the selected priority from the clear-filter action', () => {
+    useTodoStore.setState({ filter: { ...useTodoStore.getState().filter, priorityFilter: 'high' } });
+    render(<TodoMainPanel />);
+    expect(screen.getByText('todo:filters.priorityActive')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'todo:filters.clearFilter' }));
+    expect(useTodoStore.getState().filter.priorityFilter).toBeNull();
+  });
+
   it('auto-selects "today" on initialize() when Inbox is empty while Today/Overdue has pending tasks', async () => {
     const inboxList = {
       id: 'tdl_inbox',

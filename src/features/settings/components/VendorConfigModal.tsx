@@ -9,6 +9,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { Label } from '@/components/ui/shad/Label';
 import { Switch } from '@/components/ui/shad/Switch';
 import { SecurePasswordInput } from '@/components/SecurePasswordInput';
+import { useInputViewport } from '@/hooks/useInputViewport';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import {
@@ -461,6 +462,7 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
     });
   }, [formData.providerType, formData.baseUrl]);
 
+  const viewportRef = useInputViewport(embeddedMode && open);
   // 表单内容
   const formContent = (
     <div className="space-y-4">
@@ -861,7 +863,7 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
   if (embeddedMode) {
     return (
       <div className="flex h-full min-h-0 flex-col bg-background">
-        <CustomScrollArea className="flex-1 min-h-0" viewportClassName="px-4 py-4 pb-safe">
+        <CustomScrollArea viewportRef={viewportRef} className="flex-1 min-h-0" viewportClassName="px-4 py-4 pb-safe">
           {formContent}
         </CustomScrollArea>
       </div>

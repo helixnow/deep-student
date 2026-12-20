@@ -33,6 +33,7 @@ import { cn } from '@/lib/utils';
 import { useDraggable, useDroppable } from '@dnd-kit/core';
 import type { DstuNode, DstuNodeType } from '@/dstu/types';
 import type { ViewMode } from '../../stores/finderStore';
+import { useFinderItemMenu } from './useFinderItemMenu';
 import { InlineEditText } from '../InlineEditText';
 import { localizeEssayTitle } from '@/essay-grading/modeI18n';
 import { renderProceduralTextCoverDataUrl } from '../../utils/proceduralTextCover';
@@ -311,11 +312,16 @@ export const FinderFileItem = React.memo(function FinderFileItem({
   const matchSource = item.metadata?.matchSource as string | undefined;
   // ★ 记忆系统改造：提取记忆元数据
   const memoryMeta = item.type === 'note' ? extractMemoryMeta(item.metadata?.tags as string[] | undefined) : null;
-  // N-3/N-4: 触屏设备上没有 hover 和双击心智，单击直接打开、更多按钮常显
+  // 浏览时轻点打开，长按菜单。多选时长按留给拖动。
   const isTouchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const { isSmallScreen } = useBreakpoint();
+  const menu = useFinderItemMenu(onContextMenu, isEditing || isDragOverlay || multiSelectMode);
   // 移动壳（<768）即使用鼠标，列表也走加高行；真实触屏（含横屏）同样加高
   const useComfortableList = isTouchPrimary || isSmallScreen;
+  // Some Android WebViews report a fine pointer and keep :hover after a tap.
+  const idleCheckbox = isTouchPrimary
+    ? 'pointer-events-none opacity-0 focus-visible:opacity-100'
+    : 'opacity-0 group-hover/select:opacity-100 focus-visible:opacity-100';
 
   const handleClick = useCallback((e: React.MouseEvent) => {
     // 编辑模式下不处理点击事件
@@ -413,7 +419,9 @@ export const FinderFileItem = React.memo(function FinderFileItem({
           "[@media(pointer:coarse)]:min-h-[64px] [@media(pointer:coarse)]:gap-2.5 [@media(pointer:coarse)]:px-3.5 [@media(pointer:coarse)]:py-2",
           "transition-[background-color,opacity] duration-100 ease-out",
           // 触屏按压即时反馈（无 hover 心智，点按瞬间需要可见响应）
-          !isSelected && "hover:bg-[var(--interactive-hover)]/70 [@media(pointer:coarse)]:active:bg-[var(--interactive-hover)]",
+          !isSelected && (isTouchPrimary
+            ? "active:bg-[var(--interactive-hover)]"
+            : "hover:bg-[var(--interactive-hover)]/70"),
           isSelected && "bg-primary text-primary-foreground",
           isActive && !isSelected && "bg-[var(--interactive-selected)]",
           isDragging && "opacity-40",
@@ -424,7 +432,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         title={rowTitle}
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
-        onContextMenu={onContextMenu}
+        {...menu}
       >
         
         {/* 多选勾选框：空闲态脱离文档流悬停叠放，避免常态白占 24px 左侧死区 */}
@@ -449,7 +457,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               ? cn('relative shrink-0 opacity-100 border-primary-foreground/80 bg-primary-foreground text-primary', coarseHitClassForBadge16)
               : multiSelectMode
                 ? cn('relative shrink-0 opacity-100 border-border bg-background/80 text-transparent hover:border-primary/70', coarseHitClassForBadge16)
-                : 'absolute left-1.5 top-1/2 -translate-y-1/2 z-10 opacity-0 group-hover/select:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:pointer-events-none [@media(pointer:coarse)]:!opacity-0 border-border bg-background/95 shadow-xs text-transparent hover:border-primary/70',
+                : cn('absolute left-1.5 top-1/2 -translate-y-1/2 z-10 border-border bg-background/95 shadow-xs text-transparent hover:border-primary/70', idleCheckbox),
           )}
         >
           {isSelected && <Check size={11} strokeWidth={3} aria-hidden="true" />}
@@ -544,7 +552,10 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         
         {/* 右侧元数据 - 宽容器同行展示，窄容器退让给主标题 */}
         {(!compact || useComfortableList) && (
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className={cn(
+            'items-center gap-2.5 shrink-0 empty:hidden',
+            isTouchPrimary && !isTrashView ? 'hidden @[440px]/finder-row:flex' : 'flex',
+          )}>
             {!compact && !useComfortableList && !isTrashView && (
               <span
                 className={cn(
@@ -665,8 +676,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
                 )}
               </div>
             )}
-            {/* 更多操作按钮 - 桌面悬停显示，触屏/窄屏常显（N-4） */}
-            {onContextMenu && (
+            {!isTouchPrimary && onContextMenu && (
               <DsButton
                 variant="ghost"
                 size="icon"
@@ -676,16 +686,13 @@ export const FinderFileItem = React.memo(function FinderFileItem({
                   isSelected
                     ? '!text-primary-foreground hover:!bg-primary-foreground/15 hover:!text-primary-foreground'
                     : 'text-muted-foreground/70 hover:bg-[var(--interactive-hover)] hover:text-foreground',
-                  isTouchPrimary
-                    ? '!h-11 !w-11 !p-2.5 opacity-100'
-                    : useComfortableList
-                      ? '!h-8 !w-8 !p-1.5 opacity-100'
-                      : '!h-6 !w-6 !p-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                  '!h-6 !w-6 !p-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
                 )}
                 onClick={(e) => { e.stopPropagation(); onContextMenu?.(e); }}
+                aria-haspopup="menu"
                 aria-label={t('common:more')}
               >
-                <DotsThree size={isTouchPrimary ? 20 : 16} />
+                <DotsThree size={16} />
               </DsButton>
             )}
           </div>
@@ -720,7 +727,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       )}
       onClick={handleClick}
       onDoubleClick={handleDoubleClick}
-      onContextMenu={onContextMenu}
+      {...menu}
       title={isEditing ? undefined : rowTitle}
     >
       {/* 多选勾选框（hover/focus-visible/已选中/多选模式下可见，单击累加切换） */}
@@ -748,26 +755,11 @@ export const FinderFileItem = React.memo(function FinderFileItem({
             ? 'opacity-100 border-primary bg-primary text-primary-foreground'
             : multiSelectMode
               ? 'opacity-100 border-border bg-background/90 text-transparent hover:border-primary/70'
-              : 'opacity-0 group-hover/select:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:pointer-events-none [@media(pointer:coarse)]:!opacity-0 border-border bg-background/90 text-transparent hover:border-primary/70',
+              : cn('border-border bg-background/90 text-transparent hover:border-primary/70', idleCheckbox),
         )}
       >
         {isSelected && <Check size={11} strokeWidth={3} aria-hidden="true" />}
       </button>
-      {/* 触屏更多操作入口（N-4）：网格模式右上角唯一驻留，微标下移至图标盒底角彻底解耦 */}
-      {isTouchPrimary && !isEditing && onContextMenu && (
-        <DsButton
-          variant="ghost"
-          size="icon"
-          iconOnly
-          // 视觉缩为 36px 避免盖住卡片内容，热区经伪元素四周各扩 8px 到 52px；即使卡外部分被裁剪，卡内命中仍 ≥44px
-          className="absolute right-0 top-0 z-10 !h-9 !w-9 !p-2 hover:bg-[var(--interactive-hover)] before:absolute before:content-[''] before:-inset-2"
-          onClick={(e) => { e.stopPropagation(); onContextMenu?.(e); }}
-          aria-label={t('common:more')}
-        >
-          <DotsThree size={18} className="text-muted-foreground/70" />
-        </DsButton>
-      )}
-      
       {/* 自定义 SVG 图标或程序化封面：52x52px 图标盒，收藏与关联微标贴附底角防撞 */}
       <div className={cn(
         'relative flex shrink-0 items-center justify-center rounded-lg',
@@ -809,7 +801,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       <div className={cn(
         'min-w-0 overflow-hidden text-center',
         isTrashView || isEditing ? 'w-full' : 'w-[calc(100%+1rem)] shrink-0',
-        isEditing && !isTrashView && 'h-[33px]',
+        isEditing && !isTrashView && (useComfortableList ? 'h-11 shrink-0' : 'h-[33px]'),
       )}>
         {isEditing ? (
           <InlineEditText
@@ -827,7 +819,10 @@ export const FinderFileItem = React.memo(function FinderFileItem({
             autoSize
             className="mx-auto text-center"
             // 统一 16px：<16px 的输入框在 iOS 聚焦时会触发页面自动缩放（编辑框调高到 44px 触达）
-            inputClassName="!h-[18px] !rounded !border-primary/70 !bg-background !px-1 !py-0 !text-center !text-xs !leading-tight !shadow-none focus:!ring-0 focus-visible:!ring-0 focus-visible:!ring-offset-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!text-base"
+            inputClassName={cn(
+              '!rounded !border-primary/70 !bg-background !px-1 !py-0 !text-center !leading-tight !shadow-none focus:!ring-0 focus-visible:!ring-0 focus-visible:!ring-offset-0',
+              useComfortableList ? '!h-11 !text-base' : '!h-[18px] !text-xs',
+            )}
           />
         ) : middleEllipsisParts && !isTrashView ? (
           <GridFilename parts={middleEllipsisParts} title={rowTitle} className={gridNameClass} />
@@ -997,6 +992,10 @@ export const SortableFinderFileItem = React.memo(function SortableFinderFileItem
       role="option"
       tabIndex={0}
       aria-selected={props.isSelected}
+      aria-haspopup={props.onContextMenu && !props.isEditing ? 'menu' : undefined}
+      onContextMenu={(event) => {
+        if (event.target === event.currentTarget && !props.isEditing) props.onContextMenu?.(event);
+      }}
       aria-label={props.displayName || props.item.name || undefined}
       className={props.viewMode === 'grid' ? 'flex w-full max-w-[132px] justify-center min-w-0 outline-none' : 'h-full min-w-0 outline-none'}
     >

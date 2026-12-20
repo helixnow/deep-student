@@ -1,4 +1,5 @@
 import i18next from 'i18next';
+import { findAnchoredIndex, markerOriginalText } from '@/essay-grading/suggestionAnchors';
 import { parseStreamingContent } from '@/essay-grading/streamingMarkerParser';
 
 export interface EssayMistakeDraft {
@@ -19,6 +20,7 @@ export interface ClassifiedEssayMistakeItem {
 export interface BuildEssayMistakeOptions {
   /** 是否同时收录建议类标记（replace / 用词表达修辞类 err）。默认 true 以保持调用兼容 */
   includeSuggestions?: boolean;
+  originalText?: string | null;
 }
 
 const ERR_SUGGESTION_TYPES: ReadonlySet<string> = new Set(['word_choice', 'expression', 'rhetoric']);
@@ -29,7 +31,22 @@ const summarizeTitle = (s?: string) => {
 };
 const MAX_ITEMS = 30;
 
-export function classifyEssayMistakeItems(rawGrading: string): {
+// Use the submitted text, never the corrected version or a model explanation.
+function contextualPrompt(source: string, start: number, focus: string): string {
+  const end = start + focus.length;
+  const boundary = /[。！？!?\n]|\.(?=\s|$)/gu;
+  const before = source.slice(0, start).split(boundary).pop() ?? '';
+  const after = source.slice(end);
+  const stop = after.search(boundary);
+  const sentence = oneLine(before + focus + (stop < 0 ? after : after.slice(0, stop + 1)));
+  return i18next.t('essay_grading:mistakes.context_prompt', {
+    defaultValue: '请结合原句，指出并改正「{{focus}}」的问题。\n{{sentence}}',
+    focus: oneLine(focus),
+    sentence,
+  }) as string;
+}
+
+export function classifyEssayMistakeItems(rawGrading: string, originalText?: string | null): {
   errors: ClassifiedEssayMistakeItem[];
   suggestions: ClassifiedEssayMistakeItem[];
   all: ClassifiedEssayMistakeItem[];
@@ -40,7 +57,13 @@ export function classifyEssayMistakeItems(rawGrading: string): {
   const suggestions: ClassifiedEssayMistakeItem[] = [];
   const all: ClassifiedEssayMistakeItem[] = [];
 
-  for (const marker of parseStreamingContent(rawGrading, true).markers) {
+  const markers = parseStreamingContent(rawGrading, true).markers;
+  const annotatedSource = markers.map(markerOriginalText).join('');
+  let offset = 0;
+  for (const marker of markers) {
+    const focus = markerOriginalText(marker);
+    const start = offset;
+    offset += focus.length;
     let item: ClassifiedEssayMistakeItem | null = null;
     if (marker.type === 'replace' && oneLine(marker.oldText)) {
       const oldText = oneLine(marker.oldText);
@@ -106,6 +129,12 @@ export function classifyEssayMistakeItems(rawGrading: string): {
       };
     }
 
+    if (item && originalText && focus) {
+      const index = originalText === annotatedSource ? start : findAnchoredIndex(
+        originalText, focus, annotatedSource.slice(0, start), annotatedSource.slice(offset),
+      );
+      if (index >= 0) item.draft.content = contextualPrompt(originalText, index, focus);
+    }
     if (item && !seen.has(item.draft.content)) {
       seen.add(item.draft.content);
       all.push(item);
@@ -126,7 +155,7 @@ export function buildEssayMistakeDrafts(
   options: BuildEssayMistakeOptions = {},
 ): EssayMistakeDraft[] {
   const includeSuggestions = options.includeSuggestions ?? true;
-  const classified = classifyEssayMistakeItems(rawGrading);
+  const classified = classifyEssayMistakeItems(rawGrading, options.originalText);
   const items = includeSuggestions ? classified.all : classified.errors;
   return items.map((item) => item.draft);
 }

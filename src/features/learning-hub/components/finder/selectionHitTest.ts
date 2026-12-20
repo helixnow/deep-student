@@ -5,7 +5,7 @@
  */
 
 export const LIST_ITEM_HEIGHT = 40;
-/** 触屏行高：常显更多按钮(44px) + 上下内边距 ≈ 64px，需与 FinderFileItem 的 coarse 行高保持同源 */
+/** 触屏行高：两行文件信息与上下内边距合计 64px，需与 FinderFileItem 的 coarse 行高保持同源 */
 export const LIST_ITEM_HEIGHT_TOUCH = 64;
 export const LIST_PADDING_TOP = 4; // py-1
 

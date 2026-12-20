@@ -14,7 +14,7 @@
 import React, { useEffect, useRef } from 'react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { renderedPageWidths, triggerSourceErrorRef, scrollToOffset, registerRowMeasure } = vi.hoisted(() => ({
@@ -195,6 +195,7 @@ describe('EnhancedPdfViewer — debounced ResizeObserver (SOTA03 P0)', () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     restoreResizeObserver?.();
     restoreResizeObserver = null;
     vi.useRealTimers();
@@ -354,6 +355,48 @@ describe('EnhancedPdfViewer — debounced ResizeObserver (SOTA03 P0)', () => {
     });
 
     expect(renderedPageWidths).toEqual([520]);
+  });
+
+  it('saves a touch selection once in Android highlight mode even when the primary pointer is fine', async () => {
+    vi.stubGlobal('__DS_PLATFORM__', { kind: 'mobile', os: 'android' });
+    vi.stubGlobal('matchMedia', (media: string) => ({
+      media,
+      matches: media === '(max-width: 767.98px)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    restoreResizeObserver = installMockResizeObserver().restore;
+    const onHighlightsChange = vi.fn();
+    const { container, getByLabelText, getByText, getByTestId } = render(
+      <EnhancedPdfViewer url="lecture.pdf" enableTextSelection onHighlightsChange={onHighlightsChange} />,
+    );
+    fireEvent.click(getByLabelText('pdf:toolbar.more'));
+    fireEvent.click(getByText('pdf:toolbar.highlight'));
+    expect(getByTestId('pdf-highlight-mode-bar')).toHaveTextContent('pdf:toolbar.highlight_mode_touch');
+    const page = container.querySelector<HTMLElement>('[data-page-number="1"]')!;
+    const word = document.createTextNode('Committee');
+    page.appendChild(word);
+    const bounds = new DOMRect(12, 20, 320, 440);
+    page.getBoundingClientRect = () => bounds;
+    const range = document.createRange();
+    range.selectNodeContents(word);
+    const mark = new DOMRect(44, 64, 80, 22);
+    range.getBoundingClientRect = () => mark;
+    range.getClientRects = () => [mark] as unknown as DOMRectList;
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    onHighlightsChange.mockClear();
+    fireEvent.touchEnd(page);
+    document.dispatchEvent(new Event('selectionchange'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(onHighlightsChange).toHaveBeenCalledTimes(1);
+    expect(onHighlightsChange).toHaveBeenCalledWith([expect.objectContaining({
+      text: 'Committee', pageIndex: 1,
+      rects: [{ x: 0.1, y: 0.1, width: 0.25, height: 0.05 }],
+    })]);
+    expect(selection.isCollapsed).toBe(true);
+    expect(container.querySelector('.ds-pdf__highlight-bar')).toBeNull();
   });
 
   it('keeps the last measured page height while a retained library tab is hidden', () => {

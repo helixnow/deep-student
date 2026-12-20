@@ -24,7 +24,6 @@ export {
 } from './flatten';
 export {
   AUTO_EXPAND_DELAY_MS,
-  LONG_PRESS_MS,
   NOTES_WORKSPACE_TREE_ROOT_ID,
   TYPEAHEAD_TTL_MS,
   type FlattenedTreeRow,

@@ -245,6 +245,8 @@ export const WorkbenchSidebarLayout: React.FC<WorkbenchSidebarLayoutProps> = ({
     const e = event as KeyboardEvent;
     // 已在处理中的 Escape（内层菜单/弹层已消费）不再关抽屉；IME 取消也不关。
     if (compact && drawerOpen && e.key === 'Escape' && !e.defaultPrevented && !isComposingKeyEvent(e)) {
+      // 捕获阶段比行内编辑器和 portal 菜单的 keydown 先执行，先把 Esc 交给焦点所在层。
+      if (e.target instanceof Element && e.target.closest('[data-app-menu-id], [data-wb-drawer-escape]')) return;
       e.preventDefault();
       e.stopPropagation();
       setDrawerOpen(false);

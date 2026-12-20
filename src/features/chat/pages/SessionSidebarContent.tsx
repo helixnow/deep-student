@@ -57,6 +57,8 @@ import { SidebarFilterMenu } from '../components/SidebarFilterMenu';
 import { compareSessionsForSidebar, isSessionPinned, isSuperAgentSession } from '../utils/sessionPin';
 import { useSuperSessionEntry } from '../superSession/useSuperSessionEntry';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import { getSessionTitleText } from '../utils/sessionTitle';
 import { getSidebarStudyRowClassName } from './sessionSidebarStyles';
 import type { SessionDragState, SessionItemRenderOptions } from './SessionItemRenderer';
@@ -189,6 +191,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
   } = deps;
 
   const prefersReducedMotion = useReducedMotion();
+  const isTouchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
 
   const normalizedSearchQuery = searchQuery.trim().toLowerCase();
   const isSearching = normalizedSearchQuery.length > 0;
@@ -546,102 +549,154 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
       ? stripEmojiText(displayQuickLearningLabel(group.name)) || displayQuickLearningLabel(group.name)
       : label;
 
+    const showContextMenu = hasGroupMenu && (unified || isTouchPrimary);
+    const groupMenu = hasGroupMenu && group ? (
+      <AppMenuContent align="end" width={200}>
+        <AppMenuGroup>
+          <AppMenuItem
+            icon={<PencilSimple size={16} />}
+            onClick={() => onRenameGroup(group)}
+          >
+            {t('page.renameGroup')}
+          </AppMenuItem>
+          <AppMenuItem
+            icon={<Gear size={16} />}
+            onClick={() => onEditGroup(group)}
+          >
+            {t('page.editGroup')}
+          </AppMenuItem>
+          <AppMenuSeparator />
+          <AppMenuItem
+            icon={<Archive size={16} />}
+            onClick={() => requestArchiveConfirm(group.id)}
+          >
+            {t('page.archiveGroup')}
+          </AppMenuItem>
+        </AppMenuGroup>
+      </AppMenuContent>
+    ) : null;
+    const folderToggle = (
+      <DsButton
+        variant="ghost"
+        size="sm"
+        type="button"
+        aria-label={label}
+        aria-expanded={isExpanded}
+        onClick={() => handleFolderHeaderClick(id, group)}
+        className={
+          unified
+            ? mobileDrawerThreadRowClassName(
+                active || isActiveSpaceHighlight,
+                cn(
+                  'group !h-auto !gap-1.5 !pr-1',
+                  isActiveSpaceHighlight && 'border border-border/35 bg-[var(--surface-elevated)]',
+                ),
+              )
+            : getSidebarStudyRowClassName({
+                variant: 'section',
+                selected: active || isActiveSpaceHighlight,
+                className: cn(
+                  'appearance-none overflow-hidden whitespace-nowrap text-left text-sm [@media(pointer:coarse)]:text-base font-normal leading-none outline-none select-none [&_svg]:shrink-0 [&_svg]:text-inherit',
+                  '[@media(pointer:coarse)]:!h-auto',
+                  isActiveSpaceHighlight && 'border border-border/35 bg-[var(--surface-elevated)]',
+                ),
+              })
+        }
+      >
+        {isInboxRow ? (
+          <span className={unified ? 'flex w-[var(--md-row-icon,22px)] shrink-0 items-center justify-center text-[color:var(--shell-navigation-foreground)]' : 'inline-flex items-center'}>
+            <Tray
+              size={15}
+              className={unified ? undefined : 'h-4 w-4 shrink-0 text-[color:var(--sidebar-foreground)]'}
+            />
+          </span>
+        ) : unified ? (
+          <span className="flex w-[var(--md-row-icon,22px)] shrink-0 items-center justify-center text-[color:var(--shell-navigation-foreground)]">
+            <FolderSimple
+              size={16}
+              style={group?.color ? { color: group.color } : undefined}
+            />
+          </span>
+        ) : (
+          <span className="inline-flex shrink-0 items-center">
+            <FolderSimple
+              size={16}
+              className="h-4 w-4 shrink-0 text-[color:var(--sidebar-foreground)]"
+              style={group?.color ? { color: group.color } : undefined}
+            />
+          </span>
+        )}
+        <span className={cn(
+          'flex min-w-0 flex-1 items-center gap-x-1.5 gap-y-0.5',
+          countdown && (unified ? 'flex-wrap' : '[@media(pointer:coarse)]:flex-wrap'),
+        )}>
+          <span className={cn(
+            unified && mobileDrawerRowTitleClassName,
+            'min-w-0 flex-auto truncate',
+            unified && 'whitespace-normal text-balance text-left [overflow-wrap:anywhere] leading-tight',
+            unified && !isExpanded && 'line-clamp-2',
+          )}>{label}</span>
+          <span className={cn(
+            'flex shrink-0 items-center gap-1.5 text-xs text-[var(--text-secondary)] transition-opacity',
+            countdown && unified && 'max-w-full flex-wrap gap-y-0.5',
+            !unified && '[@media(pointer:fine)]:group-hover/folder-row:opacity-0 [@media(pointer:fine)]:group-focus-within/folder-row:opacity-0',
+          )}>
+            {countdown ? (
+              <span
+                data-testid={group ? `space-countdown-${group.id}` : undefined}
+                className="inline-flex items-center rounded bg-muted/60 px-1.5 py-0.5 font-mono text-2xs tabular-nums text-[var(--text-secondary)]"
+              >
+                <span>{countdown.label}</span>
+              </span>
+            ) : null}
+            <span
+              data-testid={isInboxRow ? 'sidebar-inbox-count' : group ? `space-session-count-${group.id}` : undefined}
+              className={cn(
+                'font-mono tabular-nums',
+                unified
+                  ? 'text-[length:var(--font-size-ui)] leading-none text-[color:var(--shell-navigation-muted)]'
+                  : 'text-xs text-[var(--text-secondary)]',
+              )}
+            >
+              {folderSessionCount}
+            </span>
+            <CaretRight
+              size={unified ? 16 : 14}
+              className={cn(
+                'shrink-0 text-[color:var(--sidebar-muted)] transition-transform duration-150 ease-[var(--dropdown-ease)] motion-reduce:transition-none',
+                !unified && '[@media(pointer:fine)]:group-hover/folder-row:opacity-0 [@media(pointer:fine)]:group-focus-within/folder-row:opacity-0',
+                isExpanded && 'rotate-90'
+              )}
+            />
+          </span>
+        </span>
+      </DsButton>
+    );
+
     return (
       <DroppableFolderSection
         key={id}
         droppableId={droppableId}
         enabled={Boolean(onSessionDragEnd)}
       >
-        <div className="group/folder-row relative">
-          <DsButton
-            variant="ghost"
-            size="sm"
-            type="button"
-            aria-label={label}
-            aria-expanded={isExpanded}
-            onClick={() => handleFolderHeaderClick(id, group)}
-            className={
-              unified
-                ? mobileDrawerThreadRowClassName(
-                    active || isActiveSpaceHighlight,
-                    cn(
-                      'group gap-2.5',
-                      hasGroupMenu ? '[@media(pointer:coarse)]:pr-[4.5rem]' : '[@media(pointer:coarse)]:pr-11',
-                      isActiveSpaceHighlight && 'border border-border/35 bg-[var(--surface-elevated)]',
-                    ),
-                  )
-                : getSidebarStudyRowClassName({
-                    variant: 'section',
-                    selected: active || isActiveSpaceHighlight,
-                    className: cn(
-                      'appearance-none overflow-hidden whitespace-nowrap text-left text-sm [@media(pointer:coarse)]:text-base font-normal leading-none outline-none select-none [&_svg]:shrink-0 [&_svg]:text-inherit',
-                      hasGroupMenu ? '[@media(pointer:coarse)]:pr-[4.5rem]' : '[@media(pointer:coarse)]:pr-11',
-                      isActiveSpaceHighlight && 'border border-border/35 bg-[var(--surface-elevated)]',
-                    ),
-                  })
-            }
-          >
-            {isInboxRow ? (
-              <span className={unified ? 'flex w-[var(--md-row-icon,22px)] shrink-0 items-center justify-center text-[color:var(--shell-navigation-foreground)]' : 'inline-flex items-center'}>
-                <Tray
-                  size={15}
-                  className={unified ? undefined : 'h-4 w-4 shrink-0 text-[color:var(--sidebar-foreground)]'}
-                />
-              </span>
-            ) : unified ? (
-              <span className="flex w-[var(--md-row-icon,22px)] shrink-0 items-center justify-center text-[color:var(--shell-navigation-foreground)]">
-                <FolderSimple
-                  size={16}
-                  style={group?.color ? { color: group.color } : undefined}
-                />
-              </span>
-            ) : (
-              <span className="inline-flex shrink-0 items-center">
-                <FolderSimple
-                  size={16}
-                  className="h-4 w-4 shrink-0 text-[color:var(--sidebar-foreground)]"
-                  style={group?.color ? { color: group.color } : undefined}
-                />
-              </span>
-            )}
-            <span className={unified ? mobileDrawerRowTitleClassName : 'min-w-0 flex-1 truncate'}>{label}</span>
-            <span className="ml-auto flex shrink-0 items-center gap-1.5 text-xs text-[var(--text-secondary)] transition-opacity [@media(pointer:fine)]:group-hover/folder-row:opacity-0 [@media(pointer:fine)]:group-focus-within/folder-row:opacity-0">
-              {countdown ? (
-                <span
-                  data-testid={group ? `space-countdown-${group.id}` : undefined}
-                  className="inline-flex items-center rounded bg-muted/60 px-1.5 py-0.5 font-mono text-2xs tabular-nums text-[var(--text-secondary)]"
-                >
-                  <span>{countdown.label}</span>
-                </span>
-              ) : null}
-              <span
-                data-testid={isInboxRow ? 'sidebar-inbox-count' : group ? `space-session-count-${group.id}` : undefined}
-                className={cn(
-                  'font-mono tabular-nums',
-                  unified
-                    ? 'text-[length:var(--font-size-ui)] leading-none text-[color:var(--shell-navigation-muted)]'
-                    : 'text-xs text-[var(--text-secondary)]',
-                )}
-              >
-                {folderSessionCount}
-              </span>
-              <CaretRight
-                size={unified ? 16 : 14}
-                className={cn(
-                  'shrink-0 text-[color:var(--sidebar-muted)] transition-transform duration-150 ease-[var(--dropdown-ease)] motion-reduce:transition-none',
-                  isExpanded && 'rotate-90'
-                )}
-              />
-            </span>
-          </DsButton>
+        {/* 触屏操作占独立列，展开按钮的可点范围止于箭头一侧。 */}
+        <div className="group/folder-row relative grid grid-cols-[minmax(0,1fr)_auto] items-center">
+          {showContextMenu ? (
+            <AppMenu mode="context" className="flex w-full min-w-0">
+              <AppMenuTrigger asChild longPress>{folderToggle}</AppMenuTrigger>
+              {groupMenu}
+            </AppMenu>
+          ) : folderToggle}
           {/* 细指针下渐变悬浮动作簇，不永久预留 pr-20 截断标题 */}
           <div
             className={cn(
-              'absolute inset-y-0 right-0 flex items-center rounded-r-[10px] transition-opacity',
-              unified ? 'pr-0 -space-x-1.5' : 'gap-0.5 pr-1',
-              '[@media(pointer:fine)]:pointer-events-none [@media(pointer:fine)]:bg-gradient-to-l [@media(pointer:fine)]:from-[var(--shell-navigation-surface)] [@media(pointer:fine)]:via-[var(--shell-navigation-surface)]/92 [@media(pointer:fine)]:to-transparent [@media(pointer:fine)]:pl-5 [@media(pointer:fine)]:opacity-0',
-              '[@media(pointer:fine)]:group-hover/folder-row:pointer-events-auto [@media(pointer:fine)]:group-hover/folder-row:opacity-100',
-              '[@media(pointer:fine)]:group-focus-within/folder-row:pointer-events-auto [@media(pointer:fine)]:group-focus-within/folder-row:opacity-100',
+              'flex items-center rounded-r-[10px] transition-opacity',
+              !unified && [
+                'gap-0.5 pr-1 [@media(pointer:fine)]:absolute [@media(pointer:fine)]:inset-y-0 [@media(pointer:fine)]:right-0',
+                '[@media(pointer:fine)]:pointer-events-none [@media(pointer:fine)]:bg-gradient-to-l [@media(pointer:fine)]:from-[var(--shell-navigation-surface)] [@media(pointer:fine)]:via-[var(--shell-navigation-surface)]/92 [@media(pointer:fine)]:to-transparent [@media(pointer:fine)]:pl-5 [@media(pointer:fine)]:opacity-0',
+                '[@media(pointer:fine)]:group-hover/folder-row:pointer-events-auto [@media(pointer:fine)]:group-hover/folder-row:opacity-100',
+                '[@media(pointer:fine)]:group-focus-within/folder-row:pointer-events-auto [@media(pointer:fine)]:group-focus-within/folder-row:opacity-100',
+              ],
             )}
           >
             <DsButton
@@ -655,7 +710,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
             >
               <Plus size={unified ? 18 : 15} />
             </DsButton>
-            {hasGroupMenu && group && (
+            {!showContextMenu && groupMenu && (
               <AppMenu>
                 <AppMenuTrigger asChild>
                   <DsButton
@@ -666,32 +721,10 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
                     aria-label={t('page.groupActions')}
                     title={t('page.groupActions')}
                   >
-                    <DotsThree size={unified ? 20 : 16} className="text-muted-foreground/80" />
+                    <DotsThree size={16} className="text-muted-foreground/80" />
                   </DsButton>
                 </AppMenuTrigger>
-                <AppMenuContent align="end" width={200}>
-                  <AppMenuGroup>
-                    <AppMenuItem
-                      icon={<PencilSimple size={16} />}
-                      onClick={() => onRenameGroup(group)}
-                    >
-                      {t('page.renameGroup')}
-                    </AppMenuItem>
-                    <AppMenuItem
-                      icon={<Gear size={16} />}
-                      onClick={() => onEditGroup(group)}
-                    >
-                      {t('page.editGroup')}
-                    </AppMenuItem>
-                    <AppMenuSeparator />
-                    <AppMenuItem
-                      icon={<Archive size={16} />}
-                      onClick={() => requestArchiveConfirm(group.id)}
-                    >
-                      {t('page.archiveGroup')}
-                    </AppMenuItem>
-                  </AppMenuGroup>
-                </AppMenuContent>
+                {groupMenu}
               </AppMenu>
             )}
           </div>

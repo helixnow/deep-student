@@ -69,6 +69,23 @@ export interface UseLongPressResult {
 const DEFAULT_DELAY = 450;
 const DEFAULT_MOVE_TOLERANCE = 10;
 
+/**
+ * Opening a menu or expanding an inline action bar can move a different
+ * button under the finger. Cancel the compatibility click at its source.
+ * A new touch (including one after a pen hold) must work normally.
+ */
+export function suppressTouchRelease(target: Element) {
+  const controller = new AbortController();
+  const options = { capture: true, signal: controller.signal };
+  const clear = () => controller.abort();
+  target.addEventListener('touchstart', clear, options);
+  target.addEventListener('touchcancel', clear, options);
+  target.addEventListener('touchend', (event) => {
+    if (event.cancelable) event.preventDefault();
+    clear();
+  }, { ...options, passive: false });
+}
+
 function supportsPointerEvents(): boolean {
   return typeof window !== 'undefined' && typeof window.PointerEvent !== 'undefined';
 }

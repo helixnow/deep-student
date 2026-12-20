@@ -180,7 +180,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
     : flipped
       ? normalizeReviewBackPunctuation(displayCard.back || displayCard.text || '')
       : displayCard.front || displayCard.text || '';
-  const renderCard = React.useMemo(() => toRenderableReviewCard(displayCard), [displayCard]);
+  const renderCard = React.useMemo(() => toRenderableReviewCard(displayCard, template), [displayCard, template]);
   const accessibleFrontSummary = React.useMemo(
     () => stripHtmlTagsForAccessibleSummary(
       isCloze
@@ -211,6 +211,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
   // Only the review viewport needs the answer first. The source template and
   // export keep their original order, and the question remains available below.
   const reviewTemplate = React.useMemo(() => {
+    if (displayCard.templateId && !renderCard.template_id) return null;
     if (template?.id !== 'design-footnote') return template;
     return {
       ...template,
@@ -223,7 +224,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
           .fn-page.open .fn-sep { display: none; }
         }`,
     };
-  }, [template]);
+  }, [template, displayCard.templateId, renderCard.template_id]);
 
   // 卡面内容是否可滚动：不可滚动时四方向手势全交给指针（touch-action:none）；
   // 可滚动时纵向让位给内容滚动（pan-y），上/下滑评分退化为鼠标/触控板专属，按钮兜底。
@@ -260,7 +261,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
     observer.observe(scrollElement);
     return () => observer.disconnect();
   }, [scrollElement]);
-  const templateMode = Boolean(template);
+  const templateMode = Boolean(reviewTemplate);
 
   // 交互式卡面（含提示折叠 / 音频 / 链接 / 脚本）的 iframe 会吃掉指针事件，
   // 文档自身滚不动时由卡面辅助脚本把滚轮转发出来：落到统一 viewport 上。

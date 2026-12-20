@@ -22,6 +22,8 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { FileText, FolderSimple, TreeStructure } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import { useTouchFriendlyDndSensors, SHELL_SAFE_AUTO_SCROLL } from '@/hooks/useTouchFriendlyDndSensors';
 import { cn } from '@/utils/cn';
 import { calculateDropPosition, isInvalidFolderDrop } from './dropPosition';
@@ -139,6 +141,7 @@ export function NotesWorkspaceTree({
 }: NotesWorkspaceTreeProps) {
   const { t } = useTranslation('workbench');
   const sensors = useTouchFriendlyDndSensors();
+  const touchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const treeRef = useRef<HTMLDivElement | null>(null);
   const dropIndicatorRef = useRef<HTMLDivElement | null>(null);
   const autoExpandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -198,7 +201,7 @@ export function NotesWorkspaceTree({
     count: shouldVirtualizeTree ? rows.length : 0,
     getScrollElement: () => treeRef.current,
     getItemKey: (index) => rows[index]?.id ?? index,
-    estimateSize: () => ROW_HEIGHT_PX,
+    estimateSize: () => touchPrimary ? 44 : ROW_HEIGHT_PX,
     overscan: 8,
     scrollMargin: treeScrollMargin,
   });
@@ -979,6 +982,7 @@ export function NotesWorkspaceTree({
                       dropInside={dropInside}
                       dropPosition={isOver ? dropPosition : null}
                       dropInvalid={isOver && dropInvalid}
+                      touchPrimary={touchPrimary}
                       disableDrag={disableDrag}
                       dragMember={activeDragId !== null && draggedIdSet.has(row.id)}
                       focusable={focusTargetId === row.id}
@@ -1018,6 +1022,7 @@ export function NotesWorkspaceTree({
                   dropInside={dropInside}
                   dropPosition={isOver ? dropPosition : null}
                   dropInvalid={isOver && dropInvalid}
+                  touchPrimary={touchPrimary}
                   disableDrag={disableDrag}
                   dragMember={activeDragId !== null && draggedIdSet.has(row.id)}
                   focusable={focusTargetId === row.id}

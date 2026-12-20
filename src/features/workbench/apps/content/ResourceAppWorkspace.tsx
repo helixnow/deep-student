@@ -1,4 +1,6 @@
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isMobilePlatform } from '@/utils/platform';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -266,6 +268,7 @@ const ResourceInlineEditText: React.FC<ResourceInlineEditTextProps> = React.memo
   return (
     <Input
       ref={inputRef}
+      data-wb-drawer-escape
       type="text"
       value={editValue}
       onChange={(event) => setEditValue(event.target.value)}
@@ -762,6 +765,7 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
   const firstUse = !loading && !listError && !createError && items.length === 0;
   const noMatches = items.length > 0 && visibleItems.length === 0;
   const compact = sizeClass === 'compact';
+  const touchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   // 未打开资源时主区空态提示「从左侧选择」，列表必须可见
   const sidebarCollapsed = !compact
     && selectedItem !== null
@@ -1125,11 +1129,13 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
             <input
               ref={searchInputRef}
               type="search"
+              data-wb-drawer-escape={query ? true : undefined}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === 'Escape' && query) {
                   event.preventDefault();
+                  event.stopPropagation();
                   setQuery('');
                 }
               }}
@@ -1234,7 +1240,7 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
                 open={isContextOpen}
                 onOpenChange={(open) => handleRowContextOpenChange(item.id, open)}
               >
-                <AppMenuTrigger asChild>
+                <AppMenuTrigger asChild longPress={!isEditing}>
                   <div
                     role="option"
                     aria-selected={isSelectedRow}
@@ -1274,6 +1280,8 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
                         variant="nav"
                         size="md"
                         className="wb-resource-workspace-row-main"
+                        data-long-press-target
+                        aria-haspopup="menu"
                         onClick={() => selectResource(item.id)}
                         onDoubleClick={(event) => {
                           event.stopPropagation();
@@ -1288,7 +1296,7 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
                       </DsButton>
                     )}
 
-                    {!isEditing && (
+                    {!isEditing && !touchPrimary && (
                       <div className="wb-resource-workspace-row-actions" data-wb-drawer-stay>
                         <AppMenu
                           open={isDropdownOpen}

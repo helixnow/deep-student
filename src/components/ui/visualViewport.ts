@@ -9,6 +9,8 @@
  * 行为与直接读 window.inner* 等价。
  */
 
+import { addTypedEventListener } from '@/events/registry';
+
 export interface ViewportSize {
   width: number;
   height: number;
@@ -43,4 +45,15 @@ export function addVisualViewportChangeListener(handler: () => void): () => void
     vv.removeEventListener('resize', handler);
     vv.removeEventListener('scroll', handler);
   };
+}
+
+// The mobile entry mounts its fixed warning outside React. Its measured height
+// already includes the native top inset, even when rotation switches to the wide shell.
+export function getStorageWarningHeight(): number {
+  if (typeof document === 'undefined') return 0;
+  return parseFloat(document.documentElement.style.getPropertyValue('--mobile-storage-warning-height')) || 0;
+}
+
+export function subscribeStorageWarningHeight(listener: () => void) {
+  return addTypedEventListener('deepstudent:storage-warning-resize', listener);
 }

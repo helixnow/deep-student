@@ -486,12 +486,9 @@ describe('BackupTab legacy incremental restore rejection', () => {
     expect(restoreButtons.length).toBeGreaterThanOrEqual(2);
 
     // sampleBackups[1] is incremental
+    expect(restoreButtons[1]).toBeDisabled();
+    expect(restoreButtons[1]).toHaveAttribute('title', 'data:governance.restore_incremental_not_supported');
     fireEvent.click(restoreButtons[1]!);
-
-    expect(mockShowGlobalNotification).toHaveBeenCalledWith(
-      'warning',
-      'data:governance.restore_incremental_not_supported',
-    );
     expect(onRestoreBackup).not.toHaveBeenCalled();
     expect(
       screen.queryByText(/data:governance\.confirm_restore/i),

@@ -171,6 +171,14 @@
   }
 }
 
+/* On short phones give the selection actions room without shrinking the video
+   behind its own controls. The selection toggle stays beside the search field. */
+@media (width < 640px) and (height < 640px) {
+  [data-media-study]:has([data-transcript-select-toggle][aria-pressed="true"]) [data-media-study-toolbar] {
+    display: none;
+  }
+}
+
 /* On short screens the empty transcript and player scroll as one surface. */
 @media (height <= 480px) {
   [data-media-study-companion="bottom"][data-empty-transcript],

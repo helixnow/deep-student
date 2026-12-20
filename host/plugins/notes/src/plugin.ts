@@ -663,10 +663,19 @@ export function createNotesPlugin(options: NotesPluginOptions = {}): HostPlugin 
 
     // ---------------- Markdown import ----------------
     ctx.commands.register<Commands['notes_import_markdown']['args'], Commands['notes_import_markdown']['result']>(
-      'notes_import_markdown', ({ request }) => importMarkdown(vfs(), request));
+      'notes_import_markdown', async ({ request }) => {
+        await notesLocalRuntime().preparePickedFile?.(request.filePath.trim());
+        return importMarkdown(vfs(), request);
+      });
 
     ctx.commands.register<Commands['notes_import_markdown_batch']['args'], Commands['notes_import_markdown_batch']['result']>(
-      'notes_import_markdown_batch', ({ request }) => importMarkdownBatch(vfs(), request));
+      'notes_import_markdown_batch', async ({ request }) => {
+        const runtime = notesLocalRuntime();
+        if (runtime.preparePickedFile) {
+          for (const item of request.items) await runtime.preparePickedFile(item.filePath.trim());
+        }
+        return importMarkdownBatch(vfs(), request);
+      });
 
     // ---------------- RAG helpers ----------------
     ctx.commands.register<Commands['rag_rebuild_fts_index']['args'], Commands['rag_rebuild_fts_index']['result']>(

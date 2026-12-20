@@ -39,7 +39,7 @@ import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
 import { getCachedModels } from '../hooks/useAvailableModels';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
-import { useLongPress } from '@/hooks/mobile';
+import { suppressTouchRelease, useLongPress } from '@/hooks/mobile/useLongPress';
 // 🔧 编辑/重试调试日志
 import { logChatV2 } from '../debug/chatV2Logger';
 // 🆕 开发者选项：显示请求体 + 过滤配置
@@ -74,6 +74,9 @@ import { isInboundUserMessage } from '../superSession/inboundOrigin';
 // ============================================================================
 
 const EMPTY_ACTIVE_SKILL_IDS: string[] = [];
+
+const isMessageControl = (target: EventTarget) => target instanceof Element &&
+  target.closest('button, a, input, textarea, select, summary, [role="button"], [role="menuitem"], [contenteditable="true"]');
 
 /**
  * 检查消息是否有共享上下文来源（多变体使用）
@@ -312,10 +315,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const messageRootRef = useRef<HTMLDivElement>(null);
   const searchHighlightVisible = useMessageSearchVisibility(messageRootRef, Boolean(searchQuery));
 
-  // P0-2: 移动端长按消息（~450ms）呼出消息下方的内联操作条（非 Sheet / 非 Portal）。
-  // 多变体消息有独立的卡片工具栏，不参与。
+  // 长按仅作用于可操作的单条消息。多变体有独立的卡片工具栏。
   const [touchBarOpen, setTouchBarOpen] = useState(false);
-  const longPressEnabled = isSmallScreen && !isMultiVariant;
+  const [isInlineEditing, setIsInlineEditing] = useState(false);
+  const longPressEnabled = isSmallScreen && showActions && !isMultiVariant && !isInlineEditing;
   const handleMessageLongPress = useCallback(() => {
     // ★ P0 修复：长按已经拉起文字选区时让位系统选择（否则 SelectionToolbar
     // 的复制片段/AI解释/翻译在触屏永远不可达），仅"空长按"呼出消息操作条
@@ -326,9 +329,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     // 长按误起的折叠选区一并清掉，避免操作条与系统选区手柄叠加
     selection?.removeAllRanges();
     textSelection.clear();
+    if (messageRootRef.current) suppressTouchRelease(messageRootRef.current);
     setTouchBarOpen(true);
   }, [textSelection]);
-  const longPress = useLongPress({
+  const { bind: pressHandlers, cancel: cancelLongPress } = useLongPress({
     onLongPress: handleMessageLongPress,
     disabled: !longPressEnabled,
     // ★ P0 修复：延时 450→600ms 让系统文本选择（~500ms）先行；
@@ -340,16 +344,21 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const longPressBind = useMemo(() => {
     if (!longPressEnabled) return {};
     return {
-      ...longPress.bind,
+      ...pressHandlers,
       onPointerDown: (e: React.PointerEvent) => {
-        const target = e.target as Element | null;
-        if (target?.closest('button, a, input, textarea, select, [role="button"], [contenteditable="true"]')) {
-          return;
-        }
-        longPress.bind.onPointerDown(e);
+        if (e.pointerType === 'mouse' || e.isPrimary === false || isMessageControl(e.target)) return cancelLongPress();
+        pressHandlers.onPointerDown(e);
+      },
+      onTouchStart: (e: React.TouchEvent) => {
+        if (e.touches.length !== 1 || isMessageControl(e.target)) return cancelLongPress();
+        pressHandlers.onTouchStart(e);
+      },
+      onClickCapture: (e: React.MouseEvent) => {
+        // 原生选字可能吞掉松手 click，不能随之吞掉下一次按钮点击。
+        if (e.detail > 0 && !isMessageControl(e.target)) pressHandlers.onClickCapture(e);
       },
     };
-  }, [longPressEnabled, longPress.bind]);
+  }, [longPressEnabled, pressHandlers, cancelLongPress]);
   const closeTouchBar = useCallback(() => setTouchBarOpen(false), []);
 
   // 🆕 翻译 Popover 状态（P0-3：内联卡片挂在消息 DOM 流内，不再需要选区 rect）
@@ -846,15 +855,14 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
 
   // 编辑状态
   const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
-  const [isInlineEditing, setIsInlineEditing] = useState(false);
   const [editText, setEditText] = useState('');
 
-  // P0-2: 进入内联编辑时收起长按操作条（操作条在编辑态不渲染，同时复位 select-none）
   useEffect(() => {
-    if (isInlineEditing) {
+    if (!longPressEnabled) {
+      cancelLongPress();
       setTouchBarOpen(false);
     }
-  }, [isInlineEditing]);
+  }, [longPressEnabled, cancelLongPress]);
   
   // 🔧 上下文引用预览回调
   // 发射事件让上层组件（ChatContainer/ChatV2Page）处理跳转到 Learning Hub
@@ -2097,6 +2105,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                         reading={reading}
                         onBranchSession={isReadOnlySession ? undefined : handleBranch}
                         compactMobile
+                        primaryInTouchBar={touchBarOpen}
                         tokenUsage={!isUser ? (hasMultipleVariants ? aggregatedUsage : singleVariantUsage) : undefined}
                       />
                     )}
@@ -2173,7 +2182,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
           )}
 
           {/* P0-2: 长按呼出的内联操作条（DOM 流内展开，非 Sheet/Portal） */}
-          {longPressEnabled && !isInlineEditing && (
+          {longPressEnabled && (
             <MessageTouchActionBar
               open={touchBarOpen}
               isUser={isUser}

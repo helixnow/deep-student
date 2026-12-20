@@ -35,7 +35,7 @@ describe('EnhancedPdfViewer mounts the shared selection toolbar', () => {
   it('positions the toolbar against the viewer root and gates it on the text layer', () => {
     const mount = viewerSource.slice(viewerSource.indexOf('<PdfSelectionActions'));
     expect(mount).toContain('containerRef={containerRef}');
-    expect(mount).toContain('enabled={resolvedEnableTextSelection}');
+    expect(mount).toContain('enabled={resolvedEnableTextSelection && !highlightToolActive}');
     expect(mount).toContain('isMobileLike={isMobileLike}');
   });
 

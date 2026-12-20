@@ -1,7 +1,8 @@
 import type { AnkiCard, CustomAnkiTemplate } from '@/types';
 import { extractClozeIndices, focusClozeForIndex, hasValidCloze } from './cloze';
 
-export type ReviewEditTemplate = Pick<CustomAnkiTemplate, 'fields' | 'note_type'>;
+export type ReviewEditTemplate = Pick<CustomAnkiTemplate, 'fields' | 'note_type'>
+  & Partial<Pick<CustomAnkiTemplate, 'front_template' | 'back_template'>>;
 
 export interface EditableReviewCard {
   ankiCardId?: string;
@@ -102,21 +103,46 @@ function definedExtraFieldValue(
   return Object.entries(extraFields).find(([key]) => normalizeFieldName(key) === normalized)?.[1];
 }
 
+// APKG stores Front/Back in the core columns on import. The field list
+// still records whether those columns were part of the original note.
+function hasImportedSides(fields?: Record<string, string>): boolean {
+  if (!fields?._anki_fields) return false;
+  try {
+    const names: unknown = JSON.parse(fields._anki_fields);
+    return Array.isArray(names) && names.includes('Front') && names.includes('Back');
+  } catch {
+    return false;
+  }
+}
+
 export function isClozeReviewCard(
   card: EditableReviewCard,
   template?: ReviewEditTemplate | null,
 ): boolean {
   const noteType = template?.note_type?.trim().toLowerCase();
-  if (noteType) return noteType === 'cloze';
+  if (noteType && noteType !== 'cloze') return false;
   const extraText = extraFieldValue(card.extraFields, 'Text');
-  return hasValidCloze(extraText) || hasValidCloze(card.text) || hasValidCloze(card.front);
+  if (hasValidCloze(extraText) || hasValidCloze(card.text) || hasValidCloze(card.front)) return true;
+  // Early versions allowed saving ordinary questions with a cloze template.
+  return noteType === 'cloze' && card.extraFields?._source_origin !== 'manual'
+    && !hasImportedSides(card.extraFields);
 }
 
 function resolvePrimaryFields(
   card: EditableReviewCard,
   template?: ReviewEditTemplate | null,
 ): { front: string; back: string; cloze: boolean; importedBasic?: boolean } {
-  const templateFields = uniqueFieldNames(template?.fields ?? []);
+  let templateFields = uniqueFieldNames(template?.fields ?? []);
+  if (templateFields.length > 2 && template?.front_template && template.back_template) {
+    // Our packages append generic mirrors. A model installed on first import
+    // contains these fields too, even when it only displays Question/Step1.
+    const markup = template.front_template + template.back_template;
+    templateFields = templateFields.filter((name) => {
+      if (name === 'Front') return /(?:\{\{[ #^/]*|:)\s*Front\s*\}\}/i.test(markup);
+      if (name === 'Back') return /(?:\{\{[ #^/]*|:)\s*Back\s*\}\}/i.test(markup);
+      return true;
+    });
+  }
   const extraFields = uniqueFieldNames(Object.keys(card.extraFields ?? {}));
   // A loaded template is authoritative. Legacy edits may have injected Front/Back into
   // extraFields even when the template actually renders Question/explanation.
@@ -132,16 +158,11 @@ function resolvePrimaryFields(
 
   // APKG 导入时 Front/Back 已按卡片方向写入核心列，附加的 Source、Author 等
   // 是独立字段。拿它们作答案会在未改动就保存时也覆盖原答案。
-  const imported = card.extraFields?._anki_fields;
-  if (!card.templateId && !templateFields.length && imported) {
-    try {
-      const names: unknown = JSON.parse(imported);
-      if (Array.isArray(names) && names.includes('Front') && names.includes('Back')) {
-        return { front: 'Front', back: 'Back', cloze: false, importedBasic: true };
-      }
-    } catch {
-      // 旧卡字段表不可用时仍按已有字段解析。
-    }
+  if (!card.templateId && !templateFields.length && hasImportedSides(card.extraFields)) {
+    return { front: 'Front', back: 'Back', cloze: false, importedBasic: true };
+  }
+  if (template?.note_type?.toLowerCase() === 'cloze') {
+    return { front: 'Front', back: 'Back', cloze: false };
   }
 
   const front = findFieldByAlias(fields, FRONT_FIELD_ALIASES)
@@ -262,18 +283,54 @@ export function normalizeReviewBackPunctuation(text: string): string {
   return text.replace(/[。.][ \t]*(?=；)/g, '');
 }
 
-export function toRenderableReviewCard(card: EditableReviewCard): AnkiCard {
+// Manual cards only have two text inputs. Do not offer a model that requires
+// multiple choices or other fields the student cannot fill in this editor.
+export function acceptsManualCard(template: CustomAnkiTemplate, mode: 'basic' | 'cloze' | 'occlusion'): boolean {
+  if (mode === 'occlusion' || template.is_active === false || !template.fields?.length) return false;
+  const cloze = template.note_type?.toLowerCase() === 'cloze';
+  if (cloze !== (mode === 'cloze')) return false;
+  if (cloze) return template.fields.includes('Text');
+  const primary = resolvePrimaryFields({ front: '', back: '' }, template);
+  return template.fields.includes(primary.front) && template.fields.includes(primary.back)
+    && primary.front !== primary.back
+    && !Object.entries(template.field_extraction_rules ?? {}).some(([name, rule]) =>
+      rule.is_required && name !== primary.front && name !== primary.back);
+}
+
+// Earlier manual notes (and packages exported from them) only stored Front/Back.
+// A blank named field must not hide their text, but a populated field wins.
+export function restoreLibraryTemplateFields<T extends AnkiCard>(
+  card: T,
+  template?: ReviewEditTemplate | null,
+): T {
+  if (!template?.fields?.length) return card;
+  const fields = { ...card.fields, ...card.extra_fields };
+  const editable = { ...card, extraFields: fields, templateId: card.template_id };
+  if (template.note_type?.toLowerCase() === 'cloze') {
+    return isClozeReviewCard(editable, template) ? card : { ...card, template_id: null };
+  }
+  if (fields._anki_reversed === '1') return card;
+  const hasSides = fields._source_origin === 'manual' || hasImportedSides(fields);
+  const primary = resolvePrimaryFields(editable, template);
+  if (primary.front === primary.back) return card;
+  for (const side of ['front', 'back'] as const) {
+    const field = primary[side];
+    if (!template.fields.includes(field) || extraFieldValue(fields, field) || !card[side]?.trim()) continue;
+    if (!hasSides && fields[side === 'front' ? 'Front' : 'Back'] !== card[side]) continue;
+    assignExtraField(fields, field, card[side]);
+  }
+  return { ...card, fields, extra_fields: fields };
+}
+
+export function toRenderableReviewCard(card: EditableReviewCard, template?: ReviewEditTemplate | null): AnkiCard {
   const extraFields = { ...(card.extraFields ?? {}) };
-  setFallbackField(extraFields, 'Front', card.front);
   const back = normalizeReviewBackPunctuation(card.back);
   for (const [field, value] of Object.entries(extraFields)) {
     if (BACK_FIELD_ALIASES.includes(normalizeFieldName(field))) {
       extraFields[field] = normalizeReviewBackPunctuation(value);
     }
   }
-  setFallbackField(extraFields, 'Back', back);
-  setFallbackField(extraFields, 'Text', card.text);
-  return {
+  const rendered = restoreLibraryTemplateFields({
     id: card.ankiCardId,
     front: card.front,
     back,
@@ -285,5 +342,9 @@ export function toRenderableReviewCard(card: EditableReviewCard): AnkiCard {
     template_id: card.templateId ?? null,
     is_error_card: card.isErrorCard ?? false,
     error_content: card.errorContent ?? null,
-  };
+  }, template);
+  setFallbackField(rendered.extra_fields, 'Front', card.front);
+  setFallbackField(rendered.extra_fields, 'Back', back);
+  setFallbackField(rendered.extra_fields, 'Text', card.text);
+  return { ...rendered, fields: { ...rendered.extra_fields } };
 }

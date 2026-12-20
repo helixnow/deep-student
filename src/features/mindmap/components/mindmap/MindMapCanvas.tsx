@@ -166,6 +166,8 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     );
     const isCanvasActive = useMindMapIsActive();
 
+    // Touch fits need the full canvas width. Editing already zooms in on the active node.
+    const fitMinZoom = isCoarsePointer ? REACTFLOW_CONFIG.minZoom : READABLE_FIT_MIN_ZOOM;
     const fitVisibleNodes = useCallback(
       (duration: number, padding = 0.2): boolean => {
         const rect = canvasContainerRef.current?.getBoundingClientRect();
@@ -179,14 +181,14 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           return false;
         }
         autoFitViewportRef.current = null;
-        void Promise.resolve(fitView({ padding, duration, minZoom: READABLE_FIT_MIN_ZOOM, maxZoom: 1 })).then((fitted) => {
+        void Promise.resolve(fitView({ padding, duration, minZoom: fitMinZoom, maxZoom: 1 })).then((fitted) => {
           if (fitted) {
             autoFitViewportRef.current = normalizeMindMapViewport(reactFlowInstance.getViewport());
           }
         });
         return true;
       },
-      [fitView, isCanvasReady, reactFlowInstance],
+      [fitView, fitMinZoom, isCanvasReady, reactFlowInstance],
     );
 
     React.useImperativeHandle(

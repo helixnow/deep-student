@@ -73,17 +73,21 @@
   }
 }
 
+.note-print-frame {
+  max-width: 210mm;
+  margin: 0 auto;
+  overflow: clip;
+  border-radius: 6px;
+  box-shadow: 0 2px 12px hsl(var(--shadow-base) / 10%);
+}
+
 .note-print-paper {
   position: relative;
-  width: min(100%, 794px);
-  min-height: 520px;
-  margin: 0 auto;
+  min-height: 297mm;
+  transform-origin: top left;
   background-color: #fff;
   color: #111;
   color-scheme: light;
-  border: 1px solid hsl(var(--border) / 70%);
-  border-radius: 6px;
-  box-shadow: 0 2px 12px hsl(var(--shadow-base) / 10%);
   box-sizing: border-box;
   overflow-wrap: break-word;
 }

@@ -43,6 +43,7 @@
     "replace_tag": "改写",
     "error_tag": "错误",
     "replace_prompt": "改正下列句子中的问题：\n{{text}}",
+    "context_prompt": "请结合原句，指出并改正「{{focus}}」的问题。\n{{sentence}}",
     "error_prompt": "指出并改正下列内容中的错误：\n{{text}}",
     "error_answer": "{{type}}：{{explanation}}",
     "saved": "已把 {{count}} 个错误点写入「作文错题」，可在题库里练习和复习",

@@ -155,6 +155,8 @@ describe('tauri/sessionEvents + errors + requestHelpers', () => {
     expect(typeof normalized).toBe('string');
     expect(normalized.length).toBeGreaterThan(0);
     expect(normalizeStreamTerminalError(undefined)).toMatch(/Load failed|加载失败/i);
+    expect(normalizeStreamTerminalError('The reply stopped updating for 92 seconds.', 'TIMEOUT'))
+      .toMatch(/模型回复超时|model timed out/i);
     expect(
       normalizeStreamTerminalError('LLM error: 没有可用的文本或多模态生成模型'),
     ).not.toContain('LLM error:');

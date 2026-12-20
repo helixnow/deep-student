@@ -453,7 +453,7 @@ if (import.meta.env.MODE === 'app' && shouldMountApp({ mode: import.meta.env.MOD
     .then(([, , app]) => {
       if (isNativeAndroid()) app.mountIncomingShares();
       void persistentStorageResult.then((granted) => {
-        if (granted === false) mountPersistentStorageWarningBanner();
+        if (granted === false) mountPersistentStorageWarningBanner({ nativeAndroid: isNativeAndroid() });
       });
       document.body.dataset.ready = 'true';
     })

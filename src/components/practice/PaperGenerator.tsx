@@ -293,7 +293,7 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
                 {exporting
                   ? <CircleNotch size={16} className="mr-1 animate-spin motion-reduce:animate-none" />
                   : <Download size={16} className="mr-1" />}
-                {t('paper.export')}
+                {exporting ? t('batch.exporting') : t('paper.export')}
               </DsButton>
             )}
           </div>
@@ -419,7 +419,7 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
                 >
                   <div className="flex min-w-0 items-baseline gap-1.5">
                     <span
-                      className="truncate text-sm text-foreground"
+                      className="min-w-0 break-words text-sm text-foreground"
                       title={t(`questionType.${key}`)}
                     >
                       {t(`questionType.${key}`)}
@@ -441,7 +441,7 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
                       handleTypeChange(key, Math.max(0, Math.floor(Number(e.target.value) || 0)))
                     }
                     aria-label={t(`questionType.${key}`)}
-                    className="h-8 w-20 text-right font-mono text-base sm:text-sm tabular-nums"
+                    className="h-8 min-w-0 max-w-20 shrink-0 text-right font-mono text-base sm:text-sm tabular-nums"
                   />
                 </div>
               );

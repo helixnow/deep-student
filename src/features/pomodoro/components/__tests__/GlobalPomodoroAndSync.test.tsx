@@ -22,6 +22,7 @@ vi.mock('@/hooks/useMediaQuery', () => ({
 
 vi.mock('@/hooks/useKeyboardHeight', () => ({
   useKeyboardInset: () => 0,
+  useIsKeyboardShown: () => false,
 }));
 
 vi.mock('@/hooks/useComposerDockHeight', () => ({

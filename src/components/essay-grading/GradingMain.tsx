@@ -129,7 +129,7 @@ interface GradingMainProps {
   isGeneratingCards?: boolean;
   onSaveMistakes?: (options?: { includeSuggestions?: boolean }) => void;
   isSavingMistakes?: boolean;
-  mistakesFeedback?: { tone: 'success' | 'info'; message: string } | null;
+  mistakesFeedback?: { tone: 'success' | 'info'; message: string; onOpen?: () => void } | null;
   onDismissMistakesFeedback?: () => void;
 
   // Round Props

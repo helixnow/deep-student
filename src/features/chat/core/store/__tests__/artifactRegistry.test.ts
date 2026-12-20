@@ -135,6 +135,23 @@ describe('deriveArtifactFromBlock', () => {
     expect(entry!.title).toBe('错题整理');
   });
 
+  it.each([
+    ['mindmap_create', { mindmap: { id: 'mm_1', title: 'Map' } }, 'mindmap', 'mm_1'],
+    ['builtin-translation_save', { translation_id: 'tr_1' }, 'translation', 'tr_1'],
+    ['essay_grade_wait', { session_id: 'es_1', status: 'completed' }, 'essay', 'es_1'],
+    ['qbank_batch_import', { session_id: 'exam_1', status: 'committed', name: 'Test' }, 'exam', 'exam_1'],
+  ] as const)('opens the persisted resource for %s', (toolName, result, kind, targetId) => {
+    const block = makeBlock({ toolName, toolOutput: { result } });
+    expect(deriveArtifactFromBlock(block, makeState([block], []))).toMatchObject({ kind, targetId });
+  });
+
+  it('does not expose a draft or a pending job as a completed document', () => {
+    const block = makeBlock({ toolName: 'qbank_batch_import', toolOutput: { session_id: 'exam_1', committed: false } });
+    expect(deriveArtifactFromBlock(block, makeState([block], []))).toBeNull();
+    const job = makeBlock({ toolName: 'essay_grade_wait', toolOutput: { session_id: 'es_1', status: 'running' } });
+    expect(deriveArtifactFromBlock(job, makeState([job], []))).toBeNull();
+  });
+
   it('docx_create 工具块 → file 产物', () => {
     const block = makeBlock({
       toolName: 'builtin-docx_create',

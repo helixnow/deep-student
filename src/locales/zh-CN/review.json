@@ -249,7 +249,7 @@
     "sortByErrors": "错误次数",
     "sortByRecent": "最近错误",
     "errorCause": {
-      "neverCorrect": "从未答对",
+      "neverCorrect": "练习未答对",
       "repeatedErrors": "反复出错",
       "highErrorRate": "高错误率",
       "stale": "久未复习"
@@ -436,6 +436,7 @@
       "suggestedAgain": "答错了，建议选择「重来」",
       "askAiPrompt": "我在今日冲刺中遇到这张难卡没完全掌握，请帮我讲透：先说明核心考点与底层逻辑，再指出最容易踩坑的地方和好记的规律，最后出 1 道同类型小题检验我。\n\n{{card}}",
       "viewingAiReturn": "正在向 AI 提问 · 回到冲刺",
+      "sourceUnavailable": "没能定位到原题或资料，已保留本次冲刺。",
       "viewingSourceReturn": "正在查看来源 · 回到冲刺",
       "restoreFullscreen": "恢复全屏",
       "resumedBadge": "已续接进度",

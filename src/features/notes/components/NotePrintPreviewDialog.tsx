@@ -197,9 +197,15 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
       return;
     }
 
-    const contentRect = contentEl.getBoundingClientRect();
-    const contentWidthPx = contentRect.width || contentEl.clientWidth || undefined;
-    const totalHeightPx = contentEl.scrollHeight || contentRect.height || 0;
+    // 先按固定 A4 尺寸排版，再缩放整张纸。分页始终使用未缩放的 CSS 像素。
+    const frame = paperEl.parentElement;
+    const scale = frame?.clientWidth && paperEl.offsetWidth
+      ? Math.min(1, frame.clientWidth / paperEl.offsetWidth)
+      : 1;
+    paperEl.style.transform = `scale(${scale})`;
+    if (frame) frame.style.height = `${Math.ceil(paperEl.offsetHeight * scale)}px`;
+    const contentWidthPx = contentEl.clientWidth || undefined;
+    const totalHeightPx = contentEl.scrollHeight;
     const pageHeightPx = getA4PrintableHeightPx(marginConfig.marginMm, contentWidthPx);
 
     const hrNodes = Array.from(contentEl.querySelectorAll<HTMLHRElement>('hr'));
@@ -215,12 +221,12 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
     let sectionHeightsPx: number[] | undefined;
     const segmentRanges: Array<{ start: number; end: number }> = [];
     if (hrAsPageBreak && hrNodes.length > 0 && totalHeightPx > 0) {
-      const containerTop = contentRect.top;
+      const containerTop = contentEl.getBoundingClientRect().top;
       const hrBounds = hrNodes
         .map((hr) => {
           const rect = hr.getBoundingClientRect();
-          const top = Math.max(0, rect.top - containerTop);
-          const bottom = Math.max(top, rect.bottom - containerTop);
+          const top = Math.max(0, (rect.top - containerTop) / scale);
+          const bottom = Math.max(top, (rect.bottom - containerTop) / scale);
           return { top, bottom };
         })
         .filter((b) => Number.isFinite(b.top) && Number.isFinite(b.bottom))
@@ -274,7 +280,10 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
         recalculateLayout();
       });
       ro.observe(contentEl);
-      if (paperRef.current) ro.observe(paperRef.current);
+      if (paperRef.current) {
+        ro.observe(paperRef.current);
+        if (paperRef.current.parentElement) ro.observe(paperRef.current.parentElement);
+      }
     }
 
     return () => {
@@ -325,8 +334,6 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
     i18n.language,
   ]);
 
-  const paperPaddingPercent = `${((marginConfig.marginMm / A4_WIDTH_MM) * 100).toFixed(2)}%`;
-
   return (
     <DsDialog
       open={open}
@@ -375,45 +382,48 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
               {t('notes:printPreview.empty')}
             </div>
           ) : (
-            <div
-              ref={paperRef}
-              className="note-print-paper"
-              data-testid="note-print-paper"
-              data-hr-page-break={hrAsPageBreak ? 'true' : 'false'}
-              style={{
-                padding: paperPaddingPercent,
-                fontSize: `${fontConfig.fontSizePt}pt`,
-                lineHeight: fontConfig.lineHeight,
-              }}
-            >
-              {pageGuides.map((guide) => (
-                <div
-                  key={`${guide.page}:${guide.offsetPx}`}
-                  className="note-print-page-guide"
-                  style={{ top: `${guide.offsetPx}px` }}
-                  aria-hidden="true"
-                  data-print-hide="true"
-                >
-                  <span className="note-print-page-guide-label">
-                    {t('notes:printPreview.page_end_guide', { page: guide.page })}
-                  </span>
-                </div>
-              ))}
-              <div ref={contentRef} className="note-print-content">
-                {resolvedTitle.trim() && (
-                  <h1 className="note-print-doc-title">{resolvedTitle.trim()}</h1>
-                )}
-                {preparedMarkdown && (
-                  <React.Suspense
-                    fallback={
-                      <div className="space-y-2 py-4 text-xs text-muted-foreground">
-                        {t('notes:printPreview.loading')}
-                      </div>
-                    }
+            <div className="note-print-frame">
+              <div
+                ref={paperRef}
+                className="note-print-paper"
+                data-testid="note-print-paper"
+                data-hr-page-break={hrAsPageBreak ? 'true' : 'false'}
+                style={{
+                  width: `${A4_WIDTH_MM}mm`,
+                  padding: `${marginConfig.marginMm}mm`,
+                  fontSize: `${fontConfig.fontSizePt}pt`,
+                  lineHeight: fontConfig.lineHeight,
+                }}
+              >
+                {pageGuides.map((guide) => (
+                  <div
+                    key={`${guide.page}:${guide.offsetPx}`}
+                    className="note-print-page-guide"
+                    style={{ top: `${guide.offsetPx}px` }}
+                    aria-hidden="true"
+                    data-print-hide="true"
                   >
-                    <LazyMarkdownRenderer content={preparedMarkdown} enableCitations={false} />
-                  </React.Suspense>
-                )}
+                    <span className="note-print-page-guide-label">
+                      {t('notes:printPreview.page_end_guide', { page: guide.page })}
+                    </span>
+                  </div>
+                ))}
+                <div ref={contentRef} className="note-print-content">
+                  {resolvedTitle.trim() && (
+                    <h1 className="note-print-doc-title">{resolvedTitle.trim()}</h1>
+                  )}
+                  {preparedMarkdown && (
+                    <React.Suspense
+                      fallback={
+                        <div className="space-y-2 py-4 text-xs text-muted-foreground">
+                          {t('notes:printPreview.loading')}
+                        </div>
+                      }
+                    >
+                      <LazyMarkdownRenderer content={preparedMarkdown} enableCitations={false} />
+                    </React.Suspense>
+                  )}
+                </div>
               </div>
             </div>
           )}

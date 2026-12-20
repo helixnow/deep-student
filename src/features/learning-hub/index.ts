@@ -108,6 +108,8 @@ export {
 } from './components/HandoutReaderView';
 
 // 媒体课程章节与伴随面板上下文（供跨模块顶层入口复用）
+export { formatTranscriptForWebExport } from './apps/views/media/transcriptExport';
+
 export {
   chapterIndexAt,
   normalizeChapters,

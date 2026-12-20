@@ -5,6 +5,7 @@ import {
   FolderOpen,
   LinkSimple,
   Package,
+  Shield,
   ShieldCheck,
   ShieldWarning,
   Terminal,
@@ -38,6 +39,7 @@ interface SkillPackageSummaryProps {
   onTrustChanged?: () => void;
   /** 管理列表先展示来源与权限，详情中再由用户显式授信。 */
   onReview?: () => void;
+  reviewIconOnly?: boolean;
 }
 
 function sourceLabel(source: SkillPackageSource | undefined, t: (key: string) => string): string {
@@ -117,6 +119,7 @@ export const SkillPackageSummary: React.FC<SkillPackageSummaryProps> = ({
   className,
   onTrustChanged,
   onReview,
+  reviewIconOnly = false,
 }) => {
   const { t } = useTranslation(['skills']);
   const [, setTrustTick] = useState(0);
@@ -184,6 +187,7 @@ export const SkillPackageSummary: React.FC<SkillPackageSummaryProps> = ({
   }, [skill, trust, onTrustChanged, t]);
 
   if (variant === 'card') {
+    const compactReview = reviewIconOnly && Boolean(onReview);
     return (
       <div className={cn('flex min-w-0 flex-wrap items-center gap-x-1', className)}>
         {trust === 'untrusted' ? (
@@ -199,7 +203,7 @@ export const SkillPackageSummary: React.FC<SkillPackageSummaryProps> = ({
               <DsButton
                 type="button"
                 variant="outline"
-                size="sm"
+                size={compactReview ? 'icon' : 'sm'}
                 disabled={isTrustUpdating}
                 data-testid={`skill-card-trust-${skill.id}`}
                 onClick={(event) => {
@@ -208,9 +212,10 @@ export const SkillPackageSummary: React.FC<SkillPackageSummaryProps> = ({
                   else void handleTrustToggle();
                 }}
                 title={onReview ? t('skills:management.filters.review') : t('skills:package.trust_effect_trusted')}
-                className="!border-transparent !bg-transparent !px-1 text-xs font-medium text-primary hover:underline"
+                aria-label={compactReview ? t('skills:management.filters.review') : undefined}
+                className={compactReview ? 'border-0 !bg-transparent' : '!border-transparent !bg-transparent !px-1 text-xs font-medium text-primary hover:underline'}
               >
-                {onReview ? t('skills:management.filters.review') : t('skills:package.trust_enable')}
+                {compactReview ? <Shield size={20} aria-hidden /> : onReview ? t('skills:management.filters.review') : t('skills:package.trust_enable')}
               </DsButton>
             )}
           </>

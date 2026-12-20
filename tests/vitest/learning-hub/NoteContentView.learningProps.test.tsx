@@ -2,6 +2,7 @@ import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu';
+import { MobileResourceMenuContext } from '@/components/layout/MobileResourceMenuContext';
 import { __resetContentDirtyRegistry, registerContentDirtyChecker } from '@/features/workbench/apps/content/contentDirtyRegistry';
 
 const mocks = vi.hoisted(() => ({
@@ -53,7 +54,12 @@ const failure = (message: string) => ({ ok: false as const, error: { toUserMessa
 let disk: DstuNode;
 
 async function openPanel(node = makeNode(), readOnly = false) {
-  const view = render(<NoteContentView node={node} isActive readOnly={readOnly} />);
+  const content = <NoteContentView node={node} isActive readOnly={readOnly} />;
+  const view = render(mocks.mobile ? (
+    <MobileResourceMenuContext.Provider value={{ element: document.createElement('div'), close: vi.fn() }}>
+      {content}
+    </MobileResourceMenuContext.Provider>
+  ) : content);
   await screen.findByTestId('editor');
   fireEvent.click(screen.getByRole(mocks.mobile ? 'menuitem' : 'button', { name: /属性|contextPanel.title/ }));
   await screen.findByLabelText('课程');
@@ -77,6 +83,15 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('classic-shell learning properties', () => {
+  it('keeps the properties button in a standalone mobile editor without a resource menu', async () => {
+    mocks.mobile = true;
+    render(<NoteContentView node={makeNode()} isActive />);
+    await screen.findByTestId('editor');
+    expect(screen.queryByRole('menuitem', { name: '属性' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '属性' }));
+    expect(await screen.findByLabelText('课程')).toBeVisible();
+  });
+
   it.each([false, true])('mounts the real props editor in the %s mobile context and persists fresh metadata', async (mobile) => {
     mocks.mobile = mobile;
     const unregister = registerContentDirtyChecker('note', 'note_a', () => true);

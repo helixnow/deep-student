@@ -5,7 +5,7 @@
  * 经典壳桌面把标题行与导入按钮放进顶栏（DesktopShellHeaderPortal），学习桌面窗口 /
  * 手机则在页内。手机导入按钮固定在底部（单手可达），筛选条可横向滚动。
  *
- * 多选：「选择」进入（触屏长按某行也会进入并勾选该行），操作条显示已选数 · 全选（只作用于
+ * 多选：「选择」进入（触屏长按菜单中选「选择」也可勾选该行），操作条显示已选数 · 全选（只作用于
  * 筛选 + 搜索后可见的条目）· 移动到分组 · 删除 · 完成；Esc 退出。手机操作条替换底部导入条。
  * 分组：分组即媒体所在的 VFS 文件夹（与资源库一致），「按分组」视图把列表折成可收起的分区，
  * 根目录文件归「未分组」放最后；视图与收起状态记在 localStorage。
@@ -57,12 +57,14 @@ import { dstu, folderApi } from '@/dstu';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { updatePathCacheV2 } from '@/features/chat/context/vfsRefApi';
 import { fileManager, saveAndroidStagedFile, usesAndroidSaf } from '@/utils/fileManager';
-import { isWebUiShell } from '@/utils/platform';
+import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { isTauriEnvironment } from '@/utils/urlOpener';
 import { abortStagedUpload, stageBlobUpload } from '@/utils/stagedUpload';
 import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { mediaTranscriptApi, type TranscriptExportFormat, type TranscriptSegment } from '@/features/learning-hub/apps/views/media/mediaTranscriptApi';
+import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
+import { mediaTranscriptApi } from '@/features/learning-hub/apps/views/media/mediaTranscriptApi';
 import {
   BilibiliLinkDialog,
   summarizeBilibiliBatch,
@@ -202,25 +204,6 @@ async function normalizeSubtitleFileForImport(file: File): Promise<File> {
   return new File([srt], `${baseName}.srt`, { type: 'text/plain;charset=utf-8' });
 }
 
-function formatTranscriptForWebExport(
-  segments: readonly TranscriptSegment[],
-  format: TranscriptExportFormat,
-): string {
-  const done = segments.filter((seg) => seg.status === 'done' && seg.text.trim().length > 0);
-  if (format === 'txt') {
-    return done.map((seg) => seg.text.trim()).join('\n');
-  }
-  if (format === 'vtt') {
-    const body = done
-      .map((seg) => `${formatSubtitleTime(seg.startMs, '.')} --> ${formatSubtitleTime(Math.max(seg.endMs, seg.startMs + 1), '.')}\n${seg.text.trim()}`)
-      .join('\n\n');
-    return `WEBVTT\n\n${body}\n`;
-  }
-  return done
-    .map((seg, idx) => `${idx + 1}\n${formatSubtitleTime(seg.startMs, ',')} --> ${formatSubtitleTime(Math.max(seg.endMs, seg.startMs + 1), ',')}\n${seg.text.trim()}`)
-    .join('\n\n');
-}
-
 export type MediaLibraryViewMode = 'list' | 'grouped';
 
 export const MEDIA_LIBRARY_VIEW_KEY = 'mediaStudio.library.view';
@@ -320,6 +303,7 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
   mobileHeaderActionsActive = false,
 }) => {
   const { t, i18n } = useTranslation(['mediaStudio', 'learningHub', 'common']);
+  const touchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const [filter, setFilter] = useState<MediaLibraryFilter>(() => positionRef?.current.filter ?? 'all');
   const [query, setQuery] = useState(() => positionRef?.current.query ?? '');
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -473,8 +457,9 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
               showGlobalNotification('success', t('learningHub:mediaTranscript.exportSuccess'));
               return;
             }
-            if (isWebUiShell() || !isTauriEnvironment()) {
+            if (readShellPlatform()?.kind === 'mobile' || isWebUiShell() || !isTauriEnvironment()) {
               const transcript = await mediaTranscriptApi.get(item.id);
+              const { formatTranscriptForWebExport } = await import('@/features/learning-hub');
               const content = formatTranscriptForWebExport(transcript.segments, action.format);
               const saved = await fileManager.saveTextFile({
                 defaultFileName: `${base}.${action.format}`,
@@ -977,7 +962,8 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({
       selectMode={selectMode}
       selected={selected.has(item.id)}
       onToggleSelect={toggleItem}
-      onLongPressSelect={selectMode ? undefined : enterSelectWith}
+      touchPrimary={touchPrimary}
+      onSelectItem={enterSelectWith}
       hideFolder={viewMode === 'grouped'}
     />
   );

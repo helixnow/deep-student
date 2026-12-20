@@ -22,7 +22,6 @@ const { invokeMock, labTemplate, redactionTemplate, templateState } = vi.hoisted
 });
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
-vi.mock('@/hooks/useEventRegistry', () => ({ useEventRegistry: vi.fn() }));
 vi.mock('@/components/anki/AnkiTemplateCardFace', () => ({
   AnkiTemplateCardFace: () => <div data-testid="card-face" />,
 }));

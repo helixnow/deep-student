@@ -258,7 +258,8 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
   const playedPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
   const bufferedPct = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0;
   const overlay = appearance === 'overlay';
-  const showHoverPreview = seekable && hoverSnapshot.isHovering;
+  const showHoverPreview = seekable && hoverSnapshot.isHovering &&
+    (isDragging || !window.matchMedia?.('(hover: none)')?.matches);
   const showThumbnailVideo = Boolean(previewSrc) && hoverSnapshot.isDecodeActive;
 
   return (

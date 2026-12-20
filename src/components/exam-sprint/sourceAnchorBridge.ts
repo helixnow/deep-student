@@ -1,4 +1,5 @@
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { openQuestionInExam } from '@/events/examQuestionFocus';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import {
   parseSemanticAnchor,
@@ -76,6 +77,12 @@ function parseLegacyDsAnchorUri(rawUri: string): ResolvedSprintSourceAnchor | nu
 
   const strict = parseSemanticAnchor(trimmed);
   if (strict) {
+    // Older sprint records use ?question= where canonical anchors use ?q=.
+    if (strict.kind === 'qbank' && !strict.questionId) {
+      const query = new URLSearchParams(trimmed.split('?')[1]);
+      const questionId = nullableTrimmed(query.get('question') ?? query.get('questionId'));
+      if (questionId) return resolvedFromSemanticAnchor({ ...strict, questionId });
+    }
     return resolvedFromSemanticAnchor(strict, trimmed);
   }
 
@@ -503,7 +510,7 @@ export async function revealSprintSourceAnchor(
     } catch {
       // Fall through to deterministic navigation fallback.
     }
-  } else {
+  } else if (resolved.kind !== 'qbank' || !resolved.questionId) {
     try {
       const kernel = getAppKernel();
       const res = await kernel.anchors.reveal(
@@ -516,6 +523,10 @@ export async function revealSprintSourceAnchor(
     }
   }
 
+  if (resolved.kind === 'qbank' && resolved.questionId) {
+    const opened = await openQuestionInExam(resolved.resourceId, resolved.questionId, true);
+    return { ok: opened, outcome: opened ? 'opened-and-revealed' : 'unhandled' };
+  }
   const fallbackOk = await fallbackRevealViaHostNavigation(resolved);
   return {
     ok: fallbackOk,

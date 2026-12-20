@@ -933,13 +933,19 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
       )}
     >
       {/* 匹配导航和输入框一起换行，触屏始终保留 44px 点击区域。 */}
-      <div className="flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-border/25 px-3 py-1 [@media(pointer:coarse)]:gap-y-0">
+      <div className={cn(
+        'flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-border/25 px-3 py-1 [@media(pointer:coarse)]:gap-y-0',
+        selecting && 'max-sm:py-[2px]',
+      )}>
         {!hideTitle && (
           <h3 className="shrink-0 text-sm font-medium text-foreground">
             {t('learningHub:mediaTranscript.panelTitle')}
           </h3>
         )}
-        <div className="flex min-w-[min(100%,138px)] flex-1 items-center [@media(pointer:coarse)]:min-w-[min(100%,224px)]">
+        <div className={cn(
+          'flex min-w-[min(100%,138px)] flex-1 items-center [@media(pointer:coarse)]:min-w-[min(100%,224px)]',
+          selecting && !searching && 'max-sm:!min-w-0',
+        )}>
           <div className="relative flex min-w-0 flex-1 items-center">
             <MagnifyingGlass
               size={13}
@@ -1010,9 +1016,11 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             );
           })}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1 [@media(pointer:coarse)]:flex-auto">
+        <div className={cn('ml-auto flex shrink-0 items-center gap-1 [@media(pointer:coarse)]:flex-auto', selecting && 'max-sm:!flex-none')}>
           <span aria-live="polite" className="mr-auto shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
-            {searching
+            {selecting
+              ? t('learningHub:mediaTranscript.selectedCount', { count: selectedSegments.length })
+              : searching
               ? matchIndex >= 0
                 ? `${matchIndex + 1} / ${visibleSegments.length}`
                 : t('learningHub:mediaTranscript.searchResults', { count: visibleSegments.length })
@@ -1026,7 +1034,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             aria-label={t('learningHub:mediaTranscript.textSize', { size: t(`learningHub:mediaTranscript.textSizeLabel.${textSize}`) })}
             title={t('learningHub:mediaTranscript.textSize', { size: t(`learningHub:mediaTranscript.textSizeLabel.${textSize}`) })}
             data-transcript-text-size={textSize}
-            className="h-7 w-7"
+            className={cn('h-7 w-7', selecting && 'max-sm:!hidden')}
           >
             <TextAa size={14} aria-hidden="true" />
           </DsButton>
@@ -1057,7 +1065,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             disabled={activeSegmentIdx < 0}
             aria-label={t('learningHub:mediaTranscript.follow')}
             title={t('learningHub:mediaTranscript.follow')}
-            className="h-7 w-7"
+            className={cn('h-7 w-7', selecting && 'max-sm:!hidden')}
           >
             <Crosshair size={14} aria-hidden="true" />
           </DsButton>
@@ -1069,7 +1077,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             disabled={!copyableCount}
             aria-label={copyLabel}
             title={copyLabel}
-            className="h-7 w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+            className={cn('h-7 w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11', selecting && 'max-sm:!hidden')}
           >
             <Copy size={14} aria-hidden="true" />
           </DsButton>
@@ -1150,7 +1158,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
         onWheel={markUserScroll}
         onTouchMove={markUserScroll}
         onMouseUp={interop?.autoExcerptActive ? handleListMouseUp : undefined}
-        className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 py-1"
+        className={cn('relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 py-1', selecting && 'max-sm:py-px')}
       >
         {visibleSegments.length === 0 ? (
           <p className="px-3 py-6 text-center text-xs text-muted-foreground">
@@ -1253,7 +1261,10 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
       {/* 选段操作条 */}
       {selecting && (
         <div
-          className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-border/35 bg-background/90 backdrop-blur-sm px-3 py-2 pb-[calc(0.5rem+var(--mobile-safe-area-bottom,0px))]"
+          className={cn(
+            'flex shrink-0 flex-wrap items-center gap-1.5 border-t border-border/35 bg-background/90 backdrop-blur-sm px-3 py-2 pb-[calc(0.5rem+var(--mobile-safe-area-bottom,0px))]',
+            hiddenSelection.length === 0 && 'max-sm:flex-nowrap max-sm:gap-0 max-sm:px-1 max-sm:pt-1 max-sm:[&>button]:flex-1 max-sm:[&>button]:!min-w-0 max-sm:[&>button]:!px-0 max-sm:[&>button]:flex-col max-sm:[&>button]:!gap-0.5 max-sm:[&>button]:!text-xs',
+          )}
           role="toolbar"
           aria-label={t('learningHub:mediaTranscript.selectionToolbar')}
           onKeyDown={(e) => {
@@ -1263,12 +1274,10 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             }
           }}
         >
-          <span className="mr-auto text-xs tabular-nums text-muted-foreground" aria-live="polite">
+          <span className={cn('mr-auto text-xs tabular-nums text-muted-foreground', hiddenSelection.length === 0 && 'max-sm:hidden')} aria-live="polite">
             {hiddenSelection.length > 0
               ? t('learningHub:mediaTranscript.hiddenSelection', { total: selectedSegments.length, count: hiddenSelection.length })
-              : selectedSegments.length > 0
-                ? t('learningHub:mediaTranscript.selectedCount', { count: selectedSegments.length })
-                : t('learningHub:mediaTranscript.selectHint')}
+              : !selectedSegments.length && t('learningHub:mediaTranscript.selectHint')}
           </span>
           {hiddenSelection.length > 0 && (
             <DsButton variant="outline" size="sm" onClick={revealSelection}>
@@ -1280,11 +1289,13 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
               variant="ghost"
               size="sm"
               onClick={() => runSelectionAction(onQuoteSelection)}
+              aria-label={t('learningHub:mediaTranscript.quoteSelection')}
               disabled={!selectionReady}
               className="gap-1.5"
             >
               <ChatCircleText size={14} aria-hidden="true" />
-              {t('learningHub:mediaTranscript.quoteSelection')}
+              <span className="max-sm:hidden">{t('learningHub:mediaTranscript.quoteSelection')}</span>
+              <span className="sm:hidden">{t('learningHub:mediaTranscript.shortQuote')}</span>
             </DsButton>
           )}
           {hiddenSelection.length === 0 && onTranslateSelection && (
@@ -1292,11 +1303,13 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
               variant="ghost"
               size="sm"
               onClick={() => runSelectionAction(onTranslateSelection)}
+              aria-label={t('learningHub:mediaTranscript.translateSelection')}
               disabled={!selectionReady}
               className="gap-1.5"
             >
               <Translate size={14} aria-hidden="true" />
-              {t('learningHub:mediaTranscript.translateSelection', { defaultValue: '查词翻译' })}
+              <span className="max-sm:hidden">{t('learningHub:mediaTranscript.translateSelection', { defaultValue: '查词翻译' })}</span>
+              <span className="sm:hidden">{t('learningHub:mediaTranscript.shortTranslate')}</span>
             </DsButton>
           )}
           {hiddenSelection.length === 0 && onSaveNoteFromSelection && (
@@ -1304,11 +1317,13 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
               variant="ghost"
               size="sm"
               onClick={() => runSelectionAction(onSaveNoteFromSelection)}
+              aria-label={t('learningHub:mediaTranscript.timestampNote')}
               disabled={!selectionReady}
               className="gap-1.5"
             >
               <NotePencil size={14} aria-hidden="true" />
-              {t('learningHub:mediaTranscript.timestampNote', { defaultValue: '时间戳笔记' })}
+              <span className="max-sm:hidden">{t('learningHub:mediaTranscript.timestampNote', { defaultValue: '时间戳笔记' })}</span>
+              <span className="sm:hidden">{t('learningHub:mediaTranscript.shortNote')}</span>
             </DsButton>
           )}
           {hiddenSelection.length === 0 && onMakeCardsFromSelection && (
@@ -1316,11 +1331,13 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
               variant="ghost"
               size="sm"
               onClick={() => runSelectionAction(onMakeCardsFromSelection)}
+              aria-label={t('learningHub:mediaTranscript.cardsFromSelection')}
               disabled={!selectionReady}
               className="gap-1.5"
             >
               <CardsThree size={14} aria-hidden="true" />
-              {t('learningHub:mediaTranscript.cardsFromSelection')}
+              <span className="max-sm:hidden">{t('learningHub:mediaTranscript.cardsFromSelection')}</span>
+              <span className="sm:hidden">{t('learningHub:mediaTranscript.shortCards')}</span>
             </DsButton>
           )}
         </div>

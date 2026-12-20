@@ -459,7 +459,7 @@ export const TodoItemDetail: React.FC<{
     void toggleItem(item.id);
   }, [isCompleted, item.id, toggleItem]);
 
-  const { chooseTask, taskDialog } = usePomodoroTaskSwitch();
+  const { chooseTask, taskDialog, nextFocusDuration } = usePomodoroTaskSwitch();
   const focusStatus = usePomodoroStore((s) =>
     s.mode === 'work' && s.currentTaskId === item.id ? s.status : null,
   );
@@ -985,6 +985,12 @@ export const TodoItemDetail: React.FC<{
           )}>
             <span role="status">{focusStatus && formatPomodoroPhase('work', focusStatus, t)}</span>
             {focusStatus && <TaskFocusTime />}
+            {!isCompleted && nextFocusDuration && (
+              <span id={`todo-focus-duration-${item.id}`} className="flex flex-col items-end gap-1 text-xs">
+                {t('todo:pomodoro.settings.workDuration')}
+                <span className="text-sm font-medium tabular-nums text-foreground">{nextFocusDuration}</span>
+              </span>
+            )}
           </div>
           {(!isCompleted || focusStatus) && (
             <DsButton
@@ -995,6 +1001,7 @@ export const TodoItemDetail: React.FC<{
               disabled={pauseLocked}
               title={focusAction}
               aria-label={focusAction}
+              aria-describedby={nextFocusDuration ? `todo-focus-duration-${item.id}` : undefined}
               className={cn('lg:h-7 lg:w-7', focusStatus && '!text-primary')}
             >
               {pauseLocked ? <LockSimple size={16} /> : focusStatus === 'running' ? <Pause size={16} /> : <Play size={16} />}
@@ -1143,6 +1150,9 @@ export const TodoItemDetail: React.FC<{
               {description}
             </span>
           )}
+          {!isCompleted && description.trim() && (
+            <p className="text-xs leading-relaxed text-muted-foreground">{t('todo:detail.focusDurationHint')}</p>
+          )}
         </div>
 
         {/* 子任务区（仅顶层任务；紧随描述置于首屏可见区，提供逐条勾选框、删除线与实时进度） */}
@@ -1154,7 +1164,7 @@ export const TodoItemDetail: React.FC<{
 
         {/* 属性面板 — 扁平属性行，统一圆角/悬停语言 */}
         <div className="space-y-0.5">
-          <div className={PROPERTY_ROW_CLASS}>
+          <div className={cn(PROPERTY_ROW_CLASS, 'flex-wrap gap-y-1')}>
             <span className="flex w-[5.25rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               <Flag size={14} />
               {t('todo:fields.priority')}
@@ -1169,8 +1179,8 @@ export const TodoItemDetail: React.FC<{
                 void trackFieldWrite(['priority'], updateItem({ id: item.id, priority: p })).then(markSaved);
               }}
               size="compact"
-              className="flex-wrap"
-              itemClassName="!h-auto !px-1.5 @[320px]/todo-detail:!px-2 !py-0.5 text-xs font-medium [@media(pointer:coarse)]:!min-h-11"
+              className="flex-wrap max-md:w-full [@media(pointer:coarse)]:w-full"
+              itemClassName="!h-auto !px-1.5 !py-0.5 text-xs font-medium max-md:!min-h-11 max-md:!min-w-11 max-md:grow [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11 [@media(pointer:coarse)]:grow"
               options={(['none', 'low', 'medium', 'high', 'urgent'] as TodoPriority[]).map((p) => {
                 const isActive = priority === p;
                 return {

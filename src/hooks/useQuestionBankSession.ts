@@ -43,6 +43,7 @@ export interface StoreQuestion {
   status: string;
   user_answer: string;
   is_correct: boolean | null;
+  last_practice_status?: Question['lastPracticeStatus'];
   user_note: string;
   attempt_count: number;
   correct_count: number;
@@ -132,6 +133,7 @@ export function convertToApiQuestion(q: StoreQuestion): Question {
     status: q.status as Question['status'],
     userAnswer: q.user_answer,
     isCorrect: q.is_correct,
+    lastPracticeStatus: q.last_practice_status,
     userNote: q.user_note,
     attemptCount: q.attempt_count,
     correctCount: q.correct_count,

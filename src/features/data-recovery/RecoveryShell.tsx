@@ -6,6 +6,7 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { WindowControls } from '@/components/WindowControls';
 import { DsButton } from '@/components/ui/DsButton';
 import { getMobileShellCssVars } from '@/app/shell/mobileShell';
+import { recoveryHeaderStyle } from './recoveryHeaderStyle';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
 import type { StartupRecoveryStatus } from './dataRecoveryApi';
@@ -50,10 +51,7 @@ export const RecoveryShell: React.FC<RecoveryShellProps> = ({
       <header
         data-tauri-drag-region={dragRegion}
         className="flex shrink-0 items-center border-b border-[color:var(--shell-workspace-border)] bg-[color:var(--surface-panel)] px-4"
-        style={{
-          paddingTop: 'var(--mobile-safe-area-top, env(safe-area-inset-top, 0px))',
-          height: 'calc(3rem + var(--mobile-safe-area-top, env(safe-area-inset-top, 0px)))',
-        }}
+        style={recoveryHeaderStyle}
       >
         <div data-tauri-drag-region={dragRegion} className="flex min-w-0 flex-1 items-center gap-2.5">
           <div className="flex h-7 w-7 items-center justify-center rounded-[var(--radius-shell-control)] bg-primary/10 text-primary">

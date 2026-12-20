@@ -862,16 +862,29 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   const [screenPosition, setScreenPosition] = useState<ScreenPosition>('center');
   // 只有从复习打开的那一份材料需要直返。离开资料库或手动返回即消费本次来源。
   const reviewSourcePath = useRef<string | null>(null);
+  const linkedNoteTrail = useRef<Array<{ fromTabId: string; toNoteId: string }>>([]);
   useEffect(() => {
-    if (!isLearningHubViewActive || !isSmallScreen) reviewSourcePath.current = null;
+    if (!isLearningHubViewActive || !isSmallScreen) {
+      reviewSourcePath.current = null;
+      linkedNoteTrail.current = [];
+    }
   }, [isLearningHubViewActive, isSmallScreen]);
   const changeMobileScreen = useCallback((next: ScreenPosition) => {
+    if (screenPosition === 'right' && next === 'center') {
+      const link = linkedNoteTrail.current.pop();
+      if (link && link.toNoteId === activeTab?.resourceId &&
+        tabsRef.current.some(tab => tab.tabId === link.fromTabId)) {
+        switchTab(link.fromTabId);
+        return;
+      }
+    }
+    if (next !== 'right') linkedNoteTrail.current = [];
     const resumeReview = screenPosition === 'right' && next === 'center'
       && reviewSourcePath.current && reviewSourcePath.current === activeTab?.dstuPath;
     reviewSourcePath.current = null;
     setScreenPosition(next);
     if (resumeReview) dispatchTypedEvent('NAVIGATE_TO_VIEW', { view: 'flashcards' });
-  }, [screenPosition, activeTab?.dstuPath]);
+  }, [screenPosition, activeTab?.dstuPath, activeTab?.resourceId, switchTab]);
 
   const [activeAppType, setActiveAppType] = useState<string>('all');
   const [tabReloadKeys, setTabReloadKeys] = useState<Record<string, number>>({});
@@ -1376,7 +1389,14 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   const handleOpenNoteEvent = useCallback((detail: OpenNoteEventDetail) => {
     const { noteId } = detail;
     if (!noteId) return;
-    reviewSourcePath.current = isSmallScreen && detail.source === 'flashcards-review' ? `/${noteId}` : null;
+    if (isSmallScreen && screenPosition === 'right' && activeTab?.type === 'note' && detail.source === 'wikilink') {
+      if (activeTab.resourceId !== noteId) {
+        linkedNoteTrail.current.push({ fromTabId: activeTab.tabId, toNoteId: noteId });
+      }
+    } else {
+      linkedNoteTrail.current = [];
+      reviewSourcePath.current = isSmallScreen && detail.source === 'flashcards-review' ? `/${noteId}` : null;
+    }
 
     openTab({
       type: 'note',
@@ -1388,11 +1408,12 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
     if (isSmallScreen) {
       setScreenPosition('right');
     }
-  }, [t, isSmallScreen, openTab]);
+  }, [t, isSmallScreen, openTab, screenPosition, activeTab]);
 
   const handleOpenResourceEvent = useCallback(async (detail: OpenResourceEventDetail) => {
     const { dstuPath } = detail;
     if (!dstuPath) return;
+    linkedNoteTrail.current = [];
     reviewSourcePath.current = isSmallScreen && detail.returnTo === 'flashcards' ? dstuPath : null;
 
     debugLog.log('[LearningHubPage] learningHubOpenResource:', dstuPath);

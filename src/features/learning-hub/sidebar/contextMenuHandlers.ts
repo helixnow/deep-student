@@ -1,3 +1,4 @@
+import { finderMenuPosition } from '../components/FinderContextMenuSurface';
 import type React from 'react';
 import type { DstuNode } from '@/dstu';
 import type { FolderTreeNode } from '@/dstu/types/folder';
@@ -37,7 +38,7 @@ export function createContextMenuHandlers({
     if (isPendingFolderId(item.id)) return;
     e.preventDefault();
     e.stopPropagation(); // 阻止冒泡到容器，避免触发空白区域菜单
-    setContextMenuPosition({ x: e.clientX, y: e.clientY });
+    setContextMenuPosition(finderMenuPosition(e));
     
     if (item.type === 'folder') {
       // 构造符合 FolderTreeNode 类型的对象
@@ -70,12 +71,7 @@ export function createContextMenuHandlers({
     // 移除 e.target === e.currentTarget 检查，因为虚拟滚动列表内部的空白区域可能不是容器本身
     // 项的右键已通过 handleContextMenu 处理并调用 stopPropagation 阻止冒泡
     e.preventDefault();
-    // 键盘触发（Enter/Space）或程序化点击时事件坐标为 (0,0)：按触发元素位置弹出，
-    // 否则菜单落在窗口左上角盖住红绿灯
-    const anchor = e.clientX === 0 && e.clientY === 0 && e.currentTarget instanceof Element
-      ? e.currentTarget.getBoundingClientRect()
-      : null;
-    setContextMenuPosition(anchor ? { x: anchor.left, y: anchor.bottom + 4 } : { x: e.clientX, y: e.clientY });
+    setContextMenuPosition(finderMenuPosition(e));
     setContextMenuTarget({ type: 'empty' });
     setContextMenuOpen(true);
   };

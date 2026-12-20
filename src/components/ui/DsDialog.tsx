@@ -395,6 +395,7 @@ export function DsDialog({
   // 移动 sheet 下滑关闭（M-5）：顶部把手视觉暗示可拖拽，此前没有对应手势。
   // 拖拽只从把手区启动（dragListener=false），不与内容区滚动抢手势。
   const dragControls = useDragControls();
+  const canDragToClose = isMobileSheet && (showClose || closeOnOverlay);
 
   return (
     <ModalPortal open={open} overlayContainerRef={overlayContainerRef}>
@@ -433,7 +434,7 @@ export function DsDialog({
           aria-labelledby={ariaLabelledBy}
           tabIndex={-1}
           variants={isMobileSheet ? sheetContentVariants : contentVariants}
-          drag={isMobileSheet ? 'y' : false}
+          drag={canDragToClose ? 'y' : false}
           dragControls={dragControls}
           dragListener={false}
           dragConstraints={{ top: 0, bottom: 0 }}
@@ -468,7 +469,7 @@ export function DsDialog({
           }}
           onClick={(e) => e.stopPropagation()}
         >
-          {isMobileSheet && (
+          {canDragToClose && (
             <div
               aria-hidden
               className="flex h-6 shrink-0 cursor-grab touch-none items-center justify-center active:cursor-grabbing"

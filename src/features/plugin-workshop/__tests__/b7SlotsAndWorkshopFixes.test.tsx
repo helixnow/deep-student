@@ -9,7 +9,6 @@ import { installOfficialUiPlugins } from '@/ui-plugins/official/install';
 import { memoryRegistryAdapters } from '@/ui-plugins/testing/registries';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => null) }));
-vi.mock('@/hooks/useEventRegistry', () => ({ useEventRegistry: vi.fn() }));
 vi.mock('@/components/anki/AnkiTemplateCardFace', () => ({ AnkiTemplateCardFace: () => <div data-testid="card-face" /> }));
 vi.mock('@/hooks/useAnkiTemplateLoader', () => ({ useAnkiTemplateLoader: () => ({ template: null, loading: false }) }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));

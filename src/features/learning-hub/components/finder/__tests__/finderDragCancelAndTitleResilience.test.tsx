@@ -141,8 +141,60 @@ const sampleItems: DstuNode[] = [
 
 describe('Android touch with a fine primary pointer', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     cleanup();
+  });
+
+  it.each(['list', 'grid'] as const)('opens a single %s menu on hold without opening or selecting the file', viewMode => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 14)');
+    vi.useFakeTimers();
+    const onContextMenu = vi.fn();
+    const onSelect = vi.fn();
+    const onOpen = vi.fn();
+    const { container } = render(<FinderFileList items={sampleItems} viewMode={viewMode} selectedIds={new Set()}
+      onSelect={onSelect} onOpen={onOpen} onContextMenu={onContextMenu} isLoading={false} error={null} />);
+    const row = container.querySelector('[data-item-id="file_dragged"]')!;
+    const item = row.firstElementChild!;
+    expect(row.querySelector('button[aria-label="更多"]')).toBeNull();
+    const touch = { clientX: 88, clientY: 120 };
+    fireEvent.pointerDown(item, { ...touch, pointerType: 'touch' });
+    fireEvent.touchStart(item, { touches: [touch] });
+    act(() => vi.advanceTimersByTime(500));
+    expect(onContextMenu).toHaveBeenCalledWith(expect.objectContaining(touch), sampleItems[1]);
+    fireEvent.contextMenu(item, touch);
+    fireEvent.pointerUp(item);
+    fireEvent.touchEnd(item);
+    fireEvent.click(item, { detail: 1 });
+    expect(onContextMenu).toHaveBeenCalledOnce();
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-finder-drag-drop-bar]')).toBeNull();
+    fireEvent.pointerDown(item, { ...touch, pointerType: 'touch' });
+    fireEvent.pointerUp(item);
+    fireEvent.click(item, { detail: 1 });
+    expect(onOpen).toHaveBeenCalledOnce();
+  });
+
+  it('cancels a moving or interrupted hold and keeps the native menu on folders', () => {
+    vi.useFakeTimers();
+    const onContextMenu = vi.fn();
+    const { container } = render(<FinderFileItem item={sampleItems[0]!} viewMode="grid" isSelected={false}
+      onSelect={vi.fn()} onOpen={vi.fn()} onContextMenu={onContextMenu} />);
+    const folder = container.firstElementChild!;
+    // jsdom lacks PointerEvent. Preserve real coordinates on a bubbling mouse event.
+    const pointerAt = (type: string, clientY: number) => fireEvent(folder, Object.assign(
+      new MouseEvent(type, { bubbles: true, clientX: 56, clientY }), { pointerType: 'touch' },
+    ));
+    pointerAt('pointerdown', 96);
+    pointerAt('pointermove', 150);
+    act(() => vi.advanceTimersByTime(500));
+    pointerAt('pointerdown', 96);
+    fireEvent.pointerCancel(folder);
+    act(() => vi.advanceTimersByTime(500));
+    expect(onContextMenu).not.toHaveBeenCalled();
+    fireEvent.contextMenu(folder, { clientX: 50, clientY: 80 });
+    expect(onContextMenu).toHaveBeenCalledOnce();
   });
 
   it.each(['list', 'grid'] as const)('distinguishes same-name lecture files in %s search results', viewMode => {

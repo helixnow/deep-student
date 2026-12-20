@@ -45,7 +45,6 @@ vi.mock('@/utils/urlOpener', () => ({
 vi.mock('@/hooks/useBreakpoint', () => ({
   useBreakpoint: () => ({ isSmallScreen: mocks.mobile }),
 }));
-vi.mock('@/hooks/useEventRegistry', () => ({ useEventRegistry: vi.fn() }));
 vi.mock('../useFlashcardsMobileChrome', () => ({ useFlashcardsMobileChrome: () => mocks.mobileChrome }));
 vi.mock('@/components/custom-scroll-area', () => ({
   CustomScrollArea: ({ children, className }: { children: React.ReactNode; className?: string }) => (

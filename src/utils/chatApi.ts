@@ -178,6 +178,20 @@ export async function updateAnkiLibraryCard(
   });
 }
 
+// A move changes only the per-card deck override. Do not remap imported
+// templates or re-enqueue the card, which would discard its review history.
+export async function moveAnkiCardToDeck(card: AnkiLibraryCard, deckName: string): Promise<void> {
+  const fields = { ...card.fields, ...card.extra_fields, _deck: deckName.trim() };
+  await invoke<void>('update_anki_card', {
+    card: {
+      id: card.id, task_id: card.task_id, front: card.front, back: card.back, text: card.text,
+      tags: card.tags, images: card.images, template_id: card.template_id ?? null,
+      fields, extra_fields: fields,
+      is_error_card: card.is_error_card ?? false, error_content: card.error_content ?? null,
+    },
+  });
+}
+
 export async function getFsrsStats(): Promise<FsrsStats> {
   return invoke<FsrsStats>('fsrs_get_stats');
 }

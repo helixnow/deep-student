@@ -1240,7 +1240,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       void reconcileMaintenanceMode();
       const rawErr = event.result?.error || event.message;
       const isImportOp = op === 'zip_import' || (!op && event.kind === 'import');
-      if (isImportOp || rawErr === 'E_BACKUP_JOB_UNAVAILABLE') void loadBackups();
+      const savedLocal = event.result?.stats?.add_to_backup_list === true;
+      if (savedLocal || isImportOp || rawErr === 'E_BACKUP_JOB_UNAVAILABLE') void loadBackups();
       void loadResumableJobs();
       const localizedError =
         isImportOp && classifyBackupImportError(rawErr) !== 'generic'
@@ -1249,7 +1250,9 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
               localizeCloudStorageError(rawErr, t, i18n?.language),
               t,
             );
-      notifyBackupJobError(localizedError);
+      notifyBackupJobError(savedLocal
+        ? t('data:governance.backup_saved_export_failed', { error: localizedError })
+        : localizedError);
       resolveJobOutcome(event.job_id, {
         success: false,
         error: localizedError,
@@ -1261,7 +1264,10 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setBackupJobId(null);
       setJobOperation(null);
       void reconcileMaintenanceMode();
-      showGlobalNotification('info', t('data:governance.backup_cancelled'), undefined, {
+      const savedLocal = event?.result?.stats?.add_to_backup_list === true;
+      if (savedLocal) void loadBackups();
+      const message = savedLocal ? 'data:governance.backup_saved_export_cancelled' : 'data:governance.backup_cancelled';
+      showGlobalNotification('info', t(message), undefined, {
         replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
       });
       resolveJobOutcome(event?.job_id, {
@@ -2677,7 +2683,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/40 bg-background/60 px-3 py-2.5"
                         >
                           <div className="min-w-0 flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-medium text-foreground whitespace-nowrap">
+                            <span className="min-w-0 break-words text-sm font-medium text-foreground">
                               {ariaTime}
                             </span>
                             <Badge
@@ -2709,6 +2715,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                               {formatBytes(backup.size)}
                             </span>
                           </div>
+                          {!restorable && !damaged && verification !== 'failed' && verification !== 'verifying' && (
+                            <p className="basis-full text-xs text-muted-foreground">
+                              {t(backup.anki_media_missing ? 'data:governance.anki_media_missing' : 'data:governance.partial_archive_not_restorable')}
+                            </p>
+                          )}
                           {(damaged || verification === 'failed') && (
                             <p className="basis-full text-xs text-destructive">
                               {t(damaged ? 'data:governance.damaged_backup_notice' : 'data:governance.failed_backup_notice')}

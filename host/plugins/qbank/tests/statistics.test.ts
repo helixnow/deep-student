@@ -250,7 +250,7 @@ describe('question_bank_service.rs statistics', () => {
   it('knowledge_stats_and_comparison_group_tags', async () => {
     const f = await fixture();
     try {
-      const questions = await createQuestions(f, 2);
+      const questions = await createQuestions(f, 2, { tags: ['算术', '错因:概念不清', '计算失误'] });
       await submit(f, questions[0]!.id, 'A', true, 'kp-1');
       const stats = await f.host.invoke('qbank_get_knowledge_stats', {
         request: { exam_id: 'exam_1' },
