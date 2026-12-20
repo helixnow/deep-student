@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.27](https://github.com/helixnow/deep-student/compare/v0.20.26...v0.20.27) (2026-12-20)
+
+
+### Features
+
+* improve study workflows, mobile editing, focus and cross-device recovery ([#640](https://github.com/helixnow/deep-student/issues/640)) ([6d5b0ee](https://github.com/helixnow/deep-student/commit/6d5b0ee8bf229d8fb9fc9221144d56c0cd512435))
+
 ## [0.20.26](https://github.com/helixnow/deep-student/compare/v0.20.25...v0.20.26) (2026-12-18)
 
 
