@@ -542,6 +542,23 @@ describe('NotesWorkspaceApp', () => {
     });
   });
 
+  it('returns focus to the originating tab on Escape inside a menu repositioned at the viewport edge', async () => {
+    await openThreeWorkspaceTabs();
+    const tab = screen.getByRole('tab', { name: '课堂笔记' });
+    vi.spyOn(tab, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(window.innerWidth - 2, window.innerHeight - 32, 80, 30),
+    );
+    tab.focus();
+    fireEvent.keyDown(tab, { key: 'F10', shiftKey: true });
+    const menu = await screen.findByRole('menu');
+    const pin = within(menu).getAllByRole('menuitemcheckbox')[0];
+    await waitFor(() => expect(pin).toHaveFocus());
+    expect(parseFloat(menu.style.left)).toBeLessThan(window.innerWidth - 2);
+    fireEvent.keyDown(pin, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    expect(tab).toHaveFocus();
+  });
+
   it('stops closing other tabs when the first dirty-tab confirmation is cancelled', async () => {
     const requestConfirmation = vi.fn(async () => false);
     const unregisterConfirmation = registerContentCloseConfirmationHandler(requestConfirmation);
@@ -869,7 +886,10 @@ describe('NotesWorkspaceApp', () => {
     const resource = await screen.findByRole('treeitem', { name: /课堂笔记/ });
 
     fireEvent.contextMenu(resource);
-    fireEvent.click(screen.getByRole('menuitem', { name: /新建文件夹|New folder/ }));
+    const create = screen.getByRole('menuitem', { name: /^(新建|Create)$/ });
+    fireEvent.click(create);
+    expect(create).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(await screen.findByRole('menuitem', { name: /新建文件夹|New folder/ }));
     const input = await screen.findByRole('textbox', { name: /新建文件夹|New folder/ });
     await act(async () => {
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));

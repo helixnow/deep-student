@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => null) }));
@@ -100,7 +100,7 @@ async function mount(k?: UiKernel) {
   await screen.findByRole('treeitem', { name: /课堂笔记/ });
 }
 
-const menu = () => document.querySelector('.nwt-context-menu[role=menu]');
+const menu = () => document.querySelector('.nwt-context-menu[role=menu]:not([data-notes-tree-submenu])');
 const rows = () => Array.from(menu()?.querySelectorAll('[role=menuitem], [role=separator]') ?? [])
   .map((row) => (row.getAttribute('role') === 'separator' ? '—' : row.textContent?.trim()));
 
@@ -116,7 +116,22 @@ function closeMenu() {
 const describeEntries = (entries: readonly SlotEntry<unknown>[]) => entries.map(({ id, order, owner, origin }) => ({ id, order, owner, origin }));
 const notesTreeRows = (k: UiKernel) => k.slots.list<ResourceMenuValue>('resource.contextMenu').filter((entry) => entry.owner === 'dstu.ui.menu');
 
-const NOTE_ROWS = ['打开', '在右侧分屏打开', '收藏', '重命名', '—', '新建笔记', '新建文件夹', '新建导图', '新建学习笔记', '—', '删除'];
+const NOTE_ROWS = ['打开', '在右侧分屏打开', '收藏', '重命名', '—', '新建', '—', '删除'];
+const CREATE_ROWS = ['新建笔记', '新建文件夹', '新建导图', '新建学习笔记'];
+
+function checkCreateSubmenu() {
+  const trigger = screen.getByRole('menuitem', { name: '新建' });
+  expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  fireEvent.click(trigger);
+  expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  const submenu = screen.getByRole('menu', { name: '新建' });
+  const actions = within(submenu).getAllByRole('menuitem');
+  expect(actions.map((action) => action.textContent?.trim())).toEqual(CREATE_ROWS);
+  for (const action of actions) expect(action).toBeEnabled();
+  fireEvent.keyDown(actions[0]!, { key: 'ArrowLeft' });
+  expect(trigger).toHaveFocus();
+  expect(trigger).toHaveAttribute('aria-expanded', 'false');
+}
 
 describe('resource.contextMenu in the notes workspace tree (FE-B9)', () => {
   it('holds the notes tree rows, owned by dstu.ui.menu, and the tree shows the same menu with or without the kernel', async () => {
@@ -126,14 +141,18 @@ describe('resource.contextMenu in the notes workspace tree (FE-B9)', () => {
 
     await mount();
     const note = openMenuOn(/课堂笔记/);
+    checkCreateSubmenu();
     closeMenu();
     const mindmap = openMenuOn(/章节导图/);
+    checkCreateSubmenu();
     cleanup();
 
     await mount(k);
     expect(openMenuOn(/课堂笔记/)).toEqual(note);
+    checkCreateSubmenu();
     closeMenu();
     expect(openMenuOn(/章节导图/)).toEqual(mindmap);
+    checkCreateSubmenu();
     expect(note).toEqual(NOTE_ROWS);
   });
 
@@ -155,8 +174,9 @@ describe('resource.contextMenu in the notes workspace tree (FE-B9)', () => {
 
     // The vitest react-i18next mock only knows the locale files, so the v1 label shows as its plugin-namespaced key.
     expect(openMenuOn(/课堂笔记/)).toEqual([
-      '打开', '在右侧分屏打开', '收藏', '重命名', '—', '复制链接', '新建笔记', 'example.export:export', '新建文件夹', '新建导图', '新建学习笔记', '—', '删除',
+      '打开', '在右侧分屏打开', '收藏', '重命名', '—', '复制链接', '新建', 'example.export:export', '—', '删除',
     ]);
+    checkCreateSubmenu();
     fireEvent.click(screen.getByRole('menuitem', { name: '复制链接' }));
     expect(copy).toHaveBeenCalledWith('note_1', null);
     expect(menu()).toBeNull();
@@ -173,6 +193,7 @@ describe('resource.contextMenu in the notes workspace tree (FE-B9)', () => {
       await k.unload('example.export');
     });
     expect(openMenuOn(/课堂笔记/)).toEqual(NOTE_ROWS);
+    checkCreateSubmenu();
   });
 
   it('leaves out a community row that throws and reports it; a throwing run is reported, the menu still closes', async () => {
@@ -191,6 +212,7 @@ describe('resource.contextMenu in the notes workspace tree (FE-B9)', () => {
     await mount(k);
 
     expect(openMenuOn(/课堂笔记/)).toEqual([...NOTE_ROWS, 'throws']);
+    checkCreateSubmenu();
     expect(k.errors.list('example.broken-row')[0]).toMatchObject({ slot: 'resource.contextMenu', entryId: 'broken', phase: 'render' });
     fireEvent.click(screen.getByRole('menuitem', { name: 'throws' }));
     expect(k.errors.list('example.broken-run')[0]).toMatchObject({ slot: 'resource.contextMenu', entryId: 'throws', phase: 'report' });

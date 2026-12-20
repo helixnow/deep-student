@@ -551,6 +551,11 @@ describe('MindMap Toolbar & Panels Workbench Interaction & IO Convergence', () =
         store,
       );
 
+      const branch = screen.getByRole('menuitem', { name: '分支布局' });
+      expect(screen.queryByTestId('mm-ctx-branch-structure')).toBeNull();
+      fireEvent.click(branch);
+      expect(branch).toHaveAttribute('aria-expanded', 'true');
+
       fireEvent.click(screen.getByTestId('mm-ctx-structure-timeline'));
       expect(store.getState().document.root.children[0].structureClass).toBe('timeline');
 

@@ -1647,20 +1647,21 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     { target: 'window', type: 'keydown', listener: dismissTabContextMenuOnEscape },
   ] : [], [dismissTabContextMenu, dismissTabContextMenuOnEscape, tabContextMenu]);
 
+  // Clamping x/y after measuring the menu must not clear the originating tab.
+  const tabContextMenuKey = tabContextMenu?.key;
   useEffect(() => {
-    if (!tabContextMenu) return;
+    if (!tabContextMenuKey) return;
     const trigger = tabContextTriggerRef.current;
-    const menu = contextMenuRef.current;
     const frame = window.requestAnimationFrame(() => {
-      menu?.querySelector<HTMLElement>('[role="menuitemcheckbox"]')?.focus();
+      contextMenuRef.current?.querySelector<HTMLElement>('[role="menuitemcheckbox"]')?.focus();
     });
-  return () => {
+    return () => {
       window.cancelAnimationFrame(frame);
       if (restoreTabContextFocusRef.current && trigger?.isConnected) trigger.focus();
       restoreTabContextFocusRef.current = false;
       if (tabContextTriggerRef.current === trigger) tabContextTriggerRef.current = null;
     };
-  }, [tabContextMenu]);
+  }, [tabContextMenuKey]);
 
   const onCloseTabShortcut = useCallback((event: Event) => {
     if (!(event instanceof KeyboardEvent) || !isCloseTabShortcut(event)) return;
