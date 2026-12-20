@@ -13,6 +13,10 @@
     "renderIssueMore": "（另有 {{count}} 个问题）"
   },
   "today": {
+    "preview": "预览，不改排程",
+    "previewPrev": "上一张",
+    "previewNext": "下一张",
+    "previewExit": "结束预览",
     "title": "今日复习",
     "loading": "正在加载到期卡片…",
     "dueCount": "{{count}} 张待复习",

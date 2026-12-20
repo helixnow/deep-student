@@ -10,6 +10,7 @@ import type { AnkiLibraryDeckCount } from '@/types';
 import { useFsrsReviewStore } from '../store/fsrsReviewStore';
 import { buildDeckTree, type DeckTreeNode } from '../library/deckTree';
 import { toReviewContent } from '../library/libraryView';
+import { useLatestCardLookup } from '../hooks/useLatestCardLookup';
 
 /** 一次牌组复习最多取的到期卡（卡片库分页上限） */
 const DECK_DUE_LIMIT = 200;
@@ -34,6 +35,7 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
   const setScreen = useFsrsReviewStore((s) => s.setScreen);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [busyPath, setBusyPath] = useState<string | null>(null);
+  const beginLookup = useLatestCardLookup();
 
   const tree = useMemo(() => buildDeckTree(decks ?? []), [decks]);
   const rows = useMemo(() => visibleRows(tree, expanded), [tree, expanded]);
@@ -55,6 +57,7 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
   // 卡片库 API / 通知 / 库 store 点击时才加载，今日屏的静态依赖保持不变（同「今天多学」）
   const startDeck = useCallback(async (node: DeckTreeNode, kind: 'due' | 'new') => {
     if (busyPath !== null) return;
+    const isCurrent = beginLookup();
     setBusyPath(node.path);
     let notify: typeof import('@/components/UnifiedNotification').showGlobalNotification | null = null;
     try {
@@ -62,6 +65,7 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
         import('@/utils/chatApi'),
         import('@/components/UnifiedNotification'),
       ]);
+      if (!isCurrent()) return;
       notify = showGlobalNotification;
       const response = await listAnkiLibraryCards({
         deck: node.path,
@@ -70,6 +74,7 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
         page: 1,
         page_size: kind === 'due' ? DECK_DUE_LIMIT : DECK_NEW_BATCH,
       });
+      if (!isCurrent()) return;
       const cards = response.items ?? [];
       if (cards.length === 0) {
         notify('info', t('today.decks.empty'));
@@ -77,17 +82,19 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
       }
       await startBatchSession(cards.map((card) => card.id), cards.map(toReviewContent));
     } catch {
-      notify?.('error', t('today.decks.failed'));
+      if (isCurrent()) notify?.('error', t('today.decks.failed'));
     } finally {
       setBusyPath(null);
     }
-  }, [busyPath, startBatchSession, t]);
+  }, [beginLookup, busyPath, startBatchSession, t]);
 
   const openInLibrary = useCallback(async (node: DeckTreeNode) => {
+    const isCurrent = beginLookup();
     const { useFlashcardsLibraryStore } = await import('../store/libraryStore');
+    if (!isCurrent()) return;
     useFlashcardsLibraryStore.getState().setDeckFilter(node.path);
     setScreen('library');
-  }, [setScreen]);
+  }, [beginLookup, setScreen]);
 
   // 只有一个牌组时与「开始复习」等价；没有任何可做的也不占今日屏
   const actionable = tree.some((node) => node.due > 0 || node.new > 0);

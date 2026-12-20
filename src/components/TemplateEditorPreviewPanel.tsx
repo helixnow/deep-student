@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Sun, Moon, WarningCircle, CaretDown, CaretRight } from '@phosphor-icons/react';
 import { IframePreview } from './SharedPreview';
+import { buildCardFaceCss } from './anki/utils/cardFaceStyles';
 import { Input } from './ui/shad/Input';
 import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
@@ -34,13 +35,6 @@ interface TemplateEditorPreviewPanelProps {
   showSampleEditor?: boolean;
 }
 
-/** Anki 夜间模式约定：body/根节点带 night_mode class，模板 CSS 可用 .night_mode 适配 */
-const DARK_PREVIEW_CSS = `
-:root { color-scheme: dark; }
-body { background: #1c1c1f; }
-.template-editor-night-root { background: #1c1c1f; color: #e4e4e7; min-height: 100%; }
-`;
-
 const formatSampleValue = (value: unknown): string => {
   if (value === undefined || value === null) return '';
   if (typeof value === 'string') return value;
@@ -72,14 +66,12 @@ export const TemplateEditorPreviewPanel: React.FC<TemplateEditorPreviewPanelProp
   const { t } = useTranslation('anki');
   const [sampleOpen, setSampleOpen] = useState(!compact);
 
-  const effectiveHtml = useMemo(
-    () => (darkPreview
-      ? `<div class="night_mode nightMode template-editor-night-root">${html}</div>`
-      : html),
-    [darkPreview, html],
-  );
+  // 与模板库、复习卡面共用 Anki 文档结构；编辑器的预览开关独立于应用主题。
   const effectiveCss = useMemo(
-    () => (darkPreview ? `${css}\n${DARK_PREVIEW_CSS}` : css),
+    () => buildCardFaceCss(css, {
+      darkMode: darkPreview,
+      surfaceColor: darkPreview ? '#14161a' : '#ffffff',
+    }),
     [darkPreview, css],
   );
 
@@ -169,7 +161,7 @@ export const TemplateEditorPreviewPanel: React.FC<TemplateEditorPreviewPanelProp
           darkPreview ? 'bg-foreground/95 dark:bg-background' : 'bg-background',
         )}
       >
-        <IframePreview htmlContent={effectiveHtml} cssContent={effectiveCss} />
+        <IframePreview htmlContent={html} cssContent={effectiveCss} fidelity="anki" darkMode={darkPreview} />
       </div>
 
       {/* 示例数据快速编辑 */}

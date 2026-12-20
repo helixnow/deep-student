@@ -70,12 +70,12 @@ const harness = vi.hoisted(() => {
       });
       return id;
     }),
-    // 模拟真实 updateTemplate：version 拆出做 expected_version CAS，其余字段合并
+    // 模拟真实 updateTemplate：以显式 expected_version 做 CAS，version 由后端递增
     updateTemplate: vi.fn(async (templateId: string, templateData: Record<string, unknown>) => {
       const template = find(templateId);
       if (!template) throw new Error('模板不存在');
-      const { version, id: _id, created_at: _c, updated_at: _u, ...rest } = templateData ?? {};
-      if (typeof version === 'string' && version !== template.version) {
+      const { expected_version, version: _version, id: _id, created_at: _c, updated_at: _u, ...rest } = templateData ?? {};
+      if (typeof expected_version === 'string' && expected_version !== template.version) {
         throw new Error('optimistic_lock_failed');
       }
       Object.assign(template, rest);
@@ -174,6 +174,22 @@ afterEach(() => {
 });
 
 describe('templates manifest 能力表契约', () => {
+  it('切换被草稿拦截时提示编辑器忙，不误报模板不存在', async () => {
+    const surface = buildSurface();
+    const snapshot = surface.snapshot();
+    cleanups.push(registerTemplateAgentSurface(WINDOW_ID, {
+      ...surface,
+      snapshot: () => ({ ...snapshot, activeTab: 'create', editorBusy: true }),
+      openTemplate: () => false,
+    }));
+    const result = await templatesAgentManifest.execute?.(ctx, {
+      name: 'openTemplate',
+      args: { templateId: 'tpl-custom' },
+      targetRef: templateRef('tpl-custom'),
+    });
+    expect(result).toMatchObject({ handled: false, changed: false, code: 'ACTION_UNAVAILABLE' });
+  });
+
   it('风险与可逆性如实标注：delete 为 high 且 reversible:false', () => {
     const byName = new Map(templatesAgentManifest.capabilities.map((cap) => [cap.name, cap]));
     expect(byName.get('createTemplate')).toMatchObject({ risk: 'medium', mutates: true, reversible: true });
@@ -251,6 +267,9 @@ describe('renameTemplate', () => {
     });
     expect(result).toMatchObject({ handled: true, changed: true, acknowledged: true });
     expect(harness.templateManager.getTemplateById('tpl-custom')?.name).toBe('改名后');
+    expect(harness.templateManager.updateTemplate).toHaveBeenCalledWith(
+      'tpl-custom', expect.objectContaining({ expected_version: '1.0.0' }),
+    );
     expect(result?.undo?.inverse).toMatchObject({
       name: 'renameTemplate',
       args: { templateId: 'tpl-custom', name: '我的模板' },
@@ -308,6 +327,9 @@ describe('updateTemplateContent', () => {
     });
     expect(result).toMatchObject({ handled: true, changed: true, acknowledged: true });
     expect(harness.templateManager.getTemplateById('tpl-custom')?.front_template).toBe('<div>{{Front}} v2</div>');
+    expect(harness.templateManager.updateTemplate).toHaveBeenCalledWith(
+      'tpl-custom', expect.objectContaining({ expected_version: '1.0.0' }),
+    );
     expect(result?.undo?.inverse).toMatchObject({
       name: 'updateTemplateContent',
       args: {

@@ -678,7 +678,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   // 滑动评分手势：翻面后拖动卡面评分（左=Again 右=Good 上=Easy 下=Hard），
   // 手势逻辑与视觉反馈见 useSwipeRating / ReviewCardSurface。
   const swipeEnabled =
-    flipped && !ratingBusy && !editing && !loading && !sessionDone && Boolean(current);
+    isActive && flipped && !ratingBusy && !editing && !loading && !sessionDone && Boolean(current);
   // F07：只有一张学习卡时，评分后回插的是同一张卡，cardKey 不变 → flyout 飞出
   // 状态不会复位，下一次展示可能不可见。叠加 sessionRatedCount 作为「本轮作答」
   // 身份，使每次评分/撤销都触发一次复位。

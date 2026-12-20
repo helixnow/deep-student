@@ -233,6 +233,8 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
    * - list-only failure → 维持原有 stale banner / 整页错误态语义。
    */
   const load = useCallback(async () => {
+    // 恢复、重试等操作可能在切走或卸载后才完成。等重新可见时统一读取。
+    if (!onLatestLoadSettledRef.current || document.hidden) return;
     const generation = ++loadGenerationRef.current;
     let nextHasActive = hasActiveRef.current;
     // allSettled 永不 reject，无需 try/catch；generation 守卫语义不变
@@ -247,6 +249,7 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
       nextHasActive = s.some(session => classify(session) === 'active');
       hasActiveRef.current = nextHasActive;
       setSessions(s);
+      setExpandedId(id => id && !s.some(session => session.documentId === id) ? null : id);
       setLoadError(null);
     } else {
       debugLog.error('[AnkiTasks] list load failed:', listResult.reason);
@@ -299,11 +302,14 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
     void load(); // 首次加载完成后，再按实际任务状态安排 5s/30s timer。
 
     const handleVisibility = () => {
-      if (!document.hidden && effectActive) {
-        if (timerId) clearTimeout(timerId);
-        timerId = null;
-        void load();
+      if (!effectActive) return;
+      if (timerId) clearTimeout(timerId);
+      timerId = null;
+      if (document.hidden) {
+        loadGenerationRef.current += 1;
+        return;
       }
+      void load();
     };
     document.addEventListener('visibilitychange', handleVisibility);
 
@@ -414,8 +420,8 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
     if (filter !== 'all') {
       list = list.filter(s => classify(s) === filter);
     }
-    if (search.trim()) {
-      const q = search.toLowerCase();
+    const q = search.trim().toLowerCase();
+    if (q) {
       list = list.filter(
         s =>
           (s.documentName || '').toLowerCase().includes(q) ||
@@ -677,6 +683,14 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
                       {t('taskDashboard.preventSleep')}
                     </DsButton>
                   </CommonTooltip>
+                </span>
+              ) : loadError || sessions.length === 0 ? (
+                <span className="text-muted-foreground">{loadError ? '—' : 0}</span>
+              ) : groups.attention.length > 0 ? (
+                <span className="inline-flex items-center gap-1.5 text-warning">
+                  <Warning size={12} />
+                  <span>{t('taskDashboard.sectionAttention')}</span>
+                  <span className="font-mono tabular-nums">{groups.attention.length}</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5">
@@ -992,13 +1006,13 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
               <SettingsVirtualList
                 items={sortedAndFiltered.map((s): SettingsVirtualItem => ({
                   key: s.documentId,
-                  estimateSize: expandedId === s.documentId ? 320 : 48,
+                  estimateSize: isViewActive && expandedId === s.documentId ? 320 : 48,
                   render: () => (
                     <SessionRow
                       key={s.documentId}
                       session={s}
                       isSmallScreen={isSmallScreen}
-                      expanded={expandedId === s.documentId}
+                      expanded={isViewActive && expandedId === s.documentId}
                       onToggle={() => setExpandedId(p => (p === s.documentId ? null : s.documentId))}
                       onJump={() => s.sourceSessionId && onNavigateToChat?.(s.sourceSessionId)}
                       onRefresh={load}

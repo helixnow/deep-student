@@ -59,6 +59,7 @@ import {
 } from '../store/libraryStore';
 import { useFsrsReviewStore } from '../store/fsrsReviewStore';
 import { acceptsManualCard, type ReviewEditTemplate } from '../reviewCardEditFields';
+import { useLatestCardLookup } from '../hooks/useLatestCardLookup';
 import { LibraryCardRow } from '../library/LibraryCardRow';
 import { useFlashcardsMobileChrome } from '../useFlashcardsMobileChrome';
 import {
@@ -353,6 +354,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const [pendingCsvImport, setPendingCsvImport] = useState<PendingCsvImport | null>(null);
   const [apkgImportSummary, setApkgImportSummary] = useState<ApkgImportSummary | null>(null);
   const [studyingImportedDeck, setStudyingImportedDeck] = useState(false);
+  const beginImportedLookup = useLatestCardLookup(apkgImportSummary);
   const studyableImportCount = apkgImportSummary
     ? Math.max(0, apkgImportSummary.importedCards - apkgImportSummary.reviewSuspended)
     : 0;
@@ -1130,6 +1132,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   const handleStudyImportedDeck = useCallback(async () => {
     if (!apkgImportSummary || studyingImportedDeck) return;
+    const isCurrent = beginImportedLookup();
     setStudyingImportedDeck(true);
     try {
       const { documentId, deckFilterPath, importedCards, legacyCards } = apkgImportSummary;
@@ -1143,6 +1146,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         sort: 'created',
         sort_desc: true,
       })).items;
+      if (!isCurrent()) return;
       const playable = cards.filter(card => !card.suspended && (!documentId || card.sourceId === documentId));
       if (playable.length === 0) {
         showGlobalNotification(
@@ -1161,10 +1165,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         playable.map((card) => card.id),
         playable.map(toReviewContent),
       );
-      if (started) {
+      if (started && isCurrent()) {
         setApkgImportSummary(null);
       }
     } catch {
+      if (!isCurrent()) return;
       showGlobalNotification(
         'error',
         translate('common:flashcards_import_banner.study_failed', {
@@ -1174,10 +1179,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     } finally {
       setStudyingImportedDeck(false);
     }
-  }, [apkgImportSummary, studyingImportedDeck, startBatchSession, translate]);
+  }, [apkgImportSummary, beginImportedLookup, studyingImportedDeck, startBatchSession, translate]);
 
   const handleFilterImportedDeck = useCallback(() => {
     if (!apkgImportSummary || apkgImportSummary.deckFilterPath === null) return;
+    beginImportedLookup();
     resetScrollPosition();
     const libStore = useFlashcardsLibraryStore.getState();
     useFlashcardsLibraryStore.setState({
@@ -1189,7 +1195,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       actionError: null,
     });
     void libStore.load('', 1);
-  }, [apkgImportSummary, resetScrollPosition]);
+  }, [apkgImportSummary, beginImportedLookup, resetScrollPosition]);
 
   const csvEffectiveFallbackDeck = useMemo(
     () => csvTargetDeck.trim() || (deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : ''),

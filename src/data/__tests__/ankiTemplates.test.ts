@@ -24,6 +24,19 @@ describe('TemplateManager lazy loading, recovery guard, and error formatting', (
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
+  it('uses the cached version for legacy updates and ignores a version typed into a form', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => (
+      cmd === 'get_all_custom_templates' ? [{ id: 'a', version: '1.1.0' }] : null
+    ));
+    const manager = new TemplateManager();
+    await manager.loadTemplates();
+    await manager.updateTemplate('a', { name: 'Updated', version: '9.9.9' });
+    expect(invokeMock).toHaveBeenCalledWith('update_custom_template', {
+      templateId: 'a',
+      request: { name: 'Updated', expected_version: '1.1.0' },
+    });
+  });
+
   it('guards template loading while a data recovery shell is mounted', async () => {
     const shell = document.createElement('div');
     shell.setAttribute('data-recovery-shell', 'true');

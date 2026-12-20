@@ -462,6 +462,38 @@ describe('LibraryScreen .apkg / .csv import & targetDeck (S2-09)', () => {
     }
   });
 
+  it('does not open a late study session after dismissing the import summary', async () => {
+    const study = vi.spyOn(useFsrsReviewStore.getState(), 'startBatchSession').mockResolvedValue(true);
+    const imported = vi.spyOn(useFlashcardsLibraryStore.getState(), 'importApkg').mockResolvedValue({
+      status: 'imported', documentId: 'doc', importedCards: 1, reviewEnqueued: 1, reviewWithHistory: 0,
+      mediaImported: 0,
+    });
+    try {
+      render(<LibraryScreen />);
+      await waitFor(() => expect(useFlashcardsLibraryStore.getState().loading).toBe(false));
+      fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+      fireEvent.click(screen.getByTestId('fc-lib-import-apkg'));
+      await act(async () => {
+        fireEvent.change(screen.getByTestId('fc-lib-apkg-file-input'), {
+          target: { files: [new File(['PK'], 'Biology.apkg')] },
+        });
+      });
+      let finish!: (value: AnkiLibraryListResponse) => void;
+      mocks.listAnkiLibraryCards.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      fireEvent.click(await screen.findByTestId('fc-lib-apkg-summary-study'));
+      fireEvent.click(screen.getByTestId('fc-lib-apkg-summary-dismiss'));
+      await act(async () => finish({
+        items: [{ id: 'late', sourceId: 'doc', front: 'Q', back: 'A', tags: [], task_id: 't', images: [],
+          created_at: '', updated_at: '', enqueued: true, suspended: false, isDue: true }],
+        page: 1, pageSize: 20, total: 1,
+      }));
+      expect(study).not.toHaveBeenCalled();
+    } finally {
+      imported.mockRestore();
+      study.mockRestore();
+    }
+  });
+
   it('keeps the deck accessible when every imported card is suspended', async () => {
     const imported = vi.spyOn(useFlashcardsLibraryStore.getState(), 'importApkg').mockImplementation(async () => {
       useFlashcardsLibraryStore.setState({

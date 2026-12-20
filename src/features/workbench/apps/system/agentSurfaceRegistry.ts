@@ -7,6 +7,8 @@ export interface TemplateAgentItem {
 
 export interface TemplateAgentSnapshot {
   activeTab: 'browse' | 'edit' | 'create';
+  /** 未保存或正在提交时禁止切换到其他模板。 */
+  editorBusy?: boolean;
   selectedTemplateId: string | null;
   searchQuery: string;
   loading: boolean;
