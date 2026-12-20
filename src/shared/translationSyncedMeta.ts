@@ -45,7 +45,8 @@ export interface TranslationSyncedMeta {
   translatedAt: number;
 }
 
-function sanitizeSyncedGlossary(value: unknown): Array<[string, string]> | undefined {
+/** [] 明确记录未使用术语。缺失或无法识别的旧值不推定为空。 */
+export function sanitizeSyncedGlossary(value: unknown): Array<[string, string]> | undefined {
   if (!Array.isArray(value)) return undefined;
   const pairs: Array<[string, string]> = [];
   for (const item of value) {
@@ -53,7 +54,7 @@ function sanitizeSyncedGlossary(value: unknown): Array<[string, string]> | undef
       pairs.push([item[0], item[1]]);
     }
   }
-  return pairs.length > 0 ? pairs : undefined;
+  return value.length === 0 || pairs.length > 0 ? pairs : undefined;
 }
 
 export function sanitizeTranslationSyncedMeta(value: unknown): TranslationSyncedMeta | undefined {

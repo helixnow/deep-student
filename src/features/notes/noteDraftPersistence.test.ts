@@ -3,6 +3,23 @@ import { invoke } from '@tauri-apps/api/core';
 import { deleteNoteDraft, loadNoteDrafts, newDurableDraft, persistNoteDraft } from './noteDraftPersistence';
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 describe('durable failed drafts', () => {
+  it('does not use a newer draft revision to delete the version selected in another pane', async () => {
+    let revision = 0;
+    vi.mocked(invoke).mockImplementation(async (command, args: any) => {
+      if (args.request.expected_revision !== (revision || null)) throw new Error('notes.state_conflict');
+      return { ...args.request, revision: ++revision, deleted: command === 'notes_state_delete' };
+    });
+    const first = newDurableDraft('first', 'offline', undefined, 'window');
+    await persistNoteDraft('same-note', first);
+    const selected = { ...first };
+    const newer = newDurableDraft('newer', 'offline', undefined, 'window', first);
+    await persistNoteDraft('same-note', newer);
+    await expect(deleteNoteDraft('same-note', selected)).rejects.toThrow('notes.state_conflict');
+    expect(revision).toBe(2);
+    await deleteNoteDraft('same-note', newer);
+    expect(revision).toBe(3);
+  });
+
   it('serializes updates and deletes using backend-confirmed CAS revisions', async () => {
     const requests: any[] = [];
     vi.mocked(invoke).mockImplementation(async (_command, args: any) => {

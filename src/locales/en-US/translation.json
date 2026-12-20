@@ -348,6 +348,8 @@
     "version_history_count": "{{count}} previous versions",
     "restore_previous": "Restore previous",
     "restored_previous": "Restored previous translation",
+    "unknown_glossary_hint": "Restoring this version will clear the glossary because it has no saved terms.",
+    "restored_unknown_glossary": "Translation restored with an empty glossary. Check the terms because this version has no glossary record.",
     "swapped_undo_hint": "Swapped source and translation",
     "swapped_lang_only_hint": "Swapped languages while keeping source text",
     "undo_swap": "Undo swap",

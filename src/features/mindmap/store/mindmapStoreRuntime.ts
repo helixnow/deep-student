@@ -41,7 +41,7 @@ export type MindMapStoreGet = Parameters<MindMapImmerStateCreator>[1];
 export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStoreGet) {
   let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let retrySaveTimer: ReturnType<typeof setTimeout> | null = null;
-  /** save() 在保存中被调用时置位，当前保存结束后自动补一次保存（可见性 flush 不再空跑） */
+  /** 保存中再次请求或冲突刷新遇到正在编辑的节点时置位，等待保存完成或编辑器关闭后补存。 */
   let pendingSaveRequested = false;
   let documentGeneration = 0;
   // 仅由实际编辑根节点产生。替换文档、读入文件和保存子节点都不申请改名。
@@ -148,15 +148,18 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
   const persistDraftNow = (force = false) => {
     cancelDraftIdle();
     const s = get();
-    if (!s.isDirty || !s.mindmapId) return;
+    if (!s.isDirty || !s.mindmapId) return false;
 
     const lastVersion = lastDraftVersionByMindmap.get(s.mindmapId);
-    if (!force && lastVersion === s._documentVersion) return;
+    if (!force && lastVersion === s._documentVersion) return true;
 
     const draft = buildDraftPayload();
-    if (!draft) return;
-    writeDraft(draft);
+    if (!draft || !writeDraft(draft)) {
+      lastDraftVersionByMindmap.delete(s.mindmapId);
+      return false;
+    }
     lastDraftVersionByMindmap.set(s.mindmapId, s._documentVersion);
+    return true;
   };
 
   const scheduleDraftPersist = () => {

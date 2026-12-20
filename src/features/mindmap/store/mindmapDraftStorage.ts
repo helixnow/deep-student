@@ -230,7 +230,8 @@ export const readDraft = (mindmapId: string): MindMapDraftPayload | null => {
   return sessionAt > localAt ? session : local;
 };
 
-export const writeDraft = (payload: MindMapDraftPayload): void => {
+/** 仅完整落盘时返回 true。精简副本可供救急，仍需在下次同步时重试原图。 */
+export const writeDraft = (payload: MindMapDraftPayload): boolean => {
   const storage = getDraftStorage();
   const session = getDraftSessionStorage();
   const key = getDraftKey(payload.mindmapId);
@@ -241,7 +242,7 @@ export const writeDraft = (payload: MindMapDraftPayload): void => {
   } catch (serializeError) {
     console.error('[MindMapStore] Failed to serialize draft payload:', serializeError);
     notifyDraftSaveFailureThrottled(payload.mindmapId);
-    return;
+    return false;
   }
 
   if (storage) {
@@ -253,7 +254,7 @@ export const writeDraft = (payload: MindMapDraftPayload): void => {
       } catch {
         // ignore
       }
-      return;
+      return true;
     } catch (error) {
       console.error('[MindMapStore] Failed to write draft to localStorage:', error);
     }
@@ -263,7 +264,7 @@ export const writeDraft = (payload: MindMapDraftPayload): void => {
   if (session) {
     try {
       session.setItem(key, serialized);
-      return;
+      return true;
     } catch (sessionError) {
       console.error('[MindMapStore] Failed to write full draft to sessionStorage:', sessionError);
     }
@@ -282,14 +283,14 @@ export const writeDraft = (payload: MindMapDraftPayload): void => {
           } catch {
             // ignore
           }
-          return;
+          return false;
         } catch {
           // continue to sessionStorage fallback
         }
       }
       if (session) {
         session.setItem(key, compactSerialized);
-        return;
+        return false;
       }
     } catch (compactError) {
       console.error('[MindMapStore] Failed to write compact draft fallback:', compactError);
@@ -297,6 +298,7 @@ export const writeDraft = (payload: MindMapDraftPayload): void => {
   }
 
   notifyDraftSaveFailureThrottled(payload.mindmapId);
+  return false;
 };
 
 export const removeDraftFromStorage = (mindmapId: string): void => {
@@ -446,7 +448,8 @@ export const readConflictSnapshot = (mindmapId: string): MindMapConflictSnapshot
   for (let i = 1; i < candidates.length; i += 1) {
     const cur = candidates[i];
     const curAt = Date.parse(cur.savedAt || '');
-    if (!Number.isNaN(curAt) && (Number.isNaN(bestAt) || curAt >= bestAt)) {
+    // 同一时间戳优先保留内存里的全量版本，磁盘副本可能因配额而剥离了内联图片。
+    if (!Number.isNaN(curAt) && (Number.isNaN(bestAt) || curAt > bestAt)) {
       best = cur;
       bestAt = curAt;
     }

@@ -296,11 +296,12 @@ export function useEssayGradingStream() {
         const unlisten = await listen<GradingStreamEvent>(
           `essay_grading_stream_${request.stream_session_id}`,
           (event) => {
+            // 新一轮会重置共享 ref。旧监听器已排队的事件只能靠本次运行的闭包拦截，
+            // 否则迟到的 complete/error 还会卸掉新一轮的监听器与超时计时器。
+            if (settled || settledRef.current || !isActiveRef.current) return;
             const payload = event.payload;
 
             if (payload.type === 'data') {
-              // 活跃/结算守卫：防止取消或超时后迟到的 data 事件导致状态闪烁
-              if (!isActiveRef.current || settledRef.current) return;
               // 收到数据重置滑动超时
               resetTimeout();
               // A6-11: 后端只回传增量 chunk，前端自行累加（startGrading 已把 gradingResult 重置为空）
@@ -326,11 +327,6 @@ export function useEssayGradingStream() {
             }
 
             if (payload.type === 'complete') {
-              if (!isActiveRef.current || settledRef.current) {
-                console.warn('[EssayGrading] 收到 complete 事件但批改已结束，忽略');
-                return;
-              }
-
               settle('completed');
               safeSetState((prev) => ({
                 ...prev,
@@ -350,10 +346,6 @@ export function useEssayGradingStream() {
             }
 
             if (payload.type === 'error') {
-              if (!isActiveRef.current || settledRef.current) {
-                console.warn('[EssayGrading] 收到 error 事件但批改已结束，忽略');
-                return;
-              }
               const message = payload.message || t('essay_grading:errors.grading_failed');
               const classification = classifyGradingError(message);
               fail(new Error(message));
@@ -373,8 +365,6 @@ export function useEssayGradingStream() {
             }
 
             if (payload.type === 'cancelled') {
-              // 本地取消路径已提前结算时，后端 cancelled 事件在此被守卫忽略
-              if (!isActiveRef.current || settledRef.current) return;
               settle('cancelled');
               safeSetState((prev) => ({
                 ...prev,
@@ -503,12 +493,23 @@ export function useEssayGradingStream() {
   }, [cleanup, safeSetState]);
 
   /**
-   * 手动设置批改结果
+   * 加载已保存轮次。迟到的历史记录不能中断批改，切换轮次也不能继承旧请求的错误和重试入口。
    */
   const setGradingResult = useCallback((text: string) => {
+    if (isActiveRef.current) return;
+    lastRequestRef.current = null;
     safeSetState((prev) => ({
       ...prev,
       gradingResult: text,
+      error: null,
+      errorKind: null,
+      errorRetryable: null,
+      canRetry: false,
+      isPartialResult: false,
+      currentRoundId: null,
+      finalScore: null,
+      finalParsedScore: null,
+      charCount: Array.from(text).length,
     }));
   }, [safeSetState]);
 

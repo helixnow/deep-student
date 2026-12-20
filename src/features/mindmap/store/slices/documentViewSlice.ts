@@ -23,6 +23,15 @@ export const createDocumentViewSlice: MindMapSliceCreator<
 > = (set, get, rt) => {
   const { scheduleDraftPersist, captureUiSnapshot, pushHistory, debounceSave } = rt;
 
+  // 冲突刷新让位于未提交的编辑器。即使取消编辑（没有下一次文档变更），也要续存原来的修改。
+  const resumeDeferredSave = () => {
+    if (!rt.pendingSaveRequested) return;
+    const state = get();
+    if (state.isSaving || state.editingNodeId || state.editingNoteNodeId) return;
+    rt.pendingSaveRequested = false;
+    if (state.isDirty) debounceSave();
+  };
+
   return {
     // 设置文档
     setDocument: (doc: MindMapDocument) => {
@@ -126,6 +135,7 @@ export const createDocumentViewSlice: MindMapSliceCreator<
         // 进入标题编辑时退出备注编辑
         if (nodeId) state.editingNoteNodeId = null;
       });
+      if (!nodeId) resumeDeferredSave();
     },
 
     // 设置正在编辑备注的节点
@@ -135,6 +145,7 @@ export const createDocumentViewSlice: MindMapSliceCreator<
         // 进入备注编辑时退出标题编辑
         if (nodeId) state.editingNodeId = null;
       });
+      if (!nodeId) resumeDeferredSave();
     },
 
     // 设置选中节点（同集跳过，避免 RF onSelectionChange ↔ controlled selected 空转）
