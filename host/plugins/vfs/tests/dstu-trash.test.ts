@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
@@ -197,9 +197,19 @@ describe('dstu trash commands', { timeout: 60_000 }, () => {
       name: '图',
       content: '{"root":{"id":"root","text":"根"}}',
     });
-    await invoke('dstu_soft_delete', { id: note.id, itemType: 'note' });
-    await invoke('dstu_soft_delete', { id: translation.id, itemType: 'translation' });
-    await invoke('dstu_soft_delete', { id: mindmap.id, itemType: 'mindmap' });
+    // The cross-type sort key is epoch milliseconds. Make the three
+    // instants distinct even when all three transactions fit in one tick.
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'], now: start });
+    try {
+      await invoke('dstu_soft_delete', { id: note.id, itemType: 'note' });
+      vi.setSystemTime(start + 1);
+      await invoke('dstu_soft_delete', { id: translation.id, itemType: 'translation' });
+      vi.setSystemTime(start + 2);
+      await invoke('dstu_soft_delete', { id: mindmap.id, itemType: 'mindmap' });
+    } finally {
+      vi.useRealTimers();
+    }
 
     const all = await invoke<DstuNode[]>('dstu_list_trash', { limit: 10 });
     expect(all.map(node => node.id)).toEqual([mindmap.id, translation.id, note.id]);
@@ -210,6 +220,24 @@ describe('dstu trash commands', { timeout: 60_000 }, () => {
 
     const page = await invoke<DstuNode[]>('dstu_list_trash', { limit: 1, offset: 1 });
     expect(page.map(node => node.id)).toEqual([translation.id]);
+  });
+
+  it('keeps tied translations and mind maps on distinct, repeatable trash pages', async () => {
+    const translation = await create({ type: 'translation', name: '译' });
+    const mindmap = await create({ type: 'mindmap', name: '图', content: '{"root":{"id":"root","text":"根"}}' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await invoke('dstu_soft_delete', { id: translation.id, itemType: 'translation' });
+      await invoke('dstu_soft_delete', { id: mindmap.id, itemType: 'mindmap' });
+    } finally {
+      vi.useRealTimers();
+    }
+    const all = await invoke<DstuNode[]>('dstu_list_trash', { limit: 2 });
+    expect(all.map(row => row.id).sort()).toEqual([translation.id, mindmap.id].sort());
+    expect(all[0]!.updatedAt).toBe(all[1]!.updatedAt);
+    const first = await invoke<DstuNode[]>('dstu_list_trash', { limit: 1, offset: 0 });
+    const second = await invoke<DstuNode[]>('dstu_list_trash', { limit: 1, offset: 1 });
+    expect([...first, ...second]).toEqual(all);
   });
 
   it('restores many paths atomically and keeps the transaction on failure', async () => {
