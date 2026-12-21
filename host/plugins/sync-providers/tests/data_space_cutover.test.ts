@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DataSpaceManager } from '../../../platform/storage/data-space.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
 
 const dirs: string[] = [];
 
@@ -27,7 +28,20 @@ function manager(base: string): DataSpaceManager {
 
 function seedSlot(dir: string, payload: string): void {
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'mistakes.db'), payload);
+  const storage = createStorageService({ baseDir: dir, dataLocalDir: dir });
+  try {
+    const db = storage.openFile(path.join(dir, 'mistakes.db'));
+    db.run('CREATE TABLE slot_data (payload TEXT NOT NULL)');
+    db.run('INSERT INTO slot_data VALUES (?)', [payload]);
+  } finally { storage.dispose(); }
+}
+
+function readSlot(dir: string) {
+  const storage = createStorageService({ baseDir: dir, dataLocalDir: dir });
+  try {
+    const db = storage.openFile(path.join(dir, 'mistakes.db'), { mustExist: true });
+    return db.pluck<string>('SELECT payload FROM slot_data');
+  } finally { storage.dispose(); }
 }
 
 function thrown(action: () => unknown): Error {
@@ -74,8 +88,8 @@ describe('sync_android_restart.rs data-space restart semantics', () => {
     const restarted = manager(base);
     await restarted.initializeOnStart();
     expect(restarted.activeSlot()).toBe('slotB');
-    expect(fs.readFileSync(path.join(restarted.activeDir(), 'mistakes.db'), 'utf8'))
-      .toBe('restored-from-webdav-backup');
+    expect(readSlot(restarted.activeDir())).toBe('restored-from-webdav-backup');
+    expect(readSlot(restarted.slotDir('slotA'))).toBe('current-device-data');
     const restartedLease = restarted.restoreCutoverPending();
     expect(restartedLease?.activation_committed).toBe(false);
     expect(thrown(() => restarted.completeRestoreCutover(restarted.activeDir())).message)
@@ -112,8 +126,24 @@ describe('sync_android_restart.rs data-space restart semantics', () => {
     await expect(restarted.initializeOnStart()).rejects.toThrow(/恢复维护租约目标 slotB 未激活/);
     expect(restarted.activeSlot()).toBe('slotA');
     expect(restarted.restoreCutoverPending()).toEqual(original.restore_cutover_pending);
-    expect(fs.readFileSync(path.join(restarted.slotDir('slotA'), 'mistakes.db'), 'utf8')).toBe('slot-a-data');
-    expect(fs.readFileSync(path.join(restarted.slotDir('slotB'), 'mistakes.db'), 'utf8')).toBe('slot-b-restored');
+    expect(readSlot(restarted.slotDir('slotA'))).toBe('slot-a-data');
+    expect(readSlot(restarted.slotDir('slotB'))).toBe('slot-b-restored');
+  });
+
+  it('rejects a nonempty invalid database before consuming the pending switch', async () => {
+    const base = tempDir();
+    const first = manager(base);
+    await first.initializeOnStart();
+    seedSlot(first.activeDir(), 'original data');
+    const file = path.join(first.inactiveDir(), 'mistakes.db');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'invalid database');
+    first.markRestoreCutoverPending('slotB', 'backup-damaged');
+    const original = first.readState();
+    await expect(manager(base).initializeOnStart()).rejects.toThrow(/mistakes\.db/);
+    expect(first.readState()).toEqual(original);
+    expect(readSlot(first.activeDir())).toBe('original data');
+    expect(fs.readFileSync(file, 'utf8')).toBe('invalid database');
   });
 
   it('restore_cutover_registration_guards_reject_invalid_input', async () => {

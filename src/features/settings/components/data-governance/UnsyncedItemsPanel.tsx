@@ -127,15 +127,6 @@ const KIND_SUGGESTION_KEYS = {
   invalidKey: "sync:unsynced.kind.invalidKey.suggestion",
 } as const;
 
-async function fetchUnsyncedItems() {
-  const config = await resolveCloudStorageConfig();
-  if (!config) return null;
-  const report = await invoke<UnsyncedItemsReport>("data_governance_list_unsynced_items", {
-    cloudConfig: toRuntimeCloudStorageConfig(config),
-  });
-  return { report, config };
-}
-
 export const UnsyncedItemsPanel: React.FC<{
   refreshSignal?: string | number;
   onRunSync?: () => void | boolean | Promise<void | boolean>;
@@ -152,67 +143,164 @@ export const UnsyncedItemsPanel: React.FC<{
     {},
   );
   const [configMissing, setConfigMissing] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [pendingError, setPendingError] = useState<string | null>(null);
+  const [pendingLoading, setPendingLoading] = useState(false);
+  const [runningSync, setRunningSync] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const syncInFlight = useRef(false);
+  const requests = useRef({ pending: 0, cloud: 0 });
+  const reportTarget = useRef<string>();
+  const rootChange = useRef(onRecordRootChange);
+  rootChange.current = onRecordRootChange;
+  const titleId = React.useId();
+  const section = useRef<HTMLElement>(null);
   const [error, setError] = useState<string | null>(null);
-  // 并发防抖：只采纳最后一次请求的结果
-  const requestSeq = useRef(0);
 
   const toggleTableExpanded = useCallback((dbId: string, tableName: string) => {
     const key = `${dbId}::${tableName}`;
     setExpandedTables((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
 
-  const refresh = useCallback(async () => {
-    const seq = ++requestSeq.current;
-    onRecordRootChange?.(null);
-    setLoading(true);
-    setError(null);
-    const localBreakdownPromise = enablePendingUploads
-      ? invoke<PendingBreakdownResponse>(
-          "data_governance_get_pending_breakdown",
-        ).catch(() => null)
-      : Promise.resolve(null);
-    try {
-      const [result, breakdown] = await Promise.all([
-        fetchUnsyncedItems(),
-        localBreakdownPromise,
-      ]);
-      if (seq !== requestSeq.current) return;
-      setPendingBreakdown(breakdown);
-      if (result === null) {
-        setConfigMissing(true);
-        setReport(null);
-      } else {
-        setConfigMissing(false);
-        setReport(result.report);
-        const state = result.report?.recordRootState;
-        if (state === "empty" || state === "populated") {
-          onRecordRootChange?.({ state, target: toSafeCloudStorageConfig(result.config) });
-        }
-      }
-    } catch (e: unknown) {
-      if (seq !== requestSeq.current) return;
-      const breakdown = await localBreakdownPromise;
-      if (seq !== requestSeq.current) return;
-      setPendingBreakdown(breakdown);
-      setError(getErrorMessage(e));
-    } finally {
-      if (seq === requestSeq.current) setLoading(false);
+  // The local queue remains useful even while the cloud is offline, and
+  // retrying it must not invalidate a verified cloud root.
+  const refreshPending = useCallback(async () => {
+    const seq = ++requests.current.pending;
+    if (!enablePendingUploads) {
+      setPendingBreakdown(null);
+      setPendingError(null);
+      setPendingLoading(false);
+      return;
     }
-  }, [enablePendingUploads, onRecordRootChange]);
+    setPendingLoading(true);
+    try {
+      const result = await invoke<PendingBreakdownResponse>("data_governance_get_pending_breakdown");
+      if (seq !== requests.current.pending) return;
+      if (!Array.isArray(result?.databases) || !Number.isSafeInteger(result.total_pending_changes)
+        || result.databases.some(db => !Array.isArray(db?.tables))) {
+        throw new Error();
+      }
+      setPendingBreakdown(result);
+      setPendingError(null);
+    } catch (error) {
+      if (seq !== requests.current.pending) return;
+      setPendingBreakdown(null);
+      setPendingError(getErrorMessage(error));
+    } finally {
+      if (seq === requests.current.pending) setPendingLoading(false);
+    }
+  }, [enablePendingUploads]);
+
+  const refreshCloud = useCallback(async () => {
+    const seq = ++requests.current.cloud;
+    rootChange.current?.(null);
+    setLoading(true);
+    setConfigMissing(false);
+    try {
+      // The resolver updates the retry cache before it returns. A superseded
+      // read must neither publish an old account nor migrate a stale draft.
+      const current = () => seq === requests.current.cloud;
+      const storage = window.localStorage;
+      const config = await resolveCloudStorageConfig(storage && {
+        getItem: key => current() ? storage.getItem(key) : null,
+        setItem: (key, value) => { if (current()) storage.setItem(key, value); },
+        removeItem: key => { if (current()) storage.removeItem(key); },
+      });
+      if (seq !== requests.current.cloud) return;
+      if (!config) {
+        reportTarget.current = undefined;
+        setSyncError(null);
+        setReport(null);
+        setConfigMissing(true);
+        setError(null);
+        return;
+      }
+      const cloudConfig = toRuntimeCloudStorageConfig(config);
+      const target = JSON.stringify(cloudConfig);
+      if (target !== reportTarget.current) {
+        setReport(null);
+        setSyncError(null);
+        reportTarget.current = target;
+      }
+      const result = await invoke<UnsyncedItemsReport>("data_governance_list_unsynced_items", { cloudConfig });
+      if (seq !== requests.current.cloud) return;
+      if (!Array.isArray(result?.items)) throw new Error();
+      setReport(result);
+      setError(null);
+      const state = result.recordRootState;
+      if (state === "empty" || state === "populated") {
+        rootChange.current?.({ state, target: toSafeCloudStorageConfig(config) });
+      }
+    } catch (error) {
+      if (seq !== requests.current.cloud) return;
+      setReport(null);
+      setError(getErrorMessage(error));
+    } finally {
+      if (seq === requests.current.cloud) setLoading(false);
+    }
+  }, []);
+
+  const refresh = useCallback(() => {
+    void refreshPending();
+    void refreshCloud();
+  }, [refreshCloud, refreshPending]);
+
+  const runSync = async () => {
+    if (!onRunSync || syncInFlight.current) return;
+    syncInFlight.current = true;
+    setRunningSync(true);
+    setSyncError(null);
+    const target = reportTarget.current;
+    try {
+      await onRunSync();
+    } catch (error) {
+      if (target === reportTarget.current) setSyncError(getErrorMessage(error));
+    } finally {
+      syncInFlight.current = false;
+      setRunningSync(false);
+    }
+  };
+
+  const retry = (read: () => Promise<void>) => {
+    const target = section.current;
+    void read().then(() => {
+      if (target?.isConnected && document.activeElement === document.body && !target.closest("[hidden], [inert]")) {
+        target.focus({ preventScroll: true });
+      }
+    });
+  };
+
+  const readError = (message: string, read: () => Promise<void>, busy: boolean) => (
+    <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 space-y-2">
+      <div role="alert" className="text-sm text-destructive break-words">{message}</div>
+      <DsButton variant="ghost" size="sm" onClick={() => retry(read)} disabled={busy} className="text-xs">
+        <ArrowClockwise size={13} className="mr-1" aria-hidden="true" />
+        {t("common:actions.retry")}
+      </DsButton>
+    </div>
+  );
 
   useRefreshOnReturn(refresh);
 
   useEffect(() => {
-    void refresh();
+    const active = requests.current;
+    refresh();
+    return () => {
+      ++active.cloud;
+      ++active.pending;
+    };
   }, [refresh, refreshSignal]);
 
   useEffect(() => {
     const offLocal = addTypedEventListener("data-governance:local-change", () => {
-      void refresh();
+      refresh();
     });
     const offCloudConfig = addTypedEventListener("data-governance:cloud-config-changed", () => {
-      void refresh();
+      reportTarget.current = undefined;
+      setReport(null);
+      setError(null);
+      setSyncError(null);
+      refresh();
     });
     return () => {
       offLocal();
@@ -225,12 +313,13 @@ export const UnsyncedItemsPanel: React.FC<{
     kind,
     items: items.filter((item) => item.kind === kind),
   })).filter((group) => group.items.length > 0);
-  const isEmpty = !configMissing && !error && items.length === 0;
+  const isEmpty = !configMissing && error === null && items.length === 0 && !report?.totalUnsynced;
   const pendingTotal = pendingBreakdown?.total_pending_changes ?? 0;
 
   return (
-    <section className="min-w-0">
+    <section ref={section} tabIndex={-1} aria-labelledby={titleId} className="min-w-0 [overflow-wrap:anywhere]">
       <GroupTitle
+        titleId={titleId}
         title={
           <span className="tabular-nums">
             {t("sync:unsynced.title", {
@@ -241,7 +330,20 @@ export const UnsyncedItemsPanel: React.FC<{
         description={t("sync:unsynced.description")}
       />
       <div className="rounded-2xl bg-muted p-4 space-y-4">
-        {pendingBreakdown !== null && (
+        {enablePendingUploads && pendingError !== null && readError(
+          t("sync:unsynced.pendingUploadLoadFailed", { error: pendingError }),
+          refreshPending,
+          pendingLoading,
+        )}
+        {pendingLoading && !pendingBreakdown && pendingError === null && (
+          <div role="status" className="text-sm text-muted-foreground">{t("sync:pendingBreakdown.loading")}</div>
+        )}
+        {syncError !== null && (
+          <div role="alert" className="text-sm text-destructive">
+            {t("data:governance.sync_failed")} · {syncError}
+          </div>
+        )}
+        {enablePendingUploads && pendingBreakdown !== null && (
           <div
             data-testid="pending-upload-queue"
             className="rounded-xl border border-border/50 bg-background/60 p-3 space-y-2"
@@ -294,10 +396,11 @@ export const UnsyncedItemsPanel: React.FC<{
                                 size="sm"
                                 data-testid={`pending-table-toggle-${db.id}-${tbl.table_name}`}
                                 aria-expanded={isExpanded}
+                                aria-label={`${tableLabel} · ${tbl.table_name} (${tbl.count}) · ${dbDisplayName}`}
                                 onClick={() =>
                                   toggleTableExpanded(db.id, tbl.table_name)
                                 }
-                                className="!h-auto max-w-full cursor-pointer gap-1 rounded border border-border/50 bg-muted !px-1.5 !py-0.5 text-xs font-normal text-foreground transition-colors hover:border-primary/40 hover:bg-primary/10"
+                                className="!h-auto max-lg:min-h-[var(--touch-target-size)] max-w-full cursor-pointer gap-1 rounded border border-border/50 bg-muted !px-1.5 !py-0.5 text-xs font-normal text-foreground transition-colors hover:border-primary/40 hover:bg-primary/10"
                               >
                                 <span className="min-w-0 whitespace-normal text-left">
                                   {tableLabel !== tbl.table_name && <span>{tableLabel} · </span>}
@@ -376,8 +479,11 @@ export const UnsyncedItemsPanel: React.FC<{
                                     variant="outline"
                                     size="sm"
                                     data-testid={`pending-table-sync-now-${db.id}-${tbl.table_name}`}
-                                    onClick={() => void onRunSync()}
-                                    className="h-7 px-2.5 text-xs"
+                                    onClick={() => void runSync()}
+                                    disabled={runningSync}
+                                    aria-busy={runningSync}
+                                    aria-label={`${t("sync:syncNow")} · ${getSyncTableDisplayName(tbl.table_name, t)} · ${dbDisplayName}`}
+                                    className="px-2.5 text-xs"
                                   >
                                     <ArrowsLeftRight
                                       size={12}
@@ -403,33 +509,17 @@ export const UnsyncedItemsPanel: React.FC<{
           </div>
         )}
 
-        {error && (
-          <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 space-y-2">
-            <div className="text-sm text-destructive break-words">
-              {t("sync:unsynced.loadFailed", { error })}
-            </div>
-            <DsButton
-              variant="ghost"
-              size="sm"
-              onClick={() => void refresh()}
-              disabled={loading}
-              className="h-7 text-xs"
-            >
-              <ArrowClockwise size={13} className="mr-1" />
-              {t("common:actions.retry")}
-            </DsButton>
-          </div>
-        )}
+        {error !== null && readError(t("sync:unsynced.loadFailed", { error }), refreshCloud, loading)}
 
-        {loading && !report && !error && !configMissing && (
-          <div className="text-sm text-muted-foreground flex items-center gap-2 py-4">
+        {loading && !report && error === null && !configMissing && (
+          <div role="status" className="text-sm text-muted-foreground flex items-center gap-2 py-4">
             <CircleNotch size={16} className="animate-spin" />
             {t("common:status.loading")}
           </div>
         )}
 
         {isEmpty && !loading && report && (
-          <div className="text-sm text-muted-foreground flex items-center gap-2 py-4">
+          <div role="status" className="text-sm text-muted-foreground flex items-center gap-2 py-4">
             <CheckCircle size={16} className="text-success" />
             {t("sync:unsynced.empty")}
           </div>
@@ -491,7 +581,7 @@ export const UnsyncedItemsPanel: React.FC<{
                     </div>
                   )}
                   <details className="text-xs">
-                    <summary className="cursor-pointer text-muted-foreground">
+                    <summary className="cursor-pointer text-muted-foreground max-lg:min-h-[var(--touch-target-size)] max-lg:py-3 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">
                       {t("sync:unsynced.technicalDetail")}
                     </summary>
                     <div className="mt-1 rounded-md bg-muted/40 p-2 text-muted-foreground break-words">

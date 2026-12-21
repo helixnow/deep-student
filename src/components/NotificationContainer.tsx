@@ -22,7 +22,7 @@ export const NotificationContainer: React.FC = () => {
         >
           <UnifiedNotification
             notification={{ ...n, visible: true }}
-            onClose={() => removeNotification(n.id)}
+            onClose={() => removeNotification(n.id, n.count)}
           />
         </motion.div>
       ))}

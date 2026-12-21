@@ -65,6 +65,12 @@ export interface UseViewportFollowContainerResizeOptions {
   adapter: ViewportFollowAdapter;
   /** 画布就绪且有节点时才调整视口（尺寸基线始终跟踪） */
   enabled: boolean;
+  /** 软键盘压缩的临时高度不作为下一次居中锚定的基线。 */
+  touchEditing?: boolean;
+  /** 触屏切入或退出分支时由专注镜头定位，旧画布的尺寸与待处理 refit 均失效。 */
+  touchBranchRootId?: string | null;
+  /** 从大纲恢复时，异步布局完成后才挂载位置栏。已保存视口使用的是挂载后的尺寸。 */
+  touchLocationReady?: boolean;
   /**
    * 最近一次自动 fit 落定后的视口（由调用方在 fitView 完成时写入）。
    * 当前视口与之相同 = 用户尚未手动调整，容器变尺寸后应重新 fit。
@@ -85,12 +91,17 @@ export function useViewportFollowContainerResize({
   containerRef,
   adapter,
   enabled,
+  touchEditing = false,
+  touchBranchRootId,
+  touchLocationReady,
   autoFitViewportRef,
 }: UseViewportFollowContainerResizeOptions): void {
   const adapterRef = useRef(adapter);
   adapterRef.current = adapter;
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
+  const editingRef = useRef(touchEditing);
+  editingRef.current = touchEditing;
 
   useEffect(() => {
     const element = containerRef.current;
@@ -133,6 +144,8 @@ export function useViewportFollowContainerResize({
       const next = readEntrySize(entries);
       if (!next) return;
       const prev = lastSize;
+      // 编辑器负责键盘避让。若记录缩短的高度，收起键盘时画布会再下移半个键盘。
+      if (editingRef.current && prev?.width === next.width) return;
       lastSize = next;
       if (!prev || !enabledRef.current) return;
       if (prev.width === next.width && prev.height === next.height) return;
@@ -157,5 +170,5 @@ export function useViewportFollowContainerResize({
       observer.disconnect();
       if (refitTimer !== null) clearTimeout(refitTimer);
     };
-  }, [containerRef, autoFitViewportRef]);
+  }, [containerRef, autoFitViewportRef, touchBranchRootId, touchLocationReady]);
 }

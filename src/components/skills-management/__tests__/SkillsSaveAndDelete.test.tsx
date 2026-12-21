@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseSkillFile, serializeSkillToMarkdown } from '@/features/chat/skills/parser';
 import type { SkillDefinition } from '@/features/chat/skills/types';
 
 const mockSkills = vi.hoisted(() => ({
@@ -48,7 +49,8 @@ vi.mock('react-i18next', async (importOriginal) => {
   };
 });
 
-vi.mock('@/features/chat/skills', () => ({
+vi.mock('@/features/chat/skills', async () => ({
+  ...await import('@/features/chat/skills/parser'),
   skillRegistry: {
     get: (id: string) => mockSkills.items.find((s) => s.id === id),
     getAll: () => mockSkills.items,
@@ -57,12 +59,15 @@ vi.mock('@/features/chat/skills', () => ({
   reloadSkills: (...args: unknown[]) => mockSkills.reloadSkills(...args),
   createSkill: (...args: unknown[]) => mockSkills.createSkill(...args),
   readSkillFile: (...args: unknown[]) => mockSkills.readSkillFile(...args),
-  updateSkill: (...args: unknown[]) => mockSkills.updateSkill(...args),
+  updateSkill: async ({ path, content }: { path: string; content: string }) => {
+    await mockSkills.updateSkill({ path, content });
+    mockSkills.items = mockSkills.items.map((item) => item.sourcePath === path
+      ? parseSkillFile(content, path, item.id, item.location).skill! : item);
+    return { path, content };
+  },
   deleteSkill: (...args: unknown[]) => mockSkills.deleteSkill(...args),
-  serializeSkillToMarkdown: (_meta: unknown, body: string) => `---\nname: demo\n---\n${body}`,
   saveBuiltinSkillCustomization: vi.fn(async () => undefined),
   resetBuiltinSkillCustomization: vi.fn(async () => undefined),
-  parseSkillFile: vi.fn(),
   useSkillDefaults: () => ({ defaultIds: [], toggleDefault: vi.fn() }),
   extractCustomizationFromSkill: vi.fn(),
   getSkillPackageRoot: (sourcePath: string) => sourcePath.replace(/[\\/]SKILL\.md$/i, ''),
@@ -106,6 +111,11 @@ describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirm
     vi.clearAllMocks();
     mockSkills.small = false;
     mockSkills.items = [];
+    mockSkills.readSkillFile.mockImplementation(async (path: string) => {
+      const item = mockSkills.items.find((skill) => skill.sourcePath.replaceAll('\\', '/') === path.replaceAll('\\', '/'));
+      if (!item) throw new Error('File not found');
+      return { path, content: serializeSkillToMarkdown(item, item.content) };
+    });
     mockSkills.reloadSkills.mockResolvedValue({ total: 1, builtin: 0, global: 1, project: 0, errors: 0 });
     mockSkills.setSkillTrustOverride.mockResolvedValue({ skill_id: 'my-study-skill', trusted: true, package_sha256: 'abc' });
   });
@@ -131,6 +141,13 @@ describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirm
     const restored = screen.getByTestId('skill-content-textarea') as HTMLTextAreaElement;
     expect(restored).toHaveFocus();
     expect(restored.selectionStart).toBe(5);
+    // A resize can replace the field before React receives the select event.
+    restored.setSelectionRange(2, 7, 'backward');
+    mockSkills.small = true;
+    rerender(page());
+    const rotated = screen.getByTestId('skill-content-textarea') as HTMLTextAreaElement;
+    expect(rotated).toHaveFocus();
+    expect([rotated.selectionStart, rotated.selectionEnd, rotated.selectionDirection]).toEqual([2, 7, 'backward']);
   });
 
   it('makes the list inert, labels the editor fields and exposes the pane size to the keyboard', async () => {
@@ -278,7 +295,7 @@ describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirm
     expect(screen.getByText('common:actions.saving').closest('button')).toBeDisabled();
     expect(name().closest('[inert]')).toBeTruthy();
     fireEvent.submit(name().closest('form')!);
-    expect(mockSkills.updateSkill).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(mockSkills.updateSkill).toHaveBeenCalledTimes(1));
     await act(async () => rejectSave(new Error('Offline')));
     expect(name()).toHaveValue('Edited draft');
     expect(name().closest('[inert]')).toBeNull();
@@ -308,7 +325,7 @@ describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirm
   });
 
   it('retries a failed reload after creation without creating the same directory twice', async () => {
-    const written = { path: draftSkill.sourcePath, content: '---\nname: demo\n---\nStored instructions' };
+    const written = { path: draftSkill.sourcePath, content: serializeSkillToMarkdown(draftSkill, draftSkill.content) };
     mockSkills.createSkill.mockResolvedValueOnce(written);
     render(<SkillsManagementPage />);
     const save = await startCreate();
@@ -328,7 +345,7 @@ describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirm
   });
 
   it('applies corrected instructions on retry only while the newly written file is unchanged', async () => {
-    const written = { path: draftSkill.sourcePath, content: '---\nname: demo\n---\nStored instructions' };
+    const written = { path: draftSkill.sourcePath, content: serializeSkillToMarkdown(draftSkill, draftSkill.content) };
     mockSkills.createSkill.mockResolvedValueOnce(written);
     render(<SkillsManagementPage />);
     const save = await startCreate();
@@ -400,14 +417,14 @@ describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirm
         id: 'my-study-skill',
         name: 'My Study Skill',
         description: 'Helps summarize lecture handouts clearly',
-        content: '# Instructions',
+        content: '# Study workflow',
         location: 'global',
         sourcePath: '/Users/demo/.deep-student/skills/my-study-skill/SKILL.md',
         packageRoot: '/Users/demo/.deep-student/skills/my-study-skill',
         isBuiltin: false,
       };
       mockSkills.items = [createdSkill];
-      return { content: '# Instructions', path: createdSkill.sourcePath };
+      return { content: serializeSkillToMarkdown(createdSkill, createdSkill.content), path: createdSkill.sourcePath };
     });
 
     render(<SkillsManagementPage />);
@@ -522,6 +539,19 @@ describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirm
     expect(screen.queryByTestId('skill-content-error')).toBeNull();
   });
 
+  it('returns focus to CodeMirror when Save finds empty instructions', async () => {
+    render(<SkillsManagementPage />);
+    const save = await startCreate();
+    fireEvent.change(screen.getByTestId('skill-content-textarea'), { target: { value: '' } });
+    fireEvent.click(screen.getByTestId('skill-content-mode-toggle'));
+    const editor = await screen.findByRole('textbox', { name: 'skills:editor.content' });
+    save.focus();
+    fireEvent.click(save);
+    expect(editor).toHaveFocus();
+    expect(editor).toHaveAttribute('aria-describedby', screen.getByTestId('skill-content-error').id);
+    expect(mockSkills.createSkill).not.toHaveBeenCalled();
+  });
+
   it('G05a: switches to content tab and shows inline error when SkillEditorModal submits empty instructions', async () => {
     const onSave = vi.fn(async () => undefined);
     const onOpenChange = vi.fn();
@@ -615,5 +645,161 @@ describe('S4-06 SkillsManagementPage save-to-take-effect & editor delete confirm
     fireEvent.click(screen.getByLabelText('common:actions.edit'));
     expect(screen.queryByTestId('skill-content-textarea')).toBeNull();
     expect(showGlobalNotification).toHaveBeenCalledWith('info', 'skills:management.plugin_readonly');
+  });
+});
+
+describe('skill editor keyboard and draft boundaries', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockSkills.small = false;
+    mockSkills.items = [draftSkill];
+    mockSkills.reloadSkills.mockResolvedValue({ total: 1 });
+  });
+
+  it('keeps uncommitted dependency text across layout changes and includes the final token on submit', async () => {
+    const onSave = vi.fn(async () => undefined);
+    const dirty = vi.fn();
+    const page = () => <SkillsManagementPage onDirtyChange={dirty} />;
+    const { rerender, unmount } = render(page());
+    fireEvent.click(await screen.findByLabelText('common:actions.edit'));
+    const input = () => screen.getByLabelText('skills:editor.dependencies');
+    input().focus();
+    fireEvent.input(input(), { target: { value: 'search' } });
+    expect(dirty).toHaveBeenLastCalledWith(true);
+    mockSkills.small = true;
+    rerender(page());
+    expect(input()).toHaveValue('search');
+    expect(input()).toHaveFocus();
+    fireEvent.keyDown(input(), { key: 'Escape' });
+    expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
+    unmount();
+
+    render(<SkillEditorModal open embeddedMode skill={draftSkill} location="global" onSave={onSave} onOpenChange={vi.fn()} />);
+    fireEvent.input(input(), { target: { value: 'search，docs,Search,notes' } });
+    fireEvent.click(screen.getByRole('button', { name: 'common:actions.save' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      dependencies: ['search', 'docs', 'notes'],
+    })));
+  });
+
+  it('keeps a single discard prompt through rotation and returns to the draft on cancellation', async () => {
+    const page = () => <SkillsManagementPage />;
+    const { rerender } = render(page());
+    fireEvent.click(await screen.findByLabelText('common:actions.edit'));
+    const body = screen.getByTestId('skill-content-textarea');
+    fireEvent.change(body, { target: { value: 'Keep this body' } });
+    body.focus();
+    fireEvent.keyDown(body, { key: 'Escape' });
+    await screen.findByRole('alertdialog');
+    mockSkills.small = true;
+    rerender(page());
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    const compact = screen.getByTestId('skill-content-textarea');
+    expect(compact).toHaveValue('Keep this body');
+    expect(compact).toHaveFocus();
+  });
+
+  it('does not unmount an IME field mid-composition or treat WebKit 229 as a close shortcut', async () => {
+    const page = () => <SkillsManagementPage />;
+    const { rerender } = render(page());
+    fireEvent.click(await screen.findByLabelText('common:actions.edit'));
+    const name = () => screen.getByPlaceholderText('skills:editor.name_placeholder');
+    const originalInput = name();
+    originalInput.focus();
+    fireEvent.compositionStart(originalInput);
+    fireEvent.input(originalInput, { target: { value: '组字' }, isComposing: true });
+    fireEvent.keyDown(originalInput, { key: 'Escape', keyCode: 229 });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    mockSkills.small = true;
+    rerender(page());
+    expect(name()).toBe(originalInput);
+    fireEvent.compositionEnd(originalInput, { data: '组字' });
+    expect(screen.getByRole('tablist')).toBeInTheDocument();
+    expect(name()).toHaveValue('组字');
+    expect(name()).toHaveFocus();
+  });
+
+  it('routes save shortcuts to the focused editor, ignoring IME and repeated key events', async () => {
+    const save = vi.fn(async () => undefined);
+    const close = vi.fn();
+    render(<SkillEditorModal open embeddedMode skill={draftSkill} location="global" onSave={save} onOpenChange={close} />);
+    const input = screen.getByPlaceholderText('skills:editor.name_placeholder');
+    for (const extra of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+      fireEvent.keyDown(input, { key: 's', ctrlKey: true, ...extra });
+    }
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 's', metaKey: true });
+    await waitFor(() => expect(close).toHaveBeenCalledWith(false));
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows an existing imported priority to round-trip and validates a cleared value across tabs', async () => {
+    const save = vi.fn(async () => undefined);
+    const skill = { ...draftSkill, priority: 25 };
+    render(<SkillEditorModal open embeddedMode skill={skill} location="global" onSave={save} onOpenChange={vi.fn()} />);
+    const priority = () => screen.getByLabelText('skills:editor.priority');
+    const submit = screen.getByRole('button', { name: 'common:actions.save' });
+    expect(priority()).toBeValid();
+    fireEvent.change(priority(), { target: { value: '' } });
+    expect(priority()).toHaveValue(null);
+    fireEvent.click(screen.getByRole('tab', { name: 'skills:editor.tab_content' }));
+    fireEvent.click(submit);
+    expect(save).not.toHaveBeenCalled();
+    expect(priority()).toHaveFocus();
+    expect(priority()).toBeInvalid();
+    fireEvent.change(priority(), { target: { value: '25' } });
+    fireEvent.click(submit);
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ priority: 25 })));
+  });
+
+  it('focuses and describes the first invalid field, including missing tool details', async () => {
+    const save = vi.fn(async () => undefined);
+    render(<SkillEditorModal open embeddedMode skill={draftSkill} location="global" onSave={save} onOpenChange={vi.fn()} />);
+    const name = screen.getByPlaceholderText('skills:editor.name_placeholder');
+    const submit = screen.getByRole('button', { name: 'common:actions.save' });
+    fireEvent.change(name, { target: { value: '' } });
+    fireEvent.click(submit);
+    expect(name).toHaveFocus();
+    expect(name).toHaveAccessibleDescription('skills:validation.name_required');
+    fireEvent.change(name, { target: { value: 'Name' } });
+    fireEvent.click(screen.getByRole('tab', { name: 'skills:editor.tab_tools' }));
+    fireEvent.click(screen.getByText('skills:editor.add_tool'));
+    fireEvent.click(screen.getByRole('tab', { name: 'skills:editor.tab_basic' }));
+    fireEvent.click(submit);
+    expect(save).not.toHaveBeenCalled();
+    expect(await screen.findByLabelText(/skills:editor.tool_name/)).toHaveFocus();
+  });
+
+  it('keeps parameter rows stable while typing and blocks duplicate names without overwriting a schema', async () => {
+    const save = vi.fn(async () => undefined);
+    const skill: SkillDefinition = { ...draftSkill, embeddedTools: [{
+      name: 'lookup', description: 'Find', inputSchema: {
+        type: 'object', properties: { first: { type: 'string', minLength: 3 }, second: { type: 'number' } },
+        required: ['first'], additionalProperties: false,
+      },
+    }] };
+    render(<SkillEditorModal open embeddedMode skill={skill} location="global" onSave={save} onOpenChange={vi.fn()} />);
+    fireEvent.click(screen.getByRole('tab', { name: /skills:editor.tab_tools/ }));
+    fireEvent.click(screen.getByText('lookup'));
+    const input = screen.getByDisplayValue('first');
+    input.focus();
+    fireEvent.change(input, { target: { value: 'firstx' } });
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: 'second' } });
+    const submit = screen.getByRole('button', { name: 'common:actions.save' });
+    fireEvent.click(submit);
+    expect(save).not.toHaveBeenCalled();
+    expect(screen.getAllByDisplayValue('second')).toHaveLength(2);
+    fireEvent.change(input, { target: { value: 'renamed' } });
+    fireEvent.click(submit);
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({
+      embeddedTools: [expect.objectContaining({ inputSchema: {
+        type: 'object', properties: { renamed: { type: 'string', minLength: 3 }, second: { type: 'number' } },
+        required: ['renamed'], additionalProperties: false,
+      } })],
+    })));
   });
 });

@@ -1,0 +1,34 @@
+.mm-mobile-selection-toolbar .mm-mobile-toolbar-btn {
+  flex: 0 0 auto;
+  min-width: 60px;
+  padding-inline: 6px;
+}
+
+.mm-selection-status {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding-inline: 6px;
+  color: var(--mm-text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.mm-selection-status strong {
+  color: var(--mm-text);
+  font-size: var(--font-size-ui);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.mm-selection-target {
+  color: var(--mm-primary);
+}
+
+.mm-selection-error {
+  color: hsl(var(--destructive));
+}

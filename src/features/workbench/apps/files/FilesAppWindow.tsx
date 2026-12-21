@@ -35,19 +35,23 @@ import './FilesAppWindow.css';
 import { WorkbenchSidebarLayout } from '../system/SystemWindowShared';
 import { useWbSysSize } from '../system/useWbSysSize';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { publishNotesFindQuery } from '@/events/notesFindQuery';
+
+// Opens can finish out of order. Multi-open can also target several distinct notes.
+const pendingFindOpens = new Map<string, Promise<string | null>>();
 
 /**
  * ResourceListItem → workbenchBus.launch 请求。
  * 导出为纯函数便于测试；不可开窗类型返回 null 且不 launch。
  */
-export function launchResourceItem(item: Pick<ResourceListItem, 'id' | 'type'>): string | null {
+export function launchResourceItem(
+  item: Pick<ResourceListItem, 'id' | 'type' | 'snippetQuery'>,
+  readFirst = false,
+): string | null {
   const typeId = resourceTypeToAppTypeId(item.type);
   if (!typeId) return null;
   const workspaceResourceType = isNotesWorkspaceResourceType(item.type) ? item.type : null;
-  if (workspaceResourceType) {
-    void requestWorkspaceResource({ type: workspaceResourceType, id: item.id });
-  }
-  return workbenchBus.launch({
+  const windowId = workbenchBus.launch({
     typeId,
     instanceKey: workspaceResourceType ? undefined : item.id,
     payload: workspaceResourceType
@@ -55,6 +59,24 @@ export function launchResourceItem(item: Pick<ResourceListItem, 'id' | 'type'>):
       : undefined,
     reason: 'files',
   });
+  if (windowId && workspaceResourceType) {
+    const opening = requestWorkspaceResource({ type: workspaceResourceType, id: item.id });
+    const query = item.type === 'note' ? item.snippetQuery?.trim() : undefined;
+    if (item.type === 'note') {
+      if (query) pendingFindOpens.set(item.id, opening);
+      else pendingFindOpens.delete(item.id);
+    }
+    void opening.then((opened) => {
+      if (opened && query && pendingFindOpens.get(item.id) === opening) {
+        publishNotesFindQuery({ noteId: item.id, query, readFirst });
+      }
+    }).catch((error) => {
+      console.warn('[workbench:files] Failed to open workspace resource', error);
+    }).finally(() => {
+      if (pendingFindOpens.get(item.id) === opening) pendingFindOpens.delete(item.id);
+    });
+  }
+  return windowId;
 }
 
 const FilesAppWindow: React.FC<AppWindowProps> = ({
@@ -171,8 +193,8 @@ const FilesAppWindow: React.FC<AppWindowProps> = ({
   useResourceDragOut({ hostRef, windowId, enabled: desktopPointerEffectsEnabled });
 
   const handleOpenApp = useCallback((item: ResourceListItem) => {
-    launchResourceItem(item);
-  }, []);
+    launchResourceItem(item, isTouchPrimary);
+  }, [isTouchPrimary]);
 
   const setHostRef = useCallback((node: HTMLDivElement | null) => {
     hostRef.current = node;

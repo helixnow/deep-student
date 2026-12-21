@@ -70,6 +70,8 @@ export {
   type MindMapStoreApi,
   type MindMapStoreState,
 } from './store';
+// 引用回链按目标实例定位，无需加载编辑器、画布和初始化模块。
+export { publishMindmapNodeTarget, type MindmapNodeTargetRequest } from './nodeTargetBridge';
 export { buildNodeIndex } from './store/mindmapStoreHelpers';
 
 // 导出跨特性协作所需的公开纯逻辑工具与互操作函数（供 workbench agent driver 等通过 barrel 访问）

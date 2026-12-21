@@ -6,12 +6,12 @@ import { QbankServiceError } from './question-service.ts';
 import { validateDocument } from './document.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { JsonValue } from '../../../platform/errors/api.ts';
-import type { QuestionAuthoringDraft, QuestionDraftSummary, QuestionMaterial } from '../api.ts';
+import type { Question, QuestionAuthoringDraft, QuestionDraftSummary, QuestionMaterial } from '../api.ts';
 import {
   AuthoringConflict, AuthoringNotFound, AuthoringValidation, commitDraftRows, countLiveQuestions, deleteMaterialRow,
   examExists,
   findJobByIdempotency, insertDraft, listDraftSummaries, markDraftCommitted, markExamCompleted, newId, readDraft,
-  jsonField, readCommittedReceipt, readMaterial, updateDraftRow, updateMaterialRow,
+  jsonField, readCommittedReceipt, readMaterial, updateDraftRow, updateMaterialInTx,
 } from '../repository/authoring.ts';
 import type { AuthoringDraft, CommitReceipt } from '../repository/authoring.ts';
 import { refreshCanonicalPreview } from '../repository/management.ts';
@@ -217,10 +217,29 @@ export function commitDraft(host: AuthoringHost, jobId: string, selectedLocalIds
 
 export function updateMaterial(host: AuthoringHost, materialId: string, content: string,
   expectedVersion: number): QuestionMaterial {
-  return invoke(() => {
-    if (content.trim() === '') throw new AuthoringValidation('材料内容不能为空');
-    return updateMaterialRow(host.db, materialId, content, expectedVersion, host);
-  });
+  return invoke(() => host.db.transaction(tx => updateMaterialInTx(tx, materialId, content, expectedVersion, host)));
+}
+
+export interface LinkedMaterialEdit {
+  id: string;
+  content: string;
+  expected_version: number;
+}
+
+// A passage can stay live for another group after this question is detached.
+// Check the link and the originating question inside the same material transaction.
+// Never touch the question revision or history for this independent save.
+export function updateLinkedMaterial(host: AuthoringHost, questionId: string,
+  expectedUpdatedAt: string | null | undefined, edit: LinkedMaterialEdit): Question {
+  return invoke(() => host.db.transaction(tx => {
+    const question = requireQuestions(host).getQuestion(tx, questionId);
+    if (!question || question.updated_at !== expectedUpdatedAt
+        || !question.materials.some(material => material.id === edit.id)) {
+      throw new AuthoringConflict('CONFLICT: 题目或关联材料已变化，请重新载入');
+    }
+    const saved = updateMaterialInTx(tx, edit.id, edit.content, edit.expected_version, host);
+    return { ...question, materials: question.materials.map(material => material.id === saved.id ? saved : material) };
+  }));
 }
 
 export function deleteMaterial(host: AuthoringHost, materialId: string, expectedVersion: number): void {

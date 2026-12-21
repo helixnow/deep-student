@@ -1,6 +1,7 @@
 import React, { useRef, useEffect } from 'react';
 import { AnkiCardTemplate } from '../types';
 import Mustache from 'mustache';
+import { applyClozeMarkup, stripClozeMarkup } from '../services/ankiTemplateEngine';
 import { ShadowDomPreview } from './ShadowDomPreview';
 import i18n from '@/i18n';
 
@@ -73,31 +74,6 @@ const resolveFieldValue = (data: Record<string, any>, rawName: string) => {
   }
   return { key: trimmed || rawName, value: undefined };
 };
-
-const CLOZE_CONTENT_PATTERN = /\{\{c(\d+)::([^}]+?)\}\}/g;
-
-const parseClozeBody = (body: string) => {
-  const hintIndex = body.lastIndexOf('::');
-  if (hintIndex === -1) {
-    return { text: body, hint: null as string | null };
-  }
-  const text = body.slice(0, hintIndex);
-  const hint = body.slice(hintIndex + 2);
-  return { text, hint: hint || null };
-};
-
-const applyClozeMarkup = (text: string, showBack: boolean) =>
-  text.replace(CLOZE_CONTENT_PATTERN, (_match, _index, body) => {
-    const { text: clozeText, hint } = parseClozeBody(body);
-    if (showBack) {
-      return `<span class="cloze-revealed">${clozeText}</span>`;
-    }
-    const hintMarkup = hint ? `<span class="cloze-hint">${hint}</span>` : '';
-    return `<span class="cloze">[...]</span>${hintMarkup}`;
-  });
-
-const stripClozeMarkup = (text: string) =>
-  text.replace(CLOZE_CONTENT_PATTERN, (_match, _index, body) => parseClozeBody(body).text);
 
 const hasNestedSectionTags = (value: string) =>
   /{{\s*[#^/]\s*(?!\.)[^}]+}}/.test(value);
@@ -200,7 +176,7 @@ export const renderCardPreview = (
     const { value } = resolveFieldValue(sampleData, rawFieldName);
     const stringValue = toSafeString(value);
     if (stringValue === null) return match;
-    return applyClozeMarkup(stringValue, isBackTemplate);
+    return applyClozeMarkup(stringValue, { side: isBackTemplate ? 'back' : 'front' });
   });
   
   rendered = rendered.replace(/\{\{text:\s*([^}]+?)\s*\}\}/g, (match, rawFieldName) => {

@@ -4,6 +4,7 @@ import { SKIP_IN_HISTORY, MAX_HISTORY_LENGTH } from '../types/navigation';
 import { debugLog } from '../debug-panel/debugMasterSwitch';
 import i18n from '@/i18n';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { isDispatchingBack } from '@/platform/navigation/backHandlers';
 import {
   isHandlingBrowserPopState,
   notifyPageHistoryStepBack,
@@ -104,8 +105,9 @@ export function useNavigationHistory(options: UseNavigationHistoryOptions): UseN
   const goBack = useCallback(() => {
     if (historyIndexRef.current <= 0) return;
     
-    // 防抖：避免短时间内重复点击 UI 后退按钮；浏览器 popstate 触发时不防抖
-    if (!isHandlingBrowserPopState() && shouldSkipClick('back')) {
+    // 只有 UI 连点需要防抖，桥事件已由宿主逐次提交。
+    const buttonClick = !isDispatchingBack() && !isHandlingBrowserPopState();
+    if (buttonClick && shouldSkipClick('back')) {
       console.log('[NavigationHistory] 跳过防抖期内的重复后退点击');
       return;
     }
@@ -117,7 +119,7 @@ export function useNavigationHistory(options: UseNavigationHistoryOptions): UseN
     
     historyIndexRef.current = newIndex;
     navigatingRef.current = true;
-    lastClickRef.current = { action: 'back', timestamp: Date.now() };
+    lastClickRef.current = buttonClick ? { action: 'back', timestamp: Date.now() } : null;
     notifyPageHistoryStepBack(entry.view, newIndex);
     
     // 恢复状态
@@ -267,10 +269,11 @@ export function useNavigationHistory(options: UseNavigationHistoryOptions): UseN
    * 监听 currentView 变化，自动 push
    */
   useEffect(() => {
-    // 如果是通过历史导航触发的变更，跳过
+    // 仅跳过实际提交了历史目标的那次变更。transition 期间用户可能已改去别处，
+    // 此时以最终提交的视图建立新分支，不让旧的后退标记吞掉这次跳转。
     if (navigatingRef.current) {
       navigatingRef.current = false;
-      return;
+      if (historyRef.current[historyIndexRef.current]?.view === currentView) return;
     }
     
     // 跳过中转视图

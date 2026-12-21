@@ -5,7 +5,7 @@
  * 支持添加、编辑、删除工具定义
  */
 
-import React, { useState, useCallback, useRef, useEffect } from 'react';
+import React, { useState, useCallback, useRef, useLayoutEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '../ui/shad/Input';
@@ -15,10 +15,15 @@ import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '.
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../ui/shad/Collapsible';
 import { Plus, Trash, CaretDown, CaretRight, Wrench, WarningCircle } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
+import { useSkillTextarea, type SkillEditorDraftProps } from './skillEditorDraft';
+import { parameterName, parameterNames, type SkillToolDraft, type validateTools } from './skillToolDraft';
 import type { ToolSchema, ToolInputSchema, JsonSchemaProperty } from '@/features/chat/skills/types';
 
 interface EmbeddedToolsEditorProps {
-  tools: ToolSchema[];
+  fieldId: string;
+  positionRef?: SkillEditorDraftProps['positionRef'];
+  error?: ReturnType<typeof validateTools>;
+  tools: SkillToolDraft[];
   onChange: (tools: ToolSchema[]) => void;
   disabled?: boolean;
 }
@@ -49,19 +54,12 @@ const AutoResizeTextarea: React.FC<AutoResizeTextareaProps> = ({
   className,
   ...props 
 }) => {
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-
-  useEffect(() => {
-    const textarea = textareaRef.current;
-    if (textarea) {
-      textarea.style.height = 'auto';
-      textarea.style.height = `${Math.max(textarea.scrollHeight, minHeight)}px`;
-    }
-  }, [value, minHeight]);
+  const textareaRef = useSkillTextarea(String(value ?? ''), true);
 
   return (
     <Textarea
       ref={textareaRef}
+      style={{ minHeight }}
       value={value}
       onChange={onChange}
       className={cn('overflow-hidden', className)}
@@ -71,12 +69,23 @@ const AutoResizeTextarea: React.FC<AutoResizeTextareaProps> = ({
 };
 
 export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
-  tools,
+  fieldId, positionRef, error, tools,
   onChange,
   disabled = false,
 }) => {
   const { t } = useTranslation(['skills', 'common']);
-  const [expandedTools, setExpandedTools] = useState<Set<number>>(new Set());
+  const [expandedTools, setExpandedTools] = useState<Set<number>>(() => {
+    const last = /^tool-(\d+)-/.exec(positionRef?.current?.field ?? '');
+    return new Set(last ? [Number(last[1])] : []);
+  });
+  const focusAfterChange = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (error) setExpandedTools((prev) => new Set(prev).add(error.index));
+    const target = focusAfterChange.current;
+    if (!target) return;
+    focusAfterChange.current = null;
+    document.getElementById(target)?.focus();
+  }, [tools, error]);
 
   const toggleToolExpanded = useCallback((index: number) => {
     setExpandedTools((prev) => {
@@ -92,12 +101,15 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
 
   const addTool = useCallback(() => {
     const newTools = [...tools, createEmptyTool()];
+    focusAfterChange.current = `${fieldId}-tool-${tools.length}-name`;
     onChange(newTools);
     setExpandedTools((prev) => new Set(prev).add(newTools.length - 1));
-  }, [tools, onChange]);
+  }, [tools, onChange, fieldId]);
 
   const removeTool = useCallback((index: number) => {
     const newTools = tools.filter((_, i) => i !== index);
+    focusAfterChange.current = newTools.length
+      ? `${fieldId}-tool-${Math.min(index, newTools.length - 1)}-trigger` : `${fieldId}-tool-add`;
     onChange(newTools);
     setExpandedTools((prev) => {
       const next = new Set<number>();
@@ -107,9 +119,9 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
       });
       return next;
     });
-  }, [tools, onChange]);
+  }, [tools, onChange, fieldId]);
 
-  const updateTool = useCallback((index: number, updates: Partial<ToolSchema>) => {
+  const updateTool = useCallback((index: number, updates: Partial<SkillToolDraft>) => {
     const newTools = tools.map((tool, i) =>
       i === index ? { ...tool, ...updates } : tool
     );
@@ -134,45 +146,38 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
       idx += 1;
     }
     const propName = `param_${idx}`;
+    focusAfterChange.current = `${fieldId}-tool-${toolIndex}-param-${Object.keys(existing).length}-name`;
     updateInputSchema(toolIndex, {
       properties: {
         ...existing,
         [propName]: createEmptyProperty(),
       },
     });
-  }, [tools, updateInputSchema]);
+  }, [tools, fieldId, updateInputSchema]);
 
   const removeProperty = useCallback((toolIndex: number, propName: string) => {
     const tool = tools[toolIndex];
     const { [propName]: _, ...restProps } = tool.inputSchema.properties;
     const newRequired = (tool.inputSchema.required || []).filter((r) => r !== propName);
-    updateInputSchema(toolIndex, {
-      properties: restProps,
-      required: newRequired,
+    const names = { ...tool[parameterNames] };
+    delete names[propName];
+    focusAfterChange.current = `${fieldId}-tool-${toolIndex}-add`;
+    updateTool(toolIndex, {
+      [parameterNames]: Object.keys(names).length ? names : undefined,
+      inputSchema: { ...tool.inputSchema, properties: restProps, required: newRequired },
     });
-  }, [tools, updateInputSchema]);
+  }, [tools, fieldId, updateTool]);
 
-  const updateProperty = useCallback((
-    toolIndex: number,
-    oldName: string,
-    newName: string,
-    propUpdates: Partial<JsonSchemaProperty>
-  ) => {
-    const tool = tools[toolIndex];
-    const properties = { ...tool.inputSchema.properties };
-    
-    if (oldName !== newName && newName) {
-      delete properties[oldName];
-      properties[newName] = { ...tool.inputSchema.properties[oldName], ...propUpdates };
-      const newRequired = (tool.inputSchema.required || []).map((r) =>
-        r === oldName ? newName : r
-      );
-      updateInputSchema(toolIndex, { properties, required: newRequired });
-    } else {
-      properties[oldName] = { ...properties[oldName], ...propUpdates };
-      updateInputSchema(toolIndex, { properties });
-    }
-  }, [tools, updateInputSchema]);
+  const renameProperty = (index: number, key: string, name: string) => {
+    const names = { ...tools[index][parameterNames], [key]: name };
+    if (name === key) delete names[key];
+    updateTool(index, { [parameterNames]: Object.keys(names).length ? names : undefined });
+  };
+
+  const updateProperty = (index: number, key: string, updates: Partial<JsonSchemaProperty>) => {
+    const properties = tools[index].inputSchema.properties;
+    updateInputSchema(index, { properties: { ...properties, [key]: { ...properties[key], ...updates } } });
+  };
 
   const toggleRequired = useCallback((toolIndex: number, propName: string) => {
     const tool = tools[toolIndex];
@@ -184,9 +189,9 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
   }, [tools, updateInputSchema]);
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
+    <div className="space-y-4 [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
           <Wrench size={14} className="text-muted-foreground" />
           <span className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
             {t('skills:editor.embedded_tools')}
@@ -201,6 +206,7 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
           type="button"
           variant="outline"
           size="sm"
+          id={`${fieldId}-tool-add`}
           onClick={addTool}
           disabled={disabled}
           className="text-xs"
@@ -221,7 +227,16 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
       ) : (
         <div className="space-y-3">
           {tools.map((tool, toolIndex) => {
-            const isExpanded = expandedTools.has(toolIndex);
+            const isExpanded = expandedTools.has(toolIndex) || error?.index === toolIndex;
+            const base = `${fieldId}-tool-${toolIndex}`;
+            const inputProps = (field: string) => {
+              const invalid = error?.index === toolIndex && error.field === field;
+              return {
+                id: `${base}-${field}`,
+                'aria-invalid': invalid,
+                'aria-describedby': invalid ? `${base}-error` : undefined,
+              };
+            };
             const hasError = !tool.name || !tool.description;
             
             return (
@@ -242,7 +257,10 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
                   )}
                 >
                   <CollapsibleTrigger
-                    className="flex items-center gap-2 min-w-0 flex-1 [@media(pointer:coarse)]:!min-h-11"
+                    id={`${base}-trigger`}
+                    aria-expanded={isExpanded}
+                    aria-controls={isExpanded ? `${base}-fields` : undefined}
+                    className="flex items-center gap-2 min-w-0 flex-1 min-h-[var(--touch-target-size)] lg:min-h-[var(--button-height)] [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
                   >
                     {isExpanded ? (
                       <CaretDown size={14} className="text-muted-foreground flex-shrink-0" />
@@ -264,6 +282,7 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
                       type="button"
                       variant="ghost"
                       size="icon"
+                      aria-label={t('skills:editor.remove_tool', { name: tool.name || toolIndex + 1 })}
                       onClick={(e) => {
                         e.stopPropagation();
                         removeTool(toolIndex);
@@ -276,29 +295,34 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
                   </div>
                 </div>
 
-                <CollapsibleContent className="px-3 pb-3 space-y-4">
-                  <div className="grid gap-3 pt-2 border-t border-border/20">
+                <CollapsibleContent id={`${base}-fields`} className="min-w-0 px-3 pb-3 space-y-4">
+                  {error?.index === toolIndex && (
+                    <p role="alert" id={`${base}-error`} className="text-xs text-destructive">{t(error.message)}</p>
+                  )}
+                  <div className="grid grid-cols-1 gap-3 pt-2 border-t border-border/20">
                     <div className="space-y-1.5">
-                      <Label className="text-xs text-muted-foreground">
+                      <Label htmlFor={`${base}-name`} className="text-xs text-muted-foreground">
                         {t('skills:editor.tool_name')} *
                       </Label>
                       <Input
+                        {...inputProps('name')}
                         value={tool.name}
                         onChange={(e) => updateTool(toolIndex, { name: (e.target as HTMLInputElement).value })}
                         placeholder="builtin-example_tool"
                         disabled={disabled}
                         className={cn(
-                          'h-8 max-lg:h-11 [@media(pointer:coarse)]:!h-11 text-sm font-mono bg-muted/30 border-transparent',
+                          'h-8 text-sm font-mono bg-muted/30 border-transparent',
                           !tool.name && 'border-warning/50'
                         )}
 />
                     </div>
 
                     <div className="space-y-1.5">
-                      <Label className="text-xs text-muted-foreground">
+                      <Label htmlFor={`${base}-description`} className="text-xs text-muted-foreground">
                         {t('skills:editor.tool_description')} *
                       </Label>
                       <AutoResizeTextarea
+                        {...inputProps('description')}
                         value={tool.description}
                         onChange={(e) => updateTool(toolIndex, { description: (e.target as HTMLTextAreaElement).value })}
                         placeholder={t('skills:editor.tool_description_placeholder')}
@@ -312,7 +336,7 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
                     </div>
 
                     <div className="space-y-2">
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <Label className="text-xs text-muted-foreground">
                           {t('skills:editor.input_params')}
                         </Label>
@@ -320,6 +344,7 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
                           type="button"
                           variant="ghost"
                           size="sm"
+                          id={`${base}-add`}
                           onClick={() => addProperty(toolIndex)}
                           disabled={disabled}
                           className="text-xs"
@@ -335,35 +360,40 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
                         </p>
                       ) : (
                         <div className="space-y-2">
-                          {Object.entries(tool.inputSchema.properties).map(([propName, prop]) => {
+                          {Object.entries(tool.inputSchema.properties).map(([propName, prop], index) => {
+                            const name = parameterName(tool, propName);
                             const isRequired = (tool.inputSchema.required || []).includes(propName);
                             return (
                               <div
                                 key={propName}
-                                className="grid grid-cols-[1fr_100px_auto_auto] gap-2 items-start p-2 bg-muted/20 rounded-md"
+                                className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-1.5 rounded-md bg-muted/20 p-2"
                               >
-                                <div className="space-y-1">
+                                <div className="col-span-3 min-w-0 space-y-1">
                                   <Input
-                                    value={propName}
-                                    onChange={(e) => updateProperty(toolIndex, propName, (e.target as HTMLInputElement).value, {})}
+                                    {...inputProps(`param-${index}-name`)}
+                                    aria-label={`${t('skills:editor.param_name')} ${index + 1}`}
+                                    value={name}
+                                    onChange={(e) => renameProperty(toolIndex, propName, e.currentTarget.value)}
                                     placeholder={t('skills:editor.param_name')}
                                     disabled={disabled}
-                                    className="h-7 max-lg:min-h-11 [@media(pointer:coarse)]:!min-h-11 text-xs font-mono bg-background/50"
+                                    className="h-7 text-xs font-mono bg-background/50"
 />
                                   <Input
-                                    value={prop.description || ''}
-                                    onChange={(e) => updateProperty(toolIndex, propName, propName, { description: (e.target as HTMLInputElement).value })}
+                                    {...inputProps(`param-${index}-description`)}
+                                    aria-label={`${t('skills:editor.param_description')} ${name || index + 1}`}
+                                    value={prop?.description || ''}
+                                    onChange={(e) => updateProperty(toolIndex, propName, { description: (e.target as HTMLInputElement).value })}
                                     placeholder={t('skills:editor.param_description')}
                                     disabled={disabled}
-                                    className="h-7 max-lg:min-h-11 [@media(pointer:coarse)]:!min-h-11 text-xs bg-background/50"
+                                    className="h-7 text-xs bg-background/50"
 />
                                 </div>
                                 <Select
-                                  value={prop.type || 'string'}
-                                  onValueChange={(value) => updateProperty(toolIndex, propName, propName, { type: value as JsonSchemaProperty['type'] })}
+                                  value={prop?.type || 'string'}
+                                  onValueChange={(value) => updateProperty(toolIndex, propName, { type: value as JsonSchemaProperty['type'] })}
                                   disabled={disabled}
                                 >
-                                  <SelectTrigger className="h-7 max-lg:min-h-11 [@media(pointer:coarse)]:!min-h-11 text-xs bg-background/50 border border-border/40 rounded-md px-2">
+                                  <SelectTrigger aria-label={t('skills:editor.param_type', { name: name || index + 1 })} className="min-w-0 h-7 text-xs bg-background/50 border border-border/40 rounded-md px-2">
                                     <SelectValue />
                                   </SelectTrigger>
                                   <SelectContent>
@@ -379,6 +409,8 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
                                   type="button"
                                   variant={isRequired ? 'default' : 'outline'}
                                   size="sm"
+                                  aria-pressed={isRequired}
+                                  aria-label={`${t('skills:editor.required')} ${name || index + 1}`}
                                   onClick={() => toggleRequired(toolIndex, propName)}
                                   disabled={disabled}
                                   className="text-2xs px-2"
@@ -390,6 +422,7 @@ export const EmbeddedToolsEditor: React.FC<EmbeddedToolsEditorProps> = ({
                                   type="button"
                                   variant="ghost"
                                   size="icon"
+                                  aria-label={t('skills:editor.remove_param', { name: name || index + 1 })}
                                   onClick={() => removeProperty(toolIndex, propName)}
                                   disabled={disabled}
                                   className="text-muted-foreground hover:text-destructive"

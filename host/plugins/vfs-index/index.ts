@@ -193,7 +193,8 @@ export default definePlugin<VfsIndexPluginConfig>({
     pdf.setRuntime(pdfRuntime);
     ctx.provide('retrieval', retrieval);
     ctx.provide('retrievalCancellable', {
-      search: (request, signal) => untilAborted(() => retrieval.search(request), signal),
+      createQuerySignal: parent => retrieval.createQuerySignal(parent),
+      search: (request, signal) => untilAborted(() => retrieval.searchForTool(request, signal), signal),
       searchMultimodal: (request, signal) => untilAborted(() => retrieval.searchMultimodal(request), signal),
     } satisfies CancellableRetrievalService);
     const vfsIndexService: VfsIndexService = {
@@ -239,6 +240,10 @@ export default definePlugin<VfsIndexPluginConfig>({
         ?? (config?.indexWorker?.sleep === undefined ? STARTUP_INDEX_WORKER_DELAY_MS : 0),
       logger,
       ...(config?.indexWorker?.sleep === undefined ? {} : { sleep: config.indexWorker.sleep }),
+    });
+    ctx.on('host/exiting', () => {
+      indexing.indexing.markExiting();
+      void worker.stop();
     });
     const workerEnabled = config?.indexWorker?.enabled !== false;
     beforeUnbind.push(() => worker.stop());

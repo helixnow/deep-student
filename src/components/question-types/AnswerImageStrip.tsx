@@ -11,9 +11,10 @@ import { useTranslation } from 'react-i18next';
 import { Image as ImageIcon, X } from '@phosphor-icons/react';
 
 import type { QuestionImage } from '@/api/questionBankApi';
+import { DsButton } from '@/components/ui/DsButton';
 import { fetchImageAnswerDataUrl } from './imageAnswerUpload';
 
-/** data URL 缓存：会话级模块缓存（key = 附件 id），容量 50 与题目图片回显一致 */
+/** data URL 缓存：会话级模块缓存（附件 ID、内容哈希与 MIME），容量 50 与题目图片回显一致 */
 const dataUrlCache = new Map<string, string>();
 const DATA_URL_CACHE_MAX = 50;
 
@@ -32,118 +33,110 @@ export interface AnswerImageStripProps {
   onRemove?: (id: string) => void;
 }
 
-export const AnswerImageStrip: React.FC<AnswerImageStripProps> = ({
-  images,
-  readOnly = false,
-  onRemove,
-}) => {
+function imageKey(image: QuestionImage): string {
+  return JSON.stringify([image.id, image.hash, image.mime]);
+}
+
+export const AnswerImageStrip: React.FC<AnswerImageStripProps> = (props) => (
+  <ImageStripContent key={JSON.stringify(props.images.map(imageKey))} {...props} />
+);
+
+function ImageThumbnail({ image, name, expanded, onToggle }: {
+  image: QuestionImage;
+  name: string;
+  expanded: boolean;
+  onToggle: (url: string) => void;
+}) {
   const { t } = useTranslation('common');
-  const [urls, setUrls] = useState<Record<string, string>>({});
-  const [failed, setFailed] = useState<Set<string>>(new Set());
-  const [previewImageId, setPreviewImageId] = useState<string | null>(null);
-
+  // The parent is keyed by the image list. Keep this URL even if other strips evict it.
+  const [initialImage] = useState(image);
+  const [url, setUrl] = useState<string | null | undefined>(() => dataUrlCache.get(imageKey(image)));
   useEffect(() => {
+    if (url !== undefined) return;
     let cancelled = false;
-    const missing = images.filter(
-      (img) => !dataUrlCache.has(img.id) && !urls[img.id] && !failed.has(img.id),
-    );
-    if (missing.length === 0) return;
-    (async () => {
-      const loaded: Record<string, string> = {};
-      const errors = new Set<string>();
-      await Promise.all(
-        missing.map(async (img) => {
-          try {
-            const url = await fetchImageAnswerDataUrl(img);
-            if (url) {
-              loaded[img.id] = url;
-              cachePut(img.id, url);
-            } else {
-              errors.add(img.id);
-            }
-          } catch {
-            errors.add(img.id);
-          }
-        }),
-      );
+    void fetchImageAnswerDataUrl(initialImage).catch(() => null).then(next => {
       if (cancelled) return;
-      if (Object.keys(loaded).length > 0) setUrls((prev) => ({ ...prev, ...loaded }));
-      if (errors.size > 0) setFailed((prev) => new Set([...prev, ...errors]));
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // urls/failed 只作去重输入，避免循环依赖告警：missing 计算已含其语义
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [images]);
+      if (next) cachePut(imageKey(initialImage), next);
+      setUrl(next);
+    });
+    return () => { cancelled = true; };
+  }, [initialImage, url]);
 
-  const resolveUrl = (id: string): string | undefined =>
-    dataUrlCache.get(id) ?? urls[id];
-  const previewImage = images.find((img) => img.id === previewImageId);
+  return (
+    <DsButton
+      variant="ghost"
+      size="sm"
+      aria-label={url === null ? t('common:retry') + ' ' + name : name}
+      aria-expanded={url ? expanded : undefined}
+      aria-disabled={url === undefined}
+      aria-busy={url === undefined}
+      className="!h-20 w-20 flex-col !gap-1 overflow-hidden !whitespace-normal rounded-md border-border/60 bg-muted/40 !px-0 !text-xs !leading-tight focus-visible:ring-inset"
+      onClick={event => {
+        event.stopPropagation();
+        if (url === null) setUrl(undefined);
+        else if (url) onToggle(url);
+      }}
+      onKeyDown={event => event.stopPropagation()}
+    >
+      {url ? (
+        <img src={url} alt={name} className="h-full w-full object-cover" />
+      ) : url === null ? (
+        <>
+          <span>{t('common:messages.error.load_failed')}</span>
+          <span className="text-primary">{t('common:retry')}</span>
+        </>
+      ) : (
+        <ImageIcon size={20} aria-label={t('common:loading')} />
+      )}
+    </DsButton>
+  );
+}
+
+function ImageStripContent({ images, readOnly = false, onRemove }: AnswerImageStripProps) {
+  const { t } = useTranslation('common');
+  const [preview, setPreview] = useState<{ index: number; url: string } | null>(null);
+  const imageName = (index: number) => images[index].name || t('common:imageViewer.image_alt', { index: index + 1 });
 
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap gap-2">
-        {images.map((img) => (
-          <div
-            key={img.id}
-            className="relative w-20 h-20 rounded-md overflow-hidden border border-border/60 bg-muted/40 shrink-0"
-          >
-            {resolveUrl(img.id) ? (
-              <button
-                type="button"
-                aria-label={img.name}
-                aria-expanded={previewImageId === img.id}
-                className="w-full h-full"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  setPreviewImageId((current) => current === img.id ? null : img.id);
-                }}
-                onKeyDown={(event) => event.stopPropagation()}
-              >
-                <img
-                  src={resolveUrl(img.id)}
-                  alt={img.name}
-                  className="w-full h-full object-cover"
-                />
-              </button>
-            ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center text-muted-foreground">
-                <ImageIcon size={20} />
-                {failed.has(img.id) && (
-                  <span className="text-[10px] mt-1 px-1 text-center">
-                    {t('common:messages.error.load_failed')}
-                  </span>
-                )}
-              </div>
-            )}
+        {images.map((image, index) => (
+          <div key={index} className="flex shrink-0 flex-col items-center gap-1">
+            <ImageThumbnail
+              image={image}
+              name={imageName(index)}
+              expanded={preview?.index === index}
+              onToggle={url => setPreview(current => current?.index === index ? null : { index, url })}
+            />
             {!readOnly && onRemove && (
-              <button
-                type="button"
-                aria-label={t('common:ui.buttons.remove_image')}
-                className="absolute top-0.5 right-0.5 p-0.5 rounded-full bg-background/80 text-foreground hover:bg-background"
-                onClick={(event) => {
+              <DsButton
+                variant="ghost"
+                size="sm"
+                iconOnly
+                aria-label={t('common:ui.buttons.remove_image') + ' ' + imageName(index)}
+                className="rounded-full"
+                onClick={event => {
                   event.stopPropagation();
-                  onRemove(img.id);
+                  onRemove(image.id);
                 }}
-                onKeyDown={(event) => event.stopPropagation()}
+                onKeyDown={event => event.stopPropagation()}
               >
-                <X size={12} weight="bold" />
-              </button>
+                <X size={16} weight="bold" />
+              </DsButton>
             )}
           </div>
         ))}
       </div>
-      {previewImage && resolveUrl(previewImage.id) && (
+      {preview && (
         <img
-          src={resolveUrl(previewImage.id)}
-          alt={previewImage.name}
-          className="max-w-full max-h-[70vh] object-contain rounded-md border border-border/60"
+          src={preview.url}
+          alt={imageName(preview.index)}
+          className="max-h-[70vh] max-w-full rounded-md border border-border/60 object-contain"
         />
       )}
     </div>
   );
-};
+}
 
 export interface ImageAnswerDisplayProps {
   images: QuestionImage[];
@@ -160,7 +153,7 @@ export const ImageAnswerDisplay: React.FC<ImageAnswerDisplayProps> = ({ images, 
       </div>
       <AnswerImageStrip images={images} readOnly />
       {text.trim() && (
-        <div className="text-sm whitespace-pre-wrap border-l-2 border-border pl-2">{text}</div>
+        <div className="text-sm whitespace-pre-wrap [overflow-wrap:anywhere] border-l-2 border-border pl-2">{text}</div>
       )}
     </div>
   );

@@ -1,56 +1,52 @@
 # 02 · AI Chat, Study Spaces & Long-Term Memory
 
-> DeepStudent's chat is built around your actual study materials — and with **Long-Term Memory**, your AI remembers how you like to be taught, tracks your real weak spots across courses, shows you exactly which memories shaped every answer, and lets you roll back changes anytime.
+> Ask a question about a document, find the answer later and choose which study preferences to carry into future conversations.
 
 ![AI Chat with grounded citations and study artifacts](../images/en/chat-desktop-light.webp)
 
 ---
 
-## 1. Grounded AI Chat, Unified T3 Selector & In-Place Continuation
+## 1. Ask about a source and find the answer later
 
-**What you want to do**: Ask questions grounded in your PDFs, notes, and lectures — switch models, local coding CLIs, reasoning effort, and permissions from one compact popover, and continue interrupted replies cleanly in place.
+1. Open **Chat**. If you see **Configure AI Model** or a key icon near the message box, connect a provider or local model in [Model Service](./01-quickstart.md). Your draft stays in the composer.
+2. Drag in a PDF or an image, or use **+** to attach a file from **Library**. For a single passage, select the text in the PDF reader and choose **Add to chat**. Check that the excerpt and page number appear in the composer. You can narrow knowledge base search to a course or folder.
+3. Ask a specific question, such as *“Which step in the proof on page 8 requires continuity? Quote the line and explain it.”* Open the citation and verify the passage. If the page is a scan, use OCR or send a selected region to a model that accepts images.
+4. Choose the model button to switch providers, pick a favorite, adjust reasoning effort where supported, or compare several models. Check the permissions in the same menu. **Ask** keeps tools read-only. Review proposed changes before granting broader access.
+5. If a reply stops partway through, choose **Continue generating** when offered. New text appends to that response, leaving your unsent draft in place.
 
-1. **Connect a model if you haven't yet**: If no model is set up, the chat composer displays a clear inline banner: *"No AI model is configured yet. Connect a provider to start chatting."* Click **Configure AI Model** to configure one of the **15 built-in providers**, click **Add Provider** for OpenRouter / xAI (Grok) / keyless local Ollama, or use **Import Tools** (CC Switch, Magpie, OpenCode, Claude Code, Codex, or `ccswitch://` links). If you hit `Enter` before adding a key, DeepStudent gently highlights the banner and keeps your typed draft intact.
-2. **Use the streamlined `+` menu & attach study materials**:
-   - Drag in PDFs, images, or notes directly, or click **Read alongside chat** from any open document to keep the source visible right beside the conversation.
-   - Click `+` (**Add & session options**) to access four focused entries: **Add file**, **Knowledge base** (defaults to **`Scope: all materials`**, or pick **Choose retrieval scope (course / folder)** → **Only search: Folder**), **Skills** (also triggered with `/`), and **Connectors** (MCP / external tools).
-3. **Switch models, CLIs, reasoning & permissions in the T3 Unified Selector**:
-   - Open the model button in the composer to launch the compact **T3 unified selector**:
-     - **Left icon rail**: Jump between **Favorites** (star any model on hover), each configured cloud provider, and **Local Coding CLI** (Desktop).
-     - **Search & `⌘1`–`⌘9` quick pick**: Filter immediately via **Search models…** or press `⌘1`–`⌘9` to pick a model without touching the mouse.
-     - **Per-CLI model drill-down**: Inside **Local Coding CLI**, drill into any installed CLI to choose **Follow CLI Default**, pick a curated model, or type a custom model ID.
-     - **Reasoning Effort**: Select the active model's **Reasoning Effort** directly from the inline radio list (adapts automatically to models that support configurable reasoning depth).
-     - **Bottom footer bar**: Toggle **`Web`** (web search), **`Compare`** (multi-select parallel answers), **`Params`** (temperature / sampling controls), and the active **permission preset** (**Cautious / Relaxed / Full access / Danger full access**) in one row.
-4. **Continue cut-off, stopped, or interrupted answers in place**:
-   - If a long answer stops because it hit the output length limit (*"This response may have been cut off before finishing"*), because you clicked **Stop** (*"Generation stopped — you can continue from here"*), or because a mid-stream network/provider error interrupted partial output, an inline banner appears directly under the reply.
-   - Click **`Continue generating`** to resume seamlessly right inside the same assistant message — appending directly onto the existing reply without inserting a phantom user turn or losing your typed draft.
-   - Large pasted images are accounted for cleanly by actual image dimensions rather than encoded text length, and core study tools stay fixed from the first message so prompt caching stays fast while external MCP tools load on demand.
-5. **Turn answers into study artifacts**:
-   - AI can reply with clean interactive study cards, tables, diagrams, or runnable previews alongside normal Markdown — and you can turn any explanation directly into a note, mind map, flashcard batch, or draft question set.
+### Search conversations
 
-**What you get**: Answers anchored to your own textbook pages and notes with clickable citations, fast one-popover model and reasoning control, and zero-clutter continuation when long derivations stop mid-stream.
+Use **Search chat** to find a phrase in the current conversation. If the app says it searched only loaded messages, load the earlier part of the conversation. In history, choose **Title** to search for a topic or **Content** to match the text of a message.
+
+**v0.20.27 development preview.** Select a matching message in global search or history to jump to the original turn. If the message has been removed or can’t be located, search the open conversation for the phrase. On a phone, the search control stays available even with only a few conversations.
+
+### Keep the source beside Chat
+
+On a wide screen, open a PDF attachment in Chat and choose **Read alongside chat** in the preview header to adjust the layout. To include another passage in your next question, select it and choose **Add to chat**. For a web page, share the selected browser tab. For another desktop app, use [Computer use](./01-quickstart.md#share-a-window-with-a-model) and check which model will receive screenshots and control text.
+
+**v0.20.27 development preview.** The title bar has a single **Show right sidebar** or **Hide right sidebar** control for the canvas, Library, file previews and apps opened in the side panel. You can also press `⌘/Ctrl+Shift+\`. From an open document choose **Back to library** to return to its folder while keeping the panel open.
 
 ---
 
 ## 2. Local Coding CLI Collaboration (Desktop)
 
-**What you want to do**: Work with locally installed command-line coding agents directly inside DeepStudent Chat — on a real project folder, with inline approvals, instant turn revert, and optional access to your study context.
+Local coding assistants can edit the project folder you give them. Commit or back up important work first. Check the CLI’s own account, model and permissions before sending a request. Its service may receive project content and charge for usage.
 
-1. **Detect built-in CLIs or register custom ones**:
-   - Open **Settings → Tools & extensions → Coding CLI**. DeepStudent auto-detects **6 built-in CLIs**: **Claude Code**, **Codex CLI**, **OpenCode**, **Pi Agent**, **Antigravity CLI**, and **DeepSeek Harness** — dynamically probing live CLI model catalogs with multi-PATH lookup and macOS app-bundled Codex CLI fallback.
+1. **Check which coding tools are available.**
+   - Open **Settings → Tools & extensions → Coding CLI**. DeepStudent checks for **Claude Code**, **Codex CLI**, **OpenCode**, **Pi Agent**, **Antigravity CLI** and **DeepSeek Harness**.
    - Click **Configure** on any CLI to override its executable path (**Browse…**) or add extra launch arguments, then click **Save & Test**. You can also add your own **Custom CLI Tools** (**Add Tool**) with a custom `@handle` ID, display name, executable command/path, and default arguments.
-2. **Invoke CLIs inline in Chat**:
-   - Select an installed CLI from the T3 selector's **Local Coding CLI** rail, or mention it directly with `@handle` (`@claude`, `@codex`, `@opencode`, `@all`, etc.).
+2. **Choose an assistant in Chat.**
+   - Use **Local Coding CLI** in the model selector, or mention a tool by its handle, such as `@claude`, `@codex` or `@opencode`.
    - Use `/swarm` to coordinate multiple collaborating agents in parallel and `/handoff` to pass work and changed files cleanly between agents.
-3. **Bind a local project folder safely**:
+3. **Select the project folder.**
    - Click **Select Project Folder** (**Link Local Project Folder**) in the composer to choose your working directory.
-   - By default, CLIs **collaborate in-place** with **non-invasive hidden snapshots** before each turn so you can undo changes instantly without polluting your Git history; toggle **Use isolated Git worktree** whenever you prefer branch isolation.
-4. **Approve tools, review diffs, and revert in one click**:
-   - When a CLI requests a shell command or file write, an inline approval bar appears directly in the timeline with **Allow Once**, **Allow in Session**, and **Deny**.
-   - Completed edits show a compact diff strip (**View Changes**, **`Revert Turn`** to restore the pre-turn snapshot immediately, and **`Summarize Changes`** to extract key takeaways into notes or flashcards).
+   - By default, the CLI works in the selected folder. DeepStudent creates a checkpoint before a turn. Select **Use isolated Git worktree** for a separate working tree in a Git project.
+4. **Review proposed actions and changes.**
+   - When an approval request appears, read the command or proposed file change. Choose **Allow Once**, **Allow in Session** or **Deny**.
+   - Open **View Changes** after the turn. **Summarize Changes** can help you review the work. **Revert Turn** attempts to restore files from the checkpoint. It can skip files edited after that turn, and some large files in folders outside Git may be missing from the checkpoint. Inspect the skipped files and compare the result with your backup.
    - Under **Collaboration & Safety** in **Coding CLI** settings, enable **Concurrent file conflict locks** (path-level write leases when multiple CLIs edit the same folder) and optionally **Share study session context** so coding CLIs can read notes and material excerpts linked to the current chat.
 
-**What you get**: Seamless side-by-side coding and studying in one conversation timeline — with safe approvals, file leases, and reversible edits.
+Share study context only when the selected CLI and its provider should have access to those excerpts.
 
 ---
 
@@ -62,92 +58,41 @@
 2. **Configure goals and layout** (optional):
    - In **Goals & FSRS**, set a **Target Exam Date**, **Daily Budget (min)**, **Target Retention**, and **Default Flashcard Deck**.
    - In **Mounts & Workbench**, choose a **Workbench Layout Preset** (**Chat Focus**, **Split Reader & Chat**, **Split Notes & Chat**, **Practice & Flashcards**, or **Keep Freeform Layout**).
-3. **Choose how memory behaves in this space**: Set **Memory Scope** to control whether chats and retrieval in this space share global memories or stay strictly scoped to the current study space topology (see the 3-layer scope guide below).
+3. **Choose how memory behaves in this space.** Use **Memory Scope** to choose whether the course uses its own memories, your global profile or both.
 
-**What you get**: Switching Study Spaces restores your course's files, exam countdown badge (`D-14`), search scope, memory boundary, and preferred window layout in a single click.
-
----
-
-## 4. Long-Term Memory: Rules, Learner Profile & Dual-Zone Workbench
-
-DeepStudent provides a transparent **Dual-Zone Memory Workbench** under **Settings → Memory** (and accessible via **AI Memory** in Files):
-
-- **Top zone — Long-Term Memory Kernel**: Compact, structured memory that is **automatically applied from the first message of every new session** and stays consistent throughout the conversation. It holds your **Interaction Hard Rules**, **Active Weak Points**, and **Learning Goals**.
-- **Bottom zone — Searchable Memory Archive** *(optional)*: Longer background notes stored as regular Markdown notes in your chosen folder (**My Memories** by default). You can create subfolders right on the page and move archive memories between folders anytime.
-
-### Add Interaction Hard Rules (100% Enforced from the First Message)
-
-**What you want to do**: Stop repeating the same instructions in every chat (for example, *"Always give a hint before revealing the solution"* or *"End each explanation with 1 self-check question"*).
-
-1. Open **Settings → Memory** and locate **Interaction Hard Rules (100% enforced from Turn 1)**.
-2. Type your instruction in the input box, pick a scope (**Global**, **Math**, **English**, or **Essay grading**), and optionally toggle **Pinned** so high-priority rules stay protected if your rule budget fills up.
-3. Click **Add rule**.
-
-**What you get**: Your rule takes effect from the very first message of every matching new session — no more reminding AI how to teach you. A live **Rules** budget meter (up to 1,500 characters) keeps your rule set crisp so AI never loses track of your preferences. Accidentally deleted a rule? Click **Undo** on the 5-second toast to bring it right back.
-
-### Understand the 3 Layers of Scope (Without Confusion)
-
-DeepStudent keeps scope control clean by separating three different questions:
-
-| Layer | Where You Set It | What It Controls |
-|---|---|---|
-| **1. Hard Rule Scope** | **Long-Term Memory Kernel** → rule dropdown | Whether a teaching rule applies everywhere (**Global**) or only in a specific subject/mode (**Math**, **English**, **Essay grading**). |
-| **2. Study Space Memory Scope** | **Edit Study Space** → **Memory Scope** | How a course space blends space-local memories with your global profile: **Space Priority + Global**, **Space Isolated Only**, or **Global Memory Only**. |
-| **3. Task Workspace Folder** | Chat task settings → **Default project folder** | Optional local read-write folder for file-editing tasks (strictly bounded to that folder with approval prompts). |
-
-### Automatic Weak Points & Learning Goals
-
-As you review flashcards, practice Question Sets, or grade essays, DeepStudent automatically logs recurring weak spots (when accuracy drops below 65%) under **Active Weak Points** alongside occurrence counts — and lets you add explicit **Learning Goals** (such as *"Reach IELTS Writing 7.0 by December"*).
-
-- Click **Preview prompt** at any time to inspect the exact long-term memory summary AI will see at the start of your next session.
-- Remember that memory stays **stable within an active session**: if you edit a rule mid-conversation, existing turns keep their original snapshot and your update smoothly applies starting on the **next turn**.
+Switch spaces and check the course files, exam date, search scope and preferred layout before starting another task.
 
 ---
 
-## 5. See & Edit What AI Remembered on Every Answer (Attribution Pill)
+## 4. Choose what the assistant remembers
 
-**What you want to do**: Check *why* AI answered in a particular style or focused on a specific weak topic — and immediately remove an outdated rule without leaving chat.
+Open **Library → AI Memory → Study Preferences & Goals**. Expand the panel to edit what you want carried into a new chat.
 
-1. Look underneath an AI response for the compact badge: **`Memory Kernel · N rules / M weak points`**.
-2. Click the pill to open **Active Memory Snapshot (This Turn)** — an immutable record of the exact rules, weak points, and goals injected for that specific turn (and for each alternate reply if you regenerated).
-3. Adjust inline in one click:
-   - Click **Forget this rule** next to any rule you no longer want (with an instant **Undo** banner if you change your mind).
-   - Click **Mark mastered / forget** next to a weak point you have conquered.
-   - Click **Memory settings** to open the full Memory Kernel panel.
+1. Under **Response Preferences & Standing Requests**, write *“End each explanation with one self-check question. Wait for my answer before showing the solution.”*
+2. For **Scope**, choose **All spaces**, a study space by name or **Custom label…** to enter a course or task label. Use **Always apply** to prioritize a standing request when space is limited.
+3. Choose **Add rule**, then **Preview context**. Lower-priority preferences may be marked **Deferred** if the context is full. Start a new chat in the matching space and check how the assistant responds.
 
-**What you get**: Total transparency over AI personalization. If you changed rules mid-chat, the panel also displays a clear drift notice (*"Memory rules updated mid-session; changes take effect starting from the next turn"*) so you always know what is active right now versus next turn.
+Use **Weak Areas** to review recurring difficulties. Add a concrete target under **Study Goals**, such as *“Explain the chain rule using two examples.”* You can keep longer background notes in the memory archive.
 
----
+Three settings affect different parts of the task.
 
-## 6. History, 10-Version Rollback & Dialectic Reflection
+| Setting | What it changes |
+|---|---|
+| Rule scope | Which spaces or labels the instruction applies to |
+| **Edit Study Space → Memory Scope** | Whether this course uses its own memories, your global profile, or both |
+| **Default project folder** | Which folder you’ve selected for local file tasks |
 
-**What you want to do**: Undo an unwanted memory update or let DeepStudent tidy up conflicting rules and recurring mistakes automatically.
+## 5. Check the preferences used in a reply
 
-### Roll Back Your Learner Profile (Latest 10 Snapshots)
+When you see **Applied 1 learning preference** or a similar summary beneath a reply, open it to inspect the rules and weak points used for that turn. The summary may appear alongside skills or be absent when nothing applies. Choose **Forget this rule** to remove an instruction and **Undo** if needed. Use **Mark mastered / forget** for a weak point. **Manage learning preferences** opens the memory settings for storage and automatic extraction.
 
-1. In **Long-Term Memory Kernel**, click the always-visible **History (N)** button.
-2. Browse **Memory Change History** (every `ADD`, `UPDATE`, and `DELETE`) and **Learner Profile Snapshots (latest 10 versions, click to rollback)**.
-3. Click **Rollback** next to any earlier snapshot (`vN · X weak points · Y goals`).
+A change won’t rewrite earlier replies. To check your full updated set of preferences, start a new chat and compare the active rules.
 
-**What you get**: Instant peace of mind — you can experiment freely with auto-extraction (**Off** / **Balanced** / **Aggressive**) or reflection cleanup knowing you can always step back up to 10 versions.
+## 6. Review history and restore a profile
 
-### Clean Up with Dialectic Reflection (**Suggestions**)
+Return to **Library → AI Memory → Study Preferences & Goals** and open **History**. Inspect the change history and the **Learner Profile Snapshots** list, which shows up to ten versions. Check the weak points and goals before selecting **Rollback**. This restores the learner profile. For a device backup, see [Backups and sync](./06-sync-backup-mobile-webui.md).
 
-1. Click **Suggestions** in the **Long-Term Memory Kernel** header.
-2. DeepStudent analyzes your recurring weak points, overlapping instructions, and rule budget to generate actionable **Curation suggestions**.
-3. Act on each card with one click:
-   - **Promote to rule** — turn a recurring study habit or struggle into an always-on Hard Rule.
-   - **Remove second rule** — resolve two rules that contradict each other.
-   - **Mark mastered** — clear an old weak point that no longer needs extra attention.
-
-**What you get**: A self-maintaining memory kernel that stays lean, conflict-free, and focused on what actually improves your grades right now.
-
-<details>
-<summary>Optional technical note: How Long-Term Memory keeps sessions fast and predictable</summary>
-
-At the start of a new session, DeepStudent compiles your active Interaction Hard Rules and Learner Profile into a stable system summary so prompt caching stays warm and answers stay consistent. If you add, forget, or roll back a rule mid-session, only a compact update is appended starting on the next turn without rewriting earlier history.
-
-</details>
+Choose **Review suggestions** to check recurring weak points and overlapping instructions before acting on them. To pause automatic extraction after conversations, open **Settings → Memory** and set **Auto-extract frequency** to **Off**. Existing memories remain available.
 
 ---
 
@@ -155,5 +100,3 @@ At the start of a new session, DeepStudent compiles your active Interaction Hard
 
 - Connect PDF highlights, split-pane notes, Mind Maps, Study Browser, lectures, and translation → [03 · PDF Reading, Notes, Mind Maps, Study Browser, Lectures & Translation](./03-pdf-notes-media-study-loop.md)
 - Turn weak points and chat explanations into FSRS-6 flashcards and daily exam sprints → [04 · Flashcards, FSRS-6, Exam Sprint & Question Sets](./04-flashcards-exams-fsrs.md)
-
-<!-- Baseline: DeepStudent v0.20.23 (2026-12-07) -->

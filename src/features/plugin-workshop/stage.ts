@@ -7,13 +7,16 @@ import type { WorkshopPhase, WorkshopProgress } from './types';
  */
 export interface WorkshopStage { phase: WorkshopPhase; progress?: WorkshopProgress; /** plugin_manager key of the stage label */ labelKey?: string }
 
-const stages = new Map<string, WorkshopStage>();
+// A mounted card with no matching Host item suppresses the historical wire status.
+const stages = new Map<string, WorkshopStage | null>();
 const listeners = new Set<() => void>();
 
-export function publishWorkshopStage(proposalId: string, stage: WorkshopStage): void {
+export function publishWorkshopStage(proposalId: string, stage: WorkshopStage | null | undefined): void {
   const current = stages.get(proposalId);
-  if (current && current.phase === stage.phase && current.labelKey === stage.labelKey && JSON.stringify(current.progress) === JSON.stringify(stage.progress)) return;
-  stages.set(proposalId, stage);
+  if (current === stage || (current && stage && current.phase === stage.phase && current.labelKey === stage.labelKey
+    && JSON.stringify(current.progress) === JSON.stringify(stage.progress))) return;
+  if (stage === undefined) stages.delete(proposalId);
+  else stages.set(proposalId, stage);
   for (const listener of listeners) listener();
 }
 
@@ -22,7 +25,7 @@ const subscribe = (listener: () => void) => {
   return () => { listeners.delete(listener); };
 };
 
-export function useWorkshopStage(proposalId: string | undefined): WorkshopStage | undefined {
+export function useWorkshopStage(proposalId: string | undefined): WorkshopStage | null | undefined {
   return useSyncExternalStore(subscribe, () => (proposalId ? stages.get(proposalId) : undefined), () => undefined);
 }
 

@@ -14,7 +14,7 @@
  */
 
 import i18next from 'i18next';
-import type { Node as ProseNode, Schema } from '@milkdown/prose/model';
+import type { Node as ProseNode } from '@milkdown/prose/model';
 import {
   NodeSelection,
   Plugin,
@@ -23,10 +23,14 @@ import {
   type EditorState,
   type Transaction,
 } from '@milkdown/prose/state';
-import { CellSelection } from '@milkdown/prose/tables';
+import { CellSelection, goToNextCell, isInTable, selectedRect } from '@milkdown/prose/tables';
+import { Transform } from '@milkdown/prose/transform';
 import type { EditorView } from '@milkdown/prose/view';
 import { $prose } from '@milkdown/kit/utils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { createCleanBodyRowFromHeader, deleteGfmRows } from './commands';
+import { bindTableControls, labelTableControls } from './controls';
+import { normalizeTableClipboardHTML, pasteIntoTable } from './paste';
 import {
   escapeTableMathLatex,
   escapeUnescapedPipesInTableMath,
@@ -43,6 +47,7 @@ interface TableBlock {
   pos: number;
   blockId: string | null;
   owner: object;
+  header: ProseNode | null;
 }
 
 function readTableBlocks(doc: ProseNode, previous: TableBlock[] = [], tr?: Transaction): TableBlock[] {
@@ -56,7 +61,7 @@ function readTableBlocks(doc: ProseNode, previous: TableBlock[] = [], tr?: Trans
   const tables: TableBlock[] = [];
   doc.descendants((node, pos) => {
     if (node.type.name !== 'table') return !node.isTextblock;
-    tables.push({ pos, blockId: node.attrs.dsBlockId ?? null, owner: surviving.get(pos) ?? {} });
+    tables.push({ pos, blockId: node.attrs.dsBlockId ?? null, owner: surviving.get(pos) ?? {}, header: node.firstChild });
     return false;
   });
   return tables;
@@ -104,11 +109,13 @@ export interface TableEnhancementsHostOptions extends TableEnhancementsOptions {
   getTableBlocks?: () => TableBlock[] | undefined;
   withDomObserverMuted?: (fn: () => void) => void;
   onCommitColWidths?: (tableIndex: number, widths: ColumnWidthList) => void;
+  onExitResize?: () => void;
   onSafeDeleteSoleBodyRow?: (tableEl: HTMLTableElement) => boolean;
 }
 
 export interface TableEnhancementsController {
   syncNow: () => void;
+  cancelResize: () => void;
   getWidthsForTable: (tableEl: HTMLTableElement, tableIndex?: number) => ColumnWidthList | null;
   destroy: (cleanupDom?: boolean) => void;
 }
@@ -256,36 +263,29 @@ function replaceTableWithEmptyParagraph(
   return tr;
 }
 
-function createCleanBodyRowFromHeader(schema: Schema, headerRow: ProseNode): ProseNode | null {
-  const rowType = schema.nodes.table_row;
-  const cellType = schema.nodes.table_cell;
-  if (!rowType || !cellType || headerRow.childCount === 0) return null;
-
-  const cells: ProseNode[] = [];
-  for (let i = 0; i < headerRow.childCount; i += 1) {
-    const headerCell = headerRow.child(i);
-    const cellAttrs: Record<string, unknown> = {};
-    if ('alignment' in (cellType.spec.attrs ?? {})) {
-      cellAttrs.alignment = headerCell.attrs?.alignment ?? 'left';
+// The parser represents a header-only GFM table with a zero-cell body row.
+// Make that row editable before history captures the initial selection. If
+// deferred to the first edit, fixTables repairs it again on every undo.
+export function prepareInitialTableRows(doc: ProseNode): ProseNode {
+  const transform = new Transform(doc);
+  doc.descendants((node, pos) => {
+    if (node.type.name !== 'table') return !node.isTextblock;
+    if (node.childCount === 2 && !node.lastChild!.childCount) {
+      const header = node.firstChild!;
+      const row = createCleanBodyRowFromHeader(doc.type.schema, header);
+      if (row) transform.insert(transform.mapping.map(pos + header.nodeSize + 2), row.content);
     }
-    if ('colwidth' in (cellType.spec.attrs ?? {})) {
-      cellAttrs.colwidth = headerCell.attrs?.colwidth ?? null;
-    }
-    const created = cellType.createAndFill(cellAttrs);
-    if (!created) return null;
-    cells.push(created);
-  }
-  return rowType.create(null, cells);
+    return false;
+  });
+  return transform.doc;
 }
 
 function isRowContentBlank(row: ProseNode): boolean {
-  return row.textContent.trim().length === 0;
+  // Image, formula and wiki-link atoms can have no textContent.
+  return row.textBetween(0, row.content.size, '', '\uFFFC').trim().length === 0;
 }
 
-function handleSafeTableDeleteKey(view: EditorView, event: KeyboardEvent): boolean {
-  if (isComposingKeyEvent(event)) return false;
-  if (event.key !== 'Backspace' && event.key !== 'Delete') return false;
-
+function handleSafeTableDelete(view: EditorView): boolean {
   const { state } = view;
   const { selection } = state;
 
@@ -318,38 +318,12 @@ function handleSafeTableDeleteKey(view: EditorView, event: KeyboardEvent): boole
   }
 
   if (selection.isRowSelection()) {
-    const selectedCellPositions = new Set<number>();
-    selection.forEachCell((_cell, pos) => {
-      selectedCellPositions.add(pos);
-    });
-
-    let remainingBodyRows = 0;
-    let offset = tablePos + 1;
-    for (let r = 0; r < tableNode.childCount; r += 1) {
-      const row = tableNode.child(r);
-      const firstCellPos = offset + 1;
-      const rowSelected = row.childCount > 0 && selectedCellPositions.has(firstCellPos);
-      if (r > 0 && !rowSelected) {
-        remainingBodyRows += 1;
-      }
-      offset += row.nodeSize;
-    }
-
-    if (remainingBodyRows === 0) {
-      const headerRow = tableNode.firstChild;
-      if (!headerRow || isRowContentBlank(headerRow)) {
-        const tr = replaceTableWithEmptyParagraph(state, tablePos, tableNode);
-        if (!tr) return false;
-        view.dispatch(tr.scrollIntoView());
-        return true;
-      }
-
-      const cleanBodyRow = createCleanBodyRowFromHeader(state.schema, headerRow);
-      if (!cleanBodyRow) return false;
-      const bodyStart = tablePos + 1 + headerRow.nodeSize;
-      const bodyEnd = tablePos + tableNode.nodeSize - 1;
-      const tr = state.tr.replaceWith(bodyStart, bodyEnd, cleanBodyRow);
-      tr.setSelection(TextSelection.near(tr.doc.resolve(bodyStart + 2), 1));
+    const rect = selectedRect(state);
+    if (rect.top === 1 && rect.bottom === rect.map.height) {
+      const header = tableNode.firstChild;
+      if (header && !isRowContentBlank(header)) return deleteGfmRows(state, view.dispatch);
+      const tr = replaceTableWithEmptyParagraph(state, tablePos, tableNode);
+      if (!tr) return false;
       view.dispatch(tr.scrollIntoView());
       return true;
     }
@@ -452,6 +426,7 @@ function syncColgroupAndCssVars(
 
   while (colgroup.children.length > colCount) {
     colgroup.lastElementChild?.remove();
+    tableEl.style.removeProperty(`--ds-table-col-${colgroup.children.length}-width`);
   }
   while (colgroup.children.length < colCount) {
     colgroup.appendChild(doc.createElement('col'));
@@ -562,7 +537,7 @@ function syncResizeRailHandles(
     grip.setAttribute('aria-valuetext', i18next.t('notes:editor.table.width_pixels', {
       width, defaultValue: '{{width}} 像素',
     }) || `${width} 像素`);
-    grip.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
+    grip.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight Home End');
 
     let edgeLeft: number;
     if (cellRect.width > 0 && shellRect.width > 0) {
@@ -602,6 +577,8 @@ export function attachTableEnhancementsHost(
   const tableKeys = new WeakMap<HTMLTableElement, string | null>();
   const tableBlocks = new WeakMap<HTMLTableElement, TableBlock>();
   const localWidths = new WeakMap<HTMLTableElement, ColumnWidthList | null>();
+  // Keep a removed column's cached width only while history retains its cell.
+  const widthsByCell = new WeakMap<ProseNode, number | null>();
 
   const withObserverMuted = (fn: () => void): void => {
     if (isSyncing) return;
@@ -658,6 +635,7 @@ export function attachTableEnhancementsHost(
   const syncTableAt = (tableEl: HTMLTableElement, tableIndex: number): void => {
     if (!trackedTables.has(tableEl)) resizeObserver?.observe(tableEl);
     trackedTables.add(tableEl);
+    labelTableControls(tableEl);
     const cells = readHeaderCells(tableEl);
     if (cells.length === 0) {
       syncColgroupAndCssVars(tableEl, 0, null, fallbackPx);
@@ -714,6 +692,7 @@ export function attachTableEnhancementsHost(
         const unique = counts.get(key) === 1;
         const previous = tableKeys.get(tableEl);
         const block = blocks?.[idx];
+        const oldHeader = tableBlocks.get(tableEl)?.header;
         if (block) tableBlocks.set(tableEl, block);
         // Renaming a header in place does not replace the table. Transfer the
         // width only while both old and new unlabelled keys are unambiguous.
@@ -728,6 +707,26 @@ export function attachTableEnhancementsHost(
           writePersistedCacheMap(storageKey, key, null);
         }
         tableKeys.set(tableEl, unique && previous !== null ? key : null);
+        // GFM insert/delete retains the header nodes of surviving columns.
+        // A reopened Markdown table may only have cached widths, whereas
+        // undo can restore a deleted cell with an explicit colwidth.
+        if (oldHeader && block?.header && oldHeader.childCount !== block.header.childCount) {
+          const oldWidths = localWidths.get(tableEl);
+          oldHeader.forEach((cell, _offset, i) => widthsByCell.set(cell, oldWidths?.[i] ?? null));
+          const current = new Set(block.header.content.content);
+          const next = block.header.content.content.map((cell, i) => {
+            if (cell.attrs.colwidth?.[0]) return cell.attrs.colwidth[0];
+            if (widthsByCell.has(cell)) return widthsByCell.get(cell);
+            // A paste can overwrite the header and append columns in one
+            // transaction. Keep widths of overwritten, not displaced, cells.
+            return current.has(oldHeader.content.content[i]) ? null : oldWidths?.[i];
+          });
+          const widths = sanitizeWidthList(next, next.length, minPx, maxPx);
+          if (oldWidths || widths) {
+            localWidths.set(tableEl, widths);
+            if (tableKeys.get(tableEl)) writePersistedCacheMap(storageKey, key, widths);
+          }
+        }
         syncTableAt(tableEl, idx);
       });
     });
@@ -831,7 +830,7 @@ export function attachTableEnhancementsHost(
       applyLive(moveEv.clientX);
     };
 
-    const finish = (endEv?: PointerEvent | MouseEvent): void => {
+    const finish = (endEv?: PointerEvent | MouseEvent, cancelled = false): void => {
       if (finished) return;
       if (
         endEv
@@ -869,11 +868,18 @@ export function attachTableEnhancementsHost(
       }
 
       win.removeEventListener('blur', onWindowAbort);
+      win.removeEventListener('keydown', onDragKey, true);
+      doc.removeEventListener('focusin', onFocusChange, true);
       doc.removeEventListener('visibilitychange', onVisibilityChange);
       hostRoot.classList.remove(RESIZING_ACTIVE_CLASS);
       if (gripEl) delete gripEl.dataset.dragging;
       activeDragCleanup = null;
 
+      if (cancelled || endEv?.type === 'pointercancel' || !isEditable()
+        || collectContentTables(hostRoot)[tableIndex] !== tableEl) {
+        syncNow();
+        return;
+      }
       if (endEv && typeof endEv.clientX === 'number') {
         const delta = endEv.clientX - startX;
         workingWidths[colIndex] = clampWidth(startWidth + delta, minPx, maxPx);
@@ -885,13 +891,24 @@ export function attachTableEnhancementsHost(
       finish();
     };
 
+    const cancel = (): void => finish(undefined, true);
+    const onDragKey = (key: KeyboardEvent): void => {
+      if (key.key !== 'Escape' || isComposingKeyEvent(key)) return;
+      key.preventDefault();
+      key.stopPropagation();
+      cancel();
+    };
+    const onFocusChange = (event: FocusEvent): void => {
+      if (event.target instanceof Node && !hostRoot.contains(event.target)) cancel();
+    };
+
     const onVisibilityChange = (): void => {
       if (doc.visibilityState === 'hidden') {
         finish();
       }
     };
 
-    activeDragCleanup = () => finish();
+    activeDragCleanup = cancel;
 
     if (channel === 'pointer') {
       win.addEventListener('pointermove', onMove as EventListener);
@@ -902,6 +919,8 @@ export function attachTableEnhancementsHost(
       win.addEventListener('mouseup', finish as EventListener);
     }
     win.addEventListener('blur', onWindowAbort);
+    win.addEventListener('keydown', onDragKey, true);
+    doc.addEventListener('focusin', onFocusChange, true);
     doc.addEventListener('visibilitychange', onVisibilityChange);
   };
 
@@ -984,7 +1003,8 @@ export function attachTableEnhancementsHost(
     );
     if (!rowDeleteBtn) return false;
     const block = rowDeleteBtn.closest('.milkdown-table-block');
-    const tableEl = block?.querySelector<HTMLTableElement>('table.children, table');
+    // Crepe puts a hidden drag-preview table before the editable table.
+    const tableEl = block instanceof HTMLElement ? collectContentTables(block)[0] : null;
     const rowCount = tableEl ? tableEl.querySelectorAll('tr').length : 0;
     if (tableEl && rowCount <= 2 && options.onSafeDeleteSoleBodyRow(tableEl)) {
       event.preventDefault();
@@ -1031,13 +1051,16 @@ export function attachTableEnhancementsHost(
   };
 
   const onKeyDownCapture = (event: KeyboardEvent): void => {
-    if (!isEditable() || isComposingKeyEvent(event)) return;
+    if (!isEditable()) return;
     if (!(event.target instanceof HTMLElement)) return;
     if (!event.target.classList.contains(COL_RESIZER_CLASS)) return;
-    // Keep browser Tab navigation on the grips without invoking the editor's
-    // indentation or table-cell navigation commands.
-    if (event.key === 'Tab') {
-      event.stopPropagation();
+    // A focused separator must not invoke editing commands in the last cell.
+    // Native Tab traversal and IME handling still run.
+    event.stopPropagation();
+    if (isComposingKeyEvent(event)) return;
+    if (event.key === 'Escape' && options.onExitResize) {
+      event.preventDefault();
+      options.onExitResize();
       return;
     }
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
@@ -1051,8 +1074,7 @@ export function attachTableEnhancementsHost(
     if (colIndex < 0 || colIndex >= cells.length) return;
 
     event.preventDefault();
-    event.stopPropagation();
-
+    activeDragCleanup?.();
     const tables = collectContentTables(hostRoot);
     const tableIndex = Math.max(0, tables.indexOf(tableEl));
     const existing = lookupCachedWidths(tableEl, tableIndex, cells);
@@ -1060,7 +1082,8 @@ export function attachTableEnhancementsHost(
     const next: ColumnWidthList = existing
       ? [...existing]
       : Array.from({ length: cells.length }, () => null);
-    const delta = event.key === 'ArrowRight' ? KEYBOARD_RESIZE_STEP_PX : -KEYBOARD_RESIZE_STEP_PX;
+    const step = event.shiftKey ? 1 : KEYBOARD_RESIZE_STEP_PX;
+    const delta = event.key === 'ArrowRight' ? step : -step;
     next[colIndex] = event.key === 'Home' ? minPx : event.key === 'End' ? maxPx
       : clampWidth((measured[colIndex] ?? fallbackPx) + delta, minPx, maxPx);
     commitColumnWidths(tableEl, tableIndex, cells, next);
@@ -1099,6 +1122,7 @@ export function attachTableEnhancementsHost(
 
   return {
     syncNow,
+    cancelResize: () => activeDragCleanup?.(),
     getWidthsForTable: (tableEl, tableIndex = 0) => {
       const cells = readHeaderCells(tableEl);
       return lookupCachedWidths(tableEl, tableIndex, cells);
@@ -1196,6 +1220,8 @@ function syncProseTableColwidthAttrs(
  */
 export function createTableEnhancementsProsePlugin(
   options: TableEnhancementsOptions = {},
+  parseMarkdown?: (text: string) => ProseNode | null | undefined,
+  completionKeys: readonly PluginKey[] = [],
 ): Plugin {
   const protectMathPipes = options.protectMathPipesInCells ?? true;
   const syncColwidthAttr = options.syncProseColwidthAttr ?? true;
@@ -1207,8 +1233,41 @@ export function createTableEnhancementsProsePlugin(
       apply: (tr, tables) => tr.docChanged ? readTableBlocks(tr.doc, tables, tr) : tables,
     },
     props: {
+      transformPastedHTML: normalizeTableClipboardHTML,
+      handlePaste(view, event, slice) {
+        return pasteIntoTable(view, event, slice, parseMarkdown);
+      },
+      handleDOMEvents: {
+        keydown(view, event) {
+          if (!view.editable || !isInTable(view.state)) return false;
+          // Skip editor shortcuts without preventing the browser's IME event.
+          if (view.composing || isComposingKeyEvent(event)) return true;
+          // At the last cell GFM declines Tab and Milkdown's indentation
+          // fallback inserts spaces. Allow native focus traversal at that edge.
+          const { selection } = view.state;
+          if (event.key !== 'Tab' || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey
+            || !(selection instanceof TextSelection) || !selection.$from.sameParent(selection.$to)
+            || goToNextCell(1)(view.state)) return false;
+          // Only an active completion in this editor may claim terminal Tab.
+          // A pending search or another editor's listbox must not enable indent.
+          for (const key of completionKeys) {
+            const plugin = key.get(view.state);
+            if (plugin?.props.handleKeyDown?.call(plugin, view, event)) break;
+          }
+          return true;
+        },
+      },
       handleKeyDown(view, event) {
-        return handleSafeTableDeleteKey(view, event);
+        const { selection } = view.state;
+        if (event.key === 'Escape' && selection instanceof CellSelection && view.editable
+          && !view.composing && !isComposingKeyEvent(event)
+          && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
+          const caret = TextSelection.near(view.state.doc.resolve(selection.$headCell.pos + 1));
+          view.dispatch(view.state.tr.setSelection(caret).scrollIntoView());
+          return true;
+        }
+        return (event.key === 'Backspace' || event.key === 'Delete')
+          && view.editable && !view.composing && !isComposingKeyEvent(event) && handleSafeTableDelete(view);
       },
     },
     appendTransaction(transactions, _oldState, newState) {
@@ -1216,13 +1275,22 @@ export function createTableEnhancementsProsePlugin(
 
       let tr: Transaction | null = null;
       const degenerateTables: Array<{ pos: number; node: ProseNode }> = [];
+      const emptyRows: Array<{ pos: number; header: ProseNode }> = [];
       const mathUpdates: Array<{ pos: number; node: ProseNode; nextValue: string }> = [];
 
       newState.doc.descendants((node, pos) => {
         if (node.type.name !== 'table') return true;
         if (isDegenerateTableNode(node)) {
-          degenerateTables.push({ pos, node });
-          return false;
+          const header = node.firstChild;
+          if (!header?.childCount || node.childCount < 2) {
+            degenerateTables.push({ pos, node });
+            return false;
+          }
+          // A valid header-only GFM table parses with a zero-cell body
+          // row. Fill only that row, preserving the header and the caret.
+          node.forEach((row, offset) => {
+            if (!row.childCount) emptyRows.push({ pos: pos + offset + 2, header });
+          });
         }
         if (protectMathPipes) {
           node.descendants((child, relPos) => {
@@ -1251,6 +1319,13 @@ export function createTableEnhancementsProsePlugin(
           ...item.node.attrs,
           value: item.nextValue,
         });
+      }
+
+      for (const { pos, header } of emptyRows) {
+        const row = createCleanBodyRowFromHeader(newState.schema, header);
+        if (!row) continue;
+        if (!tr) tr = newState.tr;
+        tr.insert(tr.mapping.map(pos), row.content);
       }
 
       if (degenerateTables.length > 0 && newState.schema.nodes.paragraph) {
@@ -1283,6 +1358,7 @@ export function createTableEnhancementsProsePlugin(
       const controller = attachTableEnhancementsHost(hostRoot, {
         ...options,
         isEditable: () => editorView.editable,
+        onExitResize: () => editorView.focus(),
         getTableBlocks: () => TABLE_ENHANCEMENTS_PLUGIN_KEY.getState(editorView.state),
         withDomObserverMuted: (fn) => {
           proseDomObserver?.stop?.();
@@ -1297,39 +1373,18 @@ export function createTableEnhancementsProsePlugin(
             syncProseTableColwidthAttrs(editorView, tableIndex, widths);
           }
         },
-        onSafeDeleteSoleBodyRow: (tableEl) => {
-          const tables = collectContentTables(hostRoot);
-          const tableIndex = tables.indexOf(tableEl);
-          if (tableIndex < 0) return false;
-          const found = findNthTableInDoc(editorView.state.doc, tableIndex);
-          if (!found || found.node.childCount > 2) return false;
-          const headerRow = found.node.firstChild;
-          if (!headerRow || isRowContentBlank(headerRow)) {
-            const tr = replaceTableWithEmptyParagraph(
-              editorView.state,
-              found.pos,
-              found.node,
-            );
-            if (!tr) return false;
-            editorView.dispatch(tr.scrollIntoView());
-            return true;
-          }
-          const cleanRow = createCleanBodyRowFromHeader(editorView.state.schema, headerRow);
-          if (!cleanRow) return false;
-          const bodyStart = found.pos + 1 + headerRow.nodeSize;
-          const bodyEnd = found.pos + found.node.nodeSize - 1;
-          const tr = editorView.state.tr.replaceWith(bodyStart, bodyEnd, cleanRow);
-          tr.setSelection(TextSelection.near(tr.doc.resolve(bodyStart + 2), 1));
-          editorView.dispatch(tr.scrollIntoView());
-          return true;
-        },
       });
+      const unbindControls = bindTableControls(editorView, () => handleSafeTableDelete(editorView));
 
       return {
-        update() {
+        update(view, previous) {
+          // A preview belongs to the document and column at pointerdown.
+          // A replacement can reuse the same table DOM and numeric index.
+          if (!view.editable || previous.doc !== view.state.doc) controller.cancelResize();
           controller.syncNow();
         },
         destroy() {
+          unbindControls();
           controller.destroy(false);
         },
       };

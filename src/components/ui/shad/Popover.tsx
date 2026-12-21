@@ -5,7 +5,8 @@ import { cn } from '../../../lib/utils';
 import { Z_INDEX } from '@/config/zIndex';
 import { useOverlayCoordinator } from '../../shared/OverlayCoordinator';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
-import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import { registerBackHandler, BACK_PRIORITY } from '@/platform/navigation/backHandlers';
+import { isBackTargetActive, isMouseBack } from '@/platform/navigation/backTarget';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { registerOverlayDismiss } from '../overlayDismiss';
 import { menuBounds, subscribeMenuBounds } from '../menuBounds';
@@ -43,11 +44,13 @@ export function Popover({ open, onOpenChange, children }: PopoverProps) {
     [dismissTooltips, isControlled, onOpenChange]
   );
 
+  const containerId = React.useId();
   const containerRef = React.useRef<HTMLDivElement | null>(null);
   const contentRef = React.useRef<HTMLDivElement | null>(null);
   const triggerRef = React.useRef<HTMLElement | null>(null);
   const closeWithEscape = React.useCallback((event: KeyboardEvent | React.KeyboardEvent) => {
     if (!actualOpen || event.key !== 'Escape' || event.defaultPrevented || isComposingKeyEvent(event)) return;
+    if (!isBackTargetActive(containerRef.current) || !isBackTargetActive(contentRef.current)) return;
     if (event.target instanceof Element && !contentRef.current?.contains(event.target)) {
       const dialogSelector = '[role="dialog"], [role="alertdialog"]';
       if (event.target.closest(dialogSelector) !== containerRef.current?.closest(dialogSelector)) return;
@@ -64,21 +67,24 @@ export function Popover({ open, onOpenChange, children }: PopoverProps) {
     return registerInteractiveOverlay();
   }, [actualOpen, registerInteractiveOverlay]);
 
-  // 📱 Android 返回键：Popover 是自绘浮层（role=dialog 但无 data-state="open"），
-  // 协调器的 Radix Escape 兜底探测不到它；打开时注册 overlay 级 handler，
-  // 返回键与 Escape 走同一关闭路径（setOpen(false) → onOpenChange(false)）。
-  // 桌面端注册无副作用（handleAndroidBack 仅由 Android native 桥调用）。
+  // 保持打开时的栈位。内部 Select 打开时父浮层会被 Radix 标记为 aria-hidden。
+  const setOpenRef = React.useRef(setOpen);
+  React.useLayoutEffect(() => { setOpenRef.current = setOpen; }, [setOpen]);
   React.useEffect(() => {
     if (!actualOpen) return;
     return registerBackHandler(() => {
-      setOpen(false);
+      if (!isBackTargetActive(containerRef.current) || !isBackTargetActive(contentRef.current)) return false;
+      const restoreFocus = contentRef.current.contains(document.activeElement);
+      setOpenRef.current(false);
+      if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [actualOpen, setOpen]);
+  }, [actualOpen]);
 
   React.useEffect(() => {
     if (!actualOpen) return;
     const handlePress = (event: Event) => {
+      if (isMouseBack(event)) return;
       const target = event.target as Node;
       if (containerRef.current && containerRef.current.contains(target)) return;
       if (contentRef.current && contentRef.current.contains(target)) return;
@@ -89,7 +95,7 @@ export function Popover({ open, onOpenChange, children }: PopoverProps) {
 
   return (
     <PopoverContext.Provider value={{ open: actualOpen, setOpen, containerRef, contentRef, triggerRef }}>
-      <div ref={containerRef} className="relative inline-flex" onKeyDown={(event) => {
+      <div id={containerId} ref={containerRef} className="relative inline-flex" onKeyDown={(event) => {
         // Portals bubble through this root too. Consume Escape before a parent
         // dialog's document listener, while letting nested menus handle it first.
         if (event.target instanceof Node && (containerRef.current?.contains(event.target) || contentRef.current?.contains(event.target))) {
@@ -366,6 +372,7 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
     const node = (
       <div
         role="dialog"
+        data-back-host={ctx.containerRef.current.id}
         ref={assignContentRef}
           className={cn(
             'fixed min-w-[200px] rounded-lg border border-border/40 bg-popover p-1.5 text-sm outline-none shadow-none',

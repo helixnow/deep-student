@@ -220,6 +220,26 @@ describe('multi_variant.rs execution (service entry)', () => {
       new AbortController().signal, null)).rejects.toThrow('Validation error: No variant IDs provided for batch retry');
   });
 
+  it('rolls back retry text when the final version update fails', async () => {
+    const t = session();
+    const owner = host.ctx.chatSession;
+    const variantId = 'var_retry_write';
+    owner.createMessage({ id: t.assistantId, sessionId: t.sessionId, role: 'assistant', blockIds: [], timestamp: 1,
+      variants: [{ id: variantId, modelId: 'model-beta', configId: 'cfg-beta', status: 'pending', blockIds: [], createdAt: 1 }] });
+    owner.database.getConnSafe().run(`CREATE TRIGGER reject_completed_variant BEFORE UPDATE OF variants_json
+      ON chat_v2_messages WHEN json_extract(NEW.variants_json, '$[0].id') = 'var_retry_write'
+      AND json_extract(NEW.variants_json, '$[0].status') = 'success'
+      BEGIN SELECT RAISE(ABORT, 'version update denied'); END`);
+    await expect(host.ctx.chatPipeline.executeVariantRetry(window, t.sessionId, t.assistantId, variantId, 'cfg-beta',
+      'retry question', [], {}, { enableThinking: false, memoryEnabled: false }, new AbortController().signal))
+      .rejects.toThrow('version update denied');
+    expect(owner.getMessageBlocks(t.assistantId)).toEqual([]);
+    expect(owner.getMessage(t.assistantId)?.blockIds).toEqual([]);
+    expect(owner.getMessage(t.assistantId)?.variants?.[0]).toMatchObject({
+      status: 'error', error: expect.stringContaining('version update denied'),
+    });
+  });
+
   it('V05-02: an AppError from get_api_configs keeps only its Display text (multi_variant.rs:177)', async () => {
     const t = session(); requests.length = 0;
     const spy = vi.spyOn(host.ctx.llm, 'getApiConfigs')

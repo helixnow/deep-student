@@ -2,6 +2,7 @@ import React from 'react';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { act, render, screen } from '@testing-library/react';
 import { ResultPanel } from '../ResultPanel';
+import { PolishSectionView } from '../PolishSectionView';
 import { ScoreCard } from '../ScoreCard';
 
 vi.mock('@/components/shared/CommonTooltip', () => ({
@@ -19,6 +20,12 @@ afterEach(() => {
 });
 
 describe('Essay Grading ResultPanel & ScoreCard 体验优化', () => {
+  it('keeps supplementary characters intact in the before/after highlight spans', () => {
+    const { container } = render(<PolishSectionView items={[{ original: '姓名𠮷', polished: '姓名𠮸' }]} />);
+    expect(container.querySelector('.line-through')).toHaveTextContent('𠮷');
+    expect(container.querySelector('.underline')).toHaveTextContent('𠮸');
+  });
+
   it('批改首个字符返回前展示冷静阶段提示并在等待超过 8 秒后平滑切换深度审阅提示', () => {
     vi.useFakeTimers();
     render(

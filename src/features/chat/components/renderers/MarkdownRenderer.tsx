@@ -11,6 +11,8 @@ import { getLoadedKatex, ensureKatexLoaded, scheduleKatexIdlePrefetch } from './
 import { CodeBlock } from './CodeBlock';
 import { TableBlockShell, useHorizontalScrollCue } from '../ui/TableBlockShell';
 import { ensureKatexStyles } from '@/utils/lazyStyles';
+import { mapTableRows } from './markdownTableRows';
+import { maskMarkdownCode } from './markdownCodeRanges';
 import { sanitizeDanglingMarkdown } from './sanitizeDanglingMarkdown';
 import { protectShellVariablesFromMath } from './protectShellVariables';
 import { openUrl } from '@/utils/urlOpener';
@@ -474,17 +476,10 @@ function replaceMathPipesForTable(math: string): string {
 
 export const escapePipesInTableMath = (content: string): string => {
   if (!content.includes('|') || !content.includes('$')) return content;
-  return content
-    .split('\n')
-    .map((line) => (
-      isLikelyMarkdownTableLine(line) && line.includes('$')
-        // 行内公式按 Pandoc 规则（定界符内侧不能是空白），避免 `$5 | $10` 这类货币跨单元格配对
-        ? line.replace(/\$\$[^$]+?\$\$|\$(?!\s)[^$\n]+?(?<!\s)\$/g, (math) => (
-          replaceMathPipesForTable(math)
-        ))
-        : line
-    ))
-    .join('\n');
+  // 行内公式的定界符内侧不能是空白，避免 `$5 | $10` 这类货币跨单元格配对。
+  return mapTableRows(content, (line) =>
+    line.replace(/\$\$[^$]+?\$\$|\$(?!\s)[^$\n]+?(?<!\s)\$/g, replaceMathPipesForTable),
+  );
 };
 
 // 预处理函数：处理LaTeX和空行
@@ -500,20 +495,6 @@ export const preprocessContent = (content: string, isStreaming = false): string 
   // 行尾统一为 \n，确保后续按行的正则在 CRLF 输入下行为一致
   let processedContent = content.includes('\r') ? content.replace(/\r\n/g, '\n') : content;
 
-  // 流式未闭合围栏遮挡：先整段取出，避免后续表格公式 / CJK 加粗 / LaTeX 预处理
-  // 改写 openui-lang、wavedrom、html-interactive 代码块内部（流式期间内容还不完整，
-  // 这些预处理会把代码里的 `|`、`**`、`\(` 当成正文语法改坏）。
-  // 末尾再原样还原并补闭合围栏。
-  let maskedStreamFence: string | null = null;
-  if (isStreaming) {
-    const fenceCount = (processedContent.match(/```/g) || []).length;
-    if (fenceCount % 2 === 1) {
-      const openIndex = processedContent.lastIndexOf('```');
-      maskedStreamFence = processedContent.slice(openIndex);
-      processedContent = `${processedContent.slice(0, openIndex)}\x00SF\x00`;
-    }
-  }
-
   // 流式期间自动闭合未配对的 markdown 标记（**bold / [link / `` ` `` 等）
   // 仅处理 markdown 半边，不动数学（$...$ / \begin{}），后者由 remark-math 优雅降级
   if (isStreaming) {
@@ -525,13 +506,8 @@ export const preprocessContent = (content: string, isStreaming = false): string 
   // 许多 LLM（GPT、Claude 等）使用 \(...\) / \[...\] 格式输出数学公式，
   // 需要预先转换为 $...$ / $$...$$ 以确保 KaTeX 正确渲染。
   // 跳过代码块内部的内容以避免误转换。
-  const codeBlockPlaceholders: string[] = [];
-  if (processedContent.includes('`')) {
-    processedContent = processedContent.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
-      codeBlockPlaceholders.push(match);
-      return `\x00CB${codeBlockPlaceholders.length - 1}\x00`;
-    });
-  }
+  const code = maskMarkdownCode(processedContent, true);
+  processedContent = code.text;
   // 保护正文与思考块中的 Shell / awk 变量（如 awk 'index($0,"Erratum")'），避免被 remark-math 误判为行内公式标红
   if (processedContent.includes('$')) {
     processedContent = protectShellVariablesFromMath(processedContent);
@@ -614,40 +590,26 @@ export const preprocessContent = (content: string, isStreaming = false): string 
     });
   }
 
-  // 处理空行：将多个连续的空行减少为最多一个空行
-  processedContent = processedContent
-    .replace(/[ \t]+$/gm, '')
-    .replace(/^\s*\d+\.\s*$/gm, '')
-    .replace(/(\d+\.\s*[^\n]*\n)\n+(?=\d+\.)/g, '$1\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .replace(/\n[ \t]*\n/g, '\n\n')
-    .replace(/(\d+\.\s*[^\n]*)\n\n+(\d+\.\s*[^\n]*)/g, '$1\n$2')
-    .replace(/^\n+/, '')
-    .replace(/\n+$/, '');
+  // 限定行首或空白段起点，避免在长数字 / 连续空格的每个后缀上重复回溯。
+  processedContent = processedContent.replace(/(?<![ \t])[ \t]+$/gm, '');
+  if (processedContent.includes('\n')) {
+    processedContent = processedContent
+      .replace(/^[ \t]*\d+\.$/gm, '')
+      .replace(/^([ \t]*\d+\.[^\n]*)\n{2,}(?=[ \t]*\d+\.)/gm, '$1\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .replace(/^\n+/, '')
+      .replace(/\n+$/, '');
+  }
 
   // 代码块最后还原：确保上方的空行折叠 / 列表修补 / bmatrix 清理
   // 不会改写代码块内部内容（否则复制按钮拿到的代码与原文不一致）
-  if (codeBlockPlaceholders.length > 0) {
-    // eslint-disable-next-line no-control-regex
-    processedContent = processedContent.replace(/\x00CB(\d+)\x00/g, (_m, idx) => codeBlockPlaceholders[Number(idx)]);
+  // GFM 先按竖线拆列，再解析行内代码。仅对表格中尚未转义的行内代码竖线补转义。
+  if (processedContent.includes('|') && processedContent.includes('\x00CB')) {
+    processedContent = mapTableRows(processedContent, (line) =>
+      code.restore(line, source => source.replace(/(?<!\\)\|/g, '\\|')),
+    );
   }
-
-  // 还原流式期间被遮挡的未闭合围栏（原样恢复，内部不做任何改写）
-  if (maskedStreamFence !== null) {
-    const fence = maskedStreamFence;
-    // eslint-disable-next-line no-control-regex
-    processedContent = processedContent.replace(/\x00SF\x00/g, () => fence);
-  }
-
-  // 若存在未闭合的 ```，自动补一个结尾（含上面还原的流式围栏）
-  if (processedContent.includes('```')) {
-    const fenceCount = (processedContent.match(/```/g) || []).length;
-    if (fenceCount % 2 === 1) {
-      processedContent += '\n```';
-    }
-  }
-
-  return processedContent;
+  return code.restore(processedContent);
 };
 
 // 🔧 性能优化：模块级常量，避免每次渲染创建新数组引用（会击穿 React.memo）
@@ -797,15 +759,32 @@ function setCachedKatex(latex: string, displayMode: boolean, entry: KatexCacheEn
  * 块级公式横向滚动壳（仅 displayMode 使用，避免行内公式挂载多余 ref/effect 开销）
  */
 const DisplayMathScrollShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { t } = useTranslation('common');
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
 
   useHorizontalScrollCue(wrapperRef, scrollerRef, true);
 
+  // 复用滚动提示的批量测量，短公式不占用 Tab 顺序。
+  const [scrollable, setScrollable] = useState(false);
+  useEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (!wrapper) return;
+    const attributeFilter = ['data-scroll-overflow-left', 'data-scroll-overflow-right'];
+    const sync = () => setScrollable(attributeFilter.some(name => wrapper.hasAttribute(name)));
+    const observer = new MutationObserver(sync);
+    observer.observe(wrapper, { attributes: true, attributeFilter });
+    sync();
+    return () => observer.disconnect();
+  }, []);
+
   return (
     <div ref={wrapperRef} data-slot="math-scroll" className="math-scroll-wrapper w-full min-w-0 max-w-full overflow-x-hidden">
       <div
         ref={scrollerRef}
+        tabIndex={scrollable ? 0 : undefined}
+        role={scrollable ? 'group' : undefined}
+        aria-label={scrollable ? t('editor.blockedit.math') : undefined}
         data-orientation="horizontal"
         data-native-scrollbars="true"
         className="math-scroll-area scroll-area--native w-full min-w-0 max-w-full [contain:inline-size] overflow-x-auto overflow-y-hidden"

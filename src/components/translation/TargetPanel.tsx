@@ -42,6 +42,7 @@ interface TargetPanelProps {
     tgtLang: string;
     translatedText: string;
     isTranslating: boolean;
+    isPartialResult?: boolean;
     isSyncScroll: boolean;
     setIsSyncScroll: (val: boolean) => void;
     isEditingTranslation: boolean;
@@ -91,6 +92,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
     tgtLang,
     translatedText,
     isTranslating,
+    isPartialResult = false,
     isSyncScroll,
     setIsSyncScroll,
     isEditingTranslation,
@@ -115,21 +117,33 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
 }, ref) => {
     const { t } = useTranslation(['translation', 'common']);
     const [showComparison, setShowComparison] = useState(false);
+    const editButtonRef = useRef<HTMLButtonElement>(null);
+    const moreButtonRef = useRef<HTMLButtonElement>(null);
+    const editOrigin = useRef<'edit' | 'more' | null>(null);
+    useEffect(() => {
+        if (isEditingTranslation || !editOrigin.current) return;
+        // 退出编辑后工具栏重新挂载，键盘焦点回到打开编辑器的入口。
+        const trigger = editOrigin.current === 'more' ? moreButtonRef : editButtonRef;
+        editOrigin.current = null;
+        if (document.activeElement === document.body) trigger.current?.focus();
+    }, [isEditingTranslation]);
 
     // 译文统计：面板内部自行计算，不信任外部传入（历史上曾误传原文统计）
-    const targetCharCount = (isEditingTranslation ? editedTranslation : translatedText).length;
+    const displayedText = isEditingTranslation ? editedTranslation : translatedText;
+    const targetCharCount = React.useMemo(() => Array.from(displayedText).length, [displayedText]);
 
     // ===== 复制按钮成功态 =====
-    const [justCopied, setJustCopied] = useState(false);
+    const [copiedText, setCopiedText] = useState<string | null>(null);
+    const justCopied = copiedText === translatedText && !isTranslating;
     const copyTimerRef = useRef<number | null>(null);
     const markCopied = useCallback(() => {
-        setJustCopied(true);
+        setCopiedText(translatedText);
         if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = window.setTimeout(() => {
-            setJustCopied(false);
+            setCopiedText(null);
             copyTimerRef.current = null;
         }, COPY_FEEDBACK_MS);
-    }, []);
+    }, [translatedText]);
     const handleCopy = useCallback(() => {
         const result = onCopyResult();
         if (result && typeof (result as Promise<unknown>).then === 'function') {
@@ -160,7 +174,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
             : t('translation:target_section.save_as_flashcard');
 
     const handleSaveAsFlashcard = useCallback(async () => {
-        if (savingFlashcard || isTranslating || !back || queued) return;
+        if (savingFlashcard || isTranslating || isPartialResult || !back || queued) return;
         setSavingFlashcard(true);
         try {
             if (onSaveAsFlashcard) {
@@ -233,7 +247,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
         } finally {
             setSavingFlashcard(false);
         }
-    }, [savingFlashcard, isTranslating, front, back, queued, currentWord, onSaveAsFlashcard, t, srcLang, tgtLang]);
+    }, [savingFlashcard, isTranslating, isPartialResult, front, back, queued, currentWord, onSaveAsFlashcard, t, srcLang, tgtLang]);
 
     useEffect(() => () => {
         if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -359,7 +373,8 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                 <DsButton
                                     variant="ghost"
                                     size="icon"
-                                    onClick={onEditTranslation}
+                                    ref={editButtonRef}
+                                    onClick={() => { editOrigin.current = 'edit'; onEditTranslation(); }}
                                     disabled={isTranslating}
                                     aria-label={t('translation:target_section.edit')}
                                     className={cn(
@@ -413,7 +428,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     variant="ghost"
                                     size={justSavedFlashcard ? 'sm' : 'icon'}
                                     onClick={() => void handleSaveAsFlashcard()}
-                                    disabled={isTranslating || savingFlashcard || queued}
+                                    disabled={isTranslating || isPartialResult || savingFlashcard || queued}
                                     aria-label={saveLabel}
                                     data-testid="translation-save-flashcard-btn"
                                     className={cn(
@@ -443,7 +458,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     variant="ghost"
                                     size="icon"
                                     onClick={onExportTranslation}
-                                    disabled={isTranslating}
+                                    disabled={isTranslating || isPartialResult}
                                     aria-label={t('translation:target_section.export')}
                                     className={cn(
                                         coarseHitClassFor28,
@@ -463,6 +478,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                                 variant="ghost"
                                                 size="icon"
                                                 data-testid="translation-target-more-btn"
+                                                ref={moreButtonRef}
                                                 className={cn(coarseHitClassFor32, 'h-7 w-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground')}
                                                 aria-label={t('common:more', { defaultValue: '更多' })}
                                             >
@@ -473,7 +489,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                             <AppMenuItem
                                                 icon={<PencilSimple size={15} aria-hidden="true" />}
                                                 disabled={isTranslating}
-                                                onClick={onEditTranslation}
+                                                onClick={() => { editOrigin.current = 'more'; onEditTranslation(); }}
                                             >
                                                 {t('translation:target_section.edit')}
                                             </AppMenuItem>
@@ -497,7 +513,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                                         <CardsThree size={15} aria-hidden="true" />
                                                     )
                                                 }
-                                                disabled={isTranslating || savingFlashcard || queued}
+                                                disabled={isTranslating || isPartialResult || savingFlashcard || queued}
                                                 data-testid="translation-save-flashcard-mobile-btn"
                                                 onClick={() => void handleSaveAsFlashcard()}
                                             >
@@ -505,7 +521,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                             </AppMenuItem>
                                             <AppMenuItem
                                                 icon={<Download size={15} aria-hidden="true" />}
-                                                disabled={isTranslating}
+                                                disabled={isTranslating || isPartialResult}
                                                 onClick={onExportTranslation}
                                             >
                                                 {t('translation:target_section.export')}
@@ -573,7 +589,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                 className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-warning/10 border-b border-warning/20 text-xs text-warning shrink-0"
                             >
                                 <span className="truncate">{t('translation:workbench_ui.outdated_hint')}</span>
-                                <div className="flex flex-wrap items-center gap-1 shrink-0">
+                                <div className="flex flex-wrap items-center gap-1 min-w-0 max-w-full">
                                     {onSaveAsNewVersion && (
                                         <DsButton
                                             variant="ghost"
@@ -634,7 +650,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                         )}
 
                         {/* 评分与正文分开，长译文最后一行仍可读 */}
-                        {translatedText && !isTranslating && (
+                        {translatedText && !isTranslating && !isPartialResult && (
                             <div className="shrink-0 flex items-center justify-end px-3 pb-1 opacity-80 group-hover/target:opacity-100 focus-within:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity duration-200">
                                 <div className="flex items-center">
                                     {[1, 2, 3, 4, 5].map((rating) => {

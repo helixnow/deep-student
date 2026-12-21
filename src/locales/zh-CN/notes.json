@@ -251,6 +251,7 @@
       "missing": "资源或定位目标已失效",
       "open": "打开关联资源",
       "edit": "编辑关系",
+      "changed": "关系已变更或解除，请核对最新列表后重新选择。",
       "delete_failed": "关系未删除，请刷新后重试。",
       "delete": "解除关系",
       "type": "关系类型",
@@ -723,6 +724,7 @@
     "searchingFullDraft": "正在处理全文…",
     "errors": {
       "search_timeout": "正则搜索超时，已终止。请简化表达式。",
+      "partial_inline_match": "匹配只包含链接名称的一部分。请查找完整名称，或逐项替换其他匹配。",
       "search_cancelled": "已取消搜索。修改查询可重新搜索。",
       "search_worker_failed": "无法启动正则搜索，请重试。",
       "full_document_unavailable": "全文尚未就绪，请重试。"
@@ -789,6 +791,12 @@
     "untitled_card": "未命名卡片",
     "no_insight": "暂无分析摘要",
     "irec_prefix": "@灵感"
+  },
+  "editingProfile": {
+    "label": "输入习惯",
+    "hint": "切换富文本笔记的输入规则、缩进及快捷键。Markdown 源文件格式保持不变。",
+    "noParent": "当前笔记没有可打开的上级文件夹",
+    "commentsUnavailable": "笔记暂不支持行内评论，可从页面菜单切换 Markdown 源码。"
   },
   "toolbar": {
     "wikilink": "双链引用",
@@ -1055,6 +1063,7 @@
     },
     "conflict_refreshed": "笔记已在其他位置被修改，已刷新为最新版本",
     "conflict_restore_mine": "恢复我的版本",
+    "conflict_restore_outdated": "笔记版本已变化，未覆盖当前内容。请重新对比后再恢复。",
     "conflict_keep_remote": "保留远端版本",
     "save_status": {
       "saved": "已保存",
@@ -1910,6 +1919,9 @@
     "titleInput": "提示块标题"
   },
   "wikilink": {
+    "createNow": "立即创建并链接「{{title}}」",
+    "insertPending": "只插入待建链接「{{title}}」",
+    "createdDetached": "笔记「{{title}}」已创建，原文位置已变化，未插入链接。",
     "noCandidates": "无候选笔记",
     "create": "创建 \"{{title}}\"",
     "empty": "无匹配笔记",
@@ -1925,6 +1937,7 @@
     "previewClosePinned": "关闭固定卡片",
     "previewOpenNote": "打开笔记",
     "previewPinCard": "固定为悬浮对照卡片",
+    "missingId": "无法找到此笔记，请检查回收站或刷新笔记列表。",
     "unresolvedTitle": "「{{target}}」尚未创建，点击新建笔记"
   },
   "wikilinkV2": {
@@ -1949,6 +1962,14 @@
     "slashDescription": "可折叠的标题与内容"
   },
   "mobileToolbar": {
+    "selectBlocks": "选择块",
+    "selectPrevious": "向上选",
+    "selectNext": "向下选",
+    "selectedCount": "{{count}} 块",
+    "finishSelection": "完成",
+    "tableActions": "行列操作",
+    "tableRowDeleted": "已删除行",
+    "tableColumnDeleted": "已删除列",
     "unavailable": "这篇笔记已不可用",
     "resumeNote": "继续写",
     "quickNote": "记一笔",
@@ -2134,6 +2155,11 @@
     "session_not_found": "会话不存在",
     "node_not_found": "节点不存在",
     "to_chat_success": "已添加到对话",
+    "added_to_chat": "已添加到「{{title}}」",
+    "updated_in_chat": "已更新「{{title}}」中的笔记引用",
+    "new_chat": "新对话",
+    "untitled_chat": "未命名对话",
+    "go_ask": "去提问",
     "to_chat_created_new": "已创建新的上下文引用",
     "to_chat_reused": "复用了已有的上下文引用",
     "to_chat_failed": "添加到对话失败",
@@ -2680,10 +2706,28 @@
     "playbackError": "无法播放这段录音，请检查笔记附件是否可用。",
     "closeAction": "关闭录音栏",
     "confusedSpotLabel": "此处待复盘",
+    "cancelRetryAction": "取消重试",
+    "confirmDiscardAction": "确认放弃",
+    "discardAction": "放弃录音",
+    "discardWarning": "放弃后，未保存的录音将无法恢复。",
+    "discardWhileRecording": "仍在录音。放弃后将停止录音，且无法恢复。",
+    "keepAction": "保留录音",
+    "retryHandoffAction": "重试送到对话",
+    "statusStarting": "等待麦克风权限…",
+    "statusFinishing": "正在保存录音并准备对话草稿…",
+    "statusRetrying": "录音已保存，正在重试送到对话…",
+    "statusSavedOnly": "录音已保存，尚未确认整理请求是否已放入对话草稿。",
+    "statusDelivered": "录音已保存，整理请求已放入对话草稿。",
     "errors": {
       "archiveFailed": "课堂录音本地保存失败：{{message}}",
+      "emptyAudio": "未录到音频，请检查麦克风后重新录制。",
+      "exportFailed": "未能导出音频备份，录音仍在本页，可重试保存。",
+      "interrupted": "录音意外中断。可保存或导出已录部分。",
+      "pause": "暂停失败，录音仍在继续。",
+      "resume": "继续录音失败，录音仍暂停。",
       "finishFailed": "保存并整理课堂录音失败，请重试。",
       "insecureContext": "当前连接非安全上下文，浏览器已禁用麦克风录音。",
+      "markers": "录音已保存，但未能更新笔记中的回听链接。",
       "micBusy": "麦克风正被其他应用占用，请关闭后重试。",
       "missingNoteId": "当前笔记尚未创建完成，无法保存课堂录音文件。",
       "noMicrophone": "未检测到可用麦克风设备。",

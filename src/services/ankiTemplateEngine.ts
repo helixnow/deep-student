@@ -19,6 +19,8 @@
  */
 
 import i18next from 'i18next';
+import { parseClozeDeletions, replaceClozeDeletions } from '../../contracts/anki-cloze';
+export { extractClozeIndices as extractClozeOrdinals, parseClozeBody } from '../../contracts/anki-cloze';
 
 export type AnkiTemplateSide = 'front' | 'back';
 
@@ -160,7 +162,7 @@ const KNOWN_FILTERS = new Set([
 ]);
 
 /** 形如 {{c1::...}} 的内联 cloze 标记不是模板标签，保持原样输出 */
-const INLINE_CLOZE_TAG = /^c\d+::/;
+const INLINE_CLOZE_TAG = /^c\d+::/i;
 
 const TAG_PATTERN = /\{\{\{([\s\S]*?)\}\}\}|\{\{([\s\S]*?)\}\}/g;
 
@@ -463,18 +465,6 @@ const escapeHtml = (value: string): string =>
 // Cloze
 // ─────────────────────────────────────────────────────────────────────────────
 
-const CLOZE_MARKER_PATTERN = /\{\{c(\d+)::([\s\S]*?)\}\}/g;
-
-export function parseClozeBody(body: string): { text: string; hint: string | null } {
-  const hintIndex = body.lastIndexOf('::');
-  if (hintIndex === -1) {
-    return { text: body, hint: null };
-  }
-  const text = body.slice(0, hintIndex);
-  const hint = body.slice(hintIndex + 2);
-  return { text, hint: hint || null };
-}
-
 export interface ApplyClozeOptions {
   side: AnkiTemplateSide;
   ordinal?: number | null;
@@ -487,11 +477,7 @@ export interface ApplyClozeOptions {
  */
 export function applyClozeMarkup(text: string, options: ApplyClozeOptions): string {
   const { side, ordinal } = options;
-  return text.replace(CLOZE_MARKER_PATTERN, (_match, indexText: string, body: string) => {
-    const clozeIndex = Number.parseInt(indexText, 10);
-    const { text: clozeText, hint } = parseClozeBody(body);
-    const isTarget = ordinal === undefined || ordinal === null || clozeIndex === ordinal;
-
+  return replaceClozeDeletions(text, ordinal, ({ index: clozeIndex, answer: clozeText, hint }, isTarget) => {
     if (side === 'back') {
       if (!isTarget) return clozeText;
       return `<span class="cloze-revealed" data-cloze-ordinal="${clozeIndex}">${clozeText}</span>`;
@@ -503,19 +489,7 @@ export function applyClozeMarkup(text: string, options: ApplyClozeOptions): stri
 }
 
 export function stripClozeMarkup(text: string): string {
-  return text.replace(CLOZE_MARKER_PATTERN, (_match, _index, body: string) => parseClozeBody(body).text);
-}
-
-/** 提取字段文本中出现的全部 cloze 序号（去重升序），供多卡拆分使用 */
-export function extractClozeOrdinals(text: string): number[] {
-  const ordinals = new Set<number>();
-  const regex = new RegExp(CLOZE_MARKER_PATTERN.source, 'g');
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    const parsed = Number.parseInt(match[1], 10);
-    if (Number.isFinite(parsed)) ordinals.add(parsed);
-  }
-  return [...ordinals].sort((a, b) => a - b);
+  return replaceClozeDeletions(text, null, ({ answer }) => answer);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -629,16 +603,10 @@ function applyFilters(node: VarNode, rawValue: unknown, state: RenderState): str
       case 'cloze-only': {
         // 仅保留目标 cloze 的答案文本
         const ordinal = state.clozeOrdinal;
-        const pieces: string[] = [];
-        const regex = new RegExp(CLOZE_MARKER_PATTERN.source, 'g');
-        let match: RegExpExecArray | null;
-        while ((match = regex.exec(text)) !== null) {
-          const clozeIndex = Number.parseInt(match[1], 10);
-          if (ordinal === undefined || ordinal === null || clozeIndex === ordinal) {
-            pieces.push(parseClozeBody(match[2]).text);
-          }
-        }
-        text = pieces.join(', ');
+        text = parseClozeDeletions(text)
+          .filter(({ index }) => ordinal == null || index === ordinal)
+          .map(({ answer }) => answer)
+          .join(', ');
         break;
       }
       case 'hint':

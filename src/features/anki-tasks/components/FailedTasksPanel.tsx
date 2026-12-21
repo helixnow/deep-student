@@ -29,6 +29,7 @@ export const FailedTasksPanel: React.FC<{
   onRetry: (taskId?: string) => void;
 }> = ({ documentId, failedCount, lastUpdated, retryRevision, busy, retrying, onRetry }) => {
   const { t } = useTranslation('anki');
+  const descriptionId = React.useId();
   const [tasks, setTasks] = useState<DocumentTaskSummary[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -145,21 +146,25 @@ export const FailedTasksPanel: React.FC<{
       </div>
 
       <div className="mt-1.5 space-y-1">
-        {visible.map(task => (
+        {visible.map((task, index) => (
           <div key={task.id} className="wb-at-failed-item">
-            <span className="wb-at-failed-seg">
-              {t('tasks.segmentLabel', { index: task.segment_index + 1 })}
-            </span>
-            <span className="wb-at-failed-status">{statusLabel(task.status)}</span>
-            <span className="wb-at-failed-msg" title={task.error_message ?? undefined}>
-              {task.error_message?.trim() || t('tasks.noErrorMessage')}
-            </span>
+            <div id={`${descriptionId}-${index}`} className="wb-at-failed-info">
+              <span className="wb-at-failed-seg">
+                {t('tasks.segmentLabel', { index: task.segment_index + 1 })}
+              </span>
+              <span className="wb-at-failed-status">{statusLabel(task.status)}</span>
+              <span className="wb-at-failed-msg">
+                {task.error_message?.trim() || t('tasks.noErrorMessage')}
+              </span>
+            </div>
             <DsButton
               size="sm"
               variant="ghost"
               onClick={() => onRetry(task.id)}
               disabled={busy || loading}
-              className="h-5 w-5 p-0 flex-shrink-0"
+              iconOnly
+              aria-describedby={`${descriptionId}-${index}`}
+              className="h-6 w-6 p-0 flex-shrink-0"
               aria-label={t('taskDashboard.retryFailed')}
             >
               {retrying?.taskId === task.id

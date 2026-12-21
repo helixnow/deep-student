@@ -50,4 +50,55 @@ describe('model2_pipeline.rs history construction service', () => {
       ] });
     } finally { await host.dispose(); }
   });
+
+  it('keeps documents alongside ordered replay parts without replaying the fallback text or images', async () => {
+    const host = await createTestHost({ plugins: [plugin], provide: { settings: {}, secrets: {} } });
+    try {
+      const config = makeConfig({ isMultimodal: true });
+      const docs = [
+        { name: '摘录.txt', text_content: '  第一行\nsecond line  ' },
+        { name: 'scan.pdf', text_content: null, base64_content: 'private-pdf-bytes' },
+      ];
+      const history: Model2HistoryMessage[] = [
+        { role: 'user', content: 'fallback', image_base64: ['duplicate'], doc_attachments: docs,
+          multimodal_content: [{ type: 'text', text: 'before' }, { type: 'image_url', mediaType: 'image/png', base64: 'abc' },
+            { type: 'text', text: 'after' }] },
+        { role: 'user', content: 'next' },
+      ];
+      const original = structuredClone(history);
+      const build = () => host.ctx.llmModel2Messages.build(config, history, 'fixed', false, []);
+      const messages = build();
+      expect(messages).toEqual([
+        { role: 'system', content: [{ type: 'text', text: 'fixed' }] },
+        { role: 'user', content: [
+          { type: 'text', text: 'before' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,abc' } },
+          { type: 'text', text: 'after' },
+          { type: 'text', text: '--- 附件内容 ---\n\n【文档: 摘录.txt】\n  第一行\nsecond line  \n\n【文档: scan.pdf】\n[文档内容不可用]' },
+          { type: 'text', text: 'next' },
+        ] },
+      ]);
+      expect(JSON.stringify(build())).toBe(JSON.stringify(messages));
+      expect(history).toEqual(original);
+    } finally { await host.dispose(); }
+  });
+
+  it('keeps text requests stable and labels unavailable documents without forwarding binary data', async () => {
+    const host = await createTestHost({ plugins: [plugin], provide: { settings: {}, secrets: {} } });
+    try {
+      const messages = host.ctx.llmModel2Messages.build(makeConfig(), [
+        { role: 'user', content: ' keep\nspacing ', doc_attachments: [] },
+        { role: 'assistant', content: 'reply', doc_attachments: [{ name: 'skip', text_content: 'not a user file' }] },
+        { role: 'user', content: 'question', doc_attachments: [
+          { name: 'available', text_content: 'ok' }, { name: 'missing' }, { name: 'blank', text_content: ' \n ' },
+        ] },
+      ], 'system', false, []);
+      expect(messages.slice(1)).toEqual([
+        { role: 'user', content: ' keep\nspacing ' },
+        { role: 'assistant', content: 'reply' },
+        { role: 'user', content: 'question\n\n--- 附件内容 ---\n\n【文档: available】\nok'
+          + '\n\n【文档: missing】\n[文档内容不可用]\n\n【文档: blank】\n[文档内容不可用]' },
+      ]);
+    } finally { await host.dispose(); }
+  });
 });

@@ -230,6 +230,8 @@ export interface SettleSprintSessionRequest {
   totalElapsedSeconds: number;
   studyTimeSource?: 'presence';
   completedItems: SprintCompletedItemRecord[];
+  /** Items where the learner opened AI help, whether or not a prompt was sent. */
+  aiHelpItemIds?: string[];
   clientMindmapSignalsAfter?: ClientMindmapReciteSignal[] | null;
 }
 
@@ -248,6 +250,11 @@ export interface SprintSessionSettlement {
   /** Absent on settlements recorded before item receipts were checked. */
   unconfirmedCount?: number;
   passedCount: number;
+  /** Counts only confirmed items. Older receipts lack these breakdowns. */
+  firstRatingPassedCount?: number;
+  aiHelpOpenedCount?: number;
+  /** First-rating passes for items whose AI prompt was not displayed. */
+  firstRatingWithoutAiCount?: number;
   againCount: number;
   totalElapsedSeconds: number;
   studyTimeRecordedSeconds: number;

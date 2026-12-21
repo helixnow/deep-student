@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
@@ -103,6 +103,28 @@ describe('MobileNodeToolbar learning loop actions', () => {
 
     return { store, childId, onPanelChange, ...view };
   }
+
+  it.each(['toolbar.style', 'node.moreActions'])('cancels branch deletion when opening %s', (name) => {
+    const { store, childId } = renderToolbar('more');
+    act(() => { store.getState().addNode(childId); });
+    const remove = screen.getByRole('button', { name: 'actions.delete' });
+    fireEvent.click(remove);
+    expect(remove.textContent).toContain('再点确认');
+    fireEvent.click(screen.getByRole('button', { name }));
+    expect(remove.textContent).toContain('actions.delete');
+    fireEvent.click(remove);
+    expect(store.getState().document.root.children[0].children).toHaveLength(1);
+    fireEvent.click(remove);
+    expect(store.getState().document.root.children).toHaveLength(0);
+  });
+
+  it('enters multi-select directly and keeps delete inside the more panel', () => {
+    const { store, childId } = renderToolbar(null);
+    act(() => { store.setState({ selection: [childId], focusedNodeId: childId }); });
+    expect(screen.queryByRole('button', { name: 'actions.delete' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'outline.selectMultiple' }));
+    expect(store.getState()).toMatchObject({ selection: [childId], touchMultiSelectMode: true });
+  });
 
   it('toggles FSRS flashcard state on the selected node', () => {
     const { store, childId } = renderToolbar();

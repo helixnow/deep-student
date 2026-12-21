@@ -8,6 +8,7 @@ const apiMocks = vi.hoisted(() => ({
   closeTab: vi.fn(),
   listTabs: vi.fn(),
   promoteToInteractive: vi.fn(),
+  reconnectRemote: vi.fn(),
 }));
 
 vi.mock('../browserApi', async () => {
@@ -133,6 +134,66 @@ describe('useBrowserSessionStore tab sync & headless promotion', () => {
     expect(useBrowserSessionStore.getState()).toMatchObject({
       activeTabId: 't2', currentUrl: 'about:blank', canGoBack: false, addressDraft: '',
       cachedSurfaceSnapshotUrl: null, loading: false,
+    });
+  });
+
+  it('restores the unsubmitted text for each tab and forgets it on close', async () => {
+    const store = useBrowserSessionStore.getState;
+    const [first, second] = store().tabs;
+    const activate = async (tab: typeof first) => {
+      const tabs = [first!, second!].map((entry) => ({ ...entry, active: entry.tabId === tab!.tabId }));
+      apiMocks.switchTab.mockResolvedValueOnce(tabs.find((entry) => entry.active));
+      apiMocks.listTabs.mockResolvedValueOnce(tabs);
+      await store().switchTab(tab!.tabId);
+    };
+    store().setAddressDraft('first draft');
+    await activate(second);
+    expect(store().addressDraft).toBe('');
+    store().setAddressDraft('第二页草稿');
+    await activate(first);
+    expect(store().addressDraft).toBe('first draft');
+    await activate(second);
+    expect(store().addressDraft).toBe('第二页草稿');
+    apiMocks.closeTab.mockResolvedValueOnce({ closed: true, remainingCount: 1, activeTab: first });
+    apiMocks.listTabs.mockResolvedValueOnce([first]);
+    await store().closeTab('t2');
+    await activate(second);
+    expect(store().addressDraft).toBe('');
+  });
+
+  it('rejects a refused close and leaves the actual active tab in place', async () => {
+    const state = useBrowserSessionStore.getState();
+    apiMocks.closeTab.mockResolvedValueOnce({ closed: false, tabId: 't1' });
+    await expect(state.closeTab('t1')).rejects.toMatchObject({ command: 'browser_close_tab' });
+    expect(useBrowserSessionStore.getState()).toMatchObject({ tabs: state.tabs, activeTabId: 't1' });
+  });
+
+  it('does not overwrite a new tab with an earlier remote reconnection', async () => {
+    const state = useBrowserSessionStore.getState();
+    let resolveReconnect!: (value: typeof state) => void;
+    apiMocks.reconnectRemote.mockImplementationOnce(() => new Promise((resolve) => { resolveReconnect = resolve; }));
+    const reconnect = state.reconnectRemote();
+    const active = { ...state.tabs[1]!, active: true };
+    apiMocks.switchTab.mockResolvedValueOnce(active);
+    apiMocks.listTabs.mockResolvedValueOnce([active]);
+    await state.switchTab('t2');
+    resolveReconnect(state);
+    await reconnect;
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      activeTabId: 't2', currentUrl: 'about:blank', loading: false, addressDraft: '',
+    });
+  });
+
+  it('clears the previous tab list and page data when the host restored a different session', async () => {
+    const state = useBrowserSessionStore.getState();
+    useBrowserSessionStore.setState({ cachedSurfaceSnapshotUrl: 'old-frame', remoteDisconnected: true });
+    apiMocks.getState.mockResolvedValueOnce({
+      ...state, sessionId: 'bs_2', currentUrl: 'https://new.example/', activeTabId: 't1',
+    });
+    await state.hydrateFromRust();
+    expect(useBrowserSessionStore.getState()).toMatchObject({
+      sessionId: 'bs_2', tabs: [], cachedSurfaceSnapshotUrl: null, remoteDisconnected: false,
+      addressDraft: 'https://new.example/',
     });
   });
 

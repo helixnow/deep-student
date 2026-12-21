@@ -1,9 +1,17 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetCtInvokeHandlers, setCtInvokeHandlers } from '../../../../tests/ct/mocks/tauri-core-mock';
 import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
 import { APP_EVENTS } from '@/events';
+import { useCrossFeatureHandoffs } from '@/app/hooks/useCrossFeatureHandoffs';
+import {
+  awaitChatPrefillRender,
+  confirmChatPrefillRender,
+  peekPendingChatNavigation,
+  resetChatNavigationHandshakeForTest,
+  takeNewSessionPrefill,
+} from '@/shared/pendingChatNavigation';
 import { UnifiedDailySprintPlayer } from '../UnifiedDailySprintPlayer';
 import { buildFallbackSettlement } from '../sprintBridge';
 import { loadSprintCheckpoint } from '../sprintCheckpointStorage';
@@ -170,7 +178,172 @@ describe('UnifiedDailySprintPlayer resilience, mobile UX, rescue tools, images &
   });
 
   afterEach(() => {
+    resetChatNavigationHandshakeForTest();
     vi.restoreAllMocks();
+  });
+
+  it('waits for the correct composer, cancels on Back, retries, and retains help across undo and restart', async () => {
+    vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: query === '(max-width: 767px)', media: query,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }) as unknown as MediaQueryList);
+    const plan = buildResiliencePlan();
+    const setView = vi.fn();
+    const onClose = vi.fn();
+    const space = 'space_resilience';
+    const requests: SettleSprintSessionRequest[] = [];
+    setCtInvokeHandlers({
+      'plugin:host|call': async (_cmd, payload) => {
+        if (payload?.method !== 'settleSprintSession') return null;
+        const req = (payload.args as SettleSprintSessionRequest[])[0]!;
+        requests.push(req);
+        return buildFallbackSettlement(req);
+      },
+    });
+    renderHook(() => useCrossFeatureHandoffs(vi.fn(), setView, false));
+    const first = render(
+      <UnifiedDailySprintPlayer spaceId={space} initialPlan={plan} usePortal={false} onClose={onClose} />,
+    );
+    const click = (id: string) => fireEvent.click(screen.getByTestId(id));
+    click('sprint-ask-ai');
+    expect(setView).toHaveBeenCalledWith('chat-v2');
+    expect(peekPendingChatNavigation()?.kind).toBe('new-session');
+    expect(screen.getByTestId('sprint-return-from-source')).toHaveTextContent('正在带入第 1 题');
+    act(() => { handleAndroidBack(); });
+    expect(peekPendingChatNavigation()).toBeNull();
+    expect(takeNewSessionPrefill()).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    click('sprint-ask-ai');
+    const failed = takeNewSessionPrefill()!;
+    act(() => { failed.onPrefillResult?.(false); });
+    expect(loadSprintCheckpoint(space)).toBeNull();
+    expect(screen.getByTestId('sprint-return-from-source')).toHaveTextContent('未能带入题目');
+    click('sprint-retry-ai');
+    const request = takeNewSessionPrefill()!;
+    expect(request.content).toContain('质能方程');
+    act(() => {
+      awaitChatPrefillRender('target', request);
+      confirmChatPrefillRender('previous', request.content);
+      confirmChatPrefillRender('target', '');
+    });
+    expect(loadSprintCheckpoint(space)).toBeNull();
+    act(() => { confirmChatPrefillRender('target', request.content); });
+    expect(screen.getByTestId('sprint-return-from-source')).toHaveTextContent('返回冲刺');
+    expect(loadSprintCheckpoint(space)?.aiHelpItemIds).toEqual([plan.items[0].sprintItemId]);
+    click('sprint-return-from-source');
+    click('sprint-reveal-button');
+    click('sprint-rate-3');
+    click('sprint-undo-last');
+    expect(loadSprintCheckpoint(space)?.completedRecords).toHaveLength(0);
+    first.unmount();
+
+    render(<UnifiedDailySprintPlayer spaceId={space} usePortal={false} onClose={onClose} />);
+    expect(screen.getByTestId('sprint-resumed-badge')).toBeTruthy();
+    click('sprint-reveal-button');
+    click('sprint-rate-3');
+    click('sprint-ask-ai');
+    const second = takeNewSessionPrefill()!;
+    expect(second.content).toContain('节点电压');
+    expect(second.content).not.toContain('质能方程');
+    click('sprint-return-from-source');
+    expect(second.signal?.aborted).toBe(true);
+    click('sprint-option-B');
+    click('sprint-reveal-button');
+    click('sprint-rate-3');
+    await screen.findByTestId('sprint-settlement-screen');
+    expect(requests[0].aiHelpItemIds).toEqual([plan.items[0].sprintItemId]);
+    expect(screen.getByTestId('settlement-first-pass-rate')).toHaveTextContent('100.0%');
+    expect(screen.getByTestId('settlement-no-ai-pass')).toHaveTextContent('1 项');
+    expect(screen.getByTestId('settlement-ai-help')).toHaveTextContent('1 项');
+  });
+
+  it('keeps the requested plan when settling an interrupted sprint needs a retry', async () => {
+    const old = buildResiliencePlan();
+    const next = {
+      ...old,
+      planSessionId: 'next',
+      config: { ...old.config, defaultDeckId: 'other', sprintBudgetMinutes: 5 },
+      items: old.items.slice(0, 1),
+    };
+    const requests: SettleSprintSessionRequest[] = [];
+    setCtInvokeHandlers({ 'plugin:host|call': async (_cmd, payload) => {
+      if (payload?.method !== 'settleSprintSession') return null;
+      requests.push((payload.args as SettleSprintSessionRequest[])[0]!);
+      if (requests.length === 1) throw new Error('old receipt unavailable');
+      return buildFallbackSettlement(requests[0]);
+    } });
+    const initial = render(<UnifiedDailySprintPlayer initialPlan={old} usePortal={false} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+    fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    initial.unmount();
+
+    render(
+      <UnifiedDailySprintPlayer initialPlan={next} usePortal={false} onClose={vi.fn()}
+        defaultDeckIdOverride="other" sprintBudgetMinutesOverride={5} />,
+    );
+    await screen.findByText('old receipt unavailable');
+    const pending = loadSprintCheckpoint(null);
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByTestId('sprint-progress-ordinal')).toHaveTextContent('1 / 1');
+    expect(pending?.settlementPending).toBe(true);
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toMatchObject({
+      planSessionId: old.planSessionId,
+      defaultDeckIdOverride: old.config.defaultDeckId,
+      sprintBudgetMinutesOverride: old.config.sprintBudgetMinutes,
+      examDateOverride: old.config.examDate,
+    });
+    expect(requests[1]).toEqual(requests[0]);
+    expect(loadSprintCheckpoint(null)).toBeNull();
+  });
+
+  it('replays an early settlement after a lost reply instead of appending ratings to an already used session ID', async () => {
+    const plan = buildResiliencePlan();
+    const requests: SettleSprintSessionRequest[] = [];
+    setCtInvokeHandlers({ 'plugin:host|call': async (_cmd, payload) => {
+      if (payload?.method !== 'settleSprintSession') return null;
+      const req = (payload.args as SettleSprintSessionRequest[])[0]!;
+      requests.push(req);
+      if (requests.length === 1) throw new Error('reply lost after commit');
+      return buildFallbackSettlement(requests[0]);
+    } });
+    const initial = render(<UnifiedDailySprintPlayer initialPlan={plan} usePortal={false} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+    fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    await screen.findByText('reply lost after commit');
+    expect(loadSprintCheckpoint(null)?.settlementPending).toBe(true);
+    initial.unmount();
+    render(<UnifiedDailySprintPlayer usePortal={false} onClose={vi.fn()} />);
+    await screen.findByTestId('sprint-settlement-screen');
+    expect(screen.queryByTestId('sprint-mistake-stage')).toBeNull();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(requests[0]);
+    expect(loadSprintCheckpoint(null)).toBeNull();
+  });
+
+  it('counts an unanswered choice as a miss, and a correct retry as a final pass only', async () => {
+    const plan = buildResiliencePlan();
+    plan.items = [plan.items[1]];
+    const requests: SettleSprintSessionRequest[] = [];
+    setCtInvokeHandlers({ 'plugin:host|call': async (_cmd, payload) => {
+      if (payload?.method !== 'settleSprintSession') return null;
+      const req = (payload.args as SettleSprintSessionRequest[])[0]!;
+      requests.push(req);
+      return buildFallbackSettlement(req);
+    } });
+    render(<UnifiedDailySprintPlayer initialPlan={plan} usePortal={false} onClose={vi.fn()} />);
+    fireEvent.keyDown(window, { key: ' ' });
+    expect(screen.getByTestId('sprint-mistake-feedback')).toHaveTextContent('还没作答');
+    fireEvent.keyDown(window, { key: ' ' });
+    fireEvent.click(screen.getByTestId('sprint-option-B'));
+    fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+    fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    await screen.findByTestId('sprint-settlement-screen');
+    expect(requests[0].completedItems.map(({ rating, passed }) => [rating, passed])).toEqual([[1, false], [3, true]]);
+    expect(screen.getByTestId('settlement-first-pass-rate').textContent).toBe('0.0%');
+    expect(screen.getByTestId('settlement-no-ai-pass')).toHaveTextContent('0 项');
   });
 
   it('persists progress checkpoint to localStorage, auto-resumes after remount, and clears checkpoint after settlement', async () => {
@@ -380,6 +553,20 @@ describe('UnifiedDailySprintPlayer resilience, mobile UX, rescue tools, images &
     } finally {
       window.removeEventListener(APP_EVENTS.PREFILL_CHAT_INPUT, listener);
     }
+  });
+
+  it('does not offer to retry the previous item after grading in desktop split view', () => {
+    renderHook(() => useCrossFeatureHandoffs(vi.fn(), vi.fn(), false));
+    render(<UnifiedDailySprintPlayer initialPlan={buildResiliencePlan()} usePortal={false} onClose={vi.fn()} />);
+    const click = (id: string) => fireEvent.click(screen.getByTestId(id));
+    click('sprint-ask-ai');
+    const request = takeNewSessionPrefill()!;
+    act(() => { request.onPrefillResult?.(false); });
+    expect(screen.getByTestId('sprint-ask-ai')).toHaveTextContent('重试');
+    click('sprint-reveal-button');
+    click('sprint-rate-3');
+    expect(screen.getByTestId('sprint-progress-ordinal')).toHaveTextContent('2 / 2');
+    expect(screen.getByTestId('sprint-ask-ai')).toHaveTextContent('问 AI 讲透');
   });
 
   it('renders plain-text Cloze LaTeX with KaTeX and renders mistake card images and shared reading materials', async () => {

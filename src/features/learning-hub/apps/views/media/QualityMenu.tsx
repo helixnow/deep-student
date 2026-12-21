@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Check } from '@phosphor-icons/react';
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/shad/Popover';
 import { DsButton } from '@/components/ui/DsButton';
+import { handlePlaybackMenuKeyDown } from './mediaShortcuts';
 import { cn } from '@/lib/utils';
 
 export interface QualityMenuOption {
@@ -23,6 +24,7 @@ export interface QualityMenuProps {
 export const QualityMenu: React.FC<QualityMenuProps> = ({ options, value, onChange, onOpenChange }) => {
   const { t } = useTranslation(['learningHub']);
   const [open, setOpen] = useState(false);
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
   const label = t('learningHub:mediaBilibili.playback.quality');
   const currentLabel = options.find((o) => o.value === value)?.label ?? options[0]?.label ?? '';
 
@@ -37,6 +39,8 @@ export const QualityMenu: React.FC<QualityMenuProps> = ({ options, value, onChan
         <DsButton
           variant="ghost"
           size="sm"
+          ref={triggerRef}
+          aria-haspopup="menu"
           aria-label={`${label}: ${currentLabel}`}
           title={label}
           data-media-quality={value}
@@ -51,7 +55,7 @@ export const QualityMenu: React.FC<QualityMenuProps> = ({ options, value, onChan
         collisionPadding={16}
         className="max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain min-w-[108px] rounded-xl border border-border/45 bg-popover/95 p-1 shadow-md backdrop-blur-md"
       >
-        <div role="menu" aria-label={label}>
+        <div role="menu" aria-label={label} onKeyDown={handlePlaybackMenuKeyDown}>
           {options.map((option) => (
             <DsButton
               key={option.value}
@@ -59,8 +63,10 @@ export const QualityMenu: React.FC<QualityMenuProps> = ({ options, value, onChan
               size="sm"
               role="menuitemradio"
               aria-checked={option.value === value}
+              autoFocus={option.value === value}
               onClick={() => {
                 handleOpenChange(false);
+                triggerRef.current?.focus({ preventScroll: true });
                 if (option.value !== value) onChange(option.value);
               }}
               className={cn(

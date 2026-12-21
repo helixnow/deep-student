@@ -16,6 +16,11 @@ export interface NodeIndex {
 
 const nodeIndexCache = new WeakMap<MindMapNode, NodeIndex>();
 
+/** 历史记录仍持有旧根。仅释放派生缓存，其他窗口已拿到的只读索引仍然有效。 */
+export function releaseNodeIndex(root: MindMapNode): void {
+  nodeIndexCache.delete(root);
+}
+
 export function buildNodeIndex(root: MindMapNode): NodeIndex {
   const nodeById = new Map<string, MindMapNode>();
   const parentById = new Map<string, MindMapNode | null>();
@@ -235,7 +240,7 @@ export function getMaxDepth(root: MindMapNode): number {
 export function collectTopLevelNodeIds(
   root: MindMapNode,
   nodeIds: readonly string[],
-  options?: { excludeRoot?: boolean }
+  options?: { excludeRoot?: boolean; documentOrder?: boolean }
 ): string[] {
   const orderedIds: string[] = [];
   const selectedIds = new Set<string>();
@@ -262,5 +267,5 @@ export function collectTopLevelNodeIds(
   };
 
   visit(root, false);
-  return orderedIds.filter((nodeId) => topLevelIds.has(nodeId));
+  return options?.documentOrder ? [...topLevelIds] : orderedIds.filter((nodeId) => topLevelIds.has(nodeId));
 }

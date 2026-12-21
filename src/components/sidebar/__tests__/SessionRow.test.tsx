@@ -2,6 +2,7 @@ import React from 'react';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ModernSidebar } from '@/components/ModernSidebar';
+import { __resetSessionListStoreForTests, useSessionListStore } from '@/features/chat/stores/sessionListStore';
 import {
   __resetSessionSidebarIndicatorsForTests,
   useSessionSidebarIndicators,
@@ -47,23 +48,6 @@ vi.mock('@/features/settings/components/workbenchMode', () => ({
 vi.mock('@/features/workbench/core/workbenchBus', () => ({
   workbenchBus: { isEnabled: () => false },
 }));
-
-vi.mock('@/features/chat/hooks/useSessionManagement', () => {
-  const React = require('react');
-  const groups: never[] = [];
-  const refresh = async () => undefined;
-  return {
-    useSidebarSessionData: () => {
-      const [sessions, setSessions] = React.useState(() => ['Alpha', 'Beta', 'Gamma'].map((title) => ({
-        id: title.toLowerCase(), title, mode: 'chat',
-        createdAt: '2026-09-20T10:00:00Z', updatedAt: '2026-09-20T10:00:00Z',
-      })));
-      return { sessions, setSessions, groups, setGroups: () => undefined,
-        hasMoreUngrouped: false, isLoadingMore: false, isLoaded: true,
-        loadMoreUngrouped: refresh, refresh };
-    },
-  };
-});
 
 vi.mock('@/features/workbench/components/sidebar', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/features/workbench/components/sidebar')>();
@@ -133,6 +117,11 @@ async function mountSidebar() {
 beforeEach(() => {
   vi.clearAllMocks();
   __resetSessionSidebarIndicatorsForTests();
+  __resetSessionListStoreForTests();
+  useSessionListStore.getState().setSnapshot(['Alpha', 'Beta', 'Gamma'].map(title => ({
+    id: title.toLowerCase(), title, mode: 'chat',
+    createdAt: '2026-09-20T10:00:00Z', updatedAt: '2026-09-20T10:00:00Z',
+  })));
   getCurrentSessionId.mockReturnValue(null);
   invokeMock.mockResolvedValue(null);
   rowRenderCounts.clear();
@@ -205,12 +194,14 @@ describe('memoized sidebar session rows', () => {
     fireEvent.dragEnd(betaButton);
 
     fireEvent.click(betaButton);
+    betaButton.focus();
     fireEvent.click(within(row('Beta')).getByRole('button', { name: '归档会话' }));
     expect(invokeMock).not.toHaveBeenCalledWith('chat_v2_archive_session', expect.anything());
     fireEvent.click(within(row('Beta')).getByRole('button', { name: '确认归档会话' }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('chat_v2_archive_session', { sessionId: 'beta' }));
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Beta' })).not.toBeInTheDocument());
     expect(screen.getByRole('button', { name: 'Alpha' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('button', { name: 'Alpha' })).toHaveFocus();
   });
 
   it('aligns unpinned session rows on the shared left axis without an empty leading icon slot', async () => {

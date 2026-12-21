@@ -1,6 +1,9 @@
 import React from 'react';
+import { createInstance } from 'i18next';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import zh from '@/locales/zh-CN/flashcards.json';
+import en from '@/locales/en-US/flashcards.json';
 
 const { invokeMock } = vi.hoisted(() => ({
   invokeMock: vi.fn<(cmd: string, args?: unknown) => Promise<unknown>>(),
@@ -17,23 +20,19 @@ vi.mock('@/components/exam-sprint', () => ({
   ExamReadinessHud: () => <div data-testid="sprint-summary" />,
 }));
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key: string, opts?: { defaultValue?: string }) => ({
-      'today.startReview': '开始复习',
-      'today.goLibrary': '打开卡片库',
-      'today.upNext': '即将复习',
-      'today.statDue': '待复习',
-      'today.statNew': '新卡',
-      'today.statLearning': '学习中',
-      'today.progressCaption': '今日进度',
-    }[key] ?? opts?.defaultValue ?? key),
-    i18n: { language: 'zh-CN' },
-  }),
+  useTranslation: () => ({ t: i18n.t, i18n }),
   initReactI18next: { type: '3rdParty', init: () => undefined },
 }));
 
 import { TodayScreen } from '../screens/TodayScreen';
 import { PERSISTED_UNDO_WINDOW_MS, useFsrsReviewStore, type ReviewCard } from '../store/fsrsReviewStore';
+
+const i18n = createInstance();
+void i18n.init({
+  initAsync: false,
+  lng: 'zh-CN',
+  resources: { 'zh-CN': { translation: zh }, 'en-US': { translation: en } },
+});
 
 const CARDS: ReviewCard[] = [
   { id: 'state-a', ankiCardId: 'anki-a', front: '卡片 A', back: '答案 A' },
@@ -41,7 +40,8 @@ const CARDS: ReviewCard[] = [
 ];
 
 describe('TodayScreen mobile one-handed review entry', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh-CN');
     invokeMock.mockReset();
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'fsrs_get_due') return CARDS;
@@ -68,6 +68,7 @@ describe('TodayScreen mobile one-handed review entry', () => {
       screen: 'today',
       dueCards: CARDS,
       dueTotal: 2,
+      dueStats: null,
       queue: [],
       queueIndex: 0,
       loading: false,
@@ -106,14 +107,21 @@ describe('TodayScreen mobile one-handed review entry', () => {
           total: 1, due, learningWaiting: 1 - due, dueLearning: due,
           newCount: 0, learning: 1, review: 0, relearning: 0, suspended: 0, currentStreak: 1, reviewsToday: 1,
         };
-        if (cmd === 'list_anki_library_cards') return { total: 1, decks: [] };
+        if (cmd === 'list_anki_library_cards') return { total: 2, decks: [
+          { name: 'A', all: 1, due, new: 0, notEnqueued: 0 },
+          { name: 'B', all: 1, due: 0, new: 0, notEnqueued: 1 },
+        ] };
         return null;
       });
       await act(async () => { render(<TodayScreen />); });
       expect(screen.queryByTestId('fc-today-start-review')).toBeNull();
+      expect(screen.getByText('今天已评 1 次，当前待学 0 张')).toBeVisible();
+      expect(screen.getByText('1 张学习卡等待下一步')).toBeVisible();
       expect(document.querySelector('[data-state="done"]')).toBeNull();
+      expect(screen.queryByTestId('fc-today-decks')).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-      expect(screen.getByTestId('fc-today-start-review')).toBeEnabled();
+      expect(screen.getByRole('button', { name: '复习「A」的 1 张到期卡' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: '继续学习 1 张' })).toBeEnabled();
     } finally {
       vi.useRealTimers();
     }
@@ -133,17 +141,104 @@ describe('TodayScreen mobile one-handed review entry', () => {
     render(<TodayScreen onQuickNewCard={create} />);
     fireEvent.click(await screen.findByTestId('fc-today-first-card'));
     expect(create).toHaveBeenCalledOnce();
-    expect(screen.queryByText('待复习')).toBeNull();
+    expect(screen.queryByText('复习卡')).toBeNull();
+    expect(screen.queryByText(/当前待学/)).toBeNull();
+    expect(screen.queryByTestId('fc-today-start-review')).toBeNull();
     expect(screen.getByRole('button', { name: '打开卡片库' })).toBeEnabled();
   });
 
-  it('keeps the primary Start Review CTA visible on mobile chrome and starts due session', async () => {
+  it('shows ratings separately from the two learning cards still in the queue', async () => {
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'fsrs_get_due') return CARDS;
+      if (cmd === 'fsrs_get_stats') return {
+        total: 2, due: 2, dueReview: 0, dueLearning: 2, dueNew: 0,
+        newCount: 0, learning: 1, review: 0, relearning: 1, suspended: 0, currentStreak: 1, reviewsToday: 2,
+      };
+      return null;
+    });
+    render(<TodayScreen />);
+
+    expect(await screen.findByText('今天已评 2 次，当前待学 2 张')).toBeVisible();
+    expect(screen.queryByText('50%')).toBeNull();
+    expect(screen.getByText('复习卡').closest('.wb-fcx-count')).toHaveTextContent('复习卡0');
+    expect(screen.getByText('学习中').closest('.wb-fcx-count')).toHaveTextContent('学习中2');
+    fireEvent.click(screen.getByRole('button', { name: '继续学习 2 张' }));
+    expect(useFsrsReviewStore.getState().queue).toHaveLength(2);
+  });
+
+  it('distinguishes the total due from the smaller playable batch in English', async () => {
+    await i18n.changeLanguage('en-US');
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'fsrs_get_due') return CARDS.slice(0, 1);
+      if (cmd === 'fsrs_get_stats') return {
+        total: 7, due: 5, dueReview: 2, dueLearning: 1, dueNew: 2,
+        newCount: 4, learning: 1, review: 2, relearning: 0, suspended: 0, currentStreak: 1, reviewsToday: 1,
+      };
+      return null;
+    });
+    render(<TodayScreen />);
+
+    expect(await screen.findByText('1 rating today · 5 due now')).toBeVisible();
+    expect(screen.getByText('New').closest('.wb-fcx-count')).toHaveTextContent('New2');
+    expect(screen.getByText('This round includes 1 card')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Continue with 1 card' })).toBeEnabled();
+  });
+
+  it('does not report zero ratings or infer the review category when stats are unavailable', async () => {
+    invokeMock.mockImplementation(async (cmd) => cmd === 'fsrs_get_due' ? CARDS : null);
+    render(<TodayScreen />);
+    expect(await screen.findByText('当前待学 2 张')).toBeVisible();
+    expect(screen.queryByText(/今天已评/)).toBeNull();
+    expect(screen.getByText('复习卡').closest('.wb-fcx-count')).toHaveTextContent('复习卡—');
+    expect(screen.getByRole('button', { name: '开始学习 2 张' })).toBeEnabled();
+  });
+
+  it('shows only the loaded batch when returning from review with unavailable stats', async () => {
+    const first = render(<TodayScreen />);
+    fireEvent.click(await screen.findByRole('button', { name: '开始学习 2 张' }));
+    first.unmount();
+    useFsrsReviewStore.getState().endSession();
+    const batch = Array.from({ length: 50 }, (_, index) => ({
+      ...CARDS[0], id: 'state-' + index, ankiCardId: 'anki-' + index,
+    }));
+    useFsrsReviewStore.setState({ dueTotal: 80 });
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'fsrs_get_due') return batch;
+      if (cmd === 'fsrs_get_stats') throw new Error('unavailable');
+      return null;
+    });
+    render(<TodayScreen />);
+    expect(screen.getByTestId('fc-today-start-review')).toBeDisabled();
+    expect(screen.queryByText(/当前待学/)).toBeNull();
+    expect(await screen.findByText('本轮先练前 50 张')).toBeVisible();
+    expect(screen.queryByText(/当前待学/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '开始学习 50 张' }));
+    expect(useFsrsReviewStore.getState().queue.map(card => card.id)).toEqual(batch.map(card => card.id));
+  });
+
+  it('does not offer extra new cards while the regular queue still includes new cards', async () => {
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'fsrs_get_due') return CARDS;
+      if (cmd === 'fsrs_get_stats') return {
+        total: 12, due: 2, dueNew: 2, dueReview: 0, dueLearning: 0, backlogNew: 10, backlogReview: 0,
+        newCount: 12, learning: 0, review: 0, relearning: 0, suspended: 0, currentStreak: 0, reviewsToday: 0,
+      };
+      return null;
+    });
+    render(<TodayScreen />);
+    expect(await screen.findByRole('button', { name: '开始学习 2 张' })).toBeEnabled();
+    expect(screen.queryByTestId('fc-today-learn-more')).toBeNull();
+  });
+
+  it('keeps the primary study CTA visible on mobile chrome and starts due session', async () => {
     const startDueSpy = vi.spyOn(useFsrsReviewStore.getState(), 'startDueSession');
     render(<TodayScreen />);
 
     const cta = screen.getByTestId('fc-today-start-review');
     expect(cta).toBeInTheDocument();
     await waitFor(() => expect(cta).toBeEnabled());
+    expect(cta).toHaveTextContent('开始学习 2 张');
+    expect(screen.getByText('今天已评 0 次，当前待学 2 张')).toBeVisible();
     fireEvent.click(cta);
     expect(startDueSpy).toHaveBeenCalledWith();
     expect(useFsrsReviewStore.getState().screen).toBe('session');
@@ -181,13 +276,16 @@ describe('TodayScreen mobile one-handed review entry', () => {
     });
     render(<TodayScreen />);
     expect(screen.queryByTestId('sprint-summary')).toBeNull();
+    expect(screen.getByTestId('fc-today-start-review')).toBeDisabled();
+    expect(screen.getByTestId('fc-today-start-review')).not.toHaveTextContent('2 张');
+    expect(screen.queryByText(/当前待学/)).toBeNull();
     expect(invokeMock).toHaveBeenCalledWith('fsrs_get_stats', { includeStreak: true });
     release(CARDS);
     await screen.findByTestId('sprint-summary');
     expect(screen.getByTestId('fc-today-start-review')).toBeEnabled();
     expect(useFsrsReviewStore.getState().dueStats?.currentStreak).toBe(days);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'fsrs_get_review_statistics')).toBe(false);
-    expect(Boolean(screen.queryByText('today.streak'))).toBe(days > 0);
+    expect(Boolean(screen.queryByText(/连续学习/))).toBe(days > 0);
   });
 
   it('falls back to review activity only after an older host omits the streak', async () => {

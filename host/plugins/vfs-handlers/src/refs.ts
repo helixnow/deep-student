@@ -1,9 +1,9 @@
 /** ref_handlers.rs: command validation and context resolution. */
 import type { Context } from '@deepseek-ai/cordis';
-import { rustTrim, utf8ByteLength, takeChars } from '../../../platform/util/portable.ts';
+import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
-import { VfsError } from '../../vfs/portable.ts';
+import { contextWithConn, VfsError } from '../../vfs/portable.ts';
 import type { VfsFile, VfsReposService } from '../../vfs-repos/api.ts';
 import { extractMindmapText, readPdfText } from '../../vfs-index/api.ts';
 import type { DocsService } from '../../media/api.ts';
@@ -53,8 +53,8 @@ export function getResourceRefs(deps: RefDeps, params: GetResourceRefsInput): Vf
         catch (error) { deps.log.warn('[VFS::RefHandlers] Failed to get folder refs for %s: %s', id, String(error)); }
       } else {
         try {
-          const ref = repo.getResourceRef(conn, id);
-          if (ref !== null) { result.refs.push(ref); result.totalCount++; }
+          const ref = repo.getResourceRef(conn, id, deps.repos.idAlias);
+          if (ref !== null) { result.refs.push({ ...ref, sourceId: id }); result.totalCount++; }
         } catch (error) { deps.log.warn('[VFS::RefHandlers] Failed to get resource ref for %s: %s', id, String(error)); }
       }
     }
@@ -69,7 +69,7 @@ export function getResourceRefCount(deps: RefDeps, id: string): number {
   try {
     const conn = deps.conn();
     try {
-      const count = repo.getResourceRefCount(conn, id);
+      const count = repo.getResourceRefCount(conn, id, deps.repos.idAlias);
       deps.log.info('[VFS::RefHandlers] Resource %s has %d refs', id, count);
       return count;
     }
@@ -98,8 +98,11 @@ export async function extractFileTextWithConn(
   fileName: string,
   base64Content: string | null,
 ): Promise<string | null> {
+  // General document extraction picks the richer representation. Explicit PDF
+  // injection reads native text and OCR separately so each requested part appears once.
+  const ocrText = repo.getOcrPagesText(conn, sourceId, deps.log);
   const result = await extractFileTextDetails(deps, conn, sourceId, fileName, () => base64Content);
-  return result.text;
+  return repo.selectExtractedText(ocrText, result.text, deps.log, sourceId);
 }
 
 async function extractFileTextDetails(
@@ -111,8 +114,6 @@ async function extractFileTextDetails(
   isPdf = fileName.toLowerCase().endsWith('.pdf'),
 ): Promise<{ text: string | null; pageCount?: number }> {
   const TEXT_THRESHOLD = 1000;
-  const ocrText = repo.getOcrPagesText(conn, sourceId, deps.log);
-  deps.log.debug('[TextExtract] OCR text for source_id=%s: len=%d', sourceId, utf8ByteLength(ocrText ?? ''));
   let parsedText = repo.getExtractedText(conn, sourceId);
   let pageCount: number | undefined;
   if (parsedText === null || utf8ByteLength(parsedText) < TEXT_THRESHOLD) {
@@ -139,7 +140,7 @@ async function extractFileTextDetails(
       }
     }
   }
-  return { text: repo.selectExtractedText(ocrText, parsedText, deps.log, sourceId), pageCount };
+  return { text: parsedText, pageCount };
 }
 
 async function readPdfReferenceBase64(
@@ -174,43 +175,65 @@ function missing(ref: VfsResourceRef): ResolvedResource {
     name: ref.name, path: '', found: false };
 }
 
-async function resolveOne(deps: RefDeps, ref: VfsResourceRef): Promise<ResolvedResource> {
-  deps.log.info('[PDF_DEBUG] resolve_single_ref_with_conn START: source_id=%s, type=%s, name=%s', ref.sourceId, ref.type, ref.name);
-  const conn = deps.conn();
-  const id = repo.getSourceIdType(ref.sourceId) !== null ? ref.sourceId
-    : (ref.resourceId ? repo.resolveSourceIdByResourceId(conn, ref.resourceId) : null)
-      ?? (ref.sourceId.startsWith('res_') ? repo.resolveSourceIdByResourceId(conn, ref.sourceId) : null) ?? ref.sourceId;
-  const info = repo.getSourceIdType(id);
-  if (info === null) {
-    deps.log.warn('[OCR_DIAG] get_source_id_type returned None for source_id=%s, normalized_source_id=%s', ref.sourceId, id);
-    const snippet = rustTrim(ref.snippet ?? (rustTrim(ref.name) ? ref.name : ''));
-    return ref.type === 'retrieval' && snippet ? { ...missing(ref), found: true,
-      content: snippet, warning: 'retrieval snippet fallback' } : missing(ref);
-  }
-  const exists = repo.resourceExists(conn, info.table, id);
-  deps.log.info('[OCR_DIAG] resource exists check: source_id=%s, table=%s, exists=%s', id, info.table, exists);
-  if (!exists) {
-    deps.log.warn("[OCR_DIAG] resource NOT FOUND in table '%s': source_id=%s", info.table, id);
-    return missing(ref);
-  }
-  const result = { ...missing(ref), found: true, name: repo.getResourceTitle(conn, id) ?? ref.name,
-    path: repo.getResourcePath(conn, id, ref.type) };
-  const title = result.name;
-  deps.log.info('[PDF_DEBUG] calling get_resource_content_with_conn: source_id=%s, type=%s', id, ref.type);
-  const imageRef = ref.type === 'image' || (ref.type === 'file' && info.table === 'files'
-    && repo.getAttachmentType(conn, id) === 'image');
-  const file = !imageRef && info.table === 'files' && (ref.type === 'file' || ref.type === 'textbook')
-    ? deps.repos.files.getFile(conn, id) : null;
-  const pdfRef = file?.mimeType === 'application/pdf' || (!imageRef && info.table === 'files'
-    && title.toLowerCase().endsWith('.pdf') && (ref.type === 'file' || ref.type === 'textbook'));
-  const raw = imageRef || pdfRef ? null : repo.getRawResourceContent(conn, deps.blobsDir(), deps.repos.files, id, ref.type, deps.log);
+function sourceIdForRef(deps: RefDeps, conn: SqlExecutor, ref: VfsResourceRef): string | null {
+  // Only an alias may choose a different live owner of the same resource.
+  if (repo.getSourceIdType(ref.sourceId) !== null) return ref.sourceId;
+  const explicit = ref.sourceId.startsWith('res_');
+  if (explicit && ref.resourceId && ref.resourceId !== ref.sourceId) return null;
+  const resourceId = explicit ? ref.sourceId : ref.resourceId;
+  return resourceId ? repo.resolveSourceIdByResourceId(conn, resourceId, ref.type, deps.repos.idAlias) : null;
+}
+
+type RefContent = Pick<ResolvedResource, 'content' | 'multimodalBlocks' | 'warning'>;
+// Finish synchronously once the entire batch has completed its async reads.
+type FinishMedia = (current: VfsResourceRef) => RefContent | null;
+
+function readText(deps: RefDeps, conn: SqlExecutor, ref: VfsResourceRef, id: string): RefContent | null {
+  const raw = repo.getRawResourceContent(conn, deps.blobsDir(), deps.repos.files, id, ref.type, deps.log);
+  if (typeof raw !== 'string') return null;
+  return { content: ref.type === 'mindmap' ? extractMindmapText(raw) || raw : raw };
+}
+
+async function prepareExam(deps: RefDeps, conn: SqlExecutor, id: string): Promise<FinishMedia | null> {
+  // A sheet can stay live while a question, material or page changes. Compare
+  // the actual persisted input, including the transition from scan to questions.
+  const readPersisted = () => {
+    const document = contextWithConn(conn, id);
+    const content = document === null
+      ? repo.getRawResourceContent(conn, deps.blobsDir(), deps.repos.files, id, 'exam', deps.log)
+      : JSON.stringify(document);
+    return { document, content };
+  };
+  const snapshot = readPersisted();
+  const document = deps.qbank ? deps.qbank.contextForRefs(id) : snapshot.document;
+  if (document === null && snapshot.document !== null) return null;
+  const content = deps.qbank && document !== null ? JSON.stringify(document) : snapshot.content;
+  if (typeof content !== 'string') return null;
+  const blocks = await repo.getExamMultimodalBlocks(conn, deps.blobsDir(), deps.repos.blobs, id, document, deps.log, deps.readBytes);
+  return () => readPersisted().content === snapshot.content
+    ? { content, ...(blocks === null ? {} : { multimodalBlocks: blocks }) }
+    : null;
+}
+
+async function prepareFile(
+  deps: RefDeps, conn: SqlExecutor, ref: VfsResourceRef, source: VfsResourceRef,
+): Promise<FinishMedia | null> {
+  const { sourceId: id, name: title } = source;
+  const file = deps.repos.files.getFile(conn, id);
+  if (file === null) return null;
+  const imageModes = ref.type === 'image' || (ref.type === 'file' && source.type === 'image')
+    ? repo.resolveImageInjectModes(ref.injectModes?.image, true) : null;
+  const pdfModes = !imageModes && (file.mimeType === 'application/pdf' || title.toLowerCase().endsWith('.pdf'))
+    ? repo.resolvePdfInjectModes(ref.injectModes?.pdf, true) : null;
+  let recoveredPageCount = 0;
+  let imageOcr: string | null | undefined;
   deps.log.info('[PDF_DEBUG] processing content by type: source_id=%s, resource_type=%s, inject_modes=%s', ref.sourceId, ref.type, ref.injectModes ?? null);
-  let content = raw;
+  let content: string | null = null;
   let warning: string | undefined;
   let blocks: ResolvedResource['multimodalBlocks'];
-  if (imageRef) {
+  if (imageModes) {
     deps.log.info('[OCR_DIAG] Image branch entered: source_id=%s, inject_modes=%s, image_modes=%s', ref.sourceId, ref.injectModes ?? null, ref.injectModes?.image ?? null);
-    const modes = repo.resolveImageInjectModes(ref.injectModes?.image, true);
+    const modes = imageModes;
     deps.log.info('[OCR_DIAG] Image: resolved modes: include_image=%s, include_ocr=%s', modes.includeImage, modes.includeOcr);
     deps.log.info('[OCR_DIAG] Image type: include_image=%s, include_ocr=%s, source_id=%s', modes.includeImage, modes.includeOcr, ref.sourceId);
     const parts: string[] = [];
@@ -235,19 +258,18 @@ async function resolveOne(deps: RefDeps, ref: VfsResourceRef): Promise<ResolvedR
       }
     }
     if (modes.includeOcr) {
-      const ocr = repo.getImageOcrText(conn, id, deps.log);
-      if (ocr !== null) {
-        deps.log.info('[PDF_DEBUG] Image type: adding OCR text, len=%d', utf8ByteLength(ocr));
-        parts.push(`<image_ocr name="${repo.escapeXmlAttr(title)}">${repo.escapeXmlContent(ocr)}</image_ocr>`);
+      imageOcr = repo.getImageOcrText(conn, id, deps.log);
+      if (imageOcr !== null) {
+        deps.log.info('[PDF_DEBUG] Image type: adding OCR text, len=%d', utf8ByteLength(imageOcr));
+        parts.push(`<image_ocr name="${repo.escapeXmlAttr(title)}">${repo.escapeXmlContent(imageOcr)}</image_ocr>`);
       } else deps.log.info('[PDF_DEBUG] Image type: no OCR text available');
     }
     content = parts.length ? parts.join('\n\n') : !modes.includeImage && modes.includeOcr ? `[图片无 OCR 文本: ${title}]` : null;
   } else if (ref.type === 'file' || ref.type === 'textbook') {
-    if (pdfRef) {
-      const modes = repo.resolvePdfInjectModes(ref.injectModes?.pdf, true);
+    if (pdfModes) {
+      const modes = pdfModes;
       deps.log.info('[PDF_DEBUG] PDF file: include_text=%s, include_ocr=%s', modes.includeText, modes.includeOcr);
       const parts: string[] = [];
-      let pageCount = file?.pageCount ?? 0;
       if (modes.includeOcr) {
         const ocr = repo.getOcrPagesText(conn, id, deps.log);
         if (ocr !== null) {
@@ -256,26 +278,24 @@ async function resolveOne(deps: RefDeps, ref: VfsResourceRef): Promise<ResolvedR
         } else deps.log.info('[PDF_DEBUG] PDF: no OCR pages text available');
       }
       if (modes.includeText) {
-        const { text, pageCount: recoveredPageCount } = await extractFileTextDetails(deps, conn, id, title,
+        const { text, pageCount } = await extractFileTextDetails(deps, conn, id, title,
           () => readPdfReferenceBase64(deps, conn, id, file, ref.type), true);
-        pageCount ||= recoveredPageCount ?? 0;
+        recoveredPageCount = pageCount ?? 0;
         if (text) {
           deps.log.info('[PDF_DEBUG] PDF: adding extracted text, len=%d', utf8ByteLength(text));
           parts.push(text);
         }
       }
       if (modes.includeImage) {
-        blocks = await repo.getFileMultimodalBlocks(conn, deps.blobsDir(), deps.repos.blobs, id, deps.log, deps.readBytes);
+        blocks = await repo.getFileMultimodalBlocks(conn, deps.blobsDir(), deps.repos.blobs, id, deps.log, deps.readBytes,
+          { sourceId: ref.sourceId, includeOcr: modes.includeOcr });
         deps.log.info('[PDF_DEBUG] multimodal_blocks for PDF: source_id=%s, blocks_count=%d', ref.sourceId, blocks?.length ?? 0);
       } else deps.log.info('[PDF_DEBUG] multimodal_blocks skipped for PDF (inject_modes.pdf does not include Image): source_id=%s', ref.sourceId);
-      const pageHint = !blocks?.length && pageCount > 0 ? `，共 ${pageCount} 页` : '';
-      content = parts.length ? parts.join('\n\n') : `[文档: ${title}${pageHint}]`;
-      if (parts.length === 0 && !blocks?.length && (!modes.includeImage || file?.processingStatus === 'completed_with_issues')) {
-        warning = `「${title}」文本提取失败，该文档内容未能送入对话`;
-      }
+      if (parts.length) content = parts.join('\n\n');
     } else {
       deps.log.info('[PDF_DEBUG] File/Textbook (non-PDF): calling extract_file_text_with_strategy');
-      content = await extractFileText(deps, ref.sourceId, title, raw);
+      const raw = repo.getRawResourceContent(conn, deps.blobsDir(), deps.repos.files, id, ref.type, deps.log);
+      content = await extractFileTextWithConn(deps, conn, id, title, raw);
       if (content) deps.log.info('[PDF_DEBUG] extract_file_text_with_strategy returned %d chars', utf8ByteLength(content));
       if (!content) {
         deps.log.warn('[PDF_DEBUG] No text available for source_id=%s, returning filename hint', ref.sourceId);
@@ -292,46 +312,89 @@ async function resolveOne(deps: RefDeps, ref: VfsResourceRef): Promise<ResolvedR
         }
       }
     }
-  } else if (ref.type === 'mindmap') {
-    deps.log.info('[PDF_DEBUG] MindMap type: extracting node text from JSON, raw_content_len=%d', utf8ByteLength(raw ?? ''));
-    if (raw !== null) {
-      const extracted = extractMindmapText(raw);
-      if (extracted) deps.log.info('[PDF_DEBUG] MindMap: extracted %d chars of node text', utf8ByteLength(extracted));
-      else if (extracted === '') deps.log.info('[PDF_DEBUG] MindMap: extract_mindmap_text returned empty, using raw');
-      else deps.log.info('[PDF_DEBUG] MindMap: extract_mindmap_text returned None, using raw');
-      content = extracted || raw;
-    }
-  } else if (ref.type === 'exam') {
-    if (deps.qbank === undefined || typeof deps.qbank.contextForRefs !== 'function') throw new Error('qbank 未发布 contextForRefs');
-    const document = deps.qbank.contextForRefs(ref.sourceId);
-    content = document === null ? raw : JSON.stringify(document);
-    blocks = await repo.getExamMultimodalBlocks(conn, deps.blobsDir(), deps.repos.blobs, ref.sourceId, document, deps.log, deps.readBytes);
-  } else {
-    deps.log.info('[PDF_DEBUG] %s type: using raw_content directly, has_content=%s', ref.type, raw !== null);
   }
-  deps.log.info('[PDF_DEBUG] final content: source_id=%s, has_content=%s, content_len=%d', ref.sourceId, content !== null, utf8ByteLength(content ?? ''));
-  return { ...result, ...(content === null ? {} : { content }),
-    ...(warning === undefined ? {} : { warning }), ...(blocks == null ? {} : { multimodalBlocks: blocks }) };
+  return current => {
+    if (id !== current.sourceId || source.resourceHash !== current.resourceHash
+      || source.type !== current.type || title !== current.name) return null;
+    const latest = deps.repos.files.getFile(conn, id);
+    if (latest === null || file.resourceId !== latest.resourceId || file.sha256 !== latest.sha256
+      || file.blobHash !== latest.blobHash || file.mimeType !== latest.mimeType
+      || file.originalPath !== latest.originalPath) return null;
+    // Only recheck derivatives this mode reads. A preview finishing in the
+    // background must not invalidate a text-only request.
+    if (imageModes) {
+      if ((imageModes.includeImage && file.compressedBlobHash !== latest.compressedBlobHash)
+        || (imageOcr !== undefined && imageOcr !== repo.getImageOcrText(conn, id, deps.log))) return null;
+    } else {
+      if ((!pdfModes || pdfModes.includeText) && file.extractedText !== latest.extractedText) return null;
+      if ((!pdfModes || pdfModes.includeImage || pdfModes.includeOcr) && file.ocrPagesJson !== latest.ocrPagesJson) return null;
+      if (pdfModes?.includeImage && file.previewJson !== latest.previewJson) return null;
+    }
+    if (pdfModes && content === null) {
+      const hasImage = blocks?.some(block => block.type === 'image');
+      const pageCount = latest.pageCount || recoveredPageCount;
+      const pageHint = !hasImage && pageCount > 0 ? `，共 ${pageCount} 页` : '';
+      content = `[文档: ${title}${pageHint}]`;
+      if (!hasImage && (!pdfModes.includeImage || latest.processingStatus === 'completed_with_issues')) {
+        warning = `「${title}」文本提取失败，该文档内容未能送入对话`;
+      }
+    }
+    return { ...(content === null ? {} : { content }), ...(warning === undefined ? {} : { warning }),
+      ...(blocks == null ? {} : { multimodalBlocks: blocks }) };
+  };
 }
 
 export async function resolveResourceRefs(deps: RefDeps, refs: VfsResourceRef__De[]): Promise<ResolvedResource[]> {
   deps.log.info('[VFS::RefHandlers] vfs_resolve_resource_refs: %d refs', refs.length);
   refs.forEach((ref, index) => deps.log.info('[OCR_DIAG] ref[%d]: source_id=%s, type=%s, name=%s, inject_modes=%s', index, ref.sourceId, ref.type, ref.name, ref.injectModes ?? null));
   if (refs.length > 50) throw new CommandError(`Too many refs to resolve: ${refs.length} (max: 50)`);
-  try { deps.conn(); } catch (error) { return fail(error); }
+  let conn: SqlExecutor;
+  try { conn = deps.conn(); } catch (error) { return fail(error); }
   const resolved: ResolvedResource[] = [];
+  const pending: { index: number; ref: VfsResourceRef; id: string; finish?: FinishMedia }[] = [];
   for (const input of refs) {
     const ref = normalizeRef(input);
+    const index = resolved.length;
+    resolved.push(missing(ref));
     try {
-      const resource = await resolveOne(deps, ref);
-      deps.log.info('[OCR_DIAG] resolved: source_id=%s, found=%s, has_content=%s, content_len=%d, has_multimodal_blocks=%s, content_preview=%s',
-        resource.sourceId, resource.found, resource.content != null, utf8ByteLength(resource.content ?? ''), resource.multimodalBlocks != null,
-        resource.content == null ? 'None' : `"${takeChars(resource.content, 200)}..."`);
-      resolved.push(resource);
-    }
-    catch (error) {
+      if (ref.type === 'retrieval') {
+        // The excerpt is the entire payload, even when the source is live.
+        const snippet = rustTrim(ref.snippet ?? '');
+        if (snippet) resolved[index] = { ...missing(ref), found: true, content: snippet,
+          ...(repo.getSourceIdType(ref.sourceId) ? {} : { warning: 'retrieval snippet fallback' }) };
+        continue;
+      }
+      const id = sourceIdForRef(deps, conn, ref);
+      if (id === null) continue;
+      const info = repo.getSourceIdType(id);
+      if (info === null || (info.type !== ref.type && !(info.table === 'files'
+        && (ref.type === 'image' || ref.type === 'file' || ref.type === 'textbook')))) continue;
+      if (info.table === 'files' || info.table === 'exam_sheets') {
+        const source = repo.getResourceRef(conn, id, deps.repos.idAlias);
+        if (source === null) continue;
+        const finish = info.table === 'files' ? await prepareFile(deps, conn, ref, source) : await prepareExam(deps, conn, id);
+        if (finish !== null) pending.push({ index, ref, id, finish });
+      } else {
+        pending.push({ index, ref, id });
+      }
+    } catch (error) {
       deps.log.warn('[VFS::RefHandlers] Failed to resolve ref %s: %s', ref.sourceId, String(error));
-      resolved.push(missing(ref));
+    }
+  }
+
+  // No awaits from here to return. Read text (including all essay rounds),
+  // titles and paths only now, after the last potentially slow media read.
+  for (const { index, ref, id, finish } of pending) {
+    try {
+      if (ref.sourceId !== id && sourceIdForRef(deps, conn, ref) !== id) continue;
+      const source = repo.getResourceRef(conn, id, deps.repos.idAlias);
+      if (source === null) continue;
+      const value = finish ? finish(source) : readText(deps, conn, ref, id);
+      if (value === null) continue;
+      resolved[index] = { ...missing(ref), found: true, name: source.name,
+        path: repo.getResourcePath(conn, source.sourceId, ref.type), ...value };
+    } catch (error) {
+      deps.log.warn('[VFS::RefHandlers] Failed to finish ref %s: %s', id, String(error));
     }
   }
   deps.log.info('[VFS::RefHandlers] Resolved %d refs, %d found', resolved.length, resolved.filter(r => r.found).length);

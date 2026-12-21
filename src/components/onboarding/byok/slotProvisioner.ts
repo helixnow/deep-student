@@ -54,7 +54,10 @@ async function withConfigGuard<T>(operation: () => Promise<T>, resuming = false)
     return await operation();
   } catch (error) {
     if (resuming && error && typeof error === 'object' && 'error_type' in error && error.error_type === 'Conflict') {
-      throw new ByokProviderChangedError();
+      const details = 'details' in error ? error.details : null;
+      if (!details || typeof details !== 'object' || !('code' in details) || details.code !== 'byok_catalog_changed') {
+        throw new ByokProviderChangedError();
+      }
     }
     throw new Error('BYOK configuration operation failed');
   }
@@ -390,47 +393,36 @@ function resolveOrCreateVendor(
   };
 }
 
-function dispatchConfigRefreshEvents(
-  vendors: VendorConfig[],
-  modelProfiles: ModelProfile[],
-): void {
-  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
-    return;
+async function readAssignments(): Promise<ModelAssignments> {
+  const current = await withConfigGuard(() => invoke<ModelAssignments | null>('get_model_assignments'));
+  if (current !== null && (typeof current !== 'object' || Array.isArray(current))) {
+    throw new Error('Invalid BYOK assignments');
   }
-  try {
-    dispatchTypedEvent('api_configurations_changed', { vendors, modelProfiles });
-    dispatchTypedEvent('model_assignments_changed');
-  } catch {
-    // Ignore in non-DOM test environments
-  }
+  return { ...DEFAULT_MODEL_ASSIGNMENTS, ...current };
 }
 
 export async function provisionByokSlots(
   probeResult: ByokEndpointProbeResult,
   sanitizedApiKey: string,
   progress?: {
+    signal?: AbortSignal;
     resumeVendorId?: string;
     onSaved: (vendorId: string, stage: 'vendor' | 'profiles') => void;
   },
 ): Promise<SlotProvisionResult> {
   if (probeResult.chatModels.length === 0) throw new Error('No chat models available');
-  const [existingVendorsRaw, existingProfilesRaw, existingAssignmentsRaw] = await Promise.all([
+  // Validate every source before the first durable write. A dismissed form must
+  // not start a new save when these reads finally resolve.
+  const [existingVendorsRaw, existingProfilesRaw, initialAssignments] = await Promise.all([
     withConfigGuard(() => invoke<VendorConfig[]>('get_vendor_configs')),
     withConfigGuard(() => invoke<ModelProfile[]>('get_model_profiles')),
-    withConfigGuard(() => invoke<ModelAssignments | null>('get_model_assignments')),
+    readAssignments(),
   ]);
-
+  if (progress?.signal?.aborted) throw new Error('Setup cancelled');
   if (!Array.isArray(existingVendorsRaw) || !Array.isArray(existingProfilesRaw)) {
     throw new Error('Invalid BYOK configuration response');
   }
   const existingVendors = existingVendorsRaw.map((vendor) => normalizeConfigFromWire({ ...vendor }));
-  const existingProfiles = Array.isArray(existingProfilesRaw) ? existingProfilesRaw : [];
-  const currentAssignments: ModelAssignments = {
-    ...DEFAULT_MODEL_ASSIGNMENTS,
-    ...(existingAssignmentsRaw && typeof existingAssignmentsRaw === 'object'
-      ? (existingAssignmentsRaw as Partial<ModelAssignments>)
-      : {}),
-  };
 
   // A retry in the same form continues after the last durable write. The host
   // masks credentials, so matching by API key would create a second account.
@@ -452,9 +444,16 @@ export async function provisionByokSlots(
       );
   if (!saved) {
     await withConfigGuard(() =>
-      invoke('save_vendor_configs', { configs: nextVendors.map(serializeConfigForWire) }),
+      invoke('save_vendor_configs', {
+        configs: nextVendors.map(serializeConfigForWire),
+        base: existingVendors.map(serializeConfigForWire),
+      }),
     );
     progress?.onSaved(vendor.id, 'vendor');
+    // The draft includes the plaintext key. All listeners read the masked
+    // committed catalog, including after a partial setup or cancellation.
+    dispatchTypedEvent('api_configurations_changed');
+    if (progress?.signal?.aborted) throw new Error('Setup cancelled');
   }
 
   // Select winning models for the 8 Core Functional Slots
@@ -496,6 +495,10 @@ export async function provisionByokSlots(
     null;
 
   // Materialize distinct ModelProfiles for winning models (never polluting with 200 unused rows)
+  const existingProfiles = saved
+    ? existingProfilesRaw
+    : await withConfigGuard(() => invoke<ModelProfile[]>('get_model_profiles'));
+  if (!Array.isArray(existingProfiles)) throw new Error('Invalid BYOK model list');
   const nextProfiles = [...existingProfiles];
   const provisionedByModelKey = new Map<string, ModelProfile>();
 
@@ -511,7 +514,7 @@ export async function provisionByokSlots(
     const existingIdx = nextProfiles.findIndex(
       (item) =>
         item.vendorId === vendor.id && item.model.trim().toLowerCase() === normalizedId &&
-        item.enabled !== false && item.status !== 'disabled',
+        item.enabled !== false && item.status?.toLowerCase() !== 'disabled',
     );
     const existingProfile = existingIdx >= 0 ? nextProfiles[existingIdx] : undefined;
     const built = existingProfile ?? buildModelProfileForDescriptor(vendor, descriptor, roleHint);
@@ -534,11 +537,15 @@ export async function provisionByokSlots(
   const embeddingProfile = ensureWinnerProfile(embeddingWinner, 'embedding');
   const rerankProfile = ensureWinnerProfile(rerankWinner, 'reranker');
 
-  const condition = saved
-    ? { resumeVendor: { id: saved.id, baseUrl: saved.baseUrl, apiKey: sanitizedApiKey } }
-    : {};
-  await withConfigGuard(() => invoke('save_model_profiles', { profiles: nextProfiles, ...condition }), Boolean(saved));
+  // Another window may replace this account even during the first setup.
+  const resumeVendor = { id: vendor.id, baseUrl: vendor.baseUrl, apiKey: sanitizedApiKey };
+  if (progress?.signal?.aborted) throw new Error('Setup cancelled');
+  await withConfigGuard(() => invoke('save_model_profiles', {
+    profiles: nextProfiles, base: existingProfiles, resumeVendor,
+  }), true);
   progress?.onSaved(vendor.id, 'profiles');
+  dispatchTypedEvent('api_configurations_changed');
+  if (progress?.signal?.aborted) throw new Error('Setup cancelled');
 
   // Register OCR engine when a vision/OCR model was provisioned
   if (ocrProfile) {
@@ -556,6 +563,9 @@ export async function provisionByokSlots(
   const isEmptySlot = (val: string | null | undefined): boolean =>
     !val || val.trim() === '' || val === '__system_ocr__';
 
+  // Preserve choices made during setup, including the display mode.
+  if (progress?.signal?.aborted) throw new Error('Setup cancelled');
+  const currentAssignments = await readAssignments();
   const nextAssignments: ModelAssignments = { ...currentAssignments };
 
   // Slot 1: Primary Chat -> model2_config_id (+ review_analysis_model_config_id if empty)
@@ -708,12 +718,14 @@ export async function provisionByokSlots(
   // Quick setup fills holes; explicit user assignments always win, including
   // an existing embedding model whose vector space differs from the new one.
   type ModelAssignmentKey = Exclude<keyof ModelAssignments, 'translation_display_mode'>;
+  const keepChoice = (key: keyof ModelAssignments) =>
+    !isEmptySlot(currentAssignments[key]) || currentAssignments[key] !== initialAssignments[key];
   for (const key of Object.keys(currentAssignments).filter((key) => key !== 'translation_display_mode') as ModelAssignmentKey[]) {
-    if (!isEmptySlot(currentAssignments[key])) nextAssignments[key] = currentAssignments[key];
+    if (keepChoice(key)) nextAssignments[key] = currentAssignments[key];
   }
   for (const slot of slots) {
     const existingId = currentAssignments[slot.primaryAssignmentKey];
-    if (!isEmptySlot(existingId)) {
+    if (keepChoice(slot.primaryAssignmentKey)) {
       const profile = existingProfiles.find((item) => item.id === existingId);
       slot.configId = existingId;
       slot.modelId = profile?.model ?? null;
@@ -721,14 +733,14 @@ export async function provisionByokSlots(
       slot.preservedExisting = true;
     }
   }
-  await withConfigGuard(() =>
-    invoke('save_model_assignments', { assignments: nextAssignments, ...condition }), Boolean(saved),
-  );
+  if (progress?.signal?.aborted) throw new Error('Setup cancelled');
+  await withConfigGuard(() => invoke('save_model_assignments', {
+    assignments: nextAssignments, base: currentAssignments, resumeVendor,
+  }), true);
+  dispatchTypedEvent('model_assignments_changed');
 
   const assignedSlotCount = slots.filter((slot) => Boolean(slot.configId)).length;
   const distinctProfiles = Array.from(new Set(provisionedByModelKey.values()));
-
-  dispatchConfigRefreshEvents(nextVendors, nextProfiles);
 
   return {
     vendor,

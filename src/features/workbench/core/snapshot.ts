@@ -288,7 +288,7 @@ export function unregisterSnapshotMirrorHook(hook: SnapshotMirrorHook): void {
 }
 
 /** 只提取 WorkbenchWindow 白名单壳字段（lifecycle / payload 天然不在其中） */
-function pickShellFields(win: WorkbenchWindow): WorkbenchWindow {
+function pickShellFields(win: WorkbenchWindow, minimizing: boolean): WorkbenchWindow {
   return {
     id: win.id,
     typeId: win.typeId,
@@ -297,7 +297,7 @@ function pickShellFields(win: WorkbenchWindow): WorkbenchWindow {
     frame: { ...win.frame },
     restoreFrame: win.restoreFrame ? { ...win.restoreFrame } : null,
     displayMode: win.displayMode,
-    minimized: win.minimized,
+    minimized: win.minimized || minimizing,
     zIndex: win.zIndex,
     createdAt: win.createdAt,
     lastFocusedAt: win.lastFocusedAt,
@@ -307,9 +307,12 @@ function pickShellFields(win: WorkbenchWindow): WorkbenchWindow {
 /** 从当前 store 状态构建快照（纯采集，不写盘） */
 export function buildSnapshot(): WorkbenchSnapshotV1 {
   const state = useWindowStore.getState();
+  // 退出或切空间可能早于 animationend。保存已获准的结果，不保存动画标记本身。
+  const phases = state.transientPhases ?? {};
   const windows = Object.values(state.windows)
+    .filter((win) => phases[win.id] !== 'closing')
     .sort((a, b) => a.zIndex - b.zIndex)
-    .map(pickShellFields);
+    .map((win) => pickShellFields(win, phases[win.id] === 'minimizing'));
   return {
     version: 1,
     windows,

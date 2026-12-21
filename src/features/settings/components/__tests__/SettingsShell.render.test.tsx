@@ -1,7 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { UiKernel } from '@/ui-kernel/kernel';
+import { UiKernel, defineUiPlugin } from '@/ui-kernel/kernel';
 import { UiKernelProvider } from '@/ui-kernel/react';
 import settingsPlugin from '@/ui-plugins/official/settings';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
@@ -11,6 +11,11 @@ import {
   useSetMobileHeaderActiveView,
 } from '@/components/layout';
 import { Settings } from '../Settings';
+import { SettingsShellSidebar } from '../SettingsShellSidebar';
+import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { consumePendingSettingsRoute, setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
+import { triggerOpenSettingsModels } from '@/features/chat/readiness/readinessGate';
+import { settingsCommands } from '@/command-palette/modules/settings.commands';
 
 /**
  * Settings 外壳渲染冒烟：桌面工作区与移动端两级导航各渲染一次，并进入分区内容态。
@@ -125,13 +130,14 @@ function ActiveSettingsView({ props }: { props: Partial<React.ComponentProps<typ
   return <Settings onBack={() => {}} isActive {...props} />;
 }
 
-async function renderSettings(props: Partial<React.ComponentProps<typeof Settings>> = {}) {
+async function renderSettings(props: Partial<React.ComponentProps<typeof Settings>> = {}, withSidebar = false) {
   const kernel = new UiKernel();
   await kernel.install(settingsPlugin, { origin: 'builtin' });
   const view = render(
     <UiKernelProvider kernel={kernel}>
       <MobileLayoutProvider>
         <MobileHeaderProvider>
+          {withSidebar && <SettingsShellSidebar isSmallScreen={false} globalLeftPanelCollapsed={false} />}
           <ActiveSettingsView props={props} />
         </MobileHeaderProvider>
       </MobileLayoutProvider>
@@ -249,4 +255,189 @@ describe('Settings shell renders', () => {
     view.unmount();
     await kernel.dispose();
   });
+});
+
+describe('settings entry points with real section registration', () => {
+  afterEach(() => {
+    state.mobile = false;
+    state.small = false;
+    consumePendingSettingsRoute();
+    useSettingsShellStore.setState(useSettingsShellStore.getInitialState(), true);
+  });
+
+  it('resolves pending chat settings and command-palette actions before and after mount', async () => {
+    state.mobile = true;
+    state.small = true;
+    useSettingsShellStore.setState({ activeTab: 'general' });
+    triggerOpenSettingsModels();
+    const { view, kernel } = await renderSettings();
+    try {
+      await waitFor(() => expect(view.container.querySelector('[data-settings-panel-tab="models"]')).not.toBeNull());
+      expect(consumePendingSettingsRoute()).toBeNull();
+      const navigate = vi.fn();
+      const runCommand = (id: string) => {
+        const command = settingsCommands.find((item) => item.id === id)!;
+        type Dependencies = Parameters<typeof command.execute>[0];
+        const dependencies: Partial<Dependencies> = { navigate };
+        return command.execute(dependencies as Dependencies);
+      };
+      act(() => { runCommand('settings.api-config'); });
+      expect(navigate).toHaveBeenCalledWith('settings');
+      await waitFor(() => expect(view.container.querySelector('[data-settings-panel-tab="apis"]')).not.toBeNull());
+      act(() => { runCommand('settings.restore'); });
+      expect(useSettingsShellStore.getState().dataGovernanceTabTarget?.tab).toBe('backup');
+      expect(consumePendingSettingsRoute()).toBeNull();
+      act(() => triggerOpenSettingsModels());
+      await waitFor(() => expect(view.container.querySelector('[data-settings-panel-tab="models"]')).not.toBeNull());
+      expect(useSettingsShellStore.getState().dataGovernanceTabTarget).toBeNull();
+    } finally {
+      view.unmount();
+      await kernel.dispose();
+    }
+  });
+
+  it.each(['zh-CN', 'en-US'] as const)('lands on the actual heading in %s after a lazy section swap', async (lang) => {
+    state.lang = lang;
+    useSettingsShellStore.setState({ activeTab: 'general' });
+    const { view, kernel } = await renderSettings({ embeddedInWorkbench: true }, true);
+    try {
+      const input = view.getByRole('combobox', { name: /搜索设置|Search settings/ });
+      await waitFor(() => expect(view.container.querySelector('[data-settings-panel-tab="general"]')).not.toBeNull());
+      for (const [query, tab, title] of [
+        ['theme', 'appearance', lang === 'zh-CN' ? '外观 / 主题' : 'Appearance / Theme'],
+        ['font', 'appearance', lang === 'zh-CN' ? '全局字体' : 'Global Font'],
+        ['chat model', 'models', lang === 'zh-CN' ? '对话模型（解答 + 对话）' : 'Second Model (Answer + Chat)'],
+        ['翻译模型', 'models', lang === 'zh-CN' ? '翻译专用模型（文本翻译）' : 'Translation Specialized Model (text translation)'],
+        ['reranker', 'models', lang === 'zh-CN' ? '检索精选模型（提升查找准确度，可选）' : 'Search Precision Model (Optional)'],
+        ['压缩模型', 'models', lang === 'zh-CN' ? '上下文压缩模型' : 'Context Compaction Model'],
+        ['memory decision', 'models', lang === 'zh-CN' ? '记忆决策模型' : 'Memory Decision Model'],
+        ['vl reranker', 'models', lang === 'zh-CN' ? '图文检索精选模型（可选）' : 'Visual Search Precision Model (Optional)'],
+        ['AI批改', 'models', lang === 'zh-CN' ? '题库AI批改模型（评判 + 解析）' : 'Question Bank AI Grading Model (grading + analysis)'],
+        ['AI出题', 'models', lang === 'zh-CN' ? '题库AI出题模型（生成题目）' : 'Question Bank AI Generation Model (question authoring)'],
+        ['translation display', 'models', lang === 'zh-CN' ? '聊天翻译显示模式' : 'Chat translation display mode'],
+      ]) {
+        input.focus();
+        fireEvent.change(input, { target: { value: query } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+        await waitFor(() => {
+          const landed = view.container.querySelector(`[data-settings-panel-tab="${tab}"] .settings-search-hit h3`);
+          expect(landed?.textContent).toBe(title);
+          expect(landed).toHaveFocus();
+        }, { timeout: 1600 });
+      }
+    } finally {
+      view.unmount();
+      await kernel.dispose();
+    }
+  });
+
+  it('does not surface hidden dictation shortcuts in mobile search', async () => {
+    state.mobile = true;
+    state.small = true;
+    const { view, kernel } = await renderSettings();
+    try {
+      const input = await view.findByRole('searchbox');
+      fireEvent.change(input, { target: { value: 'hotkey' } });
+      expect(view.queryByText('听写快捷键')).toBeNull();
+      expect(view.getByText('未找到匹配的设置')).toBeInTheDocument();
+    } finally {
+      view.unmount();
+      await kernel.dispose();
+    }
+  });
+
+  it('keeps a hidden manager out of mobile legacy routes even when its slot is registered', async () => {
+    state.mobile = true;
+    state.small = true;
+    const { view, kernel } = await renderSettings();
+    const renderHidden = vi.fn(() => <span>hidden manager</span>);
+    try {
+      await act(async () => kernel.install(defineUiPlugin({
+        meta: { id: 'test.hidden.manager' },
+        apply: (ctx) => ctx.ui.settings.register({
+          id: 'plugin-manager', group: 'integrations', titleKey: 'settings:tabs.plugins',
+          visible: () => false, component: renderHidden,
+        }),
+      })));
+      act(() => dispatchAppEvent(APP_EVENTS.SETTINGS_NAVIGATE_TAB, { tab: 'plugins' }));
+      await waitFor(() => expect(view.container.querySelector('#settings-main-content')).not.toBeNull());
+      expect(renderHidden).not.toHaveBeenCalled();
+      expect(useSettingsShellStore.getState().activeTab).toBe('plugins');
+    } finally {
+      view.unmount();
+      await kernel.dispose();
+    }
+  });
+
+  it('preserves a pending tool-permissions target when the matching mounted event only repeats the tab', async () => {
+    useSettingsShellStore.setState({ activeTab: 'general' });
+    const { view, kernel } = await renderSettings();
+    try {
+      await waitFor(() => expect(view.container.querySelector('#settings-main-content')).not.toBeNull());
+      setPendingSettingsRoute({ tab: 'mcp', section: 'tool-permissions' });
+      act(() => dispatchAppEvent(APP_EVENTS.SETTINGS_NAVIGATE_TAB, { tab: 'mcp' }));
+      expect(useSettingsShellStore.getState().pendingSectionTarget?.section).toBe('tool-permissions');
+      expect(consumePendingSettingsRoute()).toBeNull();
+    } finally {
+      view.unmount();
+      await kernel.dispose();
+    }
+  });
+
+  it('keeps a late extension route usable through load, unload and denied access', async () => {
+    useSettingsShellStore.getState().setActiveTab('late-section');
+    const { view, kernel } = await renderSettings({ embeddedInWorkbench: true }, true);
+    const contribute = (allowed: boolean) => kernel.install(defineUiPlugin({
+      meta: { id: 'test.late' },
+      apply: (ctx) => ctx.ui.settings.register({
+        id: 'late-section', group: 'extra', titleKey: '晚到分区',
+        component: () => <div>已加载选项</div>,
+        contentVisible: () => allowed,
+      }),
+    }));
+    try {
+      const unavailable = '此功能当前不可用';
+      expect(await view.findByText(unavailable)).toBeInTheDocument();
+      await act(async () => { await contribute(true); });
+      expect(await view.findByText('已加载选项')).toBeInTheDocument();
+      await act(async () => { await kernel.unload('test.late'); });
+      expect(view.getByText(unavailable)).toBeInTheDocument();
+      await act(async () => { await contribute(false); });
+      expect(view.queryByText('已加载选项')).toBeNull();
+      expect(view.getByText(unavailable)).toHaveAttribute('role', 'status');
+      expect(useSettingsShellStore.getState().activeTab).toBe('late-section');
+    } finally {
+      view.unmount();
+      await kernel.dispose();
+    }
+  });
+});
+
+it('keeps section scroll positions independent and lets an explicit section search reset the current panel', async () => {
+  state.mobile = false;
+  state.small = false;
+  useSettingsShellStore.setState({ activeTab: 'general' });
+  const { view, kernel } = await renderSettings({ embeddedInWorkbench: true }, true);
+  try {
+    const panel = (tab: string) => view.container.querySelector(`[data-settings-panel-tab="${tab}"]`);
+    await waitFor(() => expect(panel('general')).not.toBeNull());
+    const viewport = view.container.querySelector('.settings-scroll-viewport') as HTMLElement;
+    viewport.scrollTop = 1009;
+    act(() => useSettingsShellStore.getState().setActiveTab('appearance'));
+    await waitFor(() => expect(panel('appearance')).not.toBeNull());
+    expect(viewport.scrollTop).toBe(0);
+    viewport.scrollTop = 301;
+    act(() => useSettingsShellStore.getState().setActiveTab('general'));
+    await waitFor(() => expect(panel('general')).not.toBeNull());
+    expect(viewport.scrollTop).toBe(1009);
+    const input = view.getByRole('combobox', { name: /搜索设置/ });
+    input.focus();
+    fireEvent.change(input, { target: { value: '常规' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(viewport.scrollTop).toBe(0);
+    expect(panel('general')).toHaveFocus();
+  } finally {
+    view.unmount();
+    await kernel.dispose();
+  }
 });

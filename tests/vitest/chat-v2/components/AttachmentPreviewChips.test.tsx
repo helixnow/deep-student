@@ -53,6 +53,16 @@ describe('AttachmentPreviewChips 重试入口', () => {
     usePdfProcessingStore.getState().clear();
   });
 
+  it('identifies matching names and sizes without changing the uploaded filename', () => {
+    const remove = vi.fn();
+    const files = ['one', 'two'].map(id => buildImageAttachment({ id, sourceId: 'att_' + id }));
+    render(<AttachmentPreviewChips attachments={files} onRemove={remove} />);
+    expect(screen.getByRole('listitem', { name: '#1 · photo.jpg' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /移除.*#2 · photo.jpg/ }));
+    expect(remove).toHaveBeenCalledExactlyOnceWith('two');
+    expect(files.map(file => file.name)).toEqual(['photo.jpg', 'photo.jpg']);
+  });
+
   it('partial（OCR 未就绪）时露出重试入口并回调 onRetry', () => {
     const onRetry = vi.fn();
     const attachment = buildImageAttachment({

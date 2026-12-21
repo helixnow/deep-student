@@ -52,11 +52,10 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { IconSwap } from '@/components/ui/IconSwap';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { useWindowStore } from '@/features/workbench/core/windowStore';
-import { POMODORO_RECORD_SAVED_EVENT, usePomodoroStore } from '../stores/usePomodoroStore';
-import { getPomodoroTodayStats, type PomodoroTodayStats } from '../api';
+import { usePomodoroStore } from '../stores/usePomodoroStore';
+import { usePomodoroTodayStats } from './usePomodoroStats';
 import { noiseEngine, NOISE_TYPES, type NoiseType } from '../noiseEngine';
 import { formatFocusDisplay, formatFocusTooltip, formatPomodoroPhase, MIN_FOCUS_SECONDS_FOR_CREDIT } from '../utils/focusDuration';
-import { useLocalDateKey } from '../utils/localDate';
 import { PomodoroStatsContent } from './PomodoroStatsPopover';
 import { RollingTime } from './RollingTime';
 import '../styles/pomodoro-panel.css';
@@ -488,21 +487,25 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     completeCurrentSession,
     finishWorkEarly,
     skipPhase,
-    syncCalendarDay,
     updateSettings,
     setImmersive,
   } = usePomodoroStore();
 
-  const [todayStats, setTodayStats] = useState<PomodoroTodayStats | null>(null);
-  const todayKey = useLocalDateKey();
-  const prevTodayKeyRef = useRef(todayKey);
-  const [recordSavedTick, setRecordSavedTick] = useState(0);
+  const todayStats = usePomodoroTodayStats();
 
   // 内联展开区（设置/统计）：inlinePanel 为目标态，renderedPanel 让内容在
   // 0fr 收起过渡（200ms）期间保持挂载，过渡结束后再卸载
   type InlinePanelKind = 'settings' | 'stats';
   const [inlinePanel, setInlinePanel] = useState<InlinePanelKind | null>(null);
   const [renderedPanel, setRenderedPanel] = useState<InlinePanelKind | null>(null);
+  const panelRootRef = useRef<HTMLDivElement>(null);
+  const statsTrigger = useRef<HTMLButtonElement>(null);
+  const settingsTrigger = useRef<HTMLButtonElement>(null);
+  const closeInlinePanel = useCallback(() => {
+    const trigger = inlinePanel === 'stats' ? statsTrigger.current : settingsTrigger.current;
+    (trigger ?? panelRootRef.current)?.focus({ preventScroll: true });
+    setInlinePanel(null);
+  }, [inlinePanel]);
 
   const toggleInlinePanel = useCallback((kind: InlinePanelKind) => {
     setInlinePanel((cur) => {
@@ -526,7 +529,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             type: 'keydown',
             listener: (event: Event) => {
               const e = event as KeyboardEvent;
-              if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+              if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
               const root = panelRootRef.current;
               if (!root || !root.isConnected || root.getClientRects().length === 0) return;
               if (typeof window.getComputedStyle === 'function') {
@@ -538,19 +541,19 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
               const target = e.target instanceof Element ? e.target : null;
               if (
                 target?.closest(
-                  '[role="menu"], [role="listbox"], [role="dialog"]:not([data-wb-window]), [role="alertdialog"]',
+                  'dialog, [role="menu"], [role="listbox"], [role="dialog"]:not([data-wb-window]), [role="alertdialog"]',
                 )
               ) {
                 return;
               }
               e.preventDefault();
               e.stopPropagation();
-              setInlinePanel(null);
+              closeInlinePanel();
             },
           },
         ]
       : [],
-    [inlinePanel],
+    [inlinePanel, closeInlinePanel],
   );
 
   // 移动端布局：小屏或触屏主输入设备时重排（大号时间 + 单主 CTA + 「⋯」次要操作）
@@ -560,32 +563,6 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
   const keyboardShown = useIsKeyboardShown();
   // 「⋯」仅展开辅助工具和统计，不影响当前阶段的控制按钮
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
-
-  useEffect(() => {
-    const onRecordSaved = () => setRecordSavedTick((n) => n + 1);
-    window.addEventListener(POMODORO_RECORD_SAVED_EVENT, onRecordSaved);
-    return () => window.removeEventListener(POMODORO_RECORD_SAVED_EVENT, onRecordSaved);
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    const dayRolledOver = prevTodayKeyRef.current !== todayKey;
-    prevTodayKeyRef.current = todayKey;
-    syncCalendarDay();
-    if (dayRolledOver) {
-      // 跨午夜立即清掉昨天的今日统计，避免新的一天短暂残留昨日累计
-      setTodayStats(null);
-    }
-    getPomodoroTodayStats()
-      .then((next) => {
-        if (!cancelled) setTodayStats(next);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-    // mode 变化（含中断停止）、跨本地午夜、以及记录落库完成均刷新今日统计
-  }, [completedPomodorosToday, mode, todayKey, recordSavedTick, syncCalendarDay]);
 
   const toggleNoise = useCallback(() => {
     setNoiseEnabled(!noiseEnabled);
@@ -605,8 +582,6 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
   });
 
   const formatMinutes = (s: number) => formatFocusDisplay(s, t, 'pomodoro.stats');
-
-  const panelRootRef = useRef<HTMLDivElement>(null);
 
   /** 按钮因阶段切换卸载后若焦点掉回 body，收回到面板根节点以保持 Space/B/M 连贯可用 */
   const keepPanelFocusAlive = useCallback(() => {
@@ -738,11 +713,11 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
   const handlePanelKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (isImmersive) return;
-      if (e.defaultPrevented || e.nativeEvent.isComposing || e.repeat) return;
+      if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target;
       if (target instanceof HTMLElement) {
-        if (target.isContentEditable) return;
+        if (target.isContentEditable || target.closest('[data-pomodoro-details]')) return;
         const tag = target.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
         // 焦点在按钮或 ARIA 控件上时空格归原生控件交互，避免重复触发
@@ -850,6 +825,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
   // 宿主页提供 inline 子屏回调时直开子屏，否则切换面板内内联展开区（禁浮层承载主内容）
   const renderStatsControl = (btnClass: string, iconSize: number) => (
     <DsButton
+      ref={statsTrigger}
       variant="ghost"
       size="icon"
       iconOnly
@@ -865,6 +841,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
 
   const renderSettingsControl = (btnClass: string, iconSize: number) => (
     <DsButton
+      ref={settingsTrigger}
       variant="ghost"
       size="icon"
       iconOnly
@@ -898,13 +875,16 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
         {renderedPanel && (
           <div
             role="region"
+            data-pomodoro-details={renderedPanel}
+            {...(!inlinePanel ? { inert: '', 'aria-hidden': true } : {})}
             aria-label={inlinePanelTitle}
             className="border-b border-[color:var(--shell-workspace-border)] px-4 pb-3 pt-2.5 sm:px-6"
             onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.stopPropagation();
-                setInlinePanel(null);
-              }
+              if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if ((e.target as Element).closest('dialog, [role="menu"], [role="listbox"], [role="alertdialog"], [role="dialog"]:not([data-wb-window])')) return;
+              e.preventDefault();
+              e.stopPropagation();
+              closeInlinePanel();
             }}
           >
             <div className="mb-2 flex items-center gap-2">
@@ -919,7 +899,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                   variant="ghost"
                   size="icon"
                   iconOnly
-                  onClick={() => setInlinePanel(null)}
+                  onClick={closeInlinePanel}
                   title={t('close', { ns: 'common' })}
                   aria-label={t('close', { ns: 'common' })}
                   // 视觉保持 24px；coarse 触屏用伪元素 -inset-2.5 扩成 44px 触控目标（24 + 2×10）
@@ -1448,6 +1428,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                 variant="utility"
                 size="sm"
                 onClick={handleFinish}
+                disabled={isShortFocusPreview && confirmingStop}
                 title={finishHint}
                 aria-label={finishLabel}
                 className="h-7 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 !border-[color:hsl(var(--success))]/35 !bg-[color:hsl(var(--success))]/10 !px-2.5 text-xs !text-[color:hsl(var(--success))] transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-[color:hsl(var(--success))]/15 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
@@ -1681,9 +1662,9 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
       )}
     >
       {/* 主控固定在安全区上方；横屏空间不足时只滚动展开的工具、统计和阶段操作。 */}
-      {isMobile ? (
-        <div className="min-h-0 overflow-y-auto overscroll-contain">{panelDetails}</div>
-      ) : panelDetails}
+      <div className={isMobile ? 'min-h-0 overflow-y-auto overscroll-contain' : 'contents'}>
+        {panelDetails}
+      </div>
       {isMobile && (
         <div className="pomodoro-panel-bar flex min-w-0 flex-shrink-0 items-center gap-1.5 px-3 py-1.5 sm:px-6">
           <div className="flex min-w-0 flex-1 flex-col items-start">

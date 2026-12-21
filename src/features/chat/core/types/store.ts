@@ -6,7 +6,8 @@
  */
 
 import type { Block, BlockStatus, BlockType } from './block';
-import type { AttachmentMeta, Message, MessageMeta, Variant, VariantStatus, SharedContext, SourceInfo } from './message';
+import type { AttachmentMeta, Message, MessageMeta, Variant, VariantStatus } from './message';
+import type { MessageSources, SharedContext as WireSharedContext } from '../../../../../contracts/ipc/generated/L04-chat-session';
 import type { BackendVariantEvent } from '../store/variantActions';
 import type {
   ChatParams,
@@ -112,12 +113,7 @@ export interface BackendVariantForRestore {
 /**
  * 后端共享上下文结构（用于恢复）
  */
-export interface BackendSharedContextForRestore {
-  ragSources?: SourceInfo[];
-  memorySources?: SourceInfo[];
-  webSearchSources?: SourceInfo[];
-  multimodalSources?: SourceInfo[];
-}
+export type BackendSharedContextForRestore = WireSharedContext;
 
 /**
  * 后端消息结构（简化版）
@@ -148,14 +144,14 @@ export interface BackendMessageForRestore {
     inboundOrigin?: unknown;
     terminalError?: string;
     stoppedByUser?: boolean;
-    // 注意：sources/toolResults/ankiCards 等数据现在统一存储在 blocks 表中，
-    // 通过 msg.blockIds 引用，无需从 _meta 恢复
+    /** 旧版多模型消息可能只在元数据中保留共享来源。 */
+    sources?: MessageSources | null;
   };
   attachments?: AttachmentMeta[];
   // 🔧 变体字段
   activeVariantId?: string;
   variants?: BackendVariantForRestore[];
-  sharedContext?: BackendSharedContextForRestore;
+  sharedContext?: BackendSharedContextForRestore | null;
 }
 
 /**
@@ -481,6 +477,7 @@ export interface ChatStore {
 
   /** 当前正在流式的消息 ID */
   currentStreamingMessageId: string | null;
+  continuation?: import('../store/continuation').Continuation;
 
   /** 当前活跃的块 ID 集合 */
   activeBlockIds: Set<string>;
@@ -684,6 +681,10 @@ export interface ChatStore {
 
   /** 自动出队下一项（满足 canDequeue 时执行） */
   maybeDequeue(): Promise<void>;
+
+  /** A cancelled close reuses the store but must not revive a pending send. */
+  setSessionClosing(closing: boolean): void;
+  getSendSignal(): AbortSignal;
 
   /**
    * 🔧 P0 定时器竞态修复（内部清理接口）：
@@ -1091,7 +1092,7 @@ export interface ChatStore {
    * @param callback 中断回调
    */
   setAbortCallback(
-    callback: (() => Promise<void>) | null
+    callback: (() => Promise<void | false>) | null
   ): void;
 
   /**
@@ -1200,6 +1201,9 @@ export interface ChatStore {
   /** 切换激活的变体 (乐观更新 + 150ms 防抖) */
   switchVariant(messageId: string, variantId: string): Promise<void>;
 
+  /** 重新加载会话前发出尚在防抖的选择。 */
+  flushPendingVariantSelections(): Promise<void> | undefined;
+
   /** 删除变体 */
   deleteVariant(messageId: string, variantId: string): Promise<void>;
 
@@ -1221,6 +1225,12 @@ export interface ChatStore {
 
   /** 处理变体结束事件 */
   handleVariantEnd(event: BackendVariantEvent): void;
+
+  /** 宿主确认的变体删除，其他窗口只会收到广播。 */
+  handleVariantDeleted(messageId: string, variantId: string, newActiveId?: string): void;
+
+  /** 重试后按宿主读回的选择与各路保存状态校正本批结果。 */
+  handleVariantRetryResult(saved: BackendMessageForRestore, blocks: BackendBlockForRestore[], peerSnapshot?: Message): void;
 
   /** 将 block 添加到变体 */
   addBlockToVariant(

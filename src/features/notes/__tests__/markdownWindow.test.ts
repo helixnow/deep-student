@@ -48,6 +48,19 @@ const FIXTURES: Array<[string, string]> = [
 ];
 
 describe('markdownWindow N02 无修改 round-trip 不变量', () => {
+  it.each(['````', '~~~~'])('keeps an outer %s example intact across shorter literal fences', fence => {
+    const source = makeLines({
+      596: fence + 'markdown', 597: fence.slice(1) + 'js', 598: 'const n = 1;',
+      599: fence.slice(1), 600: 'still literal', 601: fence + 'not a closer', 602: fence,
+    }).join('\n');
+    const window = createMarkdownWindow(source, WINDOW);
+    expect(window.loadedLineCount).toBe(603);
+    expect(window.loadedMarkdown.endsWith(fence)).toBe(true);
+    const edit = window.loadedMarkdown.replace('const n = 1;', 'const n = 2;');
+    expect(composeWindowedSave(edit, source, window.loadedLineCount, window.hasMore))
+      .toBe(source.replace('const n = 1;', 'const n = 2;'));
+  });
+
   for (const [name, text] of FIXTURES) {
     it(`compose 保持原文：${name}`, () => {
       const w = createMarkdownWindow(text, WINDOW);

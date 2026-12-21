@@ -440,12 +440,18 @@ export function buildFallbackSettlement(
   request: SettleSprintSessionRequest,
 ): SprintSessionSettlement {
   const uniqueByItem = new Map<string, SettleSprintSessionRequest['completedItems'][number]>();
+  const againItems = new Set<string>();
+  const aiHelpItems = new Set(request.aiHelpItemIds);
   let againCount = 0;
   for (const item of request.completedItems) {
-    if (item.rating === 1) againCount += 1;
+    if (item.rating === 1) {
+      againCount += 1;
+      againItems.add(item.sprintItemId);
+    }
     uniqueByItem.set(item.sprintItemId, item);
   }
   const finalItems = [...uniqueByItem.values()];
+  const firstPassItems = finalItems.filter(item => item.passed && !againItems.has(item.sprintItemId));
   const passedCount = finalItems.filter((item) => item.passed).length;
   const fsrsCards = finalItems.filter((item) => item.kind === 'fsrs_card').length;
   const mistakes = finalItems.filter((item) => item.kind === 'mistake_question').length;
@@ -477,6 +483,11 @@ export function buildFallbackSettlement(
     readinessDeltaPctPoints: delta,
     totalCompleted: finalItems.length,
     passedCount,
+    firstRatingPassedCount: firstPassItems.length,
+    ...(request.aiHelpItemIds ? {
+      aiHelpOpenedCount: finalItems.filter(item => aiHelpItems.has(item.sprintItemId)).length,
+      firstRatingWithoutAiCount: firstPassItems.filter(item => !aiHelpItems.has(item.sprintItemId)).length,
+    } : {}),
     againCount,
     totalElapsedSeconds: Math.max(0, Math.round(request.totalElapsedSeconds)),
     studyTimeRecordedSeconds:

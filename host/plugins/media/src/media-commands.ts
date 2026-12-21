@@ -241,7 +241,29 @@ export async function openTranscriptView(ctx: Context, database: VfsDatabase, re
   return buildTranscriptView(conn, repos.mediaTranscripts, info, isRunning(info.fileId), true);
 }
 
-/** `commands.rs::import_subtitle_impl`：替换为导入段并写回转写文本投影。 */
+/** 手动替换：先验证字幕，再停止旧任务。段、时长与正文必须一起提交。 */
+export function replaceSubtitle(
+  conn: DatabaseHandle,
+  repos: Pick<VfsReposService, 'mediaTranscripts' | 'files'>,
+  info: MediaFileInfo,
+  fileName: string,
+  bytes: Uint8Array,
+  beforeReplace?: () => void,
+): number {
+  const cues = parseSubtitle(fileName, bytes);
+  // 选文件、读取或下载期间资源可能已移入回收站。
+  loadMediaFile(conn, info.fileId);
+  beforeReplace?.();
+  try {
+    return vfsStep(() => conn.transaction(tx =>
+      writeSubtitleCues(tx, repos.mediaTranscripts, repos.files, info, cues), { behavior: 'immediate' }));
+  } catch (error) {
+    if (error instanceof StorageError) throw new MediaError('Database', error.message);
+    throw error;
+  }
+}
+
+/** 由调用者管理事务（自动绑定和链接条目已有外层事务）。 */
 export function importSubtitle(
   conn: SqlExecutor,
   repo: MediaTranscriptRepository,
@@ -250,7 +272,16 @@ export function importSubtitle(
   fileName: string,
   bytes: Uint8Array,
 ): number {
-  const cues = parseSubtitle(fileName, bytes);
+  return writeSubtitleCues(conn, repo, files, info, parseSubtitle(fileName, bytes));
+}
+
+function writeSubtitleCues(
+  conn: SqlExecutor,
+  repo: MediaTranscriptRepository,
+  files: Pick<FileRepository, 'setMediaExtractedTextWithConn'>,
+  info: MediaFileInfo,
+  cues: ReturnType<typeof parseSubtitle>,
+): number {
   repo.setImportedSegments(conn, info.fileId, cues.map(([span, text]) => [
     { startMs: span.start_ms, endMs: span.end_ms }, text,
   ] as const));
@@ -284,13 +315,29 @@ export function getProgress(
 }
 
 export function setProgress(
-  conn: SqlExecutor,
+  conn: DatabaseHandle,
   repo: MediaTranscriptRepository,
   resourceId: string,
   update: { positionMs?: number | null; durationMs?: number | null; watchedDeltaMs?: number | null; finished?: boolean | null },
 ): WireMediaProgressRow {
-  const info = loadMediaFile(conn, resourceId);
-  return toWireProgress(vfsStep(() => repo.setProgress(conn, info.fileId, update)));
+  try {
+    return vfsStep(() => conn.transaction(tx => {
+      const { fileId } = loadMediaFile(tx, resourceId);
+      // 只读预览仅校正时长。不能覆盖另一窗口的播放位置、重算完成状态或刷新最近观看时间。
+      if (update.durationMs != null && update.durationMs > 0 && update.positionMs == null
+        && update.watchedDeltaMs == null && update.finished == null) {
+        repo.recordDuration(tx, fileId, update.durationMs);
+        const row = repo.getProgress(tx, fileId);
+        if (!row) throw new MediaError('Database', 'Media progress was not recorded');
+        return toWireProgress(row);
+      }
+      // 仓储内部先读旧时长再写增量，在同一写事务内合并。
+      return toWireProgress(repo.setProgress(tx, fileId, update));
+    }, { behavior: 'immediate' }));
+  } catch (error) {
+    if (error instanceof StorageError) throw new MediaError('Database', error.message);
+    throw error;
+  }
 }
 
 function toWireProgress(row: MediaProgressRow): WireMediaProgressRow {
@@ -309,9 +356,10 @@ export function listMediaChapters(
   relatedNotes: ReadonlyArray<{ id: string }>,
   noteContent: (noteId: string) => string | null,
   resourceId: string,
+  aliasId?: string | null,
 ): MediaChapter[] {
   for (const note of relatedNotes) {
-    const chapters = parseHandoutChapters(noteContent(note.id) ?? '', resourceId);
+    const chapters = parseHandoutChapters(noteContent(note.id) ?? '', resourceId, aliasId);
     if (chapters.length > 0) return chapters;
   }
   return [];

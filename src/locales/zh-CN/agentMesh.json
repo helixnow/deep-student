@@ -113,6 +113,7 @@
     "explainPrompt": "请结合刚才 {{agent}} 的代码改动（{{files}}），帮我总结核心实现原理，并指出值得记入笔记或制成闪卡的要点。",
     "takeover": "接管",
     "releaseTakeover": "恢复自动协同",
+    "stopFailed": "未能停止当前任务。请检查任务状态后重试。",
     "interrupt": "停止"
   },
   "peerStrip": {
@@ -132,6 +133,7 @@
     "circuitBreaker": "已达自动接力上限",
     "externalActive": "外部 CLI 运行中",
     "boardCount": "公告板 {{count}} 条",
+    "controlFailed": "未能更改任务状态。请检查当前任务后重试。",
     "pause": "暂停",
     "resume": "恢复",
     "continueHops": "继续推进",

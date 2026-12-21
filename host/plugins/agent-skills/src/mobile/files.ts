@@ -10,6 +10,8 @@
 import type { FilesService } from '../../../../platform/files/api.ts';
 import type { SkillDirectoryEntry, SkillFileContent, SkillPackageFileEntry } from '../../api.ts';
 import { posix } from '../../../../platform/util/path.ts';
+import { DEFAULT_ZIP_SCAN_LIMITS } from '../package-core.ts';
+import { skillFileChanged } from '../errors-core.ts';
 import { debugPath, fail, MobileSkillPaths } from './paths.ts';
 
 const MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024;
@@ -153,23 +155,26 @@ export class MobileSkillFiles {
     }
   }
 
-  async validateExistingFile(value: string): Promise<void> {
+  async validateExistingFile(value: string) {
     if (!await this.exists(value)) fail('RESOURCE_NOT_FOUND', `File not found: ${debugPath(value)}`);
     let stat;
     try { stat = await this.files.stat(value); }
     catch (error) { return fail('IO_ERROR', `Failed to read file ${debugPath(value)}: ${ioMessage(error)}`); }
     if (stat.kind !== 'file') fail('INVALID_INPUT', `Path is not a file: ${debugPath(value)}`);
+    return stat;
   }
 
-  validateFileSize(content: string): void {
-    const size = new TextEncoder().encode(content).length;
+  validateFileSize(content: string): Uint8Array {
+    const bytes = new TextEncoder().encode(content);
+    const size = bytes.length;
     if (size > MAX_SKILL_FILE_BYTES) {
       fail('INVALID_INPUT', `Skill file too large (${size} bytes > ${MAX_SKILL_FILE_BYTES} bytes)`);
     }
+    return bytes;
   }
 
   async create(basePath: string, skillId: string, content: string): Promise<SkillFileContent> {
-    this.validateFileSize(content);
+    const bytes = this.validateFileSize(content);
     if (!/^[\p{Alphabetic}\p{N}_-]*$/u.test(skillId) || skillId.includes('\n')) {
       fail('INVALID_INPUT', 'Skill ID can only contain letters, numbers, hyphens, and underscores');
     }
@@ -180,16 +185,55 @@ export class MobileSkillFiles {
     this.validatePath(file);
     if (await this.exists(dir)) fail('INVALID_INPUT', `Skill directory already exists: ${debugPath(dir)}`);
     await io(() => this.files.mkdir(base, { recursive: true }), `Failed to create base directory ${debugPath(base)}`);
-    await io(() => this.files.mkdir(dir), `Failed to create skill directory ${debugPath(dir)}`);
-    await io(() => this.files.writeText(file, content), `Failed to write skill file ${debugPath(file)}`);
+    await io(() => this.files.mkdir(dir, { recursive: false }), `Failed to create skill directory ${debugPath(dir)}`);
+    await io(async () => {
+      try {
+        await this.files.writeBytes(file, bytes, { exclusive: true });
+      } catch (error) {
+        // OPFS drops a failed exclusive file. Remove only an empty directory.
+        try {
+          if ((await this.files.stat(dir)).kind === 'directory') await this.files.rm(dir);
+        }
+        catch (cleanupError) { this.warn(`Could not remove empty skill directory: ${ioMessage(cleanupError)}`); }
+        throw error;
+      }
+    }, `Failed to write skill file ${debugPath(file)}`);
     return { content, path: file };
   }
 
-  async update(raw: string, content: string): Promise<SkillFileContent> {
-    this.validateFileSize(content);
+  async update(raw: string, content: string, expectedContent?: string): Promise<SkillFileContent> {
+    const bytes = this.validateFileSize(content);
     const value = this.validatePath(raw);
-    await this.validateExistingFile(value);
-    await io(() => this.files.writeText(value, content), `Failed to write file ${debugPath(value)}`);
+    const initial = await this.validateExistingFile(value);
+    await io(async () => {
+      // A package import allows larger files than the editor. Keep those editable
+      // on older WebViews, without buffering arbitrarily large external originals.
+      const expected = expectedContent === undefined ? undefined : new TextEncoder().encode(expectedContent);
+      if (expected && expected.length !== initial.size) skillFileChanged();
+      if (!expected && initial.size > DEFAULT_ZIP_SCAN_LIMITS.maxFileBytes) return this.files.writeAtomic(value, bytes);
+      // OPFS readWrite excludes competing writers and works without handle.move().
+      // Unlike writeText it doesn't truncate the old file before the first write.
+      const handle = await this.files.openFile(value, { mode: 'readWrite' });
+      try {
+        if (handle.size !== initial.size || (await this.files.stat(value)).modifiedMs !== initial.modifiedMs) {
+          skillFileChanged();
+        }
+        const original = await handle.read(0, handle.size);
+        if (original.length !== handle.size) throw new Error('Incomplete read of the original skill file');
+        if (expected && original.some((byte, index) => byte !== expected[index])) skillFileChanged();
+        try {
+          await handle.write(bytes, 0);
+          if (handle.size !== bytes.length) await handle.truncate(bytes.length);
+          await handle.sync();
+        } catch (error) {
+          await handle.write(original, 0);
+          await handle.truncate(original.length);
+          throw error;
+        }
+      } finally {
+        await handle.close();
+      }
+    }, `Failed to write file ${debugPath(value)}`);
     return { content, path: value };
   }
 

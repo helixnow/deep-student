@@ -22,7 +22,7 @@ vi.mock('../adapters/AdapterManager', () => ({ adapterManager: {
 vi.mock('../navigation/pendingChatNavigation', () => ({ requestChatSessionNavigation: vi.fn() }));
 
 import { workshopSessions } from '../workshop';
-import { sessionTitleFromText } from '../utils/sessionTitleFromText';
+import { sessionTitleFromText } from '@/shared/chat/sessionTitleFromText';
 
 const lease = { sessionId: 's1', generation: 1 };
 const readyAdapter = { entry: { isReady: true, error: null }, lease };

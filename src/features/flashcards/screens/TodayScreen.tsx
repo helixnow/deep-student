@@ -42,7 +42,7 @@ import { setLibraryReturnOrigin } from '../library/libraryViewState';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import type { AnkiLibraryDeckCount, AnkiLibraryListResponse } from '@/types';
-import { PERSISTED_UNDO_WINDOW_MS, useFsrsReviewStore } from '../store/fsrsReviewStore';
+import { DUE_BATCH_LIMIT, PERSISTED_UNDO_WINDOW_MS, useFsrsReviewStore } from '../store/fsrsReviewStore';
 import { DeckReviewPanel } from '../components/DeckReviewPanel';
 import { requestFlashcardsDueRefresh, subscribeFlashcardsDueRefresh } from '../events';
 import { parseSchedulerConfig } from '../schedulerConfig';
@@ -78,7 +78,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   const compactContainer = Boolean(isCompact ?? isSmallScreen);
   const dueCards = useFsrsReviewStore((s) => s.dueCards);
   const dueTotal = useFsrsReviewStore((s) => s.dueTotal);
-  const loading = useFsrsReviewStore((s) => s.loading);
+  const dueLoading = useFsrsReviewStore((s) => s.loading);
   const error = useFsrsReviewStore((s) => s.error);
   const loadDue = useFsrsReviewStore((s) => s.loadDue);
   const startDueSession = useFsrsReviewStore((s) => s.startDueSession);
@@ -99,12 +99,13 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   // 移动端所有数据库请求共用一个 Worker。先取可复习卡片，再挂载冲刺分析；
   // 只有旧版接口未返回连续学习天数时才需要读取整年活动。
   const [dueLoaded, setDueLoaded] = useState(false);
+  const loading = !dueLoaded || dueLoading;
   usePersistedUndoExpiry(lastReview);
   const needsActivity = dueLoaded && stats?.currentStreak == null;
   const activity = useReviewActivity({ dayRolloverHour, enabled: needsActivity });
 
   const displayDueCount = stats?.due ?? (dueTotal > 0 ? dueTotal : dueCards.length);
-  const batchCapped = dueTotal > dueCards.length && dueCards.length > 0;
+  const batchCapped = stats != null && displayDueCount > dueCards.length && dueCards.length > 0;
   // F08：due 可能已扣额度；backlog 是额度外的已到期积压，learningWaiting 是等待学习步
   const backlog = stats?.backlog ?? 0;
   // 拆分口径：到期复习超额是真积压（顺延）；新卡超额只是还没学，按每日上限逐日引入。
@@ -113,7 +114,10 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   const backlogReview = hasBacklogSplit ? stats!.backlogReview! : backlog;
   const backlogNew = hasBacklogSplit ? stats!.backlogNew! : 0;
   const learningWaiting = stats?.learningWaiting ?? 0;
-  const extraNewCount = Math.min(backlogNew, EXTRA_NEW_BATCH);
+  // 卡片库的第一页也包含正常额度内的新卡，先用完额度再提供额外批次。
+  const extraNewCount = stats && (stats.dueNew ?? stats.due) === 0
+    ? Math.min(backlogNew, EXTRA_NEW_BATCH)
+    : 0;
 
   // 考前想多学：按创建顺序取一批待学新卡做一次集中复习（评分计入正式记录），每日上限不变
   const learnExtraNew = useCallback(async () => {
@@ -232,7 +236,13 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     const refreshWaiting = () => {
       const live = useFsrsReviewStore.getState();
       if (!document.hidden && live.screen === 'today' && !live.loading && !live.ratingBusy) {
-        void loadDue({ silent: true });
+        const snapshotId = libraryRequestRef.current;
+        void loadDue({ silent: true }).then((loaded) => {
+          const waiting = useFsrsReviewStore.getState().dueStats?.learningWaiting;
+          if (loaded && snapshotId === libraryRequestRef.current && waiting != null && waiting < learningWaiting) {
+            void loadLibrarySnapshot();
+          }
+        });
       }
     };
     const timer = window.setInterval(refreshWaiting, 60_000);
@@ -243,7 +253,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
       window.clearInterval(timer);
       unlisten();
     };
-  }, [dueLoaded, learningWaiting, loadDue]);
+  }, [dueLoaded, learningWaiting, loadDue, loadLibrarySnapshot]);
 
   const handleTodayUndo = useCallback(async () => {
     const { showGlobalNotification } = await import('@/components/UnifiedNotification');
@@ -315,13 +325,18 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   // 旧实现在 stats 存在时回落到 1，空卡库会显示「100%」这种伪完成态。
   const progress = todayTarget > 0 ? doneToday / todayTarget : 0;
   const progressPercent = Math.round(progress * 100);
-  const dueNewCount = stats == null ? null : (stats.dueNew ?? stats.newCount);
-  const dueLearningCount = stats == null ? null : (stats.dueLearning ?? (stats.learning + stats.relearning));
-  const dueReviewCount = loading
-    ? null
-    : stats == null
-      ? displayDueCount
-      : (stats.dueReview ?? Math.max(0, displayDueCount - (dueNewCount ?? 0) - (dueLearningCount ?? 0)));
+  // 一张卡可以多次评分。总数包含所有当前待学卡，按钮只启动已加载的这一批。
+  const queueSummary = stats
+    ? t('today.queueSummary', { count: doneToday, remaining: displayDueCount })
+    : dueCards.length >= DUE_BATCH_LIMIT
+      ? t('today.batchCapHint', { count: dueCards.length })
+      : t('today.queueOnly', { count: dueCards.length });
+  // 旧接口的库存数包含额度外、等待中和暂缓卡，不能用来推算当前待学分类。
+  const dueCategory = (count?: number) =>
+    loading || !stats ? null : (count ?? (stats.due === 0 ? 0 : null));
+  const dueNewCount = dueCategory(stats?.dueNew);
+  const dueLearningCount = dueCategory(stats?.dueLearning);
+  const dueReviewCount = dueCategory(stats?.dueReview);
   const decksTotalCards = useMemo(
     () => (decks ? decks.reduce((sum, deck) => sum + (deck.all ?? 0), 0) : null),
     [decks],
@@ -346,7 +361,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     knownTotalCards === 0 &&
     doneToday === 0;
   // Hosts without a quick-create action keep the progress overview and library entry.
-  const showFirstCard = libraryEmpty && Boolean(onQuickNewCard);
+  const showFirstCard = !loading && libraryEmpty && Boolean(onQuickNewCard);
   const showDoneState = doneToday > 0 && !libraryEmpty && learningWaiting === 0;
 
   const handleMobileNewCard = useCallback(() => {
@@ -418,29 +433,27 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
           {!showFirstCard && <section
             className={cn(
               'wb-fcx-panel wb-fcx-hero',
-              isSmallScreen && '!grid !grid-cols-[68px_minmax(0,1fr)] !items-center !gap-x-3.5 !gap-y-3',
+              isSmallScreen && '!grid !grid-cols-1 !gap-y-3',
             )}
           >
-            <div className={cn('wb-fcx-hero-ring', isSmallScreen && 'col-start-1')}>
-              <ProgressRing
-                value={progress}
-                size={isSmallScreen ? 64 : 104}
-                strokeWidth={isSmallScreen ? 5 : 9}
-                aria-label={t('today.ringDone', {
-                  done: doneToday,
-                  remaining: displayDueCount,
-                })}
-              >
-                <span className={cn('wb-fcx-ring-percent', isSmallScreen && '!text-base')}>
-                  {progressPercent}%
-                </span>
-                {!isSmallScreen && (
+            {!isSmallScreen && !loading && stats && (
+              <div className="wb-fcx-hero-ring">
+                <ProgressRing
+                  value={progress}
+                  size={104}
+                  strokeWidth={9}
+                  aria-label={`${t('today.progressCaption')} ${progressPercent}%`}
+                >
+                  <span className="wb-fcx-ring-percent">{progressPercent}%</span>
                   <span className="wb-fcx-ring-caption">{t('today.progressCaption')}</span>
-                )}
-              </ProgressRing>
-            </div>
+                </ProgressRing>
+              </div>
+            )}
             <div className={cn('wb-fcx-hero-main', isSmallScreen && '!contents')}>
-              <div className={cn('wb-fcx-counts', isSmallScreen && 'col-start-2 !gap-0')}>
+              {!loading && !libraryEmpty && (
+                <p className="text-sm font-medium tabular-nums text-foreground">{queueSummary}</p>
+              )}
+              <div className={cn('wb-fcx-counts', isSmallScreen && '!col-span-full !gap-0')}>
                 <div className={cn('wb-fcx-count', isSmallScreen && '!px-2 !py-0.5')} data-tone="due">
                   <div className="wb-fcx-count-label !whitespace-normal [overflow-wrap:anywhere]">
                     <span>{t('today.statDue')}</span>
@@ -491,17 +504,19 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   className={cn('wb-fcx-cta wb-fcx-cta-primary', compactContainer && '!w-full justify-center')}
                 >
                   <Play size={16} weight="fill" />
-                  {t('today.startReview')}
+                  {loading
+                    ? t('today.startReview')
+                    : t(doneToday > 0 ? 'today.continueStudy' : 'today.startStudy', { count: dueCards.length })}
                 </DsButton>
               </div>}
               <div className={cn('wb-fcx-hero-meta', isSmallScreen && 'col-span-full')}>
-                {streak > 0 ? (
+                {!loading && streak > 0 ? (
                   <span className="wb-fcx-chip" title={t('today.streakHint')}>
                     <Fire size={13} weight="fill" />
                     {t('today.streak', { count: streak })}
                   </span>
                 ) : null}
-                {knownTotalCards > 0 && (dueCards.length > 0 || (unscheduledOnlyCount > 0 && !showDoneState)) ? (
+                {loading ? null : knownTotalCards > 0 && (dueCards.length > 0 || (unscheduledOnlyCount > 0 && !showDoneState)) ? (
                   <DsButton
                     type="button"
                     variant="ghost"
@@ -574,7 +589,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
               </div>
               {!loading && batchCapped ? (
                 <p className={cn('wb-fcx-panel-sub', isSmallScreen && 'col-span-full')}>
-                  {t('today.batchCapHint', { n: dueCards.length })}
+                  {t('today.batchCapHint', { count: dueCards.length })}
                 </p>
               ) : null}
               {!loading && (backlogReview > 0 || backlogNew > 0 || (learningWaiting > 0 && dueCards.length > 0)) ? (
@@ -694,10 +709,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                           })
                         : learningWaiting > 0 ? t('today.waitingRefresh')
                         : showDoneState
-                          ? t('today.allDoneHint', {
-                              count: doneToday,
-                              defaultValue: t('today.emptyHint'),
-                            })
+                          ? t('today.allDoneHint')
                           : knownTotalCards > 0
                             ? t('learningHub:flashcardsToday.hasCardsNoneDueHint', {
                                 count: knownTotalCards,

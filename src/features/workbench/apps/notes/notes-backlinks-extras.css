@@ -102,7 +102,10 @@
 .notes-backlinks-panel-context {
   margin: 0 0 4px 28px;
   padding: 2px 4px 2px 8px;
-  max-height: 3.6em;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  max-height: 4.8em;
   overflow: hidden;
   border: 0;
   border-left: 1.5px solid var(--notes-hairline, hsl(var(--border)));
@@ -117,6 +120,7 @@
 }
 
 .notes-backlinks-panel-section[data-more-context='true'] .notes-backlinks-panel-context {
+  -webkit-line-clamp: 8;
   max-height: 12em;
 }
 
@@ -283,14 +287,12 @@
   outline-offset: 1px;
 }
 
-/* 触屏：hover 不可达，「新建」按钮常显并放大触控目标。
-   44px 触控目标，负 margin 抵消占位（实际占用仍 36px） */
+/* 触屏下操作常显，不用负边距侵入相邻的打开目标。 */
 @media (pointer: coarse) {
   .notes-backlinks-panel-create-button {
     opacity: 1;
-    width: 44px;
-    height: 44px;
-    margin: -4px;
+    width: var(--touch-target-size);
+    height: var(--touch-target-size);
   }
 
   /* 「展开上下文」文字链同样补足 44px 触控高度，保持文字链视觉 */
@@ -301,8 +303,10 @@
   }
 
   /* 分区折叠开关、「加载更多」按钮同样补足 44px 触控高度 */
-  .notes-backlinks-panel-section-toggle {
-    min-height: 44px;
+  .notes-backlinks-panel-section-toggle,
+  .notes-backlinks-panel-unresolved-btn,
+  .notes-backlinks-panel-link {
+    min-height: var(--touch-target-size);
   }
 
   .notes-backlinks-panel-load-more {
@@ -326,6 +330,7 @@
 }
 
 div.notes-backlinks-panel-scanned-hint {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -456,7 +461,21 @@ div.notes-backlinks-panel-scanned-hint > p {
 
 @media (pointer: coarse) {
   .notes-backlinks-panel-mention-row .notes-backlinks-panel-convert-button {
-    min-height: 44px;
+    min-height: var(--touch-target-size);
     padding: 0 12px;
+  }
+}
+
+@container notes-backlinks (max-width: 270px) {
+  .notes-backlinks-panel-mention-main {
+    flex-wrap: wrap;
+  }
+
+  .notes-backlinks-panel-mention-main > .notes-backlinks-panel-link {
+    flex-basis: 7rem;
+  }
+
+  .notes-backlinks-panel-convert-button {
+    margin-inline-start: auto;
   }
 }

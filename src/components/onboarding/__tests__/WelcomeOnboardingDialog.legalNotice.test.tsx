@@ -106,3 +106,31 @@ describe('WelcomeOnboardingDialog non-blocking Terms & Privacy footer (S4-01)', 
     expect(screen.getByRole('button', { name: '先随便看看' })).toBeEnabled();
   });
 });
+
+describe('legal document keyboard navigation', () => {
+  it('focuses the requested document, resets reading position on switch, and returns to the link', () => {
+    const onSkip = vi.fn();
+    render(<WelcomeOnboardingDialog onConfigure={vi.fn()} onSkip={onSkip} preconfiguredAi />);
+    const link = screen.getByTestId('onboarding-privacy-link');
+    link.focus();
+    fireEvent.click(link);
+    const privacyTab = screen.getByTestId('onboarding-legal-tab-privacy');
+    const panel = screen.getByRole('tabpanel');
+    expect(privacyTab).toHaveFocus();
+    expect(panel).toHaveAccessibleName(zhCommon.legal.userAgreement.privacyTitle);
+    expect(panel.tabIndex).toBe(0);
+    panel.scrollTop = 90;
+    fireEvent.keyDown(privacyTab, { key: 'ArrowRight' });
+    const safety = screen.getByTestId('onboarding-legal-tab-safety');
+    expect(safety).toHaveFocus();
+    expect(safety).toHaveAttribute('aria-controls', panel.id);
+    expect(safety).toHaveAttribute('aria-selected', 'true');
+    expect(panel).toHaveAccessibleName(zhCommon.legal.userAgreement.contentSafetyTitle);
+    expect(panel.scrollTop).toBe(0);
+    fireEvent.keyDown(safety, { key: 'Home' });
+    expect(screen.getByTestId('onboarding-legal-tab-terms')).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(link).toHaveFocus();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+});

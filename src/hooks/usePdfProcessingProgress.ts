@@ -9,7 +9,8 @@
 
 import { useEffect } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { usePdfProcessingStore, type MediaType, type ProcessingStage } from '@/features/pdf/stores/pdfProcessingStore';
+import { getPdfProcessingStatus as readStatus } from '@/api/vfsPdfProcessingApi';
+import { usePdfProcessingStore, TERMINAL_STAGES, type MediaType, type PdfProcessingStatus, type ProcessingStage } from '@/features/pdf/stores/pdfProcessingStore';
 import { invalidateResourceCache } from '@/features/chat/context/vfsRefApiEnhancements';
 import { debugLog } from '../debug-panel/debugMasterSwitch';
 
@@ -40,6 +41,7 @@ interface MediaProcessingCompletedPayload {
   fileId: string;
   readyModes: Array<'text' | 'image' | 'ocr'>;
   stage?: 'completed' | 'completed_with_issues';
+  error?: string;
   mediaType: MediaType;
 }
 
@@ -59,27 +61,82 @@ type PdfProcessingProgressPayload = MediaProcessingProgressPayload;
 type PdfProcessingCompletedPayload = MediaProcessingCompletedPayload;
 type PdfProcessingErrorPayload = MediaProcessingErrorPayload;
 
-/**
- * 监听媒体处理进度事件
- * 
- * 在需要监听处理进度的组件中调用此 Hook。
- * 推荐在 InputBarUI 或其父组件中调用。
- * 
- * ★ 关键调试点：
- * - fileId 应为 sourceId (att_xxx)，与后端发送的 file_id 一致
- * - 事件更新的 key 应与前端查询的 key 一致
- */
-export function usePdfProcessingProgress(): void {
+/** Reconcile a stored snapshot without letting a late read replace a retry or a newer event. */
+export async function refreshPdfProcessingStatus(
+  fileId: string,
+  isCurrent: () => boolean,
+  fallback?: Partial<PdfProcessingStatus>,
+): Promise<void> {
+  const store = usePdfProcessingStore.getState();
+  const previous = store.get(fileId);
+  const canApply = () => isCurrent() && store.get(fileId) === previous;
+  try {
+    const status = await readStatus(fileId);
+    if (!canApply()) return;
+    const snapshot: PdfProcessingStatus = {
+      ...status,
+      mediaType: 'pdf',
+      readyModes: status.readyModes.filter((mode): mode is 'text' | 'ocr' | 'image' =>
+        mode === 'text' || mode === 'ocr' || mode === 'image'),
+    };
+    if (previous && TERMINAL_STAGES.has(previous.stage) && snapshot.stage !== previous.stage) {
+      // A fresh host query can observe a restart missed while the viewer was closed.
+      if (snapshot.stage !== 'pending') store.setFullStatus(fileId, snapshot);
+    } else if (snapshot.stage !== 'pending' || !fallback) {
+      store.update(fileId, snapshot);
+    } else {
+      store.update(fileId, fallback);
+    }
+  } catch {
+    if (fallback && canApply()) store.update(fileId, fallback);
+  }
+  const next = store.get(fileId);
+  if (next && previous !== next && (TERMINAL_STAGES.has(next.stage)
+    || next.readyModes.some(mode => !previous?.readyModes.includes(mode)))) {
+    invalidateResourceCache(fileId);
+  }
+}
+
+// Several chat windows and an independent viewer can share the same event bridge.
+let subscribers = 0;
+let stopListening: (() => void) | undefined;
+export function usePdfProcessingProgress(enabled = true): void {
   useEffect(() => {
+    if (!enabled) return;
+    if (subscribers++ === 0) stopListening = listenForProcessing();
+    return () => {
+      if (--subscribers === 0) {
+        stopListening?.();
+        stopListening = undefined;
+      }
+    };
+  }, [enabled]);
+}
+
+function listenForProcessing() {
     const unlisteners: UnlistenFn[] = [];
     let disposed = false;
+    // PDF completion events carry no failedStages. Read the persisted result
+    // once for each pair of media-* and pdf-* events, including after retries.
+    const reads = new Map<string, { stage: ProcessingStage; previous?: PdfProcessingStatus }>();
+    const confirmTerminal = (fileId: string, status: PdfProcessingStatus) => {
+      const previous = usePdfProcessingStore.getState().get(fileId);
+      const active = reads.get(fileId);
+      if (active && active.stage === status.stage && active.previous === previous) return;
+      const request = { stage: status.stage, previous };
+      reads.set(fileId, request);
+      const current = () => !disposed && reads.get(fileId) === request;
+      void refreshPdfProcessingStatus(fileId, current, status).finally(() => {
+        if (current()) reads.delete(fileId);
+      });
+    };
 
     const registerListener = async <T,>(
       eventName: Parameters<typeof listen<T>>[0],
       handler: Parameters<typeof listen<T>>[1],
     ) => {
       try {
-        const unlisten = await listen<T>(eventName, handler);
+        const unlisten = await listen<T>(eventName, event => { if (!disposed) handler(event); });
         if (disposed) {
           unlisten();
           return;
@@ -108,6 +165,10 @@ export function usePdfProcessingProgress(): void {
       
       // ★ 检查 Store 更新前后状态
       const beforeState = usePdfProcessingStore.getState().get(fileId);
+      // The terminal read already covers this progress. Replacing its snapshot
+      // with a delayed page event would make the newer result look stale.
+      const confirming = reads.get(fileId);
+      if (confirming && confirming.previous === beforeState && !TERMINAL_STAGES.has(status.stage)) return;
       
       // ★ N1 修复：当 readyModes 新增时，失效旧的 resolveCache
       const prevModes = new Set(beforeState?.readyModes || []);
@@ -126,7 +187,7 @@ export function usePdfProcessingProgress(): void {
         mediaType: mediaType || status.mediaType,
       });
 
-      if (hasNewModes) {
+      if (hasNewModes && beforeState !== usePdfProcessingStore.getState().get(fileId)) {
         const invalidated = invalidateResourceCache(fileId);
         console.log(`[MediaProcessing] 🗑️ New readyModes detected, cache invalidated for ${fileId}: ${invalidated} entries (new: ${nextModes.join(',')})`);
       }
@@ -151,6 +212,10 @@ export function usePdfProcessingProgress(): void {
         readyModes,
       });
       
+      if (mediaType === 'pdf') {
+        confirmTerminal(fileId, { stage: stage ?? 'completed', readyModes, mediaType, percent: 100, error: payload.error });
+        return;
+      }
       usePdfProcessingStore.getState().setCompleted(fileId, readyModes, stage);
 
       // ★ N1 修复：处理完成时失效 resolveCache，防止后续发送使用旧的无 OCR/text 缓存
@@ -174,6 +239,10 @@ export function usePdfProcessingProgress(): void {
         error,
       });
       
+      if (mediaType === 'pdf') {
+        confirmTerminal(fileId, { stage: 'error', readyModes: [], mediaType, percent: 0, error });
+        return;
+      }
       usePdfProcessingStore.getState().setError(fileId, error, stage);
     };
     
@@ -211,7 +280,6 @@ export function usePdfProcessingProgress(): void {
       console.log('[MediaProcessing] Hook 清理，移除事件监听器...');
       unlisteners.forEach(unlisten => unlisten());
     };
-  }, []);
 }
 
 // 兼容旧 Hook 名称

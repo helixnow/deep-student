@@ -4,10 +4,11 @@
  * Anki `#separator:` / `#deck:` / `#notetype:` / `#columns:` / `#tags:` header directives,
  * delimiter auto-detection (tab / comma / semicolon), and EN/ZH headers.
  */
-import { extractClozeOrdinals } from '@/services/ankiTemplateEngine';
-import { hasValidCloze } from '../cloze';
+import { clozeIndexForCard } from '../../../../contracts/anki-cloze';
+import { inspectCloze } from '../cloze';
 
 export interface CsvExportableCard {
+  task_id?: string | null;
   front?: string | null;
   back?: string | null;
   text?: string | null;
@@ -30,6 +31,10 @@ export interface ParsedCsvFlashcard {
   tags: string[];
   deck: string;
   noteType: 'Basic' | 'Cloze';
+  /** A selected sibling (1-based), or a deliberately collapsed APKG note. */
+  clozeIndex?: number | 'note';
+  /** Identifies siblings in this file only. Never reuse a database key from the CSV. */
+  noteGroup?: string;
 }
 
 export interface CsvImportParseResult {
@@ -71,19 +76,40 @@ function mergeCardFields(card: CsvExportableCard): Record<string, string> {
   };
 }
 
-/** Serialize cards to UTF-8 BOM + RFC 4180 CRLF CSV (`Front,Back,Tags,Deck,Type`). */
+/** Keep the five standard columns unless a full note needs its card selector. */
 export function serializeFlashcardsToCsv(
   cards: readonly CsvExportableCard[],
   options: SerializeFlashcardsToCsvOptions = {},
 ): string {
   const rows: string[] = [CSV_HEADER_COLUMNS.join(',')];
+  const selectors = new Map<number, string>();
+  const noteGroups = new Map<string, number>();
   const defaultDeck = options.defaultDeck?.trim() ?? '';
 
   for (const card of cards) {
     const fields = mergeCardFields(card);
-    const clozeCandidate =
-      card.text?.trim() || fields.Text?.trim() || card.front?.trim() || '';
-    const isCloze = hasValidCloze(clozeCandidate);
+    const index = clozeIndexForCard(fields);
+    const scoped = index !== null || fields.AnkiCardScope === 'note';
+    const clozeCandidate = (scoped && fields.Text?.trim())
+      || card.text?.trim() || fields.Text?.trim() || card.front?.trim() || '';
+    const { indices, storageIndices } = inspectCloze(clozeCandidate);
+    const isCloze = indices.length > 0;
+    if (scoped && storageIndices.length > 1) {
+      // Focused text may contain a blank and the other answers in clear.
+      // Keep Text and the selector together, including partial selections.
+      if (index !== null && storageIndices.includes(index)) {
+        const source = fields._note_key || fields.AnkiNoteId;
+        let group: number | undefined;
+        if (source) {
+          const key = JSON.stringify([card.task_id, fields.AnkiModelId, source]);
+          group = noteGroups.get(key) ?? noteGroups.size + 1;
+          noteGroups.set(key, group);
+        }
+        selectors.set(rows.length, `${index - 1},card,${group ?? ''}`);
+      } else {
+        selectors.set(rows.length, ',note,');
+      }
+    }
 
     const front = isCloze
       ? clozeCandidate
@@ -105,6 +131,10 @@ export function serializeFlashcardsToCsv(
     );
   }
 
+  if (selectors.size) {
+    rows[0] += ',AnkiCardOrd,AnkiCardScope,AnkiNoteGroup';
+    for (let i = 1; i < rows.length; i++) rows[i] += ',' + (selectors.get(i) ?? ',,');
+  }
   const csvBody = `${rows.join('\r\n')}\r\n`;
   return options.includeBom === false ? csvBody : `\uFEFF${csvBody}`;
 }
@@ -313,6 +343,9 @@ interface ColumnMapping {
   tagsIdx: number;
   deckIdx: number;
   typeIdx: number;
+  ordIdx: number;
+  scopeIdx: number;
+  groupIdx: number;
   isHeaderRow: boolean;
 }
 
@@ -359,7 +392,10 @@ function resolveColumnsFromNames(
   tagsIdx = directives.tagsColumn ?? (looksLikeHeader ? tagsIdx : -1);
   deckIdx = directives.deckColumn ?? (looksLikeHeader ? deckIdx : -1);
   typeIdx = directives.noteTypeColumn ?? (looksLikeHeader ? typeIdx : -1);
-  const reserved = new Set([tagsIdx, deckIdx, typeIdx, directives.guidColumn ?? -1]);
+  const ordIdx = looksLikeHeader ? names.findIndex((name, i) => name === 'ankicardord' && available(i)) : -1;
+  const scopeIdx = looksLikeHeader ? names.findIndex((name, i) => name === 'ankicardscope' && available(i)) : -1;
+  const groupIdx = looksLikeHeader ? names.findIndex((name, i) => name === 'ankinotegroup' && available(i)) : -1;
+  const reserved = new Set([tagsIdx, deckIdx, typeIdx, ordIdx, scopeIdx, groupIdx, directives.guidColumn ?? -1]);
   if (!looksLikeHeader) {
     frontIdx = -1;
     backIdx = -1;
@@ -375,16 +411,24 @@ function resolveColumnsFromNames(
     if (deckIdx < 0) deckIdx = unused.shift() ?? -1;
     if (typeIdx < 0) typeIdx = unused.shift() ?? -1;
   }
-  return { frontIdx, backIdx, tagsIdx, deckIdx, typeIdx, isHeaderRow: looksLikeHeader };
+  return { frontIdx, backIdx, tagsIdx, deckIdx, typeIdx, ordIdx, scopeIdx, groupIdx, isHeaderRow: looksLikeHeader };
+}
+
+// Match the host's save order, including legacy empty siblings retained for editing.
+// Only siblings with an answer belong in the initial review queue.
+export function csvReviewSlots(card: ParsedCsvFlashcard): boolean[] {
+  if (card.noteType !== 'Cloze' || card.clozeIndex === 'note') return [true];
+  const { indices, storageIndices } = inspectCloze(card.front);
+  const answered = new Set(indices);
+  return card.clozeIndex === undefined
+    ? storageIndices.map((index) => answered.has(index))
+    : [answered.has(card.clozeIndex)];
 }
 
 export function countCsvCardsByDeck(cards: readonly ParsedCsvFlashcard[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const card of cards) {
-    // The save handler expands every distinct positive ordinal, even with an empty answer.
-    const count = card.front.includes('{{')
-      ? Math.max(1, extractClozeOrdinals(card.front).filter((index) => index > 0).length)
-      : 1;
+    const count = csvReviewSlots(card).length;
     counts.set(card.deck, (counts.get(card.deck) ?? 0) + count);
   }
   return counts;
@@ -441,18 +485,35 @@ export function parseFlashcardsFromCsv(rawContent: string, firstRowIsHeader?: bo
     const typeCell =
       (mapping.typeIdx >= 0 ? (row[mapping.typeIdx] ?? '').trim() : '') || directives.noteType;
 
-    const isCloze = /cloze|填空/i.test(typeCell) || hasValidCloze(front);
-    if (!front || (!isCloze && !back)) {
+    const { indices, storageIndices, empty } = inspectCloze(front);
+    const isCloze = indices.length > 0;
+    if (!front || (!isCloze && (!back || empty || /cloze|填空/i.test(typeCell)))) {
       skippedRows += 1;
       continue;
     }
 
+    let clozeIndex: ParsedCsvFlashcard['clozeIndex'];
+    const scope = row[mapping.scopeIdx]?.trim();
+    const noteGroup = row[mapping.groupIdx]?.trim();
+    const ord = row[mapping.ordIdx]?.trim();
+    if (isCloze && scope === 'note') {
+      clozeIndex = 'note';
+    } else if (isCloze && (ord || scope === 'card')) {
+      const index = clozeIndexForCard({ AnkiCardOrd: ord });
+      if (index === null || !storageIndices.includes(index)) {
+        skippedRows++;
+        continue;
+      }
+      clozeIndex = index;
+    }
     cards.push({
       front,
       back,
       tags: parseTagsCell(`${directives.tags} ${tagsRaw}`),
       deck,
       noteType: isCloze ? 'Cloze' : 'Basic',
+      ...(clozeIndex !== undefined ? { clozeIndex } : {}),
+      ...(typeof clozeIndex === 'number' && noteGroup ? { noteGroup } : {}),
     });
   }
 

@@ -88,14 +88,42 @@ export function preferredReadResourceId(resourceId: string | null, sourceId: str
   if (resourceId !== null && [...DIRECT_PREFIXES, 'res_'].some(prefix => resourceId.startsWith(prefix))) return resourceId;
   return sourceId ?? resourceId;
 }
-export function buildNumberedSources(sources: readonly SourceInfo[], ledger: Pick<CitationLedger, 'assign'>): Record<string, unknown>[] {
-  let budget = 6000;
+const SNIPPET_BUDGET = 6000;
+const MAX_SNIPPET = 1500;
+
+/**
+ * Count complete, serialized memory records, independent of KB metadata.
+ * Preview with a worst-case citation number so omitted rows do not consume
+ * identities from the live reply ledger. No partially quoted memory.
+ */
+export function completeMemorySources(sources: readonly SourceInfo[]): SourceInfo[] {
+  const selected: SourceInfo[] = [];
+  const preview = { assign: () => ({ type_index: Number.MAX_SAFE_INTEGER, is_new: true }) };
+  let used = 2; // JSON brackets
+  for (const row of sources) {
+    if (!row.snippet?.trim() || charCount(row.snippet) > MAX_SNIPPET) continue;
+    const [numbered] = buildNumberedSources([row], preview);
+    const cost = JSON.stringify({ ...numbered, index: Number.MAX_SAFE_INTEGER }).length + (selected.length ? 1 : 0);
+    if (used + cost > SNIPPET_BUDGET) continue;
+    selected.push(row);
+    used += cost;
+  }
+  return selected;
+}
+
+export function buildNumberedSources(sources: readonly SourceInfo[], ledger: Pick<CitationLedger, 'assign'>,
+  reserveMemory = false): Record<string, unknown>[] {
+  const memoryUnits = reserveMemory ? sources.reduce((sum, source) =>
+    sum + (objectOf(source.metadata).sourceType === 'memory' ? charCount(source.snippet ?? '') : 0), 0) : 0;
+  let budget = Math.max(0, SNIPPET_BUDGET - memoryUnits);
   return sources.map((source, index) => {
     const meta = objectOf(source.metadata), sourceType = stringOf(meta.sourceType) ?? 'text_search', group = citationGroup(sourceType);
     const citationIndex = ledger.assign(group, citationIdentity(source, group)).type_index;
     let snippet: string | null = null;
-    if (source.snippet != null) {
-      const [text, used] = truncateSnippetChars(source.snippet, Math.min(1500, budget));
+    if (reserveMemory && sourceType === 'memory') {
+      snippet = source.snippet ?? null; // already charged in full by completeMemorySources
+    } else if (source.snippet != null) {
+      const [text, used] = truncateSnippetChars(source.snippet, Math.min(MAX_SNIPPET, budget));
       snippet = text; budget = Math.max(0, budget - used);
     }
     const resourceId = stringOf(meta.resourceId), sourceId = stringOf(meta.sourceId), noteId = meta.noteId ?? null;
@@ -112,6 +140,10 @@ export function buildNumberedSources(sources: readonly SourceInfo[], ledger: Pic
       blob_hash: meta.blobHash ?? null, retrievalProvenance: meta.retrievalProvenance ?? null,
       noteId, note_id: noteId, sourceNoteIds: meta.sourceNoteIds ?? null, folder_path: meta.folderPath ?? null,
     };
+    if (meta.fullNote === true) result.fullNote = true;
+    if (sourceType === 'memory' && noteId) result.readTool = { tool: 'builtin-memory_read', args: { note_id: noteId } };
+    if (Object.hasOwn(meta, 'titleLink')) result.titleLink = meta.titleLink;
+    if (sourceType === 'memory' && meta.sourceUpdates !== undefined) result.sourceUpdates = meta.sourceUpdates;
     if (Object.hasOwn(meta, 'timeRange')) { result.timeRange = meta.timeRange; result.mediaCitation = meta.mediaCitation ?? null; }
     return result;
   });

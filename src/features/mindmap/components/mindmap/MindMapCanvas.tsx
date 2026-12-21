@@ -1,19 +1,21 @@
 import React, { useCallback, useMemo, useEffect, useRef, useState } from 'react';
 import {
-  ReactFlow, Background, BackgroundVariant, useReactFlow, ReactFlowProvider,
-  type Edge, type Node,
+  ReactFlow, Background, BackgroundVariant, useReactFlow, ReactFlowProvider, useViewportStore,
+  type Node,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { useTranslation } from 'react-i18next';
 
 import { useMindMapStore, useMindMapStoreApi } from '../../store';
+import type { CanvasExportLayout } from '../../types';
 import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
 import { LayoutRegistry } from '../../registry';
 import { ensureInitialized } from '../../init';
 import { REACTFLOW_CONFIG, calculateBaseNodeHeight } from '../../constants';
-import { WHEEL_MODE_ZOOM_PROPS } from '../../constants/layout';
+import { LARGE_GRAPH_PROGRESSIVE_THRESHOLD, WHEEL_MODE_ZOOM_PROPS } from '../../constants/layout';
 import { nodeTypes as defaultNodeTypes } from './nodes';
 import { edgeTypes as defaultEdgeTypes } from './edges';
+import { DenseRootEdges, splitDenseRootEdges } from './edges/DenseRootEdges';
 import { FishboneEdge } from './edges/FishboneEdge';
 import './edges/associationEdge.css';
 import { useMindMapKeyboard } from '../../hooks/useMindMapKeyboard';
@@ -30,6 +32,7 @@ import { useCoarsePointer } from '../../hooks/useCoarsePointer';
 import { useMindMapIsActive } from '../../MindMapActiveContext';
 import { CanvasContextMenu } from './CanvasContextMenu';
 import { CanvasMiniMap } from './CanvasMiniMap';
+import { TouchLocationBar } from './TouchLocationBar';
 import { buildSummaryLayoutNodeById } from './SummaryBraceOverlay';
 import {
   buildCanvasThemeVars, CanvasBottomControls, CanvasMobileToolbars, CanvasTopBanners, CanvasViewportPortals,
@@ -37,15 +40,16 @@ import {
   useCanvasSpotlightCamera, useCanvasTouchToolbar, useCanvasZoomShortcuts,
 } from './CanvasBottomControls';
 import { MindMapResourcePicker } from './MindMapResourcePicker';
-import { useCanvasNodeDrag, enrichCanvasNodes, applyDragPositionOverrides } from './hooks/useCanvasNodeDrag';
+import { TOUCH_READING_MIN_ZOOM } from './hooks/touchReadingViewport';
+import { useCanvasNodeDrag, enrichCanvasNodes, applyDragPositionOverrides, applyCanvasSelection } from './hooks/useCanvasNodeDrag';
 import { useCanvasPointerHandlers, useOffscreenEditViewportRescue } from './hooks/useCanvasPointerHandlers';
 import { useCanvasAssociationMode } from './hooks/useCanvasAssociationMode';
 import { useCanvasExcerptDrop, useCanvasCameraRequests, isNodeIntersectingViewport, isNodeFullyInViewport } from './hooks/useCanvasExcerptDrop';
 import {
   useCanvasHoverPath, resolveCanvasLayoutRoot, buildCanvasLayoutConfig, normalizeTreeEdges,
   computeNodeSpawnOrigin, buildMinimapBranchColorMap, computeAncestorPathEdgeKeys,
-  computeBranchIndexMap, computeSpotlightActiveIds, tryHandleSpotlightAltClick, buildStyledCanvasEdges,
-  useCanvasViewportLifecycle, selectBulgingEdgeCandidates, CanvasBulgingEdgesRescue,
+  computeBranchIndexMap, computeSpotlightActiveIds, tryHandleSpotlightAltClick, useStyledCanvasEdges,
+  useCanvasFitView, useCanvasViewportLifecycle, selectBulgingEdgeCandidates, CanvasBulgingEdgesRescue,
 } from './hooks/useCanvasHoverPath';
 import { prefersReducedMotion } from '@/styles/motion-springs';
 import { cn } from '@/utils/cn';
@@ -64,6 +68,7 @@ const RF_PRO_OPTIONS = { hideAttribution: true };
 const READABLE_FIT_MIN_ZOOM = 0.55;
 
 export interface MindMapCanvasHandle {
+  fitView: () => void;
   getViewport: () => { x: number; y: number; zoom: number };
   setViewport: (viewport: { x: number; y: number; zoom: number }) => void;
 }
@@ -122,6 +127,8 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     const viewRootId = useMindMapStore((s) => s.viewRootId);
     const focusedNodeId = useMindMapStore((s) => s.focusedNodeId);
     const selection = useMindMapStore((s) => s.selection);
+    const touchMultiSelectMode = useMindMapStore((s) => s.touchMultiSelectMode);
+    const touchMoveTargetPending = useMindMapStore((s) => s.touchMoveTargetPending);
     const agentEnteringIds = useMindMapStore((s) => s.agentEnteringIds);
     const agentExitingIds = useMindMapStore((s) => s.agentExitingIds);
     const agentUpdatedIds = useMindMapStore((s) => s.agentUpdatedIds);
@@ -160,51 +167,31 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     const { isCanvasReady, lastCompositionEndAtRef } = useCanvasReadiness(canvasContainerRef);
     const autoFitViewportRef = useRef<FollowViewport | null>(null);
     const hasFitView = useRef(!!safeInitialViewport);
-    const skipMountLayoutFitRef = useRef(!!safeInitialViewport);
     const prevFocusedNodeId = useRef<string | null>(
       safeInitialViewport ? focusedNodeId : null,
     );
     const isCanvasActive = useMindMapIsActive();
 
-    // Touch fits need the full canvas width. Editing already zooms in on the active node.
+    // 初次阅读保留下限。主动适应全图和切换结构时允许缩至画布最小比例。
     const fitMinZoom = isCoarsePointer ? REACTFLOW_CONFIG.minZoom : READABLE_FIT_MIN_ZOOM;
-    const fitVisibleNodes = useCallback(
-      (duration: number, padding = 0.2): boolean => {
-        const rect = canvasContainerRef.current?.getBoundingClientRect();
-        if (
-          !isCanvasReady ||
-          window.document.visibilityState === 'hidden' ||
-          !rect ||
-          rect.width <= 1 ||
-          rect.height <= 1
-        ) {
-          return false;
-        }
-        autoFitViewportRef.current = null;
-        void Promise.resolve(fitView({ padding, duration, minZoom: fitMinZoom, maxZoom: 1 })).then((fitted) => {
-          if (fitted) {
-            autoFitViewportRef.current = normalizeMindMapViewport(reactFlowInstance.getViewport());
-          }
-        });
-        return true;
-      },
-      [fitView, fitMinZoom, isCanvasReady, reactFlowInstance],
+    const fitVisibleNodes = useCanvasFitView(
+      canvasContainerRef, isCanvasReady, reactFlowInstance, autoFitViewportRef,
     );
 
-    React.useImperativeHandle(
-      ref,
-      () => ({
-        getViewport: () =>
-          normalizeMindMapViewport(reactFlowInstance.getViewport()) ?? {
-            ...DEFAULT_MINDMAP_VIEWPORT,
-          },
-        setViewport: (viewport) => {
-          const safeViewport = normalizeMindMapViewport(viewport);
-          if (safeViewport) reactFlowInstance.setViewport(safeViewport, { duration: 0 });
-        },
-      }),
-      [reactFlowInstance],
+    const handleFitViewAnimated = useCallback(
+      () => fitVisibleNodes(prefersReducedMotion() ? 0 : 300),
+      [fitVisibleNodes],
     );
+
+    const viewportAdapter = useMemo(() => ({
+      getViewport: () => normalizeMindMapViewport(reactFlowInstance.getViewport()) ?? { ...DEFAULT_MINDMAP_VIEWPORT },
+      setViewport: (viewport: FollowViewport) => {
+        const safe = normalizeMindMapViewport(viewport);
+        if (safe) void reactFlowInstance.setViewport(safe, { duration: 0 });
+      },
+    }), [reactFlowInstance]);
+    React.useImperativeHandle(ref, () => ({ fitView: handleFitViewAnimated, ...viewportAdapter }),
+      [handleFitViewAnimated, viewportAdapter]);
 
     useMindMapKeyboard({ containerRef: canvasContainerRef });
     useCanvasZoomShortcuts({
@@ -220,8 +207,10 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       if (next && next !== focusedNodeId) storeApi.getState().setFocusedNodeId(next);
     }, [hideCompleted, focusedNodeId, document.root, storeApi]);
 
+    const exportLayout = useRef<CanvasExportLayout | null>(null);
     useEffect(() => {
-      const getter = () => reactFlowInstance;
+      const api = { ...reactFlowInstance, getExportLayout: () => exportLayout.current };
+      const getter = () => api;
       storeApi.getState().setReactFlowGetter(getter);
       return () => storeApi.getState().setReactFlowGetter(null);
     }, [reactFlowInstance, storeApi]);
@@ -299,12 +288,19 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       ],
     );
 
-    const { nodes: layoutNodes, edges: rawLayoutEdges } = useAsyncCanvasLayout({
+    const { nodes: layoutNodes, edges: rawLayoutEdges, bounds: layoutBounds, isLayoutComputing } = useAsyncCanvasLayout({
       root: layoutRoot,
       layoutId,
       direction: effectiveLayoutDirection,
       config: layoutConfig,
     });
+
+    React.useLayoutEffect(() => {
+      exportLayout.current = layoutRoot && !isLayoutComputing && layoutNodes.length
+        ? { root: layoutRoot, nodes: layoutNodes, edges: rawLayoutEdges, bounds: layoutBounds,
+            direction: effectiveLayoutDirection, styleId: activeTheme.id, edgeType, config: layoutConfig }
+        : null;
+    }, [layoutRoot, isLayoutComputing, layoutNodes, rawLayoutEdges, layoutBounds, effectiveLayoutDirection, activeTheme.id, edgeType, layoutConfig]);
 
     const edges = useMemo(() => normalizeTreeEdges(rawLayoutEdges), [rawLayoutEdges]);
 
@@ -332,15 +328,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     );
 
     const spotlightActiveIds = useMemo(
-      () =>
-        computeSpotlightActiveIds(
-          document.root,
-          viewRootId,
-          presentationMode,
-          presentationBranchId,
-          spotlightMode,
-          selection,
-        ),
+      () => computeSpotlightActiveIds(document.root, viewRootId, presentationMode, presentationBranchId, spotlightMode, selection),
       [document.root, viewRootId, presentationMode, presentationBranchId, spotlightMode, selection],
     );
 
@@ -386,7 +374,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       root: document.root,
       effectiveRootId,
       layoutId,
-      disabled: reciteMode || presentationMode || Boolean(assoc.associatingFromId),
+      disabled: reciteMode || presentationMode || touchMoveTargetPending || Boolean(assoc.associatingFromId),
       selection,
       effectiveLayoutDirection,
       getNodes,
@@ -396,7 +384,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       updateNode: storeApi.getState().updateNode,
       updateNodesBatch: storeApi.getState().updateNodesBatch,
       prevFocusedNodeIdRef: prevFocusedNodeId,
-      trackSingleNodePosition: hasSummaries,
+      screenToFlowPosition: reactFlowInstance.screenToFlowPosition,
     });
 
     // 模块化 Hook 3：PDF/笔记摘录拖拽投放
@@ -414,17 +402,17 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
 
     // 模块化 Hook 4：触屏交互与底部工具条
     const touch = useCanvasTouchToolbar({
-      canvasContainerRef,
-      reactFlowInstance,
-      storeApi,
-      isCanvasActive,
-      isCoarsePointer,
-      reciteMode,
-      presentationMode,
+      canvasContainerRef, reactFlowInstance, storeApi,
+      isCanvasActive, isCoarsePointer, reciteMode, presentationMode,
+      touchMultiSelectMode, touchMoveTargetPending,
       associatingFromId: assoc.associatingFromId,
+      selectedAssociationId: assoc.selectedAssociationId,
       isDragging: drag.isDragging,
-      focusedNodeId,
+      onCancelDrag: drag.cancelDrag,
+      focusedNodeId, layoutNodeById, restoreViewport: !!safeInitialViewport,
+      focusedLayoutNode: focusedNodeId ? layoutNodeById.get(focusedNodeId) : undefined,
       selectionLength: selection.length,
+      summaries: document.summaries,
       editingNodeId,
       editingNoteNodeId,
       prevFocusedNodeIdRef: prevFocusedNodeId,
@@ -485,8 +473,8 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       const next = enrichCanvasNodes({
         layoutNodes,
         rootId: effectiveRootId,
-        focusedNodeId,
-        selection,
+        focusedNodeId: null,
+        selection: [],
         agentEnteringIds,
         agentExitingIds,
         agentUpdatedIds,
@@ -512,7 +500,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       prevEnrichedNodesRef.current = nextById;
       return next;
     }, [
-      layoutNodes, effectiveRootId, focusedNodeId, selection,
+      layoutNodes, effectiveRootId,
       agentEnteringIds, agentExitingIds, agentUpdatedIds,
       drag.isDragging, drag.dragNodeIdRef, drag.dragSubtreeOffsetsRef,
       drag.dropTargetId, drag.dropMode, drag.dropOrientation,
@@ -520,15 +508,23 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       branchIndexById, showMasteryOverlay, masteryStatusByNodeId, openNodeContextMenu,
     ]);
 
+    const overview = useViewportStore(s => isCoarsePointer && s.transform[2] < TOUCH_READING_MIN_ZOOM);
+    const allowMove = !reciteMode && !presentationMode && !assoc.associatingFromId;
+    const touchEditing = isCoarsePointer && Boolean(editingNodeId || editingNoteNodeId);
+    const touchDrag = isCoarsePointer && (!overview || touchMultiSelectMode) && allowMove && !touchEditing && !touchMoveTargetPending;
+    const selectedNodes = useMemo(
+      () => applyCanvasSelection(enrichedNodes, selection, focusedNodeId, touchDrag, touchMultiSelectMode),
+      [enrichedNodes, selection, focusedNodeId, touchDrag, touchMultiSelectMode],
+    );
     const nodes = useMemo(
-      () => applyDragPositionOverrides(enrichedNodes, drag.dragPositionOverride),
-      [enrichedNodes, drag.dragPositionOverride],
+      () => applyDragPositionOverrides(selectedNodes, drag.dragPositionOverride),
+      [selectedNodes, drag.dragPositionOverride],
     );
 
-    const nodesById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+    // 拖动时落点由独立网格处理。框选使用拖动前的布局，落下后由新布局刷新。
     const canvasSpatialIndex = useMemo(
-      () => (layoutRoot && nodes.length > 0 ? buildSubtreeSpatialIndex(layoutRoot, nodes) : null),
-      [layoutRoot, nodes],
+      () => (layoutRoot && enrichedNodes.length > 0 ? buildSubtreeSpatialIndex(layoutRoot, enrichedNodes) : null),
+      [layoutRoot, enrichedNodes],
     );
 
     const marqueeProps = useMarqueeSelection(storeApi, {
@@ -575,14 +571,6 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     const defaultEdgeType = EDGE_TYPE_MAP[edgeType] || 'curved';
     const defaultEdgeOptions = useMemo(() => ({ type: defaultEdgeType }), [defaultEdgeType]);
 
-    const allEdges = useMemo(
-      () =>
-        assoc.associationEdges.length === 0
-          ? edges
-          : [...edges, ...assoc.associationEdges],
-      [edges, assoc.associationEdges],
-    );
-
     const ancestorPathEdgeKeys = useMemo(
       () => computeAncestorPathEdgeKeys(document.root, focusedNodeId, parentIdByNodeId),
       [document.root, focusedNodeId, parentIdByNodeId],
@@ -600,30 +588,12 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       isDragging: drag.isDragging,
     });
 
-    const prevStyledEdgesRef = useRef<Map<string, Edge>>(new Map());
     const useBranchPalette = Boolean(activeTheme?.useBranchPalette);
-    const effectiveEdgeDark = useBranchPalette && isDarkTheme;
-    const styledEdges = useMemo(() => {
-      const next = buildStyledCanvasEdges({
-        allEdges,
-        layoutNodeById,
-        ancestorPathEdgeKeys,
-        focusedNodeId,
-        useBranchPalette,
-        branchIndexById,
-        isDarkTheme: effectiveEdgeDark,
-        spotlightActiveIds,
-        taperedEdges,
-        prevEdgesById: prevStyledEdgesRef.current,
-      });
-      const nextById = new Map<string, Edge>();
-      for (const e of next) nextById.set(e.id, e);
-      prevStyledEdgesRef.current = nextById;
-      return next;
-    }, [
-      allEdges, layoutNodeById, ancestorPathEdgeKeys, focusedNodeId,
-      useBranchPalette, branchIndexById, effectiveEdgeDark, spotlightActiveIds, taperedEdges,
-    ]);
+    const styledEdges = useStyledCanvasEdges({
+      edges, associationEdges: assoc.associationEdges, layoutNodeById,
+      ancestorPathEdgeKeys, focusedNodeId, useBranchPalette, branchIndexById,
+      isDarkTheme: useBranchPalette && isDarkTheme, spotlightActiveIds, taperedEdges,
+    });
 
     // MiniMap 分支着色：同步使用 activeTheme.palette（随暗色/主题即时切换）
     const minimapBranchColorById = useMemo(
@@ -631,7 +601,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       [branchIndexById, activeTheme],
     );
 
-    const isLargeGraph = layoutNodes.length > 120;
+    const isLargeGraph = layoutNodes.length > LARGE_GRAPH_PROGRESSIVE_THRESHOLD;
     const priorityViewportBounds = useMemo(
       () =>
         computePriorityViewportBounds({
@@ -658,6 +628,16 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     });
     progressiveStagingRef.current = isLargeGraph && !progressiveGraph.isComplete;
 
+    const denseRootId = !isExporting && (layoutId === 'tree' || layoutId === 'balanced')
+      ? effectiveRootId : null;
+    const { nativeEdges, rootEdges } = useMemo(
+      () => splitDenseRootEdges(progressiveGraph.edges, denseRootId),
+      [progressiveGraph.edges, denseRootId],
+    );
+    const nodesById = useMemo(() => {
+      if (!assoc.associationEdges.length && layoutId !== 'fishbone') return layoutNodeById;
+      return new Map(nodes.map((n) => [n.id, n]));
+    }, [assoc.associationEdges.length, layoutId, layoutNodeById, nodes]);
     const bulgingEdgeCandidates = useMemo(
       () => selectBulgingEdgeCandidates(progressiveGraph.edges, nodesById),
       [progressiveGraph.edges, nodesById],
@@ -673,18 +653,11 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     useViewportFollowContainerResize({
       containerRef: canvasContainerRef,
       autoFitViewportRef,
-      enabled: isCanvasReady && nodes.length > 0 && !isExporting,
-      adapter: {
-        getViewport: () =>
-          normalizeMindMapViewport(reactFlowInstance.getViewport()) ?? {
-            ...DEFAULT_MINDMAP_VIEWPORT,
-          },
-        setViewport: (viewport) => {
-          const safeViewport = normalizeMindMapViewport(viewport);
-          if (safeViewport) void reactFlowInstance.setViewport(safeViewport, { duration: 0 });
-        },
-        refit: () => fitVisibleNodes(0),
-      },
+      enabled: isCanvasReady && nodes.length > 0 && !isExporting && !touchEditing,
+      touchEditing,
+      touchBranchRootId: isCoarsePointer ? viewRootId : undefined,
+      touchLocationReady: isCoarsePointer && isLargeGraph && !!canvasSpatialIndex && !viewRootId,
+      adapter: { ...viewportAdapter, refit: () => fitVisibleNodes(0) },
     });
 
     const ensureNodeVisible = useCallback(
@@ -719,16 +692,19 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     );
 
     useCanvasViewportLifecycle({
+      touchBranchRootId: isCoarsePointer && !presentationMode ? viewRootId : null,
+      canvasContainerRef, touchParents: isCoarsePointer && !presentationMode ? parentIdByNodeId : undefined,
       safeInitialViewport,
       focusedNodeId,
       prevFocusedNodeIdRef: prevFocusedNodeId,
       hasFitViewRef: hasFitView,
-      skipMountLayoutFitRef,
       autoFitViewportRef,
       nodesLength: nodes.length,
-      isCanvasReady,
+      // 导出期间暂时清空焦点，恢复选区时不应再次追踪到屏幕外的节点。
+      isCanvasReady: isCanvasReady && !isExporting,
       isLargeGraph,
       isProgressiveComplete: progressiveGraph.isComplete,
+      isLayoutComputing,
       layoutNodes,
       layoutNodeById,
       effectiveRootId,
@@ -736,7 +712,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       layoutDirection,
       spacingTier,
       reciteMode,
-      readableFitMinZoom: READABLE_FIT_MIN_ZOOM,
+      readableFitMinZoom: fitMinZoom,
       reactFlowInstance,
       fitVisibleNodes,
       ensureNodeVisible,
@@ -776,9 +752,10 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       fitVisibleNodes,
     });
 
-    // 进入编辑：低缩放（< 0.55）自动平滑拉近至 0.85 并居中；否则确保完全可见
+    // 进入编辑时按触控或鼠标模式调整可读缩放并确保节点可见
     useCanvasEditAutoZoom({
-      editingNodeId,
+      isCoarsePointer,
+      editingNodeId: editingNodeId ?? editingNoteNodeId,
       isCanvasReady,
       layoutNodeById,
       reactFlowInstance,
@@ -786,23 +763,14 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     });
 
     const {
-      onConnect,
-      onNodesChange,
-      onNodeClick,
-      onNodeDoubleClick,
-      onPaneClick,
-      onNodeContextMenu,
+      onConnect, onNodesChange, onNodeClick, onNodeDoubleClick,
+      onPaneClick, onNodeContextMenu, onTouchPointerDownCapture, onDoubleClickCapture,
     } = useCanvasPointerHandlers({
-      root: document.root,
-      storeApi,
-      assoc,
-      touch,
-      isCoarsePointer,
-      reciteMode,
-      rfMeasuredRef,
+      root: document.root, reactFlowInstance: allowMove ? reactFlowInstance : undefined,
+      storeApi, assoc, touch, onFitView: presentationMode ? undefined : handleFitViewAnimated,
+      isCoarsePointer, reciteMode, rfMeasuredRef,
       prevFocusedNodeIdRef: prevFocusedNodeId,
-      openNodeContextMenu,
-      closeContextMenu,
+      openNodeContextMenu, closeContextMenu,
     });
 
     const handleCanvasNodeClick = useCallback(
@@ -837,12 +805,15 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       ],
     );
 
+    const { onNodePointerDownCapture } = drag;
     const handleContainerPointerDownCapture = useCallback(
       (event: React.PointerEvent<HTMLDivElement>) => {
         momentumPan.cancelMomentum();
+        onTouchPointerDownCapture(event);
+        onNodePointerDownCapture(event);
         marqueeProps.onPanePointerDownCapture(event);
       },
-      [momentumPan, marqueeProps],
+      [momentumPan, marqueeProps, onTouchPointerDownCapture, onNodePointerDownCapture],
     );
 
     const handleAddTopic = useCallback(() => {
@@ -858,14 +829,9 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     const handleFocusBranch = useCallback(
       (nid: string) => {
         storeApi.getState().setViewRootId(nid);
-        requestAnimationFrame(() => fitVisibleNodes(200, REACTFLOW_CONFIG.fitViewPadding));
+        if (!isCoarsePointer || presentationMode) requestAnimationFrame(() => fitVisibleNodes(200, REACTFLOW_CONFIG.fitViewPadding));
       },
-      [storeApi, fitVisibleNodes],
-    );
-
-    const handleFitViewAnimated = useCallback(
-      () => fitVisibleNodes(prefersReducedMotion() ? 0 : 300),
-      [fitVisibleNodes],
+      [storeApi, fitVisibleNodes, isCoarsePointer, presentationMode],
     );
 
     const canvasThemeStyle = useMemo<React.CSSProperties>(
@@ -883,24 +849,41 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       (id: string) => storeApi.getState().removeSummaryBrace(id),
       [storeApi],
     );
-    const themeContextValue = useStableCanvasThemeContext(styleId, activeTheme, isDark, isLargeGraph);
+    const themeContextValue = useStableCanvasThemeContext(
+      styleId, activeTheme, isDark, isLargeGraph, isExporting ? false : undefined,
+    );
 
-    return (
+    const prepareTouchLocation = useCallback((node: Node) => {
+      momentumPan.cancelMomentum();
+      autoFitViewportRef.current = null;
+      prevFocusedNodeId.current = node.id;
+      const state = storeApi.getState();
+      // 阅读时只定位；已有单选时同步工具栏对象，避免继续操作屏外的旧主题。
+      if (state.selection.length) state.setSelection([node.id]);
+      state.setFocusedNodeId(node.id);
+    }, [momentumPan, storeApi]);
+
+    const canvas = (
       <div
         ref={canvasContainerRef}
         data-large-graph={isLargeGraph ? 'true' : undefined}
+        data-mm-spacing={spacingTier}
         style={canvasThemeStyle}
         className={cn(
           'mm-canvas-edit-host w-full h-full overflow-hidden bg-[var(--mm-bg)] relative',
           isExporting && 'mm-exporting',
+          isCoarsePointer && (allowMove || touchMoveTargetPending) && 'mm-touch-canvas',
+          overview && (allowMove || touchMoveTargetPending) && 'mm-touch-overview',
+          touch.showSelectionToolbar && 'mm-touch-selecting',
           presentationMode && 'mm-presentation-mode',
           !isCoarsePointer && (presentationMode ? 'mm-canvas-mode-pan' : `mm-canvas-mode-${dragMode}`),
-          isCoarsePointer && (editingNodeId || editingNoteNodeId) && 'mm-touch-editing',
-          touch.showMobileToolbar && 'mm-has-mobile-toolbar',
+          touchEditing && 'mm-touch-editing',
+          (touch.showMobileToolbar || touch.showSelectionToolbar) && 'mm-has-mobile-toolbar',
           touch.showMobileToolbar && touch.mobileToolbarPanel && 'mm-has-mobile-toolbar-panel',
         )}
         onMouseDownCapture={handleContainerMouseDownCapture}
         onPointerDownCapture={handleContainerPointerDownCapture}
+        onDoubleClickCapture={onDoubleClickCapture}
         onPointerMoveCapture={marqueeProps.onPanePointerMoveCapture}
         onPointerUpCapture={marqueeProps.onPanePointerUpCapture}
         onPointerCancelCapture={marqueeProps.onPanePointerCancelCapture}
@@ -932,7 +915,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
         <MindMapThemeContext.Provider value={themeContextValue}>
         <ReactFlow
           nodes={progressiveGraph.nodes}
-          edges={progressiveGraph.edges}
+          edges={nativeEdges}
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
           onNodesChange={onNodesChange}
@@ -956,7 +939,8 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           minZoom={REACTFLOW_CONFIG.minZoom}
           maxZoom={REACTFLOW_CONFIG.maxZoom}
           nodeDragThreshold={REACTFLOW_CONFIG.nodeDragThreshold}
-          nodesDraggable={!reciteMode && !presentationMode && !assoc.associatingFromId}
+          nodesDraggable={!isCoarsePointer && allowMove && !touchMoveTargetPending}
+          autoPanOnNodeDrag={!isCoarsePointer || !drag.isOverDropTarget}
           nodesConnectable={REACTFLOW_CONFIG.nodesConnectable}
           elementsSelectable={REACTFLOW_CONFIG.elementsSelectable}
           edgesFocusable={!reciteMode}
@@ -985,9 +969,11 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
         >
           <CanvasBottomControls
             isCoarsePointer={isCoarsePointer}
+            isBranchFocused={!!viewRootId}
+            rootNode={layoutNodeById.get(effectiveRootId)}
             reciteMode={reciteMode}
             presentationMode={presentationMode}
-            showMobileToolbar={touch.showMobileToolbar}
+            showMobileToolbar={touch.showMobileToolbar || touch.showSelectionToolbar}
             dragMode={dragMode}
             setDragMode={setDragMode}
             onFitView={handleFitViewAnimated}
@@ -996,6 +982,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           {!presentationMode && layoutNodes.length > 10 && (
             <CanvasMiniMap
               layoutNodes={layoutNodes}
+              defaultCollapsed={isCoarsePointer}
               branchColorById={minimapBranchColorById}
               rootNodeId={effectiveRootId}
               focusedNodeId={focusedNodeId}
@@ -1003,6 +990,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
               themeKey={styleId}
             />
           )}
+          {rootEdges && <DenseRootEdges edges={rootEdges} rootId={effectiveRootId} touch={isCoarsePointer} />}
           <Background
             variant={BackgroundVariant.Dots}
             gap={20}
@@ -1062,6 +1050,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           onClose={handleResourcePickerClose}
         />
         <CanvasMobileToolbars
+          showSelectionToolbar={touch.showSelectionToolbar}
           isCoarsePointer={isCoarsePointer}
           reciteMode={reciteMode}
           selectedAssociationId={assoc.selectedAssociationId}
@@ -1082,6 +1071,16 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           excerptDropTarget={excerpt.excerptDropTarget}
         />
       </div>
+    );
+    return (
+      <>
+        {isCoarsePointer && isLargeGraph && canvasSpatialIndex && !isExporting && !viewRootId &&
+          allowMove && !touchEditing && !touchMultiSelectMode && !assoc.selectedAssociationId && (
+            <TouchLocationBar index={canvasSpatialIndex} nodes={layoutNodeById} parents={parentIdByNodeId}
+              selectedId={selection[0]} onLocate={prepareTouchLocation} />
+          )}
+        {canvas}
+      </>
     );
   },
 );

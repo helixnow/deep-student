@@ -44,8 +44,8 @@ export interface StartupLanceMaintenanceDeps {
   db: SqlExecutor;
   /** Optional vfs.db handle when optimizing active `vfs_emb_*` tables via `VfsLanceStore`. */
   vfsDb?: SqlExecutor;
-  /** Optional active VFS Lance store to compact `vfs_emb_*` tables via `optimizeAll`. */
-  vfsLanceStore?: Pick<VfsLanceStore, 'optimizeAll'>;
+  /** Reuse the active worker's optimization window when the store has one. */
+  vfsLanceStore?: Pick<VfsLanceStore, 'optimizeAll'> & Partial<Pick<VfsLanceStore, 'maybeOptimizeAll'>>;
   engine: LanceEngineService;
   /** `ctx.files`: Lance directory creation on first connect (async on mobile). */
   files: FilesService;
@@ -55,6 +55,13 @@ export interface StartupLanceMaintenanceDeps {
 }
 
 async function optimizeActiveVfsTables(deps: StartupLanceMaintenanceDeps): Promise<void> {
+  // The worker can finish its first batch while startup is compacting.
+  // Both paths must claim the same store's maintenance window before I/O.
+  if (deps.vfsLanceStore?.maybeOptimizeAll) {
+    try { await deps.vfsLanceStore.maybeOptimizeAll(); }
+    catch (error) { deps.logger?.warn(`[Lance优化] Startup VFS optimization failed: ${messageOf(error)}`); }
+    return;
+  }
   if (deps.vfsLanceStore !== undefined) {
     for (const modality of VFS_OPTIMIZE_MODALITIES) {
       await deps.vfsLanceStore.optimizeAll(modality).catch((error: unknown) => {

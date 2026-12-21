@@ -100,13 +100,19 @@ const MEMORY_PURPOSE_STYLES: Record<string, string> = {
   systemic: 'bg-destructive/10 text-destructive',
 };
 
-function extractMemoryMeta(tags: string[] | undefined) {
-  if (!tags || tags.length === 0) return null;
+function extractMemoryMeta(item: DstuNode) {
+  if (item.type !== 'note' || item.metadata?.isMemory === false) return null;
+  const rawTags = item.metadata?.tags;
+  const tags = Array.isArray(rawTags) ? rawTags.filter((tag): tag is string => typeof tag === 'string') : [];
   const typeTag = tags.find(t => t.startsWith('_type:'));
-  if (!typeTag) return null; // 不是记忆笔记
-  const memoryType = typeTag.slice(6);
+  // Browsing older lists can still show their explicit type. Only the host's
+  // placement check establishes the source or implies an untagged fact.
+  if (!typeTag && item.metadata?.isMemory !== true) return null;
+  const type = typeTag ? typeTag.slice(6).trim().toLowerCase() : 'fact';
+  const memoryType = Object.hasOwn(MEMORY_TYPE_STYLES, type) ? type : undefined;
+  if (!memoryType && item.metadata?.isMemory !== true) return null;
   const purposeTag = tags.find(t => t.startsWith('_purpose:'));
-  const memoryPurpose = purposeTag ? purposeTag.slice(9) : 'memorized';
+  const memoryPurpose = purposeTag ? purposeTag.slice(9).trim().toLowerCase() : 'memorized';
   const isImportant = tags.includes('_important');
   return { memoryType, memoryPurpose, isImportant };
 }
@@ -311,7 +317,10 @@ export const FinderFileItem = React.memo(function FinderFileItem({
     ? searchExcerpt(snippet, item.metadata.snippetQuery) : null;
   const matchSource = item.metadata?.matchSource as string | undefined;
   // ★ 记忆系统改造：提取记忆元数据
-  const memoryMeta = item.type === 'note' ? extractMemoryMeta(item.metadata?.tags as string[] | undefined) : null;
+  const memoryMeta = extractMemoryMeta(item);
+  const memorySource = memoryMeta && item.metadata?.isMemory === true
+    ? t('learningHub:finder.memoryMeta.source') : undefined;
+  const indexLabel = matchSource === 'index' ? t('learningHub:finder.matchFromIndex') : undefined;
   // 浏览时轻点打开，长按菜单。多选时长按留给拖动。
   const isTouchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
   const { isSmallScreen } = useBreakpoint();
@@ -401,9 +410,10 @@ export const FinderFileItem = React.memo(function FinderFileItem({
   const fileVersion = displayName && displayName !== item.name && (item.type === 'file' || item.type === 'textbook')
     ? new Date(item.createdAt).toLocaleString(i18n.language)
     : undefined;
+  const titleWithSource = memorySource ? `${shownName} · ${memorySource}` : shownName;
   const rowTitle = snippet
-    ? `${shownName}\n${matchSource === 'index' ? `${t('learningHub:finder.matchFromIndex')} ` : ''}${snippet}`
-    : fileVersion ? `${shownName} · ${fileVersion}` : shownName;
+    ? `${titleWithSource}\n${indexLabel ? `${indexLabel} ` : ''}${snippet}`
+    : fileVersion ? `${shownName} · ${fileVersion}` : titleWithSource;
 
   if (viewMode === 'list') {
     const activeDropTarget = isDropTarget && item.type === 'folder';
@@ -517,13 +527,17 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               <Star size={useComfortableList ? 14 : 12} className="text-warning shrink-0" />
             )}
             {/* ★ 记忆 badge */}
-            {memoryMeta && (
+            {memoryMeta && !isEditing && (
               <>
-                <span className={cn('px-1 py-0 rounded text-2xs font-medium shrink-0', MEMORY_TYPE_STYLES[memoryMeta.memoryType] || 'bg-muted')}>
-                  {t(`learningHub:finder.memoryMeta.type.${memoryMeta.memoryType}`, memoryMeta.memoryType)}
+                <span className={cn('px-1 py-0 rounded text-2xs font-medium shrink-0 whitespace-nowrap',
+                  isSelected ? 'bg-primary-foreground/15 text-primary-foreground' : memoryMeta.memoryType ? MEMORY_TYPE_STYLES[memoryMeta.memoryType] : 'bg-muted')}>
+                  {memorySource}
+                  {memoryMeta.memoryType && <span className={memorySource ? 'hidden @[270px]/finder-row:inline' : undefined}>
+                    {memorySource && ' · '}{t(`learningHub:finder.memoryMeta.type.${memoryMeta.memoryType}`, memoryMeta.memoryType)}
+                  </span>}
                 </span>
-                {memoryMeta.memoryPurpose !== 'memorized' && MEMORY_PURPOSE_STYLES[memoryMeta.memoryPurpose] && (
-                  <span className={cn('px-1 py-0 rounded text-2xs shrink-0', MEMORY_PURPOSE_STYLES[memoryMeta.memoryPurpose] || 'bg-muted')}>
+                {Object.hasOwn(MEMORY_PURPOSE_STYLES, memoryMeta.memoryPurpose) && (
+                  <span className={cn('hidden @[540px]/finder-row:inline px-1 py-0 rounded text-2xs shrink-0', MEMORY_PURPOSE_STYLES[memoryMeta.memoryPurpose])}>
                     {t(`learningHub:finder.memoryMeta.purpose.${memoryMeta.memoryPurpose}`, memoryMeta.memoryPurpose)}
                   </span>
                 )}
@@ -533,10 +547,16 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               </>
             )}
           </div>
-          {useComfortableList && excerpt && !isEditing ? (
-            <div className={cn('min-w-0 truncate text-caption leading-4',
+          {!isEditing && (excerpt || (indexLabel && snippet)) ? (
+            <div className={cn('min-w-0 truncate text-caption leading-4', excerpt && 'flex',
               isSelected ? 'text-primary-foreground' : 'text-muted-foreground')}>
-              {excerpt.before}<mark className="rounded-sm bg-amber-300/40 text-inherit">{excerpt.match}</mark>{excerpt.after}
+              {excerpt ? (
+                <>
+                  <span className="min-w-0 max-w-[40%] truncate whitespace-pre">{excerpt.before}</span>
+                  <mark className="max-w-full shrink-0 truncate rounded-sm bg-amber-300/40 text-inherit">{excerpt.match}</mark>
+                  <span className="min-w-0 flex-1 truncate whitespace-pre">{excerpt.after}</span>
+                </>
+              ) : `${indexLabel} ${snippet}`}
             </div>
           ) : !compact && useComfortableList && (
             <div className={cn(
@@ -795,6 +815,11 @@ export const FinderFileItem = React.memo(function FinderFileItem({
             <Check size={9} strokeWidth={3} />
           </span>
         )}
+        {memorySource && (
+          <span className="pointer-events-none absolute -top-1 -right-4 rounded bg-background px-1 text-2xs font-medium text-foreground shadow-2xs">
+            {memorySource}
+          </span>
+        )}
       </div>
       
       {/* Reserve two lines in the actual font without letting flex crop the second line. */}
@@ -932,6 +957,10 @@ export const SortableFinderFileItem = React.memo(function SortableFinderFileItem
   ...props
 }: SortableFinderFileItemProps) {
   const isFolder = props.item.type === 'folder';
+  const { t } = useTranslation('learningHub');
+  const label = props.displayName || props.item.name;
+  const source = props.item.type === 'note' && props.item.metadata?.isMemory === true
+    ? t('finder.memoryMeta.source') : undefined;
 
   const {
     attributes,
@@ -996,7 +1025,7 @@ export const SortableFinderFileItem = React.memo(function SortableFinderFileItem
       onContextMenu={(event) => {
         if (event.target === event.currentTarget && !props.isEditing) props.onContextMenu?.(event);
       }}
-      aria-label={props.displayName || props.item.name || undefined}
+      aria-label={source ? `${label} · ${source}` : label || undefined}
       className={props.viewMode === 'grid' ? 'flex w-full max-w-[132px] justify-center min-w-0 outline-none' : 'h-full min-w-0 outline-none'}
     >
       <FinderFileItem

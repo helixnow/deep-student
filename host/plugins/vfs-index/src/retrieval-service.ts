@@ -7,6 +7,7 @@
  * so tests can exercise both successful and failing routes without network/native
  * dependencies.
  */
+import { checkedEmbeddingBatch } from './vector-validation.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type {
@@ -306,7 +307,13 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMes
 
 // ---------------------------------------------------------------- service
 
+// Only internally issued tool signals designate a shared query. Do not use
+// a caller's potentially long-lived session signal as a cache key.
+const queryVectors = Symbol('queryVectors');
+type ScopedQuery = UnifiedRetrievalRequest & { [queryVectors]?: Map<string, number[]> };
+
 export class VfsUnifiedRetriever {
+  private readonly toolVectors = new WeakMap<AbortSignal, Map<string, number[]>>();
   private readonly db: SqlExecutor;
   private readonly blobsDir: string;
   private readonly blobConfine: BlobConfine | undefined;
@@ -327,8 +334,28 @@ export class VfsUnifiedRetriever {
     this.logger = deps.logger;
   }
 
-  async search(request: UnifiedRetrievalRequest): Promise<UnifiedRetrievalResponse> {
-    return this.searchWithScope(request, false);
+  createQuerySignal(parent: AbortSignal | null): AbortSignal {
+    const signal = parent ? AbortSignal.any([parent]) : new AbortController().signal;
+    this.toolVectors.set(signal, new Map());
+    return signal;
+  }
+
+  /** Only a scope issued by this retriever carries a per-tool embedding cache.
+   * Ordinary cancellation belongs to the caller, outside the search API. */
+  searchForTool(request: UnifiedRetrievalRequest, signal: AbortSignal | null): Promise<UnifiedRetrievalResponse> {
+    return signal && this.toolVectors.has(signal) ? this.search(request, signal) : this.search(request);
+  }
+
+  async search(request: UnifiedRetrievalRequest, signal?: AbortSignal | null): Promise<UnifiedRetrievalResponse> {
+    const vectors = signal && this.toolVectors.get(signal);
+    const scoped: ScopedQuery = vectors ? { ...request, [queryVectors]: vectors } : request;
+    return this.searchWithScope(scoped, false);
+  }
+
+  // The desktop text search consumes fused results only. It cannot trigger
+  // image fallback, so avoid resolving two OCR catalogs on every search.
+  async searchTextResults(request: UnifiedRetrievalRequest): Promise<UnifiedRetrievalResponse['result']> {
+    return (await this.searchWithScope(request, false, request.queryModality === 'text')).result;
   }
 
   async searchMultimodal(request: UnifiedRetrievalRequest): Promise<UnifiedRetrievalResponse> {
@@ -347,15 +374,18 @@ export class VfsUnifiedRetriever {
   private async searchWithScope(
     request: UnifiedRetrievalRequest,
     multimodalOnly: boolean,
+    textResultsOnly = false,
   ): Promise<UnifiedRetrievalResponse> {
     validateRetrievalRequest(request);
     const mountScope =
       request.folderIds !== null && request.folderIds.length > 0
         ? resolveRetrievalMountScope(this.db, request.folderIds)
         : null;
-    const { snapshot, profiles, observerConfigId } = await this.capabilitySnapshotInner(true);
+    const { snapshot, profiles, observerConfigId } = await this.capabilitySnapshotInner(true, textResultsOnly);
     const skippedCircuitFailures = circuitOpenRouteFailures(profiles, request.queryModality, multimodalOnly);
-    const plan = planRetrieval(snapshot, request.queryModality, profiles, request.topK);
+    const editionQuery = !request.skipEditionRanking && !multimodalOnly && request.queryModality === 'text'
+      ? request.queryText : null;
+    const plan = planRetrieval(snapshot, request.queryModality, profiles, request.topK, editionQuery);
     if (multimodalOnly) {
       plan.routes = plan.routes.filter((route) => route.kind === 'multimodal_text' || route.kind === 'multimodal_image');
     }
@@ -424,7 +454,17 @@ export class VfsUnifiedRetriever {
 
     normalizeRouteFamilyWeights(plan.routes);
     routeResults = applyPlanRouteWeights(routeResults, plan.routes);
-    const result = fuseRouteResults(routeResults, plan.topK);
+    if (request.visibility) {
+      const routes = routeResults.filter((row): row is RetrievalRouteResult => 'route' in row);
+      const visible = request.visibility(routes.flatMap(row => row.hits.map(hit => hit.identity.resourceId)));
+      for (const row of routes) {
+        row.hits = row.hits.flatMap(hit => {
+          const binding = visible.get(hit.identity.resourceId);
+          return binding === undefined ? [] : [binding ? { ...hit, ...binding } : hit];
+        });
+      }
+    }
+    const result = fuseRouteResults(routeResults, plan.topK, editionQuery);
     if (multimodalOnly) result.hits = result.hits.filter(isMultimodalScopeHit);
     this.attachMediaTimeRanges?.(result.hits);
     result.failures = [...skippedCircuitFailures, ...result.failures];
@@ -480,7 +520,7 @@ export class VfsUnifiedRetriever {
   }
 
   private async executeRoute(
-    request: UnifiedRetrievalRequest,
+    request: ScopedQuery,
     route: import('../api.ts').PlannedRetrievalRoute,
     mountScope: RetrievalMountScope | null,
   ): Promise<import('../api.ts').RetrievalHit[]> {
@@ -499,11 +539,20 @@ export class VfsUnifiedRetriever {
         if (lance === null) throw new RetrievalRuntimeError('Lance vector store is not available');
         const modelId = requiredModelId(route);
         const query = requiredQueryText(request);
-        const vectors = await this.runtime.callEmbeddingApi([query], modelId);
-        const embedding = vectors[0];
-        if (embedding === undefined) throw new RetrievalRuntimeError('文本嵌入 API 返回空结果');
+        // The shared-folder and memory searches still perform their own scoped
+        // vector lookups. Publish only a validated vector, never hits or errors.
+        const cache = route.expectedModelFingerprint ? request[queryVectors] : undefined;
+        const key = JSON.stringify([query, modelId, route.profileId, route.expectedModelFingerprint, route.dimension]);
+        const cached = cache?.get(key);
+        let embedding = cached;
+        if (!embedding) {
+          const vectors = await this.runtime.callEmbeddingApi([query], modelId);
+          if (!vectors.length) throw new RetrievalRuntimeError('文本嵌入 API 返回空结果');
+          embedding = checkedEmbeddingBatch(vectors, 1)[0]!;
+        }
         validateDimension(route, embedding);
         await this.validateRuntimeFingerprint(route);
+        if (!cached) cache?.set(key, embedding);
         const rows = await lance.vectorSearchProfileFull(
           requiredProfileId(route), embedding, route.fetchLimit, null,
           vectorResourceIds, request.resourceTypes, mountScope?.mountedResourceIds ?? null,
@@ -515,8 +564,8 @@ export class VfsUnifiedRetriever {
         const vectors = await this.runtime.callMultimodalEmbeddingApi(
           [MultimodalInput.text(requiredQueryText(request))], requiredModelId(route),
         );
-        const embedding = vectors[0];
-        if (embedding === undefined) throw new RetrievalRuntimeError('多模态文本嵌入 API 返回空结果');
+        if (!vectors.length) throw new RetrievalRuntimeError('多模态文本嵌入 API 返回空结果');
+        const embedding = checkedEmbeddingBatch(vectors, 1)[0]!;
         validateDimension(route, embedding);
         await this.validateRuntimeFingerprint(route);
         const rows = await lance.vectorSearchProfileFull(
@@ -536,8 +585,8 @@ export class VfsUnifiedRetriever {
           [MultimodalInput.imageBase64(raw, mediaType === '' ? 'image/png' : mediaType)],
           requiredModelId(route),
         );
-        const embedding = vectors[0];
-        if (embedding === undefined) throw new RetrievalRuntimeError('多模态图片嵌入 API 返回空结果');
+        if (!vectors.length) throw new RetrievalRuntimeError('多模态图片嵌入 API 返回空结果');
+        const embedding = checkedEmbeddingBatch(vectors, 1)[0]!;
         validateDimension(route, embedding);
         await this.validateRuntimeFingerprint(route);
         const rows = await lance.vectorSearchProfileFull(
@@ -565,6 +614,7 @@ export class VfsUnifiedRetriever {
 
   private async capabilitySnapshotInner(
     repairProfiles: boolean,
+    textResultsOnly = false,
   ): Promise<{ snapshot: CapabilitySnapshot; profiles: IndexProfileCapability[]; observerConfigId: string | null }> {
     if (repairProfiles && this.lanceStore !== null) {
       const initial = listActiveProfiles(this.db, null);
@@ -590,13 +640,13 @@ export class VfsUnifiedRetriever {
     const configuredModels = new Map(configs.map((config) => [config.id, config]));
     let structured: ReadonlyArray<readonly [RetrievalApiConfig, OcrEngineType]> = [];
     try {
-      structured = await this.runtime.getStructuredOcrCandidates();
+      if (!textResultsOnly) structured = await this.runtime.getStructuredOcrCandidates();
     } catch {
       structured = [];
     }
     let freeText: OcrRuntimeCandidate[] = [];
     try {
-      freeText = await this.runtime.getFreeTextOcrCandidates();
+      if (!textResultsOnly) freeText = await this.runtime.getFreeTextOcrCandidates();
     } catch {
       freeText = [];
     }

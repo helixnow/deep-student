@@ -129,6 +129,9 @@ export const VFS_ALL_TABLE_NAMES: readonly string[] = [
   'question_sync_logs',
   'memory_config',
   'memory_audit_log',
+  'memory_write_guards',
+  'study_claims',
+  'study_claim_edges',
   'memory_write_idempotency',
   'vfs_indexing_config',
   'vfs_index_units',
@@ -807,6 +810,40 @@ export const V20261202_STUDY_SPACE_MEMORY_FOLDER: MigrationDefSpec = {
   expectedIndexes: ['idx_vfs_study_space_profiles_memory_folder_unique'],
 };
 
+export const V20261221_MEMORY_WRITE_GUARDS: MigrationDefSpec = {
+  refineryVersion: 20261221,
+  name: 'memory_write_guards',
+  file: 'vfs/V20261221__memory_write_guards.sql',
+  expectedTables: ['memory_write_guards'],
+  expectedIndexes: ['idx_memory_write_guard_expiry'],
+  idempotent: true,
+};
+
+export const V20261222_MEMORY_FLUSH_REVOCATION: MigrationDefSpec = {
+  refineryVersion: 20261222,
+  name: 'memory_flush_revocation',
+  file: 'vfs/V20261222__memory_flush_revocation.sql',
+  expectedTables: ['memory_write_guards'],
+  idempotent: true,
+};
+
+export const V20261223_STUDY_CLAIMS: MigrationDefSpec = {
+  refineryVersion: 20261223,
+  name: 'study_claims',
+  file: 'vfs/V20261223__study_claims.sql',
+  expectedTables: ['study_claims', 'study_claim_edges'],
+  expectedIndexes: ['idx_study_scope', 'idx_study_source', 'idx_study_resource'],
+  idempotent: true,
+};
+
+export const V20261224_MEMORY_GUARD_UPSERTS: MigrationDefSpec = {
+  refineryVersion: 20261224,
+  name: 'memory_guard_upserts',
+  file: 'vfs/V20261224__memory_guard_upserts.sql',
+  expectedTables: ['memory_write_guards'],
+  idempotent: true,
+};
+
 export const VFS_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20260130_INIT,
   V20260131_CHANGE_LOG,
@@ -885,11 +922,15 @@ export const VFS_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20261125_MASTERY_STATES_LIFECYCLE,
   V20261129_SYNC_CONFLICTS,
   V20261202_STUDY_SPACE_MEMORY_FOLDER,
+  V20261221_MEMORY_WRITE_GUARDS,
+  V20261222_MEMORY_FLUSH_REVOCATION,
+  V20261223_STUDY_CLAIMS,
+  V20261224_MEMORY_GUARD_UPSERTS,
 ];
 
 export const VFS_SCHEMA_VERSION: number = VFS_MIGRATIONS[VFS_MIGRATIONS.length - 1]!.refineryVersion;
 
-export const VFS_TABLE_COUNT = 71;
+export const VFS_TABLE_COUNT = 74;
 
 export const VFS_VIEW_COUNT = 1;
 

@@ -113,6 +113,7 @@
     "explainPrompt": "Please summarize the key implementation changes made by {{agent}} ({{files}}) and highlight takeaways worth saving as notes or flashcards.",
     "takeover": "Take Over",
     "releaseTakeover": "Resume Auto",
+    "stopFailed": "Could not stop this task. Check its status and try again.",
     "interrupt": "Stop"
   },
   "peerStrip": {
@@ -132,6 +133,7 @@
     "circuitBreaker": "Auto-Hop Limit Reached",
     "externalActive": "External CLI Running",
     "boardCount": "Board {{count}}",
+    "controlFailed": "Could not update this task. Check its status and try again.",
     "pause": "Pause",
     "resume": "Resume",
     "continueHops": "Continue",

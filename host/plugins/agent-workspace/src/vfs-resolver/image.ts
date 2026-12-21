@@ -2,7 +2,7 @@
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
 import { rustTrim } from '../../../../platform/util/portable.ts';
 import type { VfsReposService } from '../../../vfs-repos/api.ts';
-import { imageOcrTextRow } from '../../repository/vfs-resolver-repository.ts';
+import { imageOcrTextRow, readableFileId } from '../../repository/vfs-resolver-repository.ts';
 import { escapeXmlAttr, escapeXmlContent, imageBlock, inferMediaTypeFromName, resolveImageInjectModes, textBlock,
   type ContentBlock, type VfsResolverLogger, type VfsResourceRef } from './model.ts';
 
@@ -25,14 +25,16 @@ function hasCompressedImage(db: SqlExecutor, blobsDir: string, sourceId: string,
 export function resolveImage(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,
   isMultimodal: boolean, logger: VfsResolverLogger, services: ImageResolverServices): ContentBlock[] {
   const [includeImage, includeOcr, downgraded] = resolveImageInjectModes(ref.injectModes?.image, isMultimodal);
+  const fileId = readableFileId(db, ref.sourceId);
+  if (fileId === null) return [textBlock(`[图片加载失败: ${ref.name}]`)];
   const blocks: ContentBlock[] = [];
   if (downgraded) {
     blocks.push(textBlock('<system_note>模型不支持图片输入，已自动降级为 OCR 文本注入。</system_note>'));
   }
   if (includeImage) {
-    const compressed = hasCompressedImage(db, blobsDir, ref.sourceId, services);
+    const compressed = hasCompressedImage(db, blobsDir, fileId, services);
     try {
-      const content = services.vfsRepo.files.getContent(db, blobsDir, ref.sourceId);
+      const content = services.vfsRepo.files.getContent(db, blobsDir, fileId);
       if (content !== null) {
         blocks.push(imageBlock(compressed ? 'image/jpeg' : inferMediaTypeFromName(ref.name), content));
       } else {
@@ -43,7 +45,7 @@ export function resolveImage(db: SqlExecutor, blobsDir: string, ref: VfsResource
     }
   }
   if (includeOcr) {
-    const ocr = imageOcrTextRow(db, ref.sourceId);
+    const ocr = imageOcrTextRow(db, fileId);
     if (ocr !== null && rustTrim(ocr) !== '') {
       blocks.push(textBlock(`<image_ocr name="${escapeXmlAttr(ref.name)}">${escapeXmlContent(ocr)}</image_ocr>`));
     }

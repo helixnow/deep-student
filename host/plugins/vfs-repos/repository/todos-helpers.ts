@@ -265,13 +265,23 @@ export function stepDueDate(from: LocalDate, rule: TodoRepeatRule): LocalDate | 
 }
 
 export function computeNextDueDate(rule: TodoRepeatRule, from: LocalDate, today: LocalDate): LocalDate | null {
-  let next = stepDueDate(from, rule);
-  let guard = 0;
-  while (next !== null && diffDays(next, today) < 0) {
-    next = stepDueDate(next, rule);
-    guard++;
-    if (guard > 5000) return null;
+  // Skip whole cycles before today without losing the weekday phase or month-end anchor.
+  const interval = Math.max(1, rule.interval);
+  const days = diffDays(today, from);
+  if (days > 0 && rule.freq === 'monthly') {
+    const months = (today.year - from.year) * 12 + today.month - from.month;
+    if (months > interval) from = addMonths(from, Math.floor((months - 1) / interval) * interval) ?? from;
+  } else if (days > 0 && rule.freq !== 'yearly') {
+    const stride = rule.freq === 'weekdays' ? 1 : rule.freq === 'weekly' ? interval * 7 : interval;
+    from = addDays(from, Math.floor((days - 1) / stride) * stride) ?? from;
   }
+  let next = stepDueDate(from, rule);
+  while (next !== null && diffDays(next, today) < 0) {
+    if (diffDays(next, from) <= 0) return null;
+    from = next;
+    next = stepDueDate(from, rule);
+  }
+  if (next && next.year > 9999) return null;
   if (next && rule.until && formatDate(next) > rule.until) return null;
   return next;
 }
@@ -294,20 +304,26 @@ export function shiftReminder(reminder: string, oldDue: LocalDate, newDue: Local
 }
 
 
-/** 日期和时间都是本地日历字段，按墙钟分钟换算以免跨夏令时改变偏移。 */
+/** 旧快捷提醒按墙钟差存储，新提醒按实际提前量计算。手选提醒仅在派生下一期时平移。 */
 export function rescheduledReminder(
   current: { dueDate?: string; dueTime?: string; reminder?: string },
   dueDate: string | null, dueTime: string | null,
+  customReminder: string | null = current.reminder ?? null,
 ): string | null {
-  if (!current.reminder || !current.dueDate) return current.reminder ?? null;
-  // 旧数据不记录来源。仅随动与详情快捷方式一致的准点、提前15分和提前1小时。
-  const due = Date.parse(current.dueDate + 'T' + (current.dueTime || '09:00') + ':00Z');
-  const offset = (due - Date.parse(current.reminder + 'Z')) / 60_000;
-  if (offset !== 0 && offset !== 15 && offset !== 60) return current.reminder;
+  if (!current.reminder || !current.dueDate) return customReminder;
+  if (current.dueDate === dueDate && (current.dueTime ?? null) === dueTime) return current.reminder;
+  const due = current.dueDate + 'T' + (current.dueTime || '09:00');
+  const wallMinutes = (Date.parse(due + 'Z') - Date.parse(current.reminder + 'Z')) / 60_000;
+  // 秋季回拨时 01:55 有两个时刻，先用墙钟差识别 02:10 提前 15 分钟。
+  const presets = [0, 15, 60];
+  const offset = presets.includes(wallMinutes) ? wallMinutes
+    : (Date.parse(due) - Date.parse(current.reminder)) / 60_000;
+  if (!presets.includes(offset)) return customReminder;
   if (!dueDate) return null;
-  const next = Date.parse(dueDate + 'T' + (dueTime || '09:00') + ':00Z');
-  if (!Number.isFinite(next)) return current.reminder;
-  return new Date(next - offset * 60_000).toISOString().slice(0, 16);
+  const next = Date.parse(dueDate + 'T' + (dueTime || '09:00'));
+  if (!Number.isFinite(next)) return customReminder;
+  const reminder = new Date(next - offset * 60_000);
+  return `${localDateString(reminder)}T${pad2(reminder.getHours())}:${pad2(reminder.getMinutes())}`;
 }
 
 /** 后继关系属于这条任务，不能由复制/导入的规则指向另一条任务。 */

@@ -61,4 +61,18 @@ describe('会话正文搜索', () => {
     await act(() => vi.advanceTimersByTimeAsync(300));
     expect(result.current.results[0].sessionId).toBe('s3');
   });
+
+  it('切换关键词后迟到的正文结果不会继续查询跨页会话', async () => {
+    let finish!: (value: unknown) => void;
+    search.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const sessions: [] = [];
+    const { result, rerender } = renderHook((query: string) => useContentSearch(query, 300, sessions), {
+      initialProps: 'history',
+    });
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    rerender('next');
+    await act(async () => { finish([{ sessionId: 'older' }]); });
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(result.current.results).toEqual([]);
+  });
 });

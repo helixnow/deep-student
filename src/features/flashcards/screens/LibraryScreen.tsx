@@ -340,6 +340,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const importCsv = useFlashcardsLibraryStore((state) => state.importCsv);
 
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [searchReset, setSearchReset] = useState(0);
   const [lastAnchorId, setLastAnchorId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(
     () => peekPendingLibraryCardFocus()?.cardId ?? initialHydratedView?.expandedId ?? null,
@@ -373,7 +374,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   });
   const [draftFront, setDraftFront] = useState('');
   const [draftBack, setDraftBack] = useState('');
-  const [draftDeck, setDraftDeck] = useState('');
+  // null means no draft yet. An empty string is an explicit ungrouped deck.
+  const [draftDeck, setDraftDeck] = useState<string | null>(null);
   const [draftTags, setDraftTags] = useState('');
   const [draftTemplateId, setDraftTemplateId] = useState<string | null>(null);
   const [composerSessionKey, setComposerSessionKey] = useState(0);
@@ -464,6 +466,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   useEffect(() => {
     return subscribePendingLibraryCardFocus((focus) => {
       if (!focus?.cardId) return;
+      setSearchReset((key) => key + 1);
       savedScrollTopRef.current = 0;
       scrollRestoredRef.current = true;
       setExpandedId(focus.cardId);
@@ -530,7 +533,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   // 数据刷新后修剪失效的选择 / 展开 / 删除确认目标（加载中或尚未首载完成时保留待恢复的展开目标）。
   useEffect(() => {
-    if (listPending) return;
+    // The mount effect above may already have requested a fresh page while
+    // this render still has the previous page. An error is not an empty page.
+    if (listPending || loadError || useFlashcardsLibraryStore.getState().loading) return;
     const ids = new Set(items.map((item) => item.id));
     setSelectedIds((prev) => {
       const next = new Set(Array.from(prev).filter((id) => ids.has(id)));
@@ -567,7 +572,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     }
     setDeleteCandidateId((prev) => (prev && !ids.has(prev) ? null : prev));
     setLastAnchorId((prev) => (prev && !ids.has(prev) ? null : prev));
-  }, [items, listPending]);
+  }, [items, listPending, loadError]);
 
   useEffect(() => {
     setPageJumpInput(String(page));
@@ -602,7 +607,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     }
   }, [loading, pageJumpInput, page, pageCount, handleGoToPage]);
 
-  const rowBusy = busyCardId !== null || bulkBusy;
+  // A dimmed list may still belong to the previous page. The toolbar, mobile
+  // header and keyboard shortcuts must wait for the same rows as pointer input.
+  const rowBusy = listPending || busyCardId !== null || bulkBusy || creating;
 
   // 已生成未入队（inbox）与已入队队列（scheduled）分区渲染，视觉上隔离两条队列。
   // deferredItems 防止大页切换（如 100 张含数学公式卡）阻塞交互帧；
@@ -706,10 +713,25 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   const clearSelection = useCallback(() => {
     setMoveTarget(null);
-    setSelectedIds(new Set());
+    setSelectedIds((prev) => prev.size ? new Set() : prev);
     setLastAnchorId(null);
     disarmBulkDelete();
   }, [disarmBulkDelete]);
+
+  // “全选本页”以及二次确认只属于发起它们的那一页。父子牌组或
+  // 搜索结果可能有相同的卡片 ID，不能仅用刷新后的 ID 集合判断。
+  useLayoutEffect(() => {
+    clearSelection();
+    setDeleteCandidateId(null);
+  }, [page, pageSize, query, statusFilter, deckFilter, sortKey, sortDir, clearSelection]);
+
+  useEffect(() => {
+    if (rowBusy) {
+      disarmBulkDelete();
+      setDeleteCandidateId(null);
+    }
+    if (selectedCards.length === 0) setMoveTarget(null);
+  }, [rowBusy, selectedCards.length, disarmBulkDelete]);
 
   const visibleItemsRef = useRef(visibleItems);
   visibleItemsRef.current = visibleItems;
@@ -717,8 +739,6 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   lastAnchorIdRef.current = lastAnchorId;
   const allVisibleSelectedRef = useRef(allVisibleSelected);
   allVisibleSelectedRef.current = allVisibleSelected;
-  const deleteCandidateIdRef = useRef(deleteCandidateId);
-  deleteCandidateIdRef.current = deleteCandidateId;
 
   const handleToggleSelect = useCallback((cardId: string, shiftKey: boolean) => {
     setSelectedIds((prev) => {
@@ -782,13 +802,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     setDeleteCandidateId(cardId);
   }, []);
 
-  const handleCancelDelete = useCallback(() => {
+  const handleCancelDelete = useCallback((cardId: string) => {
     setDeleteCandidateId(null);
+    rowRefs.current.get(cardId)?.focus();
   }, []);
 
-  const handleConfirmDelete = useCallback(() => {
-    const cardId = deleteCandidateIdRef.current;
-    if (!cardId) return;
+  const handleConfirmDelete = useCallback((cardId: string) => {
     void deleteCard(cardId).finally(() => {
       setDeleteCandidateId((prev) => (prev === cardId ? null : prev));
     });
@@ -815,7 +834,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     event: React.KeyboardEvent<HTMLLIElement>,
     cardId: string,
   ) => {
-    if (event.target !== event.currentTarget || isComposingKeyEvent(event)) return;
+    if (rowBusy || event.target !== event.currentTarget || isComposingKeyEvent(event)) return;
     const order = visibleItemsRef.current.map((card) => card.id);
     const index = order.indexOf(cardId);
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -838,7 +857,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       event.preventDefault();
       setDeleteCandidateId(cardId);
     }
-  }, [handleToggleExpand, handleToggleSelect]);
+  }, [rowBusy, handleToggleExpand, handleToggleSelect]);
 
   const registerRowRef = useCallback((cardId: string, element: HTMLLIElement | null) => {
     if (element) rowRefs.current.set(cardId, element);
@@ -864,16 +883,23 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   };
 
   const showMovePanel = useCallback(() => {
+    disarmBulkDelete();
     setMoveTarget('');
     setImportPanelMode(null);
     resetScrollPosition();
-  }, [resetScrollPosition]);
+  }, [disarmBulkDelete, resetScrollPosition]);
 
   const submitMove = async () => {
     const deck = moveTarget?.trim();
     if (rowBusy || !deck || !selectedCards.length) return;
     const moved = await useFlashcardsLibraryStore.getState().bulkMove(selectedCards.map((card) => card.id), deck);
-    if (!moved) return;
+    if (!moved) {
+      // 部分失败时，「全部牌组」仍显示已经移走的卡。重试只保留未到目标的卡。
+      const remaining = useFlashcardsLibraryStore.getState().items
+        .filter((card) => extractCardDeckPath(card) !== deck);
+      setSelectedIds((prev) => new Set(remaining.filter((card) => prev.has(card.id)).map((card) => card.id)));
+      return;
+    }
     clearSelection();
     showGlobalNotification('success', translate('library.movedTo', { deck, count: selectedCards.length }));
   };
@@ -903,6 +929,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   };
 
   const handleBulkDelete = () => {
+    if (rowBusy || selectedCards.length === 0) return;
     if (!bulkDeleteArmed) {
       setBulkDeleteArmed(true);
       if (bulkDisarmTimer.current !== null) window.clearTimeout(bulkDisarmTimer.current);
@@ -920,6 +947,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   };
 
   const handleClearFilters = () => {
+    // Cancel even an unsubmitted debounce when the stored query is already empty.
+    setSearchReset((key) => key + 1);
     resetScrollPosition();
     void useFlashcardsLibraryStore.getState().clearFilters();
   };
@@ -939,10 +968,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     && draftFront.trim().length > 0
     && (draftMode === 'cloze' ? hasValidCloze(draftFront) : draftBack.trim().length > 0);
   const openComposerWithDefaultDeck = useCallback(() => {
-    setDraftDeck((prev) => {
-      if (prev.trim()) return prev;
-      return deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : '';
-    });
+    setDraftDeck((prev) => prev ?? (deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : ''));
     setDraftMode((prev) => (prev === 'occlusion' ? 'basic' : prev));
     setImportPanelMode(null);
     setComposerSessionKey((seq) => seq + 1);
@@ -953,7 +979,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     if (!autoOpenComposer) return;
     const requestedMode = autoOpenComposerMode ?? 'basic';
     const fallbackDeck = deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : '';
-    setDraftDeck((prev) => (prev.trim() ? prev : fallbackDeck));
+    setDraftDeck((prev) => prev ?? fallbackDeck);
     setDraftMode(requestedMode);
     if (requestedMode === 'occlusion') {
       setOcclusionDetail(
@@ -990,7 +1016,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       && (draftMode === 'cloze' ? hasValidCloze(effectiveFront) : effectiveBack.trim().length > 0);
     if (!effectiveValid) return;
     submittingDraftRef.current = true;
-    const targetDeck = draftDeck.trim();
+    const targetDeck = draftDeck?.trim();
     const tags = parseTagsInput(draftTags);
     void createCard({
       front: effectiveFront,
@@ -1008,6 +1034,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         setDraftFront('');
         setDraftBack('');
         setDraftTags('');
+        setDraftDeck(null);
         setDraftTemplateId(null);
         setDraftMode('basic');
         setComposerSessionKey((seq) => seq + 1);
@@ -1439,9 +1466,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   const closeComposer = useCallback(() => {
     if (!creating && !occlusionSaveBridge.saving) {
+      if (!draftFront && !draftBack && !draftTags && draftDeck === (deckFilter ?? '')) {
+        setDraftDeck(null);
+      }
       setComposerOpen(false);
     }
-  }, [creating, occlusionSaveBridge.saving]);
+  }, [creating, occlusionSaveBridge.saving, draftFront, draftBack, draftTags, draftDeck, deckFilter]);
   const handleOpenOcclusionBuilder = useCallback(() => {
     const defaultDeckName = deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined;
     setImportPanelMode(null);
@@ -1597,6 +1627,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             size="sm"
             aria-pressed={draftMode === 'basic'}
             data-testid="fc-lib-create-mode-basic"
+            disabled={creating || occlusionSaveBridge.saving}
             onClick={() => setDraftMode('basic')}
             className={cn(
               'h-8 flex-1 rounded-md px-3 text-sm font-medium sm:flex-initial',
@@ -1614,6 +1645,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             size="sm"
             aria-pressed={draftMode === 'cloze'}
             data-testid="fc-lib-create-mode-cloze"
+            disabled={creating || occlusionSaveBridge.saving}
             onClick={() => setDraftMode('cloze')}
             className={cn(
               'h-8 flex-1 rounded-md px-3 text-sm font-medium sm:flex-initial',
@@ -1631,6 +1663,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             size="sm"
             aria-pressed={draftMode === 'occlusion'}
             data-testid="fc-lib-create-mode-occlusion"
+            disabled={creating || occlusionSaveBridge.saving}
             onClick={() => setDraftMode('occlusion')}
             className={cn(
               'h-8 flex-1 rounded-md px-3 text-sm font-medium sm:flex-initial',
@@ -1649,6 +1682,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             variant="ghost"
             size="sm"
             data-testid="fc-lib-create-insert-cloze"
+            disabled={creating}
             onClick={() => handleInsertDraftCloze(draftFrontRef.current)}
             className={cn('!h-9 !min-h-0 gap-1.5 bg-foreground/[0.04] px-3 text-xs hover:bg-foreground/[0.08]', coarseHitClassFor32)}
           >
@@ -1665,7 +1699,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         <div data-testid="image-occlusion-builder-inline">
           <ImageOcclusionBuilderPanel
             initialDetail={occlusionDetail}
-            defaultDeckName={draftDeck.trim() || (deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined)}
+            defaultDeckName={draftDeck?.trim() || (deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined)}
             deckSuggestions={namedDeckPaths}
             hideHeader
             hideFooterActions={mobileChrome}
@@ -1683,6 +1717,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             <textarea
               ref={draftFrontRef}
               data-testid="fc-lib-create-front"
+              disabled={creating}
               autoFocus
               rows={mobileChrome ? 5 : 3}
               value={draftFront}
@@ -1706,6 +1741,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             <textarea
               ref={draftBackRef}
               data-testid="fc-lib-create-back"
+              disabled={creating}
               rows={mobileChrome ? 4 : 3}
               value={draftBack}
               onChange={(event) => setDraftBack(event.target.value)}
@@ -1723,6 +1759,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 onChange={(event) => setDraftTags(event.target.value)}
                 placeholder={translate('library.create.tagsPlaceholder', { defaultValue: 'e.g. Calculus, Key concept' })}
                 data-testid="fc-lib-create-tags"
+                disabled={creating}
                 className="h-11 text-base font-normal"
               />
             </label>
@@ -1730,7 +1767,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               {t('library.create.deckLabel')}
               <Input
                 data-testid="fc-lib-create-deck"
-                value={draftDeck}
+                disabled={creating}
+                value={draftDeck ?? ''}
                 onChange={(event) => setDraftDeck(event.target.value)}
                 list={`${filtersId}-deck-suggestions`}
                 placeholder={t('library.create.deckPlaceholder')}
@@ -1746,6 +1784,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               {t('library.create.templateLabel')}
               <AppSelect
                 data-testid="fc-lib-create-template"
+                disabled={creating}
                 ariaLabel={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
                 value={selectedTemplate?.id ?? ''}
                 onValueChange={setDraftTemplateId}
@@ -1939,7 +1978,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       ))}
     </div>
   ) : visibleItems.length === 0 ? (
-    <div className="wb-fc-empty">
+    <div className="wb-fc-empty" role="status">
       <Stack size={28} className="text-muted-foreground/50" weight="duotone" />
       <p>{isFiltered ? translate('library.noMatches') : t('library.empty')}</p>
       {isFiltered ? (
@@ -1961,7 +2000,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     <div aria-busy={listPending} className={listPending ? 'fc-lib-list-dimmed' : undefined}>
       <div className="fc-lib-list-head">
         <Checkbox
-          checked={allVisibleSelected}
+          checked={allVisibleSelected || (selectedCards.length > 0 ? 'indeterminate' : false)}
           aria-label={translate('library.selectAll')}
           disabled={rowBusy}
           onClick={handleToggleSelectAll}
@@ -2046,6 +2085,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     <div ref={libraryScreenRef} className="wb-fc-screen fc-lib-screen" data-single-scroll={useMobileSingleScroll ? 'true' : undefined}>
       <div className="wb-fc-toolbar">
         <LibrarySearchBar
+          key={searchReset}
           storeQuery={query}
           placeholder={t('library.searchPlaceholder')}
           searchLabel={t('library.searchLabel')}
@@ -2075,13 +2115,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           <label className="min-w-0 basis-full text-sm sm:flex-1">
             {t('library.moveToDeck')}
             <Input
+              autoFocus
               className="mt-1 h-11 min-w-0 text-base"
               placeholder={t('library.moveDeckPlaceholder')}
               list={`${filtersId}-move-decks`}
               value={moveTarget}
               onChange={(event) => setMoveTarget(event.target.value)}
               onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing) return;
+                if (isComposingKeyEvent(event)) return;
                 if (event.key === 'Escape') setMoveTarget(null);
                 if (event.key === 'Enter') void submitMove();
               }}

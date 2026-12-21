@@ -410,6 +410,7 @@
   },
 
   "error": {
+    "open_resource_failed": "Couldn’t open this resource. Search again and retry.",
     "execute_failed": "Command execution failed",
     "command_not_found": "Command not found",
     "invalid_shortcut": "Invalid shortcut"

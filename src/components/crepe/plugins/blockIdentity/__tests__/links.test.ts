@@ -51,3 +51,27 @@ describe('block link routing', () => {
     await expect(resolveBlockLinkOwner({ noteId: 'old', blockId: 'stable' }, source)).rejects.toThrow('Ambiguous');
   });
 });
+
+it('suppresses a late open error after a newer block link has been followed', async () => {
+  let rejectFirst!: (error: Error) => void;
+  const first = new Promise<never>((_resolve, reject) => { rejectFirst = reject; });
+  const focusBlock = vi.fn(() => true);
+  const onError = vi.fn();
+  const openNote = vi.fn(async (id: string) => id === 'a' ? first : { focusBlock });
+  const dispose = installBlockLinkBridge({
+    resolveTarget: async target => target, openNote, onMissing: vi.fn(), onError,
+  });
+  try {
+    const click = (noteId: string) => window.dispatchEvent(new CustomEvent(BLOCK_LINK_OPEN_EVENT, {
+      detail: { noteId, blockId: 'target-' + noteId },
+    }));
+    click('a');
+    await vi.waitFor(() => expect(openNote).toHaveBeenCalledWith('a'));
+    click('b');
+    await vi.waitFor(() => expect(focusBlock).toHaveBeenCalledWith('target-b'));
+    rejectFirst(new Error('old editor closed'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(onError).not.toHaveBeenCalled();
+    expect(focusBlock).toHaveBeenCalledTimes(1);
+  } finally { dispose(); }
+});

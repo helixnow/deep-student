@@ -12,29 +12,39 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { Play } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
+import { DsButton } from '@/components/ui/DsButton';
 import { dispatchOpenMediaRef } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
 import { formatMediaRefTimestamp } from '@/features/learning-hub/apps/views/media/mediaRefTime';
 
-const nameCache = new Map<string, Promise<string | null>>();
+interface NameRequest {
+  result: Promise<string | null>;
+  readers: number;
+}
 
-/** 解析资源显示名（失败返回 null，不缓存失败以便资源恢复后重试） */
-export function resolveMediaResourceName(resourceId: string): Promise<string | null> {
+const nameCache = new Map<string, NameRequest>();
+
+// 同一回答多处时间戳合用请求，最后一个徽章卸载就释放。重新打开时应重新检查名称和访问权限。
+function getNameRequest(resourceId: string): NameRequest {
   const cached = nameCache.get(resourceId);
   if (cached) return cached;
-  const pending = invoke<{ name?: string; title?: string } | null>('dstu_get', {
+  const result = invoke<{ name?: string; title?: string } | null>('dstu_get', {
     path: `/${resourceId}`,
   })
-    .then((node) => {
-      const name = node?.name || node?.title || null;
-      if (!name) nameCache.delete(resourceId);
-      return name;
-    })
-    .catch(() => {
+    .then((node) => node?.name?.trim() || node?.title?.trim() || null)
+    .catch(() => null);
+  const request = { result, readers: 0 };
+  nameCache.set(resourceId, request);
+  void result.then((name) => {
+    if ((!name || !request.readers) && nameCache.get(resourceId) === request) {
       nameCache.delete(resourceId);
-      return null;
-    });
-  nameCache.set(resourceId, pending);
-  return pending;
+    }
+  });
+  return request;
+}
+
+/** 预览打开时复用徽章的读取结果；无徽章时只合并并发读取。 */
+export function resolveMediaResourceName(resourceId: string): Promise<string | null> {
+  return getNameRequest(resourceId).result;
 }
 
 /** 测试用 */
@@ -54,15 +64,20 @@ export const MediaCitationBadge: React.FC<MediaCitationBadgeProps> = ({
   className,
 }) => {
   const { t } = useTranslation(['learningHub']);
-  const [name, setName] = useState<string | null>(null);
+  const [resolved, setResolved] = useState<{ id: string; name: string | null } | null>(null);
+  const name = resolved?.id === resourceId ? resolved.name : null;
 
   useEffect(() => {
     let alive = true;
-    void resolveMediaResourceName(resourceId).then((resolved) => {
-      if (alive) setName(resolved);
+    const request = getNameRequest(resourceId);
+    request.readers++;
+    void request.result.then((value) => {
+      if (alive) setResolved({ id: resourceId, name: value });
     });
     return () => {
       alive = false;
+      request.readers--;
+      if (!request.readers && nameCache.get(resourceId) === request) nameCache.delete(resourceId);
     };
   }, [resourceId]);
 
@@ -80,15 +95,16 @@ export const MediaCitationBadge: React.FC<MediaCitationBadgeProps> = ({
   );
 
   return (
-    <button
-      type="button"
+    <DsButton
+      variant="ghost"
+      size="sm"
       onClick={handleClick}
       title={label}
       aria-label={label}
       data-media-ref-badge="true"
       className={cn(
-        'mx-0.5 inline-flex max-w-[260px] items-center gap-1 rounded-md px-1.5 py-px align-middle',
-        'border border-primary/20 bg-primary/[0.08] text-[0.75rem] font-medium leading-5 text-primary',
+        'mx-0.5 !inline-flex !h-auto min-h-6 max-w-[min(260px,calc(100%-0.25rem))] items-center !gap-1 rounded-md !px-1.5 py-px align-middle',
+        'border border-primary/20 bg-primary/[0.08] text-xs font-medium leading-5 text-primary',
         'transition-colors duration-150 hover:border-primary/40 hover:bg-primary/15 motion-reduce:transition-none',
         'outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
         'dark:bg-primary/15 dark:hover:bg-primary/25',
@@ -103,7 +119,7 @@ export const MediaCitationBadge: React.FC<MediaCitationBadgeProps> = ({
           <span className="min-w-0 truncate">{name}</span>
         </>
       )}
-    </button>
+    </DsButton>
   );
 };
 

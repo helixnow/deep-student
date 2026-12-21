@@ -71,14 +71,17 @@ export const SessionRow: React.FC<{
   isSmallScreen: boolean;
   expanded: boolean;
   onToggle: () => void;
-  onJump: () => void;
+  onJump?: () => void;
   onRefresh: () => void | Promise<void>;
 }> = ({ session, isSmallScreen, expanded, onToggle, onJump, onRefresh }) => {
   const { t } = useTranslation('anki');
   // 移动端：行内 24px 图标簇触控目标过小且会溢出 48px 容器，改为隐藏行内簇、
   // 在展开区提供全套 44px 操作按钮（见下方展开区）
+  const summaryId = React.useId();
   const [cards, setCards] = useState<AnkiCard[]>([]);
   const [loadingCards, setLoadingCards] = useState(false);
+  const [cardsError, setCardsError] = useState<string | null>(null);
+  const [cardsRevision, setCardsRevision] = useState(0);
   const [busy, setBusy] = useState<RowAction | 'export' | null>(null);
   const actionLockRef = useRef(false);
   const [retryRevision, setRetryRevision] = useState(0);
@@ -108,6 +111,7 @@ export const SessionRow: React.FC<{
     }
     let current = true;
     setLoadingCards(true);
+    setCardsError(null);
     Promise.all([
       invoke<AnkiCard[]>('get_document_cards', { documentId: session.documentId }),
       invoke<CustomAnkiTemplate[]>('get_all_custom_templates').catch(err => {
@@ -134,12 +138,12 @@ export const SessionRow: React.FC<{
     }).catch((err: unknown) => {
       if (!current) return;
       debugLog.error('[AnkiTasks] loadCards failed:', err);
-      showGlobalNotification('error', getErrorMessage(err));
+      setCardsError(getErrorMessage(err));
     }).finally(() => {
       if (current) setLoadingCards(false);
     });
     return () => { current = false; };
-  }, [expanded, session.documentId, session.totalCards, session.lastUpdated]);
+  }, [expanded, session.documentId, session.totalCards, session.lastUpdated, cardsRevision]);
 
   // 同一会话的行内和展开区共用操作状态，收起详情也不会提前释放重试锁。
   const act = useCallback(async (action: RowAction) => {
@@ -170,6 +174,8 @@ export const SessionRow: React.FC<{
           const result = await retryFailedDocumentTasks(session.documentId);
           if (result.total === 0) {
             showGlobalNotification('info', t('taskDashboard.retryNoLongerNeeded'));
+          } else if (result.succeeded === 0) {
+            showGlobalNotification('error', getErrorMessage(result.firstError) || t('errors.generation_failed'));
           } else if (result.failed === 0) {
             showGlobalNotification('success', t('taskDashboard.retryStarted', { count: result.succeeded }));
           } else {
@@ -313,64 +319,71 @@ export const SessionRow: React.FC<{
       data-agent-entity={`taskDashboard:${session.documentId}`}
     >
       {/* ---- 主行 ---- */}
-      <div
-        className={`wb-at-row-main [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]${isSmallScreen ? ' min-h-[44px]' : ''}`}
-        onClick={onToggle}
-      >
-        {/* 展开箭头 */}
-        <span className="text-muted-foreground/30 w-4 flex-shrink-0">
-          {expanded
-            ? <CaretDown size={14} />
-            : <CaretRight size={14} />}
-        </span>
-
-        {/* 同名制卡批次在窄屏没有独立时间列，名称下保留创建时间。 */}
-        <FileText className="hidden h-[15px] w-[15px] flex-shrink-0 text-muted-foreground/50 sm:block" />
-        <span className="min-w-0 flex-1">
-          <span className={`text-ui text-foreground [overflow-wrap:anywhere] sm:block sm:truncate${expanded ? ' block' : ' line-clamp-2'}`}>
-            {session.documentName || session.documentId.slice(0, 12)}
+      <div className="wb-at-row-summary">
+        <DsButton
+          variant="nav"
+          className="wb-at-row-main"
+          aria-expanded={expanded}
+          aria-describedby={`${summaryId}-status ${summaryId}-cards`}
+          aria-label={`${t(expanded ? 'taskDashboard.collapseDetail' : 'taskDashboard.expandDetail')} ${session.documentName || session.documentId} ${formatDate(session.createdAt)}`}
+          onClick={onToggle}
+        >
+          {/* 展开箭头 */}
+          <span className="text-muted-foreground/30 w-4 flex-shrink-0">
+            {expanded
+              ? <CaretDown size={14} />
+              : <CaretRight size={14} />}
           </span>
-          <time dateTime={session.createdAt} className="block text-xs tabular-nums text-muted-foreground sm:hidden">
-            {formatDate(session.createdAt)}
-          </time>
-        </span>
 
-        {/* 非阻断警告徽章：混合态（运行中但有失败分段）/「带警告完成」。
-            仅叠加提示，不改变状态标签与分组，也不拦任何操作 */}
-        {sessionHasWarnings && (
-          <span
-            data-testid="wb-at-warning-badge"
-            title={t('taskDashboard.sessionWarningsHint', {
-              defaultValue: '存在失败或警告分段（不阻断运行与完成）',
-            })}
-            className="inline-flex flex-shrink-0 items-center gap-0.5 rounded-sm px-1 py-0.5 text-2xs font-medium text-warning bg-warning/10"
-          >
-            <Warning size={11} />
-            {warningCount > 0 && <span className="tabular-nums">{warningCount}</span>}
+          {/* 同名制卡批次在窄屏没有独立时间列，名称下保留创建时间。 */}
+          <FileText className="hidden h-[15px] w-[15px] flex-shrink-0 text-muted-foreground/50 sm:block" />
+          <span className="min-w-0 flex-1">
+            <span className={`text-ui text-foreground [overflow-wrap:anywhere] ${expanded ? 'block' : 'line-clamp-2 sm:block sm:truncate'}`}>
+              {session.documentName || session.documentId.slice(0, 12)}
+            </span>
+            <time dateTime={session.createdAt} className="block text-xs tabular-nums text-muted-foreground sm:hidden">
+              {formatDate(session.createdAt)}
+            </time>
           </span>
-        )}
 
-        {/* 状态（宽度与表头 60/72px 对齐，避免小屏列错位） */}
-        <div className="w-[60px] sm:w-[72px] flex-shrink-0">
-          <StatusTag group={group} paused={group === 'active' && session.activeTasks === 0 && session.pausedTasks > 0} noCards={session.totalCards === 0} />
-        </div>
+          {/* 非阻断警告徽章：混合态（运行中但有失败分段）/「带警告完成」。
+              仅叠加提示，不改变状态标签与分组，也不拦任何操作 */}
+          {sessionHasWarnings && (
+            <span
+              data-testid="wb-at-warning-badge"
+              title={t('taskDashboard.sessionWarningsHint', {
+                defaultValue: '存在失败或警告分段（不阻断运行与完成）',
+              })}
+              className="inline-flex flex-shrink-0 items-center gap-0.5 rounded-sm px-1 py-0.5 text-2xs font-medium text-warning bg-warning/10"
+            >
+              <Warning size={11} />
+              {warningCount > 0 && <span className="tabular-nums">{warningCount}</span>}
+            </span>
+          )}
 
-        {/* 卡片数 */}
-        <div className="w-[40px] sm:w-[48px] flex-shrink-0 text-right">
-          <span className="text-xs text-muted-foreground tabular-nums">
-            {session.totalCards}
+          {/* 状态（宽度与表头 60/72px 对齐，避免小屏列错位） */}
+          <span id={`${summaryId}-status`} className="w-[60px] sm:w-[72px] flex-shrink-0">
+            <StatusTag group={group} paused={group === 'active' && session.activeTasks === 0 && session.pausedTasks > 0} noCards={session.totalCards === 0} />
           </span>
-        </div>
 
-        {/* 进度（窄窗隐藏，随窗口分级而非视口） */}
-        <div className="w-[140px] flex-shrink-0 wb-at-col-progress">
-          <InlineProgress completed={session.completedTasks} total={session.totalTasks} failed={session.failedTasks} active={isRunning} />
-        </div>
+          {/* 卡片数 */}
+          <span id={`${summaryId}-cards`} className="wb-at-col-cards flex-shrink-0 text-right">
+            <span className="sr-only">{t('taskDashboard.chartCards')}</span>
+            <span className="text-xs text-muted-foreground tabular-nums">
+              {session.totalCards}
+            </span>
+          </span>
 
-        {/* 时间 */}
-        <span className="text-xs text-muted-foreground/60 w-[80px] text-right flex-shrink-0 tabular-nums hidden sm:block">
-          {timeAgo(session.lastUpdated, t)}
-        </span>
+          {/* 进度（窄窗隐藏，随窗口分级而非视口） */}
+          <span className="w-[140px] flex-shrink-0 wb-at-col-progress">
+            <InlineProgress completed={session.completedTasks} total={session.totalTasks} failed={session.failedTasks} active={isRunning} />
+          </span>
+
+          {/* 时间 */}
+          <span className="text-xs text-muted-foreground/60 w-[80px] text-right flex-shrink-0 tabular-nums hidden sm:block">
+            {timeAgo(session.lastUpdated, t)}
+          </span>
+        </DsButton>
 
         {/* 操作按钮 — 桌面 fine 指针保持紧凑 24px + hover 提亮；
             ≥768 coarse 平板无 hover，容器常显且按钮放大到 44px 触控目标
@@ -378,12 +391,11 @@ export const SessionRow: React.FC<{
             移动端（<768）隐藏：操作统一收入展开区的 44px 按钮（见下方） */}
         {!isSmallScreen && (
         <div
-          className="flex items-center justify-end gap-0 flex-shrink-0 w-[120px]
-            opacity-40 group-hover/row:opacity-100
+          className="wb-at-row-actions flex items-center justify-end gap-0 flex-shrink-0 min-w-[120px]
+            opacity-60 group-hover/row:opacity-100 focus-within:opacity-100
             transition-opacity duration-150
             [@media(pointer:coarse)]:opacity-100
             [@media(pointer:coarse)]:w-auto [@media(pointer:coarse)]:min-w-[120px]"
-          onClick={e => e.stopPropagation()}
         >
           {/* icon-only 按钮必须带 aria-label：CommonTooltip 只挂 aria-describedby
               （且仅悬停可见时），不构成可访问名称——读屏用户会听到空按钮 */}
@@ -424,7 +436,7 @@ export const SessionRow: React.FC<{
               </DsButton>
             </CommonTooltip>
           )}
-          {session.sourceSessionId && (
+          {session.sourceSessionId && onJump && (
             <CommonTooltip content={t('taskDashboard.jumpToChat')}>
               <DsButton size="sm" variant="ghost" onClick={onJump} className="w-6 h-6 p-0" aria-label={t('taskDashboard.jumpToChat')}>
                 <ArrowSquareOut size={12} />
@@ -507,7 +519,7 @@ export const SessionRow: React.FC<{
                   <XCircle size={14} />{t('tasks.cancelTask')}
                 </DsButton>
               )}
-              {session.sourceSessionId && (
+              {session.sourceSessionId && onJump && (
                 <DsButton size="sm" variant="default" onClick={onJump}>
                   <ArrowSquareOut size={14} />{t('taskDashboard.jumpToChat')}
                 </DsButton>
@@ -538,7 +550,7 @@ export const SessionRow: React.FC<{
           )}
 
           {/* 错误卡片详情（从已加载卡片中提取） */}
-          {errorCards.length > 0 && (
+          {!loadingCards && !cardsError && errorCards.length > 0 && (
             <div className="py-1 space-y-1">
               <div className="text-xs font-medium text-warning">
                 {t('taskDashboard.errorCardsFound', { count: errorCards.length })}
@@ -549,7 +561,7 @@ export const SessionRow: React.FC<{
                     {c.front || '—'}
                   </span>
                   {c.error_content && (
-                    <span className="text-warning/70 ml-2">
+                    <span className="text-warning/70 ml-2 [overflow-wrap:anywhere]">
                       {t('taskDashboard.errorReason')}: {c.error_content}
                     </span>
                   )}
@@ -565,8 +577,17 @@ export const SessionRow: React.FC<{
 
           {/* 卡片列表 */}
           {loadingCards ? (
-            <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground justify-center">
+            <div role="status" className="flex items-center gap-2 py-4 text-sm text-muted-foreground justify-center">
               <CircleNotch size={16} className="animate-spin" />{t('taskDashboard.loadingCards')}
+            </div>
+          ) : cardsError ? (
+            <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="min-w-0 flex-1 text-destructive [overflow-wrap:anywhere]">
+                {t('errors.load_cards_failed')} {cardsError}
+              </span>
+              <DsButton size="sm" variant="utility" onClick={() => setCardsRevision(value => value + 1)}>
+                <ArrowCounterClockwise size={14} />{t('taskDashboard.retry')}
+              </DsButton>
             </div>
           ) : normalCards.length > 0 ? (
             <div className="min-w-0 max-w-full overflow-hidden">

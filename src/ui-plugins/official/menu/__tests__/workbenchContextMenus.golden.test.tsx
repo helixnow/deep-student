@@ -1,16 +1,14 @@
 /**
- * FE-B9 evidence: the Dock item menu and the desktop right-click menu before their rows move to `app.menu`.
+ * FE-B9 evidence: the Dock item menu and the desktop right-click menu.
  *
  * Dock, per state: the trigger and panel DOM, the rows, and for every enabled row what clicking it does and whether
  * the menu closes; plus a keyboard walk. Desktop, per state: the backdrop + panel DOM, each submenu's DOM, and for every
  * enabled row (main panel and submenus) what clicking it does, `onClose` / `onShowDesktop` included in call order; plus
  * pointer and keyboard walks across the submenus. Window ids are replaced by their creation order, the Dock menu's React
- * id by `<menu>`. Labels come from the evidence zh-CN i18n double (key first, then the default value). Recorded without
- * and with a UI kernel holding the official plugins; both must equal the golden. Captured before the migration; the
- * golden is never rewritten.
+ * ids by `<menu>` and `<menu-label>`. Labels come from the evidence zh-CN i18n double (key first, then the default
+ * value). Both the lightweight window and the official plugins must match v2. The pre-FE-B9 golden is unchanged.
  */
 import React from 'react';
-import { readFileSync, writeFileSync } from 'node:fs';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 
@@ -51,9 +49,10 @@ import { DesktopContextMenu } from '@/features/workbench/components/DesktopConte
 import { UiKernel } from '@/ui-kernel/kernel';
 import { UiKernelProvider } from '@/ui-kernel/react';
 import { installOfficialUiPlugins } from '@/ui-plugins/official/install';
+import { expectGolden } from '@/ui-plugins/testing/__tests__/evidence/harness';
 import { memoryRegistryAdapters } from '@/ui-plugins/testing/registries';
 
-const GOLDEN = 'src/ui-plugins/official/menu/__tests__/__golden__/workbench-context-menus.json';
+const GOLDEN = 'v2/workbench-context-menus.json';
 const MULTI_APP = 'fe-b9-multi';
 const SINGLE_APP = 'fe-b9-single';
 const GHOST_APP = 'fe-b9-ghost';
@@ -216,9 +215,14 @@ async function recordDock(typeId: string) {
   fireEvent.contextMenu(trigger, { clientX: 40, clientY: 600 });
   await settleDock();
   const panel = dockPanel();
+  // Resolve the relationship before normalizing React's per-mount id. Keep the actual name in the golden.
+  const labelId = panel.getAttribute('aria-labelledby');
+  const label = labelId && document.getElementById(labelId);
+  if (!label || !label.textContent || !panel.contains(label)) throw new Error(`Missing Dock menu label for ${typeId}`);
+  expect(panel).toHaveAccessibleName(label.textContent);
   const result: Record<string, unknown> = {
     trigger: anonymize(trigger.outerHTML),
-    panel: { rows: describeRows(panel), html: anonymize(panel.outerHTML) },
+    panel: { rows: describeRows(panel), html: anonymize(panel.outerHTML).replaceAll(`="${label.id}"`, '="<menu-label>"') },
   };
   const enabled = dockItems().map((item, index) => ({ index, label: rowLabel(item), disabled: item.disabled })).filter((item) => !item.disabled);
   const clicks: Record<string, unknown> = {};
@@ -390,9 +394,10 @@ async function recordDesktopPointer(wallpaper: WallpaperConfig) {
   return steps;
 }
 
-/** Keyboard: the panel takes focus; arrows, Home / End, → into a submenu, ← and Esc back out, Esc and Tab close. */
+/** Keyboard: the first enabled item takes focus; arrows, Home / End, → into a submenu, ← and Esc back out, Esc and Tab close. */
 async function recordDesktopKeyboard(wallpaper: WallpaperConfig) {
   await openDesktop(wallpaper);
+  expect(mainItems().find((item) => !item.disabled)).toHaveFocus();
   const walk: unknown[] = [['open', rowLabel(document.activeElement)]];
   const press = async (key: string, extra: Record<string, unknown> = {}) => {
     effects.log = [];
@@ -469,16 +474,15 @@ async function recordAll() {
 
 it('records the Dock item menu and the desktop right-click menu across states, without and with a UI kernel', async () => {
   const result = await recordAll();
+  expectGolden(GOLDEN, result);
   kernel = new UiKernel(memoryRegistryAdapters());
   await installOfficialUiPlugins(kernel);
   try {
     expect(kernel.list()).toContain('dstu.ui.menu');
     const withKernel = await recordAll();
-    if (process.env.FE_B9_CAPTURE_GOLDEN === '1') writeFileSync(GOLDEN, `${JSON.stringify(result, null, 2)}\n`, { flag: 'wx' });
-    expect(withKernel).toEqual(JSON.parse(readFileSync(GOLDEN, 'utf8')));
+    expectGolden(GOLDEN, withKernel);
   } finally {
     await kernel.dispose();
     kernel = null;
   }
-  expect(result).toEqual(JSON.parse(readFileSync(GOLDEN, 'utf8')));
 }, 120_000);

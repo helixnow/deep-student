@@ -22,7 +22,7 @@ export type ViewportMetrics = {
   clientHeight: number;
 };
 
-const FENCE_RE = /^(```|~~~)/;
+const FENCE_RE = /^(`{3,}|~{3,})/;
 const DISPLAY_MATH_RE = /^\$\$$/;
 const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 const LIST_MARKER_RE = /^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/;
@@ -205,26 +205,18 @@ function protectedContainerSpans(lines: string[]): Array<{ start: number; end: n
 function extendFenceBoundary(lines: string[], boundary: number): number {
   let openFence: string | null = null;
 
-  for (let i = 0; i < boundary; i += 1) {
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i >= boundary && !openFence) return boundary;
     const trimmed = lines[i].trim();
-    if (!FENCE_RE.test(trimmed)) {
-      continue;
-    }
-    const marker = trimmed.startsWith('~~~') ? '~~~' : '```';
+    const marker = FENCE_RE.exec(trimmed)?.[0];
+    if (!marker) continue;
     if (!openFence) {
+      if (marker[0] === '`' && trimmed.includes('`', marker.length)) continue;
       openFence = marker;
-    } else if (openFence === marker) {
+    } else if (trimmed === marker && marker.startsWith(openFence)) {
+      // Literal shorter fences and info strings inside an example are code.
       openFence = null;
-    }
-  }
-
-  if (!openFence) {
-    return boundary;
-  }
-
-  for (let i = boundary; i < lines.length; i += 1) {
-    if (lines[i].trim().startsWith(openFence)) {
-      return i + 1;
+      if (i >= boundary) return i + 1;
     }
   }
   return lines.length;

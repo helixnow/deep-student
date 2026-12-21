@@ -1,3 +1,5 @@
+import type { McpToolConfig } from '../hookDepsTypes';
+
 export interface McpTestResult {
   success: boolean;
   tools_count?: number;
@@ -19,8 +21,17 @@ export interface McpPreviewResource {
 
 export type McpEnvRow = { id: number; name: string; value: string };
 
+export type McpEnvRemoval = { row: McpEnvRow; index: number };
+
+export type McpFormFieldErrors = Partial<Record<'name' | 'id' | 'url' | 'endpoint' | 'command' | 'env' | 'apiKey', string>>;
+
 export type McpToolModalState = {
+  sessionId?: number;
+  original?: McpToolConfig;
+  saving?: boolean;
+  fieldErrors?: McpFormFieldErrors;
   envRows?: McpEnvRow[];
+  removedEnv?: McpEnvRemoval;
   open: boolean;
   index: number | null; // null 表示新增
   mode: 'form' | 'json'; // 编辑模式

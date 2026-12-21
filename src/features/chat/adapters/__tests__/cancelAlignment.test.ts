@@ -11,6 +11,8 @@ function host(blocks: LiveBlock[], over: Partial<{ streaming: string | null; win
   const live = new Map(blocks.map((b) => [b.id, { ...b }]));
   const message = { id: 'm2', role: 'assistant', blockIds: blocks.map((b) => b.id) };
   const state = {
+    messageMap: new Map([[message.id, message]]),
+    updateMessageMeta: vi.fn(),
     get blocks() { return live; },
     get currentStreamingMessageId() { return over.streaming ?? null; },
     getOrderedMessages: () => [{ id: 'm1', role: 'user', blockIds: [] }, message],
@@ -70,6 +72,18 @@ describe('alignCancelledMessageWithArchive', () => {
     const { h, state } = host([{ id: 'b1', messageId: 'm2', type: 'content', status: 'success', content: 'x' }], { streaming: 'm2' });
     invoke.mockResolvedValueOnce(archived([{ id: 'b1', content: 'x' }, { id: 'b2', content: 'y' }]));
     await expect(alignCancelledMessageWithArchive(h, 'm2')).resolves.toBe(0);
+    expect(state.createBlockWithId).not.toHaveBeenCalled();
+  });
+
+  it('does not reapply a stopped flag after the same message has already completed again', async () => {
+    const { h, message, state } = host([]);
+    const page = archived([{ id: 'old', content: 'previous turn' }]);
+    Object.assign(page.messages[1], { _meta: { stoppedByUser: true } });
+    invoke.mockResolvedValueOnce(page);
+    const pending = alignCancelledMessageWithArchive(h, 'm2');
+    state.messageMap.set('m2', { ...message, blockIds: ['completed'] });
+    await expect(pending).resolves.toBe(0);
+    expect(state.updateMessageMeta).not.toHaveBeenCalled();
     expect(state.createBlockWithId).not.toHaveBeenCalled();
   });
 

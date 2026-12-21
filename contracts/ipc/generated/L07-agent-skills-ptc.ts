@@ -436,6 +436,7 @@ export interface Commands {
     args: {
       path: string;
       content: string;
+      expectedContent?: string;
     };
     result: SkillFileContent;
     error: string;

@@ -518,6 +518,7 @@
     "pomodoroLoadHint": "今日未完成任务的预估番茄合计",
     "progressTitle": "已完成 {{done}}/{{total}}"
   },
+  "itemsLoadFailed": "暂时无法加载待办，请重试。",
   "empty": {
     "noItems": "暂无待办事项",
     "hint": "今天也继续稳步推进。",
@@ -563,6 +564,7 @@
     "durationHoursMinutes": "{{hours}} 小时 {{minutes}} 分",
     "subtaskProgress": "已完成 {{done}}/{{total}} 个子任务",
     "pomodoroProgress": "已完成 {{done}}/{{total}} 个番茄",
+    "textSaveFailed": "未能保存修改，已保留输入内容。",
     "saved": "已保存",
     "deleteConfirm": "确认删除？可撤销"
   },
@@ -610,11 +612,13 @@
     "createNew": "创建「{{tag}}」"
   },
   "focusHistory": {
+    "loadFailed": "无法加载专注记录。",
+    "interrupted": "已中断",
     "title": "专注历史",
-    "summary": "{{count}} 个番茄 · {{minutes}} 分钟",
+    "summary": "{{count}} 个番茄 · {{duration}}",
     "minutes": "{{count}} 分钟",
     "more": "还有 {{count}} 条记录",
-    "todayTotal": "今日 {{minutes}} 分钟",
+    "todayTotal": "今日 {{duration}}",
     "showLess": "收起"
   },
   "repeat": {

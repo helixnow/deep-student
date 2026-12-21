@@ -1,3 +1,4 @@
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { RefObject, useEffect } from 'react';
 
 interface UseSlashMenuCustomScrollbarOptions {
@@ -77,32 +78,53 @@ export function useSlashMenuCustomScrollbar({
         return Number.isFinite(token) && token > 0 ? token : DEFAULT_MIN_THUMB_SIZE;
       };
 
-      // 样式表给 menu-groups 设了 scroll-behavior:smooth，直接赋值 scrollTop
-      // 会触发浏览器自身的平滑动画，与逐帧驱动叠加产生迟滞；程序化滚动
-      // 期间临时切到 auto，结束后恢复。
-      const suppressNativeSmooth = () => {
-        menuGroups.style.scrollBehavior = 'auto';
-      };
-
-      const restoreNativeSmooth = () => {
-        if (!isDragging && wheelFrame === null) {
-          menuGroups.style.scrollBehavior = '';
-        }
-      };
-
       const stopWheelAnimation = () => {
         if (wheelFrame !== null) {
           cancelAnimationFrame(wheelFrame);
           wheelFrame = null;
         }
         wheelTarget = null;
-        restoreNativeSmooth();
+      };
+
+      // Crepe scrolls the row to the top on *every* arrow press, even if the
+      // next command is visible. Keep the surrounding commands in place, and
+      // interrupt any pending wheel inertia before it can override the keyboard.
+      let keyboardOrigin: number | null = null;
+      let keyboardFrame: number | null = null;
+      const stopKeyboardScroll = () => {
+        if (keyboardFrame !== null) cancelAnimationFrame(keyboardFrame);
+        keyboardFrame = null;
+        keyboardOrigin = null;
+      };
+      const revealCommand = () => {
+        if (keyboardOrigin === null) return;
+        const origin = keyboardOrigin;
+        stopKeyboardScroll();
+        const active = menuGroups.querySelector<HTMLElement>('[data-index].hover');
+        if (!active || !menuGroups.clientHeight) return;
+        const row = active.getBoundingClientRect();
+        const viewport = menuGroups.getBoundingClientRect();
+        const top = menuGroups.scrollTop + row.top - viewport.top;
+        const bottom = top + row.height;
+        const inset = 4;
+        menuGroups.scrollTop = Math.max(0, Math.min(
+          top - inset,
+          Math.max(origin, bottom - menuGroups.clientHeight + inset),
+        ));
+      };
+      const handleMenuKey = (event: KeyboardEvent) => {
+        if (isDragging || event.isComposing || !event.key.startsWith('Arrow')
+          || !(event.target instanceof Node) || !wrapper.contains(event.target)
+          || menuRoot.dataset.show === 'false' || !menuGroups.clientHeight) return;
+        stopWheelAnimation();
+        if (keyboardOrigin === null) keyboardOrigin = menuGroups.scrollTop;
+        // Fallback for repeated keys at the first/last item (no DOM mutation).
+        if (keyboardFrame === null) keyboardFrame = requestAnimationFrame(revealCommand);
       };
 
       const wheelTick = () => {
         wheelFrame = null;
         if (wheelTarget === null) {
-          restoreNativeSmooth();
           return;
         }
         const maxScrollTop = Math.max(
@@ -115,7 +137,6 @@ export function useSlashMenuCustomScrollbar({
         if (Math.abs(delta) <= WHEEL_SETTLE_EPSILON) {
           menuGroups.scrollTop = wheelTarget;
           wheelTarget = null;
-          restoreNativeSmooth();
           return;
         }
         menuGroups.scrollTop = current + delta * WHEEL_SMOOTH_FACTOR;
@@ -123,6 +144,7 @@ export function useSlashMenuCustomScrollbar({
       };
 
       const handleWheel = (event: WheelEvent) => {
+        stopKeyboardScroll();
         if (!hasOverflow()) return;
         if (isDragging) return;
         // 减动效偏好或非像素滚动（行/页模式）交给原生处理
@@ -134,7 +156,6 @@ export function useSlashMenuCustomScrollbar({
         const maxScrollTop = menuGroups.scrollHeight - menuGroups.clientHeight;
         const base = wheelTarget ?? menuGroups.scrollTop;
         wheelTarget = Math.max(0, Math.min(base + event.deltaY, maxScrollTop));
-        suppressNativeSmooth();
         if (wheelFrame === null) {
           wheelFrame = requestAnimationFrame(wheelTick);
         }
@@ -212,20 +233,19 @@ export function useSlashMenuCustomScrollbar({
         }
         isDragging = false;
         pointerId = null;
-        restoreNativeSmooth();
         scheduleHide();
       };
 
       const handleThumbPointerDown = (event: PointerEvent) => {
         event.preventDefault();
         event.stopPropagation();
+        stopKeyboardScroll();
         stopWheelAnimation();
         isDragging = true;
         pointerId = event.pointerId;
         dragStartY = event.clientY;
         dragStartScrollTop = menuGroups.scrollTop;
         clearHideTimer();
-        suppressNativeSmooth();
         track.dataset.visible = 'true';
         thumb.setPointerCapture(pointerId);
       };
@@ -235,7 +255,9 @@ export function useSlashMenuCustomScrollbar({
         updateThumb();
       });
 
-      const contentObserver = new MutationObserver(() => {
+      const contentObserver = new MutationObserver((records) => {
+        if (keyboardOrigin !== null) revealCommand();
+        if (records.every((record) => record.type === 'attributes')) return;
         updateTrackLayout();
         updateThumb();
       });
@@ -246,8 +268,12 @@ export function useSlashMenuCustomScrollbar({
         childList: true,
         subtree: true,
         characterData: true,
+        attributeFilter: ['class'],
       });
 
+      const removeKeyboardListener = registerEventEntries([{
+        target: 'window', type: 'keydown', listener: handleMenuKey as EventListener, options: true,
+      }]);
       menuGroups.addEventListener('scroll', handleScroll, { passive: true });
       menuGroups.addEventListener('wheel', handleWheel, { passive: false });
       menuGroups.addEventListener('pointerenter', showTrack);
@@ -261,10 +287,11 @@ export function useSlashMenuCustomScrollbar({
       updateThumb();
 
       const cleanup = () => {
+        removeKeyboardListener();
+        stopKeyboardScroll();
         stopDragging();
         stopWheelAnimation();
         clearHideTimer();
-        menuGroups.style.scrollBehavior = '';
         resizeObserver.disconnect();
         contentObserver.disconnect();
         menuGroups.removeEventListener('scroll', handleScroll);

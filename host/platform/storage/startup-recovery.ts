@@ -3,12 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { StartupRecoveryCandidate, StartupRecoveryIncident, StartupRecoveryResolveResponse, StartupRecoveryStatus } from '../../../contracts/ipc/generated/F3-storage.ts';
-import { DataSpace, dirHasData, isLegacyRootEntry } from './locations.ts';
-import { atomicWriteBytes, atomicWriteJson, errorText, isDirectory, isFile, movePathPreserving, readJson, removeFileIfExists, syncDirectory, timestampCompact, utcNow } from './data-space-files.ts';
+import { assertDataSpaceRoot, DataSpace, dirHasData, existingCoreFiles, hasNonemptyCoreFiles, isLegacyRootEntry, legacyRootEntryNames } from './locations.ts';
+import { shouldPurgeOnStart } from './startup-cleanup.ts';
+import { atomicWriteBytes, atomicWriteJson, errorText, isDirectory, isFile, movePathPreserving, pathsEqual, readJson, removeFileIfExists, syncDirectory, timestampCompact, utcNow } from './data-space-files.ts';
 import { storageLog } from './logging.ts';
 import { isValidSqliteDatabase } from './repository/data-space.ts';
 import { rfc3339FromDate } from './time.ts';
-import { decodeUtf8Strict, utf8ErrorMessage } from '../util/portable.ts';
 
 const LOG_TARGET = 'dstu_storage::data_space';
 
@@ -40,6 +40,13 @@ export class StartupRecoveryState {
   }
   resolve(candidateId: string): StartupRecoveryResolveResponse {
     if (!this.incident) throw new Error('当前没有待处理的启动恢复事件');
+    // A second window or an earlier instance may already have completed this incident.
+    const current = readCurrentIncident(this.baseDir);
+    if (!current || current.resolved || current.incident_id !== this.incident.incident_id) {
+      throw new Error('启动恢复事件已变更，请重新检查');
+    }
+    if (current.failed_operation === 'quarantine_legacy' || !current.candidates.length) throw new Error('旧版数据尚未隔离完成，请先重新检查');
+    this.incident = current;
     let response: StartupRecoveryResolveResponse;
     try { response = resolveIncident(this.baseDir, this.incident, candidateId); }
     catch (error) { recordError(this.baseDir, this.incident, 'resolve_selection', error); throw error; }
@@ -64,8 +71,23 @@ function readIncident(file: string): StartupRecoveryIncident {
   const value = readJson<StartupRecoveryIncident>(file, '启动恢复事件清单');
   if (typeof value.incident_id !== 'string' || typeof value.created_at !== 'string' || typeof value.resolved !== 'boolean' || !Array.isArray(value.candidates)) throw new Error('解析启动恢复事件清单失败: 缺少必填字段');
   value.retry_requires_restart ??= false; value.legacy_entries ??= [];
+  if (!Array.isArray(value.legacy_entries) || value.legacy_entries.some(name =>
+    typeof name !== 'string' || !name || name === '.' || name === '..' || path.basename(name) !== name || !isLegacyRootEntry(name))) {
+    throw new Error('启动恢复清单含无效的旧版数据条目，已停止移动文件');
+  }
   for (const c of value.candidates) { c.core_database_filenames ??= []; c.valid_core_database_filenames ??= []; c.selectable ??= false; }
   return value;
+}
+function readCurrentIncident(base: string): StartupRecoveryIncident | null {
+  const pointer = pointerPath(base);
+  if (!fs.existsSync(pointer)) return null;
+  const { incident_id: id } = readJson<{ incident_id: string }>(pointer, '启动恢复 current pointer');
+  if (typeof id !== 'string' || !id || id === '.' || id === '..' || id.includes('/') || id.includes('\\')) {
+    throw new Error('启动恢复 current pointer 的事件 id 无效');
+  }
+  const incident = readIncident(manifestPath(base, id));
+  if (incident.incident_id !== id) throw new Error('启动恢复 current pointer 与事件清单不匹配');
+  return incident;
 }
 function readJournal(file: string): RecoveryJournal {
   if (fs.existsSync(file)) {
@@ -75,6 +97,7 @@ function readJournal(file: string): RecoveryJournal {
   const j = { quarantined: [], restored_to_slot_a: [], slot_a_archived: false }; atomicWriteJson(file, j); return j;
 }
 function recordError(base: string, incident: StartupRecoveryIncident, operation: string, error: unknown): void {
+  if (operation === 'quarantine_legacy') incident.candidates = [];
   incident.recovery_error = errorText(error); incident.failed_operation = operation; incident.retry_requires_restart = requiresRestart(operation);
   const file = manifestPath(base, incident.incident_id);
   if (isDirectory(path.dirname(file))) {
@@ -82,41 +105,45 @@ function recordError(base: string, incident: StartupRecoveryIncident, operation:
     catch (writeError) { storageLog(LOG_TARGET, 'warn', `[DataSpace] 无法持久化恢复错误 ${file}: ${errorText(writeError)}`); }
   }
 }
-function legacyRootEntryNames(base: string): string[] {
-  if (!isDirectory(base)) return [];
-  const names: string[] = [];
-  for (const bytes of fs.readdirSync(base, { encoding: 'buffer' })) {
-    if (utf8ErrorMessage(bytes) !== null) throw new Error('旧版数据根目录包含非 UTF-8 文件名，无法建立恢复清单');
-    const name = decodeUtf8Strict(bytes);
-    // 平台安全工件由 F4 secrets 在 Host 插件装配期创建；Rust 的
-    // `prepare_startup_recovery`（lib.rs:933）早于 `SecureStore::new_with_dir`，预检时
-    // 这些路径还不存在。它们不属于数据时间线，不能触发恢复事件。
-    if (isLegacyRootEntry(name)) names.push(name);
-  }
-  return names.sort();
-}
 export function prepareStartupRecovery(base: string): StartupRecoveryIncident | null {
+  assertDataSpaceRoot(base);
   const pointer = pointerPath(base), recovery = path.join(base, 'recovery');
-  if (fs.existsSync(pointer)) {
-    const p = readJson<{ incident_id: string }>(pointer, '启动恢复 current pointer');
-    if (typeof p.incident_id !== 'string') throw new Error('解析启动恢复 current pointer失败: missing field `incident_id`');
-    const incident = readIncident(manifestPath(base, p.incident_id));
-    if (incident.incident_id !== p.incident_id) throw new Error('启动恢复 current pointer 与事件清单不匹配');
-    if (incident.resolved) { removeFileIfExists(pointer); syncDirectory(recovery); return null; }
-    try { quarantineLegacyEntries(base, incident); } catch (error) { recordError(base, incident, 'quarantine_legacy', error); return incident; }
-    if (incident.selected_candidate != null) {
-      try { resolveIncident(base, incident, incident.selected_candidate); return null; } catch (error) { recordError(base, incident, 'resume_selection', error); }
+  const current = readCurrentIncident(base);
+  if (current) {
+    if (current.resolved) { removeFileIfExists(pointer); syncDirectory(recovery); return null; }
+    try { quarantineLegacyEntries(base, current); } catch (error) { recordError(base, current, 'quarantine_legacy', error); return current; }
+    if (current.selected_candidate != null) {
+      try { resolveIncident(base, current, current.selected_candidate); return null; } catch (error) { recordError(base, current, 'resume_selection', error); }
     }
-    return incident;
+    return current;
   }
-  if (fs.existsSync(path.join(base, 'slots/.legacy_migration_complete')) || fs.existsSync(path.join(base, 'slots/.legacy_migration_pending'))) return null;
-  const entries = legacyRootEntryNames(base); if (!entries.length) return null;
-  const space = new DataSpace(base);
-  if (!dirHasData(space.slotDir('slotB')) && !entries.some(name => fs.existsSync(path.join(space.slotDir('slotA'), name)))) return null;
+  const space = new DataSpace(base), slotA = space.slotDir('slotA');
+  const state = space.persistedState();
+  const entries = fs.existsSync(path.join(space.slotsDir, '.legacy_migration_complete')) ? [] : legacyRootEntryNames(base);
+  const retry = fs.existsSync(path.join(space.slotsDir, '.legacy_migration_pending'));
+  const conflict = entries.some(name => {
+    const target = path.join(slotA, name);
+    return fs.existsSync(target) && (!retry || !pathsEqual(path.join(base, name), target));
+  });
+  // A pending marker only establishes that migration started. A different destination
+  // may contain later edits, while byte-identical copies can safely be resumed.
+  const separateTimeline = entries.length > 0 && existingCoreFiles(base).length > 0
+    && (state?.active === 'slotB' || (!retry && existingCoreFiles(slotA).length > 0));
+  const legacyConflict = separateTimeline || conflict || (entries.length > 0 && dirHasData(space.slotDir('slotB')));
+  if (!legacyConflict) {
+    // Let the user keep the surviving timeline if the current or manually requested
+    // database disappeared. Restore leases and explicit purges have their own protocol.
+    if (entries.length || !state || state.restore_cutover_pending || shouldPurgeOnStart(base)) return null;
+    const requested = state.pending === 'slotA' || state.pending === 'slotB' ? state.pending : state.active;
+    const target = requested === 'slotB' ? 'slotB' : 'slotA';
+    if (hasNonemptyCoreFiles(space.slotDir(target))
+      || !hasNonemptyCoreFiles(space.slotDir(target === 'slotA' ? 'slotB' : 'slotA'))) return null;
+  }
+  if (state?.restore_cutover_pending) throw new Error('恢复维护租约仍在，无法合并旧版数据，请先备份并核对数据目录');
   const incidents = path.join(recovery, 'incidents'); fs.mkdirSync(incidents, { recursive: true }); syncDirectory(recovery);
   const compact = timestampCompact(); const id = `${compact.slice(0, 8)}T${compact.slice(8)}Z-${randomUUID()}`;
   const directory = incidentDir(base, id); fs.mkdirSync(directory); fs.mkdirSync(path.join(directory, 'legacy-root')); syncDirectory(incidents);
-  const incident: StartupRecoveryIncident = { incident_id: id, created_at: utcNow(), resolved: false, retry_requires_restart: false, candidates: inspectStartupCandidates(base, id), legacy_entries: entries };
+  const incident: StartupRecoveryIncident = { incident_id: id, created_at: utcNow(), resolved: false, retry_requires_restart: false, candidates: [], legacy_entries: entries };
   atomicWriteJson(manifestPath(base, id), incident); atomicWriteJson(path.join(directory, 'journal.json'), { quarantined: [], restored_to_slot_a: [], slot_a_archived: false });
   atomicWriteJson(pointer, { incident_id: id });
   try { quarantineLegacyEntries(base, incident); } catch (error) { recordError(base, incident, 'quarantine_legacy', error); }
@@ -129,12 +156,17 @@ function quarantineLegacyEntries(base: string, incident: StartupRecoveryIncident
     if (j.quarantined.includes(name)) continue;
     movePathPreserving(path.join(base, name), path.join(legacy, name)); j.quarantined.push(name); j.quarantined.sort(); atomicWriteJson(file, j);
   }
-  incident.candidates = inspectStartupCandidates(base, incident.incident_id); atomicWriteJson(manifestPath(base, incident.incident_id), incident);
+  // When resuming a choice the SQLite file and its WAL may still be in different directories.
+  if (incident.selected_candidate == null) incident.candidates = inspectStartupCandidates(base, incident.incident_id);
+  if (incident.failed_operation === 'quarantine_legacy') {
+    delete incident.failed_operation;
+    delete incident.recovery_error;
+  }
+  atomicWriteJson(manifestPath(base, incident.incident_id), incident);
 }
 function inspectStartupCandidates(base: string, id: string): StartupRecoveryCandidate[] {
   const candidates = [inspectCandidate('legacy', path.join(incidentDir(base, id), 'legacy-root')), inspectCandidate('slotA', path.join(base, 'slots/slotA')), inspectCandidate('slotB', path.join(base, 'slots/slotB'))];
-  let active: unknown;
-  try { const state = JSON.parse(fs.readFileSync(path.join(base, 'slots/state.json'), 'utf8')); active = state.active; } catch { active = undefined; }
+  const active = new DataSpace(base).persistedState()?.active;
   let recommended = candidates.find(c => c.id === active && c.selectable);
   let reason = 'state.json 中记录的活动插槽有效';
   if (!recommended) { const valid = candidates.filter(c => c.selectable); if (valid.length === 1) { recommended = valid[0]; reason = '仅此候选检测到受支持的核心数据库'; } }
@@ -154,28 +186,35 @@ function inspectCandidate(id: string, root: string): StartupRecoveryCandidate {
     }
   }
   if (isDirectory(root)) walk(root); databases.sort();
-  const core = databases.filter(name => ['mistakes.db', 'chat_v2.db', 'llm_usage.db', 'databases/vfs.db'].includes(name.replaceAll('\\', '/').toLowerCase()));
-  const valid = core.filter(name => isValidSqliteDatabase(path.join(root, name))), selectable = valid.length > 0;
+  const core = existingCoreFiles(root).map(file => path.relative(root, file)).sort();
+  // Old layouts may predate some core databases. Every one that is present must be usable.
+  const valid = core.filter(name => isValidSqliteDatabase(path.join(root, name)));
+  const selectable = valid.length > 0 && valid.length === core.length;
   return { id, exists: fs.existsSync(root), has_data: dirHasData(root), has_database: databases.length > 0, size_bytes: size,
     latest_modified: latest === null ? null : rfc3339FromDate(new Date(latest)), database_filenames: databases,
     core_database_filenames: core, valid_core_database_filenames: valid, selectable,
-    ...(!selectable ? { selection_block_reason: '未检测到 Deep Student 核心数据库' } : {}), recommended: false, recommendation_reason: '' };
+    ...(!selectable ? { selection_block_reason: core.length ? '核心数据库为空或未通过完整性检查' : '未检测到 Deep Student 核心数据库' } : {}), recommended: false, recommendation_reason: '' };
 }
 function finishLegacyMigration(base: string): void {
   const slots = path.join(base, 'slots'); fs.mkdirSync(slots, { recursive: true }); atomicWriteBytes(path.join(slots, '.legacy_migration_complete'), '1');
   removeFileIfExists(path.join(slots, '.legacy_migration_pending')); syncDirectory(slots);
 }
 function resolveIncident(base: string, incident: StartupRecoveryIncident, candidateId: string): StartupRecoveryResolveResponse {
+  const space = new DataSpace(base);
+  if (space.persistedState()?.restore_cutover_pending) throw new Error('恢复维护租约仍在，不能改选数据槽');
   if (incident.resolved) throw new Error('启动恢复事件已经解决');
   if (!['legacy', 'slotA', 'slotB'].includes(candidateId)) throw new Error('候选 id 必须是 legacy、slotA 或 slotB');
   if (incident.selected_candidate != null && incident.selected_candidate !== candidateId) throw new Error(`恢复事件已开始选择 ${incident.selected_candidate}，不能改选 ${candidateId}`);
-  incident.candidates = inspectStartupCandidates(base, incident.incident_id); delete incident.recovery_error; delete incident.failed_operation; incident.retry_requires_restart = false;
+  delete incident.recovery_error; delete incident.failed_operation; incident.retry_requires_restart = false;
+  if (incident.selected_candidate == null || candidateId !== 'legacy') {
+    incident.candidates = inspectStartupCandidates(base, incident.incident_id);
+    const selected = incident.candidates.find(c => c.id === candidateId);
+    if (!selected?.selectable) throw new Error(`无法激活 ${candidateId}：${selected?.selection_block_reason ?? '恢复候选不存在'}`);
+  }
   if (incident.selected_candidate == null) {
-    const selected = incident.candidates.find(c => c.id === candidateId); if (!selected) throw new Error('恢复候选不存在');
-    if (!selected.selectable) throw new Error(`恢复候选 ${candidateId} 不包含受支持的核心数据库，拒绝将其激活`);
     incident.selected_candidate = candidateId; atomicWriteJson(manifestPath(base, incident.incident_id), incident);
   }
-  const space = new DataSpace(base); fs.mkdirSync(space.slotsDir, { recursive: true });
+  fs.mkdirSync(space.slotsDir, { recursive: true });
   if (candidateId === 'legacy') {
     const directory = incidentDir(base, incident.incident_id), file = path.join(directory, 'journal.json'), j = readJournal(file), slotA = space.slotDir('slotA');
     if (!j.slot_a_archived) {
@@ -188,9 +227,12 @@ function resolveIncident(base: string, incident: StartupRecoveryIncident, candid
       movePathPreserving(path.join(directory, 'legacy-root', name), path.join(slotA, name));
       j.restored_to_slot_a.push(name); j.restored_to_slot_a.sort(); atomicWriteJson(file, j);
     }
+    if (!inspectCandidate('slotA', slotA).selectable) throw new Error('旧版核心数据库未能完整恢复到 slotA，请检查后重试');
   }
   space.writeState({ active: candidateId === 'legacy' ? 'slotA' : candidateId, pending: null }); finishLegacyMigration(base);
-  incident.resolved = true; incident.resolved_at = utcNow(); atomicWriteJson(manifestPath(base, incident.incident_id), incident);
-  removeFileIfExists(pointerPath(base)); syncDirectory(path.join(base, 'recovery'));
+  atomicWriteJson(manifestPath(base, incident.incident_id), { ...incident, resolved: true, resolved_at: utcNow() });
+  // The persisted resolution is authoritative. A leftover pointer is removed on next preflight.
+  try { removeFileIfExists(pointerPath(base)); syncDirectory(path.join(base, 'recovery')); }
+  catch (error) { storageLog(LOG_TARGET, 'warn', `清理已解决的启动恢复指针失败: ${errorText(error)}`); }
   return { resolved: true, restart_required: true, selected_candidate: candidateId, incident_id: incident.incident_id };
 }

@@ -160,21 +160,23 @@ describe('loadEarlierMessages（反向窗口续拉）', () => {
     ).toBe(250);
   });
 
-  it('窗口起点不足一页时 offset 截断到 0', async () => {
-    const { adapter } = createHarness({
+  it('窗口起点不足一页时只请求尚未加载的前缀，避免重读整个会话', async () => {
+    const { adapter, prepends } = createHarness({
       windowStartOffset: 40,
       totalCount: 140,
       initialLoadedCount: 100,
     });
-    invokeMock.mockResolvedValueOnce(pageResponse(0, 40, 140));
+    invokeMock.mockImplementationOnce(async (_, { offset, limit }) => pageResponse(offset, limit, 140));
 
     await adapter.loadEarlierMessages();
 
     expect(invokeMock).toHaveBeenCalledWith('chat_v2_load_messages_page', {
       sessionId: SESSION_ID,
       offset: 0,
-      limit: PAGE_SIZE,
+      limit: 40,
     });
+    expect(invokeMock).toHaveBeenCalledOnce();
+    expect(prepends[0].messages).toHaveLength(40);
     expect(
       (adapter as unknown as Record<string, unknown>).historyWindowStartOffset,
     ).toBe(0);

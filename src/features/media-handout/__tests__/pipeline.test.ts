@@ -52,6 +52,18 @@ beforeEach(() => {
 });
 
 describe('runHandout (audio → text-only)', () => {
+  it('honors cancellation before the first persistent write, even during save setup', async () => {
+    const controller = new AbortController();
+    api.getMediaTranscript.mockResolvedValue(transcript(7));
+    api.llmComplete.mockImplementation(async (prompt: string) =>
+      prompt.includes('"sections"') ? outlineJson : '{"blocks":[{"type":"para","text":"正文"}]}');
+    await expect(runHandout({
+      resourceId: 'file_a', mediaName: '课', videoSrc: null, lang: 'zh', text, signal: controller.signal,
+      onProgress: p => { if (p.phase === 'saving') controller.abort(); },
+    })).rejects.toMatchObject({ code: 'cancelled' });
+    expect(notes.saveTextAsNote).not.toHaveBeenCalled();
+  });
+
   it('writes sections with one retry and salvage, then saves an anchored note', async () => {
     api.getMediaTranscript.mockResolvedValue(transcript(7));
     let jiaCalls = 0;

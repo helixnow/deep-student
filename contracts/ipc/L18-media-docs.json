@@ -2372,6 +2372,11 @@
             "type": "string"
           },
           "optional": false
+        },
+        {
+          "key": "base",
+          "optional": true,
+          "schema": { "$ref": "#/$defs/AvailableOcrModelResponse" }
         }
       ],
       "injected": [
@@ -3091,6 +3096,14 @@
             }
           },
           "optional": false
+        },
+        {
+          "key": "base",
+          "optional": true,
+          "schema": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/AvailableOcrModelResponse" }
+          }
         }
       ],
       "injected": [
@@ -3819,6 +3832,7 @@
     "AvailableOcrModelResponse": {
       "type": "object",
       "properties": {
+        "unavailable": { "type": "boolean" },
         "configId": {
           "type": "string"
         },
@@ -5225,6 +5239,15 @@
     "OcrTestRequest": {
       "type": "object",
       "properties": {
+        "expected": {
+          "type": "object",
+          "properties": {
+            "model": { "type": "string" },
+            "vendorId": { "type": "string" }
+          },
+          "required": ["model"],
+          "additionalProperties": false
+        },
         "imageBase64": {
           "type": "string"
         },

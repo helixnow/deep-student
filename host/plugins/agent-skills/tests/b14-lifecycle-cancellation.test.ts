@@ -17,7 +17,7 @@ function harness() {
   } as unknown as BackendEvents;
   const executor = new SkillLifecycleChatToolExecutor({
     files: () => ({ expandPath: () => '/fake/skills', joinPath: (a: string, b: string) => `${a}/${b}`,
-      exists: () => true, validatePath: () => undefined, delete: remove }),
+      exists: () => true, validatePath: path => path, delete: remove }),
     settings: () => null, events: () => events, warn: () => undefined,
     uuid: () => `request-${requests.length}`, bridgeTimeoutMs: 5000,
   });

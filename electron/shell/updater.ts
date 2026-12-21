@@ -10,7 +10,7 @@
  * - `updater.rs::Update::install`：见 updater-install.ts。
  */
 import { STATUS_CODES } from 'node:http';
-import { ProxyAgent, fetch, type Dispatcher } from 'undici';
+import { createProxyHttpClient, type ProxyHttpClient, type ProxyRequestInit } from '../../host/platform/http/proxy.ts';
 import { describeUnexpected, optInteger, optString, reqChannel, reqInteger, type InvokeInput } from './args.ts';
 import { ShellCommandError } from './errors.ts';
 import { verifyMinisign } from './minisign.ts';
@@ -251,15 +251,15 @@ interface RequestOptions {
 }
 
 interface Fetched {
-  readonly response: Awaited<ReturnType<typeof fetch>>;
-  readonly dispatcher: Dispatcher | null;
+  readonly response: Response;
+  readonly client: ProxyHttpClient;
 }
 
 async function request(url: string, options: RequestOptions): Promise<Fetched> {
   const headers = new Headers(options.headers);
   if (!headers.has('accept')) headers.set('accept', options.accept);
   if (!headers.has('user-agent')) headers.set('user-agent', USER_AGENT);
-  let dispatcher: Dispatcher | null = null;
+  let env = process.env;
   if (options.proxy !== null) {
     let proxy: URL;
     try {
@@ -268,29 +268,24 @@ async function request(url: string, options: RequestOptions): Promise<Fetched> {
       throw new ShellCommandError('relative URL without a base');
     }
     if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') throw new ShellCommandError('unsupported proxy scheme');
-    dispatcher = new ProxyAgent(proxy.href);
+    env = { ALL_PROXY: proxy.href };
   }
-  const timeout = options.timeout ?? DEFAULT_TIMEOUT;
+  const client = createProxyHttpClient(env);
+  const init: ProxyRequestInit = {
+    method: 'GET', headers, redirect: 'follow', requestTimeoutMs: options.timeout ?? DEFAULT_TIMEOUT,
+  };
   try {
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: [...headers],
-      redirect: 'follow',
-      ...(dispatcher !== null ? { dispatcher } : {}),
-      ...(timeout !== null ? { signal: AbortSignal.timeout(timeout) } : {}),
-    });
-    return { response, dispatcher };
+    const response = await client.fetch(url, init);
+    return { response, client };
   } catch (error) {
-    if (dispatcher !== null) await dispatcher.close().catch(() => undefined);
+    await client.close().catch(() => undefined);
     throw error;
   }
 }
 
 async function closeFetched(fetched: Fetched): Promise<void> {
-  // Error responses and abandoned downloads must not keep the connection busy.
-  // ProxyAgent.close() waits for active responses, so cancel before closing it.
   await fetched.response.body?.cancel().catch(() => undefined);
-  if (fetched.dispatcher !== null) await fetched.dispatcher.close().catch(() => undefined);
+  await fetched.client.close().catch(() => undefined);
 }
 
 function endpointUrl(endpoint: string, version: string, target: string, arch: string, installer: string): string {

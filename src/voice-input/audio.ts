@@ -20,10 +20,6 @@ function resolveRecordingMimeType(): string {
   return PREFERRED_MIME_TYPES.find((candidate) => MediaRecorder.isTypeSupported(candidate)) ?? '';
 }
 
-function stopStream(stream: MediaStream): void {
-  stream.getTracks().forEach((track) => track.stop());
-}
-
 function createAudioContext(sampleRate?: number): AudioContext | null {
   const runtime = globalThis as typeof globalThis & {
     AudioContext?: typeof AudioContext;
@@ -65,6 +61,7 @@ function startLevelMeter(options: {
       options.onLevel(0);
       try {
         source.disconnect();
+        analyser.disconnect();
       } catch {
         // Ignore disconnect errors on partially initialized graphs.
       }
@@ -119,182 +116,170 @@ function encodeMonoPcmWav(samples: Float32Array, sampleRate: number): Blob {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-async function createMediaRecorderVoiceSession(
+interface RecordingOptions {
+  onLevel: (level: number) => void;
+  onError?: () => void;
+  pcmWav?: boolean;
+  signal?: AbortSignal;
+}
+
+// MediaRecorder delivers its last encoded chunk asynchronously. A WebView
+// can lose the stop event during device removal, so bound this wait.
+function flushRecorder(recorder: MediaRecorder, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const done = () => settle(true);
+    const failed = () => settle(false);
+    const timer = window.setTimeout(failed, 5000);
+    function settle(ok: boolean) {
+      window.clearTimeout(timer);
+      recorder.removeEventListener('stop', done);
+      recorder.removeEventListener('error', failed);
+      signal?.removeEventListener('abort', failed);
+      if (ok) resolve();
+      else reject(new Error('recording-unavailable'));
+    }
+    recorder.addEventListener('stop', done);
+    recorder.addEventListener('error', failed);
+    signal?.addEventListener('abort', failed, { once: true });
+    try { recorder.stop(); } catch { failed(); }
+  });
+}
+
+function createMediaRecorderVoiceSession(
   stream: MediaStream,
-  options: { onLevel: (level: number) => void }
-): Promise<VoiceRecorderSession> {
+  options: RecordingOptions,
+  release: () => void,
+  interrupt: () => void,
+): VoiceRecorderSession {
   const mimeType = resolveRecordingMimeType();
   const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
   const chunks: BlobPart[] = [];
   let resolvedMimeType = mimeType || recorder.mimeType || '';
-  const startedAt = Date.now();
   let audioContext: AudioContext | null = null;
   let meter: ReturnType<typeof startLevelMeter> | null = null;
-  let isCancelled = false;
+  let finished = false;
 
   recorder.addEventListener('dataavailable', (event) => {
-    if ('data' in event && event.data?.type && !resolvedMimeType) {
-      resolvedMimeType = event.data.type;
-    }
-    if (event.data?.size) {
-      chunks.push(event.data);
-    }
+    if (event.data?.type && !resolvedMimeType) resolvedMimeType = event.data.type;
+    if (event.data?.size) chunks.push(event.data);
   });
+  recorder.start();
+  recorder.addEventListener('error', interrupt);
+  recorder.addEventListener('stop', interrupt);
+  const startedAt = Date.now();
 
-  audioContext = createAudioContext();
-  if (audioContext) {
-    await audioContext.resume().catch(() => undefined);
-    meter = startLevelMeter({ audioContext, stream, onLevel: options.onLevel });
+  // The meter is optional. A suspended or unsupported Web Audio context must
+  // not block MediaRecorder, especially after an asynchronous permission prompt.
+  try {
+    audioContext = createAudioContext();
+    if (audioContext) {
+      void audioContext.resume().catch(() => undefined);
+      meter = startLevelMeter({ audioContext, stream, onLevel: options.onLevel });
+    }
+  } catch {
+    void audioContext?.close().catch(() => undefined);
+    audioContext = null;
   }
 
-  recorder.start();
-
-  const cleanup = async () => {
-    meter?.stop();
-    meter = null;
-    stopStream(stream);
-    if (audioContext) {
-      await audioContext.close().catch(() => undefined);
-      audioContext = null;
+  const finish = async (discard: boolean): Promise<RecordedAudioPayload | null> => {
+    if (finished) return null;
+    finished = true;
+    const durationMs = Date.now() - startedAt;
+    recorder.removeEventListener('error', interrupt);
+    recorder.removeEventListener('stop', interrupt);
+    let flushed: Promise<void> | undefined;
+    try {
+      if (recorder.state !== 'inactive') {
+        if (discard) recorder.stop();
+        else flushed = flushRecorder(recorder, options.signal);
+      }
+    } finally {
+      // Release the microphone before waiting for encoding to finish.
+      release();
+      meter?.stop();
+      void audioContext?.close().catch(() => undefined);
     }
-  };
-
-  const finalizeStop = async (): Promise<RecordedAudioPayload | null> => {
-    if (recorder.state !== 'inactive') {
-      await new Promise<void>((resolve) => {
-        recorder.addEventListener('stop', () => resolve(), { once: true });
-        recorder.stop();
-      });
-    }
-
-    await cleanup();
-
-    if (isCancelled) {
-      return null;
-    }
-
+    await flushed;
+    if (discard) return null;
     const finalMimeType = resolvedMimeType.trim() || 'audio/webm';
     const blob = new Blob(chunks, { type: finalMimeType });
-    if (blob.size === 0) {
-      return null;
-    }
-
-    return {
-      blob,
-      mimeType: finalMimeType,
-      durationMs: Date.now() - startedAt,
-    };
+    return blob.size ? { blob, mimeType: finalMimeType, durationMs } : null;
   };
 
   return {
-    stop: finalizeStop,
-    cancel: async () => {
-      isCancelled = true;
-      await finalizeStop();
-    },
+    stop: () => finish(false),
+    cancel: async () => { await finish(true); },
   };
 }
 
 async function createPcmFallbackVoiceSession(
   stream: MediaStream,
-  options: { onLevel: (level: number) => void; pcmWav?: boolean }
+  options: RecordingOptions,
+  release: () => void,
 ): Promise<VoiceRecorderSession> {
-  let audioContext: AudioContext | null;
-  try { audioContext = createAudioContext(options.pcmWav ? 16000 : undefined); }
-  catch (error) { stopStream(stream); throw error; }
-  if (!audioContext || typeof audioContext.createScriptProcessor !== 'function') {
-    stopStream(stream);
-    throw new Error('recording-unavailable');
+  const context = createAudioContext(options.pcmWav ? 16000 : undefined);
+  if (!context) throw new Error('recording-unavailable');
+  const samples: Float32Array[] = [];
+  const sampleRate = context.sampleRate;
+  let meter: ReturnType<typeof startLevelMeter> | undefined;
+  let processor: ScriptProcessorNode | undefined;
+  let muteGain: GainNode | undefined;
+  let finished = false;
+
+  const cleanup = () => {
+    if (finished) return;
+    finished = true;
+    release();
+    if (processor) processor.onaudioprocess = null;
+    meter?.stop();
+    processor?.disconnect();
+    muteGain?.disconnect();
+    void context.close().catch(() => undefined);
+  };
+
+  // A suspended context may never resolve resume() in a backgrounded WebView.
+  const { signal } = options;
+  let abortResume: (() => void) | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      abortResume = () => reject(new Error('recording-cancelled'));
+      signal?.addEventListener('abort', abortResume, { once: true });
+      context.resume().then(resolve, reject);
+    });
+    if (signal?.aborted) throw new Error('recording-cancelled');
+    meter = startLevelMeter({ audioContext: context, stream, onLevel: options.onLevel });
+    processor = context.createScriptProcessor(4096, 1, 1);
+    muteGain = context.createGain();
+    muteGain.gain.value = 0;
+    processor.onaudioprocess = (event) => {
+      samples.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+    };
+    meter.source.connect(processor);
+    processor.connect(muteGain);
+    muteGain.connect(context.destination);
+  } catch {
+    cleanup();
+    throw new Error(signal?.aborted ? 'recording-cancelled' : 'recording-unavailable');
+  } finally {
+    if (abortResume) signal?.removeEventListener('abort', abortResume);
   }
 
-  await audioContext.resume().catch(() => undefined);
-
-  const startedAt = Date.now();
-  const source = audioContext.createMediaStreamSource(stream);
-  const analyser = audioContext.createAnalyser();
-  analyser.fftSize = 512;
-  source.connect(analyser);
-  const analyserData = new Uint8Array(analyser.frequencyBinCount);
-  let animationFrame = 0;
-  const tick = () => {
-    analyser.getByteTimeDomainData(analyserData);
-    let total = 0;
-    for (const value of analyserData) {
-      const normalized = (value - 128) / 128;
-      total += normalized * normalized;
-    }
-    options.onLevel(Math.min(1, Math.sqrt(total / analyserData.length) * 2.5));
-    animationFrame = requestAnimationFrame(tick);
-  };
-  animationFrame = requestAnimationFrame(tick);
-  const processor = audioContext.createScriptProcessor(4096, 1, 1);
-  const muteGain = audioContext.createGain();
-  muteGain.gain.value = 0;
-  const samples: Float32Array[] = [];
-  const sampleRate = audioContext.sampleRate;
-  let isCancelled = false;
-
-  processor.onaudioprocess = (event) => {
-    const input = event.inputBuffer.getChannelData(0);
-    samples.push(new Float32Array(input));
-  };
-
-  source.connect(processor);
-  processor.connect(muteGain);
-  muteGain.connect(audioContext.destination);
-
-  const cleanup = async () => {
-    processor.onaudioprocess = null;
-    cancelAnimationFrame(animationFrame);
-    options.onLevel(0);
-    try {
-      source.disconnect();
-    } catch {
-      // Ignore disconnect errors on partially initialized graphs.
-    }
-    try {
-      analyser.disconnect();
-    } catch {
-      // Ignore disconnect errors on partially initialized graphs.
-    }
-    try {
-      processor.disconnect();
-    } catch {
-      // Ignore disconnect errors on partially initialized graphs.
-    }
-    try {
-      muteGain.disconnect();
-    } catch {
-      // Ignore disconnect errors on partially initialized graphs.
-    }
-    stopStream(stream);
-    await audioContext.close().catch(() => undefined);
-  };
-
-  const finalize = async (): Promise<RecordedAudioPayload | null> => {
-    await cleanup();
-    if (isCancelled) {
-      return null;
-    }
-
-    const mergedSamples = mergeFloat32Chunks(samples);
-    if (mergedSamples.length === 0) {
-      return null;
-    }
-
-    return {
-      blob: encodeMonoPcmWav(mergedSamples, sampleRate),
-      mimeType: 'audio/wav',
-      durationMs: Date.now() - startedAt,
-    };
-  };
-
   return {
-    stop: finalize,
-    cancel: async () => {
-      isCancelled = true;
-      await finalize();
+    stop: async () => {
+      if (finished) return null;
+      cleanup();
+      const pcm = mergeFloat32Chunks(samples);
+      if (!pcm.length) return null;
+      // DeepSeek limits the encoded audio to 120 s. Timer jitter and delayed
+      // close() are not part of the audio. Trim a partial final buffer if needed.
+      const audio = options.pcmWav ? pcm.subarray(0, sampleRate * 120) : pcm;
+      return {
+        blob: encodeMonoPcmWav(audio, sampleRate),
+        mimeType: 'audio/wav',
+        durationMs: Math.round(audio.length * 1000 / sampleRate),
+      };
     },
+    cancel: async () => cleanup(),
   };
 }
 
@@ -309,11 +294,7 @@ export async function blobToBase64(blob: Blob): Promise<string> {
   return btoa(binary);
 }
 
-export async function startBrowserVoiceRecording(options: {
-  onLevel: (level: number) => void;
-  pcmWav?: boolean;
-  signal?: AbortSignal;
-}): Promise<VoiceRecorderSession> {
+export async function startBrowserVoiceRecording(options: RecordingOptions): Promise<VoiceRecorderSession> {
   const support = await detectVoiceRecordingSupport(options.pcmWav ? { mediaRecorder: null } : undefined);
   if (options.signal?.aborted) throw new Error('recording-cancelled');
   if (!support.canRecord) {
@@ -327,33 +308,42 @@ export async function startBrowserVoiceRecording(options: {
     throw new Error(mapGetUserMediaErrorCode(error));
   }
 
-  // 浏览器权限框无法由应用关闭。用户已松手或取消时，迟到的音轨不进入录音器。
-  const release = () => stopStream(stream);
-  if (options.signal?.aborted) {
+  const tracks = stream.getTracks();
+  let released = false;
+  let session: VoiceRecorderSession | undefined;
+  const release = () => {
+    if (released) return;
+    released = true;
+    for (const track of tracks) {
+      track.removeEventListener?.('ended', interrupt);
+      track.stop();
+    }
+  };
+  function interrupt() {
+    if (released) return;
     release();
-    throw new Error('recording-cancelled');
+    void session?.cancel().catch(() => undefined);
+    options.onError?.();
   }
 
-  options.signal?.addEventListener('abort', release, { once: true });
   try {
-    if (support.recorderMode === 'pcm-wav') {
-      return await createPcmFallbackVoiceSession(stream, options);
+    if (options.signal?.aborted) throw new Error('recording-cancelled');
+    for (const track of tracks) track.addEventListener?.('ended', interrupt);
+    if (support.recorderMode === 'media-recorder') {
+      try {
+        session = createMediaRecorderVoiceSession(stream, options, release, interrupt);
+      } catch {
+        if (!support.hasPcmFallback) throw new Error('recording-unavailable');
+      }
     }
-    return await createMediaRecorderVoiceSession(stream, options);
+    session ??= await createPcmFallbackVoiceSession(stream, options, release);
+    if (released || options.signal?.aborted) {
+      await session.cancel();
+      throw new Error('recording-cancelled');
+    }
+    return session;
   } catch (error) {
-    if (options.signal?.aborted) throw error;
-    if (support.recorderMode === 'pcm-wav') {
-      release();
-      throw error;
-    }
-    const fallbackSupport = await detectVoiceRecordingSupport({ mediaRecorder: null });
-    if (options.signal?.aborted) throw error;
-    if (fallbackSupport.canRecord && fallbackSupport.recorderMode === 'pcm-wav') {
-      return await createPcmFallbackVoiceSession(stream, options);
-    }
     release();
     throw error;
-  } finally {
-    options.signal?.removeEventListener('abort', release);
   }
 }

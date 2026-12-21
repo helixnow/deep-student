@@ -459,6 +459,37 @@ describe('useQuestionBankSession', () => {
     expect(result.current.error).toBeNull();
   });
 
+  it('keeps a favorite already saved by another window and does not replace a newer verdict with a late receipt', async () => {
+    const first = { ...makeStoreQuestion('q1', 'first'), exam_id: 'exam', updated_at: 'v1' };
+    let live = { ...first, is_favorite: true, updated_at: 'v2' };
+    let finish!: (value: unknown) => void;
+    const pending = new Promise(resolve => { finish = resolve; });
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command === 'qbank_get_stats' || command === 'qbank_refresh_stats') return makeStats();
+      if (command === 'qbank_list_questions') return { questions: [first], total: 1, page: 1, page_size: 50, has_more: false };
+      if (command === 'qbank_get_question') return live;
+      if (command === 'qbank_update_question') return pending;
+      throw new Error(`Unexpected invoke: ${command}`);
+    });
+    const { result } = renderHook(() => useQuestionBankSession({ examId: 'exam' }));
+    await waitFor(() => expect(result.current.currentQuestion?.id).toBe('q1'));
+    await act(() => result.current.toggleFavorite('q1'));
+    expect(result.current.currentQuestion?.isFavorite).toBe(true);
+    expect(mockInvoke.mock.calls.filter(([command]) => command === 'qbank_update_question')).toHaveLength(0);
+    let completion!: Promise<void>;
+    act(() => { completion = result.current.toggleFavorite('q1'); });
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('qbank_update_question', { request: {
+      question_id: 'q1', params: { expected_updated_at: 'v2', is_favorite: false }, record_history: false,
+    } }));
+    const unstarred = { ...live, updated_at: 'v3', is_favorite: false };
+    live = { ...unstarred, status: 'review', attempt_count: 1, updated_at: 'v4', tags: ['错因:公式记错'] };
+    await act(() => result.current.refreshQuestion('q1'));
+    await act(async () => { finish(unstarred); await completion; });
+    expect(result.current.currentQuestion).toMatchObject({
+      isFavorite: false, status: 'review', attemptCount: 1, tags: ['错因:公式记错'],
+    });
+  });
+
   it('drops a stale favorite toggle that resolves after the exam changed', async () => {
     let finishToggle!: (value: unknown) => void;
     const toggleRequest = new Promise((resolve) => { finishToggle = resolve; });
@@ -474,7 +505,10 @@ describe('useQuestionBankSession', () => {
           page: 1, page_size: 50, has_more: false,
         });
       }
-      if (command === 'qbank_toggle_favorite') return toggleRequest;
+      if (command === 'qbank_get_question') return Promise.resolve({
+        ...makeStoreQuestion('q-old', 'q-old'), exam_id: 'exam-old', updated_at: 'v1',
+      });
+      if (command === 'qbank_update_question') return toggleRequest;
       throw new Error(`Unexpected invoke: ${command}`);
     });
 
@@ -485,12 +519,13 @@ describe('useQuestionBankSession', () => {
     await waitFor(() => expect(result.current.questions[0]?.id).toBe('q-old'));
     let toggleCompletion: Promise<void> = Promise.resolve();
     act(() => { toggleCompletion = result.current.toggleFavorite('q-old'); });
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('qbank_update_question', expect.anything()));
 
     rerender({ examId: 'exam-new' });
     await waitFor(() => expect(result.current.questions[0]?.id).toBe('q-new'));
 
     await act(async () => {
-      finishToggle({ ...makeStoreQuestion('q-old', 'q-old'), is_favorite: true });
+      finishToggle({ ...makeStoreQuestion('q-old', 'q-old'), exam_id: 'exam-old', updated_at: 'v2', is_favorite: true });
       await toggleCompletion;
     });
 

@@ -8,6 +8,7 @@
  * （SiliconFlow 兼容键 `siliconflow.api_key`）。
  */
 const randomUUID = () => globalThis.crypto.randomUUID();
+import type { ByokResumeVendor } from '../../../../contracts/ipc/generated/L02-llm-manager.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import type { CryptoService } from '../../../platform/secrets/api.ts';
 import { safeParseUrl } from '../../llm-providers/api.ts';
@@ -23,11 +24,12 @@ import {
 } from './protocol.ts';
 import { loadAllBuiltins } from './config_builtins.ts';
 import { defaultVendorConfig, modelProfileFromDe, apiConfigFromDe, modelAssignmentsFromDe,
-  EMPTY_MODEL_ASSIGNMENTS, deserializeVendorConfigs, normalizeProfileRecord, type ApiConfigInput } from './config_values.ts';
+  EMPTY_MODEL_ASSIGNMENTS, deserializeVendorConfigs, normalizeVendorRecord, normalizeProfileRecord } from './config_values.ts';
 import { isMaskedSecret, isSensitiveVendorHeader, apiOriginsMatch, isValidHeaderName,
   isValidHeaderValue, mergeVendorProfile } from './config_resolution.ts';
-import { configurationError, databaseError, validationError, messageOf } from './config_errors.ts';
-import { ModelProfileStore, stringifyProfileArray } from './config_profiles.ts';
+import { editConflict, mergeFields, mergeRows } from './config_edits.ts';
+import { ConfigError, configurationError, databaseError, validationError, messageOf } from './config_errors.ts';
+import { ModelProfileStore, sanitizeAndDedupeModelProfiles, stringifyProfileArray } from './config_profiles.ts';
 import { resolveCapabilityOverrides, looksLikeImageGenerationModelId } from './capabilities.ts';
 import { logInfo, logWarn } from './logging.ts';
 
@@ -35,6 +37,7 @@ export { ConfigError } from './config_errors.ts';
 
 export interface ConfigDeps {
   readonly settings: SettingsStore;
+  saveTogether?: (rows: readonly [string, string][]) => void;
   /** `CryptoService::new(app_data_dir)`，惰性打开并缓存。 */
   openCrypto(): Promise<CryptoService>;
   isEncryptedFormat(value: string): boolean;
@@ -47,6 +50,10 @@ const MODEL_PROFILES_KEY = 'model_profiles';
 const MODEL_ASSIGNMENTS_KEY = 'model_assignments';
 const API_CONFIGS_KEY = 'api_configs';
 const BUILTIN_VENDORS_SNAPSHOT_KEY = 'builtin_vendors_snapshot';
+
+function isProfileEnabled(profile: ModelProfile): boolean {
+  return profile.enabled && profile.status.toLowerCase() !== 'disabled';
+}
 
 interface BuiltinVendorSnapshotEntry {
   id: string;
@@ -113,9 +120,6 @@ function toBuiltinVendorSnapshot(vendors: readonly VendorConfig[]): BuiltinVendo
 }
 
 const DEFAULT_MODEL_ADAPTER = 'general';
-const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
-const DEFAULT_TEMPERATURE = 0.7;
-const DEFAULT_GEMINI_API_VERSION = 'v1';
 
 
 export { isMaskedSecret, isSensitiveVendorHeader, apiOriginsMatch,
@@ -135,7 +139,7 @@ export class LlmConfigStore {
 
   constructor(deps: ConfigDeps) {
     this.deps = deps;
-    this.profiles = new ModelProfileStore(deps.settings, () => this.readUserVendorConfigs());
+    this.profiles = new ModelProfileStore(deps.settings, () => this.readStoredVendors(), deps.saveTogether);
   }
 
   private get settings(): SettingsStore {
@@ -159,7 +163,12 @@ export class LlmConfigStore {
   }
 
   private async crypto(): Promise<CryptoService> {
-    if (this.cryptoPromise === null) this.cryptoPromise = this.deps.openCrypto();
+    if (this.cryptoPromise === null) {
+      this.cryptoPromise = this.deps.openCrypto().catch(error => {
+        this.cryptoPromise = null;
+        throw error;
+      });
+    }
     return this.cryptoPromise;
   }
 
@@ -196,7 +205,11 @@ export class LlmConfigStore {
   // ---------------------------------------------------------------- 供应商
 
   /** `bootstrap_vendor_model_config` */
-  async bootstrapVendorModelConfig(): Promise<void> {
+  bootstrapVendorModelConfig(): Promise<void> {
+    return this.withVendorWrite(() => this.initializeCatalog());
+  }
+
+  private async initializeCatalog(): Promise<void> {
     const vendorExists = this.getSetting(VENDOR_CONFIGS_KEY, '检测供应商配置失败') !== null;
     const profileExists = this.getSetting(MODEL_PROFILES_KEY, '检测模型条目失败') !== null;
     if (vendorExists && profileExists) {
@@ -206,36 +219,38 @@ export class LlmConfigStore {
 
     const legacyRaw =
       this.getSetting(API_CONFIGS_KEY, '获取旧版API配置失败') ?? '[]';
-    let legacyConfigs: ApiConfig[] = [];
-    if (legacyRaw.trim() !== '' && legacyRaw.trim() !== '[]') {
-      let parsed: ApiConfig[] | null = null;
-      try {
-        parsed = JSON.parse(legacyRaw) as ApiConfig[];
-      } catch {
-        parsed = null;
-      }
-      if (parsed !== null && Array.isArray(parsed)) {
-        for (const config of parsed) {
-          config.apiKey = await this.decryptApiKeyIfNeeded(config.apiKey);
-        }
-        legacyConfigs = parsed;
-      } else {
-        legacyConfigs = await this.migrateApiConfigsLegacy(legacyRaw);
+    const legacyConfigs = await this.migrateApiConfigsLegacy(legacyRaw.trim() || '[]');
+
+    // A previous two-step migration may already have committed the generated
+    // vendor IDs. Recover only an unambiguous match to the same account.
+    if (vendorExists && legacyConfigs.some(cfg => !cfg.isBuiltin && cfg.vendorId === null)) {
+      const existing = await this.readUserVendorConfigs(true);
+      for (const config of legacyConfigs) {
+        if (config.isBuiltin || config.vendorId !== null) continue;
+        const matches = existing.filter(v => !v.isBuiltin && v.baseUrl.trim() === config.baseUrl.trim()
+          && v.apiKey.trim() === config.apiKey.trim());
+        if (matches.length !== 1) throw configurationError('无法确认旧版模型关联的供应商');
+        config.vendorId = matches[0]!.id;
       }
     }
 
-    if (legacyConfigs.length === 0) {
-      await this.saveVendorModelConfigs([], []);
-      this.saveBuiltinVendorsSnapshot(this.loadBuiltinVendorProfiles().vendors);
-      return;
-    }
-
+    // Flat configurations may have no vendor ID. Commit the generated IDs
+    // together, so retrying after a failed write cannot orphan their models.
     const { vendors, profiles } = await this.flattenApiConfigsToVendorProfiles(legacyConfigs);
-    legacyConfigs = [];
-    await this.saveVendorModelConfigs(
-      vendors.filter((vendor) => !vendor.isBuiltin),
-      profiles.filter((profile) => !profile.isBuiltin),
-    );
+    try {
+      // A malformed optional field must not make the new tables unreadable.
+      vendors.forEach(normalizeVendorRecord);
+      profiles.forEach(normalizeProfileRecord);
+    } catch {
+      throw configurationError('解析旧版API配置失败');
+    }
+    const userProfiles = profiles.filter(profile => !profile.isBuiltin);
+    if (!vendorExists) {
+      await this.writeVendorConfigs(vendors.filter(vendor => !vendor.isBuiltin), undefined,
+        { initialProfiles: profileExists ? undefined : userProfiles });
+    } else {
+      await this.profiles.write(userProfiles);
+    }
     this.saveBuiltinVendorsSnapshot(this.loadBuiltinVendorProfiles().vendors);
   }
 
@@ -413,21 +428,24 @@ export class LlmConfigStore {
     return loadAllBuiltins([], []);
   }
 
-  async readUserVendorConfigs(): Promise<VendorConfig[]> {
+  private readStoredVendors(): VendorConfig[] {
     const raw = this.getSetting(VENDOR_CONFIGS_KEY, '获取供应商配置失败') ?? '[]';
-    let vendors: VendorConfig[];
     try {
-      vendors = deserializeVendorConfigs(raw);
+      return deserializeVendorConfigs(raw);
     } catch (error) {
       throw configurationError(`解析供应商配置失败: ${messageOf(error)}`);
     }
+  }
 
+  async readUserVendorConfigs(strict = false): Promise<VendorConfig[]> {
+    const vendors = this.readStoredVendors();
     for (const vendor of vendors) {
       for (const [name, value] of Object.entries(vendor.headers)) {
         if (!isSensitiveVendorHeader(name)) continue;
         try {
           vendor.headers[name] = await this.decryptApiKeyIfNeeded(value);
         } catch (error) {
+          if (strict) throw configurationError('读取供应商凭据失败，请重试');
           logWarn(`供应商 ${vendor.id} 的敏感请求头 ${name} 解密失败，将移除该请求头: ${messageOf(error)}`);
           vendor.headers[name] = '';
         }
@@ -443,6 +461,7 @@ export class LlmConfigStore {
           const trimmed = decrypted.trim();
           if (trimmed !== '') decryptedKeys.push(trimmed);
         } catch (error) {
+          if (strict) throw configurationError('读取供应商凭据失败，请重试');
           logWarn(`供应商 ${vendor.id} 的备用 API 密钥解密失败，已跳过该条目: ${messageOf(error)}`);
         }
       }
@@ -456,6 +475,7 @@ export class LlmConfigStore {
             await this.settings.saveSecret(`${vendor.id}.api_key`, decrypted);
             logInfo(`已迁移内置供应商 ${vendor.id} 的 API 密钥到安全存储`);
           } catch (error) {
+            if (strict) throw configurationError('读取供应商凭据失败，请重试');
             logWarn(`迁移内置供应商 ${vendor.id} 的 API 密钥到安全存储失败: ${messageOf(error)}`);
           }
           vendor.apiKey = '';
@@ -464,6 +484,7 @@ export class LlmConfigStore {
         }
         vendor.apiKey = decrypted;
       } catch (error) {
+        if (strict) throw configurationError('读取供应商凭据失败，请重试');
         logWarn(`供应商 ${vendor.id} 的 API 密钥解密失败，将清空密钥: ${messageOf(error)}`);
         vendor.apiKey = '';
       }
@@ -545,9 +566,14 @@ export class LlmConfigStore {
     return mergeVendorProfile(vendor, profile, codexAuthenticated, (value) => value).runtime;
   }
 
-  async getVendorConfigs(): Promise<VendorConfig[]> {
-    await this.bootstrapVendorModelConfig();
-    const vendors = await this.readUserVendorConfigs();
+  getVendorConfigs(): Promise<VendorConfig[]> {
+    return this.withVendorWrite(async () => {
+      await this.initializeCatalog();
+      return this.maskVendors(await this.readUserVendorConfigs());
+    });
+  }
+
+  private async maskVendors(vendors: VendorConfig[], strict = false): Promise<VendorConfig[]> {
     const builtins = this.loadBuiltinVendorProfiles();
     for (const vendor of builtins.vendors) {
       const existing = vendors.find((item) => item.id === vendor.id);
@@ -575,6 +601,7 @@ export class LlmConfigStore {
           const key = await readSecret(`${vendor.id}.api_key`);
           if (key !== null && key !== '') hasApiKey = true;
         } catch (error) {
+          if (strict) throw configurationError('读取供应商凭据失败，请重试');
           logWarn(`[VendorModel] 检查内置供应商 ${vendor.id} 安全存储密钥失败: ${messageOf(error)}`);
         }
         if (vendor.id === 'builtin-siliconflow' && !hasApiKey) {
@@ -582,6 +609,7 @@ export class LlmConfigStore {
             const sfKey = await readSecret('siliconflow.api_key');
             if (sfKey !== null && sfKey !== '') hasApiKey = true;
           } catch (error) {
+            if (strict) throw configurationError('读取供应商凭据失败，请重试');
             logWarn(`[VendorModel] 检查硅基流动兼容密钥失败: ${messageOf(error)}`);
           }
         }
@@ -596,30 +624,59 @@ export class LlmConfigStore {
     return vendors;
   }
 
-  // Credential lookup is asynchronous. Keep a BYOK compare-and-save together
-  // with respect to edits from the provider panel and external imports.
+  // Reads can bootstrap or migrate the catalog. Keep those writes, BYOK
+  // verification and a settings edit's read/merge/write on the same queue.
   private vendorWrite = Promise.resolve();
 
-  withVendorWrite(write: () => Promise<void>): Promise<void> {
-    // The caller gets its own error. Later writes run after either outcome.
-    this.vendorWrite = this.vendorWrite.then(write, () => write());
-    return this.vendorWrite;
+  withVendorWrite<T>(write: () => Promise<T>): Promise<T> {
+    const request = this.vendorWrite.then(write);
+    this.vendorWrite = request.then(() => undefined, () => undefined);
+    return request;
   }
 
-  saveVendorConfigs(configs: readonly VendorConfig[]): Promise<void> {
-    return this.withVendorWrite(() => this.writeVendorConfigs(configs));
-  }
-
-  private async writeVendorConfigs(configs: readonly VendorConfig[]): Promise<void> {
-    const existingVendors = await this.readUserVendorConfigs().catch((): VendorConfig[] => []);
-    const builtins = this.loadBuiltinVendorProfiles();
-    for (const vendor of builtins.vendors) {
-      if (!existingVendors.some((existing) => existing.id === vendor.id)) existingVendors.push(vendor);
+  private async verifyResumeVendor(expected: ByokResumeVendor): Promise<void> {
+    const current = (await this.vendorConfigsForRuntime()).find(v => v.id === expected.id);
+    if (!current?.apiKey || current.apiKey !== expected.apiKey ||
+        current.baseUrl !== expected.baseUrl || current.authMode === 'openai_codex_oauth') {
+      throw new ConfigError('conflict', 'Provider changed during setup');
     }
-    const existingMap = new Map(existingVendors.map((vendor) => [vendor.id, vendor]));
+  }
+
+  saveVendorConfigs(configs: readonly VendorConfig[], base?: readonly VendorConfig[]): Promise<void> {
+    return this.withVendorWrite(() => this.writeVendorConfigs(configs, base));
+  }
+
+  private async writeVendorConfigs(
+    configs: readonly VendorConfig[], base?: readonly VendorConfig[],
+    { initialProfiles, fromFlat }: { initialProfiles?: readonly ModelProfile[]; fromFlat?: boolean } = {},
+  ): Promise<void> {
+    const existingVendors = await this.readUserVendorConfigs(true);
+    const existingMap = new Map(existingVendors.map(vendor => [vendor.id, vendor]));
+    for (const vendor of this.loadBuiltinVendorProfiles().vendors) {
+      if (!existingMap.has(vendor.id)) existingMap.set(vendor.id, vendor);
+    }
+
+    const unchanged = new Map<VendorConfig, VendorConfig | undefined>();
+    if (base) {
+      const stored = new Map(this.readStoredVendors().map(vendor => [vendor.id, vendor]));
+      const current = await this.maskVendors(existingVendors.map(v => ({ ...v, headers: { ...v.headers } })), true);
+      for (const vendor of current) unchanged.set(vendor, stored.get(vendor.id));
+      configs = mergeRows(base, configs, current);
+      const before = new Map(base.map(v => [v.id, v]));
+      for (const cfg of configs) {
+        const original = before.get(cfg.id);
+        const latest = existingMap.get(cfg.id);
+        if (unchanged.has(cfg) || !original || !latest) continue;
+        // Never apply a credential typed for a different connection.
+        if (original.baseUrl !== latest.baseUrl && !apiOriginsMatch(original.baseUrl, latest.baseUrl)) {
+          throw editConflict();
+        }
+      }
+    }
 
     // 先完成跨配置校验，再触碰任何安全存储。
     for (const cfg of configs) {
+      if (unchanged.has(cfg)) continue;
       for (const [name, value] of Object.entries(cfg.headers)) {
         if (!isValidHeaderName(name)) throw validationError(`无效的供应商请求头名称: ${name}`);
         if (!isValidHeaderValue(value)) throw validationError('供应商请求头包含无效字符');
@@ -646,7 +703,14 @@ export class LlmConfigStore {
     }
 
     const sanitized: VendorConfig[] = [];
+    const secrets = new Map<string, string | null>();
     for (const cfg of configs) {
+      // Do not re-encrypt, clear or migrate untouched rows on a window edit.
+      if (unchanged.has(cfg)) {
+        const stored = unchanged.get(cfg);
+        if (stored) sanitized.push(stored);
+        continue;
+      }
       const clone: VendorConfig = { ...cfg, headers: { ...cfg.headers }, apiKeys: [...cfg.apiKeys] };
       normalizeVendorProtocolConfig(clone);
 
@@ -679,7 +743,11 @@ export class LlmConfigStore {
       } else {
         const existingKeys = existing?.apiKeys ?? [];
         const keysToStore: string[] = [];
-        for (const [index, submittedRaw] of cfg.apiKeys.entries()) {
+        // The flat API has no backup-key field. Returning the masked primary
+        // key keeps the same account, including its existing backup keys.
+        const submittedKeys = fromFlat && isMaskedSecret(cfg.apiKey)
+          ? existingKeys.map(() => '***') : cfg.apiKeys;
+        for (const [index, submittedRaw] of submittedKeys.entries()) {
           const submitted = submittedRaw.trim();
           if (submitted === '') continue;
           const isPlaceholder = submitted === '***' || [...submitted].every((character) => character === '*');
@@ -708,37 +776,9 @@ export class LlmConfigStore {
       }
 
       if (isBuiltinVendor) {
-        const secretKey = `${cfg.id}.api_key`;
-        if (keepPlaceholder) {
-          // 保留安全存储中的值
-        } else if (trimmed === '') {
-          try {
-            await this.settings.deleteSecret(secretKey);
-          } catch (error) {
-            throw databaseError(
-              `Failed to clear builtin vendor API key for ${cfg.id}: ${messageOf(error)}`,
-            );
-          }
-          if (cfg.id === 'builtin-siliconflow') {
-            try {
-              await this.settings.deleteSecret('siliconflow.api_key');
-            } catch (error) {
-              throw databaseError(`Failed to clear SiliconFlow compatibility key: ${messageOf(error)}`);
-            }
-          }
-        } else {
-          try {
-            await this.settings.saveSecret(secretKey, trimmed);
-          } catch (error) {
-            throw databaseError(`Failed to save builtin vendor API key: ${messageOf(error)}`);
-          }
-          if (cfg.id === 'builtin-siliconflow') {
-            try {
-              await this.settings.saveSecret('siliconflow.api_key', trimmed);
-            } catch (error) {
-              throw databaseError(`Failed to save SiliconFlow compatibility key: ${messageOf(error)}`);
-            }
-          }
+        if (!keepPlaceholder) {
+          secrets.set(`${cfg.id}.api_key`, trimmed || null);
+          if (cfg.id === 'builtin-siliconflow') secrets.set('siliconflow.api_key', trimmed || null);
         }
         clone.apiKey = '';
         clone.isBuiltin = true;
@@ -758,7 +798,65 @@ export class LlmConfigStore {
     } catch (error) {
       throw configurationError(`序列化供应商配置失败: ${messageOf(error)}`);
     }
-    this.saveSetting(VENDOR_CONFIGS_KEY, json, '保存供应商配置失败');
+    const rows: [string, string][] = [[VENDOR_CONFIGS_KEY, json]];
+    if (initialProfiles) {
+      const vendors = new Map(configs.map(v => [v.id, v]));
+      const profiles = sanitizeAndDedupeModelProfiles(initialProfiles);
+      for (const profile of profiles) normalizeModelProfileProtocolConfig(profile, vendors.get(profile.vendorId));
+      rows.push([MODEL_PROFILES_KEY, stringifyProfileArray(profiles)]);
+    }
+    if (base) {
+      // Delete only accounts removed by this edit; a legacy full replacement
+      // still controls its profile list separately (imports, restore defaults).
+      const retained = new Set(configs.map(v => v.id));
+      const removed = new Set(base.filter(v => !v.isBuiltin && !v.id.startsWith('builtin-')
+        && existingMap.has(v.id) && !retained.has(v.id)).map(v => v.id));
+      if (removed.size) {
+        const profiles = await this.profiles.read();
+        const deleted = new Set(profiles.filter(p => removed.has(p.vendorId)).map(p => p.id));
+        if (deleted.size) {
+          rows.push([MODEL_PROFILES_KEY, stringifyProfileArray(profiles.filter(p => !removed.has(p.vendorId)))]);
+          const assignments = await this.clearedAssignments(deleted);
+          if (assignments) rows.push(assignments);
+        }
+      }
+    }
+
+    // Secure storage cannot join the SQLite transaction. Stage changes until
+    // validation succeeds and restore previous values on a failed commit.
+    const previous = new Map<string, string | null>();
+    const setSecret = async (key: string, value: string | null) => {
+      if (value === null) await this.settings.deleteSecret(key);
+      else await this.settings.saveSecret(key, value);
+    };
+    try {
+      for (const [key, value] of secrets) {
+        previous.set(key, await this.settings.getSecret(key));
+        await setSecret(key, value);
+      }
+      if (rows.length > 1 && this.deps.saveTogether) this.deps.saveTogether(rows);
+      else for (const [key, value] of rows) this.settings.save(key, value);
+    } catch {
+      let restored = true;
+      for (const [key, value] of previous) {
+        try { await setSecret(key, value); }
+        catch { restored = false; }
+      }
+      throw databaseError(restored ? '保存供应商配置失败' : '保存供应商配置失败，无法完整恢复凭据，请检查供应商配置');
+    }
+  }
+
+  private async clearedAssignments(deleted: Set<string>): Promise<[string, string] | undefined> {
+    const assignments = await this.getModelAssignments();
+    let changed = false;
+    for (const key of Object.keys(assignments) as (keyof ModelAssignments)[]) {
+      const id = assignments[key];
+      if (key !== 'translation_display_mode' && id && deleted.has(id)) {
+        assignments[key] = null;
+        changed = true;
+      }
+    }
+    return changed ? [MODEL_ASSIGNMENTS_KEY, JSON.stringify(assignments)] : undefined;
   }
 
   // ---------------------------------------------------------------- 模型条目
@@ -767,21 +865,42 @@ export class LlmConfigStore {
     return this.profiles.read();
   }
 
-  async getModelProfiles(): Promise<ModelProfile[]> {
-    await this.bootstrapVendorModelConfig();
-    return this.profiles.get();
+  getModelProfiles(): Promise<ModelProfile[]> {
+    return this.withVendorWrite(async () => {
+      await this.initializeCatalog();
+      return this.profiles.get();
+    });
   }
 
-  async saveModelProfiles(profiles: readonly ModelProfile[]): Promise<void> {
-    await this.profiles.write(profiles);
+  saveModelProfiles(
+    profiles: readonly ModelProfile[], base?: readonly ModelProfile[], resumeVendor?: ByokResumeVendor,
+  ): Promise<void> {
+    return this.withVendorWrite(async () => {
+      if (resumeVendor) await this.verifyResumeVendor(resumeVendor);
+      if (!base) return this.profiles.write(profiles);
+      const current = await this.profiles.get();
+      const next = mergeRows(base, profiles, current);
+      const existing = new Set(current);
+      const vendors = new Set([...this.readStoredVendors(), ...this.loadBuiltinVendorProfiles().vendors].map(v => v.id));
+      if (next.some(p => !existing.has(p) && !vendors.has(p.vendorId))) throw editConflict();
+      const retained = new Map(next.map(p => [p.id, p]));
+      const removed = new Set<string>();
+      for (const profile of current) {
+        const after = retained.get(profile.id);
+        if (!after || (isProfileEnabled(profile) && !isProfileEnabled(after))) removed.add(profile.id);
+      }
+      await this.profiles.write(next, removed.size ? await this.clearedAssignments(removed) : undefined);
+    });
   }
 
-  async saveVendorModelConfigs(
+  saveVendorModelConfigs(
     vendors: readonly VendorConfig[],
     profiles: readonly ModelProfile[],
   ): Promise<void> {
-    await this.saveVendorConfigs(vendors);
-    await this.saveModelProfiles(profiles);
+    return this.withVendorWrite(async () => {
+      await this.writeVendorConfigs(vendors);
+      await this.profiles.write(profiles);
+    });
   }
 
   // ---------------------------------------------------------------- 旧版 ApiConfig
@@ -839,10 +958,10 @@ export class LlmConfigStore {
       plainConfigs.push(config);
     }
     const { vendors, profiles } = await this.flattenApiConfigsToVendorProfiles(plainConfigs);
-    await this.saveVendorModelConfigs(
-      vendors.filter((vendor) => !vendor.isBuiltin),
-      profiles.filter((profile) => !profile.isBuiltin),
-    );
+    await this.withVendorWrite(async () => {
+      await this.writeVendorConfigs(vendors, undefined, { fromFlat: true });
+      await this.profiles.write(profiles);
+    });
   }
 
   private async flattenApiConfigsToVendorProfiles(
@@ -928,78 +1047,41 @@ export class LlmConfigStore {
   }
 
   private async migrateApiConfigsLegacy(oldConfigRaw: string): Promise<ApiConfig[]> {
-    const migrateOne = (old: Record<string, unknown>, includeReasoning: boolean): ApiConfig => {
-      const baseUrl = String(old['base_url'] ?? '');
-      return {
-        id: String(old['id'] ?? ''),
-        name: String(old['name'] ?? ''),
-        vendorId: null,
-        vendorName: null,
-        providerType: null,
-        providerScope: null,
-        authMode: null,
-        apiProtocol: resolvePreferredProtocolForProvider(
-          null,
-          DEFAULT_MODEL_ADAPTER,
-          baseUrl,
-          null,
-        ),
-        supportsOpenaiResponses: providerSupportsOpenaiResponses(null, baseUrl, null),
-        apiKey: String(old['api_key'] ?? ''),
-        baseUrl,
-        model: String(old['model'] ?? ''),
-        isMultimodal: old['is_multimodal'] === true,
-        isReasoning: includeReasoning && old['is_reasoning'] === true,
-        isEmbedding: false,
-        isReranker: false,
-        isImageGeneration: false,
-        enabled: old['enabled'] === true,
-        modelAdapter: DEFAULT_MODEL_ADAPTER,
-        maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-        temperature: DEFAULT_TEMPERATURE,
-        supportsTools: false,
-        geminiApiVersion: DEFAULT_GEMINI_API_VERSION,
-        isBuiltin: false,
-        isReadOnly: false,
-        reasoningEffort: null,
-        reasoningMode: null,
-        thinkingEnabled: false,
-        thinkingBudget: null,
-        includeThoughts: false,
-        minP: null,
-        topK: null,
-        enableThinking: null,
-        supportsReasoning: includeReasoning && old['is_reasoning'] === true,
-        headers: null,
-        topPOverride: null,
-        frequencyPenaltyOverride: null,
-        presencePenaltyOverride: null,
-        repetitionPenalty: null,
-        reasoningSplit: null,
-        effort: null,
-        verbosity: null,
-        isFavorite: false,
-        maxTokensLimit: null,
-        contextWindow: null,
-        extraBody: null,
-        resolvedAdapterId: null,
-      };
-    };
-
     let parsed: unknown;
     try {
       parsed = JSON.parse(oldConfigRaw);
-    } catch (error) {
-      throw configurationError(`解析旧版API配置失败: ${messageOf(error)}`);
+    } catch {
+      throw configurationError('解析旧版API配置失败');
     }
-    if (!Array.isArray(parsed)) {
-      throw configurationError('解析旧版API配置失败: invalid type: expected a sequence');
+    if (!Array.isArray(parsed)) throw configurationError('解析旧版API配置失败: invalid type: expected a sequence');
+
+    const result: ApiConfig[] = [];
+    for (const item of parsed) {
+      // A JSON array can contain either generation of the old flat format.
+      // Decode each row before generating IDs or writing either new table.
+      const baseUrl = item?.baseUrl ?? item?.base_url;
+      const apiKey = item?.apiKey ?? item?.api_key;
+      if (typeof item?.id !== 'string' || typeof item.name !== 'string' || typeof item.model !== 'string'
+        || typeof baseUrl !== 'string' || typeof apiKey !== 'string') {
+        throw configurationError('解析旧版API配置失败: 缺少模型或服务商字段');
+      }
+      const legacy = item.baseUrl === undefined;
+      const config = apiConfigFromDe({
+        ...item,
+        baseUrl, apiKey: await this.decryptApiKeyIfNeeded(apiKey),
+        isMultimodal: item.isMultimodal ?? item.is_multimodal ?? false,
+        isReasoning: item.isReasoning ?? item.is_reasoning ?? false,
+        isEmbedding: item.isEmbedding ?? false,
+        isReranker: item.isReranker ?? false,
+        enabled: item.enabled ?? false,
+        ...(legacy && {
+          apiProtocol: resolvePreferredProtocolForProvider(null, DEFAULT_MODEL_ADAPTER, baseUrl, null),
+          supportsOpenaiResponses: providerSupportsOpenaiResponses(null, baseUrl, null),
+        }),
+      });
+      result.push(config);
     }
-    // V2 比 V1 多 `is_reasoning`；serde 把缺失字段视为类型错误。
-    const isV2 = parsed.every(
-      (item) => item !== null && typeof item === 'object' && 'is_reasoning' in item,
-    );
-    return parsed.map((item) => migrateOne(item as Record<string, unknown>, isV2));
+    return result;
   }
 
   // ---------------------------------------------------------------- 模型分配
@@ -1016,14 +1098,31 @@ export class LlmConfigStore {
     }
   }
 
-  async saveModelAssignments(assignments: ModelAssignments__De): Promise<void> {
-    const normalized = modelAssignmentsFromDe(assignments);
-    let json: string;
-    try {
-      json = JSON.stringify(normalized);
-    } catch (error) {
-      throw configurationError(`序列化模型分配配置失败: ${messageOf(error)}`);
-    }
-    this.saveSetting(MODEL_ASSIGNMENTS_KEY, json, '保存模型分配配置失败');
+  saveModelAssignments(
+    assignments: ModelAssignments__De, base?: ModelAssignments__De, resumeVendor?: ByokResumeVendor,
+  ): Promise<void> {
+    return this.withVendorWrite(async () => {
+      if (resumeVendor) await this.verifyResumeVendor(resumeVendor);
+      const normalized = modelAssignmentsFromDe(assignments);
+      let next = normalized;
+      if (base) {
+        const current = await this.getModelAssignments();
+        next = mergeFields(modelAssignmentsFromDe(base), normalized, current);
+        // A picker can validate a model just before another window removes
+        // or disables it. Check only new references, not legacy dangling IDs.
+        const selected = new Set<string>();
+        for (const key of Object.keys(next) as (keyof ModelAssignments)[]) {
+          const id = next[key];
+          if (key !== 'translation_display_mode' && id && id !== current[key]) selected.add(id);
+        }
+        if (selected.size) {
+          for (const profile of await this.profiles.get()) {
+            if (isProfileEnabled(profile)) selected.delete(profile.id);
+          }
+          if (selected.size) throw editConflict();
+        }
+      }
+      this.saveSetting(MODEL_ASSIGNMENTS_KEY, JSON.stringify(next), '保存模型分配配置失败');
+    });
   }
 }

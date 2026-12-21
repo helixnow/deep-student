@@ -32,9 +32,9 @@ import { togglePlugin } from './toggle';
 import { pasteLinkPlugin } from './pasteLink';
 import { imageLightboxPlugin } from './imageLightbox';
 import { linkKeymapPlugin } from './linkKeymap';
-import { wikilinkPlugin } from './wikilink';
+import { wikilinkAutocompleteKey, wikilinkPlugin } from './wikilink';
 import type { WikilinkPluginConfig } from './wikilink';
-import { mentionPlugin } from './mention';
+import { mentionAutocompleteKey, mentionPlugin } from './mention';
 import type { MentionPluginConfig } from './mention';
 import { pdfRefPlugin } from './pdfRef';
 import { mediaRefPlugin } from './mediaRef';
@@ -46,6 +46,7 @@ import { blockIdentityPlugin } from './blockIdentity';
 import { blockSelectionPlugin } from './blockSelection';
 import { typedPlaceholderPlugin } from './typedPlaceholder';
 import { listItemHasCheckedPlugin } from './listItemHasChecked';
+import { configureListItemSelection } from './listItemSelection';
 import { columnsPlugin } from './columns';
 import { inlineCardsPlugin } from './inlineCards';
 import { highlightPlugin } from './highlight';
@@ -70,6 +71,7 @@ import {
   attachTableEnhancementsHost,
   createTableEnhancementsPlugin,
   createTableEnhancementsProsePlugin,
+  prepareInitialTableRows,
   escapeTableMathLatex,
   escapeUnescapedPipesInTableMath,
   TABLE_ENHANCEMENTS_PLUGIN_KEY,
@@ -142,6 +144,8 @@ export const officialEditorExtensionEntries: readonly SlotEntry<EditorExtensionC
       getNotes: config.getNotes ?? defaultWikilinkGetNotes,
       resolve: config.resolve,
       maxSuggestions: config.maxSuggestions,
+      ...(config.createNote && { createNote: config.createNote }),
+      ...(config.onCreateDetached && { onCreateDetached: config.onCreateDetached }),
     });
   }),
   // A8：@mention（默认 DSTU searchNotes）
@@ -275,6 +279,14 @@ export function createSafeAutomdShouldSyncNode(prevCfg: InlineSyncConfig): Shoul
     if (!baseShouldSync(context)) return false;
     const { prevNode, nextNode, tr, text } = context;
     if (tr?.selection instanceof NodeSelection) return false;
+    // AutoMD locates its temporary caret marker only in the first Markdown
+    // paragraph. An identity comment occupies that slot and leaks the marker
+    // into the next paragraph. Leave those blocks to native input rules.
+    if (prevNode.attrs?.dsBlockId) return false;
+    // AutoMD concatenates the text immediately following a link to the label.
+    // A URL applied to a substring must never spread into its neighbours.
+    const link = prevNode.type.schema.marks.link;
+    if (link && prevNode.rangeHasMark(0, prevNode.content.size, link)) return false;
     if (!text || nextNode.content.size === 0 || !nextNode.textContent) return false;
     // The original text can already contain mathematical symbols used by
     // automd for cursor tracking. Never let it replace the user's own symbol.
@@ -353,6 +365,7 @@ export const applyCrepePlugins = (
           const resolved = prevStateOpts(stateOptions);
           if (resolved.schema) {
             patchCrepeLatexInputRules(ctx.get(inputRulesCtx), resolved.schema);
+            if (purpose === 'editor') configureListItemSelection(ctx);
           }
           return resolved;
         });
@@ -699,7 +712,7 @@ export function applyCrepeStudyEnhancements(
         });
       }
 
-      const existingPlugins = resolved.plugins ?? [];
+      const existingPlugins = [...(resolved.plugins ?? [])];
       const existingKeys = new Set(
         existingPlugins.map((p) => (p as unknown as { key?: string }).key).filter(Boolean),
       );
@@ -756,16 +769,21 @@ export function applyCrepeStudyEnhancements(
           createTableEnhancementsProsePlugin({
             ...tableOverrides,
             scopeId: tableOverrides.scopeId ?? readScopeId(),
-          }),
+          }, text => ctx.get(parserCtx)(text), [wikilinkAutocompleteKey, mentionAutocompleteKey]),
           activeViewCleanups,
         );
         const keyName = (tableProse as unknown as { key?: string }).key;
         if (!keyName || !existingKeys.has(keyName)) {
-          studyPlugins.push(tableProse);
+          // Milkdown's generic clipboard handler fits a slice as blocks and
+          // can split a table before the cell-aware handler gets a chance.
+          const clipboard = existingPlugins.findIndex(p =>
+            String((p as unknown as { key?: string }).key).startsWith('MILKDOWN_CLIPBOARD'));
+          if (clipboard < 0) studyPlugins.push(tableProse);
+          else existingPlugins.splice(clipboard, 0, tableProse);
         }
       }
 
-      if (studyPlugins.length === 0) {
+      if (studyPlugins.length === 0 && existingPlugins.length === (resolved.plugins?.length ?? 0)) {
         return resolved;
       }
 
@@ -787,6 +805,7 @@ export function applyCrepeStudyEnhancements(
 
       return {
         ...resolved,
+        ...(tableCfgRaw !== false && resolved.doc ? { doc: prepareInitialTableRows(resolved.doc) } : {}),
         plugins: nextPlugins,
       };
     });

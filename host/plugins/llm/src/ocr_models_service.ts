@@ -53,12 +53,12 @@ export function createOcrModelsService(settings: SettingsStore, llm: LLMManager,
       Number(!isDedicatedOcr(parseOcrEngine(a.engine_type))) - Number(!isDedicatedOcr(parseOcrEngine(b.engine_type)))
       || a.priority - b.priority);
   }
-  async function getAvailableOcrModels(): Promise<OcrModelConfig[]> {
+  async function getAvailableOcrModels(catalog?: ApiConfig[]): Promise<OcrModelConfig[]> {
     const raw = setting('ocr.available_models');
     const models = raw === null ? null : decodeOcrModels(raw);
     if (models === null) return [];
     let changed = migratePaddleOcrModels(models);
-    const configs = await llm.getApiConfigs().catch(() => null);
+    const configs = catalog ?? await llm.getApiConfigs().catch(() => null);
     const glmIds = models.filter(model => model.engine_type === 'glm4v_ocr'
       && model.model.toLowerCase().includes('glm-4.1v')).map(model => model.config_id);
     if (migrateGlmOcrModels(models,
@@ -136,13 +136,27 @@ export function createOcrModelsService(settings: SettingsStore, llm: LLMManager,
     return config;
   }
   async function candidates(task: OcrTaskType, native: boolean): Promise<OcrRuntimeCandidate<ApiConfig>[]> {
-    const configs = await llm.getApiConfigs();
-    let result = buildOcrRuntimeCandidates(await getAvailableOcrModels(), configs, task, systemSupported());
+    const supported = systemSupported();
+    // An empty API catalog lets the same availability check resolve only native OCR.
+    const localAvailable = () => inspectFreeTextOcrAvailableFromSettings(
+      setting('ocr.available_models'), setting('ocr.engine_type'), [], supported,
+    );
+    const configs = await llm.getApiConfigs().catch(error => {
+      if (native && localAvailable()) return [];
+      throw error;
+    });
+    let result = buildOcrRuntimeCandidates(await getAvailableOcrModels(configs), configs, task, supported);
     if (!native) result = result.filter(item => item.kind === 'remote');
-    if (!result.length) {
+    if (native && !result.length && localAvailable()) return [{ kind: 'systemOcr' }];
+    // An explicit free-text list, even an empty one, takes precedence over the
+    // exam assignment. The legacy single-model and structured selectors are separate.
+    const raw = native && !result.length ? setting('ocr.available_models') : null;
+    if (!result.length && (raw === null || decodeOcrModels(raw) === null)) {
       try {
         const config = await getOcrModelConfig();
-        result.push({ kind: 'remote', config, engineType: inferEngineFromModel(config.model) });
+        if (!native || config.enabled) {
+          result.push({ kind: 'remote', config, engineType: inferEngineFromModel(config.model) });
+        }
       } catch { // boundary-allow empty-catch: mod.rs:7150 and :7204 intentionally ignore fallback errors before the shared error
       }
     }

@@ -42,3 +42,16 @@ describe('filterOcrEngineCandidateApis', () => {
     expect(result.map((item) => item.id)).toEqual(['openai-vlm']);
   });
 });
+
+it('keeps dedicated image-input models while skipping invalid ids, disabled and non-generation profiles', () => {
+  const apis = [
+    config({ id: ' ', model: 'image' }),
+    config({ id: 'empty', model: '  ' }),
+    config({ id: 'off', model: 'image', enabled: false }),
+    config({ id: 'embedding', model: 'image', isEmbedding: true }),
+    config({ id: 'reranker', model: 'image', isReranker: true }),
+    config({ id: 'generation', model: 'image', isImageGeneration: true }),
+    config({ id: 'vision', model: 'PaddlePaddle/PaddleOCR-VL-1.5' }),
+  ];
+  expect(filterOcrEngineCandidateApis(apis, []).map(row => row.id)).toEqual(['vision']);
+});

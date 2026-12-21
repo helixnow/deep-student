@@ -39,6 +39,8 @@ export type PluginManagerConfigView =
       readonly status: 'ready';
       readonly config: PluginConfigState;
       readonly saving: boolean;
+      readonly reloading?: boolean;
+      readonly reloadError?: string;
       /** 另一窗口已保存过（revision 不匹配）；需重新加载后再改。 */
       readonly conflict: boolean;
       readonly message?: string;
@@ -48,6 +50,7 @@ export type PluginManagerConfigView =
 export interface PluginManagerError {
   readonly code: string;
   readonly detail?: string;
+  readonly pluginId?: string;
 }
 
 export interface PluginManagerState {
@@ -192,9 +195,11 @@ export class PluginManagerController {
         const result = await this._adapter.setEnabled(id, enabled);
         if (result.ok) {
           await this.refresh();
-          this.patch({ notice: { kind: 'enabled-changed', pluginId: id, enabled } });
+          if (this._state.status === 'ready' && this._state.plugins.some(plugin => plugin.id === id && plugin.enabled === enabled)) {
+            this.patch({ notice: { kind: 'enabled-changed', pluginId: id, enabled } });
+          }
         }
-        else this.applyOperationFailure(result);
+        else this.applyOperationFailure(result, { pluginId: id });
       } finally {
         if (id in this._state.pendingEnabled) {
           const pendingEnabled = { ...this._state.pendingEnabled };
@@ -212,7 +217,7 @@ export class PluginManagerController {
         if (this._state.config?.pluginId === id) this.patch({ config: null });
         await this.refresh();
       } else {
-        this.applyOperationFailure(result);
+        this.applyOperationFailure(result, { pluginId: id });
       }
     });
   }
@@ -343,15 +348,24 @@ export class PluginManagerController {
     });
   }
 
-  async openConfig(id: string): Promise<void> {
-    this.patch({ config: { pluginId: id, status: 'loading' } });
+  openConfig(id: string): Promise<void> {
+    return this.readConfig({ pluginId: id, status: 'loading' });
+  }
+
+  private async readConfig(pending: PluginManagerConfigView): Promise<void> {
+    const id = pending.pluginId;
+    this.patch({ config: pending });
     try {
       const config = await this._adapter.readConfig(id);
-      if (this._state.config?.pluginId !== id) return;
+      // Closing and reopening the same plugin starts a different read, even if its id is unchanged.
+      if (this._state.config !== pending) return;
       this.patch({ config: { pluginId: id, status: 'ready', config, saving: false, conflict: false } });
     } catch (error) {
-      if (this._state.config?.pluginId !== id) return;
-      this.patch({ config: { pluginId: id, status: 'error', message: errorMessage(error) } });
+      if (this._state.config !== pending) return;
+      const message = errorMessage(error);
+      this.patch({ config: pending.status === 'ready'
+        ? { ...pending, reloading: false, reloadError: message }
+        : { pluginId: id, status: 'error', message } });
     }
   }
 
@@ -362,7 +376,7 @@ export class PluginManagerController {
   /** 带修订号保存；失败结果原样交给表单（表单保留输入并显示字段错误）。 */
   async saveConfig(values: Readonly<Record<string, unknown>>, revision: PluginConfigRevision): Promise<PluginConfigSaveResult> {
     const view = this._state.config;
-    if (!view || view.status !== 'ready') {
+    if (!view || view.status !== 'ready' || view.saving || view.reloading) {
       return { ok: false, code: 'CONFIG_UNAVAILABLE', detail: 'config is not loaded' };
     }
     const savingView = { ...view, saving: true, message: undefined, issues: undefined };
@@ -404,10 +418,14 @@ export class PluginManagerController {
     }
   }
 
-  /** 修订号冲突后重新读取 Host 侧配置（表单内容由用户决定是否重填）。 */
+  /** 冲突后保留表单，直至读到可供用户再次确认的新修订。 */
   async reloadConfig(): Promise<void> {
     const view = this._state.config;
-    if (!view) return;
+    if (!view || view.status === 'loading') return;
+    if (view.status === 'ready') {
+      if (view.reloading || view.saving) return;
+      return this.readConfig({ ...view, reloading: true, reloadError: undefined });
+    }
     await this.openConfig(view.pluginId);
   }
 
@@ -419,7 +437,7 @@ export class PluginManagerController {
     if (this._state.error) this.patch({ error: null });
   }
 
-  private applyOperationFailure(result: PluginOperationResult, options: { keepConsent?: boolean } = {}): void {
+  private applyOperationFailure(result: PluginOperationResult, options: { keepConsent?: boolean; pluginId?: string } = {}): void {
     if (succeeded(result)) return;
     if (result.code === 'CONSENT_REQUIRED' && 'consent' in result) {
       this.patch({ consent: result.consent, error: null });
@@ -429,6 +447,7 @@ export class PluginManagerController {
     this.patch({
       error: {
         code: result.code,
+        pluginId: options.pluginId,
         detail: 'detail' in result && !isEmptyDetail(result.detail) ? result.detail : undefined,
       },
     });
@@ -440,7 +459,8 @@ export class PluginManagerController {
     try {
       await action();
     } catch (error) {
-      this.patch({ error: { code: 'OPERATION_FAILED', detail: errorMessage(error) } });
+      const pluginId = key.startsWith('plugin:') ? key.slice('plugin:'.length) : undefined;
+      this.patch({ error: { code: 'OPERATION_FAILED', detail: errorMessage(error), pluginId } });
     } finally {
       this.patch({ busy: this._state.busy.filter((item) => item !== key) });
     }

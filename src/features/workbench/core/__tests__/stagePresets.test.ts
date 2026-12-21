@@ -3,15 +3,21 @@ import * as tauriCore from '@tauri-apps/api/core';
 import { dstu, type DstuNode } from '@/dstu';
 import { sessionManager } from '@/features/chat';
 import {
+  peekPendingChatNavigation,
+  requestChatSessionNavigation,
+  resetChatNavigationHandshakeForTest,
+} from '@/shared/pendingChatNavigation';
+import {
   applyStudyFlowStagePreset,
   getStagePresetState,
   mapStudySpacePresetToStagePreset,
   resetStagePresetStoreForTests,
 } from '../stagePresets';
 import { tilingPairKey } from '../tiling';
+import { handleStudySpaceChanged, saveSpaceWorkbenchEntry } from '../spaceSnapshots';
 import { workbenchBus } from '../workbenchBus';
 import { resetWindowStoreForTests, useWindowStore } from '../windowStore';
-import { registerTestApp } from './testUtils';
+import { makeWin, registerTestApp } from './testUtils';
 
 function registerStageApps(): void {
   registerTestApp('files', { instanceMode: 'single' });
@@ -35,6 +41,7 @@ beforeEach(() => {
 
 afterEach(() => {
   workbenchBus.setEnabled(false);
+  resetChatNavigationHandshakeForTest();
   vi.restoreAllMocks();
 });
 
@@ -50,6 +57,134 @@ describe('mapStudySpacePresetToStagePreset', () => {
 });
 
 describe('applyStudyFlowStagePreset', () => {
+  function holdRecentNotes() {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(dstu, 'list').mockImplementation(async (_path, opts) => {
+      if (opts?.typeFilter === 'note') await gate;
+      return { ok: true, value: [] };
+    });
+    vi.spyOn(tauriCore, 'invoke').mockResolvedValue([]);
+    return release;
+  }
+
+  it.each(['deep-reading-map', 'note-cocreation', 'practice-correction'] as const)(
+    'does not apply a delayed %s after the user returns to freeform',
+    async (preset) => {
+      workbenchBus.setEnabled(true);
+      const release = holdRecentNotes();
+      const store = useWindowStore.getState;
+      const draft = store().openWindow({ typeId: 'todo', payload: { draft: '未完成' } });
+      const pending = applyStudyFlowStagePreset(preset, { defaultDeckId: 'deck' });
+      await applyStudyFlowStagePreset('freeform-desktop');
+      release();
+      await pending;
+      expect(getStagePresetState().activeStagePreset).toBe('freeform-desktop');
+      expect(Object.keys(store().windows)).toEqual([draft]);
+      expect(store().focusStack).toEqual([draft]);
+      expect(store().launchPayloads[draft]).toEqual({ draft: '未完成' });
+    },
+  );
+
+  it('does not split around a reader closed while loading its companion', async () => {
+    const release = holdRecentNotes();
+    const store = useWindowStore.getState;
+    const other = store().openWindow({ typeId: 'todo' });
+    const reader = store().openWindow({ typeId: 'file-preview', instanceKey: 'old' });
+    const pending = applyStudyFlowStagePreset('deep-reading-map');
+    store().closeWindow(reader);
+    release();
+    await pending;
+    expect(store().focusStack).toEqual([other]);
+    expect(store().tilingRatios).toEqual({});
+    expect(getStagePresetState().activeStagePreset).toBe('freeform-desktop');
+  });
+
+  it('keeps the approved close of an unrelated window during a layout change', async () => {
+    const store = useWindowStore.getState;
+    const closing = store().openWindow({ typeId: 'todo' });
+    store().openWindow({ typeId: 'file-preview', instanceKey: 'a' });
+    store().openWindow({ typeId: 'notes' });
+    store().setWindowTransient(closing, 'closing');
+    await applyStudyFlowStagePreset('deep-reading-map');
+    expect(store().transientPhases?.[closing]).toBe('closing');
+    expect(store().windows[closing].minimized).toBe(false);
+  });
+
+  it('does not lose a pending split when a task is projected in the background', async () => {
+    const release = holdRecentNotes();
+    const store = useWindowStore.getState;
+    workbenchBus.setEnabled(true);
+    const reader = store().openWindow({ typeId: 'file-preview', instanceKey: 'reading' });
+    const pending = applyStudyFlowStagePreset('deep-reading-map');
+    const projection = { typeId: 'todo', instanceKey: 'task', title: 'Background', background: true };
+    const task = workbenchBus.project(projection)!;
+    expect(store().focusStack.at(-1)).toBe(reader);
+    release();
+    const result = await pending;
+    expect(result.leftWindowId).toBe(reader);
+    expect(store().windows[reader].displayMode).toBe('tiled-left');
+    expect(workbenchBus.project(projection)).toBe(task);
+    expect(store().windows[task].minimized).toBe(true);
+  });
+
+  it('does not revive the selected notes host while its approved close is animating', async () => {
+    const store = useWindowStore.getState;
+    const reader = store().openWindow({ typeId: 'file-preview', instanceKey: 'reading' });
+    const closing = store().openWindow({ typeId: 'notes' });
+    store().setWindowTransient(closing, 'closing');
+    const result = await applyStudyFlowStagePreset('deep-reading-map');
+    expect(store().transientPhases?.[closing]).toBe('closing');
+    expect(result.cancelled).toBe(true);
+    expect(store().windows[reader].displayMode).toBe('floating');
+  });
+
+  it('honors an explicit foreground change during lookup', async () => {
+    const release = holdRecentNotes();
+    const store = useWindowStore.getState;
+    const draft = store().openWindow({ typeId: 'todo' });
+    store().openWindow({ typeId: 'file-preview', instanceKey: 'reading' });
+    const pending = applyStudyFlowStagePreset('deep-reading-map');
+    store().focusWindow(draft);
+    release();
+    expect((await pending).cancelled).toBe(true);
+    expect(store().focusStack.at(-1)).toBe(draft);
+    expect(store().windows[draft].minimized).toBe(false);
+  });
+
+  it('keeps the in-flight navigation of an open chat host when tiling it', async () => {
+    const store = useWindowStore.getState;
+    store().openWindow({ typeId: 'notes' });
+    const chat = store().openWindow({ typeId: 'chat' });
+    vi.spyOn(sessionManager, 'getCurrentSessionId').mockReturnValue('previous-session');
+    requestChatSessionNavigation('selected-session');
+    const result = await applyStudyFlowStagePreset('note-cocreation');
+    expect(result.rightWindowId).toBe(chat);
+    expect(peekPendingChatNavigation()).toMatchObject({ sessionId: 'selected-session' });
+  });
+
+  it('ignores previous-space results when a saved layout has already been restored', async () => {
+    const release = holdRecentNotes();
+    const spaceId = 'saved-layout';
+    await saveSpaceWorkbenchEntry({
+      spaceKey: spaceId, activeStagePreset: 'freeform-desktop',
+      snapshot: {
+        version: 1, windows: [makeWin({ id: 'target', typeId: 'todo' })],
+        dockPinned: [], tilingRatios: {},
+      },
+    });
+    const pending = applyStudyFlowStagePreset('note-cocreation');
+    await handleStudySpaceChanged({
+      spaceId, memoryScope: 'space_and_global', rootFolderId: null,
+      defaultDeckId: null, targetRetention: 0.9, workbenchLayoutPreset: 'freeform_desktop',
+    });
+    release();
+    await pending;
+    expect(Object.keys(useWindowStore.getState().windows)).toEqual(['target']);
+    expect(useWindowStore.getState().focusStack).toEqual(['target']);
+    expect(getStagePresetState().activeStagePreset).toBe('freeform-desktop');
+  });
+
   it('disables dual-reader without orphan tiles, tab loss, stale ratios or replacing Reader A after focusing Reader B', async () => {
     const readerA = useWindowStore.getState().openWindow({ typeId: 'file-preview', instanceKey: 'a' });
     const readerB = useWindowStore.getState().openWindow({ typeId: 'file-preview', instanceKey: 'b' });

@@ -34,23 +34,35 @@ vi.mock('@/features/chat/pages/ensureActiveChatSession', () => ({
   ensureActiveChatSession: vi.fn(async () => 'sess_1'),
 }));
 
-vi.mock('@/features/chat/core/session/sessionManager', () => ({
-  sessionManager: {
-    has: () => true,
-    getCurrentSessionId: () => 'sess_1',
-    get: () => ({
-      getState: () => ({
-        addAttachment: mocks.addAttachment,
-        removeAttachment: mocks.removeAttachment,
-        attachments: [
-          { id: 'old', sourceId: 'note_a', resourceId: 'older-revision', name: '课堂笔记' },
-          { id: 'other', sourceId: 'note_b', resourceId: 'same-name', name: '课堂笔记' },
-        ],
-        addContextRef: mocks.addContextRef,
-      }),
-    }),
-  },
+vi.mock('@/features/chat', async () => ({
+  ...await import('@/features/chat/adapters/restoreDraftSession'),
+  isChatDraftReady: (store: { getState: () => { isDataLoaded: boolean } }) => store.getState().isDataLoaded,
 }));
+
+vi.mock('@/features/chat/core/session/sessionManager', () => {
+  const store = {
+    getState: () => ({
+      sessionId: 'sess_1',
+      isDataLoaded: true,
+      pendingContextRefs: [],
+      addAttachment: mocks.addAttachment,
+      removeAttachment: mocks.removeAttachment,
+      attachments: [
+        { id: 'old', sourceId: 'note_a', resourceId: 'older-revision', name: '课堂笔记' },
+        { id: 'other', sourceId: 'note_b', resourceId: 'same-name', name: '课堂笔记' },
+      ],
+      addContextRef: mocks.addContextRef,
+    }),
+  };
+  return {
+    sessionManager: {
+      has: () => true,
+      getCurrentSessionId: () => 'sess_1',
+      get: () => store,
+      peek: () => store,
+    },
+  };
+});
 
 vi.mock('@/features/chat/resources', () => ({
   resourceStoreApi: { createOrReuse: mocks.createOrReuse },

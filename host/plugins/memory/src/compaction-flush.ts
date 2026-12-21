@@ -1,7 +1,8 @@
 /** Rust `dstu-memory/src/memory/compaction_flush.rs` pure extraction layer. */
 import { containsSensitivePattern, enhancedCleanJsonResponse, extractJsonObject, truncateHeadTailFlush } from './json.ts';
 
-import { isTransientPollutedCandidate } from './auto-extractor.ts';
+import { admitExtractionSource } from './extraction-admission.ts';
+import { EXTRACTION_SCHEMA } from './extraction-evidence.ts';
 
 export const FLUSH_SEGMENT_MAX_CHARS = 12_000;
 export const FLUSH_MAX_FACTS = 5;
@@ -24,6 +25,30 @@ export interface FlushReport {
   facts_stored: number;
   activities_extracted: number;
   activities_stored: number;
+}
+
+/**
+ * A queued segment can contain an assistant echo or an old cached extraction.
+ * Reject an ambiguous segment as a unit. New compactions check individual
+ * turns before truncation so only the affected turn is excluded.
+ */
+export function isAllowedFlushSource(text: string): boolean {
+  const admitted = admitExtractionSource(text.replace(/^\[#\d+ (?:USER|ASSISTANT)\]\s*/gmu, ''));
+  return admitted !== null && !admitted.mixed;
+}
+
+/**
+ * Queue stamps contain an authorization fingerprint and the mutation counter
+ * observed before summarization. Only the former remains a precondition once
+ * the extractor has bound individual candidate versions. Legacy stamps have
+ * no counter and are checked against all known mutations.
+ */
+export function flushAuthorization(stamp?: string): string | undefined {
+  return stamp?.replace(/@[0-9]+$/u, '');
+}
+
+export function flushMutationEpoch(stamp?: string): string {
+  return stamp?.match(/@([0-9]+)$/u)?.[1] ?? '0';
 }
 
 export function flushExtractionIsEmpty(extraction: FlushExtraction): boolean {
@@ -67,15 +92,7 @@ export function buildFlushPrompt(segmentText: string): string {
 ## 对话内容
 ${segmentText}
 
-## 输出格式（严格 JSON，不要其他内容）
-{
-  "facts": [
-    {"title": "关键词概括", "content": "一个简短陈述句", "folder": "分类路径（可选，如 偏好、经历/学科状态）"}
-  ],
-  "activities": [
-    "活动概括一句话"
-  ]
-}`;
+${EXTRACTION_SCHEMA}`;
 }
 
 function parseJson(text: string): unknown {
@@ -87,9 +104,10 @@ function parseJson(text: string): unknown {
 }
 
 /** Rust `parse_flush_response`: cleaned text, then balanced object from cleaned, then from raw. */
-export function parseFlushResponse(response: string): FlushExtraction {
+export function parseFlushResponse(response: string, strict = false): FlushExtraction {
   const cleaned = enhancedCleanJsonResponse(response);
   let value = parseJson(cleaned);
+  if (strict && value === undefined) throw new Error('Invalid memory flush JSON');
   if (value === undefined) {
     const extracted = extractJsonObject(cleaned);
     value = extracted === null ? undefined : parseJson(extracted);
@@ -99,9 +117,18 @@ export function parseFlushResponse(response: string): FlushExtraction {
     value = extracted === null ? undefined : parseJson(extracted);
   }
   if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) {
+    if (strict) throw new Error('Invalid memory flush JSON');
     return { facts: [], activities: [] };
   }
   const object = value as Record<string, unknown>;
+  if (strict) {
+    const valid = Array.isArray(object.facts) && Array.isArray(object.activities)
+      && object.facts.every(item => item && typeof item.title === 'string' && item.title.trim()
+        && typeof item.content === 'string' && item.content.trim()
+        && (item.folder == null || typeof item.folder === 'string'))
+      && object.activities.every(entry => typeof entry === 'string' && entry.trim());
+    if (!valid) throw new Error('Invalid memory flush extraction shape');
+  }
   const facts: FlushFact[] = [];
   if (Array.isArray(object.facts)) {
     for (const item of object.facts) {
@@ -113,9 +140,9 @@ export function parseFlushResponse(response: string): FlushExtraction {
       const content = record.content.trim();
       if (title.length === 0 || content.length === 0) continue;
       if (Array.from(content).length > FLUSH_FACT_MAX_CONTENT_CHARS) continue;
-      if (isTransientPollutedCandidate(title, content)) continue;
       if (containsSensitivePattern(content) || containsSensitivePattern(title)) continue;
       const rawFolder = typeof record.folder === 'string' ? record.folder.trim() : '';
+      if (containsSensitivePattern(rawFolder)) continue;
       facts.push({ title, content, folder: rawFolder.length === 0 ? null : rawFolder });
     }
   }

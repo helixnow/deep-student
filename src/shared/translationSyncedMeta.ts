@@ -42,6 +42,8 @@ export interface TranslationSyncedMeta {
   domain: string;
   glossary?: Array<[string, string]>;
   customPrompt?: string;
+  /** 手工确认的译文在重开或回滚后仍需防止直接覆盖。 */
+  manuallyEdited?: boolean;
   translatedAt: number;
 }
 
@@ -84,6 +86,7 @@ export function sanitizeTranslationSyncedMeta(value: unknown): TranslationSynced
     domain,
     ...(glossary ? { glossary } : {}),
     ...(customPrompt ? { customPrompt } : {}),
+    ...(rec.manuallyEdited === true ? { manuallyEdited: true } : {}),
     translatedAt,
   };
 }

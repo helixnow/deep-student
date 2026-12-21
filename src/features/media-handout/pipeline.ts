@@ -314,6 +314,7 @@ async function saveAsNote(
 
   // 先建纯文字笔记拿到 noteId（笔记资产按 noteId 归档），再存图、回写完整正文；
   // 存图/回写失败时笔记仍保有完整文字内容。
+  throwIfAborted(input.signal);
   const created = await saveTextAsNote({
     content: handoutToMarkdown(base),
     title: outline.title,
@@ -342,6 +343,7 @@ async function saveAsNote(
 }
 
 export async function runHandout(input: RunHandoutInput): Promise<RunHandoutResult> {
+  throwIfAborted(input.signal);
   const runId = `handout-${input.resourceId}-${Date.now().toString(36)}`;
   const onAbort = () => void api.cancelRun(runId);
   input.signal?.addEventListener('abort', onAbort);
@@ -349,11 +351,11 @@ export async function runHandout(input: RunHandoutInput): Promise<RunHandoutResu
     // 1. 字幕
     input.onProgress?.({ phase: 'transcript', done: 0, total: 1 });
     const transcriptData = await api.getMediaTranscript(input.resourceId);
+    throwIfAborted(input.signal);
     const segments = usableSegments(transcriptData.segments);
     if (segments.length < MIN_SEGMENTS) throw new HandoutError('no_transcript');
     const transcript = segmentsToTranscript(segments);
-    const durationSec = Math.ceil(segments[segments.length - 1].endMs / 1000);
-    throwIfAborted(input.signal);
+    const durationSec = Math.ceil(segments.reduce((end, s) => Math.max(end, s.endMs), 0) / 1000);
 
     // 2. 抽帧 + 3. 帧说明（仅视频；失败降级为纯文字讲义）
     let frames: HandoutFrame[] = [];

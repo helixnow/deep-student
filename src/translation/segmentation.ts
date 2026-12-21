@@ -28,10 +28,26 @@ export const splitParagraphs = (text: string): string[] =>
  * 句子级切分：兼顾 CJK（。！？；）与西文（. ! ? ;）终止符，
  * 保留终止符本身，忽略纯空白片段。
  */
-export const splitSentences = (text: string): string[] => {
-  const matches = normalizeNewlines(text).match(/[^。！？；.!?;\n]+[。！？；.!?;]*/g);
-  return (matches ?? []).map((s) => s.trim()).filter(Boolean);
-};
+function sentenceFragments(text: string): string[] {
+  const normalized = normalizeNewlines(text);
+  const fragments: string[] = [];
+  let start = 0;
+  for (const match of normalized.matchAll(/[。！？；.!?;\n]+/g)) {
+    const end = match.index! + match[0].length;
+    // 小数、网址等词内句点不拆开。保留原始空白，合并多句时无需猜测分隔符。
+    if (/^\.+$/.test(match[0]) && end < normalized.length && !/\s/.test(normalized[end])) continue;
+    const fragment = normalized.slice(start, end);
+    if (!fragment.trim()) continue;
+    fragments.push(fragment);
+    start = end;
+  }
+  const tail = normalized.slice(start);
+  if (tail.trim()) fragments.push(tail);
+  return fragments;
+}
+
+export const splitSentences = (text: string): string[] =>
+  sentenceFragments(text).map((fragment) => fragment.trim());
 
 export interface AlignedPair {
   src: string;
@@ -64,8 +80,8 @@ export const alignTexts = (sourceText: string, translatedText: string): Alignmen
   }
 
   // 段落数不一致：句子级启发式
-  const srcSents = splitSentences(sourceText);
-  const tgtSents = splitSentences(translatedText);
+  const srcSents = sentenceFragments(sourceText);
+  const tgtSents = sentenceFragments(translatedText);
   if (srcSents.length === 0 || tgtSents.length === 0) {
     const maxLen = Math.max(srcParas.length, tgtParas.length);
     const pairs: AlignedPair[] = [];
@@ -82,7 +98,7 @@ export const alignTexts = (sourceText: string, translatedText: string): Alignmen
     for (let i = 0; i < rowCount; i++) {
       const start = Math.round((i * sents.length) / rowCount);
       const end = Math.round(((i + 1) * sents.length) / rowCount);
-      out.push(sents.slice(start, end).join(' '));
+      out.push(sents.slice(start, end).join('').trim());
     }
     return out;
   };

@@ -10,7 +10,7 @@ import type { TranscriptView } from '../../media/api.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { getGlobalDispatcher, MockAgent, setGlobalDispatcher, type Dispatcher } from 'undici';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { append, beginIn, STAGED_UPLOAD_MAX_BYTES, stagingDir } from '../../../platform/storage/staged-upload.ts';
@@ -92,6 +92,130 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
   });
   const upload = (params: Record<string, unknown>) => host.invoke<FileResult>('vfs_upload_file', { params });
   const paper = (params: Record<string, unknown>) => host.invoke<PaperResult>('vfs_download_paper', { params });
+
+  describe('shared updates and independent imports', () => {
+    const folder = async (title: string, parentId?: string) =>
+      (await host.invoke<{ id: string }>('dstu_folder_create', { title, parentId })).id;
+    const text = (body: string, folderId?: string) => ({
+      name: 'course.txt', folderId, mimeType: 'text/plain', base64Content: Buffer.from(body).toString('base64'),
+    });
+    const save = (fileId: string, body: string, sharedUpdateConfirmation?: string) =>
+      host.invoke('vfs_update_file_content', { params: {
+        fileId, base64Content: Buffer.from(body).toString('base64'), syncOriginalPath: false, ...(sharedUpdateConfirmation ? { sharedUpdateConfirmation } : {}),
+      } });
+    const challenge = async (id: string, body: string) => {
+      const error = await save(id, body).then(() => 'unexpected update', String);
+      expect(error).toMatch(/^VFS_SHARED_UPDATE_REQUIRED:[a-f0-9]{64}$/);
+      return error.split(':')[1]!;
+    };
+    it('binds consent to the proposed bytes, file version and all current mounts', async () => {
+      const a = await folder('shared A');
+      const b = await folder('shared B');
+      const c = await folder('shared C');
+      const db = host.ctx.vfsDatabase.getConnSafe();
+      const { files, folders } = host.ctx.vfsRepo;
+      const { sourceId: id } = await upload(text('shared original', a));
+      expect(await upload({ ...text('shared original', b), name: 'copy.txt' })).toMatchObject({ isNew: false, sourceId: id });
+      const old = await challenge(id, 'revised');
+      expect(files.getFile(db, id)?.extractedText).toBe('shared original');
+      expect(folders.getFolderItemByItemId(db, 'file', id)?.folderId).toBe(a);
+      await expect(save(id, 'changed request', old)).rejects.toContain('shared_update_changed');
+      await upload(text('shared original', c));
+      await expect(save(id, 'revised', old)).rejects.toContain('shared_update_changed');
+      const token = await challenge(id, 'revised');
+      await save(id, 'revised', token);
+      expect(files.getFile(db, id)?.extractedText).toBe('revised');
+      await expect(save(id, 'revised', token)).rejects.toContain('shared_update_changed');
+    });
+    it('asks before updating a descendant of a mounted folder', async () => {
+      const root = await folder('shared folder');
+      const a = await folder('nested', root);
+      const b = await folder('mounted here');
+      const db = host.ctx.vfsDatabase.getConnSafe();
+      host.ctx.vfsRepo.studySpaces.addMount(db, {
+        spaceId: 'folder:' + b, targetFolderId: b, itemId: root, itemType: 'folder',
+      });
+      const { sourceId: id } = await upload(text('shared via ancestor', a));
+      await challenge(id, 'new chapter');
+      expect(host.ctx.vfsRepo.files.getFile(db, id)?.extractedText).toBe('shared via ancestor');
+    });
+    it('rolls back an in-flight update if the file is shared during blob persistence', async () => {
+      const a = await folder('race A');
+      const b = await folder('race B');
+      const { sourceId: id } = await upload(text('race original', a));
+      const db = host.ctx.vfsDatabase.getConnSafe();
+      const { files, blobs, studySpaces } = host.ctx.vfsRepo;
+      const original = files.getFile(db, id)!;
+      const persist = blobs.persistBlob.bind(blobs);
+      const hook = vi.spyOn(blobs, 'persistBlob').mockImplementationOnce(async (...args) => {
+        const path = await persist(...args);
+        studySpaces.addMount(db, { spaceId: 'folder:' + b, targetFolderId: b, itemId: id, itemType: 'file' });
+        return path;
+      });
+      try {
+        await challenge(id, 'race replacement');
+        expect(hook).toHaveBeenCalledOnce();
+        expect(files.getFile(db, id)).toEqual(original);
+        expect(db.pluck('SELECT ref_count FROM blobs WHERE hash = ?1', [original.blobHash!])).toBe(1);
+      } finally {
+        hook.mockRestore();
+      }
+    });
+    it('uses separate file, resource and index identities while counting a single backing blob twice', async () => {
+      const a = await folder('independent A');
+      const b = await folder('independent B');
+      const db = host.ctx.vfsDatabase.getConnSafe();
+      const { files, studySpaces } = host.ctx.vfsRepo;
+      const original = await upload(text('independent chapter', a));
+      const copy = await upload({ ...text('independent chapter', b), name: 'student.txt', duplicateMode: 'independent' });
+      expect(copy.isNew).toBe(true);
+      expect(copy.sourceId).not.toBe(original.sourceId);
+      expect(copy.file.fileName).toBe('student.txt');
+      const src = files.getFile(db, original.sourceId)!;
+      const dst = files.getFile(db, copy.sourceId)!;
+      expect(dst.resourceId).not.toBe(src.resourceId);
+      expect(db.pluck('SELECT COUNT(DISTINCT resource_id) FROM vfs_index_units WHERE resource_id IN (?1, ?2)',
+        [src.resourceId!, dst.resourceId!])).toBe(2);
+      expect(dst.originalPath).toBeUndefined();
+      expect(dst.blobHash).toBe(src.blobHash);
+      expect(dst.sha256).toBe(copy.resourceHash);
+      const refs = () => db.pluck('SELECT ref_count FROM blobs WHERE hash = ?1', [src.blobHash!]);
+      expect(refs()).toBe(2);
+      expect(studySpaces.listMounts(db, { targetFolderId: b })).toHaveLength(0);
+      await save(dst.id, 'student changes');
+      expect(refs()).toBe(1);
+      expect(files.getFile(db, src.id)?.extractedText).toBe('independent chapter');
+      expect(files.getFile(db, dst.id)?.extractedText).toBe('student changes');
+      expect((await upload(text('student changes', a))).sourceId).not.toBe(dst.id);
+      await save(src.id, 'teacher changes');
+      expect(files.getFile(db, dst.id)?.extractedText).toBe('student changes');
+    });
+    it('uses the same import modes in Finder, including renamed files and staged data', async () => {
+      const a = await folder('Finder A');
+      const b = await folder('Finder B');
+      const db = host.ctx.vfsDatabase.getConnSafe();
+      const data = Buffer.from('finder course');
+      const create = (folderId: string, mode?: string) => {
+        const stagedUploadId = beginIn(stagingDir(root), 'finder.txt', data.length, STAGED_UPLOAD_MAX_BYTES);
+        append(stagedUploadId, 0, data);
+        return host.invoke<{ id: string; metadata: Record<string, unknown> }>('dstu_create', { path: '/', options: {
+          type: 'file', name: folderId + '.txt', stagedUploadId,
+          metadata: { mimeType: 'text/plain', folderId, duplicateMode: mode },
+        } });
+      };
+      const { id } = await create(a);
+      const result = await create(b);
+      expect(result.id).toBe(id);
+      expect(result.metadata.sharedImport).toBe(true);
+      expect(host.ctx.vfsRepo.folders.getFolderItemByItemId(db, 'file', id)?.folderId).toBe(a);
+      expect(host.ctx.vfsRepo.studySpaces.listMounts(db, { targetFolderId: b, itemId: id })).toHaveLength(1);
+      const independent = await create(b, 'independent');
+      expect(independent.id).not.toBe(id);
+      await expect(create(b, 'unknown')).rejects.toContain('duplicateMode');
+      await challenge(id, 'finder shared');
+      await save(independent.id, 'finder independent');
+    });
+  });
 
   it('rejects bad base64 and unsupported types with the Rust messages (handlers.rs:2151-2170)', async () => {
     await expect(upload({ name: 'a.txt', mimeType: 'text/plain', base64Content: '***' }))
@@ -280,6 +404,43 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
     other.writeUInt8(other.readUInt8(other.length - 1) ^ 1, other.length - 1); // different sha256, same type
     const noOcr = await upload({ name: 'q.png', mimeType: 'image/png', base64Content: other.toString('base64') });
     expect(noOcr.ocrStatus).toBeUndefined();
+  });
+
+  it.each([
+    { name: 'han', text: '汉字'.repeat(20), pending: true },
+    { name: 'mixed', text: 'Ab汉'.repeat(33), pending: true },
+    { name: 'at-limit', text: 'Ab汉'.repeat(33) + 'Z', pending: false },
+    { name: 'astral', text: '𠀀'.repeat(50), pending: true },
+    { name: 'separators', text: 'A'.repeat(49) + '\f\f' + 'B'.repeat(49), pending: true },
+    { name: 'trim', text: '  hello  ', threshold: '6', pending: true },
+    { name: 'zero', text: null, threshold: '0', pending: false },
+    { name: 'u64', text: 'A'.repeat(109), threshold: '18446744073709551615', pending: true },
+    { name: 'overflow', text: 'A'.repeat(109), threshold: '18446744073709551616', pending: false },
+    { name: 'empty', text: null, pending: false },
+    { name: 'broken', text: null, pending: false },
+  ])('reports initial PDF OCR work for $name using the pipeline text threshold', async ({ name, text, threshold, pending }) => {
+    if (threshold) settings.set('ocr.pdf_text_threshold', threshold);
+    const pages = name === 'empty' ? [] : [
+      { pageIndex: 0, width: 100, height: 100, blobHash: 'page', mimeType: 'image/png' },
+    ];
+    const render = vi.spyOn(host.ctx.vfsRepo.attachmentProcessing!, 'renderPdf').mockResolvedValueOnce({
+      pageCount: pages.length,
+      extractedText: text,
+      previewJson: name === 'broken' ? null : {
+        pages, totalPages: pages.length, renderDpi: 150, renderedAt: '2026-01-01T00:00:00Z',
+      },
+    });
+    const start = vi.spyOn(host.ctx.vfsIndex.pdf, 'startPipeline').mockResolvedValueOnce(undefined);
+    try {
+      const result = await upload({ name: name + '.pdf', mimeType: 'application/pdf',
+        base64Content: Buffer.from('%PDF-1.4\n' + name).toString('base64') });
+      expect(start).toHaveBeenCalledExactlyOnceWith(result.sourceId, 'ocr_processing');
+      expect(Boolean(result.ocrStatus)).toBe(pending);
+      if (pending) expect(result.ocrStatus).toMatchObject({ performed: false, totalPages: 1 });
+    } finally {
+      start.mockRestore();
+      render.mockRestore();
+    }
   });
 
   it('enforces https, HTTP status and the %PDF signature (handlers.rs:7353-7401)', async () => {

@@ -6,12 +6,7 @@ import { useWindowStore } from '../core/windowStore';
 import { appRegistry } from '../core/appRegistry';
 import { recomputeLifecycles } from '../core/scheduler';
 import type { Size } from '../core/types';
-import {
-  clampTilingRatioForPair,
-  computeTiledFrame,
-  getTilingRatioBounds,
-  tilingPairKey,
-} from '../core/tiling';
+import { computeTiledFrame, getTilingRatioBounds } from '../core/tiling';
 import { useTilingDivider } from './window-shell/useTilingDivider';
 import { getWorkbenchDesktopOffset } from './window-shell/workbenchPointerAdapter';
 
@@ -88,43 +83,12 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
     leftMinSize,
     rightMinSize,
   );
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-      e.preventDefault();
-      e.stopPropagation();
-      const delta = e.key === 'ArrowRight' ? 0.08 : -0.08;
-      const store = useWindowStore.getState();
-      const pairKey = tilingPairKey(leftId, rightId);
-      const ratioKey =
-        store.tilingRatios[pairKey] !== undefined
-          ? pairKey
-          : store.tilingRatios.v !== undefined
-            ? 'v'
-            : pairKey;
-      const baseRatio = clampTilingRatioForPair(
-        divider.ratio,
-        store.desktopSize.w,
-        margin,
-        leftMinSize,
-        rightMinSize,
-      );
-      store.setTilingRatio(
-        ratioKey,
-        clampTilingRatioForPair(
-          baseRatio + delta,
-          store.desktopSize.w,
-          margin,
-          leftMinSize,
-          rightMinSize,
-        ),
-      );
-      return;
-    }
-    divider.onKeyDown(e);
-  };
   const handleRestoreFloating = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    // Removing the focused restore button does not change the window focus stack.
+    e.currentTarget.closest('[data-wb-window-layer]')
+      ?.querySelector<HTMLElement>('[data-wb-window][data-focused]')?.focus({ preventScroll: true });
     const store = useWindowStore.getState();
     if (store.windows[leftId] && store.windows[leftId].displayMode !== 'floating') {
       store.setDisplayMode(leftId, 'floating');
@@ -148,7 +112,7 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
       aria-hidden={occluded || undefined}
       tabIndex={occluded ? -1 : 0}
       onPointerDown={occluded ? undefined : divider.onPointerDown}
-      onKeyDown={occluded ? undefined : handleKeyDown}
+      onKeyDown={occluded ? undefined : divider.onKeyDown}
       style={{
         position: 'absolute',
         left: centerX - 4,

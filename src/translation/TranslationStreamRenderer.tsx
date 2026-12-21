@@ -339,16 +339,19 @@ export const TranslationStreamRenderer: React.FC<TranslationStreamRendererProps 
     }
   }, [isStreaming]);
 
-  // 内容增长时贴底跟随（chunk 已在 hook 层按帧合并，这里直接滚动即可保持平滑）
+  // 终态可能携带最后一段且与首包同帧到达。只在仍贴底时跟随这一次更新。
+  const wasStreamingRef = useRef(false);
   useEffect(() => {
-    if (!isStreaming || !isPinnedToBottomRef.current) return;
+    const follow = isStreaming || wasStreamingRef.current;
+    wasStreamingRef.current = isStreaming;
+    if (!follow || !isPinnedToBottomRef.current) return;
     const viewport = viewportRef.current;
     if (!viewport) return;
     viewport.scrollTop = viewport.scrollHeight;
   }, [content, isStreaming]);
 
   return (
-    <div className={`translation-stream-renderer flex min-h-0 flex-col h-full ${className || ''}`}>
+    <div aria-busy={isStreaming} className={`translation-stream-renderer flex min-h-0 flex-col h-full ${className || ''}`}>
       {/* 译文内容 */}
       <CustomScrollArea
         className="translation-content flex-1 min-h-0"

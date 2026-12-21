@@ -3,15 +3,15 @@
  * 点「本周周报」先打开预览（此前直接弹「选择保存目录」，看不到周报内容就要先选存哪），
  * 预览里可存为笔记，也可带进对话让 AI 基于真实数据做复盘。
  */
-import React, { Suspense, lazy, useCallback, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChartLineUp, ChatCircleText, ListChecks, NotePencil, X } from '@phosphor-icons/react';
 import { SaveAsNoteFolderPicker, useSaveAsNoteFlow } from '@/shared/notes';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/shad/Dialog';
+import { DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/shad/Dialog';
+import { DsDialog } from '@/components/ui/DsDialog';
 import { DsButton } from '@/components/ui/DsButton';
-import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import { cn } from '@/utils/cn';
 import type { WeeklyReportData } from '@/features/learning-today/weeklyReport';
 
@@ -123,7 +123,7 @@ async function buildReport(t: (key: string, options?: Record<string, unknown>) =
 
 const linkClass = cn(
   'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-[var(--interactive-hover)] hover:text-foreground disabled:opacity-50 max-md:min-h-9 max-md:px-2',
-  coarseHitClassFor28,
+  '[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] aria-disabled:opacity-50',
 );
 
 /** compact：只留「本周周报」一个入口（预览里仍可与 AI 复盘 / 存为笔记 / 一键生成明日待办），给对话首页用 */
@@ -135,6 +135,15 @@ export const WeeklyReportActions: React.FC<{ compact?: boolean }> = ({ compact =
   const [creatingTodos, setCreatingTodos] = useState(false);
 
   const [preview, setPreview] = useState<WeeklyReport | null>(null);
+  const titleId = useId();
+  const reportBody = useRef<HTMLDivElement>(null);
+  const request = useRef(0);
+  useEffect(() => () => { request.current++; }, []);
+  const dismissPreview = () => {
+    request.current++;
+    setBusy(false);
+    setPreview(null);
+  };
 
   const saveReport = useCallback(({ title, markdown }: WeeklyReport) => {
     saveAsNoteFlow.start({ title, content: markdown, tags: [tr('weekly_report.tag', { defaultValue: '周报' })] });
@@ -196,98 +205,127 @@ export const WeeklyReportActions: React.FC<{ compact?: boolean }> = ({ compact =
 
   const run = useCallback(async (consume: (report: WeeklyReport) => void) => {
     if (busy) return;
+    const id = ++request.current;
     setBusy(true);
     try {
-      consume(await buildReport(tr));
+      const report = await buildReport(tr);
+      if (id !== request.current) return;
+      // Make gaps visible before handing a partial report to another app.
+      if (report.data.unavailable?.length) setPreview(report);
+      else consume(report);
     } catch (error: unknown) {
+      if (id !== request.current) return;
       console.error('[WeeklyReport] build failed:', error);
       showGlobalNotification('error', tr('weekly_report.failed', { defaultValue: '周报生成失败' }));
     } finally {
-      setBusy(false);
+      if (id === request.current) setBusy(false);
     }
   }, [busy, tr]);
 
   return (
-    <span className={compact ? 'inline-flex items-center' : 'ml-auto flex items-center gap-1'}>
-      <button
+    <span className={compact ? 'inline-flex items-center' : 'ml-auto flex flex-wrap items-center gap-1'}>
+      <DsButton
         type="button"
+        variant="ghost"
+        size="sm"
         className={linkClass}
-        disabled={busy}
+        aria-busy={busy}
+        aria-disabled={busy}
         onClick={() => void run(setPreview)}
       >
         <ChartLineUp size={13} aria-hidden="true" />
         {tr('weekly_report.save_note', { defaultValue: '本周周报' })}
-      </button>
+      </DsButton>
       {!compact && (
-        <button
+        <DsButton
           type="button"
+          variant="ghost"
+          size="sm"
           className={linkClass}
-          disabled={busy}
+          aria-busy={busy}
+          aria-disabled={busy}
           onClick={() => void run(reviewWithAi)}
         >
           <ChatCircleText size={13} aria-hidden="true" />
           {tr('weekly_report.chat', { defaultValue: '与 AI 复盘' })}
-        </button>
+        </DsButton>
       )}
-      <Dialog open={preview !== null} onOpenChange={(open) => { if (!open) setPreview(null); }}>
-        {preview ? (
-          <DialogContent
-            className="flex max-h-[min(80vh,760px)] w-[min(720px,calc(100vw-32px))] max-w-none flex-col p-0"
-            aria-labelledby="weekly-report-preview-title"
-          >
-            <DialogHeader className="flex flex-row items-center justify-between gap-2 space-y-0 border-b border-border/40 px-2 py-2 sm:px-5 sm:py-3.5">
-              <DialogTitle id="weekly-report-preview-title" className="min-w-0 break-words text-sm sm:text-base">{preview.title}</DialogTitle>
-              <DsButton
-                variant="ghost"
-                size="icon"
-                iconOnly
-                onClick={() => setPreview(null)}
-                aria-label={tr('common:close', { defaultValue: '关闭' })}
-                className="shrink-0 text-muted-foreground hover:text-foreground"
-              >
-                <X size={16} aria-hidden="true" />
-              </DsButton>
-            </DialogHeader>
-            {/* 聊天同款 Markdown 排版（段距 / 列表 / 表格）挂在 .chat-v2 作用域下 */}
-            <div
-              className="chat-v2 min-h-0 flex-1 overflow-y-auto px-2 pt-3 pb-6 sm:px-5"
-              style={{ '--chat-body-font-size': '1rem', '--chat-md-line-height': '1.65' } as React.CSSProperties}
+      {preview && (
+        <DsDialog
+          open
+          showClose={false}
+          onOpenChange={(open) => { if (!open) dismissPreview(); }}
+          maxWidth="max-w-[720px]"
+          aria-labelledby={titleId}
+        >
+          <DialogHeader className="flex shrink-0 flex-row items-center justify-between gap-2 space-y-0 border-b border-border/40 px-2 py-2 sm:px-5 sm:py-3.5">
+            <DialogTitle id={titleId} className="min-w-0 break-words text-sm sm:text-base">{preview.title}</DialogTitle>
+            <DsButton
+              variant="ghost"
+              size="icon"
+              iconOnly
+              onClick={dismissPreview}
+              aria-label={tr('common:close', { defaultValue: '关闭' })}
+              className="shrink-0 text-muted-foreground hover:text-foreground"
             >
-              <Suspense fallback={<pre className="whitespace-pre-wrap text-sm text-muted-foreground">{preview.markdown}</pre>}>
-                <MarkdownRenderer content={preview.markdown} className="text-ui text-foreground" />
-              </Suspense>
-            </div>
-            <DialogFooter className="mt-0 flex-row flex-wrap justify-end gap-2 border-t border-border/40 px-2 py-2 sm:px-5 sm:py-3">
-              <DsButton
-                variant="outline"
-                disabled={creatingTodos}
-                data-testid="weekly-report-generate-tomorrow-todos"
-                onClick={() => void generateTomorrowTodos(preview)}
-                className="rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-muted/50"
-              >
-                <ListChecks size={15} aria-hidden="true" />
-                {tr('weekly_report.generate_tomorrow_todos', { defaultValue: '一键生成明日待办' })}
+              <X size={16} aria-hidden="true" />
+            </DsButton>
+          </DialogHeader>
+          {/* 聊天同款 Markdown 排版（段距 / 列表 / 表格）挂在 .chat-v2 作用域下 */}
+          <div
+            ref={reportBody}
+            className="chat-v2 min-h-0 overflow-y-auto px-2 pt-3 pb-6 sm:px-5 [overflow-wrap:anywhere]"
+            tabIndex={0}
+            role="region"
+            aria-labelledby={titleId}
+            aria-busy={busy}
+            style={{ '--chat-body-font-size': '1rem', '--chat-md-line-height': '1.65' } as React.CSSProperties}
+          >
+            {preview.data.unavailable?.length ? (
+              <DsButton variant="outline" size="sm" disabled={busy || creatingTodos} onClick={() => {
+                // The retry button disappears on success. Keep focus in the dialog.
+                reportBody.current?.focus({ preventScroll: true });
+                void run(setPreview);
+              }}>
+                {tr('common:retry', { defaultValue: '重试' })}
               </DsButton>
-              <DsButton
-                variant="outline"
-                onClick={() => { const report = preview; setPreview(null); reviewWithAi(report); }}
-                className="rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-muted/50"
-              >
-                <ChatCircleText size={15} aria-hidden="true" />
-                {tr('weekly_report.chat', { defaultValue: '与 AI 复盘' })}
-              </DsButton>
-              <DsButton
-                variant="primary"
-                onClick={() => { const report = preview; setPreview(null); saveReport(report); }}
-                className="rounded-xl border-primary/40 bg-primary/15 px-3.5 font-medium text-primary hover:bg-primary/25"
-              >
-                <NotePencil size={15} aria-hidden="true" />
-                {tr('weekly_report.save_as_note', { defaultValue: '存为笔记…' })}
-              </DsButton>
-            </DialogFooter>
-          </DialogContent>
-        ) : null}
-      </Dialog>
+            ) : null}
+            <Suspense fallback={<pre className="whitespace-pre-wrap text-sm text-muted-foreground">{preview.markdown}</pre>}>
+              <MarkdownRenderer content={preview.markdown} className="text-ui text-foreground" />
+            </Suspense>
+          </div>
+          <DialogFooter className="!mt-0 shrink-0 flex-row flex-wrap justify-end gap-2 border-t border-border/40 px-2 py-2 sm:px-5 sm:py-3">
+            <DsButton
+              variant="outline"
+              disabled={busy || creatingTodos}
+              data-testid="weekly-report-generate-tomorrow-todos"
+              onClick={() => void generateTomorrowTodos(preview)}
+              className="rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-muted/50"
+            >
+              <ListChecks size={15} aria-hidden="true" />
+              {tr('weekly_report.generate_tomorrow_todos', { defaultValue: '一键生成明日待办' })}
+            </DsButton>
+            <DsButton
+              variant="outline"
+              disabled={busy || creatingTodos}
+              onClick={() => { dismissPreview(); reviewWithAi(preview); }}
+              className="rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-muted/50"
+            >
+              <ChatCircleText size={15} aria-hidden="true" />
+              {tr('weekly_report.chat', { defaultValue: '与 AI 复盘' })}
+            </DsButton>
+            <DsButton
+              variant="primary"
+              disabled={busy || creatingTodos}
+              onClick={() => { dismissPreview(); saveReport(preview); }}
+              className="rounded-xl border-primary/40 bg-primary/15 px-3.5 font-medium text-primary hover:bg-primary/25"
+            >
+              <NotePencil size={15} aria-hidden="true" />
+              {tr('weekly_report.save_as_note', { defaultValue: '存为笔记…' })}
+            </DsButton>
+          </DialogFooter>
+        </DsDialog>
+      )}
       <SaveAsNoteFolderPicker {...saveAsNoteFlow.pickerProps} />
     </span>
   );

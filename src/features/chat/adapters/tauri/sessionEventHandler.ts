@@ -41,11 +41,20 @@ import {
   streamErrorMetaPatch,
 } from './streamLifecycle';
 import type { TauriAdapterHost } from './adapterHost';
-import { alignCancelledMessageWithArchive } from './cancelAlignment';
+import { acceptContinuation, displaysContinuation } from '../../core/store/continuation';
+import { alignCancelledMessageWithArchive, recoverDetachedStream } from './cancelAlignment';
+import { hasMissingBlockTail } from './streamTracking';
 
 // ★ context_trimmed 提示节流：模块级（按 sessionId 隔离），
 // 适配器重建（会话切换/重连）也不会重置窗口导致刷屏
 const contextTrimThrottle = createContextTrimThrottle();
+
+// chat_v2_delete_variant emits on chat_v2_session_{id} without repeating
+// sessionId in the payload. Only this channel-scoped event omits the field.
+function belongsToSession(payload: SessionEventPayload, sessionId: string): boolean {
+  return isSessionEventForSession(payload.sessionId, sessionId)
+    || (payload.eventType === 'variant_deleted' && payload.sessionId === undefined);
+}
 
 /**
  * 处理会话级事件
@@ -55,7 +64,54 @@ const contextTrimThrottle = createContextTrimThrottle();
  */
 export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEventPayload): void {
   if (!host.isSessionRuntimeOwner()) return;
-  if (!isSessionEventForSession(payload.sessionId, host.sessionId)) {
+  if (!belongsToSession(payload, host.sessionId)) {
+    return;
+  }
+  const continuation = host.getCurrentState().continuation;
+  if (host.cancelReplayPreparation && payload.eventType.startsWith('stream_')) return;
+  if (continuation && payload.eventType.startsWith('stream_')) {
+    // Before dispatch even a matching message id belongs to an earlier run.
+    if (continuation.phase === 'requested' || continuation.phase === 'preparing'
+      || continuation.messageId !== payload.messageId
+      || (payload.streamRequestId && payload.streamRequestId !== continuation.streamRequestId)) return;
+    if (host.streamExpectation?.unconfirmedEvents) {
+      if (!payload.streamRequestId) {
+        host.streamExpectation.unconfirmedEvents.push(() => host.handleSessionEvent(payload));
+        return;
+      }
+      delete host.streamExpectation.unconfirmedEvents;
+    }
+    if (continuation.phase === 'sent' && payload.eventType !== 'stream_start'
+      && payload.streamRequestId && payload.streamGeneration !== undefined) {
+      host.syncStreamExpectationFromEvent(continuation.messageId, undefined, payload.streamGeneration);
+      host.storeApi?.setState(acceptContinuation(host.getCurrentState(), {
+        ...continuation, streamGeneration: payload.streamGeneration,
+      }));
+    }
+  } else if (payload.streamRequestId && payload.eventType === 'stream_start') {
+    // A different window may be retrying this same historical message.
+    return;
+  }
+  const state = host.getCurrentState();
+  const terminal = payload.eventType === 'stream_complete' || payload.eventType === 'stream_error' || payload.eventType === 'stream_cancelled';
+  if (terminal && !state.currentStreamingMessageId && !host.streamExpectation
+    && host.setupGeneration && !host.isSetup && state.sessionStatus === 'idle') {
+    // A tail read or the active-stream query can still be in flight.
+    host.terminalDuringSetup = payload;
+    host.streamTerminalRevision++;
+    return;
+  }
+  if (terminal && !state.currentStreamingMessageId && !host.streamExpectation
+    && (state.sessionStatus === 'streaming' || state.sessionStatus === 'aborting' || host.awaitingDetachedTerminal)) {
+    const detached = host.awaitingDetachedTerminal;
+    if (typeof detached === 'object' && payload.streamGeneration !== undefined
+      && detached.streamGeneration !== payload.streamGeneration) return;
+    host.awaitingDetachedTerminal = false;
+    host.streamTerminalRevision++;
+    const outcome = payload.eventType === 'stream_complete' ? 'success'
+      : payload.eventType === 'stream_cancelled' ? 'cancelled' : 'error';
+    if (payload.messageId && host.storeApi) void recoverDetachedStream(host, payload.messageId, outcome);
+    else host.store.completeStream(outcome);
     return;
   }
   console.log(LOG_PREFIX, 'Session event:', payload.eventType, payload);
@@ -175,7 +231,8 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
           isAutonomousStreamStart
           && autonomousTargetMessage
           && currentState.sessionStatus === 'idle'
-          && (autonomousTargetMessage.blockIds?.length ?? 0) > 0
+          && ((autonomousTargetMessage.blockIds?.length ?? 0) > 0
+            || autonomousTargetMessage.variants?.some(v => v.blockIds.length))
         ) {
           console.warn(LOG_PREFIX, 'Ignore stream_start for completed historical message:', {
             messageId: payload.messageId,
@@ -280,12 +337,17 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
           // terminal events are not discarded by completeStream().
           if (streamStoreApi) {
             streamStoreApi.setState({
-              sessionStatus: 'streaming' as const,
+              sessionStatus: currentState.sessionStatus === 'aborting' ? 'aborting' : 'streaming',
               currentStreamingMessageId: payload.messageId,
+              ...(continuation?.phase === 'sent' ? acceptContinuation(currentState, {
+                ...continuation, streamGeneration: payload.streamGeneration,
+              }) : {}),
             });
           }
         }
 
+        const existing = currentState.messageMap.get(payload.messageId);
+        if (continuation && existing && !displaysContinuation(existing, continuation.variantId)) break;
         if (messageExists && payload.messageId && payload.modelId) {
           // 普通会话：消息已存在，仅更新 modelId（并清理上一次残留的重连进度）
           logMultiVariant('adapter', 'stream_start_update_meta', {
@@ -341,12 +403,6 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
         break;
 
       case 'stream_complete':
-        host.streamTerminalRevision++;
-        if (host.getCurrentState().sessionStatus === 'streaming'
-          && !host.getCurrentState().currentStreamingMessageId && !host.streamExpectation) {
-          host.store.completeStream('success');
-          break;
-        }
         if (
           shouldIgnoreStreamLifecycleEvent(payload, {
             currentStreamingMessageId: host.getCurrentState().currentStreamingMessageId,
@@ -362,6 +418,7 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
           });
           break;
         }
+        host.streamTerminalRevision++;
         // 流式完成 - 重置状态为 idle
         console.log(
           LOG_PREFIX,
@@ -375,12 +432,6 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
         break;
 
       case 'stream_error': {
-        host.streamTerminalRevision++;
-        if (host.getCurrentState().sessionStatus === 'streaming'
-          && !host.getCurrentState().currentStreamingMessageId && !host.streamExpectation) {
-          host.store.completeStream('error');
-          break;
-        }
         if (
           shouldIgnoreStreamLifecycleEvent(payload, {
             currentStreamingMessageId: host.getCurrentState().currentStreamingMessageId,
@@ -396,6 +447,8 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
           });
           break;
         }
+        host.streamTerminalRevision++;
+        const missingTail = hasMissingBlockTail(host, payload);
         host.cancelPendingStreamCompletion();
         host.clearStreamExpectation(payload.messageId);
         // 流式错误 - 重置状态为 idle
@@ -405,10 +458,10 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
         const contextOverflow = payload.payload?.code === 'CONTEXT_WINDOW_EXCEEDED';
         const streamError = normalizeStreamTerminalError(payload.error, payload.payload?.code);
         host.store.completeStream('error', streamError);
-        host.store.updateMessageMeta(
-          payload.messageId!,
-          streamErrorMetaPatch(streamError),
-        );
+        const failedMessage = host.getCurrentState().messageMap.get(payload.messageId!);
+        if (!continuation || (failedMessage && displaysContinuation(failedMessage, continuation.variantId))) {
+          host.store.updateMessageMeta(payload.messageId!, streamErrorMetaPatch(streamError));
+        }
         handleStreamAbort(host.store).catch((err) => {
           reportAdapterError({
             code: 'stream_cleanup_failed',
@@ -418,11 +471,16 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
             cause: err,
           });
         });
+        if (missingTail && host.getCurrentState().sessionStatus === 'idle') {
+          void recoverDetachedStream(host, payload.messageId!);
+        }
         // 显示错误提示（经 errorChannel，避免黑盒 console.error）
         if (payload.error) {
+          const current = sessionManager.getCurrentSessionId?.();
           reportAdapterError({
             code: 'stream_error',
             level: 'user',
+            notify: !current || current === host.sessionId,
             sessionId: host.sessionId,
             message: streamError,
             title: i18n.t('chatV2:error.streamInterrupted'),
@@ -442,12 +500,6 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
       }
 
       case 'stream_cancelled':
-        host.streamTerminalRevision++;
-        if (host.getCurrentState().sessionStatus === 'streaming'
-          && !host.getCurrentState().currentStreamingMessageId && !host.streamExpectation) {
-          host.store.completeStream('cancelled');
-          break;
-        }
         if (
           shouldIgnoreStreamLifecycleEvent(payload, {
             currentStreamingMessageId: host.getCurrentState().currentStreamingMessageId,
@@ -463,6 +515,7 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
           });
           break;
         }
+        host.streamTerminalRevision++;
         host.cancelPendingStreamCompletion();
         host.clearStreamExpectation(payload.messageId);
         // 流式被取消 - 由 abortStream 处理状态重置
@@ -488,6 +541,10 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
           });
         });
         // Host 取消前可能已落盘界面没收到的片段；按存档补齐（只增不删）。
+        if (payload.streamRequestId && host.getCurrentState().messageMap.get(payload.messageId!)?.variants?.length) {
+          if (host.getCurrentState().sessionStatus === 'idle') void recoverDetachedStream(host, payload.messageId!);
+          break;
+        }
         alignCancelledMessageWithArchive(host, payload.messageId!).catch((err) => {
           reportAdapterError({
             code: 'stream_cleanup_failed',
@@ -654,84 +711,7 @@ export function handleVariantDeleted(host: TauriAdapterHost, payload: SessionEve
     newActiveVariantId,
   });
 
-  // 获取当前状态
-  const currentState = host.getCurrentState();
-  const message = currentState.messageMap.get(messageId);
-
-  if (!message) {
-    console.warn(LOG_PREFIX, 'variant_deleted: Message not found:', messageId);
-    return;
-  }
-
-  const variants = message.variants ?? [];
-  const variantIndex = variants.findIndex((v) => v.id === variantId);
-
-  if (variantIndex === -1) {
-    // 变体可能已经被前端删除（例如用户主动调用 deleteVariant）
-    // 这种情况下忽略事件，避免重复处理
-    console.log(LOG_PREFIX, 'variant_deleted: Variant already removed from frontend:', variantId);
-    return;
-  }
-
-  // 获取要删除的变体的 blockIds（用于清理 blocks Map）
-  const variantToDelete = variants[variantIndex];
-  const blockIdsToDelete = variantToDelete.blockIds ?? [];
-
-  // 使用 storeApi 更新状态（如果可用），否则回退到 store
-  const storeApi = host.storeApi ?? sessionManager.get(host.sessionId);
-  
-  if (storeApi) {
-    storeApi.setState((s) => {
-      const newMessageMap = new Map(s.messageMap);
-      const newBlocks = new Map(s.blocks);
-      const newStreamingVariantIds = new Set(s.streamingVariantIds);
-
-      const msg = newMessageMap.get(messageId);
-      if (msg) {
-        // 移除被删除的变体
-        const newVariants = (msg.variants ?? []).filter((v) => v.id !== variantId);
-        
-        // 使用后端返回的 newActiveVariantId，如果没有则保持当前激活状态
-        // 如果当前激活的变体被删除，则选择第一个变体
-        let newActiveId = msg.activeVariantId;
-        if (newActiveVariantId) {
-          newActiveId = newActiveVariantId;
-        } else if (msg.activeVariantId === variantId && newVariants.length > 0) {
-          newActiveId = newVariants[0].id;
-        }
-
-        const newActiveVariant = newVariants.find((v) => v.id === newActiveId);
-
-        newMessageMap.set(messageId, {
-          ...msg,
-          variants: newVariants,
-          activeVariantId: newActiveId,
-          _meta: newActiveVariant?.modelId
-            ? { ...(msg._meta ?? {}), modelId: newActiveVariant.modelId }
-            : msg._meta,
-        });
-      }
-
-      // 清理被删除变体关联的 blocks
-      for (const blockId of blockIdsToDelete) {
-        newBlocks.delete(blockId);
-      }
-
-      // 从 streamingVariantIds 中移除（如果变体正在流式中）
-      newStreamingVariantIds.delete(variantId);
-
-      return {
-        messageMap: newMessageMap,
-        blocks: newBlocks,
-        streamingVariantIds: newStreamingVariantIds,
-      };
-    });
-
-    console.log(LOG_PREFIX, 'variant_deleted: Frontend state synced:', {
-      variantId,
-      blocksRemoved: blockIdsToDelete.length,
-    });
-  } else {
-    console.error(LOG_PREFIX, 'variant_deleted: Cannot update state - no storeApi available');
-  }
+  const state = host.getCurrentState();
+  if (!belongsToSession(payload, host.sessionId) || state.sessionId !== host.sessionId) return;
+  state.handleVariantDeleted(messageId, variantId, newActiveVariantId ?? undefined);
 }

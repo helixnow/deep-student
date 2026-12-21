@@ -1,7 +1,7 @@
 import { notesLog } from '../repository/log.ts';
 import { notesLocalRuntime } from './local-runtime.ts';
 import * as path from '../../../platform/util/path.ts';
-import { lines, trim, trimStart } from './markdown.ts';
+import { lines, trim } from './markdown.ts';
 
 function stripBom(content: string): string {
   return content.startsWith('\ufeff') ? content.slice(1) : content;
@@ -81,7 +81,7 @@ const FRONTMATTER_SYSTEM_KEYS = new Set([
 ]);
 
 function hasControlChar(value: string): boolean {
-  return /[\u0000-\u001f\u007f-\u009f]/.test(value);
+  return /\p{Cc}/u.test(value);
 }
 
 const SAFE_FRONTMATTER_NOTE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -201,7 +201,6 @@ function parseScalarPropValue(raw: string): FrontmatterPropValue | null {
  */
 export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontmatter {
   const strippedBom = stripBom(content);
-  const rawLines = strippedBom.split(/\r?\n/);
   const emptyResult = (): ParsedMarkdownFrontmatter => ({
     hasFrontmatter: false,
     id: null,
@@ -215,9 +214,8 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
     body: strippedBom,
   });
 
-  if (rawLines.length < 2 || !/^---[ \t]*$/.test(rawLines[0] ?? '')) {
-    return emptyResult();
-  }
+  if (!/^---[ \t]*\r?\n/.test(strippedBom)) return emptyResult();
+  const rawLines = strippedBom.split(/\r?\n/);
 
   let endIndex = -1;
   for (let i = 1; i < rawLines.length; i += 1) {
@@ -230,6 +228,7 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
 
   // Validate that the region is genuine YAML frontmatter rather than two Markdown `<hr>` lines.
   let activeBlockKey: string | null = null;
+  let hasField = false;
   for (let i = 1; i < endIndex; i += 1) {
     const rawLine = rawLines[i] ?? '';
     const trimmed = rustTrim(rawLine);
@@ -247,9 +246,12 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
     if (colon <= 0) return emptyResult();
     const keyCandidate = rustTrim(trimmed.slice(0, colon));
     if (keyCandidate.length === 0 || hasControlChar(keyCandidate)) return emptyResult();
+    hasField = true;
     const rest = rustTrim(trimmed.slice(colon + 1));
     activeBlockKey = rest.length === 0 ? keyCandidate.toLowerCase() : null;
   }
+  // A Markdown heading between rules also looks like a YAML comment.
+  if (!hasField) return emptyResult();
 
   let id: string | null = null;
   let title: string | null = null;
@@ -426,31 +428,37 @@ export function parseMarkdownFrontmatter(content: string): ParsedMarkdownFrontma
   };
 }
 
+function headingTitle(line: string): string | null {
+  // Four spaces or a tab start an indented code block. Closing ATX hashes
+  // require a separator, otherwise e.g. "C#" loses part of its actual name.
+  if (!/^ {0,3}#[ \t]/.test(line)) return null;
+  const rest = trim(line.slice(line.indexOf('#') + 1));
+  const title = trim(rest.replace(/(?:^|[ \t])#+$/, ''));
+  return title && !hasControlChar(title) ? title : null;
+}
+
 export function extractFirstHeading(content: string): string | null {
   for (const line of lines(content)) {
-    const text = trim(line);
-    if (text.startsWith('# ')) {
-      const title = trim(text.slice(2));
-      if (title !== '') return title;
-    }
+    const title = headingTitle(line);
+    if (title !== null && charCount(title) <= 500) return title;
   }
   return null;
 }
 
 export function splitLeadingHeading(content: string): [string, string] | null {
-  const start = trimStart(content.replace(/^\ufeff+/, ''));
+  const start = content.replace(/^\ufeff*(?:[ \t]*\r?\n)*/, '');
   const lineEnd = start.indexOf('\n') === -1 ? start.length : start.indexOf('\n');
   const line = start.slice(0, lineEnd).replace(/\r+$/, '');
-  if (!line.startsWith('#')) return null;
-  const rest = line.slice(1);
-  if (!rest.startsWith(' ') && !rest.startsWith('\t')) return null;
-  const title = trim(trim(rest).replace(/#+$/, ''));
-  if (title === '') return null;
+  const title = headingTitle(line);
+  if (title === null) return null;
   let body = start.slice(lineEnd).startsWith('\n') ? start.slice(lineEnd + 1) : '';
   const nextEnd = body.indexOf('\n');
   if (nextEnd !== -1) {
     if (trim(body.slice(0, nextEnd)) === '') body = body.slice(nextEnd + 1);
   } else if (trim(body) === '') body = '';
+  // Preserve a long heading with its document under the file name. If the
+  // file is only a title, let the normal note-title validation report it.
+  if (charCount(title) > 500 && trim(body)) return null;
   return [title, body];
 }
 

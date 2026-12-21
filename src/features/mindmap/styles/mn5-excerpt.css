@@ -302,6 +302,70 @@
   pointer-events: auto;
 }
 
+.mm-mn5-summary-range-trigger {
+  min-width: 32px;
+  min-height: 22px;
+  padding-inline: 5px;
+  border-radius: 4px;
+  background: var(--mm-celadon-pill-bg);
+  color: var(--mm-celadon-pill-fg);
+  white-space: nowrap;
+}
+
+.mm-mn5-summary-range-trigger:hover,
+.mm-mn5-summary-range-trigger[aria-expanded='true'] {
+  background: var(--mm-celadon-pill-bg-hover);
+}
+
+.mm-mn5-summary-pill .mm-mn5-summary-remove {
+  flex-shrink: 0;
+  opacity: 0.8;
+}
+
+.mindmap-container.mm-mn5-summary-range {
+  display: grid;
+  gap: 10px;
+  width: min(300px, calc(100vw - 20px));
+  max-height: calc(100dvh - 20px);
+  overflow: auto;
+  padding: 14px;
+  font-size: 13px;
+}
+
+.mm-mn5-summary-range label {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.mm-mn5-summary-range select {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding-inline: 8px;
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-control, 5px);
+  background: var(--mm-bg-elevated);
+  color: var(--mm-text);
+  text-overflow: ellipsis;
+}
+
+.mm-mn5-summary-range button {
+  min-height: 32px;
+  padding-inline: 14px;
+  border-radius: var(--mm-radius-control, 5px);
+  background: var(--mm-bg-hover);
+}
+
+.mm-mn5-summary-range button:last-child {
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+}
+
+.mm-mn5-summary-range button:disabled {
+  opacity: 0.5;
+}
+
 /* 触屏 44px 触控热区补全（出处胶囊、移除钮、原文折叠钮、归纳胶囊） */
 @media (pointer: coarse) {
   .mm-mn5-source-pill {
@@ -336,7 +400,24 @@
 
   .mm-mn5-summary-pill {
     min-height: 44px;
-    padding: 6px 10px;
+    padding: 2px 14px 2px 10px;
+  }
+
+  /* 给删除按钮原有的 14px 扩展热区留位，不能截获范围按钮的点击。 */
+  .mm-mn5-summary-pill .mm-mn5-summary-remove {
+    margin-inline-start: 9px;
+  }
+
+  .mm-mn5-summary-range-trigger {
+    min-width: 54px;
+    min-height: 44px;
+  }
+
+  .mm-mn5-summary-pill > button:not(.mm-mn5-summary-remove),
+  .mm-mn5-summary-range select,
+  .mm-mn5-summary-range button {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 

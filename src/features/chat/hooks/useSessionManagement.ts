@@ -3,15 +3,17 @@ import { invoke } from '@tauri-apps/api/core';
 import { useShallow } from 'zustand/react/shallow';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { sessionManager } from '../core/session/sessionManager';
+import { pickFallbackResumableSessionId } from '../pages/lastActiveSession';
+import { commitSessionRemoval } from '../utils/sessionRemoval';
+import { compareSessionsForSidebar } from '../utils/sessionPin';
+import { LAST_ACTIVE_SESSION_KEY } from '@/shared/chat/sessionStorage';
 import { SESSION_LIST_PAGE_SIZE } from '../core/constants';
 import { createSessionWithDefaults } from '../core/session/createSessionWithDefaults';
-import { retainSessionListStore, useSessionListStore } from '../stores/sessionListStore';
+import { retainSessionListStore, selectSessionListFailure, useSessionListStore } from '../stores/sessionListStore';
 import type { ChatSession } from '../types/session';
 import type { SessionGroup } from '../types/group';
 
 export type { ChatSession } from '../types/session';
-
-const LAST_SESSION_KEY = 'chat-v2-last-session-id';
 
 export type TimeGroup = 'today' | 'yesterday' | 'previous7Days' | 'previous30Days' | 'older';
 
@@ -63,10 +65,14 @@ export interface SidebarSessionData {
   /** 未分组会话是否还有更多分页 */
   hasMoreUngrouped: boolean;
   isLoadingMore: boolean;
+  listFailure: ReturnType<typeof selectSessionListFailure>;
+  pageFailed: boolean;
   /** 是否已取得会话列表响应；首次全部失败时保留重试能力 */
   isLoaded: boolean;
   loadMoreUngrouped: () => Promise<void>;
   refresh: () => Promise<void>;
+  commitRemoval: typeof commitSidebarRemoval;
+  findReplacement: typeof findSidebarReplacement;
   /** 供消费方做乐观更新（置顶/重命名/归档/删除后立即反映到 UI） */
   setSessions: React.Dispatch<React.SetStateAction<ChatSession[]>>;
   setGroups: React.Dispatch<React.SetStateAction<SessionGroup[]>>;
@@ -77,15 +83,31 @@ export interface SidebarSessionData {
 const loadMoreSidebarSessions = () => useSessionListStore.getState().loadMoreUngrouped().catch(() => {});
 const refreshSidebarSessions = () => useSessionListStore.getState().refresh().catch(() => {});
 
+function commitSidebarRemoval(id: string, operation: 'archive' | 'delete'): void {
+  commitSessionRemoval(id, operation, useSessionListStore.getState().setSessions);
+}
+
+// Read the committed snapshot. Multiple removals can resolve in one render.
+function findSidebarReplacement(spaceId: string | null, pending: ReadonlySet<string>, superId: string | null) {
+  const candidates = useSessionListStore.getState().sessions
+    .filter(session => session.id !== superId)
+    .sort(compareSessionsForSidebar);
+  return pickFallbackResumableSessionId(candidates, spaceId, pending);
+}
+
 export function useSidebarSessionData(): SidebarSessionData {
   const data = useSessionListStore(useShallow((state) => ({
     sessions: state.sessions,
     groups: state.groups,
     hasMoreUngrouped: state.hasMoreUngrouped,
     isLoadingMore: state.isLoadingMore,
+    listFailure: selectSessionListFailure(state),
+    pageFailed: state.loadMoreError !== null,
     isLoaded: state.isLoaded,
     loadMoreUngrouped: loadMoreSidebarSessions,
     refresh: refreshSidebarSessions,
+    commitRemoval: commitSidebarRemoval,
+    findReplacement: findSidebarReplacement,
     setSessions: state.setSessions,
     setGroups: state.setGroups,
   })));
@@ -118,7 +140,7 @@ export function useSessionManagement() {
       sessionManager.setCurrentSessionId(newId);
       if (newId) {
         try {
-          localStorage.setItem(LAST_SESSION_KEY, newId);
+          localStorage.setItem(LAST_ACTIVE_SESSION_KEY, newId);
         } catch {
         }
       }
@@ -138,11 +160,11 @@ export function useSessionManagement() {
 
       let sessionToSelect: string | null = null;
       try {
-        const lastSessionId = localStorage.getItem(LAST_SESSION_KEY);
+        const lastSessionId = localStorage.getItem(LAST_ACTIVE_SESSION_KEY);
         if (lastSessionId && result.some(s => s.id === lastSessionId)) {
           sessionToSelect = lastSessionId;
         } else if (lastSessionId) {
-          localStorage.removeItem(LAST_SESSION_KEY);
+          localStorage.removeItem(LAST_ACTIVE_SESSION_KEY);
         }
       } catch {
       }
@@ -203,9 +225,9 @@ export function useSessionManagement() {
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
 
       try {
-        const lastSessionId = localStorage.getItem(LAST_SESSION_KEY);
+        const lastSessionId = localStorage.getItem(LAST_ACTIVE_SESSION_KEY);
         if (lastSessionId === sessionId) {
-          localStorage.removeItem(LAST_SESSION_KEY);
+          localStorage.removeItem(LAST_ACTIVE_SESSION_KEY);
         }
       } catch {
       }

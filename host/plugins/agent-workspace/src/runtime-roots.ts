@@ -340,6 +340,13 @@ export function resolveStagedFileInTempRoot(tempRootPath: string, relativePath: 
   return { path: targetCanon, size: () => fs.statSync(targetCanon).size, read: () => fs.readFileSync(targetCanon) };
 }
 
+/** Encode large page images directly during the native read, using the
+ * same regular-file and root checks as staged attachments. */
+export function readRootedFileBase64(root: string, relativePath: string): string {
+  const file = resolveStagedFileInTempRoot(root, relativePath);
+  return fs.readFileSync(file.path, 'base64');
+}
+
 export function isDirectoryPath(target: string): boolean {
   try { return fs.statSync(target).isDirectory(); } catch { return false; }
 }

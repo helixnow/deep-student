@@ -71,21 +71,21 @@ export const MindMapIcon: React.FC<IconProps> = ({ direction = 'right', classNam
         <rect x="28" y="10" width="10" height="8" rx="2" fill="currentColor" />
         {/* 向左分支 */}
         <path
-          d="M28 14H22C20 14 19 11 19 8V6"
+          d="M28 14C18 14 20 5.5 10 5.5"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="round"
           fill="none"
         />
         <path
-          d="M28 14H22C20 14 19 14 19 14H16"
+          d="M28 14H10"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="round"
           fill="none"
         />
         <path
-          d="M28 14H22C20 14 19 17 19 20V22"
+          d="M28 14C18 14 20 21.5 10 21.5"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="round"
@@ -101,21 +101,21 @@ export const MindMapIcon: React.FC<IconProps> = ({ direction = 'right', classNam
         <rect x="2" y="10" width="10" height="8" rx="2" fill="currentColor" />
         {/* 向右分支 */}
         <path
-          d="M12 14H18C20 14 21 11 21 8V6"
+          d="M12 14C22 14 20 5.5 30 5.5"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="round"
           fill="none"
         />
         <path
-          d="M12 14H18C20 14 21 14 21 14H24"
+          d="M12 14H30"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="round"
           fill="none"
         />
         <path
-          d="M12 14H18C20 14 21 17 21 20V22"
+          d="M12 14C22 14 20 21.5 30 21.5"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="round"
@@ -188,21 +188,21 @@ export const LogicIcon: React.FC<IconProps> = ({ direction = 'right', className 
         <rect x="30" y="11" width="8" height="6" rx="1" fill="currentColor" />
         {/* 向左正交连接 */}
         <path
-          d="M30 14H24V5H18"
+          d="M30 14H20V5H9"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M30 14H24V14H18"
+          d="M30 14H20V14H9"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M30 14H24V23H18"
+          d="M30 14H20V23H9"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
@@ -218,21 +218,21 @@ export const LogicIcon: React.FC<IconProps> = ({ direction = 'right', className 
         <rect x="2" y="11" width="8" height="6" rx="1" fill="currentColor" />
         {/* 向右正交连接 */}
         <path
-          d="M10 14H16V5H22"
+          d="M10 14H20V5H31"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M10 14H16V14H22"
+          d="M10 14H20V14H31"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M10 14H16V23H22"
+          d="M10 14H20V23H31"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
@@ -267,21 +267,21 @@ export const OrgChartIcon: React.FC<IconProps> = ({ direction = 'down', classNam
         <rect x="14" y="20" width="12" height="6" rx="1.5" fill="currentColor" />
         {/* 向上阶梯连接 */}
         <path
-          d="M20 20V16H8V10"
+          d="M20 20V14H8V7"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M20 20V16V10"
+          d="M20 20V14V7"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M20 20V16H32V10"
+          d="M20 20V14H32V7"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
@@ -297,21 +297,21 @@ export const OrgChartIcon: React.FC<IconProps> = ({ direction = 'down', classNam
         <rect x="28" y="10" width="10" height="8" rx="1.5" fill="currentColor" />
         {/* 向左阶梯连接 */}
         <path
-          d="M28 14H22V5H16"
+          d="M28 14H23V5H10"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M28 14H22H16"
+          d="M28 14H23H10"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M28 14H22V23H16"
+          d="M28 14H23V23H10"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
@@ -327,21 +327,21 @@ export const OrgChartIcon: React.FC<IconProps> = ({ direction = 'down', classNam
         <rect x="2" y="10" width="10" height="8" rx="1.5" fill="currentColor" />
         {/* 向右阶梯连接 */}
         <path
-          d="M12 14H18V5H24"
+          d="M12 14H17V5H30"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M12 14H18H24"
+          d="M12 14H17H30"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M12 14H18V23H24"
+          d="M12 14H17V23H30"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
@@ -357,21 +357,21 @@ export const OrgChartIcon: React.FC<IconProps> = ({ direction = 'down', classNam
         <rect x="14" y="2" width="12" height="6" rx="1.5" fill="currentColor" />
         {/* 向下阶梯连接 */}
         <path
-          d="M20 8V12H8V18"
+          d="M20 8V14H8V21"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M20 8V12V18"
+          d="M20 8V14V21"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"
           fill="none"
         />
         <path
-          d="M20 8V12H32V18"
+          d="M20 8V14H32V21"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="square"

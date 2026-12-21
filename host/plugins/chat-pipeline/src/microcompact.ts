@@ -48,6 +48,8 @@ export function imagePart(mediaType: string, base64: string): MultimodalContentP
 }
 
 export interface LegacyChatMessage {
+  /** Host-only dispatch name, independent of tool aliases in the wire replay envelope. */
+  evidenceTool?: string;
   role: string;
   content: string;
   timestamp?: string;

@@ -134,12 +134,12 @@ export function deriveVideoLessonKey(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase();
-    if (host.includes('youtube.com') || host === 'youtu.be') {
-      const v = host === 'youtu.be' ? u.pathname.slice(1) : (u.searchParams.get('v') ?? '');
-      const list = u.searchParams.get('list') ?? '';
-      return `yt:${v}:${list}`;
+    if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') {
+      const pathVideo = u.pathname.match(/^\/(?:shorts|embed|live)\/([^/]+)/)?.[1];
+      const v = host === 'youtu.be' ? u.pathname.slice(1) : (pathVideo ?? u.searchParams.get('v'));
+      if (v) return `yt:${v}:${u.searchParams.get('list') ?? ''}`;
     }
-    if (host.includes('bilibili.com')) {
+    if (host === 'bilibili.com' || host.endsWith('.bilibili.com')) {
       const p = u.searchParams.get('p') ?? '1';
       return `bili:${u.pathname.replace(/\/+$/, '')}:p=${p}`;
     }
@@ -152,7 +152,8 @@ export function deriveVideoLessonKey(rawUrl: string): string {
     cleanParams.delete('start');
     cleanParams.delete('time_continue');
     const qs = cleanParams.toString();
-    return `${u.origin}${u.pathname}${qs ? `?${qs}` : ''}`;
+    const route = u.hash.startsWith('#/') || u.hash.startsWith('#!') ? u.hash : '';
+    return `${u.origin}${u.pathname}${qs ? `?${qs}` : ''}${route}`;
   } catch {
     return rawUrl.trim();
   }
@@ -172,15 +173,15 @@ export function buildCanonicalVideoTimestampUrl(rawUrl: string, timeSec: number)
   try {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase();
-    if (host.includes('icourse163.org') || u.hash.startsWith('#/')) {
+    if (host.includes('icourse163.org') || u.hash.startsWith('#/') || u.hash.startsWith('#!')) {
       // Hash 路由 SPA 播放器：保留完整原 URL，依靠语义锚点 params.timeSec 精确跳转
       return u.href;
     }
-    if (host.includes('youtube.com') || host === 'youtu.be') {
+    if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') {
       u.searchParams.set('t', `${sec}s`);
       return u.href;
     }
-    if (host.includes('bilibili.com')) {
+    if (host === 'bilibili.com' || host.endsWith('.bilibili.com')) {
       u.searchParams.set('t', String(sec));
       return u.href;
     }
@@ -743,6 +744,11 @@ export async function captureCourseVideoNoteMoment(params: {
         }
 
         const pageUrl = moment.pageUrl || params.fallbackUrl;
+        // The capture RPC acts on the host's active tab, which can change
+        // between the click and capture. Never append another lesson's frame.
+        if (params.fallbackUrl && !isSameVideoLessonUrl(pageUrl, params.fallbackUrl)) {
+          throw new Error(i18n.t('common:cancelled', { defaultValue: '已取消' }));
+        }
         const rawPageTitle =
           moment.pageTitle ||
           params.fallbackTitle ||
@@ -959,6 +965,7 @@ export async function captureCourseVideoNoteMoment(params: {
 export async function executeBrowserAnchorReveal(
   anchor: CustomSemanticAnchor,
   options?: {
+    signal?: AbortSignal;
     sessionId?: string | null;
     currentUrl?: string;
     tabs?: readonly BrowserTabInfo[];
@@ -970,6 +977,7 @@ export async function executeBrowserAnchorReveal(
   if (anchor.namespace !== BROWSER_ANCHOR_NAMESPACE) return false;
   const mode = anchor.params?.mode === 'video' ? 'video' : 'webpage';
   const targetUrl = anchor.locator.trim();
+  if (!/^https?:\/\//i.test(targetUrl) || options?.signal?.aborted) return false;
   const baseUrl = anchor.params?.baseUrl?.trim() || targetUrl;
   const rawTime = anchor.params?.timeSec != null ? Number(anchor.params.timeSec) : Number.NaN;
   const timeSec = Number.isFinite(rawTime) && rawTime >= 0 ? rawTime : undefined;
@@ -998,60 +1006,51 @@ export async function executeBrowserAnchorReveal(
   const switchTabFn = options?.switchTab ?? store.switchTab;
   const navigateFn = options?.navigate ?? store.navigate;
 
-  if (mode === 'video' && timeSec !== undefined) {
-    if (sessionId && isSameVideoLessonUrl(currentUrl, baseUrl)) {
-      await browserApi
-        .videoControl(sessionId, { action: 'seek', timeSec })
-        .then((nextVideo) => {
-          if (nextVideo.hasVideo) store.setActiveVideo(nextVideo);
-        })
-        .catch(() => {});
+  const pending = mode === 'video' && timeSec !== undefined
+    ? { mode, url: targetUrl, timeSec, createdAt: Date.now() } as const
+    : null;
+  if (pending && sessionId) {
+    const alreadyHere = isSameVideoLessonUrl(currentUrl, baseUrl);
+    const other = !alreadyHere && tabs.find(
+      (tab) => tab.tabId !== activeTabId && isSameVideoLessonUrl(tab.url, baseUrl),
+    );
+    if (other) {
+      try {
+        await switchTabFn(other.tabId);
+      } catch {
+        return false;
+      }
+      const live = useBrowserSessionStore.getState();
+      if (live.sessionId !== sessionId || live.activeTabId !== other.tabId ||
+          !isSameVideoLessonUrl(live.currentUrl, baseUrl)) return false;
+    }
+    if (alreadyHere || other) {
+      if (options?.signal?.aborted) return false;
+      const before = useBrowserSessionStore.getState();
+      const video = await browserApi
+        .videoControl(sessionId, { action: 'seek', timeSec: pending.timeSec })
+        .catch(() => null);
+      const live = useBrowserSessionStore.getState();
+      if (options?.signal?.aborted || live.sessionId !== before.sessionId ||
+          live.activeTabId !== before.activeTabId || live.currentUrl !== before.currentUrl) return false;
+      // Reuse the window's bounded readiness retry for a player still starting.
+      if (video?.hasVideo) live.setActiveVideo(video);
+      else live.setPendingAnchorReveal(pending);
       return true;
     }
-
-    if (sessionId && tabs.length > 0) {
-      const matchedTab = tabs.find(
-        (tab) => tab.tabId !== activeTabId && isSameVideoLessonUrl(tab.url, baseUrl),
-      );
-      if (matchedTab) {
-        await switchTabFn(matchedTab.tabId).catch(() => {});
-        await browserApi
-          .videoControl(sessionId, { action: 'seek', timeSec })
-          .then((nextVideo) => {
-            if (nextVideo.hasVideo) store.setActiveVideo(nextVideo);
-          })
-          .catch(() => {});
-        return true;
-      }
-    }
-
-    store.setPendingAnchorReveal({
-      mode: 'video',
-      url: targetUrl,
-      timeSec,
-      createdAt: Date.now(),
-    });
-    if (sessionId) {
-      await navigateFn(targetUrl, { forceUserControl: true }).catch(() => {});
-    } else {
-      await store.openSession(targetUrl).catch(() => {});
-    }
-    return true;
   }
 
-  // 网页 / 论文锚点：导航至带 `#:~:text=` 的定位 URL
-  if (sessionId) {
-    await navigateFn(targetUrl, { forceUserControl: true }).catch(() => {});
-  } else {
-    store.setPendingAnchorReveal({
-      mode: 'webpage',
-      url: targetUrl,
-      highlightUrl: targetUrl,
-      createdAt: Date.now(),
-    });
-    await store.openSession(targetUrl).catch(() => {});
+  // The source link was explicitly selected by the user. As in the address
+  // bar, it can replace a page still loading, including a cold launch.
+  if (store.loading) store.stopLoading();
+  store.setPendingAnchorReveal(pending);
+  try {
+    await navigateFn(targetUrl, { forceUserControl: true });
+  } catch {
+    if (useBrowserSessionStore.getState().pendingAnchorReveal === pending) store.setPendingAnchorReveal(null);
+    return false;
   }
-  return true;
+  return !options?.signal?.aborted;
 }
 
 let fallbackHandlerRegistered = false;
@@ -1064,7 +1063,7 @@ export function ensureBrowserFallbackAnchorHandler(): void {
     if (!kernel?.anchors) return;
     kernel.anchors.registerAnchorRevealHandler('custom', {
       canHandle: (anchor) => (anchor.namespace === BROWSER_ANCHOR_NAMESPACE ? 'exact-mounted' : false),
-      reveal: (anchor) => executeBrowserAnchorReveal(anchor),
+      reveal: (anchor, { signal }) => executeBrowserAnchorReveal(anchor, { signal }),
     });
     fallbackHandlerRegistered = true;
   } catch {

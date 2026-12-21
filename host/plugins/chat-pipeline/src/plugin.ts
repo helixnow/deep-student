@@ -25,14 +25,15 @@ import { compileFrozenContext } from './context-compiler.ts';
 import { bindContextCompilationPorts, type ContextCompilerTempFiles } from './context-compiler-owner.ts';
 import { webImage } from '../../../platform/native/image/web.ts';
 import { resolveCanonicalImagePayloads, type CanonicalImageFiles } from './canonical-image-payloads.ts';
-import { PipelineHistoryLoader } from './history-loader.ts';
+import { PipelineHistoryLoader, type HistoryDependencies } from './history-loader.ts';
+import { evidenceAuthority } from './tool-evidence.ts';
 import { StreamHooksGuard } from './stream-hooks-guard.ts';
 import type {} from '../../llm/api.ts';
 import { validateToolChain } from './history-replay.ts';
 import type {} from '../../media/api.ts';
 import { getBlockTypeForToolStatic } from './tool-block-type.ts';
 import type {} from '../../agent-workspace/api.ts';
-import { resolveHistoryContextSnapshot } from './history-vfs-context.ts';
+import { resolveHistoryContextSnapshots } from './history-vfs-context.ts';
 import { persistReplaySidecar, persistUserLlmContentEarly } from './replay-persistence.ts';
 import type {} from '../../chat/api.ts';
 import { finalizeTaskCompletion, tryFinalizeTaskCompletion } from './completion-finalizer.ts';
@@ -225,12 +226,12 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
         missing.note('vfsRepo.getBlobHashByFileOrResourceId', 'canonical images without blob_hash are not hydrated');
         return null;
       }),
-      resolveSnapshot: (original, message, conn) => this.resolveHistoryContextSnapshot(original, message, conn),
+      resolveSnapshots: this.resolveSnapshots,
       compaction: {
         runCompaction: (execution, emitter) => runner.runCompaction(execution, emitter),
         compactForRequest: (execution, emitter, error) => runner.compactForRequest(execution, emitter, error),
         runOverflowCompaction: (execution, model, emitter) => runner.runWithFeedback(execution.sessionId,
-          model, 'overflow', [execution.userMessageId, execution.assistantMessageId], execution.options.contextLimit ?? null,
+          model, 'overflow', [execution.retrySourceUserId ?? execution.userMessageId, execution.assistantMessageId], execution.options.contextLimit ?? null,
           execution.options.memoryEnabled ?? null, execution.cancellationToken(), emitter),
       } });
     const variants = () => new VariantPipeline(composeVariants(this.ctx, owner, deps, this.toolFaceBaselines, missing,
@@ -250,14 +251,14 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
     this.composed().variants().executeMultiVariant(window, structuredClone(request), [...modelIds], cancellation, state);
   /** multi_variant.rs:3053 */
   executeVariantRetry: SinglePipelineExecution['executeVariantRetry'] = async (window, sessionId, messageId, variantId,
-    modelId, userContent, userAttachments, sharedContext, options, cancellation) =>
+    modelId, userContent, userAttachments, sharedContext, options, cancellation, retryRefs) =>
     this.composed().variants().executeVariantRetry(window, sessionId, messageId, variantId, modelId, userContent,
-      userAttachments, structuredClone(sharedContext), structuredClone(options), cancellation);
+      userAttachments, structuredClone(sharedContext), structuredClone(options), cancellation, retryRefs);
   /** multi_variant.rs:2831 */
   executeVariantsRetryBatch: SinglePipelineExecution['executeVariantsRetryBatch'] = async (window, sessionId, messageId,
-    variants, userContent, userAttachments, sharedContext, options, cancellation, state) =>
+    variants, userContent, userAttachments, sharedContext, options, cancellation, state, retryRefs) =>
     this.composed().variants().executeVariantsRetryBatch(window, sessionId, messageId, structuredClone(variants), userContent,
-      userAttachments, structuredClone(sharedContext), structuredClone(options), cancellation, state);
+      userAttachments, structuredClone(sharedContext), structuredClone(options), cancellation, state, retryRefs);
   execute: SinglePipelineExecution['execute'] = async (window, request, cancellation, state) => {
     const execution = this.execution(window);
     return execution.execute(window, request, cancellation, state);
@@ -342,9 +343,10 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
             : {}),
         };
     return new PipelineHistoryLoader(wiredStore, {
+      evidence: evidenceAuthority(this.ctx),
       getConnection: () => this.ctx.chatSession.database.getConnSafe(),
       getVfsConnection: () => this.ctx.get('vfs')?.database.getConnSafe() ?? null,
-      resolveSnapshot: (original, message, conn) => this.resolveHistoryContextSnapshot(original, message, conn),
+      resolveSnapshots: this.resolveSnapshots,
       extractDocument: (name, base64) => {
         const docs = this.ctx.get('docs');
         if (!docs) throw new Error('History document parsing requires docs service');
@@ -366,10 +368,14 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
   createVariantStreamContext: ChatPipelineService['createVariantStreamContext'] =
     (emitter, variantId, modelId, messageId, options = {}) =>
       new VariantStreamContext(variantId, modelId, messageId, { ...options, sink: bindStreamingSink(emitter) });
-  resolveHistoryContextSnapshot: ChatPipelineService['resolveHistoryContextSnapshot'] = (original, message, conn) => {
+  private resolveSnapshots: HistoryDependencies['resolveSnapshots'] = (messages, conn) => {
     const resolver = this.ctx.reflect.get('agentVfsResolver', false) as import('../../agent-workspace/api.ts').AgentVfsResolver | undefined;
-    if (!resolver) return Promise.resolve([original, []]);
-    return resolveHistoryContextSnapshot(original, message, conn, this.ctx.vfsRepo.resources, resolver, this.ctx.logger);
+    if (!resolver) return Promise.resolve(new Map());
+    return resolveHistoryContextSnapshots(messages, conn, this.ctx.vfsRepo.resources, resolver, this.ctx.logger);
+  };
+  resolveHistoryContextSnapshot: ChatPipelineService['resolveHistoryContextSnapshot'] = async (original, message, conn) => {
+    const context = (await this.resolveSnapshots([message], conn)).get(message.id);
+    return [(context?.prefix ?? '') + original, context?.images ?? []];
   };
   persistUserLlmContentEarly: ChatPipelineService['persistUserLlmContentEarly'] = (execution, writer) =>
     persistUserLlmContentEarly(execution, () => this.ctx.chatSession.database.getConnSafe(),

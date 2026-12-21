@@ -8,6 +8,7 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   getState as getBrowserState,
+  listDownloads,
   parseBrowserVideoState,
   parseControlMode,
   parsePendingHandoffInfo,
@@ -130,6 +131,7 @@ interface BrowserRuntimePayload {
 let unlisteners: Array<() => void> = [];
 let refCount = 0;
 let refreshGeneration = 0;
+let downloadGeneration = 0;
 
 function payloadSessionId(payload: BrowserRuntimePayload): string | undefined {
   return payload.sessionId ?? payload.session_id;
@@ -171,7 +173,7 @@ async function refreshRuntimeSnapshot(sessionId: string): Promise<void> {
       sharedTab: snapshot.sharedTab ?? null,
       pendingHandoff: snapshot.pendingHandoff ?? null,
       ...(snapshot.sessionId ? {} : { contentVisible: false }),
-      ...(syncAddressDraft ? { addressDraft: snapshot.currentUrl } : {}),
+      ...(syncAddressDraft ? { addressDraft: snapshot.currentUrl === 'about:blank' ? '' : snapshot.currentUrl } : {}),
     });
   } catch {
     // close / gate 变化可能先于刷新返回；closed 事件或下一次 hydrate 负责收敛。
@@ -220,7 +222,9 @@ function applyControlModePayload(payload: unknown): void {
       ? { userTakeover: false, takeoverReason: null, pendingHandoff: null, endedHandoffNotice: false }
       : {}),
   });
-  if (sessionId) {
+  // takeOver is the first step of user navigation. A snapshot here still
+  // describes the previous page and would turn off the stop control.
+  if (sessionId && !hasPendingBrowserNavigation()) {
     void refreshRuntimeSnapshot(sessionId);
   }
 }
@@ -243,7 +247,7 @@ function applyNavigatedPayload(payload: unknown): void {
     canGoBack: p.canGoBack ?? p.can_go_back ?? state.canGoBack,
     canGoForward: p.canGoForward ?? p.can_go_forward ?? state.canGoForward,
     loading: typeof p.loading === 'boolean' ? p.loading : state.loading,
-    ...(syncAddressDraft ? { addressDraft: nextUrl } : {}),
+    ...(syncAddressDraft ? { addressDraft: nextUrl === 'about:blank' ? '' : nextUrl } : {}),
   });
   if (sessionId) void refreshRuntimeSnapshot(sessionId);
 }
@@ -275,7 +279,8 @@ function applyNavigationBlockedPayload(payload: unknown): void {
     canGoBack: p.canGoBack ?? p.can_go_back ?? state.canGoBack,
     canGoForward: p.canGoForward ?? p.can_go_forward ?? state.canGoForward,
     historyIndex: p.historyIndex ?? p.history_index ?? state.historyIndex,
-    ...(rollbackDraft ? { addressDraft: currentUrl } : {}),
+    ...(rollbackDraft ? { addressDraft: currentUrl === 'about:blank' ? '' : currentUrl } : {}),
+    pendingAnchorReveal: null,
     loading: false,
     lastError: message,
     error: message,
@@ -417,6 +422,33 @@ function applySurfaceDisconnectedPayload(payload: unknown): void {
   });
 }
 
+// Electron emits the URL and original filename before the host has finished
+// processing the file. Only the host manifest can supply an importable ID.
+async function resolveNativeDownload(
+  sessionId: string, url: string, filename: string, bytes: unknown, generation: number,
+): Promise<void> {
+  const receivedAt = Date.now();
+  const current = () => generation === downloadGeneration &&
+    useBrowserSessionStore.getState().sessionId === sessionId && !isBrowserSessionClosed(sessionId);
+  for (const delay of [0, 150, 350, 750, 1500, 3000]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    if (!current()) return;
+    const rows = await listDownloads(sessionId);
+    if (!current() || !Array.isArray(rows)) return;
+    const matches = rows.filter((row) =>
+      row.browserSessionId === sessionId && row.url === url &&
+      (row.filename === filename || row.filename.replace(/^[0-9a-f]{8}-/i, '') === filename) &&
+      (row.state !== 'completed' || (row.finishedAt && Date.parse(row.finishedAt) >= receivedAt - 3000)),
+    );
+    if (matches.length > 1) return;
+    const row = matches[0];
+    if (!row || row.state === 'processing' || row.state === 'started') continue;
+    if (row.state !== 'completed' || !row.id || (typeof bytes === 'number' && row.sizeBytes !== bytes)) return;
+    applyDownloadFinishedPayload({ ...row, filename });
+    return;
+  }
+}
+
 function applyDownloadFinishedPayload(payload: unknown): void {
   if (!payload || typeof payload !== 'object') return;
   const p = payload as Record<string, unknown>;
@@ -433,7 +465,7 @@ function applyDownloadFinishedPayload(payload: unknown): void {
   if (sessionId && isBrowserSessionClosed(sessionId)) return;
   if (sessionId && !matchesCurrentSession(sessionId)) return;
   const state = typeof p.state === 'string' ? p.state.toLowerCase() : 'completed';
-  if (state !== 'completed') return;
+  if (state !== 'completed' || p.success === false) return;
   const downloadId =
     typeof p.downloadId === 'string'
       ? p.downloadId
@@ -448,10 +480,19 @@ function applyDownloadFinishedPayload(payload: unknown): void {
       : typeof p.fileName === 'string'
         ? p.fileName.trim()
         : '';
-  if (!downloadId || !filename) return;
+  if (!filename) return;
   const extension = extractFileExtension(filename);
   if (!SAFE_LEARNING_DOCUMENT_EXTENSIONS.has(extension)) return;
   const url = typeof p.url === 'string' ? p.url : undefined;
+  if (!downloadId) {
+    const active = useBrowserSessionStore.getState().sessionId;
+    if (active && url && p.success === true) {
+      void resolveNativeDownload(active, url, filename, p.receivedBytes, ++downloadGeneration)
+        .catch(() => { /* Older hosts may lack a download manifest. Never guess an ID. */ });
+    }
+    return;
+  }
+  downloadGeneration += 1;
   const sizeBytes =
     typeof p.sizeBytes === 'number'
       ? p.sizeBytes
@@ -591,6 +632,7 @@ export function ensureBrowserControlModeSync(): () => void {
     disposed = true;
     refCount = Math.max(0, refCount - 1);
     if (refCount === 0 && unlisteners.length > 0) {
+      downloadGeneration += 1;
       for (const dispose of unlisteners) dispose();
       unlisteners = [];
     }
@@ -640,5 +682,6 @@ export function __resetControlModeSyncForTest(): void {
   unlisteners = [];
   refCount = 0;
   refreshGeneration = 0;
+  downloadGeneration += 1;
   __resetClosedBrowserSessionsForTest();
 }

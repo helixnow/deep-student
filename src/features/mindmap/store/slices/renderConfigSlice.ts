@@ -140,7 +140,8 @@ export const createRenderConfigSlice: MindMapSliceCreator<
       const preset = PresetRegistry.get(presetId);
       if (!preset) return;
       const s = get();
-      const nextStyleId = preset.styleId || 'default';
+      // 结构预设保留当前主题，组合预设可显式指定主题（含默认主题）。
+      const nextStyleId = preset.styleId || s.styleId;
       const nextEdgeType = (preset.edgeType || 'bezier') as EdgeType;
       if (
         s.layoutId === preset.layoutId &&
@@ -157,8 +158,10 @@ export const createRenderConfigSlice: MindMapSliceCreator<
         state.edgeType = nextEdgeType;
         syncDocumentMetaRenderConfig(state);
       });
-      const after = get();
-      syncMindMapAnchorEdges(after.mindmapId, after.document.root, { styleId: after.styleId });
+      if (s.styleId !== nextStyleId) {
+        const after = get();
+        syncMindMapAnchorEdges(after.mindmapId, after.document.root, { styleId: after.styleId });
+      }
     },
 
     // 获取当前渲染配置

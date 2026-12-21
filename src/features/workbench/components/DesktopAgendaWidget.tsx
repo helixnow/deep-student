@@ -1,6 +1,6 @@
 import React, {
   useCallback,
-  useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -17,14 +17,19 @@ import {
   Plus,
 } from '@phosphor-icons/react';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { DsButton } from '@/components/ui/DsButton';
 import { ExamReadinessHud, useSprintLauncherSnapshot } from '@/components/exam-sprint';
 import type { TodoItem } from '@/features/todo/types';
+import { useLocalDateKey } from '@/hooks/useLocalDateKey';
+import { formatLocalDateKey as formatDay } from '@/shared/utils/localDate';
+import { AgendaLoadFeedback } from './AgendaLoadFeedback';
 import { workbenchBus } from '../core/workbenchBus';
 import { useWindowStore } from '../core/windowStore';
 import { WallpaperReplica } from '../core/liquidGlassLens';
 import { useAdaptiveGlassTone } from '../core/useAdaptiveGlassTone';
 import { useWorkbenchGestures } from '../hooks/useWorkbenchGestures';
 import {
+  captureTodoAgendaTarget,
   completeTodoAgendaItem,
   getTodoAgendaSnapshot,
   subscribeTodoAgenda,
@@ -36,10 +41,7 @@ const CALENDAR_DAY_COUNT = 42;
 const MAX_AGENDA_ITEMS = 4;
 
 export function formatLocalDateKey(date: Date): string {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return formatDay(date);
 }
 
 function addLocalDays(date: Date, amount: number): Date {
@@ -84,55 +86,31 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
     getTodoAgendaSnapshot,
     getTodoAgendaSnapshot,
   );
-  // 「今天」用墙钟而非 snapshot.updatedAt（数据新鲜度 ≠ 日历日期）：
-  // 跨日时若轮询迟迟不刷新，日历/逾期判定会错一天。午夜与回前台时校正。
-  const [wallClockDayKey, setWallClockDayKey] = useState(() => formatLocalDateKey(new Date()));
-  useEffect(() => {
-    const syncDay = () => {
-      const next = formatLocalDateKey(new Date());
-      setWallClockDayKey((cur) => (cur === next ? cur : next));
-    };
-    const scheduleMidnight = () => {
-      const now = new Date();
-      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5);
-      return window.setTimeout(() => {
-        syncDay();
-        timer = scheduleMidnight();
-      }, midnight.getTime() - now.getTime());
-    };
-    let timer = scheduleMidnight();
-    document.addEventListener('visibilitychange', syncDay);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', syncDay);
-    };
-  }, []);
-  const today = useMemo(() => new Date(`${wallClockDayKey}T00:00:00`), [wallClockDayKey]);
-  const todayKey = wallClockDayKey;
-  const [visibleMonth, setVisibleMonth] = useState(
-    () => new Date(today.getFullYear(), today.getMonth(), 1),
-  );
+  // The selected date owns the visible month. Only a selection on today rolls over at midnight.
+  const todayKey = useLocalDateKey();
   const [selectedKey, setSelectedKey] = useState(todayKey);
+  const selectedMonth = selectedKey.slice(0, 7);
+  // Keep calendar keys across renders, not instants created in a previous time zone.
+  const visibleMonth = new Date(`${selectedMonth}-01T12:00:00`);
+  const [itemLimit, setItemLimit] = useState(MAX_AGENDA_ITEMS);
+  const itemPrefix = React.useId();
+  const pendingListFocus = useRef<{ index: number; selector: string } | null>(null);
   const [completingId, setCompletingId] = useState<string | null>(null);
   const previousTodayKey = useRef(todayKey);
   const widgetRef = useRef<HTMLElement | null>(null);
+  const openingItem = useRef<{ id: string } | null>(null);
   useAdaptiveGlassTone(widgetRef);
   const pendingDayFocusRef = useRef<string | null>(null);
   const swipeCommittedRef = useRef(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previous = previousTodayKey.current;
-    if (previous === todayKey) return;
-    setSelectedKey((current) => current === previous ? todayKey : current);
-    const previousDate = new Date(`${previous}T00:00:00`);
-    setVisibleMonth((current) => (
-      current.getFullYear() === previousDate.getFullYear() &&
-      current.getMonth() === previousDate.getMonth()
-        ? new Date(today.getFullYear(), today.getMonth(), 1)
-        : current
-    ));
     previousTodayKey.current = todayKey;
-  }, [today, todayKey]);
+    if (previous === todayKey || selectedKey !== previous) return;
+    if (widgetRef.current?.querySelector('.wb-agenda-day:focus')) pendingDayFocusRef.current = todayKey;
+    setSelectedKey(todayKey);
+    setItemLimit(MAX_AGENDA_ITEMS);
+  }, [todayKey, selectedKey]);
 
   // macOS Tahoe widget 语义：前景有可见窗口时桌面小组件半透明淡出，
   // 空桌面（或全部最小化）时恢复实体；hover 时临时恢复可读（CSS 处理）。
@@ -144,7 +122,8 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
   });
 
   const locale = i18n.language?.startsWith('zh') ? 'zh-CN' : 'en-US';
-  const calendarDays = useMemo(() => buildCalendarDays(visibleMonth), [visibleMonth]);
+  const calendarDays = buildCalendarDays(visibleMonth);
+  const dayFormatter = new Intl.DateTimeFormat(locale, { dateStyle: 'full' });
   const listsById = useMemo(
     () => new Map(snapshot.lists.map((list) => [list.id, list])),
     [snapshot.lists],
@@ -165,11 +144,9 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
   const overdueItems = selectedKey === todayKey
     ? snapshot.items.filter((item) => Boolean(item.dueDate && item.dueDate < todayKey))
     : [];
-  const agendaItems = selectedKey === todayKey
-    ? [...overdueItems.sort(agendaSort), ...selectedItems].slice(0, MAX_AGENDA_ITEMS)
-    : selectedItems.slice(0, MAX_AGENDA_ITEMS);
-  const hiddenCount = (selectedKey === todayKey ? overdueItems.length + selectedItems.length : selectedItems.length)
-    - agendaItems.length;
+  const allItems = [...overdueItems, ...selectedItems];
+  const agendaItems = allItems.slice(0, itemLimit);
+  const hiddenCount = allItems.length - agendaItems.length;
 
   const monthLabel = new Intl.DateTimeFormat(locale, {
     year: 'numeric',
@@ -188,39 +165,33 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
     );
   }, [locale]);
 
-  const selectDate = useCallback((date: Date, moveFocus = false) => {
-    const key = formatLocalDateKey(date);
-    setSelectedKey(key);
-    setVisibleMonth((current) => (
-      current.getFullYear() === date.getFullYear() && current.getMonth() === date.getMonth()
-        ? current
-        : new Date(date.getFullYear(), date.getMonth(), 1)
-    ));
+  const selectDate = useCallback((key: string, moveFocus = false) => {
+    if (key === selectedKey) return;
+    openingItem.current = null;
     if (moveFocus) pendingDayFocusRef.current = key;
-  }, []);
+    setItemLimit(MAX_AGENDA_ITEMS);
+    setSelectedKey(key);
+  }, [selectedKey]);
 
-  useEffect(() => {
-    const key = pendingDayFocusRef.current;
-    if (!key) return undefined;
+  useLayoutEffect(() => {
+    if (pendingDayFocusRef.current !== selectedKey) return;
     pendingDayFocusRef.current = null;
-    const frame = requestAnimationFrame(() => {
-      widgetRef.current
-        ?.querySelector<HTMLButtonElement>(`.wb-agenda-day[data-date="${key}"]`)
-        ?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [selectedKey, visibleMonth]);
+    widgetRef.current?.querySelector<HTMLButtonElement>('.wb-agenda-day[aria-selected="true"]')?.focus();
+  }, [selectedKey]);
 
-  const changeMonth = useCallback((amount: number) => {
-    setVisibleMonth((current) => {
-      const next = new Date(current.getFullYear(), current.getMonth() + amount, 1);
-      const nextKey = next.getFullYear() === today.getFullYear() && next.getMonth() === today.getMonth()
-        ? todayKey
-        : formatLocalDateKey(next);
-      setSelectedKey(nextKey);
-      return next;
-    });
-  }, [today, todayKey]);
+  useLayoutEffect(() => {
+    const target = pendingListFocus.current;
+    if (!target) return;
+    pendingListFocus.current = null;
+    const buttons = widgetRef.current?.querySelectorAll<HTMLButtonElement>(target.selector);
+    const next = buttons?.[Math.min(target.index, buttons.length - 1)];
+    (next ?? widgetRef.current?.querySelector<HTMLButtonElement>('.wb-agenda-day[aria-selected="true"]'))?.focus();
+  }, [snapshot.items, itemLimit]);
+
+  const changeMonth = (amount: number) => {
+    const next = formatLocalDateKey(addLocalMonths(visibleMonth, amount));
+    selectDate(next.slice(0, 7) === todayKey.slice(0, 7) ? todayKey : next);
+  };
 
   const handleDayKeyDown = useCallback((
     event: React.KeyboardEvent<HTMLButtonElement>,
@@ -234,14 +205,16 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
       case 'ArrowDown': next = addLocalDays(day, 7); break;
       case 'PageUp': next = addLocalMonths(day, -1); break;
       case 'PageDown': next = addLocalMonths(day, 1); break;
-      case 'Home': next = today; break;
+      case 'Home': next = new Date(`${todayKey}T12:00:00`); break;
       default: return;
     }
     event.preventDefault();
-    selectDate(next, true);
-  }, [selectDate, today]);
+    event.stopPropagation();
+    selectDate(formatLocalDateKey(next), true);
+  }, [selectDate, todayKey]);
 
   const openTodoView = useCallback(async () => {
+    openingItem.current = null;
     const view = selectedKey < todayKey ? 'overdue' : selectedKey === todayKey ? 'today' : 'upcoming';
     await workbenchBus.activateDetailed({
       typeId: 'todo',
@@ -253,26 +226,48 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
   }, [selectedKey, todayKey]);
 
   const openTodoItem = useCallback(async (item: TodoItem) => {
-    await workbenchBus.activateDetailed({
-      typeId: 'todo',
-      instanceKey: null,
-      action: 'showList',
-      payload: { listId: item.todoListId },
-      fallbackLaunch: {
+    if (openingItem.current?.id === item.id) return;
+    const request = { id: item.id };
+    const isCurrentTarget = captureTodoAgendaTarget(item.todoListId);
+    openingItem.current = request;
+    try {
+      const { delivered, result } = await workbenchBus.activateDetailed({
         typeId: 'todo',
-        reason: 'api',
-        payload: { todoListId: item.todoListId },
-      },
-    });
-    await workbenchBus.activate({
-      typeId: 'todo',
-      instanceKey: null,
-      action: 'focusItem',
-      payload: { itemId: item.id },
-    });
-  }, []);
+        instanceKey: null,
+        action: 'showList',
+        payload: { listId: item.todoListId },
+        fallbackLaunch: {
+          typeId: 'todo',
+          reason: 'api',
+          payload: { todoListId: item.todoListId },
+        },
+      });
+      // The list can load after another navigation or after this task was removed.
+      if (!widgetRef.current || openingItem.current !== request) return;
+      if (!delivered || !result.handled) {
+        showGlobalNotification('error', t('agenda.loadFailed'));
+        return;
+      }
+      if (!isCurrentTarget() || !getTodoAgendaSnapshot().items.some(row =>
+        row.id === item.id && row.todoListId === item.todoListId && row.dueDate === item.dueDate,
+      )) return;
+      await workbenchBus.activate({
+        typeId: 'todo',
+        instanceKey: null,
+        action: 'focusItem',
+        payload: { itemId: item.id },
+      });
+    } catch {
+      if (widgetRef.current && openingItem.current === request) {
+        showGlobalNotification('error', t('agenda.loadFailed'));
+      }
+    } finally {
+      if (openingItem.current === request) openingItem.current = null;
+    }
+  }, [t]);
 
   const openQuickAdd = useCallback(async () => {
+    openingItem.current = null;
     await workbenchBus.activateDetailed({
       typeId: 'todo',
       instanceKey: null,
@@ -300,7 +295,8 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
   useWorkbenchGestures({
     target: widgetRef,
     swipeThreshold: 36,
-    preventDefaultSwipe: true,
+    // The same surface scrolls vertically through the day’s tasks.
+    preventDefaultSwipe: false,
     onSwipe: (gesture) => {
       if (gesture.phase === 'start') {
         swipeCommittedRef.current = false;
@@ -335,15 +331,12 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
         <button
           type="button"
           className="wb-agenda-month"
-          onClick={() => {
-            setVisibleMonth(new Date(today.getFullYear(), today.getMonth(), 1));
-            setSelectedKey(todayKey);
-          }}
+          onClick={() => selectDate(todayKey)}
           title={t('agenda.backToToday')}
         >
           <span className="wb-agenda-month-copy">
             <strong>{monthLabel}</strong>
-            <small>{t('agenda.pendingCount', { count: snapshot.items.length })}</small>
+            {snapshot.updatedAt > 0 && <small>{t('agenda.pendingCount', { count: snapshot.items.length })}</small>}
           </span>
         </button>
         <div className="wb-agenda-header-actions">
@@ -394,47 +387,52 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
             <span key={`${label}-${index}`} role="columnheader">{label}</span>
           ))}
         </div>
-        <div className="wb-agenda-days" role="row" key={formatLocalDateKey(visibleMonth)}>
-          {calendarDays.map((day) => {
-            const key = formatLocalDateKey(day);
-            const dayItems = itemsByDate.get(key) ?? [];
-            const isCurrentMonth = day.getMonth() === visibleMonth.getMonth();
-            const isToday = key === todayKey;
-            const isSelected = key === selectedKey;
-            const isExamDate = Boolean(sprintReadiness?.examDate && key === sprintReadiness.examDate);
-            return (
-              <button
-                type="button"
-                role="gridcell"
-                key={key}
-                className="wb-agenda-day"
-                data-outside={!isCurrentMonth || undefined}
-                data-today={isToday || undefined}
-                data-selected={isSelected || undefined}
-                data-exam-date={isExamDate || undefined}
-                data-date={key}
-                tabIndex={isSelected ? 0 : -1}
-                aria-selected={isSelected}
-                aria-current={isToday ? 'date' : undefined}
-                aria-label={dayItems.length > 0
-                  ? t('agenda.datePendingCount', { date: new Intl.DateTimeFormat(locale, { dateStyle: 'full' }).format(day),
-                    count: dayItems.length })
-                  : new Intl.DateTimeFormat(locale, { dateStyle: 'full' }).format(day)}
-                onClick={() => selectDate(day, true)}
-                onKeyDown={(event) => handleDayKeyDown(event, day)}
-              >
-                <span>{day.getDate()}</span>
-                {isExamDate ? (
-                  <span className="wb-agenda-exam-dot" aria-hidden="true" />
-                ) : null}
-                <span className="wb-agenda-day-dots" aria-hidden="true">
-                  {dayItems.slice(0, 3).map((item) => (
-                    <i key={item.id} />
-                  ))}
-                </span>
-              </button>
-            );
-          })}
+        <div className="wb-agenda-days" key={selectedMonth}>
+          {Array.from({ length: CALENDAR_DAY_COUNT / 7 }, (_, week) => (
+            <div className="wb-agenda-week" role="row" key={week}>
+              {calendarDays.slice(week * 7, week * 7 + 7).map((day) => {
+                const key = formatLocalDateKey(day);
+                const dayItems = itemsByDate.get(key) ?? [];
+                const isCurrentMonth = day.getMonth() === visibleMonth.getMonth();
+                const isToday = key === todayKey;
+                const isSelected = key === selectedKey;
+                const isExamDate = Boolean(sprintReadiness?.examDate && key === sprintReadiness.examDate);
+                return (
+                  <DsButton
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    role="gridcell"
+                    key={key}
+                    className="wb-agenda-day !h-auto !p-0"
+                    data-outside={!isCurrentMonth || undefined}
+                    data-today={isToday || undefined}
+                    data-selected={isSelected || undefined}
+                    data-exam-date={isExamDate || undefined}
+                    data-date={key}
+                    tabIndex={isSelected ? 0 : -1}
+                    aria-selected={isSelected}
+                    aria-current={isToday ? 'date' : undefined}
+                    aria-label={dayItems.length > 0
+                      ? t('agenda.datePendingCount', { date: dayFormatter.format(day), count: dayItems.length })
+                      : dayFormatter.format(day)}
+                    onClick={() => selectDate(key, true)}
+                    onKeyDown={(event) => handleDayKeyDown(event, day)}
+                  >
+                    <span>{day.getDate()}</span>
+                    {isExamDate ? (
+                      <span className="wb-agenda-exam-dot" aria-hidden="true" />
+                    ) : null}
+                    <span className="wb-agenda-day-dots" aria-hidden="true">
+                      {dayItems.slice(0, 3).map((item) => (
+                        <i key={item.id} />
+                      ))}
+                    </span>
+                  </DsButton>
+                );
+              })}
+            </div>
+          ))}
         </div>
       </div>
 
@@ -457,13 +455,13 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
         </button>
       </div>
 
-      <div className="wb-agenda-list" aria-live="polite">
-        {snapshot.isLoading ? (
-          <div className="wb-agenda-empty">{t('agenda.loading')}</div>
-        ) : agendaItems.length === 0 ? (
+      <div className="wb-agenda-list" aria-live="polite" aria-busy={snapshot.isLoading}>
+        <AgendaLoadFeedback snapshot={snapshot} className="wb-agenda-error" />
+        {agendaItems.length === 0 ? snapshot.updatedAt > 0 && snapshot.error === null && (
           <button
             type="button"
             className="wb-agenda-empty wb-agenda-empty-action"
+            data-agenda-entry
             onClick={() => void openTodoView()}
           >
             <Check size={16} weight="bold" />
@@ -471,7 +469,7 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
             <ArrowRight className="wb-agenda-empty-arrow" size={13} weight="bold" />
           </button>
         ) : (
-          agendaItems.map((item) => {
+          agendaItems.map((item, index) => {
             const overdue = Boolean(item.dueDate && item.dueDate < todayKey);
             const list = listsById.get(item.todoListId);
             return (
@@ -481,9 +479,16 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
                   role="checkbox"
                   aria-checked={completingId === item.id}
                   className="wb-agenda-check"
+                  aria-describedby={`${itemPrefix}-${index}`}
+                  onKeyDown={event => {
+                    if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+                  }}
                   disabled={completingId === item.id}
                   onClick={(event) => {
                     event.stopPropagation();
+                    if (event.currentTarget === document.activeElement) {
+                      pendingListFocus.current = { index, selector: '.wb-agenda-check' };
+                    }
                     void completeItem(item);
                   }}
                   aria-label={t('agenda.completeCheckbox', { defaultValue: '标记此待办完成' })}
@@ -497,6 +502,8 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
                 <button
                   type="button"
                   className="wb-agenda-item-main"
+                  id={`${itemPrefix}-${index}`}
+                  data-agenda-entry
                   title={item.title}
                   onClick={() => void openTodoItem(item)}
                 >
@@ -504,7 +511,9 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
                   <span className="wb-agenda-item-meta">
                     <span>{list?.title ?? t('agenda.unknownList')}</span>
                     <span>·</span>
-                    <time>{overdue ? item.dueDate : item.dueTime || t('agenda.allDay')}</time>
+                    <time>{overdue
+                      ? [item.dueDate, item.dueTime].filter(Boolean).join(' ')
+                      : item.dueTime || t('agenda.allDay')}</time>
                   </span>
                 </button>
               </div>
@@ -512,13 +521,19 @@ export const DesktopAgendaWidget: React.FC = React.memo(() => {
           })
         )}
       </div>
-      {hiddenCount > 0 ? (
-        <button type="button" className="wb-agenda-more" onClick={() => void openTodoView()}>
+      {!collapsed && hiddenCount > 0 ? (
+        <DsButton
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="wb-agenda-more !h-auto"
+          onClick={() => {
+            pendingListFocus.current = { index: itemLimit, selector: '.wb-agenda-item-main' };
+            setItemLimit(limit => limit + MAX_AGENDA_ITEMS);
+          }}
+        >
           {t('agenda.more', { count: hiddenCount })}
-        </button>
-      ) : null}
-      {snapshot.error && snapshot.updatedAt === 0 ? (
-        <div className="wb-agenda-error">{t('agenda.loadFailed')}</div>
+        </DsButton>
       ) : null}
     </section>
   );

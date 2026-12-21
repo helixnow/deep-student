@@ -27,6 +27,8 @@ export interface BackupJobParams {
   include_assets: boolean;
   asset_types?: string[];
   zip_path?: string;
+  /** Identity of the selected file when the import started, never a password. */
+  zip_revision?: string;
   /** Only an import handed off by this host owns the source after resume. */
   cloud_transfer?: boolean;
   backup_id?: string;
@@ -59,8 +61,8 @@ export interface BackupJobContext {
   checkContinue(): void;
   markRunning(phase: BackupJobPhase, progress: number, message: string | null, processed: number, total: number): void;
   complete(message: string | null, processed: number, total: number, result: BackupJobResultPayload): void;
-  fail(error: string): void;
-  cancelled(message: string | null): void;
+  fail(error: string, stats?: BackupJobResultPayload['stats']): void;
+  cancelled(message: string | null, stats?: BackupJobResultPayload['stats']): void;
   emitLegacyProgress(progress: ImportProgress): void;
   setParams(params: BackupJobParams): void;
   initCheckpoint(total: number): void;

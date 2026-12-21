@@ -434,13 +434,13 @@
   color: hsl(var(--primary));
 }
 
-/* 背面附加操作（回看课程片段）：浮在卡面左下角，与右下角的翻面提示错开 */
+/* 多条出处共用一行，可横向滚动，不覆盖答案或抢走卡面的滑动评分。 */
 .wb-fc-card-accessory {
-  position: absolute;
-  bottom: 8px;
-  left: 10px;
-  z-index: 1;
-  max-width: calc(100% - 20px);
+  flex-shrink: 0;
+  max-width: 100%;
+  padding: 4px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
   animation: wb-fc-fade-up 180ms var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
 

@@ -9,6 +9,7 @@
  *   changed mid-session, preserving prefix Prompt Cache byte stability.
  * - `inspect` / `mutateFromUser` power the dual-zone transparent MemoryView UI.
  */
+import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { chronoRfc3339 } from '../../../platform/time/index.ts';
 import type { MemoryIsolationMode, MemoryListItem, MemoryOperationScope } from '../api.ts';
 import {
@@ -34,6 +35,7 @@ import {
 export type { DialecticProposal, DialecticProposalKind, DialecticReflectionReport } from './dialectic-reflection.ts';
 
 export const LOCAL_MEMORY_PROVIDER_ID = 'dstu.memory.local';
+
 const MAX_KERNEL_WEAK_POINTS = 12;
 const MAX_LEGACY_BRIDGE_NOTES = 6;
 const MAX_LEGACY_BRIDGE_CHARS = 900;
@@ -96,6 +98,8 @@ export interface MemorySessionSnapshot {
   includedWeakPointKeys: string[];
   includedPreferences?: LearnerPreferences;
   includedLegacyNoteIds: string[];
+  sourceFingerprint?: string;
+  profileSourceHashes?: string[];
   binding?: MemoryKernelSnapshotBinding;
   charCount: number;
   maxChars: number;
@@ -139,7 +143,8 @@ export interface MemoryInspectionView {
 export type UserMemoryMutation =
   | { kind: 'upsert_rule'; input: HardRuleUpsertInput; scope?: MemoryInspectionScope | null }
   | { kind: 'remove_rule'; idOrInstruction: string; scope?: MemoryInspectionScope | null }
-  | { kind: 'update_profile'; update: LearnerProfileUpdate; scope?: MemoryInspectionScope | null }
+  | { kind: 'update_profile'; update: LearnerProfileUpdate; scope?: MemoryInspectionScope | null;
+      expectedRetirement?: { profileVersion: number; lastSeen: string } }
   | { kind: 'rollback_profile'; targetVersion: number; scope?: MemoryInspectionScope | null }
   | { kind: 'set_budgets'; rulesMaxChars?: number; profileMaxChars?: number; scope?: MemoryInspectionScope | null };
 
@@ -182,6 +187,10 @@ export type LearningSignal =
   };
 
 export interface MemoryProvider {
+  manageStudy?(sessionId: string, request: unknown): unknown;
+  verifyStudyDelivery?(sessionId: string, output: unknown): boolean;
+  verifyMemoryReadDelivery?(sessionId: string, output: unknown): boolean;
+  verifyMemorySourceDelivery?(sessionId: string, output: unknown): boolean;
   readonly id: string;
   isPrivacyMode(): boolean;
   buildSessionPrompt(req: SessionSnapshotRequest, snapshots: SessionSnapshotStore): SessionMemoryPrompt;
@@ -281,15 +290,32 @@ function mergeProfilesForSpaceAndGlobal(
   };
 }
 
+// Retain only digests of projected facts. A new fact does not evict the
+// prefix, but a corrected or removed fact invalidates it (including goals).
+function profileHashes(profile: LearnerProfile): string[] {
+  const prefs = profile.preferences;
+  const fields: unknown[] = [
+    ...profile.weak_points.map(w => ['weak', weakPointIdentityKey(w), w.error_pattern, w.evidence_count, w.last_seen]),
+    ...profile.goals.map(g => ['goal', g.goal, g.deadline]),
+    ...prefs.others.map(value => ['other', value]),
+  ];
+  for (const key of ['language', 'pace', 'explanation_style'] as const) {
+    if (prefs[key]) fields.push([key, prefs[key]]);
+  }
+  if (profile.recent_status) fields.push(['status', profile.recent_status]);
+  return fields.map(value => sha256HexSync(JSON.stringify(value)));
+}
+
 function renderCompactProfileForKernel(
   profile: LearnerProfile,
   maxChars: number,
   scopedRules: readonly MemoryHardRule[],
   rankingReq?: SessionSnapshotRequest,
-): { markdown: string; weakPointKeys: string[]; projectedPreferences?: LearnerPreferences } {
+): { markdown: string; weakPointKeys: string[]; projectedPreferences?: LearnerPreferences; hashes?: string[] } {
   const reconciled = filterProfileForActiveHardRules(profile, scopedRules);
   if (isProfileContentEmpty(reconciled)) return { markdown: '', weakPointKeys: [] };
-  const rankedWeakPoints = rankWeakPointsForContext(reconciled.weak_points, {
+  // Study spaces use live evidence. Do not freeze a topic selection across subjects.
+  const rankedWeakPoints = rankingReq?.spaceId ? [] : rankWeakPointsForContext(reconciled.weak_points, {
     spaceId: rankingReq?.spaceId,
     workspaceId: rankingReq?.workspaceId,
     folderIds: rankingReq?.folderIds,
@@ -300,6 +326,7 @@ function renderCompactProfileForKernel(
   });
   let fittedWeakPoints = rankedWeakPoints.slice(0, MAX_KERNEL_WEAK_POINTS);
   let projected: LearnerProfile = { ...reconciled, weak_points: fittedWeakPoints };
+  if (isProfileContentEmpty(projected)) return { markdown: '', weakPointKeys: [] };
   let rendered = renderLearnerProfile(projected).trim();
   const heading = isChineseDominantText(rendered) ? '## 学习者长期画像' : '## Long-Term Learner Profile';
   const headingCost = ruleCharLength(heading) + 1;
@@ -318,6 +345,7 @@ function renderCompactProfileForKernel(
   return {
     markdown: `${heading}\n${rendered}`,
     weakPointKeys,
+    hashes: profileHashes(projected),
     projectedPreferences: {
       explanation_style: reconciled.preferences.explanation_style ?? null,
       language: reconciled.preferences.language ?? null,
@@ -343,6 +371,7 @@ function buildLegacyPreferenceBridge(
   hasLearnerProfile: boolean,
   budgetChars: number,
   allowWithoutLocalRoot = false,
+  livePrompt = false,
 ): { section: string; noteIds: string[] } {
   if (budgetChars < 80) return { section: '', noteIds: [] };
   if (!allowWithoutLocalRoot) {
@@ -403,7 +432,7 @@ function buildLegacyPreferenceBridge(
 
     for (const { item, rawBody } of scored) {
       if (selectedEntries.length >= MAX_LEGACY_BRIDGE_NOTES) break;
-      const clipped = clipChars(rawBody, 180);
+      const clipped = livePrompt ? rawBody : clipChars(rawBody, 180);
       const approxLen = ruleCharLength(item.title) + ruleCharLength(clipped) + 8;
       if (usedChars + approxLen > maxBridgeChars) continue;
       selectedEntries.push({ id: item.id, title: item.title, rawBody: clipped });
@@ -429,7 +458,9 @@ function buildLegacyPreferenceBridge(
 
   // Legacy mixed summaries (__user_profile__) can include any archived event.
   // Only a category with an explicit standing purpose can seed a fresh session.
-  if (!hasHardRules && !hasLearnerProfile) {
+  // Legacy category summaries lack a source revision. They can still be
+  // previewed in MemoryView, but must never revive a removed source in chat.
+  if (!livePrompt && !hasHardRules && !hasLearnerProfile) {
     try {
       const summaries = host.listCategorySummariesWithMembers()
         .filter(summary => isLegacyPreferenceFolder(summary.category));
@@ -468,6 +499,27 @@ function safeGetTags(host: LocalMemoryProviderHost, noteId: string): string[] {
 
 function safeRead(host: LocalMemoryProviderHost, noteId: string): { noteId: string; title: string; content: string; folderPath: string } | null {
   try { return host.read(noteId); } catch { return null; }
+}
+
+/**
+ * Bind the cached kernel to the exact live legacy sources selected at freeze time.
+ * New notes, usage counters, and unrelated edits must not churn the prefix.
+ * This detects stale/accidentally misbound rows, not malicious database edits.
+ */
+function kernelFingerprint(host: LocalMemoryProviderHost, sessionId: string, rendered: string,
+  ids: readonly string[], profileSources: readonly string[]): string | null {
+  if (ids.length > MAX_LEGACY_BRIDGE_NOTES) return null;
+  const refs: unknown[] = [];
+  for (const id of ids) {
+    const note = safeRead(host, id);
+    if (!note || note.noteId !== id) return null;
+    const tags = host.getTags(id);
+    if (tags.some(tag => ['_system', 'daily_log', '_stale', '_archived'].includes(tag))) return null;
+    const policy = tags.filter(tag => tag === '_important' || tag.startsWith('_type:')
+      || tag.startsWith('_purpose:') || tag.startsWith(TAG_SESSION_PREFIX) || tag.startsWith(TAG_MESSAGE_PREFIX));
+    refs.push([id, note.title, note.content, note.folderPath, policy.sort()]);
+  }
+  return sha256HexSync(JSON.stringify(['evidence-v7', sessionId, rendered, refs, profileSources]));
 }
 
 export class LocalMemoryProvider implements MemoryProvider {
@@ -609,27 +661,37 @@ export class LocalMemoryProvider implements MemoryProvider {
     };
   }
 
-  private isFrozenSnapshotCompatible(existing: MemorySessionSnapshot, req: SessionSnapshotRequest): boolean {
-    const requestedGen = req.contextGeneration ?? 1;
-    if (requestedGen > existing.generation) return false;
+  private isFrozenSnapshotCompatible(existing: MemorySessionSnapshot, req: SessionSnapshotRequest,
+    state: ReturnType<LocalMemoryProvider['resolveEffectiveRulesAndProfile']>): boolean {
+    if (existing.providerId !== this.id || (req.contextGeneration ?? 1) > existing.generation) return false;
+    // A topic selected by an old client must not follow the user into later turns.
+    if (existing.includedWeakPointKeys.length > 0) return false;
+    const prior = existing.binding;
+    const next = state.binding;
+    if (!prior || prior.spaceId !== next.spaceId || prior.memoryScope !== next.memoryScope
+      || prior.namespaceFolderId !== next.namespaceFolderId
+      || (prior.rootFolderId ?? null) !== (next.rootFolderId ?? null)
+      || (prior.workspaceId ?? null) !== (next.workspaceId ?? null)) return false;
 
-    const reqSpaceId = req.spaceId?.trim() || null;
-    const reqMode: MemoryIsolationMode = reqSpaceId === null
-      ? 'global_only'
-      : (req.memoryScope ?? 'space_and_global');
-
-    if (reqSpaceId !== null && reqMode === 'space_isolated') {
-      // An old unscoped snapshot or a snapshot from a different space/mode CANNOT be replayed into an isolated space.
-      if (!existing.binding) return false;
-      if (existing.binding.spaceId !== reqSpaceId) return false;
-      if (existing.binding.memoryScope !== 'space_isolated') return false;
-    } else if (existing.binding) {
-      // Moving out of an isolated space (or between distinct spaces) starts a new kernel binding if generation changed or space isolated.
-      if (existing.binding.memoryScope === 'space_isolated' && existing.binding.spaceId !== reqSpaceId) {
-        return false;
-      }
+    // Additions can be sent as a delta. Never replay a removed or edited instruction.
+    const active = new Map(state.scopedRules.map(rule => [rule.id, rule]));
+    for (const rule of existing.includedRules ?? []) {
+      const now = active.get(rule.id);
+      if (!now || now.instruction !== rule.instruction || now.scope !== rule.scope) return false;
     }
-    return true;
+    if (!existing.sourceFingerprint) return false; // Upgrade old snapshots once.
+    const hashes = existing.profileSourceHashes ?? [];
+    if (hashes.length > 0) {
+      if (!state.profile) return false;
+      // Reconcile with the original projected rules, not all rules in storage:
+      // unrelated additions and rules outside the budget must not churn the prefix.
+      const includedIds = new Set(existing.includedRuleIds);
+      const projected = state.scopedRules.filter(rule => includedIds.has(rule.id));
+      const live = new Set(profileHashes(filterProfileForActiveHardRules(state.profile, projected)));
+      if (hashes.some(hash => !live.has(hash))) return false;
+    }
+    return existing.sourceFingerprint === kernelFingerprint(state.bridgeHost, req.sessionId,
+      existing.renderedKernel, existing.includedLegacyNoteIds, hashes);
   }
 
   buildSessionPrompt(req: SessionSnapshotRequest, snapshots: SessionSnapshotStore): SessionMemoryPrompt {
@@ -638,15 +700,21 @@ export class LocalMemoryProvider implements MemoryProvider {
     }
 
     const existing = snapshots.load();
-    if (existing === null || !this.isFrozenSnapshotCompatible(existing, req)) {
+    const state = existing === null ? null : this.resolveEffectiveRulesAndProfile(req);
+    if (existing === null || state === null || !this.isFrozenSnapshotCompatible(existing, req, state)) {
       const nextGen = existing === null
         ? (req.contextGeneration ?? 1)
         : Math.max(existing.generation + 1, req.contextGeneration ?? 1);
-      const fresh = this.renderSessionSnapshot({ ...req, contextGeneration: nextGen }, true);
+      const fresh = this.renderSessionSnapshot({ ...req, contextGeneration: nextGen }, true, true);
+      if (!fresh.sourceFingerprint) return { kernel: null, delta: null };
       const frozen = snapshots.freeze(fresh);
+      // A concurrent writer may win the freeze. Do not trust an unrelated winner.
+      if (frozen.sourceFingerprint !== fresh.sourceFingerprint || frozen.renderedKernel !== fresh.renderedKernel) {
+        return { kernel: null, delta: null };
+      }
       return { kernel: frozen.renderedKernel || null, delta: null };
     }
-    return { kernel: existing.renderedKernel || null, delta: this.renderSessionDelta(req, existing) };
+    return { kernel: existing.renderedKernel || null, delta: this.renderSessionDelta(req, existing, state, true) };
   }
 
   buildSessionSnapshot(req: SessionSnapshotRequest): MemorySessionSnapshot {
@@ -656,7 +724,7 @@ export class LocalMemoryProvider implements MemoryProvider {
     );
   }
 
-  private renderSessionSnapshot(req: SessionSnapshotRequest, memoryAllowed: boolean): MemorySessionSnapshot {
+  private renderSessionSnapshot(req: SessionSnapshotRequest, memoryAllowed: boolean, livePrompt = false): MemorySessionSnapshot {
     const now = chronoRfc3339();
     const rulesMaxChars = this.host.getHardRulesMaxChars();
     const profileMaxChars = this.host.getLearnerProfileKernelMaxChars();
@@ -680,7 +748,9 @@ export class LocalMemoryProvider implements MemoryProvider {
 
     const hasProfile = profile !== null && !isProfileContentEmpty(profile);
     const profileProjection = hasProfile
-      ? renderCompactProfileForKernel(profile!, profileMaxChars, projectedRules, req)
+      ? renderCompactProfileForKernel(
+          livePrompt ? { ...profile!, weak_points: [] } : profile!, profileMaxChars, projectedRules, req,
+        )
       : { markdown: '', weakPointKeys: [] };
 
     const hasSecondaryLayer = profileProjection.markdown !== '';
@@ -702,6 +772,7 @@ export class LocalMemoryProvider implements MemoryProvider {
       hasProfile,
       remainingBudget,
       allowBridgeWithoutLocalRoot,
+      livePrompt,
     );
 
     const showPrecedence = rulesSection !== '' && (hasSecondaryLayer || bridge.section !== '');
@@ -730,6 +801,11 @@ export class LocalMemoryProvider implements MemoryProvider {
       includedWeakPointKeys: profileProjection.weakPointKeys,
       includedPreferences: profileProjection.projectedPreferences,
       includedLegacyNoteIds: bridge.noteIds,
+      ...(livePrompt ? {
+        profileSourceHashes: profileProjection.hashes ?? [],
+        sourceFingerprint: kernelFingerprint(bridgeHost, req.sessionId, renderedKernel,
+          bridge.noteIds, profileProjection.hashes ?? []) ?? undefined,
+      } : {}),
       binding,
       charCount: ruleCharLength(renderedKernel),
       maxChars,
@@ -743,9 +819,10 @@ export class LocalMemoryProvider implements MemoryProvider {
     return this.renderSessionDelta(req, frozen);
   }
 
-  private renderSessionDelta(req: SessionSnapshotRequest, frozen: MemorySessionSnapshot): string | null {
+  private renderSessionDelta(req: SessionSnapshotRequest, frozen: MemorySessionSnapshot,
+    state = this.resolveEffectiveRulesAndProfile(req), livePrompt = false): string | null {
     const deltaParts: string[] = [];
-    const { scopedRules, rulesVersion, profile } = this.resolveEffectiveRulesAndProfile(req);
+    const { scopedRules, rulesVersion, profile } = state;
     const rulesMaxChars = this.host.getHardRulesMaxChars();
     const fittedRules = fitHardRulesWithinBudget(scopedRules, rulesMaxChars);
 
@@ -759,7 +836,7 @@ export class LocalMemoryProvider implements MemoryProvider {
     );
 
     if (profile !== null && profile.version !== frozen.profileVersion) {
-      const rankedWps = rankWeakPointsForContext(profile.weak_points, {
+      const rankedWps = livePrompt || req.spaceId ? [] : rankWeakPointsForContext(profile.weak_points, {
         spaceId: req.spaceId,
         workspaceId: req.workspaceId,
         folderIds: req.folderIds,
@@ -770,6 +847,24 @@ export class LocalMemoryProvider implements MemoryProvider {
       }).slice(0, MAX_KERNEL_WEAK_POINTS);
       const currentKeys = new Set(rankedWps.map(weakPointIdentityKey));
       const frozenKeys = new Set(frozen.includedWeakPointKeys);
+      // The first-turn kernel is immutable. Correct withdrawn evidence in the
+      // delta, checking the full profile so a ranking change is not a removal.
+      for (const [index, key] of frozen.includedWeakPointKeys.entries()) {
+        const point = profile.weak_points.find(wp => weakPointIdentityKey(wp) === key);
+        // Refer to the original row when a long label would crowd the counts
+        // and corrected question IDs out of the 500-character delta.
+        const label = ruleCharLength(key) > 72 ? `#${index + 1} ${clipChars(key, 72)}` : key;
+        if (!point) {
+          deltaParts.push(isChineseDominantText(key)
+            ? `- 薄弱点「${label}」已移除，忽略原有证据。`
+            : `- Weak point "${label}" was removed. Disregard its earlier evidence.`);
+        } else if (point.source === 'mastery' && !frozen.renderedKernel.includes(point.error_pattern)) {
+          const evidence = point.error_pattern.replace(`; concept=${point.knowledge_point}; recent wrongs: `, '; recent wrongs: ');
+          deltaParts.push(isChineseDominantText(key)
+            ? `* 薄弱点「${label}」的原有证据已作废，最新记录：${evidence}`
+            : `* Replace earlier evidence for "${label}" with ${evidence}`);
+        }
+      }
       const addedWeak = [...currentKeys].filter(k => !frozenKeys.has(k));
       if (addedWeak.length > 0) {
         const joinedWeak = addedWeak.join(', ');
@@ -1087,6 +1182,18 @@ function localizeEssayDimensionName(name: string, useEnglish: boolean): string {
       }
       case 'update_profile': {
         const targetHost = this.resolveRuleMutationHost(null, effectiveScope);
+        // A reflection may be older than the point now stored under the same
+        // name. Recheck at the write boundary, including ambiguous legacy keys.
+        if (mutation.expectedRetirement !== undefined) {
+          const expected = mutation.expectedRetirement;
+          const profile = targetHost.loadProfile();
+          const [key] = mutation.update.weak_points_remove;
+          if (!key || mutation.update.weak_points_remove.length !== 1
+            || !profile || profile.version !== expected.profileVersion || !expected.lastSeen) break;
+          const matches = profile.weak_points.filter(point =>
+            weakPointKeyEq(point.subject, point.knowledge_point, key.subject, key.knowledge_point));
+          if (matches.length !== 1 || matches[0]?.last_seen !== expected.lastSeen) break;
+        }
         targetHost.applyProfileUpdate(mutation.update, {
           source: 'handler',
           sessionId: null,

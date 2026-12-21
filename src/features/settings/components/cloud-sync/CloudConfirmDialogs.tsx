@@ -4,6 +4,20 @@ import { DsAlertDialog } from '@/components/ui/DsDialog';
 import * as cloudApi from '@/utils/cloudStorageApi';
 import { CLOUD_ENCRYPTION_PASSWORD_MIN_CHARS } from '../data-governance/localizeCloudError';
 
+const backupDialogClass = '[@media(max-height:420px)]:max-w-2xl [@media(max-height:420px)]:p-3';
+
+function BackupTarget({ root, id }: { root: string; id?: string | null }) {
+  React.useEffect(() => {
+    // This description unmounts with the dialog after the exit animation.
+    // Fall back to the originating group only if its opener lost focus.
+    const history = document.activeElement?.closest<HTMLElement>('[data-cloud-backup-history]');
+    return () => {
+      if (history?.isConnected && document.activeElement === document.body) history.focus({ preventScroll: true });
+    };
+  }, []);
+  return <span className="sr-only"> {root || '/'}{id && ` · ${id}`}</span>;
+}
+
 interface CloudConfirmDialogsProps {
   uploadConfirmOpen: boolean;
   encryptedUpload: boolean;
@@ -85,14 +99,15 @@ export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
     <>
       <DsAlertDialog
         open={uploadConfirmOpen}
+        className={backupDialogClass}
         onOpenChange={setUploadConfirmOpen}
         title={t('data:governance.cloud_backup_confirm_title', {
           defaultValue: '确认执行整包云端备份并上传？',
         })}
-        description={t('data:governance.cloud_backup_confirm_desc', {
+        description={<>{t('data:governance.cloud_backup_confirm_desc', {
           defaultValue:
             '整包备份期间应用将短暂进入维护模式（暂停数据库写入），并将全部受治理数据库与资产打包上传至云存储。日常多设备学习合并建议使用「立即同步」。',
-        })}
+        })}<BackupTarget root={historyRoot} /></>}
         confirmText={t('data:governance.cloud_backup_confirm_action', {
           defaultValue: '确认备份并上传',
         })}
@@ -104,7 +119,7 @@ export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
           void handleBackupAndUpload();
         }}
       >
-        <p className={encryptedUpload ? 'text-sm break-all' : 'text-sm font-medium text-destructive break-all'}>
+        <p tabIndex={0} className={encryptedUpload ? 'text-sm break-all' : 'text-sm font-medium text-destructive break-all'}>
           {encryptedUpload
             ? t('cloudStorage:upload.confirmEncrypted', { root: historyRoot || '/' })
             : t('cloudStorage:upload.confirmPlaintext', { root: historyRoot || '/' })}
@@ -113,9 +128,10 @@ export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
 
       <DsAlertDialog
         open={restoreConfirmOpen && downloadAction === 'import'}
+        className={backupDialogClass}
         onOpenChange={setRestoreConfirmOpen}
         title={t('cloudStorage:history.importOnlyTitle')}
-        description={t('cloudStorage:history.importOnlyHint')}
+        description={<>{t('cloudStorage:history.importOnlyHint')}<BackupTarget root={historyRoot} id={pendingRestoreVersionId} /></>}
         confirmText={t('cloudStorage:history.importOnly')}
         confirmVariant="primary"
         cancelText={t('common:actions.cancel')}
@@ -123,7 +139,7 @@ export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
         onConfirm={handleRestore}
       >
         {pendingRestoreVersion && (
-          <p className="text-sm break-all">
+          <p tabIndex={0} className="text-sm break-all">
             {historyRoot || '/'} · {pendingRestoreVersion.id} · {cloudApi.formatFileSize(pendingRestoreVersion.size)}
           </p>
         )}
@@ -131,9 +147,10 @@ export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
 
       <DsAlertDialog
         open={restoreConfirmOpen && downloadAction === 'restore'}
+        className={backupDialogClass}
         onOpenChange={setRestoreConfirmOpen}
         title={t('cloudStorage:download.confirmTitle')}
-        description={t('cloudStorage:download.warningDetail')}
+        description={<>{t('cloudStorage:download.warningDetail')}<BackupTarget root={historyRoot} id={pendingRestoreVersionId} /></>}
         confirmText={t('cloudStorage:download.confirm')}
         cancelText={t('cloudStorage:download.cancel')}
         confirmVariant="warning"
@@ -141,7 +158,7 @@ export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
         onConfirm={handleRestore}
       >
         {pendingRestoreVersionId && (
-          <p className="text-sm font-medium">
+          <p tabIndex={0} className="text-sm font-medium">
             {t('cloudStorage:download.confirmVersion', { version: pendingRestoreVersionId })}
             <span className="block break-all">{historyRoot || '/'} · {pendingRestoreVersion?.timestamp ? cloudApi.formatTimestamp(pendingRestoreVersion.timestamp) : ''}</span>
           </p>
@@ -166,9 +183,10 @@ export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
 
       <DsAlertDialog
         open={deleteConfirmOpen}
+        className={backupDialogClass}
         onOpenChange={setDeleteConfirmOpen}
         title={t('cloudStorage:history.delete')}
-        description={t('cloudStorage:history.deleteConfirm')}
+        description={<>{t('cloudStorage:history.deleteConfirm')}<BackupTarget root={historyRoot} id={pendingDeleteVersion?.id} /></>}
         confirmText={t('cloudStorage:history.delete')}
         cancelText={t('common:actions.cancel')}
         confirmVariant="danger"
@@ -176,7 +194,7 @@ export const CloudConfirmDialogs: React.FC<CloudConfirmDialogsProps> = ({
         onConfirm={handleDeleteVersion}
       >
         {pendingDeleteVersion && (
-          <p className="text-sm break-all">
+          <p tabIndex={0} className="text-sm break-all">
             {historyRoot || '/'} · {pendingDeleteVersion.id} · {cloudApi.formatTimestamp(pendingDeleteVersion.timestamp)}
           </p>
         )}

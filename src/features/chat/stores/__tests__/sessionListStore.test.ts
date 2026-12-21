@@ -58,6 +58,87 @@ afterEach(() => {
 });
 
 describe('shared session list', () => {
+  it('distinguishes a failed group read from an authoritative empty list and retries immediately', async () => {
+    const { ensureLoaded } = api.useSessionListStore.getState();
+    invokeMock.mockImplementation((command: string) => command === 'chat_v2_list_groups'
+      ? Promise.reject(new Error('groups offline')) : Promise.resolve([]));
+    await ensureLoaded();
+    expect(api.useSessionListStore.getState()).toMatchObject({
+      isLoaded: true, groupsLoaded: false, groupLoadError: 'groups offline',
+    });
+    respond([], []);
+    await Promise.all([ensureLoaded(), ensureLoaded()]);
+    expect(api.useSessionListStore.getState()).toMatchObject({
+      groupsLoaded: true, groupLoadError: null, groups: [],
+    });
+    expect(sessionCalls()).toHaveLength(4);
+  });
+
+  it('accepts groups independently, retains them on invalid payload and clears them on real empty', async () => {
+    const { refresh, ensureLoaded } = api.useSessionListStore.getState();
+    const topic = group();
+    invokeMock.mockImplementation((command: string) => command === 'chat_v2_list_groups'
+      ? Promise.resolve([topic]) : Promise.reject(new Error('sessions offline')));
+    await expect(refresh()).rejects.toThrow('Failed to load');
+    expect(api.useSessionListStore.getState()).toMatchObject({
+      groupsLoaded: true, groupLoadError: null, groups: [topic], isLoaded: false,
+    });
+    invokeMock.mockImplementation(async (command: string) => command === 'chat_v2_list_groups' ? null : []);
+    await refresh();
+    expect(api.useSessionListStore.getState()).toMatchObject({
+      groupsLoaded: true, groupLoadError: 'invalid payload', groups: [topic], isLoaded: true,
+    });
+    respond([]);
+    await ensureLoaded();
+    expect(api.useSessionListStore.getState()).toMatchObject({ groups: [], groupLoadError: null });
+  });
+
+  it('exposes failed partitions even when the other partition has rows', async () => {
+    invokeMock.mockImplementation(async (command: string, args: { groupId?: string }) => {
+      if (command === 'chat_v2_list_groups') return [group()];
+      if (args.groupId === '*') throw new Error('grouped offline');
+      return [session('inbox')];
+    });
+    const { ensureLoaded } = api.useSessionListStore.getState();
+    await ensureLoaded();
+    expect(api.useSessionListStore.getState()).toMatchObject({
+      loadError: 'grouped offline', isLoaded: true, sessions: [session('inbox')],
+    });
+    respond([session('inbox'), session('topic', { groupId: 'group-1' })], [group()]);
+    await ensureLoaded();
+    expect(api.useSessionListStore.getState().loadError).toBeNull();
+    expect(api.useSessionListStore.getState().sessions).toHaveLength(2);
+  });
+
+  it('does not publish a late failure over newer session and group data', async () => {
+    const old = deferred<ChatSession[]>();
+    invokeMock.mockImplementation(async () => {
+      await old.promise;
+      throw new Error('expired');
+    });
+    const { refresh, setSnapshot, setGroups } = api.useSessionListStore.getState();
+    const request = refresh();
+    setSnapshot([session('recent')]);
+    setGroups([group()]);
+    old.resolve([]);
+    await request;
+    expect(api.useSessionListStore.getState()).toMatchObject({
+      loadError: null, groupLoadError: null, groups: [group()], sessions: [session('recent')],
+    });
+  });
+
+  it('refreshes a pending mutation on a quick unmount and remount', async () => {
+    respond([session('archived-later')]);
+    const release = retain();
+    await api.useSessionListStore.getState().ensureLoaded();
+    respond([]);
+    window.dispatchEvent(new Event('chat-v2:sessions-updated'));
+    release();
+    retain();
+    await api.useSessionListStore.getState().ensureLoaded();
+    expect(api.useSessionListStore.getState().sessions).toEqual([]);
+  });
+
   it('deduplicates ordinary consumers and remounts instead of queuing another request', async () => {
     const grouped = deferred<ChatSession[]>();
     const ungrouped = deferred<ChatSession[]>();
@@ -139,6 +220,23 @@ describe('shared session list', () => {
     expect(api.useSessionListStore.getState().sessions).toBe(loaded);
     expect(sessionCalls().at(-1)?.[1]).toMatchObject({ groupId: '', offset: 0, limit: 100 });
     expect(sessionCalls().filter(([, args]) => args.offset === 50)).toHaveLength(1);
+  });
+
+  it('does not skip a page boundary when startup or navigation prepends an older session by ID', async () => {
+    const rows = Array.from({ length: 152 }, (_, index) => session(`row-${index}`));
+    respond(rows);
+    const state = api.useSessionListStore.getState;
+    await state().refresh();
+    // useSessionLifecycle and useChatPageEvents may restore a chat beyond page one.
+    state().setSessions((previous) => [rows[138], ...previous]);
+    await state().loadMoreUngrouped();
+    expect(sessionCalls().at(-1)?.[1]).toMatchObject({ offset: 50 });
+    expect(state().sessions.some((item) => item.id === 'row-50')).toBe(true);
+    await state().loadMoreUngrouped();
+    await state().loadMoreUngrouped();
+    expect(state().hasMoreUngrouped).toBe(false);
+    expect(state().sessions).toHaveLength(152);
+    expect(new Set(state().sessions.map((item) => item.id))).toEqual(new Set(rows.map((item) => item.id)));
   });
 
   it('waits for a pending page before refreshing the full loaded window', async () => {

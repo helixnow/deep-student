@@ -153,7 +153,8 @@ export class PipelineExecution {
   }
 
   private compile(ctx: PipelineContext): Promise<void> {
-    return compileFrozenContext(ctx, this.deps.compilePorts, this.deps.log);
+    return compileFrozenContext(ctx, this.deps.compilePorts, this.deps.log,
+      () => this.deps.persistence.checkRequestTarget(ctx));
   }
 
   /** pipeline.rs:599 */
@@ -208,6 +209,10 @@ export class PipelineExecution {
     const assistantId = ctx.assistantMessageId;
     let streamStarted = false;
     try {
+      if (ctx.options.targetVariantId != null || ctx.options.skipAssistantMessageSave || ctx.options.isContinue
+        || (ctx.options.skipUserMessageSave && ctx.options.streamGeneration != null)) {
+        this.deps.persistence.captureRetry(ctx, request.userMessageId);
+      }
       await freezeExecutionContext(ctx, this.deps.llm, this.deps.ocr,
         () => buildCanonicalCurrentContent(ctx, this.deps.canonicalVfsImages), log);
       log.info(`[ChatV2::pipeline] Single variant: options.model_id = ${optionString(ctx.options.modelId)}`);
@@ -221,6 +226,7 @@ export class PipelineExecution {
           await this.deps.persistence.saveUserMessageImmediately(ctx);
           log.info(`[ChatV2::pipeline] User message saved immediately: id=${ctx.userMessageId}`);
         } catch (error) {
+          if (ctx.options.streamGeneration != null) throw error;
           log.error(`[ChatV2::pipeline] Failed to save user message immediately (will rely on save_results as fallback): ${errorMessage(error)}`);
         }
       }

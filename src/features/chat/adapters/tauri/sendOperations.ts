@@ -7,29 +7,30 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import i18n from 'i18next';
+import { shallow } from 'zustand/shallow';
 import { keepsTurnsWithoutChatModel, triggerOpenSettingsModels } from '../../readiness/readinessGate';
 import { MissingChatModelError } from './modelSelection';
 import { formatUserFacingErrorWithThinkingBudgetHint, getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { buildPinnedArtifactContextHint } from '@/components/previews/pinnedArtifactContextBridge';
-import type { AttachmentMeta, DeliverOutcome } from '../../core/types';
+import type { AttachmentMeta, ChatParams, ChatStore, DeliverOutcome } from '../../core/types';
+import { RetiredDraftError } from '../../core/types/queue';
 import { resetBridgeState } from '../../core/middleware/eventBridge';
 import { logMultiVariant } from '@/shared/debug/channels/multiVariant';
 import type { SendMessageRequest, SendOptions } from '../types';
 import {
   buildSendContextRefsWithPaths,
   getPendingContextRefs,
-  validateAndCleanupContextRefs,
   validateContextRefs,
   logSendContextRefsSummary,
   collectContextTypeHints,
   truncateContextByTokens,
 } from '../contextHelper';
-import type { ContextRef, ContextSnapshot } from '../../context/types';
+import type { ContextRef } from '../../context/types';
 import { logAttachment } from '../../debug/chatV2Logger';
 import {
   filterStagedPathMap,
-  prepareRetainedAttachmentsAndCommit,
+  materializeRetainedBinaryContextRefs,
 } from '../attachmentMaterialization';
 import { SKILL_INSTRUCTION_TYPE_ID } from '../../skills/types';
 // 🆕 工作区状态（用于传递 workspaceId 到后端）
@@ -46,16 +47,38 @@ export function generateMessageId(host: TauriAdapterHost): string {
   return `msg_${crypto.randomUUID()}`;
 }
 
-async function selectModelForSend(host: TauriAdapterHost, options: SendOptions): Promise<boolean> {
+function modelChanged(submitted: ChatParams, current: ChatParams): boolean {
+  return submitted.modelId !== current.modelId || submitted.model2OverrideId !== current.model2OverrideId
+    || submitted.modelIdPinnedByUser !== current.modelIdPinnedByUser;
+}
+
+async function selectModelForSend(
+  host: TauriAdapterHost,
+  options: SendOptions,
+  submitted: ChatStore,
+  ownsSession: () => boolean,
+) {
+  // The shared selector reads the pin from store, the budget from getCurrentState
+  // and writes back the display name after IPC. Scope both reads to this submission
+  // without mutating the live adapter or changing another concurrent send.
+  const modelHost: TauriAdapterHost = Object.create(host);
+  modelHost.getCurrentState = () => submitted;
+  modelHost.store = {
+    ...submitted,
+    setChatParams: patch => {
+      if (ownsSession() && !modelChanged(submitted.chatParams, host.getCurrentState().chatParams)) {
+        host.store.setChatParams(patch);
+      }
+    },
+  };
   try {
-    await host.applyRuntimeModelSelection(options);
-    return true;
+    return await modelHost.applyRuntimeModelSelection(options);
   } catch (error) {
     if (!(error instanceof MissingChatModelError) || !keepsTurnsWithoutChatModel()) throw error;
     // The Node Host will select a model or save a failed reply beside the question.
     options.modelId = undefined;
     options.model2OverrideId = undefined;
-    return false;
+    return null;
   }
 }
 
@@ -70,208 +93,7 @@ export async function sendMessage(host: TauriAdapterHost, content: string, attac
     LOG_PREFIX,
     'sendMessage() called directly. Prefer using store.sendMessage() instead.'
   );
-  console.log(LOG_PREFIX, 'Sending message:', { content: content.substring(0, 50), attachments });
-
-  let committedAssistantId: string | undefined;
-  try {
-    // Capture the immutable composer state before the first IPC round trip.
-    const sendStateSnapshot = host.getCurrentState();
-    let pendingContextRefs = getPendingContextRefs(host.storeApi ?? host.store);
-    const backendStreamActive = await invoke<boolean>('chat_v2_has_active_stream', {
-      sessionId: host.sessionId,
-    });
-    if (backendStreamActive) {
-      throw new Error('Session has an active stream. Please wait for completion or cancel first.');
-    }
-    // 1. 前端生成消息 ID（消息 ID 统一方案 B）
-    const userMessageId = host.generateMessageId();
-    const assistantMessageId = host.generateMessageId();
-
-    // 🆕 P1 修复：验证并清理已删除的资源引用
-    // 在发送前检查资源是否仍然存在，移除无效引用
-    if (pendingContextRefs.length > 0) {
-      pendingContextRefs = await validateAndCleanupContextRefs(
-        host.storeApi ?? host.store,
-        pendingContextRefs,
-        { notifyUser: true, logDetails: true }
-      );
-      console.log(LOG_PREFIX, 'After validation:', pendingContextRefs.length, 'valid refs');
-    }
-
-    // 2. 构建发送选项（包含 parallelModelIds），并先同步当前会话模型
-    // 这样 sendMessageWithIds 创建的助手占位消息会立即显示本轮实际模型。
-    const activeModelId = sendStateSnapshot.chatParams.model2OverrideId || sendStateSnapshot.chatParams.modelId;
-    await host.ensureModelMetadataReady(activeModelId);
-    const options = await host.buildSendOptions({
-      state: sendStateSnapshot,
-      pendingContextRefs,
-    });
-    const hasModel = await selectModelForSend(host, options);
-    const commitLocalTurn = async () => {
-      if (committedAssistantId) return;
-      await host.store.sendMessageWithIds(
-        content,
-        attachments,
-        userMessageId,
-        assistantMessageId,
-        pendingContextRefs,
-        sendStateSnapshot,
-      );
-      committedAssistantId = assistantMessageId;
-      resetBridgeState(host.sessionId);
-      host.beginStreamExpectation(assistantMessageId);
-    };
-
-    // 🆕 统一上下文注入：构建 SendContextRef[]（附件已通过 pendingContextRefs 处理）
-    // ★ 根据当前模型的多模态能力决定注入图片还是文本
-    // ★ 文档28 Prompt10：使用 buildSendContextRefsWithPaths 获取 pathMap
-    let userContextRefs = undefined;
-    let contextPathMap: Record<string, string> | undefined;
-    let isMultimodalModel = false;
-    // 🔧 2026-02-22: 过滤掉 skill_instruction 类型 refs
-    // 技能内容改由后端 auto-load_skills 工具结果投递（role: tool），不再注入 user message
-    const refsForUserMessage = pendingContextRefs.filter(
-      (ref) => ref.typeId !== SKILL_INSTRUCTION_TYPE_ID
-    );
-    if (refsForUserMessage.length > 0) {
-      const currentModelId = options.modelId;
-      const isMultimodal = await host.shouldResolveContextAsMultimodal(options);
-      isMultimodalModel = isMultimodal;
-      const { sendRefs, pathMap, binaryStageCandidates } = await buildSendContextRefsWithPaths(refsForUserMessage, { isMultimodal });
-
-      // Token 预估和截断（防止上下文过长）
-      // ✅ 按模型上下文预算截断（优先使用用户覆盖，其次模型推断）
-      const truncateResult = truncateContextByTokens(sendRefs, host.getContextTruncateLimit(options.contextLimit));
-
-      if (truncateResult.wasTruncated) {
-        console.warn(
-          LOG_PREFIX,
-          'Context truncated:',
-          `original=${truncateResult.originalTokens} tokens,`,
-          `final=${truncateResult.finalTokens} tokens,`,
-          `removed=${truncateResult.removedCount} refs`
-        );
-        host.notifyContextTruncated(truncateResult.removedCount);
-      }
-
-      userContextRefs = truncateResult.truncatedRefs;
-      const stagedPathMap = await prepareRetainedAttachmentsAndCommit(
-        host.sessionId,
-        userContextRefs,
-        binaryStageCandidates,
-        pathMap,
-        commitLocalTurn,
-      );
-
-      // ★ 文档28 Prompt10：保存 pathMap 用于传递给后端和更新 store
-      const keptPathMap = filterStagedPathMap(
-        stagedPathMap,
-        new Set(userContextRefs.map((ref) => ref.resourceId)),
-      );
-      if (Object.keys(keptPathMap).length > 0) {
-        contextPathMap = keptPathMap;
-      }
-    }
-
-    // Commit the optimistic local turn only after attachment preparation succeeds.
-    await commitLocalTurn();
-    if (contextPathMap) {
-      host.store.updateMessagePathMap(userMessageId, contextPathMap);
-    }
-
-    // 🔧 2026-01-15: 超时机制已移除
-
-    // 🔧 P1 修复：仅当本会话确实属于当前工作区时才附加 workspaceId，避免跨会话串台
-    const attachedWorkspaceId = resolveWorkspaceIdForSession(host.sessionId);
-
-    const pinnedArtifactHint = buildPinnedArtifactContextHint(host.sessionId);
-    if (pinnedArtifactHint) {
-      options.contextTypeHints = [
-        ...(options.contextTypeHints ?? []),
-        pinnedArtifactHint,
-      ];
-    }
-
-    // 5. 调用后端（传递前端生成的消息 ID）
-    const request: SendMessageRequest = {
-      sessionId: host.sessionId,
-      content,
-      // 🆕 附件已通过 userContextRefs 传递，不再使用 attachments 字段
-      options,
-      // 传递前端生成的消息 ID，后端必须使用这些 ID
-      userMessageId,
-      assistantMessageId,
-      userContextRefs, // 🆕 统一上下文注入（包含附件）
-      pathMap: contextPathMap, // ★ 文档28 Prompt10：传递路径映射给后端保存
-      workspaceId: attachedWorkspaceId, // 🆕 工作区 ID（多 Agent 协作，仅限工作区成员会话）
-    };
-
-    const requestAudit = buildAttachmentRequestAudit(request, {
-      source: 'frontend',
-      modelId: options.modelId,
-      isMultimodalModel,
-    });
-    logAttachment('adapter', 'send_request_audit_frontend', requestAudit as unknown as Record<string, unknown>, requestAudit.expectation.expectationMet ? 'success' : 'warning');
-
-    const returnedAssistantMessageId = await invoke<string>('chat_v2_send_message', {
-      request,
-    });
-    if (!hasModel) showModelSetupAction();
-
-    // 发送成功后才清空多变体 ID，确保失败时用户可以重试
-    host.store.setPendingParallelModelIds(null);
-
-    console.log(
-      LOG_PREFIX,
-      'Message sent, assistant message ID:',
-      returnedAssistantMessageId,
-      '(expected:',
-      assistantMessageId,
-      ')'
-    );
-
-    // 5. 验证 ID 一致性（后端应返回相同的 ID）
-    if (returnedAssistantMessageId && returnedAssistantMessageId !== assistantMessageId) {
-      console.warn(
-        LOG_PREFIX,
-        'Backend returned different assistant message ID:',
-        returnedAssistantMessageId,
-        'expected:',
-        assistantMessageId
-      );
-      // 更新为后端返回的 ID（兼容旧版本后端）
-      host.setStreamExpectationMessageId(returnedAssistantMessageId);
-      host.store.setCurrentStreamingMessage(returnedAssistantMessageId);
-    }
-  } catch (error) {
-    if (committedAssistantId) host.clearStreamExpectation(committedAssistantId);
-    const errorMsg = getErrorMessage(error);
-    if (isActiveStreamConflict(errorMsg)) {
-      console.warn(LOG_PREFIX, 'Send rejected because the backend stream is still active');
-      showGlobalNotification('error', formatUserFacingErrorWithThinkingBudgetHint(
-        error,
-        'chatV2:error.sendFailed',
-        'Send failed',
-      ));
-      throw error;
-    }
-    console.error(LOG_PREFIX, 'Send message failed:', errorMsg);
-    // Preserve the direct adapter's cleanup on an idle preflight failure.
-    // Never abort a different turn that started while preparation was pending.
-    const state = host.getCurrentState();
-    if (committedAssistantId
-      ? state.currentStreamingMessageId === committedAssistantId
-      : state.sessionStatus === 'idle' && state.currentStreamingMessageId === null) {
-      try { await host.store.abortStream(); } catch { /* Keep the original send error. */ }
-    }
-    // 显示错误提示（使用 i18n）
-    showGlobalNotification('error', formatUserFacingErrorWithThinkingBudgetHint(
-      error,
-      'chatV2:error.sendFailed',
-      'Send failed',
-    ));
-    throw error;
-  }
+  return sendTurn(host, content, attachments);
 }
 
 /**
@@ -404,16 +226,53 @@ export async function executeSendMessage(
   assistantMessageId: string,
   queuedRefs?: ContextRef[]
 ): Promise<void> {
-  console.log(LOG_PREFIX, 'Executing sendMessage:', { content: content.substring(0, 50), userMessageId, assistantMessageId });
+  return sendTurn(host, content, attachments, { userMessageId, assistantMessageId, queuedRefs });
+}
+
+/** Store submissions and direct calls share the same preparation and commit boundary. */
+async function sendTurn(
+  host: TauriAdapterHost,
+  content: string,
+  attachments: AttachmentMeta[] | undefined,
+  submitted?: { userMessageId: string; assistantMessageId: string; queuedRefs?: ContextRef[] },
+): Promise<void> {
+  const { sessionId, setupGeneration } = host;
+  const userMessageId = submitted?.userMessageId ?? host.generateMessageId();
+  const assistantMessageId = submitted?.assistantMessageId ?? host.generateMessageId();
+  const queuedRefs = submitted?.queuedRefs;
+  // Reopening can reuse both the store and the adapter. An old submission
+  // must still stop if close already returned its preparation to the user.
+  const sendSignal = host.getCurrentState().getSendSignal?.();
+  // A background session is still live. Only a detached or replaced adapter loses its send.
+  const ownsSession = () => {
+    const currentId = host.getCurrentState().sessionId;
+    return host.setupGeneration === setupGeneration && host.sessionId === sessionId
+      && (!setupGeneration || host.isSetup || host.unlisteners.length > 0)
+      && (!currentId || currentId === sessionId) && host.isSessionRuntimeOwner?.() !== false;
+  };
+  const checkSession = () => {
+    if (!ownsSession() || sendSignal?.aborted) throw new Error(i18n.t('chatV2:inputBar.sendGuard.notReady'));
+  };
+  const checkDispatch = () => {
+    const state = host.getCurrentState();
+    // A synchronous store subscriber can close the session or stop the turn
+    // while sendMessageWithIds is yielding. No backend terminal will follow.
+    const current = state.currentStreamingMessageId;
+    const superseded = current !== assistantMessageId
+      && (current || (host.storeApi && state.messageMap.has(assistantMessageId)));
+    if (!ownsSession() || sendSignal?.aborted || superseded || state.sessionStatus === 'aborting') {
+      if (current === assistantMessageId) host.store.completeStream('cancelled');
+      throw new DOMException(i18n.t('chatV2:inputBar.streamStopped'), 'AbortError');
+    }
+  };
 
   let localTurnCommitted = false;
   try {
-    // Capture the immutable composer state before the first IPC round trip.
+    checkSession();
     const sendStateSnapshot = host.getCurrentState();
     let pendingContextRefs = queuedRefs ?? getPendingContextRefs(host.storeApi ?? host.store);
-    const backendStreamActive = await invoke<boolean>('chat_v2_has_active_stream', {
-      sessionId: host.sessionId,
-    });
+    const backendStreamActive = await invoke<boolean>('chat_v2_has_active_stream', { sessionId });
+    checkSession();
     if (backendStreamActive) {
       throw new Error('Session has an active stream. Please wait for completion or cancel first.');
     }
@@ -423,40 +282,28 @@ export async function executeSendMessage(
       refs: pendingContextRefs.map(r => ({ resourceId: r.resourceId, typeId: r.typeId, hash: r.hash })),
     });
 
-    // 🆕 P1 修复：验证并清理已删除的资源引用
-    // 在发送前检查资源是否仍然存在，移除无效引用
+    // Validation must not remove draft refs before staging succeeds. The store
+    // consumes submitted one-shot refs on commit, including the skipped ones.
+    let invalidRefs: ContextRef[] = [];
     if (pendingContextRefs.length > 0) {
-      const validation = { notifyUser: true, logDetails: true };
-      pendingContextRefs = queuedRefs
-        ? (await validateContextRefs(pendingContextRefs, validation)).validRefs
-        : await validateAndCleanupContextRefs(host.storeApi ?? host.store, pendingContextRefs, validation);
-      console.log(LOG_PREFIX, 'After validation:', pendingContextRefs.length, 'valid refs');
+      const result = await validateContextRefs(pendingContextRefs, { notifyUser: false });
+      checkSession();
+      pendingContextRefs = result.validRefs;
+      invalidRefs = result.invalidRefs;
     }
 
     // 1. 构建发送选项（包含 parallelModelIds），并先同步当前会话模型
     // 这样 sendMessageWithIds 创建的助手占位消息会立即显示本轮实际模型。
     const activeModelId = sendStateSnapshot.chatParams.model2OverrideId || sendStateSnapshot.chatParams.modelId;
     await host.ensureModelMetadataReady(activeModelId);
+    checkSession();
     const options = await host.buildSendOptions({
       state: sendStateSnapshot,
       pendingContextRefs,
     });
-    const hasModel = await selectModelForSend(host, options);
-    const commitLocalTurn = async () => {
-      if (localTurnCommitted) return;
-      await host.store.sendMessageWithIds(
-        content,
-        attachments,
-        userMessageId,
-        assistantMessageId,
-        pendingContextRefs,
-        queuedRefs ? undefined : sendStateSnapshot,
-      );
-      localTurnCommitted = true;
-      // Attachment preparation may outlive another send. Only a committed turn owns the stream.
-      resetBridgeState(host.sessionId);
-      host.beginStreamExpectation(assistantMessageId);
-    };
+    checkSession();
+    const selection = await selectModelForSend(host, options, sendStateSnapshot, ownsSession);
+    checkSession();
 
     // 🔧 调试打点：发送消息时的状态
     if (options.parallelModelIds && options.parallelModelIds.length >= 2) {
@@ -477,28 +324,32 @@ export async function executeSendMessage(
     // 3. 构建 SendContextRef[]（按优先级排序，获取资源内容，调用 formatToBlocks）
     // ★ 根据当前模型的多模态能力决定注入图片还是文本
     // ★ 文档28 Prompt10：使用 buildSendContextRefsWithPaths 获取 pathMap
-    let userContextRefs = undefined;
+    let userContextRefs: SendMessageRequest['userContextRefs'];
     let contextPathMap: Record<string, string> | undefined;
-    let retainedContextSnapshot: ContextSnapshot | undefined;
     let isMultimodalModel = false;
     // 🔧 2026-02-22: 过滤掉 skill_instruction 类型 refs
     // 技能内容改由后端 auto-load_skills 工具结果投递（role: tool），不再注入 user message
-    const refsForUserMessage2 = pendingContextRefs.filter(
+    const refsForUserMessage = pendingContextRefs.filter(
       (ref) => ref.typeId !== SKILL_INSTRUCTION_TYPE_ID
     );
-    if (refsForUserMessage2.length > 0) {
-      console.log(LOG_PREFIX, 'Building SendContextRefs for', refsForUserMessage2.length, 'refs (filtered', pendingContextRefs.length - refsForUserMessage2.length, 'skill_instruction refs)');
+    if (refsForUserMessage.length > 0) {
+      console.log(LOG_PREFIX, 'Building SendContextRefs for', refsForUserMessage.length, 'refs (filtered', pendingContextRefs.length - refsForUserMessage.length, 'skill_instruction refs)');
       const currentModelId = options.modelId;
       const isMultimodal = await host.shouldResolveContextAsMultimodal(options);
+      checkSession();
       isMultimodalModel = isMultimodal;
       console.debug('[TauriAdapter] send: model =', currentModelId, 'isMultimodal =', isMultimodal);
-      const { sendRefs, pathMap, binaryStageCandidates } = await buildSendContextRefsWithPaths(refsForUserMessage2, { isMultimodal });
+      const { sendRefs, pathMap, binaryStageCandidates } = await buildSendContextRefsWithPaths(refsForUserMessage, { isMultimodal });
 
+      checkSession();
       // 3.1 Token 预估和截断（基于模型预算，防止上下文过长）
       const contextTokenLimit = host.getContextTruncateLimit(options.contextLimit);
       const truncateResult = truncateContextByTokens(sendRefs, contextTokenLimit);
 
       if (truncateResult.wasTruncated) {
+        if (!content.trim() && !truncateResult.truncatedRefs.length) {
+          throw new Error(i18n.t('chatV2:chat.context_truncated', { count: truncateResult.removedCount }));
+        }
         // 发生截断，记录警告日志
         console.warn(
           LOG_PREFIX,
@@ -520,67 +371,30 @@ export async function executeSendMessage(
         );
       }
 
-      // 使用截断后的 sendRefs
       userContextRefs = truncateResult.truncatedRefs;
-      const stagedPathMap = await prepareRetainedAttachmentsAndCommit(
-        host.sessionId,
-        userContextRefs,
-        binaryStageCandidates,
-        pathMap,
-        commitLocalTurn,
+      const stagedPathMap = await materializeRetainedBinaryContextRefs(
+        sessionId, userContextRefs, binaryStageCandidates, pathMap,
       );
       logSendContextRefsSummary(userContextRefs);
-
-      // 🔧 修复：同步更新 contextSnapshot，确保与截断后的请求一致
-      const keptContextRefs = userContextRefs.map((ref) => ({
-        resourceId: ref.resourceId,
-        hash: ref.hash,
-        typeId: ref.typeId,
-        displayName: ref.displayName,
-        injectModes: ref.injectModes,
-      }));
-      const keptResourceIds = new Set<string>(keptContextRefs.map((ref) => String(ref.resourceId)));
-      const filteredPathMap = filterStagedPathMap(stagedPathMap, keptResourceIds);
-      const contextSnapshot = keptContextRefs.length > 0
-        ? {
-            userRefs: keptContextRefs,
-            retrievalRefs: [],
-            ...(Object.keys(filteredPathMap).length > 0 ? { pathMap: filteredPathMap } : {}),
-          }
-        : undefined;
-      retainedContextSnapshot = contextSnapshot;
-
-      // ★ 文档28 Prompt10：保存 pathMap 用于传递给后端和更新 store
-      if (Object.keys(filteredPathMap).length > 0) {
-        contextPathMap = filteredPathMap;
-      }
-
-      // 3.2 收集上下文类型 Hints（用于 System Prompt 中声明 XML 标签含义）
-      // Schema 工具 ID 已在 buildSendOptions 中通过 collectSchemaToolIds 统一收集
-      const contextTypeHints = collectContextTypeHints(keptContextRefs);
-      if (contextTypeHints.length > 0) {
-        options.contextTypeHints = contextTypeHints;
-        console.log(LOG_PREFIX, 'Context type hints:', contextTypeHints.length, 'hints');
-      }
+      const retainedPaths = filterStagedPathMap(
+        stagedPathMap, new Set(userContextRefs.map(ref => ref.resourceId)),
+      );
+      if (Object.keys(retainedPaths).length) contextPathMap = retainedPaths;
+      const hints = collectContextTypeHints(userContextRefs);
+      if (hints.length) options.contextTypeHints = hints;
     }
 
-    // ========== 🆕 统一上下文注入结束 ==========
-
-    // Staging can fail. Keep the composer and ContextRefs intact until it succeeds.
-    await commitLocalTurn();
-    if (retainedContextSnapshot) {
-      host.store.updateMessageMeta(userMessageId, { contextSnapshot: retainedContextSnapshot });
+    // Mirror the host's admission rule before consuming an attachment-only draft.
+    if (!content.trim() && !userContextRefs?.length) {
+      throw new Error(invalidRefs.length
+        ? i18n.t('chatV2:input.attachmentSourceUnavailable')
+        : i18n.t('chatV2:messageItem.actions.emptyContent'));
     }
-    if (contextPathMap) {
-      host.store.updateMessagePathMap(userMessageId, contextPathMap);
-    }
-
-    // 🔧 2026-01-15: 超时机制已移除
 
     // 🔧 P1 修复：仅当本会话确实属于当前工作区时才附加 workspaceId，避免跨会话串台
-    const attachedWorkspaceId = resolveWorkspaceIdForSession(host.sessionId);
+    const attachedWorkspaceId = resolveWorkspaceIdForSession(sessionId);
 
-    const pinnedArtifactHint = buildPinnedArtifactContextHint(host.sessionId);
+    const pinnedArtifactHint = buildPinnedArtifactContextHint(sessionId);
     if (pinnedArtifactHint) {
       options.contextTypeHints = [
         ...(options.contextTypeHints ?? []),
@@ -590,7 +404,7 @@ export async function executeSendMessage(
 
     // 5. 调用后端
     const request: SendMessageRequest = {
-      sessionId: host.sessionId,
+      sessionId,
       content,
       // 🆕 附件已通过 userContextRefs 传递，不再使用 attachments 字段
       options,
@@ -608,50 +422,122 @@ export async function executeSendMessage(
     });
     logAttachment('adapter', 'send_request_audit_frontend', requestAudit as unknown as Record<string, unknown>, requestAudit.expectation.expectationMet ? 'success' : 'warning');
 
-    const returnedAssistantMessageId = await invoke<string>('chat_v2_send_message', {
-      request,
-    });
-    if (!hasModel) showModelSetupAction();
+    // Commit the exact retained refs, including an empty result. The store projects
+    // them to metadata and consumes only the original draft, never its replacement.
+    checkSession();
+    if (host.getCurrentState().canSend?.() === false) {
+      throw new Error(i18n.t('chatV2:inputBar.sendGuard.notReady'));
+    }
+    const files = attachments ?? sendStateSnapshot.attachments;
+    const retainedFiles = files?.filter(file => !file.resourceId
+      || userContextRefs?.some(ref => ref.resourceId === file.resourceId));
+    const skippedFiles = retainedFiles?.length !== files?.length;
+    // The store identifies an in-flight composer/queue submission by the
+    // attachment array itself. Keep that identity until its recovery copy clears.
+    await host.store.sendMessageWithIds(
+      content, skippedFiles && !queuedRefs ? retainedFiles : attachments, userMessageId, assistantMessageId,
+      userContextRefs ?? [], queuedRefs ? undefined : sendStateSnapshot,
+    );
+    localTurnCommitted = true;
+    checkDispatch();
+    if (skippedFiles && queuedRefs && host.storeApi) {
+      const { messageMap } = host.storeApi.getState();
+      const user = messageMap.get(userMessageId);
+      // Otherwise an omitted inline image resurfaces as a legacy preview.
+      if (user?.attachments === attachments) {
+        host.storeApi.setState({
+          messageMap: new Map(messageMap).set(userMessageId, { ...user, attachments: retainedFiles }),
+        });
+      }
+    }
+    // sendMessageWithIds reads the live composer for the assistant placeholder.
+    // Later model, sampling or budget changes belong to the next turn only.
+    const assistant = host.getCurrentState().messageMap.get(assistantMessageId);
+    if (selection && assistant) {
+      const modelDisplayName = selection.modelDisplayName || selection.effectiveModelId;
+      const chatParams = { ...sendStateSnapshot.chatParams, modelDisplayName };
+      if (!shallow(chatParams, assistant._meta?.chatParams)) {
+        host.store.updateMessageMeta(assistantMessageId, { modelId: modelDisplayName, modelDisplayName, chatParams });
+      }
+    }
+    if (invalidRefs.length) {
+      // Composer and queued turns both borrow the session's sticky objects.
+      // A later selection can reuse the same resource ID.
+      for (const ref of invalidRefs) {
+        if (ref.isSticky && host.getCurrentState().pendingContextRefs.includes(ref)) {
+          host.store.removeContextRef(ref.resourceId);
+        }
+      }
+      showGlobalNotification('warning', i18n.t('chatV2:chat.context_invalid_removed', { count: invalidRefs.length }));
+    }
+    if (contextPathMap) host.store.updateMessagePathMap(userMessageId, contextPathMap);
+    checkDispatch();
+    resetBridgeState(sessionId);
+    host.beginStreamExpectation(assistantMessageId);
 
-    // 发送成功后才清空多变体 ID，确保失败时用户可以重试
-    host.store.setPendingParallelModelIds(null);
+    const previousGeneration = host.lastStreamGenerationByMessageId?.get(assistantMessageId);
+    const returnedAssistantMessageId = await invoke<string>('chat_v2_send_message', { request })
+      .catch((error: unknown) => {
+        // A stream_start for this exact turn confirms admission even if the
+        // IPC reply is lost. The stream may already have finished and settled.
+        const accepted = host.lastStreamGenerationByMessageId?.get(assistantMessageId);
+        if (accepted === undefined || accepted === previousGeneration || !ownsSession()) throw error;
+        return assistantMessageId;
+      });
+    if (!ownsSession()) return;
+    if (selection === null) showModelSetupAction();
+
+    if (host.getCurrentState().pendingParallelModelIds === sendStateSnapshot.pendingParallelModelIds) {
+      host.store.setPendingParallelModelIds(null);
+    }
 
     // 🆕 开发者调试：保存完整请求体到助手消息的元数据
     // ★ 2026-02-14: 如果后端已推送真实 LLM 请求体（_source='backend_llm'），则不覆盖
     const existingMeta = host.getCurrentState().messageMap.get(assistantMessageId)?._meta;
     const existingRaw = existingMeta?.rawRequest as { _source?: string } | undefined;
-    if (!existingRaw || existingRaw._source !== 'backend_llm') {
+    if (submitted && existingRaw?._source !== 'backend_llm') {
       host.store.updateMessageMeta(assistantMessageId, { rawRequest: request });
     }
 
     console.log(LOG_PREFIX, 'Message sent, assistant ID:', returnedAssistantMessageId);
 
     // 6. 验证 ID 一致性
-    if (returnedAssistantMessageId && returnedAssistantMessageId !== assistantMessageId) {
+    if (returnedAssistantMessageId && returnedAssistantMessageId !== assistantMessageId
+      && host.getCurrentState().currentStreamingMessageId === assistantMessageId) {
       console.warn(LOG_PREFIX, 'Backend returned different ID:', returnedAssistantMessageId);
       host.setStreamExpectationMessageId(returnedAssistantMessageId);
       host.store.setCurrentStreamingMessage(returnedAssistantMessageId);
     }
   } catch (error) {
-    if (localTurnCommitted) host.clearStreamExpectation(assistantMessageId);
+    if (!localTurnCommitted && sendSignal?.aborted) {
+      if (queuedRefs) throw new RetiredDraftError(i18n.t('chatV2:inputBar.streamStopped'));
+      throw new DOMException(i18n.t('chatV2:inputBar.streamStopped'), 'AbortError');
+    }
+    if (!ownsSession()) throw error;
+    if (error instanceof DOMException && error.name === 'AbortError'
+      && host.getCurrentState().currentStreamingMessageId !== assistantMessageId) throw error;
     const errorMsg = getErrorMessage(error);
-    if (isActiveStreamConflict(errorMsg)) {
-      console.warn(LOG_PREFIX, 'Send rejected because the backend stream is still active');
-      showGlobalNotification('error', formatUserFacingErrorWithThinkingBudgetHint(
-        error,
-        'chatV2:error.sendFailed',
-        'Send failed',
-      ));
-      throw error;
-    }
+    const conflict = isActiveStreamConflict(errorMsg);
+    const reason = conflict ? i18n.t('chatV2:inputBar.sendGuard.streaming')
+      : errorMsg.startsWith('AgentKillSwitch tripped:') ? i18n.t('chatV2:error.killSwitchBlocked')
+        : undefined;
     console.error(LOG_PREFIX, 'Execute sendMessage failed:', errorMsg);
+    const current = host.getCurrentState();
     if (localTurnCommitted) {
-      host.store.updateMessageMeta(assistantMessageId, { terminalError: errorMsg });
-      if (host.getCurrentState().currentStreamingMessageId === assistantMessageId) {
-        try { await host.store.abortStream(); } catch { /* Keep the original send error. */ }
+      // A rejected admission owns no backend stream to cancel. A stream_start
+      // received before a lost acknowledgement still owns its terminal event.
+      if (host.streamExpectation?.messageId === assistantMessageId
+        && host.streamExpectation.streamGeneration != null) throw error;
+      host.clearStreamExpectation(assistantMessageId);
+      if (current.currentStreamingMessageId === assistantMessageId) {
+        host.store.updateMessageMeta(assistantMessageId, { terminalError: reason ?? errorMsg });
+        host.store.completeStream('error', reason ?? errorMsg);
       }
+    } else if (!submitted && !conflict && current.sessionStatus === 'idle' && current.currentStreamingMessageId === null) {
+      // Preserve direct-call cleanup without interrupting a different streaming turn.
+      try { await host.store.abortStream(); } catch { /* Keep the original send error. */ }
     }
-    showGlobalNotification('error', formatUserFacingErrorWithThinkingBudgetHint(
+    showGlobalNotification('error', reason ?? formatUserFacingErrorWithThinkingBudgetHint(
       error,
       'chatV2:error.sendFailed',
       'Send failed',

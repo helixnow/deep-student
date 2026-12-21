@@ -44,7 +44,7 @@ let disposeVisible: (() => void) | null = null;
 let disposeRefreshEvents: Array<() => void> = [];
 let unsubDueRefresh: (() => void) | null = null;
 let unlistenTauriEvents: Array<() => void> = [];
-let watcherDisposed = false;
+let watcherId = 0;
 const listeners = new Set<() => void>();
 
 export function getTodayLearningSnapshot(): TodayLearning {
@@ -56,12 +56,15 @@ export function ensureTodayLearning(): Promise<void> {
   return inflight ?? refreshTodayLearning();
 }
 
-function schedulePlanRefresh(at?: number): void {
+function scheduleDueRefresh(midnight: number, at?: number): void {
   clearTimeout(planTimer);
-  if (!at || listeners.size === 0) return;
+  if (listeners.size === 0) return;
+  // A host alarm may be in another time zone, or absent with no plans.
+  // Notes and the other daily counts must roll over on the local calendar.
   planTimer = setTimeout(() => {
-    if (typeof document === 'undefined' || !document.hidden) void refreshTodayLearning('mistakes');
-  }, Math.max(0, at - Date.now()));
+    if (typeof document !== 'undefined' && document.hidden) return;
+    void refreshTodayLearning(Date.now() >= midnight ? false : 'mistakes');
+  }, Math.max(0, Math.min(midnight, at ?? midnight) - Date.now()));
 }
 
 export function refreshTodayLearning(retryOnly: boolean | 'mistakes' = false): Promise<void> {
@@ -75,9 +78,16 @@ export function refreshTodayLearning(retryOnly: boolean | 'mistakes' = false): P
     do {
       refreshAgain = false;
       try {
-        const next = await loadTodayLearning(new Date(), snapshot, retryOnly);
+        const now = new Date();
+        const midnight = new Date(now).setHours(24, 0, 0, 0);
+        const next = await loadTodayLearning(now, snapshot, retryOnly);
         retryOnly = false;
-        schedulePlanRefresh(next.planRefreshAt);
+        // Reading a large note library can itself span the day boundary.
+        if (Date.now() >= midnight) {
+          refreshAgain = true;
+          continue;
+        }
+        scheduleDueRefresh(midnight, next.planRefreshAt);
         if (
           next.cards === snapshot.cards && next.mistakes === snapshot.mistakes && next.notes === snapshot.notes
           && next.failed?.join() === snapshot.failed?.join()
@@ -104,7 +114,7 @@ export function refreshTodayLearning(retryOnly: boolean | 'mistakes' = false): P
 
 function start(): void {
   if (timer != null) return;
-  watcherDisposed = false;
+  const id = ++watcherId;
   timer = setInterval(() => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     void refreshTodayLearning();
@@ -130,10 +140,10 @@ function start(): void {
   for (const eventName of TAURI_REFRESH_EVENTS) {
     try {
       void listen(eventName, () => {
-        if (!watcherDisposed) void refreshTodayLearning();
+        if (watcherId === id) void refreshTodayLearning();
       })
         .then((unlisten) => {
-          if (watcherDisposed) unlisten();
+          if (watcherId !== id) unlisten();
           else unlistenTauriEvents.push(unlisten);
         })
         .catch(() => { /* 非 Tauri / 测试环境无事件桥 */ });
@@ -145,7 +155,7 @@ function start(): void {
 }
 
 function stop(): void {
-  watcherDisposed = true;
+  watcherId++;
   clearTimeout(planTimer);
   if (timer != null) clearInterval(timer);
   timer = null;

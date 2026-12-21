@@ -19,6 +19,9 @@ export interface StreamExpectation {
   messageId: string;
   startedAt: number;
   streamGeneration: number | null;
+  /** Older hosts can publish untagged events before the continue IPC replies. */
+  unconfirmedEvents?: Array<() => void>;
+  cancelAfterAck?: boolean;
 }
 
 export interface StreamReconnectMeta {

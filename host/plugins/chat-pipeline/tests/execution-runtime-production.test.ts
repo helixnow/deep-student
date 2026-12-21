@@ -62,7 +62,7 @@ beforeAll(async () => {
   await host.ctx.llm.saveModelAssignments({ chat_title_model_config_id: 'cfg-title' });
   deps = composeExecution({ ctx: host.ctx, owner: {} as never, toolFace: {} as never,
     missing: new MissingCapabilityLog({ warn }), resolveCanonicalImages: async () => [],
-    resolveSnapshot: (() => null) as never, compaction: null, memoryFlushRecovery: { scheduleRecovery() {} } as never });
+    resolveSnapshots: (() => null) as never, compaction: null, memoryFlushRecovery: { scheduleRecovery() {} } as never });
 }, 120_000);
 
 afterAll(async () => {
@@ -270,7 +270,10 @@ describe('execution-runtime against the official desktop profile', () => {
     expect(firstSystemText).toContain(globalRule);
     // Unbound sessions must not leak unrelated subject-scoped rules.
     expect(firstSystemText).not.toContain(`[subject:math] ${mathRule}`);
-    expect(firstSystemText).toContain(weakPoint);
+    // A stored weak point is available on demand. It must not be
+    // selected for an entire session by its opening question.
+    expect(activeHost.ctx.memory.loadProfile()?.weak_points.map(w=>w.knowledge_point)).toContain(weakPoint);
+    expect(firstSystemText).not.toContain(weakPoint);
     expect(deps.prompt.insightHints(execution(id, insightTitle))).toContain(insightTitle);
     await saveRule(laterGlobalRule, 'global');
 

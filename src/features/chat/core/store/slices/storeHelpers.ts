@@ -72,6 +72,9 @@ export function createBlockInternal(
 
   set((s) => {
     const message = s.messageMap.get(messageId);
+    // Keep receiving the tail, but Stop owns the activity indicators until
+    // its callback settles. A refusal restores unfinished blocks.
+    const activeBlockIds = s.sessionStatus === 'aborting' ? s.activeBlockIds : addToSet(s.activeBlockIds, blockId);
     const blocksUpdate = updateMultipleBlocks((draft) => {
       draft.set(blockId, block);
     })(s);
@@ -101,8 +104,8 @@ export function createBlockInternal(
         blocks: blocksUpdate.blocks,
         messageMap: newMessageMap,
         messageOrder: newMessageOrder,
-        activeBlockIds: addToSet(s.activeBlockIds, blockId),
-        sessionStatus: 'streaming' as const,
+        activeBlockIds,
+        sessionStatus: s.sessionStatus === 'aborting' ? 'aborting' as const : 'streaming' as const,
         currentStreamingMessageId: messageId,
       };
     }
@@ -129,7 +132,11 @@ export function createBlockInternal(
 
     const messageUpdate = updateSingleMessage(messageId, (draft) => {
       insertBlockOrdered(draft.blockIds);
-      if (draft.variants) {
+      const attempt = s.continuation;
+      if (attempt?.messageId === messageId && attempt.variantId) {
+        const target = draft.variants?.find(v => v.id === attempt.variantId);
+        if (target) insertBlockOrdered(target.blockIds);
+      } else if (draft.variants) {
         const activeVariant = draft.activeVariantId
           ? draft.variants.find((v) => v.id === draft.activeVariantId)
           : undefined;
@@ -150,7 +157,7 @@ export function createBlockInternal(
     return {
       blocks: blocksUpdate.blocks,
       messageMap: messageUpdate.messageMap,
-      activeBlockIds: addToSet(s.activeBlockIds, blockId),
+      activeBlockIds,
     };
   });
 

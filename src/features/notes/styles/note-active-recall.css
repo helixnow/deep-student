@@ -10,6 +10,10 @@
   top: 0;
   z-index: var(--z-sticky, 1020);
   width: 100%;
+  flex: none;
+  max-height: 40dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
   border-bottom: 1px solid hsl(var(--border) / 65%);
   background-color: hsl(var(--background) / 96%);
   color: hsl(var(--foreground));
@@ -24,21 +28,25 @@
   padding: 0.375rem 0.625rem;
 }
 
+.note-active-recall-summary {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.25rem;
+}
+
 .note-active-recall-status {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
   min-width: 0;
-  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+  font-size: var(--font-size-ui, 0.8125rem);
   line-height: 1.4;
 }
 
-.note-active-recall-icon {
-  flex-shrink: 0;
-  color: hsl(var(--muted-foreground));
-}
-
 .note-active-recall-count {
+  min-width: 0;
   font-variant-numeric: tabular-nums;
   font-weight: 500;
   color: hsl(var(--foreground));
@@ -46,10 +54,15 @@
 
 .note-active-recall-empty {
   color: hsl(var(--muted-foreground));
-  font-size: 0.75rem;
+  font-size: var(--font-size-xs, 0.75rem);
+}
+
+.note-active-recall-status:has(.note-active-recall-empty) {
+  flex-wrap: wrap;
 }
 
 .note-active-recall-actions {
+  min-width: 0;
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
@@ -62,67 +75,82 @@
   color: hsl(var(--foreground));
 }
 
-/* Masked target: tactile matte paper-tape / blur occlusion */
+/* Hide the text immediately, including KaTeX descendants and styled marks.
+ * Keeping the inline boxes in flow avoids rewrapping the prompt on reveal. */
 .ds-recall-masked {
   position: relative;
   border-radius: 4px;
+  cursor: pointer;
+  box-decoration-break: clone;
+  scroll-margin-block: 1rem;
+  overflow-wrap: anywhere;
+}
+
+[data-ds-recall-active] .ds-recall-masked:not(.ds-recall-revealed) {
   background-color: color-mix(in hsl, hsl(var(--muted)) 84%, hsl(var(--foreground)) 16%);
   color: transparent;
+  -webkit-text-fill-color: transparent;
   text-shadow: none;
-  cursor: pointer;
   user-select: none;
-  box-decoration-break: clone;
   outline: 1px solid hsl(var(--border) / 80%);
-  transition:
-    background-color 140ms ease,
-    color 140ms ease,
-    outline-color 140ms ease;
+  transition: none;
 }
 
-.ds-recall-masked * {
-  color: transparent;
-  filter: blur(7px);
-  opacity: 0.08;
+.ds-recall-masked:not(.ds-recall-revealed) * {
+  visibility: hidden;
   pointer-events: none;
-  transition:
-    filter 140ms ease,
-    opacity 140ms ease;
 }
 
-.ds-recall-masked:hover {
-  background-color: color-mix(in hsl, hsl(var(--muted)) 76%, hsl(var(--foreground)) 24%);
+@media (hover: hover) {
+  [data-ds-recall-active] .ds-recall-masked:not(.ds-recall-revealed):hover {
+    background-color: color-mix(in hsl, hsl(var(--muted)) 76%, hsl(var(--foreground)) 24%);
+  }
 }
 
-.ds-recall-masked:focus-visible {
+.ds-recall-masked.ds-recall-revealed {
+  background-color: hsl(var(--primary) / 9%);
+  outline: 1px dashed hsl(var(--primary) / 42%);
+}
+
+[data-ds-recall-active] .ds-recall-masked[role="button"]:focus {
   outline: 2px solid hsl(var(--ring));
   outline-offset: 2px;
 }
 
-/* Revealed target: clear content with subtle dashed tape frame for quick re-cover */
-.ds-recall-masked.ds-recall-revealed {
-  background-color: hsl(var(--primary) / 9%);
-  color: inherit;
-  user-select: text;
-  outline: 1px dashed hsl(var(--primary) / 42%);
-}
-
-.ds-recall-masked.ds-recall-revealed * {
-  color: inherit;
-  filter: none;
-  opacity: 1;
-  pointer-events: auto;
-}
-
-@container note-active-recall (width < 520px) {
+@container note-active-recall (width < 600px) {
   .note-active-recall-actions {
     width: 100%;
-    justify-content: flex-start;
+    flex-wrap: nowrap;
+  }
+
+  .note-active-recall-actions button {
+    flex: 1 1 0;
+    min-width: 0;
+    height: auto;
+    min-height: var(--button-height);
+    padding: 0.3rem 0.125rem;
+    line-height: 1.15;
+    white-space: normal;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+  }
+
+  .note-active-recall-actions button:not(.note-active-recall-exit) svg {
+    display: none;
+  }
+
+  .note-active-recall-actions .note-active-recall-exit {
+    flex: none;
+    width: var(--touch-target-size);
+  }
+
+  .note-active-recall-exit span {
+    display: none;
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .ds-recall-masked,
-  .ds-recall-masked * {
-    transition: none;
+@media (pointer: coarse) {
+  .note-active-recall-actions button {
+    min-height: var(--touch-target-size);
   }
 }

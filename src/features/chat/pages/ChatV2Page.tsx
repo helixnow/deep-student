@@ -8,6 +8,8 @@
  */
 
 import { CHAT_PANEL_PDF_FOCUS_SCOPE } from './chatPdfFocus';
+import { MindmapEmbedHostContext } from '@/shared/mindmap/embedHost';
+import { MOBILE_MINDMAP_HOST_ID, mobileMindmapHost, useMobileMindmapTargetLifetime } from '../components/mobileMindmapHost';
 import React, { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import { useTranslation } from 'react-i18next';
 import { createPortal } from 'react-dom';
@@ -74,6 +76,7 @@ const UnifiedAppPanel = lazy(() => import('@/features/learning-hub/apps/UnifiedA
 // 🆕 对话控制面板（侧栏版）
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { useSessionLifecycle } from './useSessionLifecycle';
+import { replaceRemovedSession } from './replaceRemovedSession';
 import { useSessionListStore } from '../stores/sessionListStore';
 import { useSessionEdit } from './useSessionEdit';
 import { useChatPageLayout, openAppInLearningHubRef } from './useChatPageLayout';
@@ -85,12 +88,9 @@ import { StreamPreferencesProvider } from '../components/renderers/StreamPrefere
 import type { StreamingSmoothingPreset } from '../components/renderers/streamingSmoothing';
 import { NotesChromeSlotContext } from '@/features/notes/notesChromeSlot';
 import { KbScopePickerHost } from '../kbScope/KbScopePickerHost';
-import { getHiddenDraftSessionScope } from './draftSession';
-import {
-  LAST_ACTIVE_SESSION_KEY,
-  clearLastActiveSessionIdIfMatches,
-  persistLastActiveSessionId,
-} from './lastActiveSession';
+import { getHiddenDraftSessionScope, isLocalDraftPlaceholder } from './draftSession';
+import { LAST_ACTIVE_SESSION_KEY, clearLastActiveSessionIdIfMatches } from '@/shared/chat/sessionStorage';
+import { persistLastActiveSessionId } from './lastActiveSession';
 import { ParkedSessionViewManager } from '../utils/modelListCacheAndResume';
 import {
   ChatReadingResizeHandle,
@@ -545,7 +545,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   const {
     loadUngroupedCount, createSession, createAnalysisSession,
     loadSessions, loadMoreSessions, deleteSession,
-    getOrCreateHiddenDraftSession, promoteHiddenDraftSession, handleViewAgentSession,
+    getOrCreateHiddenDraftSession, beginSessionReplacement, promoteHiddenDraftSession, handleViewAgentSession,
   } = useSessionLifecycle({
     currentSessionId,
     currentSessionIdRef,
@@ -660,7 +660,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     handleSubmitGroup, confirmArchiveGroup, archiveGroupDirect, applySessionGroupUpdate,
     moveSessionToGroup, handleDragEnd, formatTime,
   } = useSessionEdit({
-    resetDeleteConfirmation, currentSessionId, setCurrentSessionId, setEditingSessionId, setEditingTitle,
+    resetDeleteConfirmation, currentSessionId, selectionEpochRef, setCurrentSessionId, setEditingSessionId, setEditingTitle,
     setRenamingSessionId, setRenameError, setSessions,
     setGroupEditorOpen, setEditingGroup, setGroupEditorAutoFocusField,
     setViewMode, setSessionSheetOpen, setPendingArchiveGroup,
@@ -668,7 +668,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     editingTitle, editingGroup, pendingArchiveGroup, sessionsRef,
     groupPickerAddRef, t,
     updateGroup, createGroup, archiveGroup, reorderGroups,
-    loadUngroupedCount, getOrCreateHiddenDraftSession, setTotalSessionCount, groupDragDisabled, visibleGroups: editableVisibleGroups,
+    loadUngroupedCount, getOrCreateHiddenDraftSession, beginSessionReplacement, setTotalSessionCount, groupDragDisabled, visibleGroups: editableVisibleGroups,
   });
 
   const groupEditorCloseConfirmKeyRef = useRef(0);
@@ -736,13 +736,24 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   useEffect(() => {
     const handler = (event: Event) => {
       invalidatePendingChatGroupAction();
-      const { action, groupId, group } = (event as CustomEvent).detail ?? {};
+      const { action, groupId, group, replacingSessionId, pendingRemovalIds } = (event as CustomEvent).detail ?? {};
       switch (action) {
         case 'create-group':
           openCreateGroup();
           break;
         case 'create-session':
           closeGroupEditorIfClean();
+          if (typeof replacingSessionId === 'string') {
+            void replaceRemovedSession({
+              isCurrent: () => currentSessionIdRef.current === replacingSessionId,
+              beginWaiting: beginSessionReplacement,
+              sessions: () => useSessionListStore.getState().sessions,
+              pendingRemoval: new Set([replacingSessionId, ...(Array.isArray(pendingRemovalIds) ? pendingRemovalIds : [])]),
+              getDraft: getOrCreateHiddenDraftSession,
+              select: setCurrentSessionId,
+            });
+            break;
+          }
           void createSession(typeof groupId === 'string' && groupId.trim() ? groupId : undefined);
           break;
         case 'rename-group':
@@ -758,7 +769,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     };
     window.addEventListener('modern-sidebar:group-action', handler);
     return () => window.removeEventListener('modern-sidebar:group-action', handler);
-  }, [closeGroupEditorIfClean, createSession, openCreateGroup, openRenameGroup, openEditGroup, setPendingArchiveGroup]);
+  }, [beginSessionReplacement, closeGroupEditorIfClean, createSession, getOrCreateHiddenDraftSession, openCreateGroup, openRenameGroup, openEditGroup, setCurrentSessionId, setPendingArchiveGroup]);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -828,6 +839,10 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     return () => observer.disconnect();
   }, [departingPreview, mobileResourcePanelOpen, isSmallScreen]);
   const mobilePreview = openApp ?? (mobileResourcePanelOpen ? null : departingPreview);
+  useMobileMindmapTargetLifetime(
+    currentSessionId,
+    isSmallScreen && mobileResourcePanelOpen && openApp?.type === 'mindmap' ? openApp.id : undefined,
+  );
   const prevMobileResourcePanelOpenRef = useRef(mobileResourcePanelOpen);
   const prevOpenAppRef = useRef<OpenApp | null>(openApp);
   useEffect(() => {
@@ -1084,6 +1099,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   // ===== 页面事件 hook =====
   useChatPageEvents({
     notesContext: null, t, loadSessions, isInitialLoading, currentSessionId,
+    selectionEpochRef,
     createSession, createAnalysisSession,
     setSessions, setCurrentSessionId,
     canvasSidebarOpen, toggleCanvasSidebar, setPendingOpenResource,
@@ -1404,6 +1420,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
                 resourceId={panelOpenApp.id}
                 dstuPath={panelOpenApp.filePath || `/${panelOpenApp.id}`}
                 focusScopeId={CHAT_PANEL_PDF_FOCUS_SCOPE}
+                hostWindowId={isSmallScreen && panelOpenApp.type === 'mindmap' ? MOBILE_MINDMAP_HOST_ID : undefined}
                 pdfToolbarVariant={readingLayoutActive ? 'reader' : 'preview'}
                 onClose={managed ? undefined : handleClose}
                 onTitleChange={handleTitleChange}
@@ -1429,6 +1446,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   }, [pendingOpenResource, canvasSidebarOpen, mobileResourcePanelOpen, isSmallScreen, handleOpenApp]);
 
   // ===== 无会话空状态 / 首屏加载态（统一在主内容槽内联渲染，不用模态） =====
+  const localPlaceholder = isLocalDraftPlaceholder(currentSessionId);
   const renderNoSessionState = () => {
     if (isInitialLoading) {
       // 首次加载：延迟淡入的安静指示（chat-loading-shell-defer 自带 150ms 延迟，避免闪烁）
@@ -1451,16 +1469,16 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
       >
         <div className="flex min-h-full items-center justify-center">
           <ThreadEmptyStateShell
-            title={t('page.welcome')}
+            title={t(localPlaceholder ? 'page.emptyPage.unavailable' : 'page.welcome')}
             brandIcon={<DeepStudentMark className="h-9 w-9 text-muted-foreground/80" />}
             brandIconClassName="border-0 bg-transparent shadow-none"
-            description={t('page.emptyPage.subtitle')}
-            hint={isSmallScreen ? undefined : t('page.emptyPage.hint')}
+            description={t(localPlaceholder ? 'page.emptyPage.retryDescription' : 'page.emptyPage.subtitle')}
+            hint={isSmallScreen || localPlaceholder ? undefined : t('page.emptyPage.hint')}
             actions={
               <>
-                <DsButton variant="primary" size="sm" onClick={() => void createSession()}>
-                  <Plus size={14} />
-                  {t('page.newChat')}
+                <DsButton variant="primary" size="sm" disabled={isLoading} aria-busy={isLoading} onClick={() => void createSession()}>
+                  {isLoading ? <CircleNotch size={14} className="animate-spin" aria-hidden /> : !localPlaceholder && <Plus size={14} />}
+                  {t(localPlaceholder ? 'error.retry' : 'page.newChat')}
                 </DsButton>
                 {isSmallScreen && <MobileNoteActions />}
                 {!isSmallScreen && sessions.length > 0 && (
@@ -1551,7 +1569,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
             setMobileResourcePanelOpen(true);
           } : undefined}
         />
-      ) : currentSessionId ? (
+      ) : currentSessionId && !localPlaceholder ? (
         <ChatContainer
           sessionId={currentSessionId}
           sessionPending={isLoading}
@@ -1791,7 +1809,9 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
               />
             ) : (
               <div className="min-h-0 flex-1">
-                {renderMainContent()}
+                <MindmapEmbedHostContext.Provider value={mobileMindmapHost}>
+                  {renderMainContent()}
+                </MindmapEmbedHostContext.Provider>
               </div>
             )}
           </div>

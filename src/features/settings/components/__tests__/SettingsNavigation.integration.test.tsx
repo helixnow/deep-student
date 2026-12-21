@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { revealMock } = vi.hoisted(() => ({ revealMock: vi.fn(() => () => {}) }));
@@ -12,6 +12,8 @@ vi.mock('@/components/custom-scroll-area', () => ({
   CustomScrollArea: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
+import { WorkbenchSidebarLayout } from '@/features/workbench/apps/system/SystemWindowShared';
+import { useSettingsShellStore } from '@/stores/settingsShellStore';
 import { SettingsCategoryHeader } from '../SettingsCategoryHeader';
 import { SettingsMobileNavigation } from '../SettingsMobileNavigation';
 import { SettingsSidebar } from '../SettingsSidebar';
@@ -243,5 +245,129 @@ describe('Settings navigation integration', () => {
     expect(onOpenTab).toHaveBeenCalledExactlyOnceWith('about');
     expect(screen.getByLabelText('opened setting')).toHaveTextContent('about');
     expect(revealMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('设置目录的两种键盘入口', () => {
+  it.each([false, true])('组字草稿与结果不一致时不提交旧项，移动布局 = %s', (mobile) => {
+    const opened = vi.fn();
+    render(mobile ? <MobileHarness onOpenTab={opened} /> : <DesktopHarness onTabChange={opened} />);
+    const input = screen.getByRole(mobile ? 'searchbox' : 'combobox');
+    fireEvent.change(input, { target: { value: 'ocr' } });
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: 'zhu ti' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(opened).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(input, { target: { value: '主题' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(opened).toHaveBeenCalledExactlyOnceWith('appearance');
+  });
+
+  it.each([false, true])('WebDAV 直达同步分区，移动布局 = %s', (mobile) => {
+    const opened = vi.fn();
+    useSettingsShellStore.setState({ dataGovernanceTabTarget: null });
+    render(mobile ? <MobileHarness onOpenTab={opened} /> : <DesktopHarness onTabChange={opened} />);
+    const input = screen.getByRole(mobile ? 'searchbox' : 'combobox');
+    fireEvent.change(input, { target: { value: 'WebDAV' } });
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    expect(opened).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(opened).toHaveBeenCalledExactlyOnceWith('data-governance');
+    expect(useSettingsShellStore.getState().dataGovernanceTabTarget?.tab).toBe('sync');
+  });
+
+  it('移动搜索支持空白提示、无结果恢复与键盘上下返回搜索框', () => {
+    const opened = vi.fn();
+    render(<MobileHarness onOpenTab={opened} />);
+    const input = screen.getByRole('searchbox');
+    fireEvent.change(input, { target: { value: ' 　' } });
+    expect(screen.getByRole('status', { name: '' })).toHaveTextContent('输入关键词以搜索设置');
+    fireEvent.change(input, { target: { value: 'missing-search-key' } });
+    fireEvent.click(screen.getByRole('button', { name: '清空搜索' }));
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: 'ＯＣＲ 识别' } });
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    const result = screen.getByRole('button', { name: /OCR 识别设置/ });
+    expect(result).toHaveFocus();
+    fireEvent.keyDown(result, { key: 'ArrowUp' });
+    expect(input).toHaveFocus();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(input).toHaveValue('');
+    expect(opened).not.toHaveBeenCalled();
+  });
+});
+
+function GuardedSidebar() {
+  const nav = useSettingsNavigation();
+  const [query, setQuery] = useState('');
+  const activeTab = useSettingsShellStore((state) => state.activeTab);
+  const request = useSettingsShellStore((state) => state.requestTabChange);
+  return <SettingsSidebar {...nav} activeTab={activeTab} setActiveTab={request}
+    isSmallScreen={false} globalLeftPanelCollapsed={false} sidebarSearchQuery={query}
+    setSidebarSearchQuery={setQuery} sidebarSearchFocused={false}
+    setSidebarSearchFocused={() => {}} setSidebarOpen={() => {}} />;
+}
+
+it('搜索遇到未保存设置，取消保留查询，确认后才落到所选子页并清空', () => {
+  useSettingsShellStore.setState({ activeTab: 'workbench', dataGovernanceTabTarget: null });
+  const store = useSettingsShellStore.getState();
+  const unregister = store.registerDirtyChecker('workbench-browser-cdp-url', () => true);
+  try {
+    render(<GuardedSidebar />);
+    const input = screen.getByRole('combobox');
+    fireEvent.change(input, { target: { value: 'WebDAV' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(useSettingsShellStore.getState().pendingTabChange).toBe('data-governance');
+    act(() => store.cancelPendingTabChange());
+    expect(input).toHaveValue('WebDAV');
+    expect(useSettingsShellStore.getState().dataGovernanceTabTarget).toBeNull();
+    fireEvent.change(input, { target: { value: '备份' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    act(() => { store.confirmPendingTabChange(); });
+    expect(useSettingsShellStore.getState().dataGovernanceTabTarget?.tab).toBe('backup');
+    expect(input).toHaveValue('');
+  } finally {
+    unregister();
+    useSettingsShellStore.setState(useSettingsShellStore.getInitialState(), true);
+  }
+});
+
+describe('工作台窄窗的实际抽屉与设置目录', () => {
+  function openDrawer() {
+    const opened = vi.fn();
+    const view = render(
+      <WorkbenchSidebarLayout sizeClass="compact" navLabel="设置目录" sidebar={<DesktopHarness onTabChange={opened} />}>
+        <div>Settings</div>
+      </WorkbenchSidebarLayout>,
+    );
+    const handle = view.container.querySelector('[data-wb-sys-drawer-handle]') as HTMLButtonElement;
+    fireEvent.click(handle);
+    const input = screen.getByRole('combobox');
+    input.focus();
+    return { input, opened, handle };
+  }
+
+  it('Escape 先清空文本，第二次才关闭抽屉', () => {
+    const { input, handle } = openDrawer();
+    fireEvent.change(input, { target: { value: 'theme' } });
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(input).toHaveValue('');
+    expect(handle).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(handle).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('清空无结果保持打开，Enter 选中后才收起，且只激活一次', async () => {
+    const { input, handle, opened } = openDrawer();
+    fireEvent.change(input, { target: { value: 'missing-entry' } });
+    fireEvent.click(screen.getByRole('button', { name: '清空搜索' }));
+    // 抽屉通过下个任务收起，需等候真实关闭回调。
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 0)); });
+    expect(handle).toHaveAttribute('aria-expanded', 'true');
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: 'ocr' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(opened).toHaveBeenCalledExactlyOnceWith('document-processing');
+    await waitFor(() => expect(handle).toHaveAttribute('aria-expanded', 'false'));
   });
 });

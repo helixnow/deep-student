@@ -262,6 +262,20 @@ describe('chat_v2/pipeline/context_compiler/images.rs::tests', () => {
     expect(images[0]!.mimeType).toBe('image/jpeg');
   });
 
+  it('retains legacy image formats for observation, direct replay and missing canonical blobs', () => {
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC';
+    const webp = 'UklGRiQAAABXRUJQVlA4';
+    const legacy = (): LegacyChatMessage => ({ role: 'user', content: 'notes', image_base64: [png, webp] });
+    const direct = legacy();
+    const images = collectRuntimeImages([direct], 0, []);
+    expect(images.map(image => image.mimeType)).toEqual(['image/png', 'image/webp']);
+    retainSelectedImagesForMultimodal([direct], selectImagesWithBudget(images, 2, 2));
+    expect(imageParts(direct)).toEqual([{ mediaType: 'image/png', base64: png }, { mediaType: 'image/webp', base64: webp }]);
+    const restored = legacy();
+    overrideMessageImagesWithCanonical(restored, [null, { mimeType: 'image/gif', base64: 'original' }]);
+    expect(imageParts(restored)).toEqual([{ mediaType: 'image/png', base64: png }, { mediaType: 'image/gif', base64: 'original' }]);
+  });
+
   // 2026-09 PDF-bytes-as-image regression.
   it('sniff_image_mime_rejects_pdf_bytes', () => {
     expect(sniffImageMime(new TextEncoder().encode('%PDF-1.4\n...'))).toBeNull();

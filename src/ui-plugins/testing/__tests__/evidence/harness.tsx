@@ -1,6 +1,6 @@
 /**
- * Pre-migration evidence for the wave-2 registry moves (FE-B5 editor, FE-B7 debug panels, FE-B8 dashboard,
- * FE-B9 menus). Each golden is captured once on the commit before the move and must stay equal afterwards.
+ * The original migration goldens stay in place. Tests for approved UI changes explicitly name a versioned
+ * path (e.g. v2/dashboard.actions.json). A missing version never falls back to a different golden.
  *
  * - `expectGolden` compares with `src/ui-plugins/testing/__golden__/evidence/<name>`; with
  *   `W16_CAPTURE_GOLDEN=1` a missing golden is written once (`wx`, existing files are never rewritten).
@@ -63,7 +63,7 @@ export function expectGolden(name: string, actual: unknown): void {
     fs.writeFileSync(file, text, { flag: 'wx' });
     return;
   }
-  expect(fs.existsSync(file), `missing golden ${path.relative(process.cwd(), file)} (capture on the pre-migration commit with W16_CAPTURE_GOLDEN=1)`).toBe(true);
+  expect(fs.existsSync(file), `missing golden ${path.relative(process.cwd(), file)} (see tests/visual/REGRESSION.md)`).toBe(true);
   const expected = fs.readFileSync(file, 'utf8');
   let message: string | undefined;
   if (expected !== text) {

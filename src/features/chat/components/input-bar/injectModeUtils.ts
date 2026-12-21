@@ -33,6 +33,7 @@ export function getAttachmentMediaType(
   mimeType: string | null | undefined,
   fileName: string | null | undefined
 ): AttachmentMediaType | null {
+  if (mimeType === 'inode/directory') return null;
   const ext = getFileExtension(fileName);
 
   if (mimeType === 'application/pdf' || ext === 'pdf') {
@@ -192,9 +193,13 @@ export function areAttachmentInjectModesReady(
   return getMissingInjectModesForAttachment(attachment, status).length === 0;
 }
 
+export function isCompletedProcessingStage(stage?: string): boolean {
+  return stage === 'completed' || stage === 'completed_with_issues';
+}
+
 export function isTerminalProcessingStage(stage?: string): boolean {
-  return stage === 'completed'
-    || stage === 'completed_with_issues'
+  return isCompletedProcessingStage(stage)
+    || stage === 'cancelled'
     || stage === 'error'
     || stage === 'failed';
 }

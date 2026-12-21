@@ -1,25 +1,25 @@
 diff --git a/node_modules/@milkdown/components/lib/image-block/index.js b/node_modules/@milkdown/components/lib/image-block/index.js
 --- a/node_modules/@milkdown/components/lib/image-block/index.js
 +++ b/node_modules/@milkdown/components/lib/image-block/index.js
-@@ -569,7 +569,8 @@
+@@ -659,7 +659,8 @@
    imageBlockSchema.node,
    (ctx) => {
      return (initialNode, view, getPos) => {
 -      const src = ref(initialNode.attrs.src);
-+      // bindAttrs resolves the source before mount or after the async URL proxy.
++      // Only bindSrc may expose a resolved URL to the mounted image.
 +      const src = ref("");
+       const alt = ref(initialNode.attrs.alt);
        const caption = ref(initialNode.attrs.caption);
        const ratio = ref(initialNode.attrs.ratio);
-       const selected = ref(false);
 diff --git a/node_modules/@milkdown/components/lib/image-inline/index.js b/node_modules/@milkdown/components/lib/image-inline/index.js
 --- a/node_modules/@milkdown/components/lib/image-inline/index.js
 +++ b/node_modules/@milkdown/components/lib/image-inline/index.js
-@@ -287,7 +287,8 @@
+@@ -315,7 +315,8 @@
    imageSchema.node,
    (ctx) => {
      return (initialNode, view, getPos) => {
 -      const src = ref(initialNode.attrs.src);
-+      // bindAttrs resolves the source before mount or after the async URL proxy.
++      // Only bindSrc may expose a resolved URL to the mounted image.
 +      const src = ref("");
        const alt = ref(initialNode.attrs.alt);
        const title = ref(initialNode.attrs.title);
@@ -27,25 +27,11 @@ diff --git a/node_modules/@milkdown/components/lib/image-inline/index.js b/node_
 diff --git a/node_modules/@milkdown/components/lib/table-block/index.js b/node_modules/@milkdown/components/lib/table-block/index.js
 --- a/node_modules/@milkdown/components/lib/table-block/index.js
 +++ b/node_modules/@milkdown/components/lib/table-block/index.js
-@@ -1074,14 +1074,15 @@
-   const { from } = node;
+@@ -1448,6 +1448,7 @@
    const selection = NodeSelection.create(state.doc, from + 1);
    if (state.selection.eq(selection)) return false;
-+  const selectCell = () => {
-+    // A tap can be followed by text input or a new selection before the next frame.
-+    if (view.isDestroyed || view.state.doc !== state.doc || !view.state.selection.eq(state.selection)) return;
-+    dispatch(view.state.tr.setSelection(selection).scrollIntoView());
-+  };
-   if (state.selection instanceof CellSelection) {
--    setTimeout(() => {
--      dispatch(state.tr.setSelection(selection).scrollIntoView());
--    }, 20);
-+    setTimeout(selectCell, 20);
-   } else {
--    requestAnimationFrame(() => {
--      dispatch(state.tr.setSelection(selection).scrollIntoView());
--    });
-+    requestAnimationFrame(selectCell);
-   }
-   return true;
- };
+   const select = () => {
++    if (view.isDestroyed) return;
+     const current = view.state;
+     if (current.doc !== state.doc) return;
+     const { selection: currentSelection } = current;

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, statSync } from 'node:fs';
 import { rename, rm, rmdir } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
@@ -13,11 +13,11 @@ import type {
 import type {
   BackupJobContext, BackupJobResultPayload, BackupJobParams, PersistedJob,
 } from '../api.ts';
-import { parseJobParams, type Jobs } from './jobs.ts';
+import { isZipExportCheckpoint, parseJobParams, type Jobs } from './jobs.ts';
 import type { Governance } from './governance.ts';
 import type { BackupCommands } from './backup-commands.ts';
 import { backupInfo, createBackup, deleteBackup, type BackupContext } from './backup-manager.ts';
-import { classifyRecoveryKind, loadManifest, normalizeBackupIdForDir, type BackupManifest } from './manifest.ts';
+import { classifyRecoveryKind, loadManifest, normalizeBackupIdForDir, sha256FileFullAsync, type BackupManifest } from './manifest.ts';
 import {
   assertPrivateBackupRoot, backupDir, isAutomaticBackupId, sanitizePathForUser, userHomeDir, validateBackupId, validateUserPath,
 } from './paths.ts';
@@ -31,7 +31,13 @@ import type { Operations } from './operations.ts';
 import { formatBackupProgressMessage, resolveBackupLocale } from './progress-messages.ts';
 import { requestsAllAssetTypes } from './asset-catalog.ts';
 import { DATABASE_IDS, type CoordinatedId } from './migrations.ts';
-import { removeTempFile } from './zip/shared.ts';
+import { removeTempFile, walkActualFiles } from './zip/shared.ts';
+
+// A failed import can be retried days later, after a download has reused the file name.
+function zipRevision(path: string): string {
+  const file = statSync(path, { bigint: true });
+  return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
+}
 
 /** A checkpoint can outlive its process. Only a marked, app-allocated source
  * in the exact private directory is disposable, even if the job was edited. */
@@ -134,6 +140,7 @@ export class ZipCommands {
   readonly operations: Operations;
   readonly governance: Governance;
   readonly backupCommands: BackupCommands;
+  private readonly importing = new Map<string, string>();
 
   constructor(options: ZipCommandsOptions) {
     this.ctx = options.ctx;
@@ -144,6 +151,15 @@ export class ZipCommands {
   }
 
   private context(): BackupContext { return this.backupCommands.context(); }
+
+  private checkImportSource(path: string, jobId?: string): string {
+    const revision = zipRevision(path);
+    const current = this.importing.get(revision);
+    if (current && current !== jobId) {
+      throw new Error(formatBackupProgressMessage(resolveBackupLocale(this.ctx), 'zip.import.in_progress'));
+    }
+    return revision;
+  }
 
   async listResumableJobs(): Promise<ResumableJobResponse[]> {
     const jobs = this.jobs.listResumableJobs();
@@ -270,8 +286,6 @@ export class ZipCommands {
         assertPrivateBackupRoot(this.ctx.app.dataDir);
         temporaryPath = join(mkdtempSync(join(root, '.cloud-upload-')), 'upload.zip');
       }
-      const zipPath = temporaryPath ?? options.outputPath ?? join(root, `${backupId}.zip`);
-      mkdirSync(dirname(zipPath), { recursive: true });
       const sourceManifest = loadManifest(join(source, 'manifest.json'));
       let restorable = false;
       try { restorable = encrypted && classifyRecoveryKind(sourceManifest).restorable; }
@@ -279,13 +293,14 @@ export class ZipCommands {
 
       const result = await exportBackupToZip(this.ctx, source, {
         compressionLevel: options.compressionLevel,
-        outputPath: zipPath,
+        outputPath: temporaryPath ?? options.outputPath,
         includeChecksums: options.includeChecksums,
         encryptionPassword: password,
         sealFullArchive: encrypted,
         beforePublish: () => { if (!this.jobs.beginCommit(job.job_id)) throw new Error('任务已被取消'); },
         excludeTrash: !encrypted && options.excludeTrash !== false,
       }, progress => {
+        if (progress.phase === 'completed') return;
         const phase = progress.phase === 'scan' ? 'scan'
           : progress.phase === 'seal' || progress.phase === 'compress' ? 'compress' : 'verify';
         job.markRunning(phase, progress.progress, progress.message, progress.processedFiles, progress.totalFiles);
@@ -307,6 +322,7 @@ export class ZipCommands {
       }), durationMs));
 
       if (temporaryPath) {
+        const zipPath = result.zipPath;
         offerCloudTransfer(this.ctx.app.dataDir, zipPath, 'upload',
           () => removeTransferCopy(this.ctx, zipPath, 'upload'), options.cloudGeneration);
         temporaryPath = undefined;
@@ -337,7 +353,7 @@ export class ZipCommands {
       });
     } catch (error) {
       if (job.isCancelled()) { cancelJob(formatBackupProgressMessage(locale, 'zip.export.cancelled')); return; }
-      const message = `ZIP 导出失败: ${ioMessage(error)}`;
+      const message = locale === 'en-US' ? `ZIP export failed: ${ioMessage(error)}` : `ZIP 导出失败: ${ioMessage(error)}`;
       recordAuditFailure(message);
       job.fail(message);
     } finally {
@@ -357,13 +373,14 @@ export class ZipCommands {
     if (!existsSync(args.zipPath)) {
       throw new Error(`ZIP 文件不存在: ${sanitizePathForUser(args.zipPath, userHomeDir(this.ctx))}。请确认文件路径正确，或重新选择文件`);
     }
+    const revision = this.checkImportSource(args.zipPath);
     const job = this.jobs.createJob('import');
     this.governance.trySaveAuditLog(withAuditDetails(newAuditLog({
       type: 'Backup', backup_type: 'Full', file_count: 0, total_size: 0,
     }, `zip_import/${requestedBackupId ?? 'auto'}`), {
       job_id: job.job_id, zip_path: args.zipPath, backup_id: requestedBackupId, subtype: 'zip_import',
     }));
-    void this.executeImport(job, args.zipPath, requestedBackupId, args.password ?? null,
+    void this.executeImport(job, args.zipPath, revision, requestedBackupId, args.password ?? null,
       args.useStoredCloudEncryptionPassword ?? null, false)
       .catch(error => job.fail(`ZIP 导入失败: ${ioMessage(error)}`));
     const locale = resolveBackupLocale(this.ctx);
@@ -376,6 +393,7 @@ export class ZipCommands {
   private async executeImport(
     job: BackupJobContext,
     zipPath: string,
+    revision: string,
     backupId: string | null,
     explicitPassword: string | null,
     useStored: boolean | null,
@@ -385,9 +403,11 @@ export class ZipCommands {
     const root = this.ctx.app.dataDir;
     const release = managedCheckpoint ? () => removeTransferCopy(this.ctx, zipPath, 'import')
       : claimCloudTransfer(root, zipPath, 'import')?.release;
+    this.importing.set(revision, job.job_id);
     try {
-      await this.importFromPath(job, zipPath, backupId, explicitPassword, useStored, resumable, release !== undefined);
+      await this.importFromPath(job, zipPath, revision, backupId, explicitPassword, useStored, resumable, release !== undefined);
     } finally {
+      this.importing.delete(revision);
       if (release) {
         const status = this.jobs.getJob(job.job_id)?.status;
         if (status === 'completed' || status === 'cancelled' || !job.getCheckpoint()) await release();
@@ -399,6 +419,7 @@ export class ZipCommands {
   private async importFromPath(
     job: BackupJobContext,
     zipPath: string,
+    revision: string,
     backupId: string | null,
     explicitPassword: string | null,
     useStored: boolean | null,
@@ -414,13 +435,14 @@ export class ZipCommands {
         job_id: job.job_id, zip_path: zipPath, backup_id: targetId, subtype: 'zip_import',
       }), message, Math.trunc(performance.now() - start)));
     };
-    const failEarly = (targetId: string, message: string): void => {
-      recordAuditFailure(targetId, message);
-      job.fail(message);
-    };
     const cancelEarly = (targetId: string, message: string): void => {
       recordAuditFailure(targetId, message);
       job.cancelled(message);
+    };
+    const failEarly = (targetId: string, message: string): void => {
+      if (job.isCancelled()) return cancelEarly(targetId, formatBackupProgressMessage(locale, 'zip.import.cancelled'));
+      recordAuditFailure(targetId, message);
+      job.fail(message);
     };
     const initialAuditId = backupId ?? 'auto';
     let sealed: boolean;
@@ -451,6 +473,7 @@ export class ZipCommands {
     let targetDir = join(root, targetId);
     let stagingDir: string | null = null;
     try {
+      if (revision !== zipRevision(zipPath)) throw new Error(formatBackupProgressMessage(locale, 'zip.import.source_changed'));
       try { targetId = validateBackupId(targetId); }
       catch (error) { failEarly(targetId, `backup_id 非法: ${ioMessage(error)}`); return; }
       if (isAutomaticBackupId(targetId)) {
@@ -464,7 +487,7 @@ export class ZipCommands {
         : 0;
       // A failed job can be retried after another import has claimed the same backup ID.
       // Never resume into a published backup, even if an old checkpoint names it directly.
-      if (existsSync(targetDir)) {
+      if (lstatSync(targetDir, { throwIfNoEntry: false })) {
         failEarly(targetId, `备份已存在: ${targetId}`);
         return;
       }
@@ -475,38 +498,55 @@ export class ZipCommands {
       if (!lstatSync(importRoot).isDirectory()) throw new Error('ZIP 暂存根必须是普通目录');
       const stage = join(importRoot, validateBackupId(job.job_id));
       const existing = lstatSync(stage, { throwIfNoEntry: false });
-      const isResuming = resumable && checkpoint?.partial_output === stage && existing?.isDirectory() === true;
+      let isResuming = resumable && checkpoint?.partial_output === stage && existing?.isDirectory() === true;
       if (existing && !isResuming) throw new Error('ZIP 暂存目标已存在，拒绝覆盖');
-      if (!existing) mkdirSync(stage, { mode: 0o700 });
+      if (isResuming && (await walkActualFiles(stage)).some(path => /^\..+\.[\da-f-]{36}\.tmp$/i.test(basename(path)))) {
+        // An interrupted atomic entry write is neither a verified file nor part
+        // of the archive. Preserve the old private directory and extract afresh.
+        await rename(stage, join(importRoot, `.${job.job_id}.${randomUUID()}.interrupted`));
+        isResuming = false;
+      }
+      if (!isResuming) mkdirSync(stage, { mode: 0o700 });
       stagingDir = stage;
 
       const sourceParams: BackupJobParams = {
-        zip_path: zipPath, include_assets: false, include_checksums: false,
+        zip_path: zipPath, zip_revision: revision, include_assets: false, include_checksums: false,
         ...(managed ? { cloud_transfer: true } : {}),
       };
       job.setParams({ ...sourceParams, backup_id: targetId });
       if (checkpoint === null) job.initCheckpoint(0);
       job.setPartialOutput(stagingDir);
-      job.updateZipCheckpoint(processedCount, checkpoint?.total_items ?? 0);
       job.markRunning('scan', 0, formatBackupProgressMessage(
         locale,
         isResuming ? 'zip.import.resuming_validating' : 'zip.import.validating',
       ), 0, 0);
+      job.updateZipCheckpoint(isResuming ? processedCount : 0, isResuming ? checkpoint?.total_items ?? 0 : 0);
       job.checkContinue();
 
       let legacyPartialEncryption = false;
       let legacyAnkiMediaMissing = false;
+      let lastCheckpoint = 0;
       const fileCount = await importBackupFromZip(this.ctx, zipPath, stagingDir, {
         password,
         skipExisting: isResuming,
         onLegacyPartialEncryption: () => { legacyPartialEncryption = true; },
         onLegacyAnkiMediaMissing: () => { legacyAnkiMediaMissing = true; },
-        onProgress: progress => job.markRunning(
-          progress.phase, progress.progress, progress.message, progress.processedFiles, progress.totalFiles,
-        ),
+        onProgress: progress => {
+          // Extraction completes in private staging. Only the published, checked copy is a result.
+          if (progress.phase === 'completed') return;
+          job.markRunning(progress.phase, progress.progress, progress.message, progress.processedFiles, progress.totalFiles);
+          // Bound the number of job-record writes independently of the ZIP entry count.
+          if (progress.progress >= lastCheckpoint + 5) {
+            lastCheckpoint = progress.progress;
+            // The extraction index includes directory entries, the verified file count does not.
+            job.updateZipCheckpoint(progress.phase === 'verify' ? progress.totalFiles : progress.processedFiles, progress.totalFiles);
+          }
+        },
         isCancelled: () => job.isCancelled(),
       });
+      if (revision !== zipRevision(zipPath)) throw new Error(formatBackupProgressMessage(locale, 'zip.import.source_changed'));
       if (!this.jobs.beginCommit(job.job_id)) throw new Error('任务已被取消');
+      if (lstatSync(targetDir, { throwIfNoEntry: false })) throw new Error(`备份已存在: ${targetId}`);
       await rename(stagingDir, targetDir);
       stagingDir = null;
       const durationMs = Math.trunc(performance.now() - start);
@@ -566,7 +606,7 @@ export class ZipCommands {
         resumable ? `[data_governance] ZIP 导入失败: ${message}` : `[data_governance] ZIP 导入任务失败: ${message}`,
       );
       recordAuditFailure(targetId, message);
-      job.fail(`ZIP 导入失败: ${message}`);
+      job.fail(locale === 'en-US' ? `ZIP import failed: ${message}` : `ZIP 导入失败: ${message}`);
     } finally {
       guard.release();
     }
@@ -617,6 +657,20 @@ export class ZipCommands {
   ): Promise<void> {
     const start = performance.now();
     const locale = resolveBackupLocale(this.ctx);
+    const root = backupDir(this.ctx.app.dataDir);
+    let manifest: BackupManifest | null = null;
+    // The local manifest is published before ZIP compression. Report only an
+    // actual, intact local copy, independently of the requested retention flag.
+    const retainedSnapshot = () => {
+      if (!manifest) return undefined;
+      try {
+        const saved = loadManifest(join(root, manifest.backup_id, 'manifest.json'));
+        if (saved.backup_id !== manifest.backup_id) return undefined;
+        const info = backupInfo(saved, root);
+        if (info.recovery_kind === 'damaged') return undefined;
+        return { add_to_backup_list: true, backup_id: info.path, local_restorable: info.restorable };
+      } catch { return undefined; }
+    };
     const recordAuditFailure = (message: string): void => {
       this.governance.trySaveAuditLog(failAuditLog(withAuditDetails(newAuditLog({
         type: 'Backup', backup_type: 'Full', file_count: 0, total_size: 0,
@@ -626,11 +680,11 @@ export class ZipCommands {
     };
     const failJob = (message: string): void => {
       recordAuditFailure(message);
-      job.fail(message);
+      job.fail(message, retainedSnapshot());
     };
     const cancelJob = (message: string): void => {
       recordAuditFailure(message);
-      job.cancelled(message);
+      job.cancelled(message, retainedSnapshot());
     };
     job.markRunning('queued', 0, formatBackupProgressMessage(locale, 'backup.waiting_for_operation'), 0, 0);
     let acquired: Awaited<ReturnType<Operations['acquireForJob']>>;
@@ -639,6 +693,10 @@ export class ZipCommands {
     if (acquired === 'cancelled') { cancelJob(formatBackupProgressMessage(locale, 'backup.cancelled_in_queue')); return; }
     const guard = acquired;
     try {
+      if (lstatSync(args.outputPath, { throwIfNoEntry: false })) {
+        failJob(formatBackupProgressMessage(locale, 'zip.export.already_exists'));
+        return;
+      }
       const includeAssets = args.includeAssets ?? !args.useTiered;
       job.setParams({
         backup_type: args.useTiered ? 'tiered' : includeAssets ? 'full' : 'database_only',
@@ -648,7 +706,6 @@ export class ZipCommands {
         compression_level: args.compressionLevel,
         include_checksums: true,
       });
-      const root = backupDir(this.ctx.app.dataDir);
       if (!existsSync(root)) mkdirSync(root, { recursive: true });
       job.markRunning('scan', 2, formatBackupProgressMessage(locale, 'backup.preparing'), 0, 1);
       if (job.isCancelled()) { cancelJob(formatBackupProgressMessage(locale, 'zip.backup_and_export.cancelled')); return; }
@@ -675,7 +732,6 @@ export class ZipCommands {
       let barrier;
       try { barrier = await this.operations.enterSnapshotBarrier(); }
       catch (error) { failJob(`无法建立一致备份快照: ${ioMessage(error)}`); return; }
-      let manifest: BackupManifest | null = null;
       let backupFailure: unknown = null;
       try {
         const fullSelection = includeAssets && requestsAllAssetTypes(args.assetTypes);
@@ -689,8 +745,10 @@ export class ZipCommands {
           ...(fullSelection
             ? { assetOptions: { max_file_size: Number.MAX_SAFE_INTEGER, max_total_size: Number.MAX_SAFE_INTEGER } }
             : {}),
-          onProgress: (phase, message, processed, total) =>
-            job.markRunning(phase === 'verify' ? 'verify' : 'checkpoint', phase === 'verify' ? 80 : 30, message, processed, total),
+          onProgress: (phase, message, processed, total) => {
+            if (phase === 'verify' && processed === total) return;
+            job.markRunning(phase === 'verify' ? 'verify' : 'checkpoint', phase === 'verify' ? 55 : 30, message, processed, total);
+          },
           checkContinue: () => job.checkContinue(),
         });
       } catch (error) { backupFailure = error; }
@@ -703,7 +761,6 @@ export class ZipCommands {
 
       job.markRunning('compress', 62, formatBackupProgressMessage(locale, 'zip.export.compressing_archive'), 0, 1);
       const zipPath = args.outputPath;
-      mkdirSync(dirname(zipPath), { recursive: true });
       const result = await exportBackupToZip(this.ctx, join(root, manifest.backup_id), {
         compressionLevel: args.compressionLevel,
         outputPath: zipPath,
@@ -713,6 +770,7 @@ export class ZipCommands {
         beforePublish: () => { if (!this.jobs.beginCommit(job.job_id)) throw new Error('任务已被取消'); },
         excludeTrash: args.encryptionPassword === null && args.excludeTrash !== false,
       }, progress => {
+        if (progress.phase === 'completed') return;
         job.markRunning('compress', 62 + (progress.progress / 100) * 33,
           progress.message, progress.processedFiles, progress.totalFiles);
       }, () => job.isCancelled());
@@ -725,9 +783,20 @@ export class ZipCommands {
       const recoveryKind = restorable ? 'disaster_recovery' : 'partial_archive';
       job.markRunning('cleanup', 98, formatBackupProgressMessage(locale, 'zip.export.finalizing'), 1, 1);
 
+      let savedLocally = args.addToBackupList;
       if (!args.addToBackupList) {
+        // This is the only path that retires a verified source. Check the final
+        // name, not just the private file hashed before publication.
+        const published = lstatSync(result.zipPath, { throwIfNoEntry: false });
+        if (!published?.isFile() || published.size !== result.compressedSize
+          || await sha256FileFullAsync(result.zipPath) !== result.zipChecksum) {
+          throw new Error(formatBackupProgressMessage(locale, 'zip.export.file_changed'));
+        }
         try { await deleteBackup(root, manifest.backup_id); }
-        catch (error) { this.ctx.logger('backup').warn(`备份已导出但清理中间目录失败: ${manifest.backup_id} - ${ioMessage(error)}`); }
+        catch (error) {
+          savedLocally = retainedSnapshot() !== undefined;
+          this.ctx.logger('backup').warn(`备份已导出但清理中间目录失败: ${manifest.backup_id} - ${ioMessage(error)}`);
+        }
       }
 
       const durationMs = Math.trunc(performance.now() - start);
@@ -748,7 +817,7 @@ export class ZipCommands {
           zip_path: result.zipPath,
           compression_level: args.compressionLevel,
           compression_ratio: ratio,
-          add_to_backup_list: args.addToBackupList,
+          add_to_backup_list: savedLocally,
           use_tiered: args.useTiered,
           include_assets: includeAssets,
           encrypted: args.encryptionPassword !== null,
@@ -769,7 +838,7 @@ export class ZipCommands {
       job.complete(formatBackupProgressMessage(locale, 'zip.backup_and_export.completed'), 1, 1, payload);
     } catch (error) {
       if (job.isCancelled()) { cancelJob(formatBackupProgressMessage(locale, 'zip.backup_and_export.cancelled')); return; }
-      failJob(`备份导出失败: ${ioMessage(error)}`);
+      failJob(locale === 'en-US' ? `Backup export failed: ${ioMessage(error)}` : `备份导出失败: ${ioMessage(error)}`);
     } finally {
       guard.release();
     }
@@ -783,6 +852,8 @@ export class ZipCommands {
     }
     if (!persisted.checkpoint) throw new Error('任务没有检查点信息，无法恢复。请创建新的备份任务重试');
 
+    const locale = resolveBackupLocale(this.ctx);
+    if (isZipExportCheckpoint(persisted)) throw new Error(formatBackupProgressMessage(locale, 'zip.export.restart_required'));
     if (persisted.kind === 'export') return this.backupCommands.resumeExportJob(persisted);
 
     let params: BackupJobParams;
@@ -796,11 +867,14 @@ export class ZipCommands {
     if (!existsSync(zipPath)) {
       throw new Error(`ZIP 文件不存在: ${sanitizePathForUser(zipPath, userHomeDir(this.ctx))}。请确认文件路径正确，或重新选择文件`);
     }
+    const revision = this.checkImportSource(zipPath, args.jobId);
+    if (params.zip_revision && params.zip_revision !== revision) {
+      throw new Error(formatBackupProgressMessage(locale, 'zip.import.source_changed'));
+    }
     const restored = this.jobs.restoreJobFromPersisted(persisted);
-    void this.executeImport(restored, zipPath, params.backup_id ?? null,
+    void this.executeImport(restored, zipPath, revision, params.backup_id ?? null,
       args.password ?? null, null, true, params.cloud_transfer === true)
       .catch(error => restored.fail(`ZIP 导入失败: ${ioMessage(error)}`));
-    const locale = resolveBackupLocale(this.ctx);
     return {
       job_id: restored.job_id, kind: 'import', status: 'queued',
       message: formatBackupProgressMessage(locale, 'zip.import.resumed'),

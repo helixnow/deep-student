@@ -157,29 +157,31 @@ describe('llm.callUnifiedModel2 (model2_pipeline.rs:7559)', () => {
     expect(requests[0]!.body.messages).toEqual([{ role: 'user', content: 'q' }]);
   });
 
-  it('converts history like Rust: tool calls/results, merges, multimodal parts, dropped attachments', async () => {
+  it('keeps user documents through tool call/result conversion and text and multimodal merges', async () => {
     await host.ctx.llm.saveApiConfigurations([config('text', { isMultimodal: true })]);
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==';
     await call({}, [
-      { role: 'user', content: 'a', doc_attachments: [{ name: 'd', text_content: 'ignored' }] },
+      { role: 'user', content: 'a', doc_attachments: [{ name: 'd', text_content: 'first' }] },
       { role: 'user', content: 'b' },
       { role: 'assistant', content: '', tool_call: { id: 'c1', tool_name: 'search', args_json: { q: 1 } } },
       { role: 'assistant', content: 'second', tool_call: { id: 'c2', tool_name: 'fetch', args_json: {} } },
       { role: 'tool', content: 'r1', tool_result: { call_id: 'c1' } },
       { role: 'tool', content: 'orphan' },
       { role: 'user', content: 'see', image_base64: [png] },
-      { role: 'user', content: 'mm', multimodal_content: [{ type: 'text', text: 't' }, { type: 'image_url', mediaType: 'image/webp', base64: 'AAAA' }] },
+      { role: 'user', content: 'mm', doc_attachments: [{ name: 'notes', text_content: 'second' }],
+        multimodal_content: [{ type: 'text', text: 't' }, { type: 'image_url', mediaType: 'image/webp', base64: 'AAAA' }] },
       { role: 'system', content: 'sys' },
     ], null);
     expect((requests[0]!.body.messages as unknown[]).slice(1)).toEqual([
-      { role: 'user', content: 'a\n\nb' },
+      { role: 'user', content: 'a\n\n--- 附件内容 ---\n\n【文档: d】\nfirst\n\nb' },
       { role: 'assistant', content: '', tool_calls: [
         { id: 'c1', type: 'function', function: { name: 'search', arguments: '{"q":1}' } },
         { id: 'c2', type: 'function', function: { name: 'fetch', arguments: '{}' } }] },
       { role: 'tool', tool_call_id: 'c1', content: 'r1' },
       { role: 'assistant', content: 'orphan' },
       { role: 'user', content: [{ type: 'text', text: 'see' }, { type: 'image_url', image_url: { url: `data:image/png;base64,${png}` } },
-        { type: 'text', text: 't' }, { type: 'image_url', image_url: { url: 'data:image/webp;base64,AAAA' } }] },
+        { type: 'text', text: 't' }, { type: 'image_url', image_url: { url: 'data:image/webp;base64,AAAA' } },
+        { type: 'text', text: '--- 附件内容 ---\n\n【文档: notes】\nsecond' }] },
       { role: 'system', content: 'sys' },
     ]);
   });

@@ -109,3 +109,15 @@ describe('findActiveSegmentIndex', () => {
     expect(findActiveSegmentIndex([], 10)).toBe(-1);
   });
 });
+
+it('preserves literal math and markup in the initial track, cue updates and exported WebVTT', () => {
+  const text = '0 < x < 2, f(x) = {x} & y > z, <b> &lt;';
+  const encoded = '0 &lt; x &lt; 2, f(x) = {x} &amp; y &gt; z, &lt;b&gt; &amp;lt;';
+  const cues = [seg(1, 5400000, 5402000, text)];
+  const track = new FakeTrack();
+  createCueSynchronizer([], fakeCue).sync(track, cues);
+  expect.soft(track.list[0].text).toBe(encoded);
+  expect.soft(buildWebVtt(cues)).toContain(encoded);
+  expect.soft(formatTranscriptForWebExport(cues, 'vtt')).toContain(encoded);
+  expect(formatTranscriptForWebExport(cues, 'txt')).toEqual(text);
+});

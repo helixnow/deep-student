@@ -38,11 +38,17 @@ import {
   withSavepoint,
 } from './todo-utils.ts';
 import {
-  computeNextDueDate, diffDays, formatDate, freshUpdatedAt, fromUtcMidnight, localDate,
+  addDays, computeNextDueDate, diffDays, formatDate, freshUpdatedAt, fromUtcMidnight, localDate,
   localDateStartUtcString, localDateString, localTodayUtcBounds, normalizeOptionalStr, nowUtcString,
   parseDate, parseRepeatRule, parseTimestampMillis, publicRepeatJson, rescheduledReminder, shiftReminder, toUtcMidnight, validateDueDate, validateDueTime,
   validateReminder, validateRepeatJson, type LocalDate, type TodoRepeatRule,
 } from './todos-helpers.ts';
+
+/** (今天, 第 N 天] 按本地自然日计算，跨夏令时的一天可能只有 23 小时或长达 25 小时。 */
+function upcomingDateRange(days: number): [string, string] {
+  const today = localDate();
+  return [formatDate(today), formatDate(addDays(today, days) ?? today)];
+}
 
 export class TodoRepo implements TodoRepository {
   createTodoList(conn: SqlExecutor, params: CreateTodoListParams): TodoList {
@@ -412,7 +418,7 @@ export class TodoRepo implements TodoRepository {
     const finalPriority = params.priority ?? current.priority;
     validateTodoStatus(finalStatus);
     validateTodoPriority(finalPriority);
-    let finalDueDate = params.dueDate != null
+    const finalDueDate = params.dueDate != null
       ? validateDueDate(normalizeOptionalStr(params.dueDate)) : (current.dueDate ?? null);
     let finalDueTime = params.dueTime != null
       ? validateDueTime(normalizeOptionalStr(params.dueTime)) : (current.dueTime ?? null);
@@ -521,8 +527,10 @@ export class TodoRepo implements TodoRepository {
     const recurrence = validateRecurrence(completed);
     if (recurrence === null) return null;
     const nextString = formatDate(recurrence.next);
-    const nextReminder = completed.reminder === undefined
-      ? null : shiftReminder(completed.reminder, recurrence.due, recurrence.next);
+    const nextReminder = completed.reminder === undefined ? null : rescheduledReminder(
+      completed, nextString, completed.dueTime ?? null,
+      shiftReminder(completed.reminder, recurrence.due, recurrence.next),
+    );
     const nextRule = recurrence.rule.freq === 'monthly' && recurrence.rule.byMonthDay
       ? JSON.stringify({ ...JSON.parse(recurrence.repeatJson), byMonthDay: recurrence.rule.byMonthDay })
       : recurrence.repeatJson;
@@ -821,8 +829,7 @@ export class TodoRepo implements TodoRepository {
 
   listUpcomingItems(conn: SqlExecutor, days: number, includeCompleted: boolean): TodoItem[] {
     return databaseResult(() => {
-      const today = localDateString();
-      const endDate = localDateString(new Date(Date.now() + days * 86_400_000));
+      const [today, endDate] = upcomingDateRange(days);
       const sql = includeCompleted
         ? `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
            WHERE due_date > ?1 AND due_date <= ?2 AND status IN ('pending', 'completed') AND deleted_at IS NULL
@@ -871,8 +878,7 @@ export class TodoRepo implements TodoRepository {
 
   countsSnapshot(conn: SqlExecutor): TodoCountsSnapshot {
     return databaseResult(() => {
-      const today = localDateString();
-      const upcomingEnd = localDateString(new Date(Date.now() + 7 * 86_400_000));
+      const [today, upcomingEnd] = upcomingDateRange(7);
       const todayCount = conn.pluck<number>(
         "SELECT COUNT(*) FROM todo_items WHERE status = 'pending' AND due_date <= ?1 AND deleted_at IS NULL", [today]) ?? 0;
       const upcomingCount = conn.pluck<number>(
@@ -897,8 +903,7 @@ export class TodoRepo implements TodoRepository {
 
   getActiveTodoSummary(conn: SqlExecutor): TodoActiveSummary | null {
     return databaseResult(() => {
-      const today = localDateString();
-      const upcomingEnd = localDateString(new Date(Date.now() + 3 * 86_400_000));
+      const [today, upcomingEnd] = upcomingDateRange(3);
       const hasLists = conn.pluck<number>('SELECT EXISTS(SELECT 1 FROM todo_lists WHERE deleted_at IS NULL)');
       if (hasLists !== 1) return null;
       const querySummary = (sql: string, params: readonly SqlValue[]): TodoSummaryItem[] =>

@@ -53,6 +53,9 @@ import {
 } from './plugins/agentHighlight';
 import { blockIdentityKey, copyBlockWithFreshIdentity } from './plugins/blockIdentity';
 import { focusBlockId } from './plugins/blockIdentity/links';
+import { openToggleView } from './plugins/toggle/view';
+import { flashLocatedHeading } from './plugins/searchHighlight';
+import { openCalloutView } from './plugins/callout/view';
 import { exportColumnsPlainMarkdown } from './plugins/columns';
 import type {
   CrepeBlockActionsHost,
@@ -532,6 +535,8 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
       return {
         from: view.state.selection.from,
         to: view.state.selection.to,
+        bookmark: view.state.selection.getBookmark(),
+        noteId: noteIdRef.current,
       };
     },
 
@@ -547,16 +552,18 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
     },
 
     restoreSelection: (snapshot) => {
-      if (!snapshot) return;
+      if (!snapshot || (snapshot.noteId !== undefined && snapshot.noteId !== noteIdRef.current)) return;
       const view = resolveCrepeEditorView(crepeRef.current, viewRef);
-      if (!view?.state?.doc || !view.dispatch) return;
+      if (!view?.state?.doc || view.composing) return;
       try {
-        const docSize = view.state.doc.content.size;
-        const from = Math.max(0, Math.min(snapshot.from, docSize));
-        const to = Math.max(from, Math.min(snapshot.to, docSize));
-        const selection = TextSelection.create(view.state.doc, from, to);
-        view.dispatch(view.state.tr.setSelection(selection).scrollIntoView());
-        view.focus();
+        const { doc } = view.state;
+        const from = Math.max(0, Math.min(snapshot.from, doc.content.size));
+        const to = Math.max(from, Math.min(snapshot.to, doc.content.size));
+        const selection = snapshot.bookmark && snapshot.to <= doc.content.size
+          ? snapshot.bookmark.resolve(doc)
+          : TextSelection.between(doc.resolve(from), doc.resolve(to));
+        // A background window expansion must not focus or scroll the editor.
+        if (!selection.eq(view.state.selection)) view.dispatch(view.state.tr.setSelection(selection));
       } catch (e) {
         debugLog.error('[CrepeEditor] restoreSelection failed:', e);
       }
@@ -634,7 +641,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
           level: 'error',
           details: { noteId: currentNoteId, text, level, hasCrepeRef: false },
         });
-        return;
+        return false;
       }
 
       try {
@@ -655,7 +662,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
               hasContainer: Boolean(containerRef.current),
             },
           });
-          return;
+          return false;
         }
 
         emitOutlineDebugLog({
@@ -723,6 +730,12 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
         if (finalPos !== undefined && finalPos >= 0) {
           const resolvedPos = Math.min(finalPos + 1, view.state.doc.nodeSize - 2);
           const selection = TextSelection.near(view.state.doc.resolve(resolvedPos));
+          const $heading = selection.$head;
+          for (let depth = 1; depth < $heading.depth; depth++) {
+            const type = $heading.node(depth).type.name;
+            if (type === 'toggle') openToggleView(view, $heading.before(depth));
+            if (type === 'callout') openCalloutView(view, $heading.before(depth));
+          }
           view.dispatch(view.state.tr.setSelection(selection));
           view.focus();
 
@@ -750,71 +763,17 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
             },
           });
 
-          // 额外兜底：若编辑器未自动滚动，则手动滚动 DOM
+          // finalPos is already the position *before* the matched heading.
+          // A second text lookup would lose repeated and normalized matches.
+          const target = view.state.doc.nodeAt(finalPos);
           requestAnimationFrame(() => {
-            if (view.isDestroyed) return;
-            let headingElement: Element | null = null;
-
-            // 方式1: 使用 ProseMirror nodeDOM 获取精确节点
-            try {
-              const $pos = view.state.doc.resolve(finalPos);
-              const nodeDOM = view.nodeDOM($pos.before($pos.depth)) as Element | null;
-              if (nodeDOM?.tagName?.match(/^H[1-6]$/)) {
-                headingElement = nodeDOM;
-              } else if (nodeDOM) {
-                headingElement = nodeDOM.querySelector('h1, h2, h3, h4, h5, h6');
-              }
-            } catch {
-              // 忽略
-            }
-
-            // 方式2: 通过 domAtPos + closest 查找
-            if (!headingElement) {
-              try {
-                const domAtPos = view.domAtPos(finalPos);
-                const element =
-                  domAtPos.node instanceof Element
-                    ? domAtPos.node
-                    : domAtPos.node.parentElement;
-                headingElement = element?.closest('h1, h2, h3, h4, h5, h6') ?? null;
-              } catch {
-                // 忽略
-              }
-            }
-
-            // 方式3: 在编辑器容器中按文本和级别查找标题
-            if (!headingElement && containerRef.current && level >= 1 && level <= 6) {
-              const candidates = containerRef.current.querySelectorAll(`h${level}`);
-              for (const el of candidates) {
-                if (el.textContent?.toLowerCase().trim() === searchText) {
-                  headingElement = el;
-                  break;
-                }
-              }
-            }
-
-            // 方式4: 查找所有标题，找文本匹配的
-            if (!headingElement && containerRef.current) {
-              const allHeadings = containerRef.current.querySelectorAll('h1, h2, h3, h4, h5, h6');
-              for (const el of allHeadings) {
-                if (el.textContent?.toLowerCase().trim() === searchText) {
-                  headingElement = el;
-                  break;
-                }
-              }
-            }
-
-            if (headingElement) {
-              headingElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              // 定位闪烁：帮助用户在长文档中锁定跳转目标（reduced-motion 由 CSS 关停）
-              headingElement.classList.remove('crepe-heading-locate-flash');
-              // 强制 reflow 以便连续点击同一标题时重新播放动画
-              void (headingElement as HTMLElement).offsetWidth;
-              headingElement.classList.add('crepe-heading-locate-flash');
-              const flashTarget = headingElement;
-              window.setTimeout(() => {
-                flashTarget.classList.remove('crepe-heading-locate-flash');
-              }, 1300);
+            if (view.isDestroyed || crepeRef.current !== crepe || (noteIdRef.current ?? null) !== currentNoteId ||
+                !view.state.selection.eq(selection) || view.state.doc.nodeAt(finalPos) !== target) return;
+            const headingElement = view.nodeDOM(finalPos);
+            if (headingElement instanceof HTMLElement) {
+              const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+              headingElement.scrollIntoView?.({ behavior: reduced ? 'instant' : 'smooth', block: 'center' });
+              flashLocatedHeading(view, finalPos);
               emitOutlineDebugLog({
                 category: 'dom',
                 action: 'crepe:scrollToHeading:domScroll',
@@ -839,6 +798,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
               });
             }
           });
+          return true;
         } else {
           emitOutlineDebugLog({
             category: 'error',
@@ -863,6 +823,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
           },
         });
       }
+      return false;
     },
 
     getCrepe: () => crepeRef.current,

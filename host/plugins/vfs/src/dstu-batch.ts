@@ -5,13 +5,11 @@
 import { CommandError } from '../../../kernel/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { VfsDatabase } from '../api.ts';
-import type { DstuNode } from './dstu-types.ts';
 import { emitDstuWatchEvent, type LocationDeps } from './locations.ts';
 import { extractResourceInfo } from './path-utils.ts';
-import { getResourceByTypeAndId } from './dstu-resource.ts';
+import { moveCommand } from './dstu-move.ts';
 import { deleteResourceByTypeWithConn, type DstuTrashDeps } from './dstu-trash.ts';
 import { collectDeleteManyResourceIdsWithConn } from '../repository/trash.ts';
-import { vfsRepositories } from '../repository/services.ts';
 
 const MAX_BATCH_SIZE = 100;
 
@@ -65,6 +63,12 @@ export function deleteManyCommand(deps: DstuBatchDeps, paths: readonly string[])
       for (const item of parsed) {
         deleteResourceByTypeWithConn(deps, conn, item.resourceType, item.id);
       }
+      // A deferred constraint can fail at COMMIT and leave the transaction open.
+      try {
+        conn.exec('COMMIT');
+      } catch (error) {
+        throw new Error(`提交事务失败: ${failureMessage(error)}`);
+      }
     } catch (error) {
       try { conn.exec('ROLLBACK'); }
       catch (rollbackError) { // boundary-allow empty-catch: Rust `let _ = conn.execute("ROLLBACK")` 忽略回滚失败
@@ -72,12 +76,6 @@ export function deleteManyCommand(deps: DstuBatchDeps, paths: readonly string[])
       }
       throw error;
     }
-    try {
-      conn.exec('COMMIT');
-    } catch (error) {
-      throw new Error(`提交事务失败: ${failureMessage(error)}`);
-    }
-
     for (const path of paths) emitDstuWatchEvent(deps, { type: 'deleted', path });
     if (resourceIdsToCleanup.length > 0) {
       void deps.index.cleanupVectors(resourceIdsToCleanup).then(() => deps.log.info(
@@ -86,19 +84,6 @@ export function deleteManyCommand(deps: DstuBatchDeps, paths: readonly string[])
     return paths.length;
   });
 }
-
-const MOVE_ITEM_TYPES: Readonly<Record<string, string>> = {
-  notes: 'note',
-  textbooks: 'textbook',
-  exams: 'exam',
-  translations: 'translation',
-  essays: 'essay',
-  folders: 'folder',
-  mindmaps: 'mindmap',
-  files: 'file',
-  images: 'file',
-  attachments: 'file',
-};
 
 /** `dstu_move_many` (handlers.rs:5531-5627). */
 export function moveManyCommand(
@@ -110,41 +95,18 @@ export function moveManyCommand(
     checkBatchSize(paths);
 
     const trimmed = rustTrim(destFolder);
-    let destFolderId: string | undefined;
-    if (trimmed !== '' && trimmed !== '/') {
-      const { resourceType, id } = extractResourceInfo(destFolder);
-      if (resourceType !== 'folders') throw new Error('Destination must be a folder');
-      destFolderId = id;
+    if (trimmed !== '' && trimmed !== '/' && extractResourceInfo(destFolder).resourceType !== 'folders') {
+      throw new Error('Destination must be a folder');
     }
 
-    const conn = deps.database.getConnSafe();
     let success = 0;
     for (const path of paths) {
-      let parsed: { resourceType: string; id: string };
       try {
-        parsed = extractResourceInfo(path);
-      } catch {
-        continue;
-      }
-      const itemType = MOVE_ITEM_TYPES[parsed.resourceType];
-      if (itemType === undefined) continue;
-      try {
-        vfsRepositories().folders.moveItemByItemId(conn, itemType, parsed.id, destFolderId ?? null);
+        // Per-item transactions preserve partial success without publishing failed moves.
+        moveCommand(deps, path, destFolder);
         success += 1;
-        const fetchType = parsed.resourceType === 'images' || parsed.resourceType === 'attachments'
-          ? 'files'
-          : parsed.resourceType;
-        const node: DstuNode | null = getResourceByTypeAndId({ database: deps.database }, fetchType, parsed.id);
-        if (node !== null) {
-          emitDstuWatchEvent(deps, { type: 'moved', path: node.path, oldPath: path, node });
-        }
       } catch (error) {
-        deps.log.warn(
-          '[DSTU::handlers] dstu_move_many: FAILED - type=%s, id=%s, error=%s',
-          itemType,
-          parsed.id,
-          failureMessage(error),
-        );
+        deps.log.warn('[DSTU::handlers] dstu_move_many: FAILED - path=%s, error=%s', path, failureMessage(error));
       }
     }
     return success;

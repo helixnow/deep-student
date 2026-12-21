@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { renderHook } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   CARD_FACE_HELPER_SCRIPT,
@@ -11,6 +12,7 @@ import {
   lookupCardMedia,
   mediaBasename,
   prefetchCardMedia,
+  useCardMediaState,
   soundNames,
   TRANSPARENT_PIXEL_DATA_URL,
 } from '../cardMedia';
@@ -54,6 +56,35 @@ describe('card media injection', () => {
     expect(invoke).toHaveBeenCalledWith('read_anki_media', {
       path: '/data/anki_media/real_protein_plots.png',
     });
+  });
+
+  it('discards an earlier read that completes after clearing and reloading the media cache', async () => {
+    let finish!: (url: string) => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce('data:image/png;base64,NEW');
+    const paths = ['/data/anki_media/test.png'];
+    const oldRead = prefetchCardMedia(paths);
+    clearCardMediaCache();
+    await prefetchCardMedia(paths);
+    finish('data:image/png;base64,OLD');
+    await oldRead;
+    const { result } = renderHook(() => useCardMediaState(paths));
+    expect(result.current.media.get('test.png')).toBe('data:image/png;base64,NEW');
+  });
+
+  it('names unavailable audio as retry, with accessible loading and play labels', () => {
+    const labels = { retry: '重试', loading: '加载中...', play: '播放' };
+    const html = '[sound:clip.mp3]';
+    expect(injectCardMedia(html, new Map(), { labels })).toContain('aria-label="重试 clip.mp3"');
+    expect(injectCardMedia(html, new Map(), { labels, mediaLoading: true })).toContain('aria-label="加载中... clip.mp3"');
+    expect(injectCardMedia(html, media, { labels })).toContain('aria-label="播放 clip.mp3"');
+  });
+
+  it('resolves the escaped src attribute without prefetching a data-src placeholder', () => {
+    const html = '<img data-src="placeholder.png" src="A&amp;B.png">';
+    expect(extractInlineMediaNames(html)).toEqual(['A&B.png']);
+    const url = 'data:image/png;base64,QUJD';
+    expect(injectCardMedia(html, new Map([['A&B.png', url]]))).toBe('<img data-src="placeholder.png" src="' + url + '">');
   });
 
   it('rewrites unquoted src, anki-media:// refs, and case-insensitive filenames', () => {

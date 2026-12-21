@@ -28,6 +28,7 @@ import type { PipelineFinalStore, PipelinePostCommitEffects } from './persistenc
 import type { PipelineHistoryStore } from './history-port.ts';
 import { PipelinePersistence } from './incremental-persistence.ts';
 import { PipelineFinalPersistence } from './final-persistence.ts';
+import { evidenceAuthority, filteredSummary, hasProtectedTool, needsToolEvidence } from './tool-evidence.ts';
 import { PipelineHistoryLoader } from './history-loader.ts';
 import type { MicrocompactAnchor } from './microcompact.ts';
 import type { ContextCompilationPorts } from './context-compiler.ts';
@@ -58,6 +59,7 @@ import {
   saveMemoryFlushExtractionWithConn, skipClaimedMemoryFlushWithConn,
   skipPendingMemoryFlushesWithConn, updateMemoryFlushProgressWithConn,
 } from '../repository/memory-flush.ts';
+import { flushAuthorization, isAllowedFlushSource } from '../../memory/api.ts';
 import type {
   FlushExtraction, MemoryExtractionProvenance, MemoryIsolationMode, MemoryOperationScope,
 } from '../../memory/api.ts';
@@ -272,7 +274,7 @@ export interface ExecutionCompositionInput {
   microcompactAnchors?: Map<string, MicrocompactAnchor>;
   missing: MissingCapabilityLog;
   resolveCanonicalImages(parts: readonly CanonicalContentPart[]): Promise<(ResolvedCanonicalImage | null)[]>;
-  resolveSnapshot: ConstructorParameters<typeof PipelineHistoryLoader>[1]['resolveSnapshot'];
+  resolveSnapshots: ConstructorParameters<typeof PipelineHistoryLoader>[1]['resolveSnapshots'];
   compaction: CompactionRuntime | null;
   memoryFlushRecovery: MemoryFlushRecovery;
 }
@@ -389,7 +391,9 @@ function toMemoryExtractionProvenance(
   messageId: string,
   variantId?: string | null,
 ): MemoryExtractionProvenance | null {
-  if (resolution === null || resolution === undefined) return null;
+  if (resolution === null || resolution === undefined) {
+    return { sessionId, messageId, variantId: variantId ?? null, memoryScope: 'global_only' };
+  }
   if (resolution.kind === 'unavailable') {
     return {
       sessionId,
@@ -497,7 +501,6 @@ export function resolveCompactionOwnerStore(owner: object): CompactionOwnerStore
 
 /** One recovery state per pipeline (pipeline.rs:327–328); wired to L17 memory flush extraction & apply (RFC-001 M2). */
 export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabilityLog): MemoryFlushRecovery {
-  const workerId = `flush_worker_${globalThis.crypto.randomUUID().slice(0, 8)}`;
   return new MemoryFlushRecovery({
     connection: () => ctx.chatSession.database.getConnSafe(),
     log: ctx.logger,
@@ -524,18 +527,24 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
 
       let processed = 0;
       let storedWrites = 0;
+      const legacyUnsafe = new Map<string, boolean>();
       for (let i = 0; i < MEMORY_FLUSH_DRAIN_BATCH_SIZE; i += 1) {
+        const workerId = `flush_worker_${globalThis.crypto.randomUUID()}`;
         const pending = claimNextPendingMemoryFlushWithConn(chatDbHandle, sessionId, workerId, Date.now());
         if (pending === null) break;
         try {
           let flushScope: MemoryOperationScope | null = null;
           const skipClaimed = (reason: string): void => {
-            skipClaimedMemoryFlushWithConn(chatDbHandle, pending.segmentId, workerId, reason, Date.now());
+            if (!skipClaimedMemoryFlushWithConn(chatDbHandle, pending.segmentId, workerId, reason, Date.now())) return;
             try { memory.cleanupFlushReceipts(pending.segmentId); }
             catch (cleanupErr) { ctx.logger.debug(`[compaction] cleanupFlushReceipts skipped (${pending.segmentId}): ${errorMessage(cleanupErr)}`); }
             processed += 1;
           };
 
+          if (!isAllowedFlushSource(pending.segmentText)) {
+            skipClaimed('excluded memory source');
+            continue;
+          }
           if (pending.scopeStatus !== null && pending.scopeStatus !== undefined && pending.scopeStatus !== 'resolved') {
             skipClaimed(`unresolvable scope (${pending.scopeStatus})`);
             continue;
@@ -578,47 +587,124 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
             };
           }
 
+          if (pending.scopeStatus === 'resolved') {
+            const live = resolveSessionStudyContext(ctx, pending.sessionId);
+            if (live?.kind === 'unavailable' || (live?.kind === 'resolved'
+              && (live.value.spaceId !== flushScope?.spaceId
+                || live.value.memoryScope !== flushScope?.memoryScope
+                || (pending.namespaceFolderId && live.value.memoryFolderId !== pending.namespaceFolderId)))) {
+              skipClaimed('originating study scope changed');
+              continue;
+            }
+          }
+          const saved = pending.extractionJson?.trim()
+            ? JSON.parse(pending.extractionJson) as FlushExtraction & { phase?: string } : null;
+          // A pre-upgrade segment can start mid-output. Inspect its covered
+          // source messages before either rerunning inference or applying an old plan.
+          if (!filteredSummary(saved)) {
+            const chat = ctx.chatSession;
+            let unsafe = legacyUnsafe.get(pending.compactionId);
+            if (unsafe === undefined && typeof chat.getCompactionByIdWithConn === 'function') {
+              const record = chat.getCompactionByIdWithConn(chatDbHandle, pending.compactionId);
+              if (record) {
+                const ids = chat.getSessionMessageIdsWithConn(chatDbHandle, pending.sessionId);
+                const start = record.rangeStartMessageId ? ids.indexOf(record.rangeStartMessageId) : 0;
+                const end = record.rangeEndMessageId ? ids.indexOf(record.rangeEndMessageId) : ids.length;
+                const covered = ids.slice(start, end + (record.rangeEndMessageId === record.tailStartMessageId ? 0 : 1));
+                unsafe = start < 0 || end < 0 || hasProtectedTool(chat.getHistoryBlocksWithReplayWithConn(chatDbHandle, covered)[0].values());
+                legacyUnsafe.set(pending.compactionId, unsafe);
+              }
+            }
+            if (unsafe || [...pending.segmentText.matchAll(/^\[tool-call ([^\s\]]+) (?:input|output|error)\]/gmu)]
+              .some(match => needsToolEvidence(match[1]!))) {
+              skipClaimed('unverifiable legacy tool output');
+              continue;
+            }
+          }
+          // Unstamped historical rows are not evidence of a new grant.
+          if (saved?.policy === undefined && memory.hasFlushRevocation?.()) {
+            skipClaimed('unverifiable legacy memory authorization');
+            continue;
+          }
+          const policy = flushAuthorization(memory.captureFlushPolicy?.(flushScope));
+          const authorized = () => !memory.isPrivacyMode() && memory.getAutoExtractFrequency() !== 'off'
+            && flushAuthorization(memory.captureFlushPolicy?.(flushScope)) === policy;
+          if (!authorized() || (saved?.policy !== undefined && flushAuthorization(saved.policy) !== policy)) {
+            skipClaimed('memory policy changed');
+            continue;
+          }
+          const save = (data: unknown) => {
+            if (!saveMemoryFlushExtractionWithConn(chatDbHandle, pending.segmentId, workerId,
+              JSON.stringify(data), Date.now())) throw new Error('Memory flush lease lost before checkpoint');
+          };
           let extraction: FlushExtraction;
-          if (pending.extractionJson !== null && pending.extractionJson.trim() !== '') {
-            extraction = JSON.parse(pending.extractionJson) as FlushExtraction;
+          if (saved && saved.phase !== 'queued') {
+            if (!Array.isArray(saved.facts) || !Array.isArray(saved.activities)) {
+              throw new Error('Invalid memory flush checkpoint');
+            }
+            if (policy !== undefined && saved.facts.length > pending.factsCompleted
+              && (!Array.isArray(saved.fences) || saved.fences.length !== saved.facts.length)) {
+              skipClaimed('unverifiable legacy memory versions');
+              continue;
+            }
+            extraction = saved;
           } else {
-            extraction = await memory.extractCompactionSegment(pending.segmentText);
-            saveMemoryFlushExtractionWithConn(
-              chatDbHandle,
-              pending.segmentId,
-              workerId,
-              JSON.stringify(extraction),
-              Date.now(),
-            );
+            // Preserve the original authority across model failures as well.
+            // For pre-stamp rows retain a conservative zero watermark even
+            // if a later provider attempt succeeds after the note changed.
+            const queuedPolicy = saved?.policy ?? policy;
+            if (queuedPolicy !== undefined && !saved?.policy) save({ phase: 'queued', policy: queuedPolicy, toolEvidenceFiltered: true });
+            extraction = await memory.extractCompactionSegment(pending.segmentText, null, flushScope, queuedPolicy);
+            if (!authorized()) { skipClaimed('memory policy changed'); continue; }
+            // Exclude permanently ineligible candidates before writing the
+            // checkpoint. Never retain their body while retrying a sibling.
+            if (extraction.fences) {
+              const fences = extraction.fences;
+              extraction = {
+                ...extraction,
+                facts: extraction.facts.filter((_, i) => fences[i] != null),
+                fences: fences.filter(stamp => stamp !== null),
+              };
+            }
+            save({ ...extraction, policy, toolEvidenceFiltered: true });
           }
 
           const applied = await memory.applyFlushExtraction(extraction, {
+            ...(policy === undefined ? {} : { policy }),
             segmentId: pending.segmentId,
             sessionId: pending.sessionId,
             scope: flushScope,
             factsCompleted: pending.factsCompleted,
             activitiesCompleted: pending.activitiesCompleted,
             onProgress: (factsCompleted, activitiesCompleted) => {
-              updateMemoryFlushProgressWithConn(
+              if (!updateMemoryFlushProgressWithConn(
                 chatDbHandle,
                 pending.segmentId,
                 workerId,
                 factsCompleted,
                 activitiesCompleted,
                 Date.now(),
-              );
+              )) throw new Error('Memory flush lease lost before progress');
             },
           });
           if (applied?.report != null) {
             storedWrites += (applied.report.facts_stored ?? 0) + (applied.report.activities_stored ?? 0);
           }
 
-          completeMemoryFlushWithConn(chatDbHandle, pending.segmentId, workerId, Date.now());
+          if (!completeMemoryFlushWithConn(chatDbHandle, pending.segmentId, workerId, Date.now())) continue;
           try { memory.cleanupFlushReceipts(pending.segmentId); }
           catch (cleanupErr) { ctx.logger.debug(`[compaction] cleanupFlushReceipts failed (${pending.segmentId}): ${errorMessage(cleanupErr)}`); }
           processed += 1;
         } catch (error) {
           const msg = errorMessage(error);
+          if (/CONFLICT\(memory\.fact\.|Memory namespace unavailable/.test(msg)) {
+            if (!skipClaimedMemoryFlushWithConn(chatDbHandle, pending.segmentId, workerId,
+              'memory policy or target changed', Date.now())) continue;
+            try { memory.cleanupFlushReceipts(pending.segmentId); }
+            catch (cleanupErr) { ctx.logger.debug(`[compaction] receipt cleanup failed: ${errorMessage(cleanupErr)}`); }
+            processed += 1;
+            continue;
+          }
           ctx.logger.warn(`[compaction] memory flush drain failed for segment=${pending.segmentId}: ${msg}`);
           releaseMemoryFlushWithConn(chatDbHandle, pending.segmentId, workerId, msg, Date.now());
           break;
@@ -650,24 +736,28 @@ export function composeCompaction(ctx: Context, missing: MissingCapabilityLog,
     },
     flushPendingMemorySegments: sessionId => memoryFlushRecovery.flushPendingSegments(sessionId),
     resolveFlushScope: (sessionId): CompactionFlushScopeSnapshot => {
+      const unavailable = (reason: string): CompactionFlushScopeSnapshot => ({
+        spaceId: null, namespaceFolderId: null, memoryScope: null, scopeStatus: 'unavailable:' + reason,
+      });
       const resolved = resolveSessionStudyContext(ctx, sessionId);
-      if (resolved === null) {
-        return { spaceId: null, namespaceFolderId: null, memoryScope: 'global_only', scopeStatus: 'resolved' };
-      }
-      if (resolved.kind === 'unavailable') {
+      if (resolved?.kind === 'unavailable') return unavailable(resolved.reason);
+      const memory = ctx.get('memory');
+      try {
+        if (!memory || memory.isPrivacyMode() || memory.getAutoExtractFrequency() === 'off') {
+          return unavailable('memory_disabled');
+        }
+        const scope = toMemoryOperationScope(resolved, sessionId);
+        const policy = memory.captureFlushPolicy?.(scope);
         return {
-          spaceId: null,
-          namespaceFolderId: null,
-          memoryScope: null,
-          scopeStatus: `unavailable:${resolved.reason}`,
+          policy,
+          spaceId: scope?.spaceId ?? null,
+          namespaceFolderId: scope?.namespaceFolderId ?? null,
+          memoryScope: scope?.memoryScope ?? 'global_only',
+          scopeStatus: 'resolved',
         };
+      } catch {
+        return unavailable('memory_policy_unavailable');
       }
-      return {
-        spaceId: resolved.value.spaceId,
-        namespaceFolderId: resolved.value.memoryFolderId ?? null,
-        memoryScope: resolved.value.memoryScope,
-        scopeStatus: 'resolved',
-      };
     },
   };
 }
@@ -759,9 +849,10 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
   const finalPersistence = new PipelineFinalPersistence(chatDb, owner, post, log);
   const historyOwner = wrapHistoryOwnerForBoundary(owner);
   const history = new PipelineHistoryLoader(historyOwner, {
+    evidence: evidenceAuthority(ctx),
     getConnection: chatDb,
     getVfsConnection: () => ctx.get('vfs')?.database.getConnSafe() ?? null,
-    resolveSnapshot: input.resolveSnapshot,
+    resolveSnapshots: input.resolveSnapshots,
     extractDocument: (name, base64) => {
       const docs = ctx.get('docs');
       if (!docs) throw new Error('History document parsing requires docs service');
@@ -823,6 +914,7 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
   const workspace = ctx.get('agentWorkspace');
   return {
     llm, ocr, streamEvents, model2, log, readSetting,
+    evidence: history.evidence,
     toolFace: input.toolFace,
     loadEffectiveSkillState: (sessionId, options) => loadEffectiveSessionSkillState(owner, sessionId, options, log),
     recordUsage: record => {
@@ -962,7 +1054,7 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
     scheduleMemoryFlushRecovery: () => input.memoryFlushRecovery.scheduleRecovery(),
     windowEmitter: (window: WindowRef, sessionId, generation) =>
       ChatV2Emitter.withSink(Object.assign(new BackendEventsSink(ctx.backendEvents, log), { window: () => window }),
-        sessionId).withStreamGeneration(generation),
+        sessionId).withStreamGeneration(generation, ctx.get('chatState')?.streamRequestId(sessionId, generation)),
     multiVariantEnabled: isMultiVariantEnabled,
     multiVariant: null,
   };

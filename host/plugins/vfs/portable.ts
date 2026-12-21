@@ -6,6 +6,7 @@
  */
 import type {} from '@deepseek-ai/cordis';
 import type { DatabaseHandle } from '../../platform/storage/api.ts';
+import type { StudyContextResolution } from '../chat/api.ts';
 import type { NotesService } from '../notes/api.ts';
 import type { VfsReposService } from '../vfs-repos/api.ts';
 
@@ -150,7 +151,7 @@ import type { DstuParsedPath } from '../../../contracts/ipc/generated/L13-vfs-ap
 export type VfsResult<T> = T;
 export type VfsPooledConnection = DatabaseHandle;
 /** dstu-storage/src/migration/vfs.rs; verified against the shipped migration set. */
-export const CURRENT_SCHEMA_VERSION = 20261202;
+export const CURRENT_SCHEMA_VERSION = 20261224;
 
 export interface VfsDatabaseStats {
   resource_count: number;
@@ -180,6 +181,14 @@ export interface VfsDatabase {
 }
 
 export interface VfsService {
+  /** Revalidate the real session and optional turn snapshot on each call. */
+  readonly evidence?: {
+    verifyPayload(row: unknown): boolean;
+    current(sessionId: string, resourceId: string, initial?: StudyContextResolution | null):
+      { resourceId: string; revision: string; sourceId: string; resourceType: string } | null;
+    read(sessionId: string, resourceId: string, initial?: StudyContextResolution | null,
+      args?: Record<string, unknown>): Record<string, unknown> | null;
+  };
   readonly version: 1;
   readonly database: VfsDatabase;
   /** VFS repositories shared by other lanes (Rust `vfs::repos`). */
@@ -216,3 +225,5 @@ declare module '@deepseek-ai/cordis' {
     paperLibrary: import('../memory/api.ts').PaperLibraryPort;
   }
 }
+
+export { loadExcludedSystemAndMemoryFolderIdsWithConn } from './repository/resource-scope.ts';

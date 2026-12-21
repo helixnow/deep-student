@@ -78,23 +78,40 @@ export function hasSharedContextSources(message: {
 // ============================================================================
 
 /**
- * 提取消息内容文本（content 块优先；为空时回退 thinking + mcp_tool）
+ * 只提取可复制的对话正文。保留代码缩进与 Markdown 换行，空回复不回退到思考或工具数据。
  */
 export function extractMessageContentFromBlocks(blocks: Block[]): string {
-  const contentBlocks = blocks.filter((b) => b.type === 'content');
-  let text = contentBlocks.map((b) => b.content || '').join('\n').trim();
-  if (!text) {
-    const parts: string[] = [];
-    for (const b of blocks) {
-      if (b.type === 'thinking' && b.content) {
-        parts.push(`<thinking>\n${b.content}\n</thinking>`);
-      } else if (b.type === 'mcp_tool' && b.content) {
-        parts.push(b.content);
-      }
-    }
-    text = parts.join('\n\n').trim();
+  const text = blocks.filter((block) => block.type === 'content' && block.content)
+    .map((block) => block.content).join('\n');
+  return text.trim() ? text : '';
+}
+
+// 仅匹配独立的小节名，避免覆盖「贝叶斯定理总结」等已有主题的标题。
+const genericNoteHeadings = new Set([
+  '核心纠正', '关键纠正', '纠正', '纠错', '误区纠正', '核心概念', '核心要点', '要点',
+  '总结', '小结', '结论', '核心结论', '答案', '解析', '解答', '思路', '解题思路', '举例', '自测',
+  'core correction', 'key correction', 'correction', 'correcting the misconception',
+  'summary', 'conclusion', 'answer', 'solution', 'explanation', 'key points',
+  'key takeaway', 'key takeaways', 'example', 'self-test',
+]);
+
+/** 仅用于聊天新建笔记，保留原始标题供追加、待办和导出使用。 */
+export function suggestChatNoteTitle(title: string, sessionTitle?: string | null): string {
+  const topic = sessionTitle?.replace(/\s+/g, ' ').trim();
+  if (!topic || /^(?:新建?(?:对话|会话)|未命名(?:对话|会话)?|(?:new|untitled) (?:chat|conversation|session)|untitled)$/i.test(topic)) {
+    return title;
   }
-  return text;
+  const heading = title
+    .replace(/[*_`~]/g, '')
+    .replace(/^\s*(?:[（(]?[一二三四五六七八九十\d]+[.、．)）]\s*)?/, '')
+    .replace(/[：:]?\s*$/, '')
+    .trim();
+  if (heading && !genericNoteHeadings.has(heading.toLowerCase())) return title;
+  const suggestion = heading && !topic.toLowerCase().includes(heading.toLowerCase())
+    ? `${topic} · ${heading}`
+    : topic;
+  const chars = Array.from(suggestion);
+  return chars.length > 100 ? `${chars.slice(0, 99).join('')}…` : suggestion;
 }
 
 /**
@@ -107,14 +124,15 @@ export function extractNoteTitle(content: string, locale?: string): string {
       .replace(/<\/?[^>]+>/g, '')
       .replace(/[*_`~]/g, '')
       .trim();
-    if (cleanedHeading.length > 0) return cleanedHeading.slice(0, 100);
+    if (cleanedHeading.length > 0) return Array.from(cleanedHeading).slice(0, 100).join('');
   }
   const firstNonEmptyLine = content
     .split('\n')
     .map((line) => line.replace(/<\/?[^>]+>/g, '').replace(/^#{1,6}\s*/, '').replace(/\s*#*$/, '').trim())
     .find((line) => line.length > 0);
   if (firstNonEmptyLine) {
-    return firstNonEmptyLine.slice(0, 60) + (firstNonEmptyLine.length > 60 ? '...' : '');
+    const chars = Array.from(firstNonEmptyLine);
+    return chars.slice(0, 60).join('') + (chars.length > 60 ? '...' : '');
   }
   return i18n.t('chatV2:messageItem.actions.noteDefaultTitle', {
     date: new Date().toLocaleDateString(locale ?? i18n.resolvedLanguage ?? i18n.language),

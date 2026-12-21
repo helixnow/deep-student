@@ -16,6 +16,7 @@ import type { NotesService } from '../../notes/api.ts';
 import type { VfsDatabase } from '../../vfs/api.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
 import { cardTallies, checkpointsWithConn, questionTallies } from '../repository/media-ledger.ts';
+import { findFileIds } from '../repository/media-library.ts';
 import { MediaError } from './errors.ts';
 import { assembleLedgers, normalizeIds } from './ledger.ts';
 import {
@@ -68,7 +69,13 @@ export function registerPortableMediaCommands(ctx: Context, deps: PortableMediaD
   ctx.commands.register<Commands['media_library_list']['args'], MediaLibraryItem[]>(
     'media_library_list',
     ({ limit }) => {
-      try { return listMediaLibrary(vfsDatabase(), { limit: limit ?? null, readBlob: deps.readBlob }); }
+      try {
+        const tasks = pdfService();
+        return listMediaLibrary(vfsDatabase(), {
+          limit: limit ?? null, readBlob: deps.readBlob,
+          isRunning: fileId => tasks?.isRunning(fileId) ?? false,
+        });
+      }
       catch (error) { return mediaFailure(error); }
     });
   ctx.commands.register<Commands['media_related_notes']['args'], MediaRelatedNote[]>(
@@ -119,10 +126,12 @@ export function registerPortableMediaCommands(ctx: Context, deps: PortableMediaD
           throw new CommandError(AppError.configuration('Notes service not configured'));
         }
         const conn = database.getConnSafe();
+        const file = findFileIds(conn, id);
         return listMediaChapters(
           notes,
           noteId => notesService.repository.getNoteContent(noteId, conn),
-          id,
+          file?.id ?? id,
+          file?.resource_id,
         );
       } catch (error) { return mediaFailure(error); }
     });

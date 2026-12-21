@@ -1097,12 +1097,12 @@ export async function resolveVfsRefs(
 
   // ★ 将 injectModes 添加到每个引用中
   // ★ NEW-P0 修复：仅对 Image/File/Textbook 类型注入 effectiveInjectModes，
-  //   避免给 Note/Essay/Exam 等不相关类型附加无意义的 image/pdf 模式（会污染缓存键）
+  //   未指定外层模式时保留各个文件自己的注入方式。
   const MEDIA_REF_TYPES = new Set<FullVfsResourceType>(['image', 'file', 'textbook']);
   const refsWithInjectModes = refData.refs.map(ref => ({
     ...ref,
     injectModes: MEDIA_REF_TYPES.has(ref.type)
-      ? (effectiveInjectModes ?? undefined)
+      ? (effectiveInjectModes ?? ref.injectModes)
       : ref.injectModes,
   }));
 
@@ -1168,8 +1168,7 @@ export async function resolveVfsRefs(
 /**
  * 调用后端 vfs_resolve_resource_refs 命令
  *
- * ★ P0修复：使用 batchGetResources 启用缓存层，避免重复解析相同资源
- * ★ HIGH-004: 使用 vfsRefApi.resolveResourceRefsV2 进行统一的错误处理和用户通知
+ * 发送时用一次批量 IPC 获取当前可见的内容，保留相同 sourceId 的各个引用。
  *
  * @param refs VFS 资源引用数组
  * @param notifyOnError 是否在错误时通知用户（默认 true）
@@ -1191,7 +1190,6 @@ async function invokeVfsResolve(
     refs: refs.map(r => ({ sourceId: r.sourceId, type: r.type, hash: r.resourceHash })),
   });
 
-  // ★ P0修复：优先使用带缓存的 batchGetResources
   const { batchGetResources } = await import('../context/vfsRefApiEnhancements');
   const batchResult = await batchGetResources(refs);
 
@@ -1201,9 +1199,8 @@ async function invokeVfsResolve(
 
   // 🔧 P0修复：检查批量查询结果
   if (isErr(batchResult)) {
-    // 缓存查询失败，记录日志并通知用户
     const error = batchResult.error!;
-    logAttachment('backend', 'invoke_vfs_resolve_cache_error', {
+    logAttachment('backend', 'invoke_vfs_resolve_error', {
       error: error.message,
       code: error.code,
       refs: refs.map(r => `${r.sourceId}:${r.resourceHash}`),
@@ -1217,40 +1214,10 @@ async function invokeVfsResolve(
     return [];
   }
 
-  // ★ P0修复：将 Map 转换为数组
-  const resourceMap = batchResult.value;
-  const resolved: ResolvedResource[] = [];
-
-  for (const ref of refs) {
-    const resource = resourceMap.get(ref.sourceId);
-    if (resource) {
-      resolved.push(resource);
-    } else {
-      // 资源未找到，构造一个 found=false 的结果
-      resolved.push({
-        sourceId: ref.sourceId,
-        resourceHash: ref.resourceHash,
-        type: ref.type,
-        name: ref.name,
-        found: false,
-        content: null,
-        path: null,
-        multimodalBlocks: null,
-      });
-    }
-  }
-
-  // 统计缓存命中/未命中情况
-  const foundCount = resolved.filter(r => r.found).length;
-  const cacheHitCount = resourceMap.size;
-  const cacheMissCount = refs.length - cacheHitCount;
-
+  const resolved = batchResult.value;
   logAttachment('backend', 'invoke_vfs_resolve_done', {
     resultCount: resolved.length,
-    foundCount,
-    cacheHitCount,
-    cacheMissCount,
-    cacheHitRate: ((cacheHitCount / refs.length) * 100).toFixed(1) + '%',
+    foundCount: resolved.filter(r => r.found).length,
     results: resolved.map(r => ({
       sourceId: r.sourceId,
       hash: r.resourceHash,
@@ -1259,17 +1226,6 @@ async function invokeVfsResolve(
       type: r.type,
     })),
   }, resolved.some(r => r.found) ? 'success' : 'warning');
-
-  // 开发模式下输出缓存统计
-  if (process.env.NODE_ENV === 'development' && refs.length > 0) {
-    console.log(
-      `${LOG_PREFIX} [缓存统计] 资源解析完成:`,
-      `总数=${refs.length}`,
-      `命中=${cacheHitCount}`,
-      `未命中=${cacheMissCount}`,
-      `命中率=${((cacheHitCount / refs.length) * 100).toFixed(1)}%`
-    );
-  }
 
   return resolved;
 }

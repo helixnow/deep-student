@@ -428,8 +428,9 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
           gateExtractionOnce = false;
           await decisionGate;
           return JSON.stringify({
-            facts: [{ title: '空间A提取偏好', content: '电磁学题先画高斯面示意图', folder: '偏好' }],
-            activities: ['完成了高斯定理推导训练'],
+            facts: [{ title: '空间A提取偏好', content: '电磁学题先画高斯面示意图', folder: '偏好',
+              decision:'retain', evidence:['以后讲电动力学题都先画高斯面示意图'] }],
+            activities: [{content:'完成了高斯定理推导训练', decision:'retain', evidence:['完成了高斯定理推导训练']}],
           });
         }
         if (prompt.includes('压缩段内容')) {
@@ -459,7 +460,7 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
 
     // Start auto-extraction captured at Turn 1 commit in Space A, then immediately use Space B before callback resolves!
     const pendingExtract = svc.extractAndStoreMemory(
-      '以后讲电动力学题都先画高斯面示意图',
+      '以后讲电动力学题都先画高斯面示意图。完成了高斯定理推导训练。',
       '好的，我会在电动力学推导前先给出高斯面示意图。',
       null,
       {
@@ -500,7 +501,7 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
 
     // Restore / replay idempotency: re-running auto-extraction for the same committed (sessionId, messageId, variantId) is a no-op!
     const replayCount = await svc.extractAndStoreMemory(
-      '以后讲电动力学题都先画高斯面示意图',
+      '以后讲电动力学题都先画高斯面示意图。完成了高斯定理推导训练。',
       '好的，我会在电动力学推导前先给出高斯面示意图。',
       null,
       {
@@ -937,7 +938,9 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
       store,
     );
     expect(promptSpaceB.kernel).not.toContain(pinnedSentence);
-    expect(promptSpaceB.kernel).toContain('若尔当标准型');
+    expect(promptSpaceB.kernel).not.toContain('若尔当标准型');
+    const liveB = provider.inspect({spaceId:'grp_SpAcE_B',memoryScope:'space_isolated'});
+    expect(liveB.learnerProfile.weak_points.map(w=>w.knowledge_point)).toContain('若尔当标准型');
     expect(promptSpaceB.delta).toBeNull();
     expect(getMemoryKernelSnapshotWithConn(chatDb, 'sess_move_1')?.generation).toBe(2);
 
@@ -950,7 +953,7 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
     expect(persistedBoundary?.excludedMessageIds).toEqual(expect.arrayContaining(['msg_u1', 'msg_a1']));
   });
 
-  it('[P2-1] preserves includedPreferences across DB snapshot round-trip so Turn 2+ emits SUPERSEDED PREFERENCE delta', async () => {
+  it('[P2-1] preserves includedPreferences across DB round-trip and rotates the prefix on explicit withdrawal', async () => {
     const h = (current = await setupMemoryHost());
     const provider = providerOf(h);
     const chatDb = h.storage.database('chat_v2');
@@ -1060,10 +1063,16 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
       },
       store,
     );
-    expect(turn2.kernel).toBe(turn1.kernel);
-    expect(turn2.delta).toContain('[SUPERSEDED PREFERENCE]');
-    expect(turn2.delta).toContain('explanation_style');
-    expect(turn2.delta).toContain('include historical etymology notes');
+    // Withdrawn data must leave both the prefix and the delta. The new L1
+    // instruction itself still mentions the wording of the superseded style.
+    expect(turn2.kernel).not.toBe(turn1.kernel);
+    expect(turn2.kernel).toContain('give brief bullet answers only');
+    expect(turn2.delta).toBeNull();
+    expect(JSON.stringify(turn2)).not.toContain('include historical etymology notes');
+    const replaced = store.load();
+    expect(replaced?.generation).toBe(2);
+    expect(replaced?.includedPreferences?.others).toEqual([]);
+    expect(replaced?.includedPreferences?.explanation_style).toBeNull();
   });
 
   it('[P2-3] memory_read strips internal _ref: tags and filters related_note_ids by active namespace scope', async () => {

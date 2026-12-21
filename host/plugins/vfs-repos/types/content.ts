@@ -93,6 +93,7 @@ export interface PomodoroRecord {
   createdAt: string; updatedAt?: string; deletedAt?: string;
 }
 export interface CreatePomodoroRecordParams {
+  requestId?: string;
   todoItemId?: string | null; startTime: string; endTime?: string | null;
   duration: number; actualDuration: number; type: string; status: string;
 }

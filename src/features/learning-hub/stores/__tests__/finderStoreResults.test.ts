@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu/types';
+import { useRecentStore } from '@/stores/recentStore';
 
 const apiMocks = vi.hoisted(() => ({
   list: vi.fn(),
   search: vi.fn(),
+  searchInFolder: vi.fn(),
+  get: vi.fn(),
 }));
 
 vi.mock('@/dstu', () => ({
@@ -15,16 +18,18 @@ vi.mock('@/dstu/api', () => ({
   dstu: {
     list: apiMocks.list,
     search: apiMocks.search,
-    searchInFolder: vi.fn(),
+    searchInFolder: apiMocks.searchInFolder,
     listDeleted: vi.fn(),
-    get: vi.fn(),
+    get: apiMocks.get,
   },
 }));
 
-vi.mock('@/shared/result', () => ({ reportError: vi.fn() }));
+vi.mock('@/shared/result', async importOriginal => ({
+  ...await importOriginal<typeof import('@/shared/result')>(), reportError: vi.fn(),
+}));
 vi.mock('@/i18n', () => ({ default: { language: 'en-US', t: (key: string) => key } }));
 
-import { useFinderStore } from '../finderStore';
+import { createFinderPath, useFinderStore } from '../finderStore';
 
 type Deferred<T> = {
   promise: Promise<T>;
@@ -42,6 +47,7 @@ function deferred<T>(): Deferred<T> {
 function node(id: string, size: number): DstuNode {
   return {
     id,
+    sourceId: id,
     path: `/${id}`,
     name: id,
     type: 'file',
@@ -54,6 +60,8 @@ function node(id: string, size: number): DstuNode {
 describe('finderStore result handling', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    for (const mock of Object.values(apiMocks)) mock.mockReset();
+    useRecentStore.getState().clearRecent();
     useFinderStore.getState().reset();
     useFinderStore.setState({
       sortBy: 'updatedAt',
@@ -171,6 +179,141 @@ describe('finderStore result handling', () => {
     useFinderStore.setState({ searchQuery: '课堂' });
     await useFinderStore.getState().executeSearch();
     expect(useFinderStore.getState().items[0]?.metadata).toEqual(metadata);
+  });
+
+  it('invalidates visible results, selection and in-flight responses as soon as the input changes', async () => {
+    const { setSearchQuery, refresh, select } = useFinderStore.getState();
+    const pending = deferred<{ ok: true; value: DstuNode[] }>();
+    const old = node('old', 1);
+    apiMocks.search.mockResolvedValueOnce({ ok: true, value: [old] }).mockReturnValueOnce(pending.promise);
+    setSearchQuery('old');
+    await refresh();
+    select(old.id, 'single');
+    const earlier = refresh({ silent: true });
+    setSearchQuery('new');
+    expect(useFinderStore.getState()).toMatchObject({
+      items: [], selectedIds: new Set(), lastSelectedId: null, searchMeta: null, isLoading: true,
+    });
+    // The 300 ms debounce has not started the next request yet.
+    pending.resolve({ ok: true, value: [old, node('older', 2)] });
+    await earlier;
+    expect(useFinderStore.getState()).toMatchObject({ items: [], isLoading: true, error: null });
+    apiMocks.search.mockResolvedValueOnce({ ok: true, value: [node('new', 3)] });
+    await refresh();
+    expect(useFinderStore.getState().items.map(item => item.id)).toEqual(['new']);
+  });
+
+  it('rejects the first A after A → B → A and restores browsing when a search is cleared', async () => {
+    const { setSearchQuery, refresh } = useFinderStore.getState();
+    const first = deferred<{ ok: false; error: { message: string } }>();
+    const second = deferred<{ ok: true; value: DstuNode[] }>();
+    apiMocks.search.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    setSearchQuery('A');
+    const old = refresh();
+    setSearchQuery('B');
+    setSearchQuery('A');
+    first.resolve({ ok: false, error: { message: 'stale' } });
+    await old;
+    expect(useFinderStore.getState()).toMatchObject({ error: null, isLoading: true, searchQuery: 'A' });
+    const pending = refresh({ silent: true });
+    setSearchQuery('   ');
+    second.resolve({ ok: true, value: [node('A', 1)] });
+    await pending;
+    expect(useFinderStore.getState()).toMatchObject({ isSearching: false, items: [], searchMeta: null });
+    apiMocks.list.mockResolvedValueOnce({ ok: true, value: [node('folder member', 2)] });
+    await refresh({ silent: true });
+    expect(useFinderStore.getState()).toMatchObject({
+      isLoading: false, isSearching: false, items: [{ id: 'folder member' }],
+    });
+  });
+
+  it('searches the selected folder with a trimmed term and keeps a failed search retryable', async () => {
+    const { setSearchQuery, refresh, enterFolder } = useFinderStore.getState();
+    await enterFolder('fld_target', 'Target');
+    apiMocks.searchInFolder.mockResolvedValueOnce({ ok: false, error: { message: 'offline' } })
+      .mockResolvedValueOnce({ ok: true, value: [{
+        ...node('note_target', 8), type: 'note', metadata: { snippet: '产生 ATP。' },
+      }] });
+    setSearchQuery('  ATP  ');
+    await refresh();
+    expect(apiMocks.searchInFolder).toHaveBeenCalledWith('fld_target', 'ATP', expect.objectContaining({ folderId: 'fld_target' }));
+    expect(useFinderStore.getState()).toMatchObject({ error: 'offline', isLoading: false, searchQuery: '  ATP  ' });
+    await refresh();
+    expect(useFinderStore.getState()).toMatchObject({
+      error: null, isLoading: false, items: [{ metadata: { snippetQuery: 'ATP' } }],
+    });
+    setSearchQuery('ATP');
+    expect(useFinderStore.getState().items).toHaveLength(1);
+  });
+
+  it('refreshes membership, tags and source even without a note timestamp change and never targets stale index text', async () => {
+    const { setSearchQuery, refresh } = useFinderStore.getState();
+    setSearchQuery('ATP');
+    for (const metadata of [
+      { tags: [], isMemory: false },
+      { tags: [], isMemory: true },
+      { tags: ['_type:study'], isMemory: true },
+      { tags: ['_type:study'], isMemory: true, matchSource: 'index' },
+    ]) {
+      apiMocks.search.mockResolvedValueOnce({ ok: true, value: [{
+        ...node('same', 4), type: 'note', metadata: { ...metadata, snippet: '产生 ATP。' },
+      }] });
+      await refresh({ silent: true });
+      const actual = useFinderStore.getState().items[0]?.metadata;
+      expect(actual).toMatchObject(metadata);
+      expect(actual?.snippetQuery).toBe(metadata.matchSource ? undefined : 'ATP');
+    }
+  });
+
+  it.each(['', 'ATP'])('keeps recent visits on an outage, retries the current name and prunes only missing IDs (%s)', async term => {
+    const { quickAccessNavigate, setSearchQuery, refresh } = useFinderStore.getState();
+    useRecentStore.getState().addRecent({ id: 'file_x', type: 'file', path: '/old/x.txt', name: 'old' });
+    quickAccessNavigate('recent');
+    setSearchQuery(term);
+    const missing = { ok: false, error: { code: 'NOT_FOUND', message: 'gone' } };
+    apiMocks.get.mockResolvedValueOnce(missing).mockResolvedValueOnce({ ok: false, error: { code: 'NETWORK', message: 'offline' } });
+    await refresh();
+    expect(useRecentStore.getState().getRecentItems()).toHaveLength(1);
+    expect(useFinderStore.getState()).toMatchObject({ isLoading: false, error: 'offline', searchQuery: term });
+    apiMocks.get.mockResolvedValueOnce(missing).mockResolvedValueOnce({ ok: true, value: { ...node('file_x', 8), name: 'ATP.txt' } });
+    await refresh();
+    expect(apiMocks.get).toHaveBeenLastCalledWith('/file_x');
+    expect(useFinderStore.getState()).toMatchObject({ items: [{ name: 'ATP.txt' }], error: null });
+    apiMocks.get.mockResolvedValue(missing);
+    await refresh();
+    expect(useRecentStore.getState().getRecentItems()).toEqual([]);
+    expect(useFinderStore.getState()).toMatchObject({ items: [], error: null });
+  });
+
+  it('does not prune a recent resource from a superseded browse request during search', async () => {
+    const { quickAccessNavigate, setSearchQuery, refresh } = useFinderStore.getState();
+    useRecentStore.getState().addRecent({ id: 'file_x', type: 'file', path: '/file_x', name: 'ATP' });
+    quickAccessNavigate('recent');
+    const pending = deferred<{ ok: false; error: { code: string; message: string } }>();
+    apiMocks.get.mockReturnValue(pending.promise);
+    const request = refresh();
+    await vi.waitFor(() => expect(apiMocks.get).toHaveBeenCalled());
+    setSearchQuery('ATP');
+    pending.resolve({ ok: false, error: { code: 'NOT_FOUND', message: 'gone' } });
+    await request;
+    expect(useRecentStore.getState().getRecentItems()).toHaveLength(1);
+    expect(useFinderStore.getState()).toMatchObject({ items: [], isLoading: true, searchQuery: 'ATP' });
+  });
+
+  it('preserves a newer visit to the same ID during a delayed lookup', async () => {
+    const { quickAccessNavigate, setSearchQuery, refresh } = useFinderStore.getState();
+    const item = { id: 'file_x', type: 'file' as const, path: '/file_x', name: 'old' };
+    useRecentStore.getState().addRecent(item);
+    quickAccessNavigate('recent');
+    setSearchQuery('ATP');
+    const pending = deferred<{ ok: false; error: { code: string; message: string } }>();
+    apiMocks.get.mockReturnValueOnce(pending.promise);
+    const request = refresh();
+    await vi.waitFor(() => expect(apiMocks.get).toHaveBeenCalled());
+    useRecentStore.getState().addRecent({ ...item, name: 'ATP' });
+    pending.resolve({ ok: false, error: { code: 'NOT_FOUND', message: 'gone' } });
+    await request;
+    expect(useRecentStore.getState().getRecentItems()).toMatchObject([{ name: 'ATP' }]);
   });
 
   it('applies Finder front-end sorting to search results', async () => {
@@ -294,7 +437,7 @@ describe('finderStore result handling', () => {
     useFinderStore.setState({
       searchQuery: '',
       isSearching: false,
-      currentPath: { folderId: null, folderName: 'Trash', folderPath: '/trash', viewKind: 'trash' },
+      currentPath: createFinderPath({ viewKind: 'trash' }),
     });
     await useFinderStore.getState().loadItems();
     expect(useFinderStore.getState().items.map((item) => item.id).sort()).toEqual([

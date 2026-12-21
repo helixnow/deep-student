@@ -205,6 +205,7 @@
       "resumeAutomations": "恢复自动化",
       "resumeAutomationsConfirm": "恢复定时自动化？它们可能会再次开始运行。",
       "confirmResumeAutomations": "确认恢复自动化",
+      "externalStopFailed": "已暂停本机 AI。部分外部任务未确认停止，请在对话中检查并重试。",
       "stopFailed": "断电失败，请重试。",
       "resumeFailed": "恢复失败，请重试。"
     },
@@ -1179,6 +1180,8 @@
       "clear": "清除搜索"
     },
     "searchOverlay": {
+      "titleGroup": "标题与路径",
+      "backgroundHint": "Ctrl/⌘ + 点击在后台标签打开",
       "bodyGroup": "正文命中",
       "expandMatches": "展开本篇匹配",
       "previewHint": "↑↓ 选择 · Alt+↓ 预览 · Enter 打开 · Esc 返回",

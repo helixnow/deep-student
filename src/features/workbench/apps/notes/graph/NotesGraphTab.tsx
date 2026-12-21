@@ -3,12 +3,12 @@
  *
  * 数据链路（后端优先）：notes_get_backlinks / notes_get_outgoing_links
  * 读持久 note_links 图（见 backlinksBackend.ts）。后端不可用（VFS 未配置、
- * 纯 Web 环境）时回退为客户端解析当前笔记正文的出链 —— 单次内容读取，
- * 与背链面板的降级策略一致，此时仅有 1 度出链且 UI 有提示。
+ * 纯 Web 环境）时回退为有界的客户端正文扫描。
  *
  * 渲染层（@xyflow/react）经 React.lazy 懒加载，不进启动 chunk。
  */
 
+import { watchNoteFolderChanges } from '@/dstu/watchNoteFolderChanges';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CircleNotch, Graph } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
@@ -20,6 +20,10 @@ import { getErrorMessage as formatSystemError } from '@/utils/errorUtils';
 import { learningPropsFromMetadata } from '@/features/notes/noteLearningProps';
 import {
   createWikiLinkIndex,
+  extractNoteAliases,
+  isNoteReference,
+  resolveNoteLink,
+  type WikiLink,
   getWikiLinkRelationships,
   parseNoteLinks,
 } from '@/features/notes/wikilinks';
@@ -200,7 +204,7 @@ async function populateGlobalOutgoingMap(
   } catch (backendError) {
     // 后端链接图不可用时降级为有界并发扫描客户端正文双链；若正文读取也全部失败则显式进入错误态
     const index = createWikiLinkIndex(
-      workspaceNotes.map((node) => ({ id: node.id, title: node.name })),
+      workspaceNotes.map((node) => ({ id: node.id, title: node.name, path: node.path, metadata: node.metadata })),
     );
     const limit = pLimit(8);
     const candidateNotes = workspaceNotes.slice(0, MAX_GLOBAL_CLIENT_SCAN_NOTES);
@@ -211,8 +215,8 @@ async function populateGlobalOutgoingMap(
           try {
             const res = await dstu.getContent(node.path);
             if (!res.ok) return { sourceId: node.id, content: '' };
-            readableCount += 1;
             const content = typeof res.value === 'string' ? res.value : await res.value.text();
+            readableCount += 1;
             return { sourceId: node.id, content };
           } catch {
             return { sourceId: node.id, content: '' };
@@ -224,9 +228,9 @@ async function populateGlobalOutgoingMap(
       if (!content) continue;
       const entries: OutgoingTargetEntry[] = [];
       for (const link of parseNoteLinks(content)) {
-        const resolved = index.resolve(link.target);
+        const resolved = resolveNoteLink(index, link);
         if (resolved.noteId) {
-          const isNoteref = link.raw.startsWith('[') && !link.raw.startsWith('[[');
+          const isNoteref = isNoteReference(link);
           entries.push({ targetId: resolved.noteId, kind: isNoteref ? 'noteref' : 'wikilink' });
         }
       }
@@ -300,14 +304,14 @@ async function buildClientFallbackGraph(
   const fetchedEntries = await Promise.all(
     workspaceNotes.map((node) =>
       limit(async () => [node.id, {
-        title: node.name,
+        title: node.name, path: node.path, metadata: node.metadata,
         content: await readNoteTextSafe(node.path).catch(() => ''),
       }] as const),
     ),
   );
 
-  const noteEntries = new Map<string, { title: string; content: string }>([
-    [activeNote.id, { title: activeNote.name, content: activeContent }],
+  const noteEntries = new Map([
+    [activeNote.id, { title: activeNote.name, path: activeNote.path, metadata: activeNote.metadata, content: activeContent }] as const,
     ...fetchedEntries,
   ]);
   const relationships = getWikiLinkRelationships(noteEntries);
@@ -329,12 +333,13 @@ async function buildClientFallbackGraph(
     }
   };
 
-  const addEdge = (source: string, target: string) => {
+  const addEdge = (source: string, target: string, link: WikiLink) => {
     if (source === target) return;
-    const key = `${source}->${target}:wikilink`;
+    const kind = isNoteReference(link) ? 'noteref' : 'wikilink';
+    const key = `${source}->${target}:${kind}`;
     if (edgeKeys.has(key)) return;
     edgeKeys.add(key);
-    edges.push({ id: `e-${edges.length}`, source, target, kind: 'wikilink' });
+    edges.push({ id: `e-${edges.length}`, source, target, kind });
   };
 
   addNode({ id: activeNote.id, title: activeNote.name, degree: 0, exists: true });
@@ -348,7 +353,7 @@ async function buildClientFallbackGraph(
       degree: 1,
       exists: true,
     });
-    addEdge(activeNote.id, rel.targetId);
+    addEdge(activeNote.id, rel.targetId, rel.link);
     oneHopExistingIds.push(rel.targetId);
   }
   for (const inbound of relationships.inboundByNoteId[activeNote.id] ?? []) {
@@ -359,14 +364,14 @@ async function buildClientFallbackGraph(
       degree: 1,
       exists: true,
     });
-    addEdge(inbound.sourceId, activeNote.id);
+    addEdge(inbound.sourceId, activeNote.id, inbound.link);
     oneHopExistingIds.push(inbound.sourceId);
   }
   for (const unresolved of relationships.unresolved) {
     if (unresolved.sourceId !== activeNote.id) continue;
     const id = ghostNodeId(unresolved.link.target);
     addNode({ id, title: unresolved.link.target, degree: 1, exists: false });
-    addEdge(activeNote.id, id);
+    addEdge(activeNote.id, id, unresolved.link);
   }
 
   if (depth === 2) {
@@ -380,7 +385,7 @@ async function buildClientFallbackGraph(
           degree: 2,
           exists: true,
         });
-        addEdge(hopId, rel.targetId);
+        addEdge(hopId, rel.targetId, rel.link);
       }
       for (const inbound of relationships.inboundByNoteId[hopId] ?? []) {
         if (inbound.sourceId === hopId) continue;
@@ -390,13 +395,13 @@ async function buildClientFallbackGraph(
           degree: 2,
           exists: true,
         });
-        addEdge(inbound.sourceId, hopId);
+        addEdge(inbound.sourceId, hopId, inbound.link);
       }
       for (const unresolved of relationships.unresolved) {
         if (unresolved.sourceId !== hopId) continue;
         const id = ghostNodeId(unresolved.link.target);
         addNode({ id, title: unresolved.link.target, degree: 2, exists: false });
-        addEdge(hopId, id);
+        addEdge(hopId, id, unresolved.link);
       }
     }
   }
@@ -476,6 +481,9 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
 
   const scheduleWatchRefresh = useCallback(
     (changedNoteId?: string) => {
+      // A read overtaken by this event must not commit or clear dirty IDs.
+      ++loadSequenceRef.current;
+      ++globalSequenceRef.current;
       if (typeof changedNoteId === 'string' && changedNoteId) {
         dirtyGlobalNoteIdsRef.current.add(changedNoteId);
       } else {
@@ -495,23 +503,24 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
   // 图谱可见期间监听笔记更新：保存/改名/幽灵节点创建后延迟刷新（全库模式仅增量拉取变更笔记出链）
   useEffect(() => {
     if (!open || (!activeNoteId && graphScope === 'local')) return undefined;
+    const unwatchFolder = watchNoteFolderChanges(scheduleWatchRefresh);
     const unwatch = dstu.watch('*', (event) => {
-      if (event.type === 'deleted' || event.type === 'purged') {
-        const deletedId = event.node?.id ?? event.path.replace(/^\/(?:_trash\/)?/, '');
-        if (deletedId) {
-          globalOutgoingCacheRef.current?.delete(deletedId);
-          dirtyGlobalNoteIdsRef.current.delete(deletedId);
+      const node = event.node;
+      if (node?.type && node.type !== 'note' && node.type !== 'folder') return;
+      // A title, alias or folder change can resolve links in other notes.
+      // Keep the single-source fast path for ordinary content saves.
+      if (event.type === 'updated' && node?.type === 'note') {
+        const previous = notesRef.current.find((entry) => entry.id === node.id);
+        if (previous?.name === node.name &&
+          JSON.stringify(extractNoteAliases(previous)) === JSON.stringify(extractNoteAliases(node))) {
+          scheduleWatchRefresh(node.id);
+          return;
         }
-        if (deletedId === activeNoteId && watchTimerRef.current !== null) {
-          window.clearTimeout(watchTimerRef.current);
-          watchTimerRef.current = null;
-        }
-        return;
       }
-      if (event.type !== 'updated' || event.node?.type !== 'note') return;
-      scheduleWatchRefresh(event.node.id);
+      scheduleWatchRefresh();
     });
     return () => {
+      unwatchFolder();
       unwatch();
       if (watchTimerRef.current !== null) {
         window.clearTimeout(watchTimerRef.current);
@@ -596,9 +605,9 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
     );
     const dirtySnapshot =
       dirtyGlobalNoteIdsRef.current.size > 0 ? new Set(dirtyGlobalNoteIdsRef.current) : null;
-    dirtyGlobalNoteIdsRef.current.clear();
-
     if (workspaceNotes.length <= 1) {
+      globalOutgoingCacheRef.current = null;
+      dirtyGlobalNoteIdsRef.current.clear();
       hasLoadedGlobalOnceRef.current = true;
       setGlobalEdges([]);
       setGlobalBackendError(null);
@@ -616,7 +625,9 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
       dirtySnapshot,
     ).then((result) => {
       if (disposed || seq !== globalSequenceRef.current) return;
-      globalOutgoingCacheRef.current = result.outgoingBySource;
+      // Partial client results must never seed a successful incremental load.
+      globalOutgoingCacheRef.current = result.source === 'backend' ? result.outgoingBySource : null;
+      dirtyGlobalNoteIdsRef.current.clear();
       setGlobalEdges(projectEdgesFromOutgoingMap(workspaceNotes, result.outgoingBySource));
       if (result.backendError) {
         const msg = getErrorMessage(
@@ -637,7 +648,7 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
     return () => {
       disposed = true;
     };
-  }, [graphScope, notes.length, open, refreshVersion]);
+  }, [globalNodes, graphScope, open, refreshVersion]);
 
   useEffect(() => {
     const sequence = ++loadSequenceRef.current;
@@ -699,10 +710,10 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
   }, [activeNoteId, activeNote?.name, depth, graphScope, open, refreshVersion]);
 
   const openGraphNode = useCallback(async (
-    graphNode: Pick<LocalGraphNodeDatum, 'id' | 'title'>,
+    graphNode: Pick<LocalGraphNodeDatum, 'id' | 'title'> & { exists?: boolean },
     allowActive = false,
   ) => {
-    if (!allowActive && graphNode.id === activeNoteId) return;
+    if (graphNode.exists === false || (!allowActive && graphNode.id === activeNoteId)) return;
     setOpenError(null);
     const known = notesRef.current.find((node) => node.type === 'note' && node.id === graphNode.id);
     const resource: DstuNode = known ?? {

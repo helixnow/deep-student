@@ -16,7 +16,7 @@ import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import type { AttachmentMeta, ImageInjectMode, PdfInjectMode, AttachmentInjectModes, PdfProcessingStatus } from '../../core/types/common';
 import { DEFAULT_IMAGE_INJECT_MODES, DEFAULT_PDF_INJECT_MODES } from '../../core/types/common';
-import { getMediaTypeForAttachment } from './injectModeUtils';
+import { getMediaTypeForAttachment, isTerminalProcessingStage } from './injectModeUtils';
 import { logAttachment } from '../../debug/chatV2Logger';
 
 // ============================================================================
@@ -99,6 +99,7 @@ const ToggleTag: React.FC<ToggleTagProps> = memo(({
       variant="ghost"
       size="sm"
       onClick={onToggle}
+      aria-pressed={selected}
       disabled={disabled || processingNotReady}
       title={processingNotReady ? `${label}...` : title}
       className={cn(
@@ -174,10 +175,7 @@ const ImageModeSelector: React.FC<ImageModeSelectorProps> = memo(({
     onChange(newModes);
   }, [selectedModes, onChange]);
 
-  const isProcessing = !!processingStatus
-    && processingStatus.stage !== 'completed'
-    && processingStatus.stage !== 'completed_with_issues'
-    && processingStatus.stage !== 'error';
+  const isProcessing = !!processingStatus && !isTerminalProcessingStage(processingStatus.stage);
   const readyModes = new Set(processingStatus?.readyModes || []);
   
   // ★ P1 收紧：不再乐观认定 image 模式立即可用。
@@ -189,7 +187,7 @@ const ImageModeSelector: React.FC<ImageModeSelectorProps> = memo(({
   };
 
   return (
-    <div className={cn('inline-flex items-center gap-1', className)}>
+    <div className={cn('inline-flex min-w-0 flex-wrap items-center gap-1', className)}>
       <ToggleTag
         selected={selectedModes.includes('image')}
         onToggle={() => handleToggle('image')}
@@ -266,10 +264,7 @@ const PdfModeSelector: React.FC<PdfModeSelectorProps> = memo(({
   }, [selectedModes, onChange]);
 
   // 🆕 检查模式是否已就绪
-  const isProcessing = !!processingStatus
-    && processingStatus.stage !== 'completed'
-    && processingStatus.stage !== 'completed_with_issues'
-    && processingStatus.stage !== 'error';
+  const isProcessing = !!processingStatus && !isTerminalProcessingStage(processingStatus.stage);
   const readyModes = new Set(processingStatus?.readyModes || []);
   
   const isModeReady = (mode: PdfInjectMode) => {
@@ -278,7 +273,7 @@ const PdfModeSelector: React.FC<PdfModeSelectorProps> = memo(({
   };
 
   return (
-    <div className={cn('inline-flex items-center gap-1', className)}>
+    <div className={cn('inline-flex min-w-0 flex-wrap items-center gap-1', className)}>
       <ToggleTag
         selected={selectedModes.includes('text')}
         onToggle={() => handleToggle('text')}

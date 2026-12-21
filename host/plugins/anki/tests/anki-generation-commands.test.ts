@@ -18,6 +18,7 @@ import type { DocsService } from '../../media/api.ts';
 import { DocumentProcessingService } from '../src/document-processing.ts';
 import { buildOcclusionDraftMarker, OCCLUSION_FIELD } from '../api.ts';
 import { documentRunRegistry, runningTaskHandles } from '../src/enhanced-service.ts';
+import { isStreaming } from '../src/streaming-anki-cancel.ts';
 import { insertDocumentTask } from '../repository/document-processing.ts';
 import { createAnkiTestEnv, type AnkiTestEnv } from './env.ts';
 
@@ -935,5 +936,257 @@ describe('src/cmd/enhanced_anki.rs::start/resume/trigger', () => {
     await expect(
       noGeneration.host.invoke('trigger_task_processing', { taskId: tasks[0]!.id }),
     ).rejects.toMatchObject({ error_type: 'Configuration' });
+  });
+});
+
+describe('document queue lifecycle across controls and retries', () => {
+  const waitForIdle = (id: string) => waitFor(() => !runningTaskHandles.has(id), 'worker release');
+
+  it('does not start a stream or overwrite Cancelled when configuration arrives late', async () => {
+    let release!: () => void;
+    llmControl.configGate = new Promise<void>(resolve => { release = resolve; });
+    streamControl.chunks = [cardJson('late', 'discard')];
+    const documentId = await shared.host.invoke<string>('start_enhanced_document_processing', {
+      documentContent: 'cancel while reading model configuration',
+      originalDocumentName: 'cancel during config',
+      options: options(),
+    });
+    const processor = new DocumentProcessingService(shared.storage.database('mistakes'));
+    const [task] = processor.getDocumentTasks(documentId);
+    expect(task!.status).toBe('Processing');
+    await shared.host.invoke('cancel_document_processing', { documentId });
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await waitForIdle(task!.id);
+    expect(processor.getTask(task!.id).status).toBe('Cancelled');
+    expect(streamControl.sessionIds).toEqual([]);
+    expect(await shared.host.invoke('get_document_cards', { documentId })).toEqual([]);
+  });
+
+  it('allows only one claim when two surfaces retry the same segment at once', async () => {
+    const task = seedTask(shared, 'doc-concurrent-retry', 0, 'Failed');
+    const results = await Promise.allSettled([
+      shared.host.invoke('trigger_task_processing', { taskId: task.id }),
+      shared.host.invoke('trigger_task_processing', { taskId: task.id }),
+    ]);
+    await waitForIdle(task.id);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(streamControl.sessionIds).toEqual([task.id]);
+  });
+
+  it('enqueues cards recovered by a manual retry and respects the remaining segment budget', async () => {
+    const db = shared.storage.database('mistakes');
+    const processor = new DocumentProcessingService(db);
+    const [documentId, tasks] = await processor.processDocumentAndCreateTasks(
+      'partially generated document', 'partial retry',
+      options({ max_cards_per_mistake: 2, max_cards_total: 2, deck_name: 'Retry deck' }),
+    );
+    const id = tasks[0]!.id;
+    const first = cardJson('previous', 'kept');
+    const partial = vi.spyOn(streamingDouble, 'singleShotCompletion').mockImplementationOnce(
+      async (_config, _body, _apiKey, _sessionId, _context, _opts, onDelta) => {
+        onDelta?.(first + '<<<ANKI_CARD_JSON_END>>>');
+        throw new Error('connection interrupted');
+      },
+    );
+    try {
+      await shared.host.invoke('trigger_task_processing', { taskId: id });
+      await waitForIdle(id);
+    } finally {
+      partial.mockRestore();
+    }
+    expect(processor.getTask(id).status).toBe('Failed');
+    const kept = await shared.host.invoke<AnkiCard[]>('get_document_cards', { documentId });
+    expect(kept).toHaveLength(1);
+    streamControl.chunks = [first, cardJson('recovered', 'second'), cardJson('excess', 'third')];
+    await shared.host.invoke('trigger_task_processing', { taskId: id });
+    await waitForIdle(id);
+    const cards = await shared.host.invoke<AnkiCard[]>('get_document_cards', { documentId });
+    expect(processor.getTask(id).status).toBe('Completed');
+    expect(cards.map(card => card.front).sort()).toEqual(['previous', 'recovered']);
+    expect(cards).toContainEqual(expect.objectContaining({ id: kept[0]!.id }));
+    for (const card of cards) {
+      expect(card.task_id).toBe(id);
+      expect(db.pluck('SELECT COUNT(*) FROM fsrs_card_states WHERE anki_card_id = ?1', [card.id])).toBe(1);
+    }
+  });
+
+  it('does not create a pending repair task after cancellation while the provider drains', async () => {
+    const db = shared.storage.database('mistakes');
+    const processor = new DocumentProcessingService(db);
+    let release!: () => void;
+    streamControl.gate = new Promise<void>(resolve => { release = resolve; });
+    const documentId = 'doc-cancel-repair';
+    const task = seedTask(shared, documentId, 0, 'Pending');
+    await shared.host.invoke('resume_document_processing', { documentId });
+    await waitFor(() => streamControl.sessionIds.includes(task.id), 'provider waiting');
+    db.run(`INSERT INTO anki_cards
+      (id, task_id, front, back, tags_json, images_json, is_error_card, error_content,
+       card_order_in_task, created_at, updated_at, extra_fields_json)
+      VALUES ('error-waiting', ?1, 'fragment', '', '[]', '[]', 1, ?2, 0, ?3, ?3, '{}')`,
+      [task.id, 'truncated {"front":"photosynthesis', task.created_at]);
+    await shared.host.invoke('cancel_document_processing', { documentId });
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await waitForIdle(task.id);
+    expect(processor.getDocumentTasks(documentId).map(row => row.status)).toEqual(['Cancelled']);
+    expect(db.pluck("SELECT error_content FROM anki_cards WHERE id = 'error-waiting'"))
+      .toBe('truncated {"front":"photosynthesis');
+  });
+
+  it('keeps the resumed stream cancellable after the old request settles', async () => {
+    const documentId = 'doc-overlapping-resume';
+    const task = seedTask(shared, documentId, 0, 'Pending');
+    let releaseFirst!: () => void;
+    let releaseNext!: () => void;
+    streamControl.gate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    await shared.host.invoke('resume_document_processing', { documentId });
+    await waitFor(() => streamControl.sessionIds.length === 1, 'first stream');
+    await shared.host.invoke('pause_document_processing', { documentId });
+    streamControl.gate = new Promise<void>(resolve => { releaseNext = resolve; });
+    await shared.host.invoke('resume_document_processing', { documentId });
+    await waitFor(() => streamControl.sessionIds.length === 2, 'resumed stream');
+    releaseFirst();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const stillStreaming = await isStreaming(task.id);
+    const current = documentRunRegistry.get(documentId)?.current_task_id;
+    await shared.host.invoke('cancel_document_processing', { documentId });
+    releaseNext();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(stillStreaming).toBe(true);
+    expect(current).toBe(task.id);
+    expect(new DocumentProcessingService(shared.storage.database('mistakes')).getTask(task.id).status)
+      .toBe('Cancelled');
+  });
+
+  it('adds the valid cards of a retried segment to review even when its siblings are paused', async () => {
+    const documentId = 'doc-retry-with-paused';
+    const task = seedTask(shared, documentId, 0, 'Truncated');
+    seedTask(shared, documentId, 1, 'Paused');
+    streamControl.chunks = [cardJson('retried', 'usable')];
+    await shared.host.invoke('trigger_task_processing', { taskId: task.id });
+    await waitForIdle(task.id);
+    const cards = await shared.host.invoke<AnkiCard[]>('get_document_cards', { documentId });
+    expect(cards).toHaveLength(1);
+    const db = shared.storage.database('mistakes');
+    expect(db.pluck('SELECT COUNT(*) FROM fsrs_card_states WHERE anki_card_id = ?1', [cards[0]!.id])).toBe(1);
+    expect(shared.host.eventsNamed('fsrs://changed')).toContainEqual(
+      expect.objectContaining({ entityIds: [cards[0]!.id] }),
+    );
+    expect(shared.host.eventsNamed('anki_generation_event')).not.toContainEqual({
+      DocumentProcessingCompleted: { document_id: documentId },
+    });
+  });
+
+  it('does not finish the document before an overlapping retry has settled', async () => {
+    const documentId = 'doc-running-and-retrying';
+    const active = seedTask(shared, documentId, 0, 'Pending');
+    const retry = seedTask(shared, documentId, 1, 'Failed');
+    let releaseOriginal!: () => void;
+    let releaseRetry!: () => void;
+    streamControl.gate = new Promise<void>(resolve => { releaseOriginal = resolve; });
+    await shared.host.invoke('resume_document_processing', { documentId });
+    await waitFor(() => streamControl.sessionIds.includes(active.id), 'original start');
+    streamControl.gate = new Promise<void>(resolve => { releaseRetry = resolve; });
+    await shared.host.invoke('trigger_task_processing', { taskId: retry.id });
+    await waitFor(() => streamControl.sessionIds.includes(retry.id), 'concurrent retry');
+    const completions = () => shared.host.eventsNamed('anki_generation_event').filter(
+      event => typeof event === 'object' && event !== null && 'DocumentProcessingCompleted' in event,
+    );
+    releaseOriginal();
+    await waitForIdle(active.id);
+    const early = completions();
+    releaseRetry();
+    await waitForIdle(retry.id);
+    expect(early).toHaveLength(0);
+    expect(completions()).toHaveLength(1);
+  });
+
+  it('drains every waiting retry once after a partial batch failure without mixing documents', async () => {
+    const documentId = 'doc-drain';
+    const tasks = Array.from({ length: 8 }, (_, i) => seedTask(shared, documentId, i, 'Failed'));
+    const other = seedTask(shared, 'doc-unrelated', 0, 'Failed');
+    let release!: () => void;
+    streamControl.gate = new Promise<void>(resolve => { release = resolve; });
+    const interrupted = vi.spyOn(streamingDouble, 'singleShotCompletion').mockRejectedValueOnce(new Error('offline'));
+    try {
+      await Promise.all([...tasks, other].map(task => shared.host.invoke('trigger_task_processing', { taskId: task.id })));
+      await waitFor(() => streamControl.sessionIds.includes(other.id), 'unrelated document starts');
+      release();
+      await Promise.all([...tasks, other].map(task => waitForIdle(task.id)));
+      const processor = new DocumentProcessingService(shared.storage.database('mistakes'));
+      expect(processor.getDocumentTasks(documentId).map(task => task.status))
+        .toEqual(['Failed', ...Array(7).fill('Completed')]);
+      expect(processor.getTask(other.id).status).toBe('Completed');
+      expect(interrupted).toHaveBeenCalledTimes(9);
+      expect(new Set(streamControl.sessionIds)).toHaveLength(8);
+    } finally {
+      interrupted.mockRestore();
+    }
+  });
+
+  it('limits concurrent bulk retries and cancels the waiting segments with the document', async () => {
+    const documentId = 'doc-retry-bulk';
+    const tasks = Array.from({ length: 8 }, (_, i) => seedTask(shared, documentId, i, 'Failed'));
+    let release!: () => void;
+    streamControl.gate = new Promise<void>(resolve => { release = resolve; });
+    await Promise.all(tasks.map(task => shared.host.invoke('trigger_task_processing', { taskId: task.id })));
+    await waitFor(() => streamControl.sessionIds.length >= 5, 'first batch');
+    const started = [...streamControl.sessionIds];
+    await shared.host.invoke('cancel_document_processing', { documentId });
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(started).toHaveLength(5);
+    expect(streamControl.sessionIds).toEqual(started);
+    const processor = new DocumentProcessingService(shared.storage.database('mistakes'));
+    expect(processor.getDocumentTasks(documentId).map(task => task.status)).toEqual(Array(8).fill('Cancelled'));
+    expect(tasks.some(task => runningTaskHandles.has(task.id))).toBe(false);
+  });
+
+  it('keeps the last command when pause and resume arrive back to back', async () => {
+    const documentId = 'doc-pause-then-resume';
+    const task = seedTask(shared, documentId, 0, 'Processing');
+    const pipeline = shared.host.ctx.anki.pipeline;
+    await Promise.all([pipeline.pauseDocumentProcessing(documentId), pipeline.resumeDocumentProcessing(documentId)]);
+    await waitForIdle(task.id);
+    expect(new DocumentProcessingService(shared.storage.database('mistakes')).getTask(task.id).status)
+      .toBe('Completed');
+    expect(streamControl.sessionIds).toEqual([task.id]);
+  });
+
+  it('rolls back all state transitions if one segment cannot be cancelled', async () => {
+    const documentId = 'doc-failed-cancel';
+    const db = shared.storage.database('mistakes');
+    seedTask(shared, documentId, 0, 'Pending');
+    seedTask(shared, documentId, 1, 'Pending');
+    db.run(`CREATE TEMP TRIGGER reject_cancel BEFORE UPDATE ON document_tasks
+      WHEN NEW.document_id = 'doc-failed-cancel' AND NEW.segment_index = 1
+      BEGIN SELECT RAISE(ABORT, 'test status failure'); END`);
+    try {
+      await expect(shared.host.invoke('cancel_document_processing', { documentId }))
+        .rejects.toMatchObject({ error_type: 'Database' });
+      const processor = new DocumentProcessingService(db);
+      expect(processor.getDocumentTasks(documentId).map(task => task.status)).toEqual(['Pending', 'Pending']);
+      expect(shared.host.eventsNamed('anki_generation_event')).toEqual([]);
+    } finally {
+      db.run('DROP TRIGGER reject_cancel');
+    }
+  });
+
+  it('rolls back the first segments if writing a later segment fails', async () => {
+    const db = shared.storage.database('mistakes');
+    db.run(`CREATE TEMP TRIGGER reject_segment BEFORE INSERT ON document_tasks
+      WHEN NEW.original_document_name = 'broken document' AND NEW.segment_index = 1
+      BEGIN SELECT RAISE(ABORT, 'test write failure'); END`);
+    try {
+      await expect(shared.host.invoke('start_enhanced_document_processing', {
+        documentContent: '早'.repeat(210) + '\n\n' + '晚'.repeat(210),
+        originalDocumentName: 'broken document',
+        options: options({ max_tokens: 512, segment_overlap_size: 0 }),
+      })).rejects.toMatchObject({ error_type: 'Database' });
+      expect(db.pluck("SELECT COUNT(*) FROM document_tasks WHERE original_document_name = 'broken document'")).toBe(0);
+    } finally {
+      db.run('DROP TRIGGER reject_segment');
+    }
   });
 });

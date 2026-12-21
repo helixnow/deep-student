@@ -5,6 +5,7 @@
 
 import type { Crepe } from '@milkdown/crepe';
 import type { Ctx } from '@milkdown/kit/ctx';
+import type { SelectionBookmark } from '@milkdown/prose/state';
 import type { AgentHighlightMeta, AgentHighlightState } from './plugins/agentHighlight';
 import type { CrepePluginsOptions } from './plugins';
 import type { CrepeFormattingState } from './formattingState';
@@ -33,6 +34,9 @@ export interface CrepeBlockActionsHost {
 export type CrepeSelectionSnapshot = {
   from: number;
   to: number;
+  /** Preserve direction and selection type when extending the editor window. */
+  bookmark?: SelectionBookmark;
+  noteId?: string;
 };
 
 export type CrepeAgentInsertResult = {
@@ -172,7 +176,7 @@ export interface CrepeEditorApi {
      * 避免旧行为在遍历中被后续同名标题覆盖、最终落到最后一个。
      */
     occurrence?: number
-  ) => void;
+  ) => boolean | void;
   
   /** 获取底层 Crepe 实例（高级用法） */
   getCrepe: () => Crepe | null;

@@ -5,6 +5,8 @@
  * - makeUncertaintyHighlightPlugin: remark plugin that wraps text matching highlight spans in <mark> elements
  */
 
+import { maskMarkdownCode } from './markdownCodeRanges';
+
 export type HighlightSpan = { start: number; end: number; reason?: string };
 
 export type ParsedChainOfThought = {
@@ -19,7 +21,7 @@ export type ParsedChainOfThought = {
 const THINKING_PROBE_RE = /<think/i;
 // 交替 + 反向引用：<thinking>…</thinking> 与 <think>…</think> 一次匹配，
 // 同位置优先 thinking（交替顺序），闭合标签必须与开启标签一致
-const THINKING_TAG_RE = /<(thinking|think)[^>]*>([\s\S]*?)<\/\1>\s*/i;
+const THINKING_TAG_RE = /<(thinking|think)(?=[\s>])[^>]*>([\s\S]*?)<\/\1>\s*/i;
 
 /**
  * 解析思维链内容：同时支持 <thinking>…</thinking> 与 <think>…</think>
@@ -32,14 +34,16 @@ const THINKING_TAG_RE = /<(thinking|think)[^>]*>([\s\S]*?)<\/\1>\s*/i;
 export function parseChainOfThought(content: string): ParsedChainOfThought | null {
   if (!content || !THINKING_PROBE_RE.test(content)) return null;
 
-  const match = THINKING_TAG_RE.exec(content);
+  // 示例代码中常包含成对的 <think> 标签，不能移出代码块或当作思考过程。
+  const code = maskMarkdownCode(content);
+  const match = THINKING_TAG_RE.exec(code.text);
   if (!match) return null;
 
-  const thinkingContent = (match[2] || '').trim();
+  const thinkingContent = code.restore(match[2].trim());
   // 按索引切片拼接（原实现用 content.replace(match[0], …) 会对全文再扫描一次）
-  const mainContent = (
-    content.slice(0, match.index) + content.slice(match.index + match[0].length)
-  ).trim();
+  const mainContent = code.restore((
+    code.text.slice(0, match.index) + code.text.slice(match.index + match[0].length)
+  ).trim());
   return { thinkingContent, mainContent };
 }
 

@@ -41,7 +41,7 @@ export function ocrPageText(page: StoredOcrPage): string {
 
 export function hasAnyNonEmptyOcrPage(pages: Iterable<StoredOcrPage>): boolean {
   for (const page of pages) {
-    if (Array.from(rustTrim(ocrPageText(page))).length >= 1) return true;
+    if (ocrPageText(page) !== '') return true;
   }
   return false;
 }
@@ -56,40 +56,33 @@ function parseBbox(raw: unknown): StoredOcrBlock['bbox'] {
   return { x, y, width, height };
 }
 
-export interface StoredOcrState {
-  readonly pages: Map<string, StoredOcrPage>;
-  /**
-   * Number of leading preview pages already covered by a previous OCR pass
-   * (from explicit `covered_pages`/`coveredPages`, or legacy snake_case `total_pages`
-   * which always recorded `preview.pages.length`). `0` when unknown.
-   */
-  readonly coveredPages: number;
-}
-
 /**
- * Parses `files.ocr_pages_json` into a per-page map plus legacy coverage watermark.
+ * Parses `files.ocr_pages_json` into a per-page map.
  *
  * - Non-empty recognized pages keep their blocks.
  * - Succeeded blank pages (`blocks: []` or `""` in legacy arrays) are retained as
  *   `blocks: []` so genuinely blank divider pages are not re-OCR'd endlessly.
  * - Failed pages (`__OCR_FAILED__` or omitted indices) are excluded so retries cover them.
  */
-export function parseStoredOcrState(json: string | null | undefined): StoredOcrState {
+export function parseStoredOcrPagesMap(
+  json: string | null | undefined,
+  previewPages: readonly PreviewPage[] = [],
+): Map<string, StoredOcrPage> {
   const result = new Map<string, StoredOcrPage>();
-  if (json === null || json === undefined) return { pages: result, coveredPages: 0 };
+  if (json === null || json === undefined) return result;
   const trimmed = rustTrim(json);
-  if (trimmed === '') return { pages: result, coveredPages: 0 };
+  if (trimmed === '') return result;
 
   let value: unknown;
   try {
     value = JSON.parse(trimmed);
   } catch {
-    return { pages: result, coveredPages: 0 };
+    return result;
   }
 
   if (Array.isArray(value)) {
     if (!value.every((item) => item === null || typeof item === 'string')) {
-      return { pages: result, coveredPages: 0 };
+      return result;
     }
     value.forEach((item, index) => {
       if (item === null) return;
@@ -100,14 +93,15 @@ export function parseStoredOcrState(json: string | null | undefined): StoredOcrS
         : [{ text: item as string, bbox: { ...DEFAULT_BBOX } }];
       result.set(ocrPageKey(index), { pageIndex: index, blocks });
     });
-    return { pages: result, coveredPages: 0 };
+    return result;
   }
 
-  if (value === null || typeof value !== 'object') return { pages: result, coveredPages: 0 };
+  if (value === null || typeof value !== 'object') return result;
   const record = value as Record<string, unknown>;
   const rawPages = Array.isArray(record['pages']) ? record['pages'] : null;
-  if (rawPages === null) return { pages: result, coveredPages: 0 };
+  if (rawPages === null) return result;
 
+  const failed = new Set<string>();
   rawPages.forEach((entry, index) => {
     if (entry === null || typeof entry !== 'object') return;
     const pageRecord = entry as Record<string, unknown>;
@@ -155,40 +149,39 @@ export function parseStoredOcrState(json: string | null | undefined): StoredOcrS
 
     if (finalBlocks !== null) {
       result.set(ocrPageKey(pageIndex), { pageIndex, blocks: finalBlocks });
+    } else {
+      failed.add(ocrPageKey(pageIndex));
     }
   });
 
-  const explicitCovered = record['covered_pages'] ?? record['coveredPages'];
-  let coveredPages = 0;
-  if (typeof explicitCovered === 'number' && Number.isInteger(explicitCovered) && explicitCovered > 0) {
-    coveredPages = explicitCovered;
-  } else if (typeof record['total_pages'] === 'number' && Number.isInteger(record['total_pages']) && record['total_pages'] > 0) {
-    // Legacy `ocr-recovery.ts` format always set `total_pages = preview.pages.length`
-    // and omitted genuinely blank pages from `pages[]`.
-    coveredPages = record['total_pages'];
+  // Older recovery records omitted successful blank pages. New writers store
+  // explicit [] blocks, but their historical coverage counters also included
+  // failed pages. Only the old format can imply a blank from an absent index.
+  const legacyTotal = record['total_pages'];
+  if (!Object.hasOwn(record, 'covered_pages') && !Object.hasOwn(record, 'coveredPages')
+    && typeof legacyTotal === 'number' && Number.isSafeInteger(legacyTotal) && legacyTotal > 0
+    && hasAnyNonEmptyOcrPage(result.values())) {
+    for (const { pageIndex } of previewPages) {
+      const key = ocrPageKey(pageIndex);
+      if (pageIndex < legacyTotal && !result.has(key) && !failed.has(key)) {
+        result.set(key, { pageIndex, blocks: [] });
+      }
+    }
   }
-
-  return { pages: result, coveredPages };
-}
-
-export function parseStoredOcrPagesMap(json: string | null | undefined): Map<string, StoredOcrPage> {
-  return parseStoredOcrState(json).pages;
+  return result;
 }
 
 export function findMissingOcrPages(
   previewPages: readonly PreviewPage[],
   existing: ReadonlyMap<string, StoredOcrPage>,
-  coveredPages = 0,
 ): PreviewPage[] {
-  const hasCoveredWatermark = coveredPages > 0 && hasAnyNonEmptyOcrPage(existing.values());
-  return previewPages.filter((page) => {
-    if (existing.has(ocrPageKey(page.pageIndex))) return false;
-    if (hasCoveredWatermark) {
-      const idx = typeof page.pageIndex === 'bigint' ? Number(page.pageIndex) : page.pageIndex;
-      if (Number.isInteger(idx) && idx >= 0 && idx < coveredPages) return false;
-    }
-    return true;
-  });
+  return previewPages.filter(page => !existing.has(ocrPageKey(page.pageIndex)));
+}
+
+/** Count only the consecutive prefix of successful pages, including blank pages. */
+export function coveredOcrPages(sorted: readonly StoredOcrPage[]): number {
+  const gap = sorted.findIndex((page, index) => page.pageIndex !== index && page.pageIndex !== BigInt(index));
+  return gap === -1 ? sorted.length : gap;
 }
 
 export function sortStoredOcrPages(pages: Iterable<StoredOcrPage>): StoredOcrPage[] {
@@ -204,6 +197,6 @@ export function hasUncoveredScannedOcrPages(
   if (hasValidText(extractedText, pdfTextThreshold)) return false;
   const preview = parsePreviewJson(previewJson ?? null);
   if (preview === null || preview.pages.length === 0) return false;
-  const state = parseStoredOcrState(ocrPagesJson);
-  return findMissingOcrPages(preview.pages, state.pages, state.coveredPages).length > 0;
+  const existing = parseStoredOcrPagesMap(ocrPagesJson, preview.pages);
+  return findMissingOcrPages(preview.pages, existing).length > 0;
 }

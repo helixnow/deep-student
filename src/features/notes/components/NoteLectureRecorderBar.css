@@ -5,7 +5,12 @@
 
 .note-lecture-recorder {
   container: note-lecture-recorder / inline-size;
+  flex: none;
+  min-width: 0;
   width: 100%;
+  max-height: min(15rem, 45dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   border-bottom: 1px solid hsl(var(--border) / 65%);
   background-color: hsl(var(--background));
   color: hsl(var(--foreground));
@@ -47,38 +52,58 @@
 }
 
 .note-lecture-recorder-meta {
-  overflow: hidden;
+  min-width: 0;
   color: hsl(var(--muted-foreground));
   font-size: var(--font-size-sm, 0.75rem);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .note-lecture-recorder-actions {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
   gap: 0.25rem;
 }
 
+.note-lecture-recorder-actions button {
+  max-width: 100%;
+  height: auto;
+  min-height: var(--button-height-sm, 30px);
+  padding-block: 0.25rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (pointer: coarse), (width < 1024px) {
+  .note-lecture-recorder-actions button {
+    min-height: var(--touch-target-size, 44px);
+  }
+}
+
 .note-lecture-recorder[data-compact='true'] .note-lecture-recorder-row {
-  flex-wrap: nowrap;
   padding-block: 0.2rem;
 }
 
 .note-lecture-recorder-error {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 0.35rem;
   margin: 0;
   padding: 0 0.625rem 0.4rem;
   color: hsl(var(--destructive));
   font-size: var(--font-size-sm, 0.75rem);
   line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.note-lecture-recorder-error svg {
+  flex: none;
 }
 
 @container note-lecture-recorder (width < 520px) {
-  .note-lecture-recorder:not([data-compact='true']) .note-lecture-recorder-actions {
+  .note-lecture-recorder-actions {
     width: 100%;
     justify-content: flex-start;
   }

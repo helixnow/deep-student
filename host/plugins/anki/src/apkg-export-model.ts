@@ -6,6 +6,7 @@ import { hostPath as path } from '../../../platform/util/path.ts';
 import { createHasherSync, digestSync } from '../../../platform/crypto/sync.ts';
 import { toHex, utf8Encode } from '../../../platform/crypto/encoding.ts';
 import { compareUtf8 } from '../../../platform/util/utf8.ts';
+import { inspectCloze } from '../../../../contracts/anki-cloze.ts';
 import type { AnkiCard } from '../../../../contracts/ipc/generated/_shared.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { insertCollectionRow } from '../repository/apkg-export.ts';
@@ -83,7 +84,7 @@ export function humanizeCitationMarkers(text: string): string {
 /** 导出写入 notes.flds 前清洗字段值（U+001F + 引用标记）。 */
 export function sanitizeApkgFieldValue(value: string): string {
   const humanized = humanizeCitationMarkers(value);
-  return humanized.includes('\u001f') ? humanized.replace(/\u001f/g, ' ') : humanized;
+  return humanized.replaceAll('\u001f', ' ');
 }
 
 /** `Path::file_name()` 的文件名部分。 */
@@ -106,73 +107,16 @@ export function cleanTemplatePlaceholders(content: string): string {
   return content.trim();
 }
 
-/** `contains_cloze_marker`（`apkg_exporter_service.rs:324-345`）。 */
 export function containsClozeMarker(text: string): boolean {
-  let searchFrom = 0;
-  while (true) {
-    const relativeStart = text.indexOf('{{c', searchFrom);
-    if (relativeStart < 0) return false;
-    const numberStart = relativeStart + 3;
-    let digitCount = 0;
-    while (numberStart + digitCount < text.length && text.charCodeAt(numberStart + digitCount) >= 48
-      && text.charCodeAt(numberStart + digitCount) <= 57) {
-      digitCount += 1;
-    }
-    if (digitCount > 0 && text.startsWith('::', numberStart + digitCount)) return true;
-    searchFrom = numberStart;
-  }
+  return inspectCloze(text).indices.length > 0;
 }
 
-/** `cloze_card_ords`（`apkg_exporter_service.rs:454-511`）。 */
-export function clozeCardOrds(text: string): number[] {
-  const ords = new Set<number>();
-  let searchFrom = 0;
-
-  while (true) {
-    const relativeStart = text.indexOf('{{c', searchFrom);
-    if (relativeStart < 0) break;
-    const markerStart = relativeStart;
-    const numberStart = markerStart + 3;
-    let digitCount = 0;
-    while (numberStart + digitCount < text.length && text.charCodeAt(numberStart + digitCount) >= 48
-      && text.charCodeAt(numberStart + digitCount) <= 57) {
-      digitCount += 1;
-    }
-    if (digitCount === 0) {
-      searchFrom = numberStart;
-      continue;
-    }
-
-    const numberEnd = numberStart + digitCount;
-    if (!text.startsWith('::', numberEnd)) {
-      searchFrom = numberEnd;
-      continue;
-    }
-
-    const answerStart = numberEnd + 2;
-    const remainder = text.slice(answerStart);
-    const relativeClose = remainder.indexOf('}}');
-    if (relativeClose < 0) break;
-    const relativeNested = remainder.indexOf('{{c');
-    if (relativeNested >= 0 && relativeNested < relativeClose) {
-      searchFrom = answerStart + relativeNested;
-      continue;
-    }
-
-    const markerEnd = answerStart + relativeClose;
-    const body = text.slice(answerStart, markerEnd);
-    const separator = body.indexOf('::');
-    const answer = separator < 0 ? body : body.slice(0, separator);
-    if (answer.trim() !== '') {
-      const number = Number(text.slice(numberStart, numberEnd));
-      if (Number.isSafeInteger(number) && number >= 1) {
-        ords.add(number - 1);
-      }
-    }
-    searchFrom = markerEnd + 2;
-  }
-
-  return ords.size === 0 ? [0] : [...ords].sort((a, b) => a - b);
+/** New notes generate only answered ordinals. Preserve an existing card's
+ * explicit slot when its note still contains the incomplete deletion. */
+export function clozeCardOrds(text: string, storedOrd?: number | null): number[] {
+  const { indices, storageIndices } = inspectCloze(text);
+  if (storedOrd != null && storageIndices.includes(storedOrd + 1)) return [storedOrd];
+  return indices.length ? indices.map(index => index - 1) : [0];
 }
 
 /** `strip_html_for_checksum`（`apkg_exporter_service.rs:847-865`）。 */
@@ -560,7 +504,7 @@ export interface ExportDeckPlan {
 
 export function normalizeExportDeckName(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
-  const normalized = raw.replace(/\u001f/g, '::').trim();
+  const normalized = raw.replaceAll('\u001f', '::').trim();
   return normalized === '' ? null : normalized;
 }
 

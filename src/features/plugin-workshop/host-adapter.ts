@@ -198,13 +198,20 @@ export function workshopItem(card: WorkshopCard, enabled?: boolean, degradedReas
  */
 export function workshopCardView(item: WorkshopItem, viewRevision?: number): WorkshopItem {
   const { installed, proposal } = item;
-  if (viewRevision === undefined || !installed || !proposal) return item;
+  if (viewRevision === undefined || !proposal) return item;
+  if (!installed) {
+    // An earlier card must not inherit the settings or Stop button of a replacement proposal.
+    if (proposal.revision === undefined || viewRevision >= proposal.revision) return item;
+    return { ...item, phase: 'superseded', version: '', previousVersion: undefined, progress: undefined,
+      execution: undefined, description: undefined, error: undefined, rollback: undefined, settings: undefined };
+  }
   const own = proposal.revision !== undefined && viewRevision >= proposal.revision;
   const exact = proposal.revision !== undefined && viewRevision === proposal.revision;
   if (own && OPEN_PHASES.concat(['failed']).includes(proposal.phase)) return item;
   if (exact && (proposal.phase === 'cancelled' || proposal.phase === 'superseded')) return { ...item, phase: proposal.phase, version: '', previousVersion: undefined };
   const elsewhere = !own && OPEN_PHASES.concat(['failed']).includes(proposal.phase) ? proposal.phase : undefined;
   return { ...item, phase: installed.phase, version: installed.version, previousVersion: installed.previousVersion, progress: undefined,
+    execution: undefined, rollback: undefined,
     error: installed.phase === 'failed' || installed.phase === 'disabled' ? item.error : undefined, ...(elsewhere ? { elsewhere } : {}) };
 }
 
@@ -252,15 +259,16 @@ export class HostWorkshopAdapter implements WorkshopAdapter {
 
   list(): Promise<WorkshopItem[]> {
     if (this.inflight) return this.inflight;
-    const read = (async () => {
-      const [cards, inventory] = await Promise.all([this.remote.list(), this.manager.list()]);
-      this.active = cards.some(card => card.state === 'generating'
-        || card.execution && !['complete', 'blocked'].includes(card.execution.stage));
-      for (const card of cards) {
-        if (card.execution && !['complete', 'blocked'].includes(card.execution.stage)) this.watch(card.id);
+    const read = Promise.all([this.remote.list(), this.manager.list()]).then(([cards, inventory]) => {
+      if (this.inflight === read) {
+        this.active = cards.some(card => card.state === 'generating'
+          || card.execution && !['complete', 'blocked'].includes(card.execution.stage));
+        for (const card of cards) {
+          if (card.execution && !['complete', 'blocked'].includes(card.execution.stage)) this.watch(card.id);
+        }
       }
       return cards.map(card => this.item(card, inventory));
-    })();
+    });
     this.inflight = read;
     const clear = () => { if (this.inflight === read) this.inflight = undefined; };
     read.then(clear, clear);
@@ -309,6 +317,19 @@ export class HostWorkshopAdapter implements WorkshopAdapter {
   }
 
   async act(action: WorkshopAction, item: WorkshopItem, input?: Record<string, string>): Promise<WorkshopActionResult> {
+    try {
+      return await this.perform(action, item, input);
+    } finally {
+      // A poll started before a change cannot serve a newly opened card. Refresh other mounted
+      // views against one shared read, including when the outcome of a request was uncertain.
+      if (action !== 'export' && !(action === 'try' && (item.installed?.phase ?? item.phase) === 'installed')) {
+        this.inflight = undefined;
+        for (const listener of [...this.listeners]) listener();
+      }
+    }
+  }
+
+  private async perform(action: WorkshopAction, item: WorkshopItem, input?: Record<string, string>): Promise<WorkshopActionResult> {
     const id = item.proposalId;
     if (action === 'export') {
       const exported = await this.remote.export(id);

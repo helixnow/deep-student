@@ -9,8 +9,10 @@ import { TextSelection } from '@milkdown/prose/state';
 import { EditorView } from '@milkdown/prose/view';
 
 import { wikilinkPlugin } from '../index';
+import { wikilinkAutocompleteKey } from '../autocomplete';
 import { WIKILINK_NODE_NAME } from '../schema';
 import { WIKILINK_EVENTS, normalizeResolve } from '../types';
+import { isWikilinkCreateConfirmOpenFor } from '../createConfirm';
 import { addTypedEventListener } from '@/events';
 
 async function createEditor(
@@ -80,10 +82,53 @@ describe('wikilink markdown roundtrip', () => {
     }
   });
 
+  it('does not offer to create a deleted completion ID and enables it again after restore', async () => {
+    const id = 'note_CaSe123456';
+    let restored = false;
+    const onOpen = vi.fn();
+    const disposeOpen = addTypedEventListener(WIKILINK_EVENTS.OPEN_NOTE, onOpen);
+    const { editor, root } = await createEditor(`[[${id}#Chapter|显示名]]`, {
+      resolve: () => ({ resolved: restored, noteId: restored ? id : null }),
+    });
+    try {
+      const link = root.querySelector<HTMLElement>('.crepe-wikilink')!;
+      link.click();
+      expect(isWikilinkCreateConfirmOpenFor(link)).toBe(false);
+      expect(link).toHaveAttribute('aria-disabled', 'true');
+      expect(onOpen).not.toHaveBeenCalled();
+      restored = true;
+      window.dispatchEvent(new CustomEvent('notes:wikilink-index-updated'));
+      expect(link).not.toHaveAttribute('aria-disabled');
+      link.click();
+      expect(onOpen.mock.calls[0][0]).toMatchObject({ noteId: id, heading: 'Chapter' });
+    } finally {
+      disposeOpen();
+      await destroyEditor(editor, root);
+    }
+  });
+
+  it('closes a pending creation when another window supplies the missing title', async () => {
+    let available = false;
+    const { editor, root } = await createEditor('[[Old Title]]', {
+      resolve: () => available ? { resolved: true, noteId: 'n1' } : false,
+    });
+    try {
+      const link = root.querySelector<HTMLElement>('.crepe-wikilink')!;
+      link.click();
+      expect(isWikilinkCreateConfirmOpenFor(link)).toBe(true);
+      available = true;
+      window.dispatchEvent(new CustomEvent('notes:wikilink-index-updated'));
+      expect(isWikilinkCreateConfirmOpenFor(link)).toBe(false);
+      expect(link.dataset.resolved).toBe('true');
+    } finally {
+      await destroyEditor(editor, root);
+    }
+  });
+
   it('resolves and opens a heading link against its note destination', async () => {
     const resolve = vi.fn(() => ({ resolved: true, noteId: 'note-1' }));
     const onOpen = vi.fn();
-    window.addEventListener(WIKILINK_EVENTS.OPEN_NOTE, onOpen);
+    const disposeOpen = addTypedEventListener(WIKILINK_EVENTS.OPEN_NOTE, (_detail, event) => onOpen(event));
     const { editor, root } = await createEditor('[[Note#Section one]]', { resolve });
     try {
       const link = root.querySelector<HTMLElement>('.crepe-wikilink');
@@ -100,7 +145,7 @@ describe('wikilink markdown roundtrip', () => {
       }));
       expect(editor.action(getMarkdown()).trim()).toBe('[[Note#Section one]]');
     } finally {
-      window.removeEventListener(WIKILINK_EVENTS.OPEN_NOTE, onOpen);
+      disposeOpen();
       await destroyEditor(editor, root);
     }
   });
@@ -117,7 +162,7 @@ describe('wikilink markdown roundtrip', () => {
       { id: 'n2', title: 'Same', path: '/folder-b/n2' },
     ]);
     const onOpen = vi.fn();
-    window.addEventListener(WIKILINK_EVENTS.OPEN_NOTE, onOpen);
+    const disposeOpen = addTypedEventListener(WIKILINK_EVENTS.OPEN_NOTE, (_detail, event) => onOpen(event));
     const { editor, root } = await createEditor('[[Same]]', { resolve, getNotes });
     try {
       const link = root.querySelector<HTMLElement>('.crepe-wikilink');
@@ -143,7 +188,7 @@ describe('wikilink markdown roundtrip', () => {
         target: 'Same',
       });
     } finally {
-      window.removeEventListener(WIKILINK_EVENTS.OPEN_NOTE, onOpen);
+      disposeOpen();
       // NodeView destroy 会关闭（隐藏）候选浮层单例，无需手动移除 DOM
       await destroyEditor(editor, root);
     }
@@ -444,5 +489,113 @@ describe('wikilink resolve helpers', () => {
   it('exposes event name constants for the host contract', () => {
     expect(WIKILINK_EVENTS.OPEN_NOTE).toBe('DSTU_OPEN_NOTE');
     expect(WIKILINK_EVENTS.CREATE_FROM_WIKILINK).toBe('notes:create-from-wikilink');
+  });
+});
+
+describe('wikilink creation from live autocomplete', () => {
+  it.each(['create', 'pending', 'failure', 'escape', 'moved', 'edit'] as const)(
+    'preserves the typed alias and commits only at the original insertion point (%s)', async (action) => {
+      let reply!: (id: string | null) => void;
+      const createNote = vi.fn(() => new Promise<string | null>(resolve => { reply = resolve; }));
+      const onCreateDetached = vi.fn();
+      const { editor, root } = await createEditor('', {
+        resolve: () => false, getNotes: () => [], createNote, onCreateDetached,
+      });
+      const view = editor.action((ctx) => ctx.get(editorViewCtx));
+      const coords = vi.spyOn(view, 'coordsAtPos').mockReturnValue({ left: 0, right: 1, top: 0, bottom: 20 });
+      const plugin = wikilinkAutocompleteKey.get(view.state)!;
+      const key = (value: string) => plugin.props.handleKeyDown?.call(plugin, view,
+        new KeyboardEvent('keydown', { key: value, cancelable: true }));
+      const option = (kind: string) =>
+        document.querySelector<HTMLButtonElement>(`.crepe-wikilink-suggest [data-kind="${kind}"]`);
+      try {
+        view.dispatch(view.state.tr.insertText('See [[New|Custom'));
+        await vi.waitFor(() => expect(option('create')).toBeTruthy());
+        const baseline = view.state.doc;
+        expect(option('pending')).toBeTruthy();
+        if (action === 'pending') {
+          option('pending')!.click();
+          expect(createNote).not.toHaveBeenCalled();
+          expect(editor.action(getMarkdown()).trim()).toBe('See [[New|Custom]]');
+          return;
+        }
+        expect(key('Enter')).toBe(true);
+        expect(key('Enter')).toBe(true);
+        expect(createNote).toHaveBeenCalledTimes(1);
+        expect(createNote).toHaveBeenCalledWith('New', { open: false });
+        expect(view.state.doc).toBe(baseline);
+        if (action === 'escape') expect(key('Escape')).toBe(true);
+        if (action === 'moved') view.dispatch(view.state.tr.setSelection(TextSelection.create(baseline, 1)));
+        if (action === 'edit') view.dispatch(view.state.tr.insertText('!'));
+        const beforeResponse = view.state.doc;
+        reply(action === 'failure' ? null : 'note-created');
+        await flushAnimationFrames();
+        if (action === 'create') {
+          expect(collectWikilinks(view)).toEqual([{ target: 'note-created', label: 'Custom' }]);
+          expect(editor.action(getMarkdown()).trim()).toBe('See [[note-created|Custom]]');
+          expect(onCreateDetached).not.toHaveBeenCalled();
+        } else {
+          expect(view.state.doc).toBe(beforeResponse);
+          expect(collectWikilinks(view)).toHaveLength(0);
+          if (action === 'failure') expect(onCreateDetached).not.toHaveBeenCalled();
+          else expect(onCreateDetached).toHaveBeenCalledWith('New');
+        }
+      } finally {
+        coords.mockRestore();
+        await destroyEditor(editor, root);
+      }
+    },
+  );
+
+  it.each(['confirm', 'cancel', 'resolved'] as const)(
+    'rechecks a pending link at confirmation and preserves its original Markdown (%s)', async (action) => {
+      let resolved = false;
+      const createNote = vi.fn().mockResolvedValue('created-id');
+      const open = vi.fn();
+      const { editor, root } = await createEditor('[[Target|Label]]', {
+        resolve: () => ({ resolved, noteId: resolved ? 'existing' : null }),
+        createNote,
+      });
+      window.addEventListener(WIKILINK_EVENTS.OPEN_NOTE, open);
+      try {
+        root.querySelector<HTMLElement>('.crepe-wikilink')!.click();
+        const buttons = document.querySelectorAll<HTMLButtonElement>('.crepe-wikilink-create-confirm button');
+        expect(buttons).toHaveLength(2);
+        expect(createNote).not.toHaveBeenCalled();
+        resolved = action === 'resolved';
+        buttons[action === 'cancel' ? 0 : 1].click();
+        if (action === 'confirm') expect(createNote).toHaveBeenCalledWith('Target', { open: true });
+        else expect(createNote).not.toHaveBeenCalled();
+        expect(open).toHaveBeenCalledTimes(action === 'resolved' ? 1 : 0);
+        expect(editor.action(getMarkdown()).trim()).toBe('[[Target|Label]]');
+      } finally {
+        window.removeEventListener(WIKILINK_EVENTS.OPEN_NOTE, open);
+        await destroyEditor(editor, root);
+      }
+    },
+  );
+
+  it('ignores suggestions arriving after cancellation and hides create without a host', async () => {
+    let reply!: (notes: []) => void;
+    const { editor, root } = await createEditor('', {
+      getNotes: vi.fn().mockReturnValueOnce(new Promise(resolve => { reply = resolve; })).mockReturnValue([]),
+    });
+    const view = editor.action((ctx) => ctx.get(editorViewCtx));
+    const coords = vi.spyOn(view, 'coordsAtPos').mockReturnValue({ left: 0, right: 1, top: 0, bottom: 20 });
+    try {
+      view.dispatch(view.state.tr.insertText('[[old'));
+      const plugin = wikilinkAutocompleteKey.get(view.state)!;
+      expect(plugin.props.handleKeyDown?.call(plugin, view,
+        new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))).toBe(true);
+      reply([]);
+      await flushAnimationFrames();
+      expect(document.querySelector('.crepe-wikilink-suggest [role="option"]')).toBeNull();
+      view.dispatch(view.state.tr.insertText('er'));
+      await vi.waitFor(() => expect(document.querySelector('.crepe-wikilink-suggest [data-kind="pending"]')).toBeTruthy());
+      expect(document.querySelector('.crepe-wikilink-suggest [data-kind="create"]')).toBeNull();
+    } finally {
+      coords.mockRestore();
+      await destroyEditor(editor, root);
+    }
   });
 });

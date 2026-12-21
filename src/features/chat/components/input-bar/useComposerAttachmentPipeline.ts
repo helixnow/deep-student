@@ -17,10 +17,10 @@ import {
 } from '@/shared/study-space/types';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { describeHeicConversionError, isHeicFile, prepareHeicFiles } from '@/utils/heicConversion';
-import { getBatchPdfProcessingStatus, retryPdfProcessing } from '@/api/vfsPdfProcessingApi';
-import { needsProcessingStatusHydration } from './libraryAttachmentProcessing';
+import { getBatchPdfProcessingStatus, retryPdfProcessing, type PdfProcessingStatusResponse } from '@/api/vfsPdfProcessingApi';
+import { needsProcessingStatusHydration, resolveLibraryAttachmentProcessing } from './libraryAttachmentProcessing';
 import { vfsRefApi, type UploadAttachmentResult } from '../../context/vfsRefApi';
-import { VFS_MAX_INJECTION_ITEMS, type VfsContextRefData } from '../../context/vfsRefTypes';
+import { importComposerDirectory, isSourceInDroppedFolder } from './composerDirectoryImport';
 import { abortStagedUpload, shouldUseStagedUpload, stageBlobUpload, stagePathUpload } from '@/utils/stagedUpload';
 import { isWebUiShell } from '@/utils/platform';
 import { buildFileAccept } from '@/utils/fileAccept';
@@ -37,7 +37,9 @@ import {
   type MediaInjectMode,
   getAttachmentMediaType,
   getMediaTypeForAttachment,
+  getMissingInjectModesForAttachment,
   buildDefaultInjectModes,
+  isCompletedProcessingStage,
   isTerminalProcessingStage,
 } from './injectModeUtils';
 import { INPUT_BAR_CONFIG, getFileExtension } from './inputBarConfig';
@@ -142,13 +144,12 @@ export function useComposerAttachmentPipeline({
 
   const [longPasteCandidate, setLongPasteCandidate] = useState<{ text: string } | null>(null);
   const longPasteArmedRef = useRef(false);
-  const pendingEarlyPasteRef = useRef<File[]>([]);
 
   const [flashcardHintDismissed, setFlashcardHintDismissed] = useState(false);
   const flashcardHintKind = useMemo<'apkg' | 'document' | null>(() => {
     let kind: 'apkg' | 'document' | null = null;
     for (const att of attachments) {
-      if (att.status === 'error') continue;
+      if (att.status === 'error' || att.mimeType === 'inode/directory') continue;
       const ext = getFileExtension(att.name);
       if (ext === 'apkg') return 'apkg';
       if (ext === 'pdf' || ext === 'docx') kind = 'document';
@@ -175,7 +176,7 @@ export function useComposerAttachmentPipeline({
 
   const [mindmapHintDismissed, setMindmapHintDismissed] = useState(false);
   const hasMindmapAttachment = useMemo(() => attachments.some((att) => (
-    att.status !== 'error' && ATTACHMENT_MINDMAP_EXTENSIONS.includes(getFileExtension(att.name))
+    att.status !== 'error' && att.mimeType !== 'inode/directory' && ATTACHMENT_MINDMAP_EXTENSIONS.includes(getFileExtension(att.name))
   )), [attachments]);
   useEffect(() => {
     if (!hasMindmapAttachment) setMindmapHintDismissed(false);
@@ -187,12 +188,18 @@ export function useComposerAttachmentPipeline({
     { androidExtraMimeTypes: ['application/octet-stream'] },
   ), []);
 
+  const { beginUpload, isCurrent: isUploadScopeCurrent, isOwnerAlive, ownerStore, attachmentRetries, directoryPaths } =
+    useAttachmentUploadScope(sessionId, attachments);
   const liveAttachmentCountRef = useRef(attachments.length);
   useEffect(() => {
     liveAttachmentCountRef.current = attachments.length;
-  }, [attachments.length]);
+  }, [attachments.length, sessionId]);
 
-  const { beginUpload, isCurrent: isUploadScopeCurrent } = useAttachmentUploadScope(sessionId, attachments);
+  const availableAttachmentSlots = useCallback(() => {
+    const state = ownerStore?.getState();
+    const folders = (state?.pendingContextRefs ?? pendingContextRefs)?.filter(ref => ref.typeId === 'folder' && !ref.autoLoaded);
+    return ATTACHMENT_MAX_COUNT - (state?.attachments.length ?? liveAttachmentCountRef.current) - (folders?.length ?? 0);
+  }, [ownerStore, pendingContextRefs]);
 
   const multimodalRef = useRef(false);
   useEffect(() => {
@@ -207,24 +214,42 @@ export function useComposerAttachmentPipeline({
     | { kind: 'file'; file: File; name: string; mimeType: string; size: number }
     | { kind: 'path'; path: string; name: string; mimeType: string; size: number };
 
+  const discardDuplicateUpload = useCallback((
+    attachmentId: string, sourceId: string, resourceId: string, name: string,
+  ) => {
+    // Only the host can tell whether two reads of the same path still refer
+    // to the same resource. Preserve the original chip and its chosen modes.
+    const state = ownerStore?.getState();
+    const linkedByFolder = state && isSourceInDroppedFolder(state.pendingContextRefs, sourceId);
+    const existing = (state?.attachments ?? attachmentsRef.current)
+      .some(file => file.id !== attachmentId && file.resourceId === resourceId);
+    if (!linkedByFolder && !existing) return false;
+    onRemoveAttachment(attachmentId);
+    if (!ownerStore) liveAttachmentCountRef.current = Math.max(0, liveAttachmentCountRef.current - 1);
+    if (isUploadScopeCurrent()) showGlobalNotification('info', linkedByFolder
+      ? t('drag_drop:messages.file_already_in_folder', { name })
+      : t('drag_drop:messages.file_already_attached', { name }));
+    return true;
+  }, [attachmentsRef, ownerStore, onRemoveAttachment, isUploadScopeCurrent, t]);
+
   const processPreparedSourcesToAttachments = useCallback((sources: AttachmentUploadSource[]) => {
-    if (!sources.length || !isUploadScopeCurrent()) return;
+    if (!sources.length || !isOwnerAlive()) return;
 
     if (useSystemStatusStore.getState().maintenanceMode) {
-      showGlobalNotification('warning', t('common:maintenance.blocked_file_upload'));
+      if (isUploadScopeCurrent()) showGlobalNotification('warning', t('common:maintenance.blocked_file_upload'));
       return;
     }
 
-    const currentCount = liveAttachmentCountRef.current;
-    const availableSlots = ATTACHMENT_MAX_COUNT - currentCount;
+    const availableSlots = availableAttachmentSlots();
     if (availableSlots <= 0) {
       console.warn(`[InputBarUI] Attachment limit reached (${ATTACHMENT_MAX_COUNT})`);
-      showGlobalNotification('warning', t('analysis:input_bar.attachments.limit_reached', { count: ATTACHMENT_MAX_COUNT }));
+      if (isUploadScopeCurrent()) showGlobalNotification('warning', t('analysis:input_bar.attachments.limit_reached', { count: ATTACHMENT_MAX_COUNT }));
       return;
     }
     const sourcesToProcess = sources.slice(0, availableSlots);
     if (sourcesToProcess.length < sources.length) {
       console.warn(`[InputBarUI] Truncated ${sources.length - sourcesToProcess.length} files due to limit`);
+      if (isUploadScopeCurrent()) showGlobalNotification('warning', t('analysis:input_bar.attachments.limit_reached', { count: ATTACHMENT_MAX_COUNT }));
     }
 
     sourcesToProcess.forEach((source) => {
@@ -256,13 +281,14 @@ export function useComposerAttachmentPipeline({
           error: t('analysis:input_bar.attachments.file_too_large', { size: formatFileSize(maxSize) }),
         };
         onAddAttachment(errorAttachment);
-        liveAttachmentCountRef.current += 1;
+        if (!ownerStore) liveAttachmentCountRef.current += 1;
         return;
       }
 
       const unsupported = classifyUnsupportedChatAttachment(fileName, fileMime);
       if (unsupported) {
         console.warn(`[InputBarUI] Unsupported file type: ${fileName} (${fileMime || fileExt || 'unknown'})`);
+        if (!isUploadScopeCurrent()) return;
         showGlobalNotification(
           'warning',
           formatUnsupportedChatAttachmentMessage(
@@ -286,7 +312,7 @@ export function useComposerAttachmentPipeline({
         injectModes: buildDefaultInjectModes(mediaType, { multimodal: multimodalRef.current }),
       };
       onAddAttachment(pendingAttachment);
-      liveAttachmentCountRef.current += 1;
+      if (!ownerStore) liveAttachmentCountRef.current += 1;
 
       let upload: ReturnType<typeof beginUpload>;
       try {
@@ -382,6 +408,7 @@ export function useComposerAttachmentPipeline({
             isNew: result.isNew,
           }, 'success');
 
+          if (discardDuplicateUpload(attachmentId, uploadResult.sourceId, result.resourceId, fileName)) return;
           const liveAttachment = upload.getAttachment() ?? attachmentsRef.current.find((a) => a.id === attachmentId);
           const liveInjectModes = liveAttachment?.injectModes;
           const pendingAutoModes = buildDefaultInjectModes(mediaType, { multimodal: multimodalRef.current });
@@ -411,83 +438,30 @@ export function useComposerAttachmentPipeline({
 
           onContextRefCreated?.({ contextRef, attachmentId });
 
-          const isPdfFile = mediaType === 'pdf';
-          const isImageFile = mediaType === 'image';
-
-          if (isPdfFile) {
-            const stage = uploadResult.processingStatus || 'page_compression';
-            const percent = uploadResult.processingPercent ?? 25;
-            const VALID_MODES = new Set(['text', 'ocr', 'image']);
-            const readyModes = (uploadResult.readyModes || []).filter((m) => VALID_MODES.has(m)) as ('text' | 'image' | 'ocr')[];
-            const isCompleted = stage === 'completed' || stage === 'completed_with_issues';
+          if (mediaType) {
+            const stage = (uploadResult.processingStatus
+              || (mediaType === 'pdf' ? 'page_compression' : 'image_compression')) as PdfProcessingStatusResponse['stage'];
+            const percent = uploadResult.processingPercent ?? (mediaType === 'pdf' ? 25 : 10);
+            const patch = resolveLibraryAttachmentProcessing(mediaType, {
+              stage, percent, readyModes: uploadResult.readyModes ?? [],
+            });
+            const readyModes = patch.processingStatus?.readyModes ?? [];
 
             onUpdateAttachment(attachmentId, {
-              status: isCompleted ? 'ready' : 'processing',
+              ...patch,
               previewUrl: blobPreviewUrl,
               resourceId: result.resourceId,
               sourceId: uploadResult.sourceId,
               uploadProgress: undefined,
               uploadStage: undefined,
               ...(explicitInjectModes ? { injectModes: explicitInjectModes } : {}),
-              processingStatus: {
-                stage: stage as 'page_rendering' | 'page_compression' | 'ocr_processing' | 'vector_indexing' | 'completed' | 'completed_with_issues',
-                percent,
-                readyModes,
-                mediaType: 'pdf',
-              },
             });
 
-            usePdfProcessingStore.getState().update(uploadResult.sourceId, {
-              stage: stage as 'page_rendering' | 'page_compression' | 'ocr_processing' | 'vector_indexing' | 'completed' | 'completed_with_issues',
-              percent,
-              readyModes,
-              mediaType: 'pdf',
-            });
+            usePdfProcessingStore.getState().update(uploadResult.sourceId, { stage, percent, readyModes, mediaType });
             logAttachment('store', 'processing_store_init', {
               sourceId: uploadResult.sourceId,
               attachmentId,
-              mediaType: 'pdf',
-              stage,
-              percent,
-              readyModes,
-              fileName,
-            });
-          } else if (isImageFile) {
-            const stage = uploadResult.processingStatus || 'image_compression';
-            const percent = uploadResult.processingPercent ?? 10;
-            const VALID_IMG_MODES = new Set(['text', 'ocr', 'image']);
-            const readyModes = (uploadResult.readyModes || []).filter((m) => VALID_IMG_MODES.has(m)) as ('text' | 'image' | 'ocr')[];
-            if (!readyModes.includes('image')) {
-              readyModes.push('image');
-            }
-            const isCompleted = stage === 'completed' || stage === 'completed_with_issues';
-
-            onUpdateAttachment(attachmentId, {
-              status: isCompleted ? 'ready' : 'processing',
-              previewUrl: blobPreviewUrl,
-              resourceId: result.resourceId,
-              sourceId: uploadResult.sourceId,
-              uploadProgress: undefined,
-              uploadStage: undefined,
-              ...(explicitInjectModes ? { injectModes: explicitInjectModes } : {}),
-              processingStatus: {
-                stage: stage as 'image_compression' | 'ocr_processing' | 'vector_indexing' | 'completed',
-                percent,
-                readyModes,
-                mediaType: 'image',
-              },
-            });
-
-            usePdfProcessingStore.getState().update(uploadResult.sourceId, {
-              stage: stage as 'image_compression' | 'ocr_processing' | 'vector_indexing' | 'completed',
-              percent,
-              readyModes,
-              mediaType: 'image',
-            });
-            logAttachment('store', 'processing_store_init', {
-              sourceId: uploadResult.sourceId,
-              attachmentId,
-              mediaType: 'image',
+              mediaType,
               stage,
               percent,
               readyModes,
@@ -506,7 +480,7 @@ export function useComposerAttachmentPipeline({
 
           const isNarrowMobileViewport = isMobile
             || (typeof window !== 'undefined' && window.innerWidth <= 640);
-          if (!isNarrowMobileViewport && sessionId) {
+          if (!isNarrowMobileViewport && sessionId && isUploadScopeCurrent()) {
             dispatchTypedEvent('CHAT_V2_OPEN_ATTACHMENT_PANEL', { sessionId });
           }
         } catch (error) {
@@ -520,7 +494,8 @@ export function useComposerAttachmentPipeline({
             }, 'warning');
             console.warn(`[InputBarUI] VFS rejected unsupported file type: ${fileName}`);
             onRemoveAttachment(attachmentId);
-            liveAttachmentCountRef.current = Math.max(0, liveAttachmentCountRef.current - 1);
+            if (!ownerStore) liveAttachmentCountRef.current = Math.max(0, liveAttachmentCountRef.current - 1);
+            if (!isUploadScopeCurrent()) return;
             showGlobalNotification(
               'warning',
               formatUnsupportedChatAttachmentMessage({ fileName, fileMime }, t),
@@ -637,16 +612,16 @@ export function useComposerAttachmentPipeline({
         handleReadError();
       }
     });
-  }, [attachmentsRef, onAddAttachment, onUpdateAttachment, onRemoveAttachment, onContextRefCreated, t, beginUpload, isUploadScopeCurrent, isMobile, sessionId]);
+  }, [attachmentsRef, availableAttachmentSlots, onAddAttachment, onUpdateAttachment, onRemoveAttachment, discardDuplicateUpload, onContextRefCreated, t, beginUpload, isUploadScopeCurrent, isOwnerAlive, ownerStore, isMobile, sessionId]);
 
   const processPreparedFilesToAttachments = useCallback((files: File[]) => {
-    if (!files.length || !isUploadScopeCurrent()) return;
+    if (!files.length || !isOwnerAlive()) return;
     if (useSystemStatusStore.getState().maintenanceMode) {
-      showGlobalNotification('warning', t('common:maintenance.blocked_file_upload'));
+      if (isUploadScopeCurrent()) showGlobalNotification('warning', t('common:maintenance.blocked_file_upload'));
       return;
     }
     if (onFilesUpload) {
-      onFilesUpload(files);
+      if (isUploadScopeCurrent()) onFilesUpload(files);
       return;
     }
     processPreparedSourcesToAttachments(
@@ -658,17 +633,18 @@ export function useComposerAttachmentPipeline({
         size: file.size,
       })),
     );
-  }, [onFilesUpload, processPreparedSourcesToAttachments, isUploadScopeCurrent, t]);
+  }, [onFilesUpload, processPreparedSourcesToAttachments, isOwnerAlive, isUploadScopeCurrent, t]);
 
   const processFilesToAttachments = useCallback((files: File[]) => {
-    if (!files.length || !isUploadScopeCurrent()) return;
+    if (!files.length || !isOwnerAlive()) return;
     if (!files.some(isHeicFile)) {
       processPreparedFilesToAttachments(files);
       return;
     }
     void prepareHeicFiles(files).then(({ files: prepared, failures }) => {
-      if (!isUploadScopeCurrent()) return;
+      if (!isOwnerAlive()) return;
       for (const failure of failures) {
+        if (!isUploadScopeCurrent()) break;
         showGlobalNotification(
           'error',
           describeHeicConversionError(failure, t),
@@ -677,12 +653,13 @@ export function useComposerAttachmentPipeline({
       }
       if (prepared.length) processPreparedFilesToAttachments(prepared);
     });
-  }, [processPreparedFilesToAttachments, isUploadScopeCurrent, t]);
+  }, [processPreparedFilesToAttachments, isOwnerAlive, isUploadScopeCurrent, t]);
 
   const handleCameraChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
     const file = files[0];
+    e.target.value = '';
     if (!file || !isCameraImageFile(file)) return;
     processFilesToAttachments([file]);
   }, [processFilesToAttachments]);
@@ -704,7 +681,7 @@ export function useComposerAttachmentPipeline({
 
   const handleDropPaths = useCallback(
     (dropped: DroppedPathFile[]) => {
-      if (!dropped.length || !isUploadScopeCurrent()) return;
+      if (!dropped.length || !isOwnerAlive()) return;
       processPreparedSourcesToAttachments(
         dropped.map((item) => ({
           kind: 'path',
@@ -715,7 +692,7 @@ export function useComposerAttachmentPipeline({
         })),
       );
     },
-    [processPreparedSourcesToAttachments, isUploadScopeCurrent],
+    [processPreparedSourcesToAttachments, isOwnerAlive],
   );
 
   const resolveComposerLibraryImportTarget = useCallback(async (): Promise<{
@@ -744,181 +721,98 @@ export function useComposerAttachmentPipeline({
         return { spaceId: candidateSpaceId, targetFolderId: rootFolderId };
       }
     }
-    try {
-      const inbox = await invoke<{ id: string; title: string }>('vfs_ensure_inbox_folder', {});
-      if (inbox?.id) {
-        return { spaceId: null, targetFolderId: inbox.id };
-      }
-    } catch {
-      // Fallback to root when inbox folder is unavailable.
-    }
-    return { spaceId: null, targetFolderId: null };
-  }, [sessionId]);
+    const inbox = await invoke<{ id: string }>('vfs_ensure_inbox_folder', {});
+    if (!inbox?.id) throw new Error(t('drag_drop:errors.folder_destination_unavailable'));
+    return { spaceId: null, targetFolderId: inbox.id };
+  }, [sessionId, t]);
 
   const handleDropLibraryImports = useCallback(
     async (items: DroppedLibraryImportItem[]) => {
-      if (!items.length || !isUploadScopeCurrent()) return;
+      if (!items.length || !isOwnerAlive()) return;
       if (useSystemStatusStore.getState().maintenanceMode) {
-        showGlobalNotification('warning', t('common:maintenance.blocked_file_upload'));
+        if (isUploadScopeCurrent()) showGlobalNotification('warning', t('common:maintenance.blocked_file_upload'));
         return;
       }
 
-      const { spaceId, targetFolderId } = await resolveComposerLibraryImportTarget();
-      if (!isUploadScopeCurrent()) return;
+      // Reserve every chip before the first await. Clearing the draft while
+      // the inbox or an earlier item is pending must cancel queued work too.
+      const pendingPaths = new Set(directoryPaths.values());
+      const incoming = items.filter(item => item.source !== 'native-directory' || !pendingPaths.has(item.path));
+      if (!incoming.length) return;
+      const slots = Math.max(0, availableAttachmentSlots());
+      if (slots < incoming.length && isUploadScopeCurrent()) {
+        showGlobalNotification('warning', t('analysis:input_bar.attachments.limit_reached', { count: ATTACHMENT_MAX_COUNT }));
+      }
+      if (!slots) return;
+      const jobs = incoming.slice(0, slots).map(item => {
+        const directory = item.source === 'native-directory' || item.source === 'web-directory';
+        const name = item.source === 'web-directory' ? item.dirName : item.name;
+        const attachmentId = `${directory ? 'dir' : 'media'}-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+        const audio = !directory && (item.mimeType.startsWith('audio/') || ATTACHMENT_AUDIO_EXTENSIONS.includes(getFileExtension(name)));
+        onAddAttachment({
+          id: attachmentId,
+          name,
+          type: directory ? 'other' : audio ? 'audio' : 'video',
+          resourceType: directory ? undefined : 'file',
+          mimeType: directory ? 'inode/directory' : item.mimeType,
+          size: directory ? 0 : item.size,
+          status: 'uploading',
+          uploadStage: 'uploading',
+        });
+        if (!ownerStore) liveAttachmentCountRef.current += 1;
+        if (item.source === 'native-directory') directoryPaths.set(attachmentId, item.path);
+        return { item, attachmentId, upload: beginUpload(attachmentId, null) };
+      });
 
-      for (const item of items) {
-        if (!isUploadScopeCurrent()) return;
+      let target: Awaited<ReturnType<typeof resolveComposerLibraryImportTarget>>;
+      try {
+        target = await resolveComposerLibraryImportTarget();
+      } catch {
+        const error = t('drag_drop:errors.folder_destination_unavailable');
+        if (isUploadScopeCurrent() && jobs.some(job => job.upload.isActive())) showGlobalNotification('error', error);
+        for (const { attachmentId, upload } of jobs) {
+          if (upload.isActive()) onUpdateAttachment(attachmentId, { status: 'error', error, uploadStage: undefined });
+          upload.finish();
+        }
+        return;
+      }
+      const { spaceId, targetFolderId } = target;
 
+      for (const { item, attachmentId, upload } of jobs) {
+        if (!upload.isActive()) {
+          upload.finish();
+          continue;
+        }
         if (item.source === 'native-directory' || item.source === 'web-directory') {
-          const folderDisplayName = item.source === 'native-directory' ? item.name : item.dirName;
-          const attachmentId = `dir-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
-          const pendingChip: AttachmentMeta = {
-            id: attachmentId,
-            name: folderDisplayName,
-            type: 'other',
-            mimeType: 'inode/directory',
-            size: 0,
-            status: 'uploading',
-            uploadProgress: 15,
-            uploadStage: 'uploading',
-          };
-          onAddAttachment(pendingChip);
-          showGlobalNotification(
-            'info',
-            t('drag_drop:messages.folder_importing', { name: folderDisplayName }),
-          );
-
-          const stagedIdsToClean: string[] = [];
           try {
-            let importResult: {
-              success: boolean;
-              rootFolderId: string | null;
-              rootFolderTitle: string | null;
-              rootFolderPath: string | null;
-              summary: {
-                total: number;
-                imported: number;
-                reused: number;
-                skipped: number;
-                rejected: number;
-                failed: number;
-              };
-            };
-
-            if (item.source === 'native-directory') {
-              importResult = await invoke('vfs_import_directory', {
-                mode: 'import',
-                droppedDirectoryPath: item.path,
-                targetFolderId,
-                createSubfolder: true,
-                spaceId,
-                sessionId: sessionId ?? null,
-              });
-            } else {
-              const stagedEntries: Array<{
-                relativePath: string;
-                stagedUploadId: string;
-                name: string;
-                mimeType: string;
-                size: number;
-              }> = [];
-              for (const entry of item.files) {
-                const uploadId = await stageBlobUpload(entry.file, { name: entry.file.name });
-                stagedIdsToClean.push(uploadId);
-                stagedEntries.push({
-                  relativePath: entry.relativePath,
-                  stagedUploadId: uploadId,
-                  name: entry.file.name,
-                  mimeType: entry.file.type || 'application/octet-stream',
-                  size: entry.file.size,
-                });
-              }
-              importResult = await invoke('vfs_import_directory', {
-                mode: 'import',
-                stagedEntries,
-                folderTitle: item.dirName,
-                targetFolderId,
-                createSubfolder: true,
-                spaceId,
-                sessionId: sessionId ?? null,
-              });
-              stagedIdsToClean.length = 0;
-            }
-
-            if (!isUploadScopeCurrent()) {
-              onRemoveAttachment(attachmentId);
-              return;
-            }
-
-            const importedFolderId = importResult.rootFolderId;
-            const importedFolderTitle = importResult.rootFolderTitle || folderDisplayName;
-            const readyCount = importResult.summary.imported + importResult.summary.reused;
-            const skippedOrRejectedCount =
-              importResult.summary.skipped + importResult.summary.rejected + importResult.summary.failed;
-
-            if (importedFolderId) {
-              let refData: VfsContextRefData = {
-                refs: [],
-                totalCount: readyCount,
-                truncated: readyCount > VFS_MAX_INJECTION_ITEMS,
-              };
-              try {
-                const refsRes = await vfsRefApi.getResourceRefsV2([importedFolderId], true, VFS_MAX_INJECTION_ITEMS);
-                if (refsRes.ok) {
-                  refData = refsRes.value;
-                }
-              } catch {
-                // Keep summary fallback when vfs_get_resource_refs is unavailable.
-              }
-
-              const resourceResult = await resourceStoreApi.createOrReuse({
-                type: 'folder',
-                data: JSON.stringify(refData),
-                sourceId: importedFolderId,
-                metadata: {
-                  name: importedFolderTitle,
-                  title: importedFolderTitle,
-                  path: importResult.rootFolderPath ?? `/${importedFolderTitle}`,
-                  refCount: refData.refs.length,
-                  totalCount: refData.totalCount,
-                  truncated: refData.truncated,
-                },
-              });
-
-              const folderContextRef: ContextRef = {
-                resourceId: resourceResult.resourceId,
-                hash: resourceResult.hash,
-                typeId: FOLDER_TYPE_ID,
-                displayName: importedFolderTitle,
-              };
-              onContextRefCreated?.({ contextRef: folderContextRef, attachmentId });
-            }
-
+            const outcome = await importComposerDirectory({
+              item,
+              target: { ...target, sessionId: sessionId ?? null },
+              upload,
+              update: changes => onUpdateAttachment(attachmentId, changes),
+              isLinked: sourceId => {
+                const state = ownerStore?.getState();
+                if (!state) return false;
+                return isSourceInDroppedFolder(state.pendingContextRefs, sourceId)
+                  || state.attachments.some(file => file.sourceId === sourceId && file.status !== 'error'
+                    && state.pendingContextRefs.some(ref => ref.resourceId === file.resourceId));
+              },
+              link: contextRef => {
+                onContextRefCreated?.({ contextRef, attachmentId });
+                if (!onContextRefCreated || (ownerStore && !ownerStore.getState().pendingContextRefs.some(
+                  ref => ref.resourceId === contextRef.resourceId,
+                ))) throw new Error(t('chatV2:context.folderAddFailed'));
+              },
+              t,
+            });
+            if (!outcome || !upload.isActive()) continue;
             onRemoveAttachment(attachmentId);
-            dispatchTypedEvent('vfs:tree-refresh', undefined as never);
-
-            if (skippedOrRejectedCount > 0) {
-              showGlobalNotification(
-                'warning',
-                t('drag_drop:messages.folder_imported_partial', {
-                  name: importedFolderTitle,
-                  imported: readyCount,
-                  skipped: skippedOrRejectedCount,
-                }),
-              );
-            } else {
-              showGlobalNotification(
-                'success',
-                t('drag_drop:messages.folder_imported', {
-                  name: importedFolderTitle,
-                  imported: readyCount,
-                }),
-              );
+            if (!ownerStore) liveAttachmentCountRef.current = Math.max(0, liveAttachmentCountRef.current - 1);
+            if (isUploadScopeCurrent()) {
+              showGlobalNotification(outcome.partial ? 'warning' : 'success', outcome.message);
             }
           } catch (error) {
-            for (const uid of stagedIdsToClean) {
-              void abortStagedUpload(uid);
-            }
+            if (!upload.isActive()) continue;
             const errMsg = getErrorMessage(error);
             onUpdateAttachment(attachmentId, {
               status: 'error',
@@ -926,31 +820,14 @@ export function useComposerAttachmentPipeline({
               uploadProgress: undefined,
               uploadStage: undefined,
             });
-            showGlobalNotification(
-              'error',
-              t('drag_drop:errors.folder_import_failed', { name: folderDisplayName, error: errMsg }),
-            );
+            if (isUploadScopeCurrent()) showGlobalNotification('error', errMsg);
+          } finally {
+            upload.finish();
           }
           continue;
         }
 
-        // Large (>200 MiB, <= 4 GiB) supported audio/video: stream directly into library via vfs_upload_file
-        const isAudio = item.mimeType.startsWith('audio/') || ATTACHMENT_AUDIO_EXTENSIONS.includes(getFileExtension(item.name));
-        const attachmentId = `media-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
-        const pendingMedia: AttachmentMeta = {
-          id: attachmentId,
-          name: item.name,
-          type: isAudio ? 'audio' : 'video',
-          resourceType: 'file',
-          mimeType: item.mimeType,
-          size: item.size,
-          status: 'uploading',
-          uploadProgress: 10,
-          uploadStage: 'uploading',
-        };
-        onAddAttachment(pendingMedia);
-        liveAttachmentCountRef.current += 1;
-        showGlobalNotification(
+        if (isUploadScopeCurrent()) showGlobalNotification(
           'info',
           t('drag_drop:messages.large_media_importing', { name: item.name }),
         );
@@ -961,13 +838,10 @@ export function useComposerAttachmentPipeline({
             const staged = await stagePathUpload(item.path);
             stagedUploadId = staged.uploadId;
           } else {
-            stagedUploadId = await stageBlobUpload(item.file, { name: item.name });
+            stagedUploadId = await stageBlobUpload(item.file, { name: item.name, signal: upload.signal });
           }
 
-          if (!isUploadScopeCurrent()) {
-            void abortStagedUpload(stagedUploadId);
-            return;
-          }
+          if (!upload.isActive()) continue;
 
           onUpdateAttachment(attachmentId, {
             uploadProgress: 50,
@@ -989,8 +863,8 @@ export function useComposerAttachmentPipeline({
             },
           });
           stagedUploadId = null;
-
-          if (!isUploadScopeCurrent()) return;
+          dispatchTypedEvent('vfs:tree-refresh', undefined as never);
+          if (!upload.isActive()) continue;
 
           const refData = JSON.stringify({
             refs: [{
@@ -1014,8 +888,9 @@ export function useComposerAttachmentPipeline({
             },
           });
 
-          if (!isUploadScopeCurrent()) return;
+          if (!upload.isActive()) continue;
 
+          if (discardDuplicateUpload(attachmentId, uploadRes.sourceId, resourceResult.resourceId, item.name)) continue;
           const mediaContextRef: ContextRef = {
             resourceId: resourceResult.resourceId,
             hash: resourceResult.hash,
@@ -1030,15 +905,12 @@ export function useComposerAttachmentPipeline({
             uploadProgress: undefined,
             uploadStage: undefined,
           });
-          dispatchTypedEvent('vfs:tree-refresh', undefined as never);
-          showGlobalNotification(
+          if (isUploadScopeCurrent()) showGlobalNotification(
             'success',
             t('drag_drop:messages.large_media_imported', { name: item.name }),
           );
         } catch (error) {
-          if (stagedUploadId !== null) {
-            void abortStagedUpload(stagedUploadId);
-          }
+          if (!upload.isActive()) continue;
           const errMsg = getErrorMessage(error);
           onUpdateAttachment(attachmentId, {
             status: 'error',
@@ -1046,14 +918,23 @@ export function useComposerAttachmentPipeline({
             uploadProgress: undefined,
             uploadStage: undefined,
           });
-          showGlobalNotification(
+          if (isUploadScopeCurrent()) showGlobalNotification(
             'error',
             t('drag_drop:errors.large_media_import_failed', { name: item.name, error: errMsg }),
           );
+        } finally {
+          upload.finish();
+          if (stagedUploadId !== null) void abortStagedUpload(stagedUploadId);
         }
       }
     },
     [
+      availableAttachmentSlots,
+      discardDuplicateUpload,
+      directoryPaths,
+      beginUpload,
+      isOwnerAlive,
+      ownerStore,
       isUploadScopeCurrent,
       onAddAttachment,
       onContextRefCreated,
@@ -1077,6 +958,20 @@ export function useComposerAttachmentPipeline({
     maxFiles: ATTACHMENT_MAX_COUNT,
     maxFileSize: ATTACHMENT_MAX_SIZE,
   });
+
+  const canConvertPastedText = useCallback((otherFiles: File[]) => {
+    if (useSystemStatusStore.getState().maintenanceMode) {
+      showGlobalNotification('warning', t('common:maintenance.blocked_file_upload'));
+      return false;
+    }
+    const slots = availableAttachmentSlots();
+    if (!onFilesUpload && slots <= otherFiles.length) {
+      showGlobalNotification('warning', t('analysis:input_bar.attachments.limit_reached', { count: ATTACHMENT_MAX_COUNT }));
+      if (slots > 0) processFilesToAttachments(otherFiles.slice(0, slots));
+      return false;
+    }
+    return true;
+  }, [availableAttachmentSlots, onFilesUpload, processFilesToAttachments, t]);
 
   const handlePasteAsAttachment = useCallback((event: React.ClipboardEvent<Element>) => {
     const clipboard = event.clipboardData;
@@ -1110,6 +1005,8 @@ export function useComposerAttachmentPipeline({
     const text = clipboard.getData('text/plain') ?? '';
     let textConverted = false;
     if (text && text.length > INPUT_BAR_CONFIG.paste.longTextAutoAttachChars) {
+      // Leave the browser's text paste intact when the .txt file won't fit.
+      if (!canConvertPastedText(pastedFiles)) return false;
       const filename = `pasted_${timestamp}.txt`;
       pastedFiles.push(new File([text], filename, { type: 'text/plain' }));
       textConverted = true;
@@ -1136,7 +1033,7 @@ export function useComposerAttachmentPipeline({
     }
 
     return true;
-  }, [processFilesToAttachments, t]);
+  }, [canConvertPastedText, processFilesToAttachments, t]);
 
   const handleTextareaPaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const cd = e.clipboardData;
@@ -1159,23 +1056,10 @@ export function useComposerAttachmentPipeline({
       return;
     }
 
-    if (isReady) {
-      handlePasteAsAttachment(e);
-      return;
-    }
-
-    if (!cd) return;
-    const earlyFiles = [...clipboardFiles];
-    if (pastedText.length > INPUT_BAR_CONFIG.paste.longTextAutoAttachChars) {
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-      earlyFiles.push(new File([pastedText], `pasted_${timestamp}.txt`, { type: 'text/plain' }));
-    }
-    if (earlyFiles.length > 0) {
-      e.preventDefault();
-      e.stopPropagation();
-      pendingEarlyPasteRef.current.push(...earlyFiles);
-    }
-  }, [isReady, handlePasteAsAttachment, pastedPillsRef, setPastedPills]);
+    // Idle initialization only gates the drag UI. Register the paste with the
+    // current store before a send, remount or session switch can overtake it.
+    handlePasteAsAttachment(e);
+  }, [handlePasteAsAttachment, pastedPillsRef, setPastedPills]);
 
   const handleExpandPastedPill = useCallback((pillId: string) => {
     // Pills precede the editable text on send. Expand the suffix as a unit
@@ -1195,7 +1079,7 @@ export function useComposerAttachmentPipeline({
   }, [pastedPillsRef, setPastedPills]);
 
   const convertLongPasteToAttachment = useCallback(() => {
-    if (!longPasteCandidate) return;
+    if (!longPasteCandidate || !canConvertPastedText([])) return;
     const { text } = longPasteCandidate;
     setLongPasteCandidate(null);
 
@@ -1216,7 +1100,7 @@ export function useComposerAttachmentPipeline({
         });
       }
     }
-  }, [longPasteCandidate, processFilesToAttachments, inputValue, onInputChange, textareaRef, setComposerCaretPos]);
+  }, [longPasteCandidate, canConvertPastedText, processFilesToAttachments, inputValue, onInputChange, textareaRef, setComposerCaretPos]);
 
   useEffect(() => {
     if (!longPasteCandidate) return;
@@ -1231,13 +1115,6 @@ export function useComposerAttachmentPipeline({
   useEffect(() => {
     setLongPasteCandidate(null);
   }, [sessionSwitchKey]);
-
-  useEffect(() => {
-    if (!isReady || pendingEarlyPasteRef.current.length === 0) return;
-    const files = pendingEarlyPasteRef.current;
-    pendingEarlyPasteRef.current = [];
-    processFilesToAttachments(files);
-  }, [isReady, processFilesToAttachments]);
 
   useEffect(() => {
     attachments.forEach((att) => {
@@ -1281,24 +1158,26 @@ export function useComposerAttachmentPipeline({
       const processingAttachments = currentAttachments
         .filter((att) => att.status === 'processing' && !!att.sourceId)
         .filter((att) => getMediaTypeForAttachment(att) !== null);
-      const fileIds = processingAttachments.map((att) => att.sourceId as string);
-
-      if (fileIds.length === 0) {
+      if (!processingAttachments.length) {
         return;
       }
 
       const timedOutAttachments: typeof processingAttachments = [];
-      const activeFileIds: string[] = [];
+      const activeFileIds = new Set<string>();
+      const retrying = new Set(Array.from(attachmentRetries.values(), retry => retry.sourceId));
 
       for (const att of processingAttachments) {
         const sourceId = att.sourceId as string;
+        // Before retry is acknowledged the host still reports the previous
+        // terminal status. Don't let that stop the new poll cycle.
+        if (retrying.has(sourceId) || activeFileIds.has(sourceId)) continue;
         const count = (pollingCountRef.current.get(sourceId) || 0) + 1;
         pollingCountRef.current.set(sourceId, count);
 
         if (count > MAX_POLL_COUNT) {
           timedOutAttachments.push(att);
         } else {
-          activeFileIds.push(sourceId);
+          activeFileIds.add(sourceId);
         }
       }
 
@@ -1323,24 +1202,29 @@ export function useComposerAttachmentPipeline({
         });
       }
 
-      if (activeFileIds.length === 0) {
+      if (activeFileIds.size === 0) {
+        if (retrying.size) scheduleNext(2000);
         return;
       }
 
       pollingInFlight = true;
       try {
-        const result = await getBatchPdfProcessingStatus(activeFileIds);
+        const before = usePdfProcessingStore.getState().statusMap;
+        const result = await getBatchPdfProcessingStatus([...activeFileIds]);
         if (stopped) return;
         const statuses = result.statuses || {};
         Object.entries(statuses).forEach(([fileId, status]) => {
+          if (!activeFileIds.has(fileId) || before.get(fileId) !== usePdfProcessingStore.getState().get(fileId)) return;
           usePdfProcessingStore.getState().update(fileId, {
             stage: status.stage,
             currentPage: status.currentPage,
             totalPages: status.totalPages,
             percent: status.percent ?? 0,
             readyModes: (status.readyModes || []) as Array<'text' | 'ocr' | 'image'>,
+            mediaType: status.mediaType === 'pdf' || status.mediaType === 'image' ? status.mediaType : undefined,
+            error: status.error,
           });
-          if (status.stage === 'completed' || status.stage === 'completed_with_issues' || status.stage === 'error') {
+          if (isTerminalProcessingStage(status.stage)) {
             pollingCountRef.current.delete(fileId);
           }
         });
@@ -1372,7 +1256,7 @@ export function useComposerAttachmentPipeline({
       unlistenVisibility();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [processingAttachmentKey, sessionId]);
+  }, [processingAttachmentKey, sessionId, attachmentRetries]);
 
   useEffect(() => {
     const currentAttachments = attachmentsRef.current;
@@ -1386,13 +1270,21 @@ export function useComposerAttachmentPipeline({
     }
 
     currentAttachments.forEach((att) => {
-      if (att.status !== 'processing' || !att.sourceId) return;
+      if (!att.sourceId) return;
       const attMediaType = getMediaTypeForAttachment(att);
       if (!attMediaType) return;
       const isPdf = attMediaType === 'pdf';
 
       const status = pdfStatusMap.get(att.sourceId);
       if (!status) return;
+      // The viewer can retry the same file after the composer has stopped polling.
+      const previousStage = att.processingStatus?.stage;
+      const refreshedPdf = isPdf && (att.status === 'ready' || att.status === 'error')
+        && (previousStage === 'completed_with_issues' || previousStage === 'error' || previousStage === 'cancelled')
+        && isTerminalProcessingStage(status.stage)
+        && (status.stage !== previousStage || status.error !== att.processingStatus?.error
+          || status.readyModes.join(',') !== att.processingStatus?.readyModes?.join(','));
+      if (att.status !== 'processing' && !refreshedPdf) return;
 
       const lastSynced = syncedStatus.get(att.id);
       const currentStage = status.stage;
@@ -1406,9 +1298,7 @@ export function useComposerAttachmentPipeline({
         lastSynced.stage === currentStage &&
         Math.abs(lastSynced.percent - currentPercent) < 5 &&
         lastSynced.readyModes === currentReadyModes &&
-        currentStage !== 'completed' &&
-        currentStage !== 'completed_with_issues' &&
-        currentStage !== 'error') {
+        !isTerminalProcessingStage(currentStage)) {
         return;
       }
 
@@ -1426,34 +1316,27 @@ export function useComposerAttachmentPipeline({
           mediaType: isPdf ? 'pdf' : 'image',
           readyModes: status.readyModes,
         });
+        const unusable = isPdf && status.readyModes.length === 0;
         onUpdateAttachment(att.id, {
           ...(autoModes ? { injectModes: autoModes, autoSelectPdfMode: false } : {}),
-          status: 'ready',
+          status: unusable ? 'error' : 'ready',
+          error: unusable ? status.error || t('chatV2:inputBar.mediaProcessingFailed', { type: mediaTypeLabel }) : undefined,
           processingStatus: {
             stage: status.stage,
             percent: 100,
             readyModes: status.readyModes,
-            mediaType: isPdf ? 'pdf' : 'image',
-          },
-        });
-      } else if (status.stage === 'error') {
-        syncedStatus.delete(att.id);
-        logAttachment('store', 'status_sync_error', {
-          attachmentId: att.id,
-          sourceId: att.sourceId,
-          mediaType: isPdf ? 'pdf' : 'image',
-          error: status.error,
-        }, 'error');
-        onUpdateAttachment(att.id, {
-          status: 'error',
-          error: status.error || t('chatV2:inputBar.mediaProcessingFailed', { type: mediaTypeLabel }),
-          processingStatus: {
-            stage: 'error',
-            percent: status.percent || 0,
-            readyModes: status.readyModes || [],
+            totalPages: status.totalPages,
             error: status.error,
             mediaType: isPdf ? 'pdf' : 'image',
           },
+        });
+      } else if (status.stage === 'error' || status.stage === 'cancelled') {
+        syncedStatus.delete(att.id);
+        const patch = resolveLibraryAttachmentProcessing(attMediaType, status);
+        onUpdateAttachment(att.id, {
+          ...patch,
+          error: patch.error,
+          ...(autoModes ? { injectModes: autoModes, autoSelectPdfMode: false } : {}),
         });
       } else {
         logAttachment('store', 'status_sync_progress', {
@@ -1467,7 +1350,7 @@ export function useComposerAttachmentPipeline({
         onUpdateAttachment(att.id, {
           ...(autoModes ? { injectModes: autoModes } : {}),
           processingStatus: {
-            stage: status.stage as 'page_rendering' | 'page_compression' | 'ocr_processing' | 'vector_indexing' | 'image_compression' | 'completed_with_issues',
+            stage: status.stage,
             percent: status.percent || 0,
             readyModes: status.readyModes || [],
             mediaType: isPdf ? 'pdf' : 'image',
@@ -1477,76 +1360,84 @@ export function useComposerAttachmentPipeline({
         });
       }
     });
-  }, [attachmentsRef, pdfStatusMap, onUpdateAttachment, t]);
+  }, [attachmentsRef, pdfStatusMap, onUpdateAttachment, processingAttachmentKey, t]);
 
-  const attachmentRetriesRef = useRef<Map<string, { sourceId: string }>>(new Map());
   useEffect(() => {
-    attachmentRetriesRef.current.clear();
-  }, [isUploadScopeCurrent]);
-  useEffect(() => {
-    const attachmentRetries = attachmentRetriesRef.current;
     for (const [id, retry] of attachmentRetries) {
       if (!attachments.some((item) => item.id === id && item.sourceId === retry.sourceId)) {
         attachmentRetries.delete(id);
       }
     }
-  }, [attachments]);
+  }, [attachments, attachmentRetries]);
 
   const handleRetryAttachment = useCallback(async (attachment: AttachmentMeta) => {
-    const attachmentRetries = attachmentRetriesRef.current;
-    const originalAttachment = attachmentsRef.current.find(
+    const getAttachment = () => (ownerStore?.getState().attachments ?? attachmentsRef.current).find(
       (item) => item.id === attachment.id && item.sourceId === attachment.sourceId,
     );
-    if (!attachment.sourceId || !isUploadScopeCurrent() || originalAttachment?.status !== 'error'
-      || attachmentRetries.has(attachment.id)) return;
+    const originalAttachment = getAttachment();
+    if (!attachment.sourceId || !isUploadScopeCurrent() || !originalAttachment || attachmentRetries.has(attachment.id)) return;
+    const previous = usePdfProcessingStore.getState().get(attachment.sourceId);
+    const currentStage = (previous ?? originalAttachment.processingStatus)?.stage;
+    const partial = originalAttachment.status === 'ready'
+      && (getMediaTypeForAttachment(originalAttachment) === 'pdf'
+        ? currentStage === 'completed_with_issues' || currentStage === 'error' || currentStage === 'cancelled'
+        : getMissingInjectModesForAttachment(originalAttachment, previous).length > 0);
+    if (!partial && originalAttachment.status !== 'error') return;
     const retry = { sourceId: attachment.sourceId };
     attachmentRetries.set(attachment.id, retry);
-    const isCurrentRetry = () => isUploadScopeCurrent() && attachmentRetries.get(attachment.id) === retry
-      && attachmentsRef.current.some((item) => item.id === attachment.id && item.sourceId === retry.sourceId);
+    const isCurrentRetry = () => isOwnerAlive() && attachmentRetries.get(attachment.id) === retry && !!getAttachment();
+    const pending = {
+      stage: 'pending' as const,
+      percent: 0,
+      readyModes: previous?.readyModes ?? originalAttachment.processingStatus?.readyModes ?? [],
+      mediaType: getMediaTypeForAttachment(originalAttachment) ?? 'image',
+    };
     try {
       const fileId = attachment.sourceId;
-      const isPdfRetry = getMediaTypeForAttachment(attachment) === 'pdf';
       logAttachment('ui', 'retry_processing_start', {
         attachmentId: attachment.id,
         sourceId: fileId,
-        mediaType: isPdfRetry ? 'pdf' : 'image',
+        mediaType: pending.mediaType,
         previousError: attachment.error,
       });
+      // A previous error otherwise outranks all new progress in the shared store.
+      usePdfProcessingStore.getState().setFullStatus(fileId, pending);
       onUpdateAttachment(attachment.id, {
         status: 'processing',
         error: undefined,
-        processingStatus: {
-          stage: isPdfRetry ? 'ocr_processing' : 'image_compression',
-          percent: isPdfRetry ? 50 : 10,
-          readyModes: attachment.processingStatus?.readyModes || [],
-          mediaType: isPdfRetry ? 'pdf' : 'image',
-        },
+        processingStatus: pending,
       });
       await retryPdfProcessing(fileId);
-      if (!isCurrentRetry()) return;
+      if (!isCurrentRetry() || !isUploadScopeCurrent()) return;
       logAttachment('ui', 'retry_processing_triggered', {
         attachmentId: attachment.id,
         sourceId: fileId,
       }, 'success');
       showGlobalNotification('success', t('chatV2:inputBar.retryStarted'));
     } catch (error) {
-      const currentAttachment = attachmentsRef.current.find((item) => item.id === attachment.id);
+      const currentAttachment = getAttachment();
       if (!isCurrentRetry() || (currentAttachment?.status !== 'processing'
-        && !(currentAttachment === originalAttachment && currentAttachment.status === 'error'))) return;
+        && currentAttachment !== originalAttachment)) return;
+      const progress = usePdfProcessingStore.getState();
+      if (progress.get(attachment.sourceId) === pending) {
+        if (previous) progress.setFullStatus(attachment.sourceId, previous);
+        else progress.remove(attachment.sourceId);
+      }
       logAttachment('ui', 'retry_processing_failed', {
         attachmentId: attachment.id,
         error: getErrorMessage(error),
       }, 'error');
       const retryErrorMsg = t('chatV2:inputBar.retryFailed', { error: getErrorMessage(error) });
       onUpdateAttachment(attachment.id, {
-        status: 'error',
-        error: retryErrorMsg,
+        status: partial ? 'ready' : 'error',
+        error: partial ? originalAttachment.error : retryErrorMsg,
+        processingStatus: originalAttachment.processingStatus,
       });
-      showGlobalNotification('error', retryErrorMsg);
+      if (isUploadScopeCurrent()) showGlobalNotification('error', retryErrorMsg);
     } finally {
       if (attachmentRetries.get(attachment.id) === retry) attachmentRetries.delete(attachment.id);
     }
-  }, [attachmentsRef, onUpdateAttachment, t, isUploadScopeCurrent]);
+  }, [attachmentsRef, attachmentRetries, onUpdateAttachment, t, isUploadScopeCurrent, isOwnerAlive, ownerStore]);
 
   const handleRetryAttachmentChip = useCallback((attachment: AttachmentMeta) => {
     void handleRetryAttachment(attachment);
@@ -1584,7 +1475,7 @@ export function useComposerAttachmentPipeline({
 
       if (att.status !== 'ready' && att.status !== 'processing') return false;
       const status = att.sourceId ? (pdfStatusMap.get(att.sourceId) || att.processingStatus) : att.processingStatus;
-      if (status?.stage === 'completed' || status?.stage === 'completed_with_issues') {
+      if (isCompletedProcessingStage(status?.stage)) {
         return true;
       }
       const readyModes = getEffectiveReadyModes(status, mediaType, att);
@@ -1599,7 +1490,7 @@ export function useComposerAttachmentPipeline({
       if (att.status === 'uploading' || att.status === 'pending' || att.status === 'error') return false;
       const selectedModes = getSelectedModes(att, mediaType === 'pdf', mediaType === 'image');
       const status = att.sourceId ? (pdfStatusMap.get(att.sourceId) || att.processingStatus) : att.processingStatus;
-      if (isTerminalProcessingStage(status?.stage)) return false;
+      if (isCompletedProcessingStage(status?.stage)) return false;
       const readyModes = getEffectiveReadyModes(status, mediaType, att);
       return !hasAnyReadyMode(selectedModes, readyModes);
     });
@@ -1612,7 +1503,7 @@ export function useComposerAttachmentPipeline({
       if (att.status === 'uploading' || att.status === 'pending' || att.status === 'error') continue;
       const selectedModes = getSelectedModes(att, mediaType === 'pdf', mediaType === 'image');
       const status = att.sourceId ? (pdfStatusMap.get(att.sourceId) || att.processingStatus) : att.processingStatus;
-      if (isTerminalProcessingStage(status?.stage)) continue;
+      if (isCompletedProcessingStage(status?.stage)) continue;
       const readyModes = getEffectiveReadyModes(status, mediaType, att);
       if (!hasAnyReadyMode(selectedModes, readyModes)) {
         const missingModes = getMissingModes(selectedModes, readyModes);

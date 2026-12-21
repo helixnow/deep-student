@@ -9,6 +9,7 @@ import { createVfsTestStorage } from './support/vfs-test-storage.ts';
 import type { createStorageService } from '../../../platform/storage/service.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import plugin from '../index.ts';
+import { newFolder } from '../repository/folders.ts';
 import qbankPlugin from '../../qbank/index.ts';
 
 let root: string;
@@ -238,6 +239,150 @@ describe('exam_repo.rs', { timeout: 120_000 }, () => {
     expect(JSON.stringify(read.metadataJson)).toBe('{"score":1.0,"big":1e+400,"page_count":3}');
     expect(JSON.stringify(exams().listExamSheets(db, null, 10, 0).find(sheet => sheet.id === exam.id)!.metadataJson))
       .toBe('{"score":1.0,"big":1e+400,"page_count":3}');
+  });
+});
+
+describe('exam trash and restore', () => {
+  const create = (tempId: string, folderId: string | null = null) => exams().createExamSheet(db, {
+    tempId, folderId, examName: tempId, status: 'completed', metadataJson: {}, previewJson: { pages: [] },
+  });
+  const add = (examId: string, id: string) => db.run(`INSERT INTO questions(id,exam_id,content,created_at,updated_at)
+    VALUES (?1,?2,?1,'2026-01-01','2026-01-01')`, [id, examId]);
+  const question = (id: string) => db.one(
+    'SELECT content,deleted_at,deletion_batch,updated_at FROM questions WHERE id=?1', [id]);
+  const tombstone = (id: string) => db.one<{ deleted_at: string | null; deletion_batch: string | null }>(
+    'SELECT deleted_at,deletion_batch FROM exam_sheets WHERE id=?1', [id]);
+
+  it('uses one batch for a direct delete, even with a shared resource, a prior deletion and a retry', () => {
+    const exam = create('primary');
+    const other = create('other');
+    expect(exam.resourceId).toBe(other.resourceId);
+    add(exam.id, 'live');
+    add(exam.id, 'removed');
+    add(other.id, 'unrelated');
+    host.ctx.vfsRepo.questions.deleteQuestion(db, 'removed');
+    const removed = question('removed');
+    const unrelated = question('unrelated');
+
+    exams().deleteExamSheetWithFolderItem(db, exam.id);
+    const batch = tombstone(exam.id);
+    expect(batch.deletion_batch).toMatch(/^exam_delete_/);
+    expect(batch.deleted_at).not.toBeNull();
+    expect(question('live')).toMatchObject(batch);
+    expect(question('removed')).toEqual(removed);
+    expect(question('unrelated')).toEqual(unrelated);
+
+    // A peer added a row after the initial operation. A retry must leave it alone.
+    add(exam.id, 'peer');
+    const peer = question('peer');
+    exams().deleteExamSheetWithFolderItem(db, exam.id);
+    expect(tombstone(exam.id)).toEqual(batch);
+    expect(question('peer')).toEqual(peer);
+    exams().restoreExam(db, exam.id);
+    expect(question('live')).toMatchObject({ deleted_at: null, deletion_batch: null });
+    expect(question('peer')).toEqual(peer);
+    expect(question('removed')).toEqual(removed);
+    expect(question('unrelated')).toEqual(unrelated);
+    expect(() => exams().restoreExam(db, exam.id)).toThrow('ExamSheet not found');
+  });
+
+  it('restores by batch across clocks, never by timestamp when either row has its own batch', () => {
+    const exam = create('mixed');
+    for (const id of ['live', 'other-batch', 'independent']) add(exam.id, id);
+    exams().deleteExamSheetWithFolderItem(db, exam.id);
+    const { deleted_at } = tombstone(exam.id);
+    db.run("UPDATE questions SET deleted_at='2026-01-02T08:00:01+08:00',content='edited' WHERE id='live'");
+    db.run("UPDATE questions SET deletion_batch='prior' WHERE id='other-batch'");
+    db.run("UPDATE questions SET deletion_batch=NULL WHERE id='independent'");
+    exams().restoreExam(db, exam.id);
+    expect(question('live')).toMatchObject({ content: 'edited', deleted_at: null, deletion_batch: null });
+    expect(question('other-batch')).toMatchObject({ deleted_at, deletion_batch: 'prior' });
+    expect(question('independent')).toMatchObject({ deleted_at, deletion_batch: null });
+
+    // Before deletion batches, only an identical stored timestamp paired two unbatched rows.
+    const legacy = '2026-10-15T12:00:00Z';
+    db.run('UPDATE exam_sheets SET deleted_at=?1 WHERE id=?2', [legacy, exam.id]);
+    db.run("UPDATE questions SET deleted_at=?1 WHERE id IN ('live','other-batch')", [legacy]);
+    exams().restoreExam(db, exam.id);
+    expect(question('live').deleted_at).toBeNull();
+    expect(question('independent')).toMatchObject({ deleted_at, deletion_batch: null });
+    expect(question('other-batch')).toMatchObject({ deleted_at: legacy, deletion_batch: 'prior' });
+  });
+
+  it('does not infer a legacy match from corrupt batches or placeholder timestamps', () => {
+    const timestamp = '2026-06-12T13:00:00.000Z';
+    for (const [id, stamp, batch] of [
+      ['blank', timestamp, ' '],
+      ['blob', timestamp, Buffer.from('not-text')],
+      ['invalid-time', '', null],
+    ] as const) {
+      const exam = create(id);
+      add(exam.id, id);
+      db.run('UPDATE exam_sheets SET deleted_at=?1, deletion_batch=?2 WHERE id=?3', [stamp, batch, exam.id]);
+      db.run('UPDATE questions SET deleted_at=?1, deletion_batch=?2 WHERE id=?3',
+        [stamp, typeof batch === 'string' ? batch : null, id]);
+      const removed = question(id);
+      exams().restoreExam(db, exam.id);
+      expect(question(id)).toEqual(removed);
+    }
+  });
+
+  it('keeps retired mounts inactive across individual and parent-folder restores', () => {
+    const folder = newFolder('Current');
+    const folders = host.ctx.vfsRepo.folders;
+    folders.createFolder(db, folder);
+    const exam = create('mounted', folder.id);
+    add(exam.id, 'member');
+    // V20260306 retires extra mounts without removing their rows.
+    db.run(`INSERT INTO folder_items(id,item_type,item_id,created_at,updated_at,deleted_at)
+      VALUES ('retired','exam',?1,1,2,'2026-03-06T00:00:00.002Z')`, [exam.id]);
+    exams().deleteExamSheetWithFolderItem(db, exam.id);
+    exams().restoreExam(db, exam.id);
+    expect(folders.listItemsByFolder(db, folder.id).map(item => item.itemId)).toEqual([exam.id]);
+    folders.deleteFolder(db, folder.id);
+    folders.restoreFolder(db, folder.id);
+    expect(question('member').deleted_at).toBeNull();
+    expect(folders.listItemsByFolder(db, folder.id).map(item => item.itemId)).toEqual([exam.id]);
+    expect(db.pluck("SELECT deleted_at FROM folder_items WHERE id='retired'")).toBe('2026-03-06T00:00:00.002Z');
+  });
+
+  it('recovers a legacy millisecond mount but respects an active location supplied by a peer', () => {
+    const folder = newFolder('Original');
+    const folders = host.ctx.vfsRepo.folders;
+    folders.createFolder(db, folder);
+    const exam = create('legacy-location', folder.id);
+    exams().deleteExamSheetWithFolderItem(db, exam.id);
+    const millis = Date.parse(tombstone(exam.id).deleted_at!) + 1;
+    db.run('UPDATE folder_items SET deleted_at=?1, updated_at=?1 WHERE item_id=?2', [millis, exam.id]);
+    exams().restoreExam(db, exam.id);
+    expect(folders.listItemsByFolder(db, folder.id).map(item => item.itemId)).toEqual([exam.id]);
+
+    exams().deleteExamSheetWithFolderItem(db, exam.id);
+    const stamp = tombstone(exam.id).deleted_at;
+    db.run("INSERT INTO folder_items(id,item_type,item_id,created_at) VALUES ('peer','exam',?1,1)", [exam.id]);
+    exams().restoreExam(db, exam.id);
+    expect(db.pluck('SELECT deleted_at FROM folder_items WHERE folder_id=?1', [folder.id])).toBe(stamp);
+    expect(db.pluck("SELECT id FROM folder_items WHERE item_id=?1 AND deleted_at IS NULL", [exam.id])).toBe('peer');
+  });
+
+  it.each(['delete', 'restore'])('rolls back an outermost %s when RELEASE fails and permits retry', operation => {
+    const exam = create('deferred');
+    add(exam.id, 'member');
+    if (operation === 'restore') exams().deleteExamSheet(db, exam.id);
+    const apply = () => operation === 'delete'
+      ? exams().deleteExamSheetWithFolderItem(db, exam.id) : exams().restoreExam(db, exam.id);
+    const before = [tombstone(exam.id), question('member'), db.pluck('SELECT MAX(id) FROM __change_log')];
+    db.exec(`CREATE TEMP TABLE prerequisite(id TEXT PRIMARY KEY);
+      CREATE TEMP TABLE dependent(id TEXT REFERENCES prerequisite(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TEMP TRIGGER require_dependency AFTER UPDATE OF deleted_at ON questions BEGIN
+        INSERT INTO dependent VALUES ('required');
+      END;`);
+    expect(apply).toThrow('FOREIGN KEY constraint failed');
+    expect(db.inTransaction).toBe(false);
+    expect([tombstone(exam.id), question('member'), db.pluck('SELECT MAX(id) FROM __change_log')]).toEqual(before);
+    db.exec("INSERT INTO prerequisite VALUES ('required')");
+    apply();
+    expect(question('member').deleted_at === null).toBe(operation === 'restore');
   });
 });
 

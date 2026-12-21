@@ -199,25 +199,28 @@ export function resolveLifecFallbackMs(
   return fallbackMsForPhase(phase);
 }
 
+const orphanTimers = new Map<string, number>();
+
 /**
  * 无编排消费者时的收尾兜底：
  * - 无壳（快捷键单测等）→ 下一帧立即提交；
  * - 有壳 → 略晚于 motion token 派生的兜底上限，若 hook 已收尾则 no-op，避免卡死。
  */
 function scheduleOrphanPhaseFinish(windowId: string, phase: WindowTransientPhase): void {
+  if (typeof window === 'undefined') {
+    finishPhase(windowId, phase);
+    return;
+  }
+  // 同一窗可能在旧兜底触发前恢复、再最小化。仅凭相位名称无法区分两轮。
+  window.clearTimeout(orphanTimers.get(windowId));
   const delay = resolveWindowShell(windowId)
     ? fallbackMsForPhase(phase) + FALLBACK_SLACK_MS
     : 0;
-  const run = () => {
-    const store = useWindowStore.getState();
-    if (store.transientPhases?.[windowId] !== phase) return;
+  const timer = window.setTimeout(() => {
+    orphanTimers.delete(windowId);
     finishPhase(windowId, phase);
-  };
-  if (typeof window === 'undefined') {
-    run();
-    return;
-  }
-  window.setTimeout(run, delay);
+  }, delay);
+  orphanTimers.set(windowId, timer);
 }
 
 /**
@@ -228,7 +231,8 @@ export function requestMinimizeAnimated(windowId: string): void {
   const store = useWindowStore.getState();
   const win = store.windows[windowId];
   if (!win || win.minimized) return;
-  if (store.transientPhases?.[windowId] === 'minimizing') return;
+  const phase = store.transientPhases?.[windowId];
+  if (phase === 'minimizing' || phase === 'closing') return;
   if (typeof store.setWindowTransient === 'function') {
     store.setWindowTransient(windowId, 'minimizing');
     scheduleOrphanPhaseFinish(windowId, 'minimizing');
@@ -372,6 +376,8 @@ export function useWindowLifecycleAnim(windowId: string): void {
     return () => {
       window.clearTimeout(fallbackTimer);
       shell.removeEventListener('animationend', onEnd);
+      // focusWindow 打断 closing 时下一相位为 null，不会再走 setup 清除透明终帧。
+      if (shell.getAttribute(LIFEC_ATTR) === lifecValue) clearLifecAttr(shell);
     };
   }, [windowId, phase]);
 }
@@ -391,7 +397,8 @@ function announceWindowClosed(title: string): void {
 function finishPhase(windowId: string, phase: WindowTransientPhase): void {
   const store = useWindowStore.getState();
   const win = store.windows[windowId];
-  if (!win) return;
+  // React 清理旧监听之前，重开或切换空间可能已撤销本次退场。
+  if (!win || store.transientPhases?.[windowId] !== phase) return;
 
   if (phase === 'minimizing') {
     const title = win.title;

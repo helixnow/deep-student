@@ -353,3 +353,72 @@ describe('FindReplacePanel keyboard', () => {
     }
   });
 });
+
+describe('live search and replacement ownership', () => {
+  function showReplacement(api: CrepeEditorApi, replacement = 'dog') {
+    const panel = render(<FindReplacePanel editorApi={api} initialQuery="cat" onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '展开替换' }));
+    const input = screen.getByLabelText('替换为');
+    fireEvent.change(input, { target: { value: replacement } });
+    return { ...panel, input };
+  }
+
+  it('advances past the inserted text when the replacement includes the query', async () => {
+    const { api, view } = createEditor();
+    const { input } = showReplacement(api, 'cats');
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+    expect(screen.getByText('2/2')).toBeVisible();
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+    expect(view.state.doc.textContent).toBe('cats cats');
+  });
+
+  it('does not replace while an IME is open even when Enter lacks the composing flag', async () => {
+    const { api, view } = createEditor();
+    const { input } = showReplacement(api);
+    fireEvent.compositionStart(input);
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+    expect(view.state.doc.textContent).toBe('cat cat');
+    fireEvent.compositionEnd(input);
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+    expect(view.state.doc.textContent).toBe('dog cat');
+  });
+
+  it('does not execute keyboard replacement after cancelling a pending search', async () => {
+    const { api, view } = createEditor(true);
+    Object.assign(api, { materializeFullDocument: () => new Promise<void>(() => {}) });
+    const { input } = showReplacement(api);
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.getByText('notes:findReplace.replaceAll')).toBeDisabled();
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true }); });
+    expect(view.state.doc.textContent).toBe('cat cat');
+    expect(screen.getByRole('search')).toHaveAttribute('aria-busy', 'false');
+  });
+
+  it('leaves an inactive pane and its shortcuts alone', () => {
+    const { api } = createEditor();
+    render(<><input aria-label="active" autoFocus /><div data-notes-pane data-focused="false">
+      <FindReplacePanel editorApi={api} initialQuery="cat" onClose={vi.fn()} />
+    </div></>);
+    const active = screen.getByLabelText('active');
+    expect(active).toHaveFocus();
+    expect(fireEvent.keyDown(active, { key: 'F3' })).toBe(true);
+  });
+
+  it('never displays the prior editor’s delayed undo or completion in a new editor', async () => {
+    const first = createEditor();
+    const second = createEditor();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    Object.assign(first.api, { applyFullDocumentTransaction: async (tr: Transaction) => {
+      first.view.dispatch(tr);
+      await pending;
+    } });
+    const { input, rerender } = showReplacement(first.api);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    rerender(<FindReplacePanel editorApi={second.api} initialQuery="cat" onClose={vi.fn()} />);
+    await act(async () => { finish(); await pending; });
+    expect(screen.queryByRole('button', { name: 'notes:findReplace.undoReplace' })).toBeNull();
+    expect(second.view.state.doc.textContent).toBe('cat cat');
+    expect(screen.getByText('1/2')).toBeVisible();
+  });
+});

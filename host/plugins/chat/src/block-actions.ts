@@ -4,14 +4,14 @@
  */
 import { rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
-import type { ChatMessage, CopyBlockContentResponse } from '../api.ts';
+import type { CopyBlockContentResponse } from '../api.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { ChatV2Error } from './error.ts';
 import { ensureSessionWritable } from './handlers.ts';
 import { errorText, type ChatLogger } from './logger.ts';
-import { ankiToolOutputsMatching, getBlock, updateBlock, upsertStreamingBlock,
-  appendBlockIdToMessage } from '../repository/blocks.ts';
-import { createMessage, getMessage } from '../repository/messages.ts';
+import { ankiToolOutputsMatching, visibleBlock, rowToBlock, editBlockField, upsertStreamingBlock,
+  appendBlockIdToMessage, streamingBlockTarget } from '../repository/blocks.ts';
+import { createMessage } from '../repository/messages.ts';
 import { invalidateCompactionForMessage } from '../repository/compactions.ts';
 import { databaseOperation } from '../repository/errors.ts';
 
@@ -24,8 +24,7 @@ export function copyBlockContent(db: DatabaseHandle, blockId: string, format: st
     throw new ChatV2Error('Validation', `Invalid block ID format: ${blockId}`);
   }
   const outputFormat = format ?? 'text';
-  const block = getBlock(db, blockId);
-  if (!block) throw new ChatV2Error('BlockNotFound', blockId);
+  const block = rowToBlock(visibleBlock(db, blockId));
   const blockContent = block.content ?? '';
 
   if (outputFormat === 'markdown') return { content: blockContent, contentType: 'markdown' };
@@ -48,16 +47,18 @@ export function copyBlockContent(db: DatabaseHandle, blockId: string, format: st
   return { content: blockContent, contentType: 'text' };
 }
 
-/** `update_block_content_in_db` (block_actions.rs:635-660), inside the caller's checks. */
-function updateBlockContentInDb(db: DatabaseHandle, blockId: string, content: string, log?: ChatLogger): void {
+function editVisibleBlock(db: DatabaseHandle, blockId: string, field: 'content' | 'tool_output_json',
+  value: string, log?: ChatLogger, hasActiveStream?: (sessionId: string) => boolean): void {
   databaseOperation(() => db.transaction(tx => {
-    const existing = getBlock(tx, blockId);
-    if (!existing) throw new ChatV2Error('BlockNotFound', blockId);
-    const message = getMessage(tx, existing.messageId);
-    if (!message) throw new ChatV2Error('MessageNotFound', existing.messageId);
-    updateBlock(tx, { ...existing, content }, log);
-    invalidateCompactionForMessage(tx, message.sessionId, message.id, log);
-  }));
+    const { session_id: sessionId, message_id: messageId } = visibleBlock(tx, blockId);
+    ensureSessionWritable(tx, sessionId);
+    if (hasActiveStream?.(sessionId)) {
+      throw new ChatV2Error('Other',
+        'Cannot update block content while session is streaming. Please wait for completion or cancel first.');
+    }
+    editBlockField(tx, blockId, field, value);
+    invalidateCompactionForMessage(tx, sessionId, messageId, log);
+  }, { behavior: 'immediate' }));
 }
 
 /** `chat_v2_update_block_content` body (block_actions.rs:441-491). */
@@ -66,16 +67,7 @@ export function updateBlockContentAction(db: DatabaseHandle, blockId: string, co
   if (!blockId.startsWith('blk_')) {
     throw new ChatV2Error('Validation', `Invalid block ID format: ${blockId}`);
   }
-  const existingBlock = getBlock(db, blockId);
-  if (!existingBlock) throw new ChatV2Error('BlockNotFound', blockId);
-  const message = getMessage(db, existingBlock.messageId);
-  if (!message) throw new ChatV2Error('MessageNotFound', existingBlock.messageId);
-  ensureSessionWritable(db, message.sessionId);
-  if (hasActiveStream(message.sessionId)) {
-    throw new ChatV2Error('Other',
-      'Cannot update block content while session is streaming. Please wait for completion or cancel first.');
-  }
-  updateBlockContentInDb(db, blockId, content, log);
+  editVisibleBlock(db, blockId, 'content', content, log, hasActiveStream);
 }
 
 /** `chat_v2_update_block_tool_output` body (block_actions.rs:499-552). */
@@ -83,21 +75,8 @@ export function updateBlockToolOutputAction(db: DatabaseHandle, blockId: string,
   if (!blockId.startsWith('blk_')) {
     throw new ChatV2Error('Validation', `Invalid block ID format: ${blockId}`);
   }
-  let toolOutput: unknown;
-  try {
-    toolOutput = JSON.parse(toolOutputJson);
-  } catch (error) {
-    throw new ChatV2Error('Validation', `Invalid tool_output_json: ${(error as Error).message}`);
-  }
-  databaseOperation(() => db.transaction(tx => {
-    const block = getBlock(tx, blockId);
-    if (!block) throw new ChatV2Error('BlockNotFound', blockId);
-    const message = getMessage(tx, block.messageId);
-    if (!message) throw new ChatV2Error('MessageNotFound', block.messageId);
-    ensureSessionWritable(tx, message.sessionId);
-    updateBlock(tx, { ...block, toolOutput }, log);
-    invalidateCompactionForMessage(tx, message.sessionId, message.id, log);
-  }));
+  parseToolJson(toolOutputJson, 'tool_output_json');
+  editVisibleBlock(db, blockId, 'tool_output_json', toolOutputJson, log);
 }
 
 export interface UpsertStreamingBlockArgs {
@@ -121,30 +100,9 @@ function parseToolJson(raw: string | null | undefined, field: string): unknown {
   }
 }
 
-/** `ensure_message_exists_with_block` (block_actions.rs:900-956). */
-function ensureMessageExistsWithBlock(
-  db: DatabaseHandle,
-  sessionId: string | null | undefined,
-  messageId: string,
-  blockId: string,
-  log?: ChatLogger,
-): boolean {
-  if (getMessage(db, messageId) !== null) return false;
-  if (sessionId === null || sessionId === undefined || sessionId === '') return false;
-  const placeholder: ChatMessage = {
-    id: messageId,
-    sessionId,
-    role: 'assistant',
-    blockIds: [blockId],
-    timestamp: Date.now(),
-  };
-  createMessage(db, placeholder, log);
-  return true;
-}
-
 /** `chat_v2_upsert_streaming_block` body (block_actions.rs:690-856). */
 export function upsertStreamingBlockAction(
-  db: DatabaseHandle, args: UpsertStreamingBlockArgs, log?: ChatLogger,
+  db: DatabaseHandle, args: UpsertStreamingBlockArgs, log?: ChatLogger, deviceId?: string,
 ): void {
   if (!args.blockId.startsWith('blk_')) {
     throw new ChatV2Error('Validation', `Invalid block ID format: ${args.blockId}`);
@@ -158,16 +116,6 @@ export function upsertStreamingBlockAction(
   if (payloadBytes > MAX_STREAMING_BLOCK_PAYLOAD_BYTES) {
     throw new ChatV2Error('LimitExceeded',
       `Streaming block payload too large: ${payloadBytes} bytes (max ${MAX_STREAMING_BLOCK_PAYLOAD_BYTES} bytes, block_id=${args.blockId})`);
-  }
-
-  const existingMessage = getMessage(db, args.messageId);
-  if (existingMessage) {
-    const claimed = args.sessionId !== null && args.sessionId !== undefined && args.sessionId !== ''
-      ? args.sessionId : null;
-    if (claimed !== null && existingMessage.sessionId !== claimed) {
-      throw new ChatV2Error('Validation',
-        `Message ${args.messageId} does not belong to session ${claimed}`);
-    }
   }
 
   const toolInput = parseToolJson(args.toolInputJson, 'tool_input_json');
@@ -188,20 +136,22 @@ export function upsertStreamingBlockAction(
     firstChunkAt: nowMs,
   };
 
-  // Placeholder creation is best-effort in Rust; a failed create must not abort the save.
-  try {
-    ensureMessageExistsWithBlock(db, args.sessionId, args.messageId, args.blockId, log);
-  } catch (error) {
-    log?.warn('[ChatV2::handlers] Failed to ensure placeholder message for streaming block: ' + errorText(error));
-  }
-  upsertStreamingBlock(db, block);
-  // block_actions.rs:823-828: append failure is warned and ignored; the upsert
-  // itself already succeeded.
-  try {
-    appendBlockIdToMessage(db, args.messageId, args.blockId);
-  } catch (error) {
-    log?.warn('[ChatV2::handlers] Failed to append block_id to message: ' + errorText(error));
-  }
+  databaseOperation(() => db.transaction(tx => {
+    const target = streamingBlockTarget(tx, block, args.sessionId);
+    if (!target) return;
+    if (target.create) {
+      createMessage(tx, { id: args.messageId, sessionId: target.sessionId, role: 'assistant',
+        blockIds: [args.blockId], timestamp: nowMs }, log);
+    }
+    upsertStreamingBlock(tx, block, deviceId);
+    // Keep a crash save even when the separate history index cannot be extended.
+    if (!target.create) {
+      try { appendBlockIdToMessage(tx, args.messageId, args.blockId); }
+      catch (error) {
+        log?.warn('[ChatV2::handlers] Failed to append block_id to message: ' + errorText(error));
+      }
+    }
+  }, { behavior: 'immediate' }));
   log?.info(`[ChatV2::handlers] Streaming block upserted: block_id=${args.blockId}, message_id=${args.messageId}`);
 }
 

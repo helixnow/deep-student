@@ -75,7 +75,10 @@
   max-height: min(280px, calc(100dvh - var(--mobile-toolbar-keyboard-offset, 0px) - 120px));
   overflow: hidden auto;
   overscroll-behavior: contain;
-  scroll-behavior: smooth;
+
+  /* The keyboard moves the active command on every key repeat. A smooth
+     scroll here restarts on each write, stranding the highlight offscreen. */
+  scroll-behavior: auto;
 }
 
 /* Custom slash menu scrollbar */
@@ -667,14 +670,8 @@
 
 /* ===== Block Handle (lives in .notes-column left gutter) ===== */
 .crepe-editor-wrapper .milkdown .milkdown-block-handle {
-  --crepe-color-solid: hsl(var(--foreground));
-  --crepe-color-icon: hsl(var(--foreground));
-  --icon-color: hsl(var(--foreground));
-
-  color: hsl(var(--foreground));
-  transition:
-    opacity var(--dropdown-close-dur, 150ms) var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)),
-    color var(--dropdown-close-dur, 150ms) var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1));
+  color: hsl(var(--foreground) / 54%);
+  transition: opacity 85ms ease-out;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -688,6 +685,7 @@
 }
 
 /* Keep layout box measurable for BlockProvider positioning before reveal */
+.crepe-editor-wrapper .milkdown .milkdown-block-handle[inert],
 .crepe-editor-wrapper .milkdown .milkdown-block-handle:not([data-show='true']) {
   visibility: hidden;
   opacity: 0;
@@ -708,10 +706,8 @@
   justify-content: center;
   cursor: pointer;
   background: transparent;
-  color: hsl(var(--foreground) / 70%);
-  transition:
-    background-color var(--dropdown-close-dur, 150ms) var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)),
-    color var(--dropdown-close-dur, 150ms) var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1));
+  color: inherit;
+  transition: background-color 85ms ease-out, color 85ms ease-out;
 }
 
 .crepe-editor-wrapper .milkdown-block-handle .operation-item:focus-visible {
@@ -732,45 +728,53 @@
 .crepe-editor-wrapper .milkdown-block-handle .operation-item svg {
   width: 18px;
   height: 18px;
-  fill: hsl(var(--foreground) / 70%);
-  color: hsl(var(--foreground) / 70%);
-  stroke: hsl(var(--foreground) / 70%);
-  opacity: 1;
+  display: block;
+  color: inherit;
   visibility: visible;
 }
 
-.crepe-editor-wrapper .milkdown-block-handle .operation-item svg :is(path, circle, line, rect) {
-  fill: hsl(var(--foreground) / 75%);
-  stroke: hsl(var(--foreground) / 75%);
-}
-
-.dark .crepe-editor-wrapper .milkdown-block-handle .operation-item svg,
-.dark .crepe-editor-wrapper .milkdown-block-handle .operation-item svg * {
-  fill: hsl(var(--foreground));
-  color: hsl(var(--foreground));
-  stroke: hsl(var(--foreground));
+.crepe-editor-wrapper .milkdown-block-handle .operation-item svg,
+.crepe-editor-wrapper .milkdown-block-handle .operation-item svg :is(path, circle) {
+  fill: currentcolor;
+  stroke: none;
 }
 
 .crepe-editor-wrapper .milkdown-block-handle .operation-item:hover {
-  background: var(--interactive-hover, hsl(var(--accent)));
+  background: hsl(var(--foreground) / 6%);
+  color: hsl(var(--foreground) / 86%);
 }
 
-.crepe-editor-wrapper .milkdown-block-handle .operation-item:hover svg,
-.crepe-editor-wrapper .milkdown-block-handle .operation-item:hover svg * {
-  fill: hsl(var(--foreground));
+.crepe-editor-wrapper .milkdown-block-handle .operation-item:is(.active, :active) {
+  background: hsl(var(--foreground) / 10%);
   color: hsl(var(--foreground));
-  stroke: hsl(var(--foreground));
 }
 
-.crepe-editor-wrapper .milkdown-block-handle .operation-item.active {
+.crepe-editor-wrapper.crepe-drag-ghost {
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: hsl(var(--background) / 95%);
+  box-shadow: 0 0 0 1px hsl(var(--foreground) / 6%), 0 3px 7px hsl(var(--foreground) / 7%), 0 10px 28px hsl(var(--foreground) / 8%);
+  opacity: 0.94;
+  transform-origin: top left;
+}
+
+/* stylelint-disable-next-line selector-class-pattern */
+.crepe-editor-wrapper.crepe-drag-ghost .milkdown .ProseMirror {
+  display: grid;
+  gap: 2px;
+}
+
+.crepe-drag-ghost .crepe-drag-count {
+  position: absolute;
+  z-index: 1;
+  top: -7px;
+  right: -5px;
+  padding: 0 6px;
+  border-radius: 999px;
   background: hsl(var(--primary));
-}
-
-.crepe-editor-wrapper .milkdown-block-handle .operation-item.active svg,
-.crepe-editor-wrapper .milkdown-block-handle .operation-item.active svg * {
-  fill: hsl(var(--primary-foreground));
   color: hsl(var(--primary-foreground));
-  stroke: hsl(var(--primary-foreground));
+  font: 600 12px/20px system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ===== Block Context Menu (.crepe-block-menu) ===== */
@@ -780,7 +784,7 @@
   width: 248px;
   max-width: calc(100vw - 16px);
   max-height: min(380px, calc(100vh - 16px));
-  max-height: min(380px, calc(100dvh - var(--mobile-toolbar-keyboard-offset, 0px) - var(--mobile-toolbar-height, 0px) - 16px));
+  max-height: min(var(--ds-block-menu-room, 380px), calc(100dvh - var(--mobile-toolbar-keyboard-offset, 0px) - var(--mobile-toolbar-height, 0px) - 16px));
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 5px;
@@ -793,6 +797,19 @@
 }
 
 /* stylelint-disable selector-class-pattern */
+
+/* The root retains keyboard routing after a grip click. Only the active
+   row needs an indicator when switching from the pointer to the keyboard. */
+@media (forced-colors: none) {
+  .crepe-block-menu[data-pointer-opened]:focus-visible {
+    outline: none;
+  }
+}
+
+.crepe-block-menu .crepe-block-menu__group:focus-visible {
+  box-shadow: inset 0 0 0 1px hsl(var(--ring) / 60%);
+}
+
 .crepe-block-menu.app-menu-sub-content {
   z-index: calc(var(--z-popover, 3100) + 1);
   max-height: min(420px, var(--app-menu-available-height, calc(100dvh - 16px)));
@@ -922,6 +939,14 @@
   user-select: none;
 }
 
+.crepe-editor-wrapper .ProseMirror .ds-drag-source {
+  opacity: 0.42;
+}
+
+.crepe-editor-wrapper[data-dragging='true'] .ProseMirror ::selection {
+  background: transparent;
+}
+
 /* Hide floating overlays during block drag */
 .crepe-editor-wrapper[data-dragging='true'] .milkdown-block-handle,
 .crepe-editor-wrapper[data-dragging='true'] .milkdown-toolbar,
@@ -936,65 +961,41 @@
 /* ===== Manual Block Drop Indicator ===== */
 .crepe-drop-indicator {
   position: absolute;
+  background: hsl(var(--primary) / 79%);
   height: 2px;
   pointer-events: none;
   z-index: 100;
   border-radius: 999px;
   opacity: 0;
   visibility: hidden;
-  transform: translateY(-1px) scaleX(0.97);
-  transform-origin: center;
-  transition:
-    top 90ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)),
-    left 90ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)),
-    width 90ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)),
-    opacity 70ms ease-out,
-    transform 100ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)),
-    visibility 0s linear 100ms;
+
+  /* Geometry must describe the committed drop target on this frame. */
+  transition: opacity 60ms ease-out;
   will-change: opacity, transform;
 }
 
 .crepe-drop-indicator[data-visible='true'] {
   opacity: 1;
   visibility: visible;
-  transform: translateY(-1px) scaleX(1);
   transition-delay: 0s;
 }
 
-:root:not(.dark) .crepe-drop-indicator {
-  background: hsl(var(--primary));
-  box-shadow: 0 1px 2px hsl(var(--primary) / 22%);
-}
-
-:root.dark .crepe-drop-indicator {
-  background: hsl(var(--primary));
-  box-shadow: 0 1px 2px hsl(var(--primary) / 28%);
-}
-
-/* ===== ProseMirror Drop Cursor (overrides plugin JS inline style) ===== */
-.ProseMirror-dropcursor {
+.crepe-drop-indicator[data-drop-kind='inside']::before {
+  content: '';
   position: absolute;
-  z-index: 100;
+  inset-inline-start: 0;
+  bottom: 0;
+  width: 2px;
+  height: 7px;
+  background: inherit;
+  border-radius: 2px;
+}
+
+/* Keep the native drop cursor geometry. Inline insertion and a narrow column
+   cannot share a forced full-width line. */
+.crepe-editor-wrapper .ProseMirror-dropcursor {
   pointer-events: none;
-  border-radius: 1px;
-  /* stylelint-disable declaration-no-important */
-  height: 2px !important;
-  width: 100% !important;
-  left: 0 !important;
-  right: 0 !important;
-  /* stylelint-enable declaration-no-important */
-}
-
-:root:not(.dark) .ProseMirror-dropcursor {
-  /* stylelint-disable-next-line declaration-no-important */
-  background: hsl(var(--primary)) !important;
-  box-shadow: 0 0 4px hsl(var(--primary) / 50%);
-}
-
-:root.dark .ProseMirror-dropcursor {
-  /* stylelint-disable-next-line declaration-no-important */
-  background: hsl(var(--primary)) !important;
-  box-shadow: 0 0 6px hsl(var(--primary) / 45%);
+  border-radius: 2px;
 }
 
 /* ===== Gap Cursor ===== */
@@ -1025,12 +1026,6 @@
 }
 
 /* ===== Block Selection (Esc block selection plugin) ===== */
-.crepe-editor-wrapper .ProseMirror .ds-block-selected {
-  background: hsl(var(--primary) / 12%);
-  border-radius: 4px;
-  box-shadow: 0 0 0 3px hsl(var(--primary) / 12%);
-}
-
 .crepe-editor-wrapper .ProseMirror.ds-block-selecting {
   caret-color: transparent;
 }
@@ -1046,6 +1041,14 @@
 /* stylelint-enable selector-class-pattern */
 
 @media (prefers-reduced-motion: reduce) {
+  .crepe-editor-wrapper .milkdown .milkdown-block-handle,
+  .crepe-editor-wrapper .milkdown-block-handle .operation-item,
+  .crepe-drop-indicator,
+  .crepe-block-menu,
+  .crepe-block-menu button {
+    transition: none;
+  }
+
   .crepe-editor-wrapper [data-milkdown-menu],
   .crepe-editor-wrapper [data-milkdown-toolbar],
   .crepe-editor-wrapper .toolbar,
@@ -1088,4 +1091,51 @@
 /* Preserve the PM selection for return, without obscuring nearby text. */
 .notes-crepe-shell [data-studying] .milkdown .milkdown-toolbar {
   display: none;
+}
+
+/* Host-rendered Crepe menu. The active row follows real pointer movement,
+   never a stationary cursor above a scrolling keyboard selection. */
+.crepe-editor-wrapper .milkdown-slash-menu[data-ds-menu] {
+  max-inline-size: min(320px, calc(100vw - 24px));
+  min-inline-size: min(232px, calc(100vw - 24px));
+}
+
+.crepe-editor-wrapper .milkdown-slash-menu[data-ds-menu] .menu-groups {
+  padding: 5px;
+  touch-action: pan-y;
+}
+
+.crepe-editor-wrapper .milkdown-slash-menu[data-ds-menu] .menu-group ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.crepe-editor-wrapper .milkdown-slash-menu[data-ds-menu] .menu-group li {
+  display: flex;
+  align-items: center;
+  min-height: 33px;
+  padding-inline: 9px;
+  cursor: pointer;
+  background: transparent;
+}
+
+.crepe-editor-wrapper .milkdown-slash-menu[data-ds-menu] :where(.menu-group) li.hover {
+  background: hsl(var(--foreground) / 7%);
+}
+
+@media (pointer: coarse) {
+  .crepe-editor-wrapper .milkdown-slash-menu[data-ds-menu] .menu-group li {
+    min-height: 44px;
+  }
+}
+
+.notes-crepe-shell[data-sweeping] {
+  cursor: default;
+  user-select: none;
+}
+
+.notes-crepe-shell[data-sweeping] .milkdown-block-handle {
+  visibility: hidden;
+  pointer-events: none;
 }

@@ -61,6 +61,7 @@ interface FinderQuickAccessProps {
   onImportMarkdownNote?: () => void;
   onNewExam?: () => void;
   onNewTextbook?: () => void;
+  onImportIndependent?: () => void;
   onNewTranslation?: () => void;
   onNewEssay?: () => void;
   onNewMindMap?: () => void;
@@ -84,6 +85,7 @@ export interface FinderCreateMenuItemsProps {
   onImportMarkdownNote?: () => void;
   onNewExam?: () => void;
   onNewTextbook?: () => void;
+  onImportIndependent?: () => void;
   onNewTranslation?: () => void;
   onNewEssay?: () => void;
   onNewMindMap?: () => void;
@@ -97,6 +99,7 @@ export function FinderCreateMenuItems({
   onImportMarkdownNote,
   onNewExam,
   onNewTextbook,
+  onImportIndependent,
   onNewTranslation,
   onNewEssay,
   onNewMindMap,
@@ -132,6 +135,11 @@ export function FinderCreateMenuItems({
       {onNewTextbook && (
         <AppMenuItem icon={<TextbookIcon size={16} />} onClick={onNewTextbook}>
           {t('finder.toolbar.newTextbook')}
+        </AppMenuItem>
+      )}
+      {onImportIndependent && (
+        <AppMenuItem icon={<Files size={16} />} onClick={onImportIndependent}>
+          {t('finder.toolbar.importIndependent')}
         </AppMenuItem>
       )}
       {onNewTranslation && (
@@ -172,6 +180,7 @@ export const FinderQuickAccess = React.memo(function FinderQuickAccess({
   onImportMarkdownNote,
   onNewExam,
   onNewTextbook,
+  onImportIndependent,
   onNewTranslation,
   onNewEssay,
   onNewMindMap,
@@ -299,6 +308,7 @@ export const FinderQuickAccess = React.memo(function FinderQuickAccess({
       onImportMarkdownNote={onImportMarkdownNote}
       onNewExam={onNewExam}
       onNewTextbook={onNewTextbook}
+      onImportIndependent={onImportIndependent}
       onNewTranslation={onNewTranslation}
       onNewEssay={onNewEssay}
       onNewMindMap={onNewMindMap}

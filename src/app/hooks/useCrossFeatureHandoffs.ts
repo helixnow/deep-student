@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef } from 'react';
-import { APP_EVENTS, toAppEventListener } from '@/events';
+import { useCallback } from 'react';
+import { APP_EVENTS, toAppEventListener, type PrefillChatInputDetail } from '@/events';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useViewStore } from '@/stores/viewStore';
 import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
@@ -14,7 +14,6 @@ import {
   type DstuOpenNoteDetail,
 } from '@/features/notes/openNoteEvent';
 import { publishNotesHeadingTarget } from '@/features/notes/headingTargetBridge';
-import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import {
   isChatPageReady,
   peekPendingChatNavigation,
@@ -108,28 +107,17 @@ export function useCrossFeatureHandoffs(openInLearningHub: OpenInLearningHub, se
     handleNavigateToNote({ noteId: detail.noteId, source: detail.source });
   }, [handleNavigateToNote, workbenchActive]);
 
-  const pendingPrefillCleanupRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => () => {
-    pendingPrefillCleanupRef.current?.();
-    pendingPrefillCleanupRef.current = null;
-  }, []);
-
-  const handlePrefillChatInput = useCallback((detail: {
-    content: string;
-    autoSend?: boolean;
-    newSession?: boolean;
-  }) => {
+  const handlePrefillChatInput = useCallback((detail: PrefillChatInputDetail) => {
     const { content, autoSend, newSession } = detail ?? {};
-    if (!content) return;
+    if (!content || detail.signal?.aborted) {
+      detail?.onPrefillResult?.(false);
+      return;
+    }
 
     const originView = useViewStore.getState().currentView;
     if (originView && originView !== 'chat-v2') {
       setChatHandoffReturnView(originView);
     }
-
-    pendingPrefillCleanupRef.current?.();
-    pendingPrefillCleanupRef.current = null;
 
     if (workbenchActive && isWorkbenchHostEnabled()) {
       launchWorkbenchApp({ typeId: 'chat', reason: 'api' });
@@ -138,43 +126,13 @@ export function useCrossFeatureHandoffs(openInLearningHub: OpenInLearningHub, se
     }
 
     if (!newSession) {
-      requestChatPrefill(content, autoSend);
+      requestChatPrefill(content, autoSend, { appendToDraft: true });
       return;
     }
 
-    // 新会话就绪（current-session-changed）后再填入；3s 兜底，避免填进旧会话或丢失
-    const previousSessionId = sessionManager.getCurrentSessionId();
-    let done = false;
-    let unsubscribe: (() => void) | null = null;
-    let fallbackTimer: number | null = null;
-    const cleanup = () => {
-      done = true;
-      if (unsubscribe) {
-        const dispose = unsubscribe;
-        unsubscribe = null;
-        dispose();
-      }
-      if (fallbackTimer !== null) {
-        window.clearTimeout(fallbackTimer);
-        fallbackTimer = null;
-      }
-      if (pendingPrefillCleanupRef.current === cleanup) {
-        pendingPrefillCleanupRef.current = null;
-      }
-    };
-    const fill = () => {
-      if (done) return;
-      cleanup();
-      requestChatPrefill(content, autoSend);
-    };
-    pendingPrefillCleanupRef.current = cleanup;
-    unsubscribe = sessionManager.subscribe((event) => {
-      if (event.type === 'current-session-changed' && event.sessionId && event.sessionId !== previousSessionId) {
-        fill();
-      }
-    });
-    fallbackTimer = window.setTimeout(fill, 3000);
-    requestChatNewSession();
+    // 由新建会话的调用方将题目写入确定的草稿。会话变更事件早于 React
+    // 切换输入框，且复用空草稿时不会发出该事件。
+    requestChatNewSession({ content, signal: detail.signal, onPrefillResult: detail.onPrefillResult });
   }, [setCurrentView, workbenchActive]);
 
   const handleColdNavigateToSession = useCallback((detail: { sessionId?: string }) => {

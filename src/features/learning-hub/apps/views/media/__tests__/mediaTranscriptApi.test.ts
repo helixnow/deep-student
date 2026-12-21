@@ -75,6 +75,13 @@ describe('mediaTranscriptApi commands', () => {
     invokeMock.mockResolvedValueOnce(null);
     await expect(mediaTranscriptApi.getProgress('file_1')).resolves.toBeNull();
   });
+
+  it('sends duration alone without resetting another window or marking the lesson finished', async () => {
+    await mediaTranscriptApi.setProgress('file_1', { durationMs: 78000 });
+    expect(invokeMock).toHaveBeenCalledWith('media_progress_set', {
+      resourceId: 'file_1', durationMs: 78000, positionMs: null, watchedDeltaMs: null, finished: null,
+    });
+  });
 });
 
 describe('command errors', () => {

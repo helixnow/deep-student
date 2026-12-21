@@ -14,7 +14,7 @@ import { resolveSettingsBreadcrumbLabel, settingsNavigation } from './navigation
 import golden from './__golden__/settings.json';
 
 const state = vi.hoisted(() => ({ mobile: false, reveal: vi.fn() }));
-vi.mock('@/utils/platform', () => ({ isMobilePlatform: () => state.mobile }));
+vi.mock('@/utils/platform', () => ({ isMobilePlatform: () => state.mobile, isWebUiShell: () => false }));
 vi.mock('@/features/settings/components/settingsSearchReveal', () => ({ revealSettingsSection: state.reveal }));
 vi.mock('@/components/custom-scroll-area', () => ({
   CustomScrollArea: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
@@ -214,4 +214,46 @@ describe('real desktop settings shell sidebar consumes settings.sections', () =>
 
     await kernel.dispose();
   });
+});
+
+it('keeps malformed and unauthorized controls out of search while handling late registration and duplicate names', async () => {
+  state.mobile = false;
+  useSettingsShellStore.setState({ activeTab: 'apis' });
+  const kernel = new UiKernel();
+  await kernel.install(settingsPlugin, { origin: 'builtin' });
+  const view = render(<UiKernelProvider kernel={kernel}>
+    <SettingsShellSidebar isSmallScreen={false} globalLeftPanelCollapsed={false} />
+  </UiKernelProvider>);
+  try {
+    const input = screen.getByRole('combobox');
+    const contribute = (id: string, order: number, allowed = true) => kernel.install(defineUiPlugin({
+      meta: { id: `test.${id}` },
+      apply: (ctx) => ctx.ui.settings.register({
+        id, order, group: 'extras', titleKey: id, component: () => null,
+        contentVisible: () => allowed,
+        navigation: { order, legacyGroup: 5, icon: () => null, mobileDescriptionKey: id,
+          mobileAccent: 'var(--settings-nav-accent-blue)' },
+        searchDetails: [
+          { order, label: '同名选项', keywords: ['same-name'] },
+          { order: order + 1, keywords: ['same-name'] },
+        ],
+      }),
+    }));
+    await act(async () => { await contribute('first', 400); await contribute('second', 500); await contribute('denied', 600, false); });
+    fireEvent.change(input, { target: { value: 'same-name' } });
+    expect(screen.getAllByRole('option')).toHaveLength(2);
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    await act(async () => { await contribute('earlier', 300); });
+    const selected = screen.getByRole('option', { selected: true });
+    expect(selected).toHaveAccessibleName('同名选项 second');
+    expect(input).toHaveAttribute('aria-activedescendant', selected.id);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(useSettingsShellStore.getState().activeTab).toBe('second');
+    expect(screen.getByRole('button', { name: 'second' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.queryByRole('button', { name: 'denied' })).toBeNull();
+  } finally {
+    view.unmount();
+    await kernel.dispose();
+    useSettingsShellStore.setState(useSettingsShellStore.getInitialState(), true);
+  }
 });

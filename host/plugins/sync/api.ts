@@ -178,7 +178,7 @@ export interface SyncService {
   parseHlc(value: string): HlcValue | null;
   createHlc(millis: bigint, counter: number): HlcValue;
   countRecordConflicts(): RecordConflictCounts;
-  discardQuarantine(databaseName: string, quarantineId: number): boolean;
+  discardQuarantine(databaseName: string, quarantineId: number | string): boolean;
   discardAllQuarantine(): BatchQuarantineResult;
   getSyncStatus(): Promise<SyncStatusResponse & { has_local_sync_data: boolean }>;
   listSyncSnapshotBatches(limit?: number | null): SyncSnapshotBatchRow[];
@@ -186,7 +186,7 @@ export interface SyncService {
   listQuarantine(limit?: number | null, offset?: number | null): SyncQuarantineRow[];
   listRecordConflicts(limit?: number | null, offset?: number | null): RecordConflictRow[];
   resolveConflicts(strategy: string, cloudManifestJson: string): never;
-  retryQuarantine(databaseName: string, quarantineId: number): Promise<boolean>;
+  retryQuarantine(databaseName: string, quarantineId: number | string): Promise<boolean>;
   retryAllQuarantine(): Promise<BatchQuarantineResult>;
   exportSyncData(outputPath?: string | null): Promise<SyncExportResponse>;
   cancelSync(): boolean;

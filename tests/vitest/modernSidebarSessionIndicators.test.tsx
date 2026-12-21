@@ -1,5 +1,5 @@
 import React from 'react';
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ModernSidebar } from '@/components/ModernSidebar';
@@ -144,6 +144,16 @@ describe('ModernSidebar session indicators runtime', () => {
       }
       return Promise.resolve([]);
     });
+  });
+
+  it('tracks an automatically restored chat without a navigation click', async () => {
+    render(<ModernSidebar currentView="chat-v2" onViewChange={() => undefined} />);
+    const row = await screen.findByRole('button', { name: '代数复习' });
+    expect(row).not.toHaveAttribute('aria-current');
+    act(() => useSessionSidebarIndicators.getState().setViewContext({ activeSessionId: 'session-1' }));
+    expect(row).toHaveAttribute('aria-current', 'page');
+    act(() => useSessionSidebarIndicators.getState().setViewContext({ activeSessionId: null }));
+    expect(row).not.toHaveAttribute('aria-current');
   });
 
   it('renders the streaming ring ahead of unread state and hover actions', async () => {

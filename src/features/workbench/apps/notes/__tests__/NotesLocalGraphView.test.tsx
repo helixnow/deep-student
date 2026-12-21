@@ -1,11 +1,15 @@
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import type { FitViewOptions } from '@xyflow/react';
+
+const createFromLink = vi.hoisted(() => vi.fn());
+vi.mock('@/features/notes/createFromWikilink', () => ({ createNoteFromWikilinkTitle: createFromLink }));
 
 const rfSpy = vi.hoisted(() => ({
   lastProps: null as null | {
     minZoom?: number;
-    fitViewOptions?: { padding?: number; minZoom?: number; maxZoom?: number };
+    fitViewOptions?: FitViewOptions;
     nodes: Array<{ id: string; position: { x: number; y: number } }>;
   },
 }));
@@ -29,7 +33,7 @@ vi.mock('@xyflow/react', () => ({
     nodeTypes: Record<string, React.FC<{ data: unknown }>>;
     onNodeClick: (event: unknown, node: { id: string; data: unknown }) => void;
     minZoom?: number;
-    fitViewOptions?: { padding?: number; minZoom?: number; maxZoom?: number };
+    fitViewOptions?: FitViewOptions;
   }) => {
     rfSpy.lastProps = { minZoom, fitViewOptions, nodes };
     const NodeComp = nodeTypes.localGraphNode;
@@ -60,6 +64,7 @@ describe('NotesLocalGraphView', () => {
     render(
       <NotesLocalGraphView
         ariaLabel="局部图谱"
+        layoutMode="wide"
         onOpenNode={onOpenNode}
         data={{
           nodes: [
@@ -91,6 +96,34 @@ describe('NotesLocalGraphView', () => {
     expect(screen.getByTestId('rf-edge-label')).toHaveTextContent(/双链|Wikilink/);
     expect(rfSpy.lastProps?.minZoom).toBeGreaterThanOrEqual(0.5);
     expect(rfSpy.lastProps?.fitViewOptions?.minZoom).toBeGreaterThanOrEqual(0.5);
+    expect(rfSpy.lastProps?.fitViewOptions?.padding).toBe('7.62712%');
+  });
+
+  it('creates plain missing titles but never treats a missing ID or note URI as a new title', () => {
+    const onOpen = vi.fn();
+    render(<NotesLocalGraphView ariaLabel="局部图谱" onOpenNode={onOpen} data={{
+      nodes: [
+        { id: 'center', title: '论文', degree: 0, exists: true },
+        { id: 'ghost:lost', title: 'note_CaSe123456', degree: 1, exists: false },
+        { id: 'ghost:legacy', title: 'legacy', degree: 1, exists: false },
+        { id: 'ghost:new', title: '未创建', degree: 1, exists: false },
+      ],
+      edges: [
+        { id: 'e0', source: 'center', target: 'ghost:lost', kind: 'wikilink' },
+        { id: 'e1', source: 'center', target: 'ghost:legacy', kind: 'noteref' },
+        { id: 'e2', source: 'center', target: 'ghost:new', kind: 'wikilink' },
+      ],
+      truncated: false,
+    }} />);
+    for (const title of ['note_CaSe123456', 'legacy']) {
+      const ghost = screen.getByRole('button', { name: title });
+      fireEvent.click(ghost);
+      expect(ghost).toBeDisabled();
+    }
+    expect(createFromLink).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '未创建' }));
+    expect(createFromLink).toHaveBeenCalledExactlyOnceWith('未创建');
+    expect(onOpen).not.toHaveBeenCalled();
   });
 
   it('uses compact vertical-staggered node positions for narrow/portrait containers', () => {
@@ -115,6 +148,7 @@ describe('NotesLocalGraphView', () => {
     );
 
     expect(container.querySelector('.notes-graph-canvas')).toHaveAttribute('data-layout-mode', 'compact');
+    expect(rfSpy.lastProps?.fitViewOptions?.padding).toBe('5.35715%');
     const positions = new Map(rfSpy.lastProps!.nodes.map((n) => [n.id, n.position]));
     expect(positions.get('n1')!.y).not.toBe(0);
     expect(positions.get('n2')!.y).not.toBe(0);

@@ -51,7 +51,7 @@ import {
   resolveOfficialNativeProtocol,
 } from '@/utils/providerProtocolRegistry';
 import { groupByModelFamily } from './modelFamily';
-import type { ApiProtocol, VendorConfig } from '@/types';
+import type { ApiProtocol, ModelProfile, VendorConfig } from '@/types';
 import { isOpenAICodexOAuthVendor } from '@/utils/vendorAuth';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -123,14 +123,19 @@ function ReplacementSecret({ label, value, onChange, disabled, onRemove }: {
 }
 
 // --- Save Status Indicator ---
-type SaveStatus = 'idle' | 'saving' | 'saved';
+type SaveStatus = 'idle' | 'saving' | 'saved' | 'failed';
 
 const SaveIndicator: React.FC<{ status: SaveStatus }> = ({ status }) => {
+  const { t } = useTranslation(['settings', 'common']);
   if (status === 'idle') return null;
+  if (status === 'failed') {
+    return <span role="alert" className="text-xs text-destructive">{t('settings:vendor_panel.base_url_save_failed')}</span>;
+  }
   return (
-    <span className="inline-flex items-center gap-1 text-xs text-muted-foreground ui-rise-in">
-      {status === 'saving' && <Spinner className="h-3 w-3 animate-spin" />}
-      {status === 'saved' && <Check className="h-3 w-3 text-success" />}
+    <span role="status" className="inline-flex items-center gap-1 text-xs text-muted-foreground ui-rise-in">
+      {status === 'saving'
+        ? <><Spinner aria-hidden className="h-3 w-3 animate-spin" />{t('common:saving')}</>
+        : <><Check aria-hidden className="h-3 w-3 text-success" />{t('common:config_saved')}</>}
     </span>
   );
 };
@@ -170,6 +175,9 @@ const InlineEditorCollapse: React.FC<{
   }, [entered]);
 
   const visualOpen = open && entered;
+  useLayoutEffect(() => {
+    rootRef.current?.toggleAttribute('inert', !open);
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -375,6 +383,20 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
   const usePanelModelEditor = isSmallScreen || !isXl;
   const useResponsiveInlineDialog = !isSmallScreen && !isXl;
 
+  const inlineTrigger = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    if (inlineEditState || vendorBusy || !inlineTrigger.current) return;
+    const trigger = inlineTrigger.current;
+    inlineTrigger.current = null;
+    const active = trigger.ownerDocument.activeElement;
+    // The outgoing form remains mounted and inert for its exit animation.
+    // Restore focus only if it hasn't moved to a different part of the page.
+    if (trigger.isConnected && (active === trigger.ownerDocument.body || active?.closest('.settings-inline-editor[inert]'))) {
+      trigger.focus({ preventScroll: true });
+    }
+  }, [inlineEditState, vendorBusy]);
+
+  const fieldPrefix = React.useId();
   const [baseUrlDraft, setBaseUrlDraft] = useState('');
   const [baseUrlSaveStatus, setBaseUrlSaveStatus] = useState<SaveStatus>('idle');
   const [connectionExpanded, setConnectionExpanded] = useState(false);
@@ -396,10 +418,9 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
   const modelFetcherId = React.useId();
   // P0-5 移动端删除行内二次确认：记录当前处于「再点一次确认」态的目标（供应商 / 模型）
   const [confirmingDelete, setConfirmingDelete] = useState<
-    { type: 'vendor' } | { type: 'model'; profileId: string } | null
+    { type: 'vendor'; vendor: VendorConfig } | { type: 'model'; profile: ModelProfile } | null
   >(null);
   const confirmingDeleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 性能（AX 每帧税 ∝ 挂载节点数）：次要操作按钮（收藏/测试/删除）在悬停
   // 桌面上本就 opacity-0 直到卡片 hover，因此推迟到首次 hover/聚焦再挂载，
   // 视觉无差；触屏/窄屏这些按钮常显，不推迟。
@@ -436,7 +457,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     selectedVendor?.authMode === 'none' || selectedVendor?.noApiKey === true;
 
   // 进入确认态后 4 秒未再次点击则自动复位，避免误触残留
-  const armConfirmingDelete = (target: { type: 'vendor' } | { type: 'model'; profileId: string }) => {
+  const armConfirmingDelete = (target: NonNullable<typeof confirmingDelete>) => {
     setConfirmingDelete(target);
     if (confirmingDeleteTimerRef.current) clearTimeout(confirmingDeleteTimerRef.current);
     confirmingDeleteTimerRef.current = setTimeout(() => setConfirmingDelete(null), 4000);
@@ -494,10 +515,15 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     setBaseUrlDraft(selectedVendor?.baseUrl || '');
   }, [selectedVendor?.baseUrl]);
 
-  // 清理 timer 与进行中的协议探测
+  useEffect(() => {
+    if (baseUrlSaveStatus !== 'saved') return;
+    const timer = setTimeout(() => setBaseUrlSaveStatus('idle'), 2000);
+    return () => clearTimeout(timer);
+  }, [baseUrlSaveStatus]);
+
+  // 清理进行中的协议探测
   useEffect(() => {
     return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       if (probeAbortRef.current) {
         probeAbortRef.current.abort();
         probeAbortRef.current = null;
@@ -545,14 +571,12 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
       return;
     }
     setBaseUrlSaveStatus('saving');
-    const saved = await handleSaveVendorBaseUrl(selectedVendor.id, normalized);
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    if (saved === false) {
-      setBaseUrlSaveStatus('idle');
-      return;
+    try {
+      const saved = await handleSaveVendorBaseUrl(selectedVendor.id, normalized);
+      setBaseUrlSaveStatus(saved === false ? 'failed' : 'saved');
+    } catch {
+      setBaseUrlSaveStatus('failed');
     }
-    setBaseUrlSaveStatus('saved');
-    saveTimerRef.current = setTimeout(() => setBaseUrlSaveStatus('idle'), 2000);
   }, [selectedVendor, baseUrlDraft, handleSaveVendorBaseUrl, handleStartEditVendor, t]);
 
   if (!selectedVendor) {
@@ -715,7 +739,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
   const renderModelCard = ({ profile, api }: (typeof selectedVendorModels)[number]) => {
     const isEditing = !isAddingNewModel && inlineEditState?.profileId === profile.id;
 
-    const handleEditClick = () => {
+    const handleEditClick = (event: React.MouseEvent<HTMLButtonElement>) => {
       // 移动端走三屏右侧面板；中等宽度走居中 Dialog，避免双侧栏把内联表单压窄。
       // 只有 >= xl 的宽桌面才在模型卡片内展开编辑器。
       if (usePanelModelEditor) {
@@ -728,6 +752,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
         setInlineEditState(null);
       } else {
         if (isAddingNewModel) handleCancelAddModel();
+        inlineTrigger.current = event.currentTarget;
         const editApi = convertProfileToApiConfig(profile, selectedVendor);
         setInlineEditState({ profileId: profile.id, api: { ...editApi, apiProtocol: profile.apiProtocol ?? undefined } });
       }
@@ -752,17 +777,17 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
             : settingsQuietInteractiveRowClassName
         )}>
         {/* 卡片头部 */}
-        <div className="p-3">
-          <div className="flex flex-wrap items-center gap-3 sm:flex-nowrap">
+        <div className="@container/model-row p-3">
+          <div className="flex flex-wrap items-center gap-3 @[480px]/model-row:flex-nowrap">
             <ProviderIcon modelId={api.model} size={20} showTooltip={false} />
             <div className="flex-1 min-w-0 space-y-0.5">
               <div className="flex items-center gap-2">
-                <span className="text-sm font-medium text-foreground truncate">{getModelDisplayLabel(profile.label || api.name, t)}</span>
-                {!profile.enabled && <span className="text-2xs px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground whitespace-nowrap shrink-0">{t('settings:status.disabled')}</span>}
+                <span className="min-w-0 text-sm font-medium text-foreground [overflow-wrap:anywhere]">{getModelDisplayLabel(profile.label || api.name, t)}</span>
+                {!api.enabled && <span className="text-2xs px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground whitespace-nowrap shrink-0">{t('settings:status.disabled')}</span>}
                 {isReadOnly && <span className="text-2xs px-1.5 py-0.5 rounded-full bg-primary/10 text-primary whitespace-nowrap shrink-0">{t('settings:api_config.badge_builtin_free')}</span>}
               </div>
               <div className="flex items-center gap-1.5">
-                <span className="font-mono text-xs text-muted-foreground truncate">{api.model}</span>
+                <span className="min-w-0 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{api.model}</span>
                 <ModelCapabilityIcons
                   isMultimodal={profile.isMultimodal}
                   isReasoning={profile.isReasoning}
@@ -776,13 +801,18 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
             </div>
 
             {/* 操作区域：编辑 + 次要操作 + 开关（开关在最右） */}
-            <div className="flex w-full shrink-0 items-center justify-end gap-1.5 sm:w-auto">
+            <div
+              role="group"
+              aria-label={getModelDisplayLabel(profile.label || api.name, t)}
+              className="flex w-full shrink-0 flex-wrap items-center justify-end gap-1.5 @[480px]/model-row:w-auto"
+            >
               {/* 常驻编辑按钮先获得焦点，首次 Tab 即可继续访问刚挂载的操作。 */}
               <DsButton
                 size="sm"
                 variant={isEditing ? "outline" : "ghost"}
                 iconOnly
                 onClick={handleEditClick}
+                aria-expanded={usePanelModelEditor ? undefined : isEditing}
                 disabled={vendorBusy}
                 title={isEditing ? t('common:actions.close') : t('common:actions.edit')}
                 className="max-sm:!h-11 max-sm:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
@@ -791,7 +821,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               </DsButton>
               {/* 次要操作：桌面 hover 时显示；触屏/窄屏无 hover，常显（否则收藏/删除在移动端不可达）。
                   测试连接与收藏/删除/编辑平级常显——移动端编辑器已无底栏，测试入口只在卡片上 */}
-              <div className="flex items-center gap-0.5 opacity-0 group-hover/card:opacity-100 group-focus-within/card:opacity-100 max-md:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity duration-150">
+              <div className="flex items-center gap-0.5 opacity-0 group-hover/card:opacity-100 group-focus-within/card:opacity-100 group-focus-within/card:transition-none max-md:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity duration-150">
                 {!secondaryActionsMounted ? (
                   /* 冷态占位：宽度 = 3 个 w-7 按钮 + 2 个 gap-0.5，首次 hover 挂载真身，无布局跳动 */
                   <div className="h-7 w-[88px]" aria-hidden="true" />
@@ -806,6 +836,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                   disabled={vendorBusy}
                   title={t('settings:api_config.toggle_favorite')}
                   aria-label={t('settings:api_config.toggle_favorite')}
+                  aria-pressed={Boolean(profile.isFavorite)}
                 >
                   <Star className="h-3.5 w-3.5" weight={profile.isFavorite ? 'fill' : 'regular'} />
                 </DsButton>
@@ -824,7 +855,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
 
                 {/* 删除：桌面触发全局确认对话框；移动端改行内二次确认（P0-5，弹层契约） */}
                 {!isReadOnly ? (
-                  isSmallScreen && confirmingDelete?.type === 'model' && confirmingDelete.profileId === profile.id ? (
+                  isSmallScreen && confirmingDelete?.type === 'model' && confirmingDelete.profile.id === profile.id ? (
                     <DsButton
                       size="sm"
                       variant="danger"
@@ -832,7 +863,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                       className="min-h-11 shrink-0 whitespace-nowrap sm:min-h-0 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
                       onClick={() => {
                         resetConfirmingDelete();
-                        handleDeleteModelProfile(profile, { skipConfirm: true });
+                        handleDeleteModelProfile(confirmingDelete.profile, { skipConfirm: true });
                       }}
                     >
                       <Trash className="h-3.5 w-3.5" />
@@ -849,7 +880,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                       className="text-muted-foreground hover:text-destructive max-sm:!h-11 max-sm:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
                       onClick={() => {
                         if (isSmallScreen) {
-                          armConfirmingDelete({ type: 'model', profileId: profile.id });
+                          armConfirmingDelete({ type: 'model', profile });
                           return;
                         }
                         handleDeleteModelProfile(profile);
@@ -867,7 +898,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               </div>
               {/* 开关：最右 */}
               <Switch
-                checked={profile.enabled}
+                checked={api.enabled}
                 aria-label={getModelDisplayLabel(profile.label || api.name, t) || api.model}
                 onCheckedChange={value => handleToggleModelProfile(profile, value)}
                 disabled={isReadOnly || vendorBusy}
@@ -896,6 +927,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                   useResponsiveInlineDialog && 'h-full p-3'
                 )}>
                   <ShadApiEditModal
+                    key={inlineEditState.profileId}
                     api={inlineEditState.api}
                     onSave={async (editedApi) => {
                       await handleSaveInlineEdit(editedApi);
@@ -931,7 +963,6 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     if (shouldGroupByFamily) {
       familyGroups.forEach((group) => {
         const isCollapsed = collapsedFamilies.has(group.family.id);
-        const groupId = `vendor-family-${group.family.id}`;
         virtualModelItems.push({
           key: `family:${group.family.id}`,
           estimateSize: 56,
@@ -954,7 +985,6 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                 isCollapsed ? 'rounded-2xl bg-muted' : 'rounded-none rounded-t-2xl bg-muted',
               )}
               aria-expanded={!isCollapsed}
-              aria-controls={groupId}
             >
               <div className="flex min-w-0 items-baseline gap-2">
                 <span className="truncate text-sm font-medium text-foreground">{group.family.label}</span>
@@ -976,7 +1006,6 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               render: () => (
                 <div
                   key={`model:${item.profile.id}`}
-                  id={index === 0 ? groupId : undefined}
                   role="listitem"
                   aria-posinset={index + 1}
                   aria-setsize={group.items.length}
@@ -1035,7 +1064,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                   />
                 </span>
               )}
-              <h3 className="text-base font-semibold text-foreground truncate">
+              <h3 className="min-w-0 text-base font-semibold text-foreground [overflow-wrap:anywhere]">
                 {vendorDisplayName}
               </h3>
               {selectedVendorIsSiliconflow && (
@@ -1079,17 +1108,19 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                       size="sm"
                       variant={isSmallScreen && confirmingDelete?.type !== 'vendor' ? 'outline' : 'danger'}
                       className={cn('min-h-11 flex-1 sm:min-h-0 sm:flex-none [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11', isSmallScreen && confirmingDelete?.type !== 'vendor' && '!text-destructive', isSmallScreen && confirmingDelete?.type === 'vendor' && 'whitespace-nowrap')}
-                      onClick={() => {
+                      disabled={vendorBusy}
+                      onClick={async () => {
                         if (!isSmallScreen) {
                           handleDeleteVendor(selectedVendor);
                           return;
                         }
                         if (confirmingDelete?.type === 'vendor') {
                           resetConfirmingDelete();
-                          handleDeleteVendor(selectedVendor, { skipConfirm: true });
-                          closeMobileVendorDetail?.();
+                          if (await handleDeleteVendor(confirmingDelete.vendor, { skipConfirm: true })) {
+                            closeMobileVendorDetail?.();
+                          }
                         } else {
-                          armConfirmingDelete({ type: 'vendor' });
+                          armConfirmingDelete({ type: 'vendor', vendor: selectedVendor });
                         }
                       }}
                     >
@@ -1111,17 +1142,18 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
           /* 编辑模式：始终展开完整表单 */
           <div className="[container-type:inline-size] flex flex-col gap-5 text-sm [@container_(min-width:520px)]:grid [@container_(min-width:520px)]:grid-cols-2 rounded-2xl bg-muted p-4">
             <div className="[@container_(min-width:520px)]:col-span-2 space-y-2">
-              <Label className="text-xs font-medium text-muted-foreground">{t('settings:vendor_modal.name_label')}</Label>
-              <Input value={vendorFormData.name || ''} onChange={e => setVendorFormData(prev => ({ ...prev, name: e.target.value }))} placeholder={t('settings:vendor_modal.name_placeholder')} />
+              <Label htmlFor={fieldPrefix + '-name'} className="text-xs font-medium text-muted-foreground">{t('settings:vendor_modal.name_label')}</Label>
+              <Input id={fieldPrefix + '-name'} value={vendorFormData.name || ''} onChange={e => setVendorFormData(prev => ({ ...prev, name: e.target.value }))} placeholder={t('settings:vendor_modal.name_placeholder')} />
             </div>
             <div className="[@container_(min-width:520px)]:col-span-2 space-y-2">
-              <Label className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <Label htmlFor={fieldPrefix + '-address'} className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                 <LinkSimple className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t('settings:vendor_modal.base_url_label')}</span>
               </Label>
               <div className="flex flex-col gap-2 [@container_(min-width:420px)]:flex-row [@container_(min-width:420px)]:items-center">
                 <Input
                   {...TECHNICAL_INPUT_PROPS}
+                  id={fieldPrefix + '-address'}
                   value={vendorFormData.baseUrl || ''}
                   onChange={e => {
                     const nextBaseUrl = e.target.value;
@@ -1311,11 +1343,11 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               </div>
             )}
             <div className="md:col-span-2 space-y-2">
-              <Label className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <Label htmlFor={fieldPrefix + '-notes'} className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                 <NotePencil className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t('settings:vendor_modal.notes_label')}</span>
               </Label>
-              <Textarea className="scroll-area--native" value={vendorFormData.notes || ''} onChange={e => setVendorFormData(prev => ({ ...prev, notes: e.target.value }))} placeholder={t('settings:vendor_modal.notes_placeholder')} rows={3} />
+              <Textarea id={fieldPrefix + '-notes'} className="scroll-area--native" value={vendorFormData.notes || ''} onChange={e => setVendorFormData(prev => ({ ...prev, notes: e.target.value }))} placeholder={t('settings:vendor_modal.notes_placeholder')} rows={3} />
             </div>
             {!change && !usesNoApiKey && (
               <p className="md:col-span-2 flex items-start gap-1.5 text-xs text-muted-foreground">
@@ -1337,9 +1369,9 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               <div className="flex items-center gap-2 min-w-0 text-sm">
                 <LinkSimple className="h-4 w-4 text-muted-foreground shrink-0" aria-hidden="true" />
                 {isConnectionConfigured ? (
-                  <span className="flex items-center gap-2 min-w-0 text-muted-foreground">
+                  <span className="flex flex-wrap items-center gap-2 min-w-0 text-muted-foreground">
                     <Check className="h-3.5 w-3.5 text-success shrink-0" />
-                    <span className="truncate font-mono text-xs">{selectedVendor.baseUrl}</span>
+                    <span className="min-w-0 font-mono text-xs [overflow-wrap:anywhere]">{selectedVendor.baseUrl}</span>
                     <span className="text-muted-foreground/60 shrink-0">·</span>
                     {usesNoApiKey ? (
                       <span className="text-xs shrink-0 text-muted-foreground">
@@ -1371,16 +1403,20 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               <div className="px-4 pb-4 pt-1 space-y-4 text-sm">
                   {/* Base URL */}
                   <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <div className="text-xs font-medium text-muted-foreground">
-                        <span>{t('settings:vendor_panel.base_url')}</span>
-                      </div>
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <Label htmlFor={fieldPrefix + '-quick-address'} className="text-xs font-medium text-muted-foreground">
+                        {t('settings:vendor_panel.base_url')}
+                      </Label>
                       <SaveIndicator status={baseUrlSaveStatus} />
                     </div>
                     <Input
                       {...TECHNICAL_INPUT_PROPS}
+                      id={fieldPrefix + '-quick-address'}
                       value={baseUrlDraft}
-                      onChange={(e) => setBaseUrlDraft(e.target.value)}
+                      onChange={(e) => {
+                        setBaseUrlSaveStatus('idle');
+                        setBaseUrlDraft(e.target.value);
+                      }}
                       onKeyDown={(e) => {
                         if (isComposingKeyEvent(e)) return;
                         if (e.key === 'Enter') {
@@ -1390,7 +1426,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                       onBlur={handleBaseUrlSave}
                       placeholder={baseUrlPlaceholder}
                       className="font-mono bg-muted/30 border-transparent focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors"
-                      disabled={vendorBusy}
+                      disabled={vendorBusy || baseUrlSaveStatus === 'saving'}
                     />
                   </div>
 
@@ -1449,7 +1485,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                       <div className="text-xs font-medium text-muted-foreground">
                         <span>{t('settings:vendor_panel.notes')}</span>
                       </div>
-                      <div className="text-sm text-foreground leading-relaxed">
+                      <div className="text-sm text-foreground leading-relaxed [overflow-wrap:anywhere]">
                         {vendorNotesDisplay}
                       </div>
                     </div>
@@ -1498,7 +1534,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
             <div
               className={cn(
                 // 小屏（移动 Sheet）不粘性，避免滑入 Sheet header；容器 >=520px 时贴顶吸顶防 16px 透底缝隙
-                'static @[520px]/apis:sticky @[520px]/apis:top-0 z-10 -mx-1 px-1 py-3',
+                'static @[520px]/apis:sticky @[520px]/apis:top-0 z-10 py-3',
                 'bg-[color:var(--shell-workspace-panel)]',
                 'border-b border-border/40',
                 'flex flex-wrap items-center justify-between gap-2'
@@ -1513,7 +1549,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                   <DsButton
                     size="sm"
                     variant="outline"
-                    className="min-h-11 flex-auto @[520px]/apis:min-h-0 @[520px]/apis:flex-none [@media(pointer:coarse)]:!min-h-11"
+                    className="min-h-[var(--touch-target-size)] flex-auto @[520px]/apis:min-h-0 @[520px]/apis:flex-none [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]"
                     aria-expanded={isModelFetcherOpen}
                     aria-controls={isModelFetcherOpen ? modelFetcherId : undefined}
                     onClick={() => setIsModelFetcherOpen(v => !v)}
@@ -1523,13 +1559,14 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                   </DsButton>
                 )}
                 {/* 移动端去纯色大按钮：描边+主色文字，桌面保持实心 primary */}
-                <DsButton size="sm" variant={isSmallScreen ? 'outline' : 'primary'} className={cn('min-h-11 flex-auto @[520px]/apis:min-h-0 @[520px]/apis:flex-none [@media(pointer:coarse)]:!min-h-11', isSmallScreen && 'text-primary')} onClick={() => {
+                <DsButton size="sm" variant={isSmallScreen ? 'outline' : 'primary'} className={cn('min-h-[var(--touch-target-size)] flex-auto @[520px]/apis:min-h-0 @[520px]/apis:flex-none [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]', isSmallScreen && 'text-primary')} onClick={(event) => {
                   if (usePanelModelEditor) {
                     if (isAddingNewModel) handleCancelAddModel();
                     setInlineEditState(null);
                     handleOpenModelEditor(selectedVendor);
                     return;
                   }
+                  inlineTrigger.current = event.currentTarget;
                   handleAddModelInline(selectedVendor);
                 }}>
                   <Plus className="h-3.5 w-3.5" />{t('settings:vendor_panel.add_model_button')}
@@ -1586,6 +1623,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                       )}>
                         <div className={cn('px-3 pb-3 pt-3', useResponsiveInlineDialog && 'h-full')}>
                           <ShadApiEditModal
+                            key={inlineEditState.profileId}
                             api={inlineEditState.api}
                             onSave={async (editedApi) => {
                               await handleSaveInlineEdit(editedApi);
@@ -1624,7 +1662,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                 <div className="space-y-3">
                   {familyGroups.map((group) => {
                     const isCollapsed = collapsedFamilies.has(group.family.id);
-                    const groupId = `vendor-family-${group.family.id}`;
+                    const groupId = `${fieldPrefix}-family-${group.family.id}`;
                     return (
                       <section
                         key={group.family.id}
@@ -1656,6 +1694,8 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                         </DsButton>
                         <div
                           id={groupId}
+                          ref={element => { element?.toggleAttribute('inert', isCollapsed); }}
+                          aria-hidden={isCollapsed}
                           className={cn(
                             'grid transition-all duration-300 ease-in-out',
                             isCollapsed ? 'grid-rows-[0fr]' : 'grid-rows-[1fr]'

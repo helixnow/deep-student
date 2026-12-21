@@ -32,3 +32,9 @@ export function debugPath(value: string): string {
 export function fail(code: FailCode, message: string): never {
   throw new CommandError(JSON.stringify({ code, message: `${PREFIX[code]}: ${message}` }));
 }
+
+export function skillFileChanged(): never {
+  throw new CommandError(JSON.stringify({
+    code: 'SKILL_FILE_CHANGED', message: 'Skill file changed during save. Reopen the skill and try again.',
+  }));
+}

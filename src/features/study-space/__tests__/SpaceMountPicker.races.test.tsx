@@ -40,6 +40,30 @@ describe('Space mount picker submission', () => {
     expect(screen.getByText('Osmosis')).toBeInTheDocument();
   });
 
+  it('keeps a mounted note disabled through a failed refresh and unlocks it after an empty retry', async () => {
+    const store = useStudySpaceStore.getState();
+    const group = store.groupsById.grp_target;
+    const item = { itemId: 'note_reading', itemType: 'note', title: 'Required reading' };
+    invoke.mockResolvedValueOnce([]).mockResolvedValueOnce([{
+      ...item, spaceId: group.id, targetFolderId: group.rootFolderId,
+      id: 'mnt_reading', createdAt: '2026-11-11',
+    }]);
+    await store.hydrateFromGroups([group]);
+    render(<SpaceMountPickerDialog open onOpenChange={vi.fn()} item={item} />);
+    const confirm = await screen.findByRole('button', { name: 'chatV2:studySpace.mounts.add' });
+    expect(confirm).toBeDisabled();
+
+    invoke.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('offline'));
+    await act(async () => { await store.refreshStudySpace(group.id); });
+    expect(screen.getByText('learningHub:spaceMount.alreadyMounted')).toBeInTheDocument();
+    expect(confirm).toBeDisabled();
+
+    invoke.mockResolvedValueOnce(null).mockResolvedValueOnce([]);
+    await act(async () => { await store.refreshStudySpace(group.id); });
+    expect(screen.queryByText('learningHub:spaceMount.alreadyMounted')).toBeNull();
+    expect(confirm).toBeEnabled();
+  });
+
   it('shows retry instead of an empty folder when reading a directory fails', async () => {
     vi.mocked(dstu.list).mockRejectedValueOnce(new Error('offline'));
     render(<SpaceMountPickerDialog open onOpenChange={vi.fn()} targetSpace={{

@@ -10,6 +10,12 @@ import { logicalSyncRecordKey as key, parseRecordKeyValues, primaryKeyColumns, t
 
 export const unsafeCascade = () => new Error('[E_SYNC_CASCADE_DELETE_CONFLICT] 无法核实整组删除。请分别备份，核实各设备上的记录后重试。');
 
+function revisionPin(value: DbJson | undefined): boolean {
+  if (value == null || value === false || value === 0 || value === 0n) return false;
+  if (value === true || value === 1 || value === 1n) return true;
+  throw unsafeCascade();
+}
+
 /** Trash changes visibility, not content. Do not replace either side's
  * independent edits as part of selecting the parent visibility. */
 export function sameBeforeTrash(table: string, active: DbJson, archived: DbJson, parent: DbJson) {
@@ -223,6 +229,22 @@ export function cascadeHistory(
     if (!wanted.has(id) && !wanted.has(cascadeParent(row) ?? '')) return;
     const old = latest.get(id);
     const cmp = old ? comparePublishedVersions(row, old) : 1;
+    // Republishing a note includes its immutable revisions. The same revision
+    // can be pinned on just one peer, even with identical clocks and sequences.
+    // Keep the newest publication's provenance and the union of valid pins.
+    if (old && row.table_name === 'note_document_revisions' && !removed(row) && !removed(old)
+        && isJsonObject(old.data) && isJsonObject(row.data)) {
+      const { pinned: oldPin, ...before } = old.data;
+      const { pinned: newPin, ...after } = row.data;
+      if (!recordsSemanticallyEqualForSync(before, after) || !recordsSemanticallyEqualForSync(after, before)) {
+        throw unsafeCascade();
+      }
+      const retained = revisionPin(oldPin);
+      const pinned = revisionPin(newPin) || retained;
+      const newest = cmp >= 0 ? row : old;
+      latest.set(id, pinned ? { ...newest, data: { ...(cmp >= 0 ? after : before), pinned: 1 } } : newest);
+      return;
+    }
     if (old && cmp === 0 && (!recordsSemanticallyEqualForSync(old.data, row.data)
         || !recordsSemanticallyEqualForSync(row.data, old.data))) throw unsafeCascade();
     if (cmp >= 0) latest.set(id, row);

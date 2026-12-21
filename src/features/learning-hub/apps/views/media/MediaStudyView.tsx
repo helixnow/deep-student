@@ -101,7 +101,12 @@ import { useMediaTranscript } from './useMediaTranscript';
 import { useTranscriptTrack } from './useTranscriptTrack';
 import { useMediaProgressSync } from './useMediaProgressSync';
 import { matchesMediaFocusTarget, useMediaFocusListener } from './useMediaFocusListener';
-import { rememberPendingMediaFocus, takePendingMediaFocus } from './mediaRefEvents';
+import {
+  PENDING_MEDIA_FOCUS_TTL_MS,
+  rememberPendingMediaFocus,
+  requestMediaFocusUntilHandled,
+  takePendingMediaFocus,
+} from './mediaRefEvents';
 import { TranscriptPanel, selectDisplaySegments } from './TranscriptPanel';
 import { findActiveSegmentIndex } from './transcriptVtt';
 import { HandoutGenerateButton } from '@/features/media-handout';
@@ -129,7 +134,11 @@ import {
   useMediaStudyCompanion,
   type MediaStudyCompanionRenderContext,
 } from './mediaStudyCompanion';
-import { openMediaStudio } from '@/features/media-studio/mediaStudioNavigation';
+import {
+  MEDIA_STUDIO_FOCUS_SCOPE,
+  openMediaStudio,
+  useMediaStudioNavStore,
+} from '@/features/media-studio/mediaStudioNavigation';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import type { AnchorEdgeRecord } from '@/ui-kernel/contracts/interop';
 import {
@@ -378,6 +387,8 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   const [activeSegmentIdx, setActiveSegmentIdx] = useState(-1);
   const segmentsForActiveRef = useRef(displaySegments);
   segmentsForActiveRef.current = displaySegments;
+  const [backgroundPlayback, setBackgroundPlaybackState] = useState(readBackgroundPlayback);
+  const allowBackgroundPlayback = !isVideo || backgroundPlayback;
   const lastTimeRef = useRef(0);
   const lastPlayingRef = useRef(false);
   const [lastRecordedSeconds, setLastRecordedSeconds] = useState(0);
@@ -398,10 +409,23 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
 
   const externalSeekRef = useRef(false);
   const focusRequestRef = useRef<ReturnType<typeof useMediaFocusListener>[0]>(null);
-  const { onStatus: onProgressStatus, resumedFromRef } = useMediaProgressSync({
+  const { onStatus: onProgressStatus, onManualSeek, resumedFromRef } = useMediaProgressSync({
     resourceId,
     enabled: !embedPlayback,
+    isActive,
     onProgressSettled: companion?.onProgressSettled,
+    onResumed: (seconds) => {
+      if (isActive) showGlobalNotification(
+        'info',
+        t('learningHub:mediaTranscript.resumed', { time: formatMediaRefTimestamp(seconds) }),
+      );
+    },
+    onProgressError: (operation, seconds) => {
+      if (operation === 'read' && !isActive) return;
+      showGlobalNotification('warning', operation === 'read'
+        ? t('learningHub:mediaTranscript.progressReadFailed', { name: fileName })
+        : t('learningHub:mediaTranscript.progressWriteFailed', { name: fileName, time: formatMediaRefTimestamp(seconds) }));
+    },
     handleRef,
     hasExternalSeek: () =>
       externalSeekRef.current || Boolean(focusRequestRef.current && !focusRequestRef.current.isStale?.()),
@@ -455,21 +479,22 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           const handle = handleRef.current;
           if (handle) {
             handle.seekTo(restore.time);
-            if (restore.play) handle.play();
+            if (restore.play && (isActive || allowBackgroundPlayback)) handle.play();
           }
           lastTimeRef.current = restore.time;
-          lastPlayingRef.current = restore.play;
+          lastPlayingRef.current = restore.play && (isActive || allowBackgroundPlayback);
           setIsReady(true);
           return;
         }
         // 恢复前不让新播放器的 0 秒覆盖进度与跟随高亮
         if (!s.isReady) {
+          onProgressStatus(s);
           setIsReady(false);
           return;
         }
       }
       const previousTime = lastTimeRef.current;
-      lastTimeRef.current = s.currentTime;
+      lastTimeRef.current = s.pendingSeek ?? s.currentTime;
       lastPlayingRef.current = s.isPlaying;
       const flooredSeconds = Math.floor(s.currentTime);
       if (flooredSeconds > 0) {
@@ -493,27 +518,34 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
         }
       }
     },
-    [recomputeActive, onProgressStatus],
+    [recomputeActive, onProgressStatus, isActive, allowBackgroundPlayback],
   );
 
   useEffect(() => {
     recomputeActive(lastTimeRef.current);
   }, [displaySegments, recomputeActive]);
 
+  const pulseNonceRef = useRef(0);
+  const [pulsedCue, setPulsedCue] = useState<{ startMs: number; nonce: number } | null>(null);
+  const handleManualSeek = useCallback(() => {
+    externalSeekRef.current = true;
+    pendingRestoreRef.current = null;
+    setPulsedCue(null);
+    onManualSeek();
+  }, [onManualSeek]);
+
   const seekToSegment = useCallback((seg: TranscriptSegment) => {
     const handle = handleRef.current;
     if (!handle) return;
-    externalSeekRef.current = true;
+    handleManualSeek();
     // Chromium can leave the preceding WebVTT cue painted when both cues
     // share a boundary. Land inside the requested cue at millisecond precision.
     const sharedBoundary = seg.endMs - seg.startMs > 1 &&
       segmentsForActiveRef.current.some((previous) => previous.endMs === seg.startMs);
     handle.seekTo((seg.startMs + (sharedBoundary ? 1 : 0)) / 1000);
     handle.play();
-  }, []);
+  }, [handleManualSeek]);
 
-  const pulseNonceRef = useRef(0);
-  const [pulsedCue, setPulsedCue] = useState<{ startMs: number; nonce: number } | null>(null);
   const triggerCuePulse = useCallback((seconds: number) => {
     if (!Number.isFinite(seconds) || seconds < 0) return;
     setPulsedCue({
@@ -528,6 +560,11 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   // ---------------------------------------------------------------- 引用跳转（media-ref:focus）
   // 只有可见（活跃）实例响应：学习资源页保活的隐藏标签不能抢走跳转并在后台出声；
   // 派发方带回执重发，目标标签激活后自然命中
+  const takePendingSeek = useCallback(() => takePendingMediaFocus(
+    (id) => matchesMediaFocusTarget(id, { nodeId: resourceId, nodeSourceId: sourceId, nodePath }),
+    focusScopeId,
+  ), [resourceId, sourceId, nodePath, focusScopeId]);
+
   const [focusRequest, handleFocusHandled] = useMediaFocusListener({
     enabled: isActive,
     focusScopeId,
@@ -538,17 +575,16 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   focusRequestRef.current = focusRequest;
 
   useEffect(() => {
-    if (!focusRequest || focusRequest.isStale?.()) return;
-    // 元数据尚未就绪时也要先抢占续播/清晰度恢复，并展开字幕分区准备高亮目标句
-    externalSeekRef.current = true;
+    if (!isActive || !focusRequest || focusRequest.isStale?.()) return;
+    // 等待元数据时由 hasExternalSeek 暂停续播，失效的请求不应永久阻止恢复。
     pendingRestoreRef.current = null;
     setPanelPref(true);
     companion?.onActiveTabChange(MEDIA_STUDY_TRANSCRIPT_TAB);
-  }, [focusRequest, companion]);
+  }, [focusRequest, companion, isActive]);
 
   useEffect(() => {
     if (!focusRequest) return;
-    if (focusRequest.isStale?.()) {
+    if (!isActive || focusRequest.isStale?.()) {
       handleFocusHandled(focusRequest.requestId, false);
       return;
     }
@@ -564,20 +600,16 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     triggerCuePulse(focusRequest.seconds);
     if (focusRequest.play) handle.play();
     // 回执路径已兑现：丢弃本资源的待兑现意图，避免就绪兜底再 seek 一次
-    takePendingMediaFocus((id) =>
-      matchesMediaFocusTarget(id, { nodeId: resourceId, nodeSourceId: sourceId, nodePath }),
-    );
+    takePendingSeek();
     handleFocusHandled(focusRequest.requestId, true);
-  }, [focusRequest, canSeek, handleFocusHandled, resourceId, sourceId, nodePath, companion, recomputeActive, triggerCuePulse]);
+  }, [focusRequest, isActive, canSeek, handleFocusHandled, takePendingSeek, companion, recomputeActive, triggerCuePulse]);
 
   // 冷启动兜底：引用点击后视图晚于重发 / 回执窗口才就绪时，领取待兑现的跳转意图
   useEffect(() => {
     if (!isActive || !canSeek) return;
     const handle = handleRef.current;
     if (!handle) return;
-    const seconds = takePendingMediaFocus((id) =>
-      matchesMediaFocusTarget(id, { nodeId: resourceId, nodeSourceId: sourceId, nodePath }),
-    );
+    const seconds = takePendingSeek();
     if (seconds === null) return;
     externalSeekRef.current = true;
     pendingRestoreRef.current = null;
@@ -588,7 +620,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     recomputeActive(seconds);
     triggerCuePulse(seconds);
     handle.play();
-  }, [isActive, canSeek, resourceId, sourceId, nodePath, companion, recomputeActive, triggerCuePulse]);
+  }, [isActive, canSeek, takePendingSeek, companion, recomputeActive, triggerCuePulse]);
 
   // ---------------------------------------------------------------- 跨插件互操作（Interop Protocol v1）
   // 「划选即入图」：点选 / 划选字幕即送入当前导图或笔记（会话级，换条目复位）
@@ -624,9 +656,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       handle.seekTo(seconds);
       lastTimeRef.current = seconds;
       recomputeActive(seconds);
-      takePendingMediaFocus((id) =>
-        matchesMediaFocusTarget(id, { nodeId: resourceId, nodeSourceId: sourceId, nodePath }),
-      );
+      takePendingSeek();
       return true;
     },
   });
@@ -687,8 +717,6 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     [resourceId, sourceId, fileName, autoExcerptActive, getVideoElement],
   );
 
-  // 断点续播提示（一次性）
-  const resumeToastShownRef = useRef(false);
   useEffect(() => {
     setLastRecordedSeconds(0);
   }, [resourceId]);
@@ -701,24 +729,6 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       setLastRecordedSeconds((prev) => (prev === candidate ? prev : candidate));
     }
   }, [embedPlayback, resumedFromRef]);
-  useEffect(() => {
-    if (!isReady || resumeToastShownRef.current) return;
-    const timer = window.setTimeout(() => {
-      const from = resumedFromRef.current;
-      if (from !== null && !externalSeekRef.current && !resumeToastShownRef.current) {
-        resumeToastShownRef.current = true;
-        const floored = Math.floor(from);
-        if (floored > 0) {
-          setLastRecordedSeconds((prev) => (prev > 0 ? prev : floored));
-        }
-        showGlobalNotification(
-          'info',
-          t('learningHub:mediaTranscript.resumed', { time: formatMediaRefTimestamp(from) }),
-        );
-      }
-    }, 800);
-    return () => window.clearTimeout(timer);
-  }, [isReady, resumedFromRef, t]);
 
   // ---------------------------------------------------------------- 字幕导入覆盖确认 & 资料库字幕选择
   const [pendingImport, setPendingImport] = useState<File | string | null>(null);
@@ -1077,13 +1087,11 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       });
   }, [companion, fileName, referenceToChat, resourceId, t]);
 
-  const [backgroundPlayback, setBackgroundPlaybackState] = useState(readBackgroundPlayback);
   const toggleBackgroundPlayback = useCallback(() => {
     const next = !backgroundPlayback;
     setBackgroundPlaybackState(next);
     writeBackgroundPlayback(next);
   }, [backgroundPlayback]);
-  const allowBackgroundPlayback = !isVideo || backgroundPlayback;
 
   const saveAsNoteFlow = useSaveAsNoteFlow({ openSource: 'media-transcript' });
 
@@ -1143,22 +1151,35 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
 
   // ---------------------------------------------------------------- 在音视频中学习
   // 交接：本视图暂停（保活的资源库标签不能和学习页同时出声）；正在播放时把当前位置作为
-  // 待兑现跳转交给学习页，接着从同一秒继续播放
+  // 待兑现跳转交给学习页。已挂载的同一条目也要收到定向请求。
   const handleOpenInStudio = useCallback(() => {
     const handle = handleRef.current;
     const el = handle?.getElement();
-    if (el && !el.paused) rememberPendingMediaFocus(resourceId, Math.floor(el.currentTime));
+    const seconds = el && !el.paused ? el.currentTime : null;
     handle?.pause();
     openMediaStudio(resourceId);
+    if (seconds === null) return;
+    // 工作台挂载时可能再次打开同一条目。只有离开目标条目才撤回这次交接。
+    const { activeResourceId } = useMediaStudioNavStore.getState();
+    const target = { resourceId, seconds, targetScopeId: MEDIA_STUDIO_FOCUS_SCOPE };
+    rememberPendingMediaFocus(resourceId, seconds, target);
+    const cancel = requestMediaFocusUntilHandled(target);
+    const unsubscribe = useMediaStudioNavStore.subscribe((state) => {
+      if (state.activeResourceId === activeResourceId) return;
+      cancel();
+      unsubscribe();
+    });
+    window.setTimeout(unsubscribe, PENDING_MEDIA_FOCUS_TTL_MS);
   }, [resourceId]);
 
   // ---------------------------------------------------------------- 伴随面板（音视频子应用）
   const seekToSeconds = useCallback((seconds: number) => {
     const handle = handleRef.current;
     if (!handle) return;
+    handleManualSeek();
     handle.seekTo(seconds);
     handle.play();
-  }, []);
+  }, [handleManualSeek]);
   const getCurrentTime = useCallback(
     () => handleRef.current?.getElement()?.currentTime ?? lastTimeRef.current,
     [],
@@ -1324,6 +1345,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       onError={isLink ? handleLinkStreamError : onError}
       handleRef={handleRef}
       onStatusChange={handleStatusChange}
+      onManualSeek={handleManualSeek}
       crossOrigin="anonymous"
       extraControls={captionsButton}
       captionsVisible={Boolean(trackSrc) && captionsOn}
@@ -1353,6 +1375,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       onError={onError}
       handleRef={handleRef}
       onStatusChange={handleStatusChange}
+      onManualSeek={handleManualSeek}
       compact={panelOpen && !sideLayout}
       scrubberMarkers={scrubberMarkers}
       scrubberHighlights={scrubberHighlights}

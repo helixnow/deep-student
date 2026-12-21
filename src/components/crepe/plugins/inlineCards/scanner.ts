@@ -193,6 +193,7 @@ export function computeProtectedMask(text: string): Uint8Array {
 interface ClozeSpan {
   start: number;
   end: number;
+  contentStart: number;
   content: string;
   hint?: string;
   explicitOrdinal?: number;
@@ -238,21 +239,33 @@ function findClozeSpans(text: string, mask: Uint8Array): ClozeSpan[] {
         spans.push({
           start: i,
           end: close + 2,
+          contentStart: i + 2 + explicit[1].length + 3 + (explicit[2].length - explicit[2].trimStart().length),
           content,
           explicitOrdinal: ordinal,
           ...(hint ? { hint } : {}),
         });
       }
     } else if (inner.trim()) {
-      spans.push({ start: i, end: close + 2, content: inner.trim() });
+      spans.push({
+        start: i,
+        end: close + 2,
+        contentStart: i + 2 + (inner.length - inner.trimStart().length),
+        content: inner.trim(),
+      });
     }
     i = close + 2;
   }
   return spans;
 }
 
-function findQaSplit(text: string, mask: Uint8Array, spans: readonly ClozeSpan[]): number {
-  for (let i = 0; i < text.length - 1; i += 1) {
+function findQaSplit(
+  text: string,
+  mask: Uint8Array,
+  spans: readonly ClozeSpan[],
+  from = 0,
+  to = text.length,
+): number {
+  for (let i = from; i < to - 1; i += 1) {
     if (text[i] !== '>' || text[i + 1] !== '>' || mask[i] || mask[i + 1]) continue;
     if (text[i - 1] === '>' || text[i + 2] === '>') continue;
     if (spans.some((span) => i >= span.start && i < span.end)) continue;
@@ -405,32 +418,88 @@ function backtickFence(value: string): string {
   return '`'.repeat(longest + 1);
 }
 
-/** Converts a ProseMirror textblock to scan text while preserving inline code & math protection. */
-export function textblockToScanText(node: ProseNode): string {
+/** For practice keep UTF-16 offsets identical to PM. Protected atoms and
+ * inline code occupy their own width, never synthesize fences or expose
+ * delimiters such as the "::" inside a code mark to the hint parser. */
+function projectTextblock(node: ProseNode, forRecall: boolean): string {
   let out = '';
   node.forEach((child) => {
-    if (child.isText) {
+    const code = child.isText && child.marks.some(mark => mark.type.name === 'inlineCode' || mark.type.name === 'code');
+    if (child.type.name === 'hardbreak' || child.type.name === 'hard_break') {
+      out += '\n';
+    } else if (forRecall && (code || !child.isText)) {
+      out += '\uFFFC'.repeat(child.nodeSize);
+    } else if (child.isText) {
       const text = child.text ?? '';
-      if (child.marks.some((mark) => mark.type.name === 'inlineCode' || mark.type.name === 'code')) {
+      if (code) {
         const fence = backtickFence(text);
         const pad = text.startsWith('`') || text.endsWith('`') ? ' ' : '';
         out += `${fence}${pad}${text}${pad}${fence}`;
       } else {
         out += text;
       }
-      return;
-    }
-    const name = child.type.name;
-    if (name === 'math_inline' || name === 'inlineMath') {
+    } else if (child.type.name === 'math_inline' || child.type.name === 'inlineMath') {
       const val = String(child.attrs.value ?? '').replace(/\r?\n/g, ' ').trim();
       out += val ? `$${val}$` : '$0$';
-    } else if (name === 'hardbreak' || name === 'hard_break') {
-      out += '\n';
     } else {
       out += ' ';
     }
   });
   return out;
+}
+
+/** Converts a ProseMirror textblock to scan text while preserving inline code & math protection. */
+export function textblockToScanText(node: ProseNode): string {
+  return projectTextblock(node, false);
+}
+
+interface RecallAnswer {
+  from: number;
+  to: number;
+  group: string;
+}
+
+/** Answer offsets inside an already compiled textblock. Never search for the rendered answer:
+ * the same words can occur in the prompt, hint, other cards and differently marked nodes. */
+export function inlineCardRecallAnswers(node: ProseNode): RecallAnswer[] {
+  const text = projectTextblock(node, true);
+  const mask = computeProtectedMask(text);
+  const spans = findClozeSpans(text, mask);
+  const ordinals = assignOrdinals(spans.slice(0, MAX_INLINE_CLOZES));
+  const answers: RecallAnswer[] = [];
+  const add = (start: number, end: number, group: string) => {
+    while (start < end && /\s/.test(text[start])) start++;
+    while (end > start && /\s/.test(text[end - 1])) end--;
+    if (start < end) answers.push({ from: start, to: end, group });
+  };
+
+  // Crepe represents adjacent lines as one paragraph with hardbreaks. A new QA prompt
+  // starts another exercise. Plain continuation lines still belong to the previous answer.
+  let qa: string | undefined;
+  let spanIndex = 0;
+  for (let start = 0; start < text.length;) {
+    const newline = text.indexOf('\n', start);
+    const end = newline < 0 ? text.length : newline;
+    const first = spanIndex;
+    while (spanIndex < spans.length && spans[spanIndex].start < end) spanIndex++;
+    const split = findQaSplit(text, mask, spans, start, end);
+    if (split >= 0 && text.slice(start, split).trim()) qa = `qa:${start}`;
+    else if (spanIndex > first) qa = undefined;
+
+    let cursor = split >= 0 ? split + 2 : start;
+    for (let i = first; i < spanIndex; i++) {
+      const span = spans[i];
+      if (span.start < cursor) continue;
+      if (qa) add(cursor, span.start, qa);
+      if (qa || i < ordinals.length) {
+        add(span.contentStart, span.contentStart + span.content.length, qa ?? `cloze:${ordinals[i]}`);
+      }
+      cursor = span.end;
+    }
+    if (qa) add(cursor, end, qa);
+    start = end + 1;
+  }
+  return answers;
 }
 
 function readBlockId(node: ProseNode): string | null {

@@ -31,7 +31,7 @@
  * 可直接用于输入框内高亮；标题在最后一次性剔除全部命中区间。
  */
 
-import { firstWorkday, type TodoPriority, type TodoRepeatRule } from './types';
+import { addDays, firstWorkday, formatLocalDate, type TodoPriority, type TodoRepeatRule } from './types';
 import { reminderFromDue } from './components/main/detail/quickOptions';
 
 // ============================================================================
@@ -176,19 +176,6 @@ const ZH_NUM_MAP: Record<string, number> = {
   '一': 1, '两': 2, '二': 2, '三': 3, '四': 4, '五': 5,
   '六': 6, '七': 7, '八': 8, '九': 9, '十': 10,
 };
-
-function formatLocalDate(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
-function addDays(base: Date, days: number): Date {
-  const d = new Date(base);
-  d.setDate(d.getDate() + days);
-  return d;
-}
 
 /** 加 N 个月，日期超过目标月天数时收敛到月末 */
 function addMonthsClamped(d: Date, n: number): Date {

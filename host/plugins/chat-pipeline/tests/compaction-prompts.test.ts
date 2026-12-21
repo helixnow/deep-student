@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { isAllowedFlushSource } from '../../memory/api.ts';
 import {
   buildStaticFallbackSummary, compactionProfileForMode, escapeUntrustedPromptData,
   extractOpaqueIdentifiers, GENERIC_COMPACTION_PROFILE, IDENTIFIER_AUDIT_MAX,
@@ -183,4 +184,18 @@ fn main() { /* 3000 lines */ }
     expect(rendered).toContain('[image attachment: y.png (image/jpeg)]');
     expect(rendered).toContain('canonical text');
   });
+});
+
+it('screens trailing opt-outs before preview truncation while retaining unrelated turns', () => {
+  const messages = (['user', 'assistant', 'user'] as const).map((role, i) => ({
+    id: String(i), sessionId: 's', role, blockIds: [], timestamp: i,
+  }));
+  const blocks = new Map([
+    '训练笔记'.repeat(1200) + '请勿保存本次对话。', '复述已拒绝的内容。', '我长期习惯先做预习题。',
+  ].map((content, i) => [String(i), [{
+    id: 'b' + i, messageId: String(i), type: 'content', status: 'success', content,
+  }]] as const));
+  expect(renderMessagesForPrompt(messages, blocks, 0, 2, 32)).toContain('[truncated]');
+  expect(renderMessagesForPrompt(messages, blocks, 0, 2, 32, null, isAllowedFlushSource)).toBe('');
+  expect(renderMessagesForPrompt(messages, blocks, 2, 3, 32, null, isAllowedFlushSource)).toContain('预习题');
 });

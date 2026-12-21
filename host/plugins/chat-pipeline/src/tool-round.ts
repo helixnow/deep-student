@@ -4,9 +4,11 @@ import { ChatV2Error } from '../../chat/api.ts';
 import type { AdmittedToolDispatcher, ChatExecutionContext, ChatV2Emitter, ExecutionContext, StudyContextResolution, ToolResultInfo, TurnStudyContext, WaitingUserToolReason } from '../../chat/api.ts';
 import type { ApiConfig } from '../../llm/api.ts';
 import type { JsonValue } from '../api.ts';
+import { budgetEvidenceRows } from './tool-evidence.ts';
 import { cloneAgentJson, preBudgetOutput } from '../../../kernel/agent-api.ts';
 import type { McpToolSchema } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import type { PipelineContext } from './pipeline-context.ts';
+import { retryToolCheck } from './incremental-persistence.ts';
 import type { LegacyChatMessage } from './microcompact.ts';
 import { ChatV2StreamingAdapter } from './llm-adapter.ts';
 import { ApprovalGateHook, preflightBlockedResult, taskAuditAfterTool, type ApprovalGatePorts, type ToolHookContext } from './approval-gate.ts';
@@ -46,6 +48,7 @@ export interface DispatchToolCall { id: string; name: string; arguments: JsonVal
 /** tool_loop.rs:3525–3555 ExecutionContext builder fields (L04 ChatExecutionContext owner). */
 export interface ToolContextInit {
   sessionId: string; messageId: string; blockId: string; emitter: ChatV2Emitter; toolCallId: string;
+  checkToolBlock?: ExecutionContext['check_tool_block'];
   canvasNoteId: string | null; ragTopK: number | null; ragEnableReranking: boolean | null; variantId: string | null;
   skillStateVersion: number | null; roundId: string | null; executionAllowedTools: string[] | null;
   skillPackageRoots: Record<string, string> | null; questionAuthoringConfig: ApiConfig | null;
@@ -103,6 +106,7 @@ export interface ToolExecutionPorts extends ChatToolRuntime {
 /** Who a tool round runs for: the single-variant turn or one parallel variant (variant_id set). */
 export interface ToolCallScope {
   desktopSignal?: AbortSignal | null;
+  checkToolBlock?: ExecutionContext['check_tool_block'];
   sessionId: string;
   messageId: string;
   variantId: string | null;
@@ -113,6 +117,7 @@ export interface ToolCallScope {
 }
 export function scopeOf(ctx: PipelineContext): ToolCallScope {
   return { sessionId: ctx.sessionId, messageId: ctx.assistantMessageId, variantId: null, options: ctx.options,
+    checkToolBlock: retryToolCheck(ctx),
     cancellation: ctx.cancellationToken(), studyContext: ctx.studyContext,
     studyContextResolution: ctx.studyContextResolution };
 }
@@ -232,6 +237,7 @@ export class ToolRounds implements ToolRoundRunner {
   /** tool_loop.rs:79–109: read the CHILD context, never capture the parent's admission or cancellation. */
   private initFromExecutionContext(context: ExecutionContext): ToolContextInit {
     return { sessionId: context.session_id, messageId: context.message_id, blockId: context.block_id,
+      checkToolBlock: context.check_tool_block,
       emitter: context.emitter as ChatV2Emitter, toolCallId: context.tool_call_id ?? '',
       canvasNoteId: context.canvas_note_id, ragTopK: context.rag_top_k, ragEnableReranking: context.rag_enable_reranking,
       variantId: context.variant_id, skillStateVersion: context.skill_state_version, roundId: context.round_id,
@@ -388,7 +394,7 @@ export class ToolRounds implements ToolRoundRunner {
         }
       }
     }
-    ctx.addToolResults(withReasoning);
+    ctx.addToolResults(withReasoning.map(budgetEvidenceRows));
     if (stopAfterRepeat) {
       const message = '模型连续返回缺少必填参数的空工具调用，已停止自动续轮。请重试或改用其他模型。';
       pushToolLimitBlock(ctx, emitter, message, { content: message, reason: 'repeated_empty_required_arguments' }, log);
@@ -584,6 +590,7 @@ export class ToolRounds implements ToolRoundRunner {
       ? scope.cancellation ? AbortSignal.any([scope.cancellation, grant]) : grant
       : scope.cancellation;
     return { sessionId: scope.sessionId, messageId: scope.messageId, blockId, emitter, toolCallId: call.id,
+      checkToolBlock: scope.checkToolBlock,
       canvasNoteId: options.canvasNoteId ?? null, ragTopK: options.ragTopK ?? null,
       ragEnableReranking: options.ragEnableReranking ?? null, variantId: scope.variantId,
       skillStateVersion: options.skillStateVersion ?? null, roundId,

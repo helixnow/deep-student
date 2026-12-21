@@ -56,9 +56,6 @@ export function useMindMapClipboard(): void {
       const state = storeApi.getState();
       const { document, focusedNodeId, selection, editingNodeId } = state;
 
-      // 画布编辑态 textarea 内仍让系统默认复制/粘贴
-      if (editingNodeId) return;
-
       const activeNodes = selection.length > 0
         ? selection
         : focusedNodeId
@@ -76,7 +73,9 @@ export function useMindMapClipboard(): void {
       if (isOutlineInput) {
         if (!isMod || e.altKey) return;
         if (target.selectionStart !== target.selectionEnd) return;
-        if (!focusedNodeId) return;
+        // 大纲首次输入同样会设置 editingNodeId。只允许焦点行提交自己的草稿。
+        if (!focusedNodeId || target.closest<HTMLElement>('[data-node-id]')?.dataset.nodeId !== focusedNodeId) return;
+        if (editingNodeId && editingNodeId !== focusedNodeId) return;
         // 行编辑器的草稿默认在 blur 提交；节点剪切会先卸载编辑器，需提前保存。
         if (!e.shiftKey && (key === 'c' || key === 'x' || (key === 'v' && state.clipboard))) {
           const live = getCachedNodeIndex(document.root).nodeById.get(focusedNodeId);
@@ -97,6 +96,7 @@ export function useMindMapClipboard(): void {
       }
 
       // 其余输入控件（搜索框、画布编辑 textarea 等）保持原生行为
+      if (editingNodeId) return;
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) return;
 
       // Alt 组合（如 Cmd+Alt+C 拷贝样式类快捷键）不在此处理

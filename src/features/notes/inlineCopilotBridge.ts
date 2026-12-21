@@ -7,19 +7,20 @@
  * - 对苏格拉底启发模式严格限制直接改写，改为对话式循序追问
  */
 
+import { EditorView as CodeMirrorView } from '@codemirror/view';
 import { editorViewCtx, parserCtx } from '@milkdown/kit/core';
 import { Fragment, Slice } from '@milkdown/prose/model';
 import type { CrepeEditorApi } from '@/components/crepe';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
-import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
+import { addAppEventListener, APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { dispatchTypedEvent } from '@/events/registry';
-import { workbenchBus } from '@/features/workbench';
-import { openQuickAssistantWindow } from '@/quick-assistant/window';
+import type { ContextRef } from '@/features/chat/resources/types';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import i18n from '@/i18n';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { NotesAPI } from '@/utils/notesApi';
-import { isMobilePlatform } from '@/utils/platform';
+import { extractFloatingTocHeadings } from './components/NoteFloatingToc';
 import type { NoteInlineCopilotIntentPayload } from './components/NoteInlineCopilotBar';
 import type { NoteConflictAction } from './hooks/useNoteConflict';
 import {
@@ -75,92 +76,78 @@ export interface InlineCopilotContextSnapshot {
 
 const MAX_SURROUNDING_EXCERPT_CHARS = 600;
 
-function extractContextFromMarkdownSource(markdown: string): {
-  activeHeading?: string;
-  surroundingExcerpt?: string;
-} {
-  const normalized = markdown.replace(/\r\n/g, '\n');
-  let activeHeading: string | undefined;
-  const contentParagraphs: string[] = [];
-
-  for (const rawLine of normalized.split('\n')) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    const headingMatch = trimmed.match(/^#{1,6}\s+(.+?)\s*#*$/);
-    if (headingMatch?.[1]) {
-      activeHeading = headingMatch[1].trim();
-      continue;
-    }
-    contentParagraphs.push(trimmed);
-  }
-
-  const tailExcerpt = contentParagraphs.slice(-3).join('\n').slice(0, MAX_SURROUNDING_EXCERPT_CHARS).trim();
-  return {
-    ...(activeHeading ? { activeHeading } : {}),
-    ...(tailExcerpt ? { surroundingExcerpt: tailExcerpt } : {}),
-  };
+function excerptAround(text: string, offset: number): string {
+  const start = Math.max(0, Math.min(
+    offset - MAX_SURROUNDING_EXCERPT_CHARS / 2,
+    text.length - MAX_SURROUNDING_EXCERPT_CHARS,
+  ));
+  return text.slice(start, start + MAX_SURROUNDING_EXCERPT_CHARS)
+    .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '')
+    .trim();
 }
 
-/**
- * 从当前 ProseMirror 编辑器或源码草稿提取选区文本、所在章节标题与邻近段落上下文
- */
+function markdownContext(markdown: string, from: number, selectedText: string): InlineCopilotContextSnapshot {
+  const nextBreak = markdown.indexOf('\n', from);
+  const end = nextBreak < 0 ? markdown.length : nextBreak;
+  const start = markdown.lastIndexOf('\n', from - 1) + 1;
+  const activeHeading = extractFloatingTocHeadings(markdown.slice(0, end)).at(-1)?.text;
+  const surroundingExcerpt = excerptAround(markdown.slice(start, end), from - start);
+  return { selectedText, activeHeading, surroundingExcerpt: surroundingExcerpt || undefined };
+}
+
+/** 选区必须属于当前编辑器。其他分栏、聊天或菜单的全局 DOM 选区不能作为兜底。 */
 export function extractInlineCopilotContext(options: {
   editorApi: CrepeEditorApi | null;
   sourceMode?: boolean;
   sourceDraft?: string;
   fallbackSelectedText?: string;
 }): InlineCopilotContextSnapshot {
-  const domSelection =
-    typeof window !== 'undefined' ? (window.getSelection()?.toString().trim() ?? '') : '';
-
-  if (!options.sourceMode && options.editorApi) {
-    try {
-      const view = options.editorApi.getCrepe?.()?.editor.ctx.get(editorViewCtx);
-      if (view && !view.isDestroyed) {
-        const { from, to, empty, $from } = view.state.selection;
-        const pmSelected = !empty ? view.state.doc.textBetween(from, to, '\n\n').trim() : '';
-        const selectedText = pmSelected || options.fallbackSelectedText?.trim() || domSelection;
-
+  try {
+    const view = options.editorApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx);
+    if (view && !view.isDestroyed) {
+      if (options.sourceMode) {
+        // Source mode leaves this pane's rich editor mounted but hidden. CodeMirror
+        // owns the complete selection even when most of it is outside its viewport.
+        const editor = view.dom.closest('.notes-editor-content')
+          ?.querySelector<HTMLElement>('.notes-source-editor .cm-editor');
+        const state = editor && CodeMirrorView.findFromDOM(editor)?.state;
+        if (state) {
+          const { from, to } = state.selection.main;
+          return markdownContext(state.sliceDoc(0, state.doc.lineAt(from).to), from, state.sliceDoc(from, to).trim());
+        }
+      } else {
+        const { doc, selection: { from, to, empty, $from } } = view.state;
+        const selectedText = empty ? '' : doc.textBetween(from, to, '\n\n').trim();
         let activeHeading: string | undefined;
-        const blocksNearCursor: string[] = [];
-        view.state.doc.nodesBetween(0, view.state.doc.content.size, (node, pos) => {
-          if (node.type.name === 'heading' && pos <= from) {
-            const text = node.textContent.trim();
-            if (text) activeHeading = text;
-          }
-          if (node.isTextblock && Math.abs(pos - $from.before(Math.max(1, $from.depth))) <= 800) {
-            const text = node.textContent.trim();
-            if (text) blocksNearCursor.push(text);
-          }
-          return true;
+        doc.nodesBetween(0, Math.min(from + 1, doc.content.size), (node) => {
+          if (node.type.name === 'heading') activeHeading = node.textContent.trim() || activeHeading;
+          return !node.isTextblock;
         });
 
-        const currentParent = $from.parent.isTextblock ? $from.parent.textContent.trim() : '';
-        const rawSurrounding = (blocksNearCursor.join('\n') || currentParent)
-          .slice(0, MAX_SURROUNDING_EXCERPT_CHARS)
-          .trim();
-
-        return {
-          selectedText,
-          ...(activeHeading ? { activeHeading } : {}),
-          ...(rawSurrounding ? { surroundingExcerpt: rawSurrounding } : {}),
-        };
+        const current = $from.parent.isTextblock ? $from.parent.textContent : '';
+        const surroundingExcerpt = current.trim()
+          ? excerptAround(current, $from.parentOffset)
+          : doc.textBetween(Math.max(0, from - 300), Math.min(doc.content.size, from + 300), '\n').trim();
+        return { selectedText, activeHeading, surroundingExcerpt: surroundingExcerpt || undefined };
       }
-    } catch {
-      /* 编辑器尚未完成挂载或处于轻量测试替身态，回退至 Markdown 解析 */
     }
+  } catch {
+    // Mounting or detached view. Only use the host's own selection below.
   }
 
-  const rawMarkdown = options.sourceMode
-    ? (options.sourceDraft ?? '')
-    : (options.editorApi?.getMarkdown?.() ?? options.sourceDraft ?? '');
-  const fallbackContext = extractContextFromMarkdownSource(rawMarkdown);
-  const selectedText = options.fallbackSelectedText?.trim() || domSelection;
-
-  return {
-    selectedText,
-    ...fallbackContext,
-  };
+  const selectedText = options.fallbackSelectedText?.trim() ?? '';
+  if (!selectedText) return { selectedText };
+  let markdown = options.sourceDraft ?? '';
+  if (!options.sourceMode) {
+    try {
+      markdown = options.editorApi?.getMarkdown?.() ?? markdown;
+    } catch {
+      return { selectedText };
+    }
+  }
+  const from = markdown.indexOf(selectedText);
+  if (from < 0 || from !== markdown.lastIndexOf(selectedText)) return { selectedText };
+  return markdownContext(markdown, from, selectedText);
 }
 
 /**
@@ -308,9 +295,10 @@ export function buildCompanionAgentPrompt(payload: NoteInlineCopilotIntentPayloa
   return `${payload.composedPrompt}\n\n${executionDirective}`;
 }
 
-/**
- * 统一向伴随对话通道派发笔记上下文与结构化 Agent 指令
- */
+// Only the latest preparation may request a new chat. Once handed off,
+// pendingChatNavigation owns cancellation and confirms the visible composer.
+let preparingCompanion: AbortController | undefined;
+
 export async function dispatchCompanionPromptToChat(options: {
   prompt: string;
   contextText?: string;
@@ -318,41 +306,99 @@ export async function dispatchCompanionPromptToChat(options: {
   noteTitle?: string;
   activeHeading?: string;
   autoSend?: boolean;
+  signal?: AbortSignal;
 }): Promise<boolean> {
-  const cleanPrompt = options.prompt.trim();
-  if (!cleanPrompt) return false;
+  // textarea.value normalizes CRLF and CR. Keep the selection resource verbatim.
+  const content = options.prompt.trim().replace(/\r\n?/g, '\n');
+  if (!content || options.signal?.aborted || typeof window === 'undefined') return false;
 
-  const trimmedContext = options.contextText?.trim() ?? '';
-  if (trimmedContext && options.noteId) {
-    try {
-      const { selectionToChat } = await import('@/features/chat/context/selectionRef');
-      await selectionToChat({
-        text: trimmedContext,
-        source: {
-          kind: 'note',
-          sourceId: options.noteId,
-          title: options.noteTitle || undefined,
-          locator: options.activeHeading ? `heading:${options.activeHeading}` : undefined,
-        },
-        silent: true,
-      });
-    } catch {
-      /* 会话尚未初始化时不阻断 PREFILL_CHAT_INPUT 主指令派发 */
-    }
-  }
-
-  if (workbenchBus.isEnabled()) {
-    workbenchBus.launch({ typeId: 'chat', placement: { mode: 'beside' }, reason: 'command' });
-  } else if (!isMobilePlatform()) {
-    void openQuickAssistantWindow().catch(() => {});
-  }
-
-  dispatchAppEvent(APP_EVENTS.PREFILL_CHAT_INPUT, {
-    content: cleanPrompt,
-    autoSend: options.autoSend ?? true,
+  preparingCompanion?.abort();
+  const controller = new AbortController();
+  preparingCompanion = controller;
+  const { signal } = controller;
+  const cancel = () => controller.abort();
+  const space = useStudySpaceStore.getState().activeSpaceId;
+  // A cold navigation can supersede the request before a new session id exists.
+  const cancelPreparation = () => {
+    if (preparingCompanion === controller) cancel();
+  };
+  const stopNewChat = addAppEventListener(APP_EVENTS.CHAT_NEW_SESSION, cancelPreparation);
+  const stopNavigation = addAppEventListener(APP_EVENTS.NAVIGATE_TO_SESSION, cancelPreparation);
+  let unsubscribe: (() => void) | undefined;
+  const unwatchSpace = useStudySpaceStore.subscribe(state => {
+    if (state.activeSpaceId !== space) cancel();
+  });
+  options.signal?.addEventListener('abort', cancel, { once: true });
+  // Also bound snapshot creation and the case where there is no App shell.
+  const timer = setTimeout(cancel, 30_000);
+  const cancelled = new Promise<false>(resolve => {
+    signal.addEventListener('abort', () => resolve(false), { once: true });
   });
 
-  return true;
+  try {
+    // Opening an editor should not start chat. Navigation, cancellation and the
+    // timeout above also apply while the chat module is being loaded.
+    const chat = await Promise.race([cancelled, import('@/features/chat')]);
+    if (!chat || signal.aborted) return false;
+    const { sessionManager, createSelectionRef } = chat;
+    const currentId = sessionManager.getCurrentSessionId();
+    unsubscribe = sessionManager.subscribe(event => {
+      if (event.type === 'current-session-changed' && sessionManager.getCurrentSessionId() !== currentId) {
+        cancelPreparation();
+      }
+    });
+    const text = options.contextText?.trim();
+    const sourceId = options.noteId?.trim();
+    let ref: ContextRef | undefined;
+    if (text && sourceId) {
+      // Creating a snapshot does not touch a composer. selectionToChat would
+      // attach to the current draft before we know which chat will receive it.
+      const snapshot = await Promise.race([cancelled, createSelectionRef({
+        text,
+        source: {
+          kind: 'note', sourceId,
+          title: options.noteTitle?.trim() || undefined,
+          locator: options.activeHeading ? `heading:${options.activeHeading}` : undefined,
+        },
+      })]);
+      if (!snapshot || !snapshot.resourceId || !snapshot.hash) return false;
+      ref = snapshot;
+    }
+    if (signal.aborted) return false;
+    preparingCompanion = undefined;
+
+    // The App opens the appropriate chat window. InputBarUI acknowledges
+    // synchronously for the current session and exact textarea value.
+    return await new Promise<boolean>(resolve => {
+      signal.addEventListener('abort', () => resolve(false), { once: true });
+      dispatchAppEvent(APP_EVENTS.PREFILL_CHAT_INPUT, {
+        content,
+        newSession: true,
+        autoSend: options.autoSend ?? false,
+        signal,
+        onPrefillResult(ok, id?: string) {
+          if (signal.aborted) return;
+          const store = ok && id && sessionManager.getCurrentSessionId() === id ? sessionManager.peek(id) : undefined;
+          const accepted = !!store && store.getState().inputValue === content;
+          if (accepted && ref) store.getState().addContextRef(ref);
+          resolve(accepted);
+          // Expire the event synchronously. A second receiver must not reuse
+          // this callback for another draft, even one with identical text.
+          controller.abort();
+        },
+      });
+    });
+  } catch {
+    return false;
+  } finally {
+    if (preparingCompanion === controller) preparingCompanion = undefined;
+    clearTimeout(timer);
+    stopNewChat();
+    stopNavigation();
+    unsubscribe?.();
+    unwatchSpace();
+    options.signal?.removeEventListener('abort', cancel);
+  }
 }
 
 /**
@@ -362,8 +408,10 @@ export async function dispatchInlineCopilotIntent(
   payload: NoteInlineCopilotIntentPayload,
   host: { noteId?: string; noteTitle?: string },
 ): Promise<boolean> {
+  if (host.noteId && payload.noteId && host.noteId !== payload.noteId) return false;
+  const { signal, ...intent } = payload;
   const enriched: NoteInlineCopilotIntentPayload = {
-    ...payload,
+    ...intent,
     noteId: payload.noteId ?? host.noteId,
     noteTitle: payload.noteTitle ?? host.noteTitle,
   };
@@ -374,6 +422,7 @@ export async function dispatchInlineCopilotIntent(
     noteId: enriched.noteId,
     noteTitle: enriched.noteTitle,
     activeHeading: enriched.activeHeading,
+    signal,
     autoSend: true,
   });
 
@@ -562,7 +611,7 @@ export async function finalizeLectureRecordingAndSynthesize(options: {
     `- ${companionDirective}`,
   ].join('\n');
 
-  await dispatchCompanionPromptToChat({
+  const dispatched = await dispatchCompanionPromptToChat({
     prompt,
     contextText: boundMarkdown.slice(0, 4000),
     noteId: cleanNoteId || undefined,
@@ -570,7 +619,7 @@ export async function finalizeLectureRecordingAndSynthesize(options: {
     autoSend: true,
   });
 
-  dispatchTypedEvent(LECTURE_SYNTHESIS_DISPATCHED_EVENT, {
+  if (dispatched) dispatchTypedEvent(LECTURE_SYNTHESIS_DISPATCHED_EVENT, {
     noteId: cleanNoteId || undefined,
     assetId: resolvedAssetId,
     persisted,
@@ -578,7 +627,8 @@ export async function finalizeLectureRecordingAndSynthesize(options: {
   });
 
   return {
-    ok: true,
+    ok: dispatched,
+    ...(!dispatched && { error: i18n.t('notes:inlineCopilot.submitRejected') }),
     savedAsset: persisted,
     persisted,
     assetId: resolvedAssetId,

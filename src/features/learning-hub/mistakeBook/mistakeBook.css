@@ -183,6 +183,7 @@
 /* 左侧单层细竖线引导，避免内层详情卡片框套娃 */
 .mb-detail {
   display: flex;
+  overflow-wrap: anywhere;
   flex-direction: column;
   gap: 8px;
   margin: 2px 8px 10px 20px;
@@ -245,11 +246,7 @@
 }
 
 .mb-explanation {
-  display: -webkit-box;
   margin: 0;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 8;
   color: hsl(var(--foreground) / 80%);
   line-height: 1.5;
   white-space: pre-wrap;
@@ -288,7 +285,8 @@
 }
 
 .mb-note-detail {
-  max-width: 320px;
+  max-width: min(100%, 320px);
+  overflow-wrap: anywhere;
   font-size: 12px;
 }
 
@@ -311,6 +309,12 @@
 }
 
 @media (pointer: coarse) {
+  .mb-line {
+    /* Reserve the checkbox's 44px target before the adjacent expand button. */
+    gap: 14px;
+    padding-left: 14px;
+  }
+
   .mb-row.mb-row {
     min-height: 52px;
   }

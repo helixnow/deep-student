@@ -52,6 +52,8 @@ export interface SuggestOverlay<T> {
   /** 列表底部的模式提示行（如别名 / 标题模式）；null 隐藏 */
   setHint: (hint: string | null) => void;
   close: () => void;
+  /** Permanently detach this instance when its editor is destroyed. */
+  destroy: () => void;
   isOpen: () => boolean;
   getSelectedIndex: () => number;
   getItems: () => T[];
@@ -159,6 +161,7 @@ export function createSuggestOverlay<T>(
   const render = () => {
     const el = ensureRoot();
     el.replaceChildren();
+    if (selectedIndex === 0) el.scrollTop = 0;
 
     if (items.length === 0) {
       const node = renderPlaceholder(placeholder);
@@ -197,6 +200,24 @@ export function createSuggestOverlay<T>(
   const clampSelection = (index: number): number =>
     items.length === 0 ? 0 : Math.max(0, Math.min(index, items.length - 1));
 
+  const close = () => {
+    cleanupAutoUpdate?.();
+    cleanupAutoUpdate = null;
+    onPick = null;
+    if (root) {
+      root.style.display = 'none';
+      root.replaceChildren();
+    }
+    // 复用锚点：仅移出视口，不销毁 DOM（下次 open 复位）
+    if (anchorEl) {
+      anchorEl.style.height = '0px';
+    }
+    items = [];
+    selectedIndex = 0;
+    placeholder = 'empty';
+    hint = null;
+  };
+
   return {
     open(rect, nextItems, pick, nextPlaceholder = 'empty') {
       items = nextItems;
@@ -222,30 +243,37 @@ export function createSuggestOverlay<T>(
     setSelected(index) {
       if (items.length === 0) return;
       // 环绕：-1 → 末项，末项+1 → 首项
+      const prev = selectedIndex;
       selectedIndex = ((index % items.length) + items.length) % items.length;
-      if (root) render();
+      if (root && prev !== selectedIndex) {
+        // Keep row identity through keyboard repeats. Replacing every option
+        // can lose pointer targets and reset scroll between keydown and click.
+        const previous = root.children.item(prev);
+        previous?.classList.remove(`${className}__item--active`);
+        previous?.setAttribute('aria-selected', 'false');
+        const selected = root.children.item(selectedIndex);
+        if (selected instanceof HTMLElement) {
+          selected.classList.add(`${className}__item--active`);
+          selected.setAttribute('aria-selected', 'true');
+          const top = selected.offsetTop;
+          const bottom = top + selected.offsetHeight;
+          if (top < root.scrollTop) root.scrollTop = top;
+          else if (bottom > root.scrollTop + root.clientHeight) root.scrollTop = bottom - root.clientHeight;
+        }
+      }
     },
     setHint(nextHint) {
       if (hint === nextHint) return;
       hint = nextHint;
       if (root && root.style.display !== 'none') render();
     },
-    close() {
-      cleanupAutoUpdate?.();
-      cleanupAutoUpdate = null;
-      onPick = null;
-      if (root) {
-        root.style.display = 'none';
-        root.replaceChildren();
-      }
-      // 复用锚点：仅移出视口，不销毁 DOM（下次 open 复位）
-      if (anchorEl) {
-        anchorEl.style.height = '0px';
-      }
-      items = [];
-      selectedIndex = 0;
-      placeholder = 'empty';
-      hint = null;
+    close,
+    destroy() {
+      close();
+      root?.remove();
+      anchorEl?.remove();
+      root = null;
+      anchorEl = null;
     },
     isOpen: () => Boolean(root && root.style.display !== 'none' && root.isConnected),
     getSelectedIndex: () => selectedIndex,

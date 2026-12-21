@@ -1,11 +1,12 @@
 /** persistence.rs:860–1549. Transaction/ordering belongs to L03; all chat writes use L04 ports. */
 import type { Context } from '@deepseek-ai/cordis';
-import { ChatV2Error, type ChatMessage, type MessageMeta, type MessageBlock } from '../../chat/api.ts';
+import { ChatV2Error, streamingRetry, type ChatMessage, type MessageMeta, type MessageBlock } from '../../chat/api.ts';
 import type { AsyncTransaction, DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { utf8ByteLength } from '../../../platform/util/index.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import type { PersistenceBlock, PipelineFinalStore, PipelinePostCommitEffects } from './persistence-port.ts';
 import { existingUserContentBlockId, persistReplaySidecar } from './replay-persistence.ts';
+import { retryWrite, saveRetry } from './incremental-persistence.ts';
 import { buildReplaySkillPayloadSnapshot } from './persistence.ts';
 import { isConfigIdFormat } from './constants.ts';
 import { toWireTokenUsage } from './token-usage.ts';
@@ -56,10 +57,31 @@ export class PipelineFinalPersistence {
       this.log.error(`[ChatV2::pipeline] Failed to begin transaction for save_results: ${text(error)}`);
       throw new ChatV2Error('Database', `Failed to begin transaction: ${text(error)}`);
     }
-    try { this.saveInner(tx, ctx); }
-    catch (error) {
+    let retry: ReturnType<typeof retryWrite>;
+    let settled = false;
+    try {
+      retry = retryWrite(tx, ctx);
+      if (retry) {
+        if (retry.failed && (ctx.failed || ctx.aborted)) {
+          streamingRetry.settle(tx, retry.checkpoint, ctx.aborted ? null : ctx.terminalError ?? 'Could not save the reply.');
+          settled = true;
+        } else if (!retry.committed) {
+          const blocks = this.collectBlocks(ctx);
+          const direct = !ctx.options.skipUserMessageSave && !ctx.intermediateSaveCommitted && !ctx.toolResults.length
+            ? streamingRetry.directTurn(tx, retry.checkpoint, blocks) : undefined;
+          if (direct) this.saveInner(tx, ctx, { ...direct, blocks });
+          else {
+            const { meta, resolvedVariantStatus } = this.resultMeta(ctx);
+            saveRetry(tx, this.store, ctx, retry, blocks, {
+              meta, status: resolvedVariantStatus, ...(ctx.failed && !ctx.aborted && ctx.terminalError ? { error: ctx.terminalError } : {}),
+            });
+          }
+        }
+      } else this.saveInner(tx, ctx);
+    } catch (error) {
       try { await tx.rollback(); this.log.warn(`[ChatV2::pipeline] Transaction rolled back for session=${ctx.sessionId}: ${debugError(error)}`); }
       catch (rollback) { this.log.error(`[ChatV2::pipeline] Failed to rollback transaction: ${text(rollback)} (original error: ${debugError(error)})`); }
+      this.afterRollback(db, ctx, retry);
       throw error;
     }
     try { await tx.commit(); }
@@ -69,8 +91,12 @@ export class PipelineFinalPersistence {
         try { await tx.rollback(); }
         catch (rollback) { this.log.error(`[ChatV2::pipeline] Rollback after COMMIT failure: ${text(rollback)}`); }
       }
+      this.afterRollback(db, ctx, retry);
       throw new ChatV2Error('Database', `Failed to commit transaction: ${text(error)}`);
     }
+    if (retry?.committed) return;
+    if (retry) retry.committed = true;
+    if (settled) return;
     this.log.debug(`[ChatV2::pipeline] Transaction committed for session=${ctx.sessionId}`);
     const ids = [...ctx.contextSnapshot.userRefs, ...ctx.contextSnapshot.retrievalRefs].map(ref => ref.resourceId);
     if (ids.length) {
@@ -81,6 +107,21 @@ export class PipelineFinalPersistence {
       this.effects.triggerAutoMemoryExtraction(ctx);
     }
     this.effects.onTurnCommitted(ctx);
+  }
+
+  private afterRollback(db: DatabaseHandle, ctx: PipelineContext, retry: ReturnType<typeof retryWrite>): void {
+    if (!retry || retry.committed) return;
+    retry.failed = true;
+    // execute() already handles a failed normal save by requesting a partial
+    // save. If the partial save itself failed there is no further callback.
+    if (!ctx.failed && !ctx.aborted) return;
+    try {
+      db.transaction(tx => streamingRetry.settle(tx, retry.checkpoint,
+        ctx.aborted ? null : ctx.terminalError ?? 'Could not save the reply.'), { behavior: 'immediate' });
+      retry.committed = true;
+    } catch (error) {
+      this.log.warn(`[ChatV2::pipeline] Could not settle retry after rollback: ${debugError(error)}`);
+    }
   }
 
   private collectBlocks(ctx: PipelineContext): PersistenceBlock[] {
@@ -148,64 +189,8 @@ export class PipelineFinalPersistence {
     return blocks;
   }
 
-  private saveInner(conn: SqlExecutor, ctx: PipelineContext): void {
-    let userBlock: string | null;
-    if (!(ctx.options.skipUserMessageSave ?? false)) {
-      const user = this.store.buildUserMessage({ id: ctx.userMessageId, sessionId: ctx.sessionId, content: ctx.userContent,
-        attachments: structuredClone(ctx.attachments), contextSnapshot: structuredClone(ctx.contextSnapshot),
-        canonicalContent: structuredClone(ctx.canonicalContent), executionSnapshot: structuredClone(ctx.executionSnapshot), timestamp: Date.now() });
-      if (ctx.options.userMessageOrigin != null) { user.message._meta ??= {}; user.message._meta.inboundOrigin = structuredClone(ctx.options.userMessageOrigin); }
-      this.store.createMessageWithConn(conn, user.message); this.store.createBlockWithConn(conn, user.block);
-      userBlock = user.block.id;
-      this.log.debug(`[ChatV2::pipeline] Saved user message: id=${ctx.userMessageId}, content_len=${utf8ByteLength(ctx.userContent)}`);
-    } else {
-      userBlock = existingUserContentBlockId(conn, (c, id) => this.store.getMessageBlocksWithConn(c, id), ctx.userMessageId);
-      this.log.debug(`[ChatV2::pipeline] Skipped user message save (skip_user_message_save=true): id=${ctx.userMessageId}, existing_content_block=${userBlock === null ? 'None' : `Some(${JSON.stringify(userBlock)})`}`);
-    }
+  private resultMeta(ctx: PipelineContext, existingMessage?: ChatMessage | null) {
     const options = ctx.options;
-    const targetVariantId = options.targetVariantId ?? null;
-    const isVariantOrSkipUpdate = targetVariantId !== null || (options.skipAssistantMessageSave ?? false);
-    const existingMessage = isVariantOrSkipUpdate
-      ? (() => {
-          try { return this.store.getMessageWithConn(conn, ctx.assistantMessageId); }
-          catch (error) {
-            this.log.warn(`[ChatV2::pipeline] Failed to read existing assistant message during final save (id=${ctx.assistantMessageId}): ${debugError(error)}`);
-            return null;
-          }
-        })()
-      : null;
-    const blocks = this.collectBlocks(ctx);
-    const ids = blocks.map(b => b.id);
-    const siblingVariantBlockIds = new Set(
-      targetVariantId !== null && existingMessage
-        ? (existingMessage.variants && existingMessage.variants.length > 0
-            ? existingMessage.variants.filter(v => v.id !== targetVariantId).flatMap(v => v.blockIds)
-            : existingMessage.blockIds.filter(id => !ids.includes(id)))
-        : [],
-    );
-    const preserved = this.store.getMessageBlocksWithConn(conn, ctx.assistantMessageId)
-      .filter(b => b.type === 'anki_cards' && !siblingVariantBlockIds.has(b.id));
-    const preservedIds = new Set(preserved.map(b => b.id));
-    const existingIds = existingMessage?.blockIds
-      ?? (() => {
-        try { return this.store.getMessageWithConn(conn, ctx.assistantMessageId)?.blockIds ?? []; }
-        catch { return []; } // Rust optional query/JSON errors ignored at persistence.rs:1301–1325.
-      })();
-    const originalIds = options.isContinue === true
-      ? existingMessage?.variants?.find(variant => variant.id === targetVariantId)?.blockIds ?? existingIds
-      : existingIds;
-    const continuedIds: string[] = [];
-    for (const id of originalIds) {
-      if (preservedIds.has(id) || siblingVariantBlockIds.has(id) || ids.includes(id)) continue;
-      this.log.info(`[ChatV2::pipeline] Preserving existing block_id: ${id}`);
-      if (options.isContinue === true) continuedIds.push(id);
-      else ids.push(id);
-    }
-    ids.unshift(...continuedIds);
-    for (const block of preserved.filter(b => !ids.includes(b.id)).sort((a, b) => a.blockIndex - b.blockIndex)) {
-      if (!ids.includes(block.id)) ids.splice(Math.min(block.blockIndex, ids.length), 0, block.id);
-    }
-    const positions = new Map(ids.map((id, index) => [id, index]));
     const chatParams: Record<string, unknown> = {};
     for (const key of ['modelId', 'temperature', 'contextLimit', 'maxTokens', 'enableThinking', 'reasoningEffort', 'thinkingBudget', 'disableTools', 'model2OverrideId'] as const) {
       chatParams[key] = options[key] ?? null;
@@ -237,6 +222,75 @@ export class PipelineFinalPersistence {
       ...(ctx.failed && !ctx.aborted && ctx.terminalError ? { terminalError: ctx.terminalError } : {}),
     } as MessageMeta;
     const resolvedVariantStatus = (ctx.aborted ? 'cancelled' : ctx.failed ? 'error' : 'success') as NonNullable<ChatMessage['variants']>[number]['status'];
+    return { meta, model, skillSnapshot, resolvedVariantStatus };
+  }
+
+  private saveInner(conn: SqlExecutor, ctx: PipelineContext, direct?: {
+    userTime: number; assistantTime: number; blocks: PersistenceBlock[];
+  }): void {
+    let userBlock: string | null;
+    if (!(ctx.options.skipUserMessageSave ?? false)) {
+      const user = this.store.buildUserMessage({ id: ctx.userMessageId, sessionId: ctx.sessionId, content: ctx.userContent,
+        attachments: structuredClone(ctx.attachments), contextSnapshot: structuredClone(ctx.contextSnapshot),
+        canonicalContent: structuredClone(ctx.canonicalContent), executionSnapshot: structuredClone(ctx.executionSnapshot), timestamp: direct?.userTime ?? Date.now() });
+      if (ctx.options.userMessageOrigin != null) { user.message._meta ??= {}; user.message._meta.inboundOrigin = structuredClone(ctx.options.userMessageOrigin); }
+      // A model selection error can precede the normal early reservation.
+      if (!direct && ctx.options.streamGeneration != null) {
+        streamingRetry.checkNewTurn(conn, ctx.sessionId, ctx.assistantMessageId, ctx.userMessageId, user.block.id);
+      }
+      this.store.createMessageWithConn(conn, user.message); this.store.createBlockWithConn(conn, user.block);
+      userBlock = user.block.id;
+      this.log.debug(`[ChatV2::pipeline] Saved user message: id=${ctx.userMessageId}, content_len=${utf8ByteLength(ctx.userContent)}`);
+    } else {
+      userBlock = existingUserContentBlockId(conn, (c, id) => this.store.getMessageBlocksWithConn(c, id), ctx.userMessageId);
+      this.log.debug(`[ChatV2::pipeline] Skipped user message save (skip_user_message_save=true): id=${ctx.userMessageId}, existing_content_block=${userBlock === null ? 'None' : `Some(${JSON.stringify(userBlock)})`}`);
+    }
+    const options = ctx.options;
+    const targetVariantId = options.targetVariantId ?? null;
+    const isVariantOrSkipUpdate = targetVariantId !== null || (options.skipAssistantMessageSave ?? false);
+    const existingMessage = isVariantOrSkipUpdate
+      ? (() => {
+          try { return this.store.getMessageWithConn(conn, ctx.assistantMessageId); }
+          catch (error) {
+            this.log.warn(`[ChatV2::pipeline] Failed to read existing assistant message during final save (id=${ctx.assistantMessageId}): ${debugError(error)}`);
+            return null;
+          }
+        })()
+      : null;
+    const blocks = direct?.blocks ?? this.collectBlocks(ctx);
+    streamingRetry.checkToolOwners(conn, ctx.assistantMessageId, blocks);
+    const ids = blocks.map(b => b.id);
+    const siblingVariantBlockIds = new Set(
+      targetVariantId !== null && existingMessage
+        ? (existingMessage.variants && existingMessage.variants.length > 0
+            ? existingMessage.variants.filter(v => v.id !== targetVariantId).flatMap(v => v.blockIds)
+            : existingMessage.blockIds.filter(id => !ids.includes(id)))
+        : [],
+    );
+    const preserved = this.store.getMessageBlocksWithConn(conn, ctx.assistantMessageId)
+      .filter(b => b.type === 'anki_cards' && !siblingVariantBlockIds.has(b.id));
+    const preservedIds = new Set(preserved.map(b => b.id));
+    const existingIds = existingMessage?.blockIds
+      ?? (() => {
+        try { return this.store.getMessageWithConn(conn, ctx.assistantMessageId)?.blockIds ?? []; }
+        catch { return []; } // Rust optional query/JSON errors ignored at persistence.rs:1301–1325.
+      })();
+    const originalIds = options.isContinue === true
+      ? existingMessage?.variants?.find(variant => variant.id === targetVariantId)?.blockIds ?? existingIds
+      : existingIds;
+    const continuedIds: string[] = [];
+    for (const id of originalIds) {
+      if (preservedIds.has(id) || siblingVariantBlockIds.has(id) || ids.includes(id)) continue;
+      this.log.info(`[ChatV2::pipeline] Preserving existing block_id: ${id}`);
+      if (options.isContinue === true) continuedIds.push(id);
+      else ids.push(id);
+    }
+    ids.unshift(...continuedIds);
+    for (const block of preserved.filter(b => !ids.includes(b.id)).sort((a, b) => a.blockIndex - b.blockIndex)) {
+      if (!ids.includes(block.id)) ids.splice(Math.min(block.blockIndex, ids.length), 0, block.id);
+    }
+    const positions = new Map(ids.map((id, index) => [id, index]));
+    const { meta, model, skillSnapshot, resolvedVariantStatus } = this.resultMeta(ctx, existingMessage);
     const buildUpdatedTargetVariant = (
       base?: NonNullable<ChatMessage['variants']>[number],
     ): NonNullable<ChatMessage['variants']>[number] => ({
@@ -304,6 +358,7 @@ export class PipelineFinalPersistence {
     const preservedActiveVariantId = targetVariantId ?? existingMessage?.activeVariantId;
     const message: ChatMessage = {
       ...(existingMessage?.persistentStableId !== undefined ? { persistentStableId: existingMessage.persistentStableId } : {}),
+      ...(ctx.retrySourceUserId ? { parentId: ctx.retrySourceUserId } : {}),
       ...(existingMessage?.parentId !== undefined ? { parentId: existingMessage.parentId } : {}),
       ...(existingMessage?.supersedes !== undefined ? { supersedes: existingMessage.supersedes } : {}),
       ...(existingMessage?.attachments !== undefined ? { attachments: existingMessage.attachments } : {}),
@@ -312,7 +367,7 @@ export class PipelineFinalPersistence {
       sessionId: ctx.sessionId,
       role: 'assistant' as const,
       blockIds: ids,
-      timestamp: existingMessage ? existingMessage.timestamp : Date.now(),
+      timestamp: existingMessage?.timestamp ?? direct?.assistantTime ?? Date.now(),
       _meta: meta,
       ...(preservedActiveVariantId !== undefined ? { activeVariantId: preservedActiveVariantId } : {}),
       ...(preservedVariants !== undefined ? { variants: preservedVariants } : {}),
@@ -322,6 +377,7 @@ export class PipelineFinalPersistence {
       this.store.updateMessageWithConn(conn, message);
     } else this.store.createMessageWithConn(conn, message);
     for (const block of blocks) this.store.createBlockWithConn(conn, { ...block, messageId: ctx.assistantMessageId, blockIndex: positions.get(block.id) ?? block.blockIndex });
+    if (direct) streamingRetry.checkDirectSave(conn, message);
     const pipelineIds = new Set(blocks.map(b => b.id));
     for (const block of preserved) {
       if (pipelineIds.has(block.id)) continue;

@@ -216,6 +216,18 @@ export class SqliteSyncStateStore implements SyncStateStore {
       this._db.run(upsertCursor, [instanceId, uploaderDeviceId, toI64(lastSeq), toRfc3339()]));
   }
 
+  commitDownloadBatch(instanceId: string, cursors: ReadonlyMap<string, bigint>, legacyKeys: readonly string[]): void {
+    stateTransaction(this._db, '下载进度', tx => {
+      const now = toRfc3339();
+      for (const [device, seq] of cursors) {
+        guard('写入消费游标失败', () => tx.run(upsertCursor, [instanceId, device, toI64(seq), now]));
+      }
+      for (const key of legacyKeys) {
+        guard('写入 legacy processed key 失败', () => tx.run(insertLegacyProcessed, [instanceId, key, now]));
+      }
+    });
+  }
+
   cursors(instanceId: string): Map<string, bigint> {
     const rows = stateRows(this._db, selectCursors, [instanceId], {
       prepare: '读取消费游标失败', query: '查询消费游标失败', row: '遍历消费游标失败',

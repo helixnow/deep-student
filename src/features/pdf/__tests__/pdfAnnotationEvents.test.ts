@@ -13,6 +13,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 import {
   PDF_ANNOTATIONS_CHANGED_EVENT,
   matchesPdfAnnotationResource,
+  mergePdfHighlightChanges,
   resolvePdfAnnotationSaveBaseline,
   subscribePdfAnnotationChanges,
 } from '../pdfAnnotationEvents';
@@ -63,5 +64,64 @@ describe('PDF annotation refresh events', () => {
     expect(resolvePdfAnnotationSaveBaseline(null, '[]', 'rev-2', [])).toEqual({
       status: 'missing_revision',
     });
+  });
+});
+
+describe('merging simultaneous PDF edits', () => {
+  const original = {
+    id: 'hl-reader', pageIndex: 2, text: 'A repeated quote', color: '#fef08a',
+    rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.04 }],
+    createdAt: 1, coordVersion: 2, comment: 'Before', updatedAt: 2,
+  };
+  const recolored = {
+    ...original, color: '#bbf7d0',
+    rects: [{ width: 0.3, height: 0.04, y: 0.2, x: 0.1 }],
+  };
+  const edited = { ...original, comment: 'After', updatedAt: 5 };
+
+  it.each([true, false])('keeps independent color and note changes in either order (local note %s)', localNote => {
+    const remote = localNote ? recolored : edited;
+    const local = localNote ? edited : recolored;
+    const removed = { ...original, id: 'removed' };
+    const added = { ...original, id: 'added' };
+    const result = mergePdfHighlightChanges([original, removed], [local, removed], [added, remote]);
+    expect(result).toEqual({
+      highlights: [added, { ...edited, color: recolored.color }],
+      conflicts: new Set(),
+    });
+  });
+
+  it('preserves an explicit clear and does not treat matching comments as a conflict over their timestamps', () => {
+    const cleared = { ...edited, comment: undefined };
+    const result = mergePdfHighlightChanges([original], [cleared], [recolored]);
+    expect(result?.highlights).toEqual([{ ...cleared, color: recolored.color }]);
+    expect(result?.conflicts.size).toBe(0);
+
+    const later = { ...edited, updatedAt: 10 };
+    expect(mergePdfHighlightChanges([original], [edited], [later]))
+      .toEqual({ highlights: [later], conflicts: new Set() });
+  });
+
+  it('retains remote deletes, competing notes, and changed anchors, while saving other edits', () => {
+    for (const remote of [
+      [], [{ ...original, comment: 'Other writer', updatedAt: 3 }],
+      [{ ...recolored, pageIndex: 3 }], [{ ...recolored, text: 'Another quote' }],
+      [{ ...recolored, rects: [{ ...original.rects[0]!, y: 0.3 }] }],
+      [{ ...recolored, coordVersion: 1 }], [{ ...recolored, createdAt: 42 }],
+    ]) {
+      const added = { ...original, id: 'new' };
+      expect(mergePdfHighlightChanges([original], [edited, added], remote))
+        .toEqual({ highlights: [...remote, added], conflicts: new Set([original.id]) });
+    }
+    expect(mergePdfHighlightChanges([original], [], [edited]))
+      .toEqual({ highlights: [edited], conflicts: new Set([original.id]) });
+    expect(mergePdfHighlightChanges([original], [recolored], [{ ...original, color: '#fecaca' }])?.conflicts)
+      .toEqual(new Set([original.id]));
+  });
+
+  it('never guesses which duplicate annotation to edit or remove', () => {
+    expect(mergePdfHighlightChanges([original], [edited], [original, recolored])).toBeNull();
+    expect(mergePdfHighlightChanges([original, recolored], [edited], [original])).toBeNull();
+    expect(mergePdfHighlightChanges([original], [edited, recolored], [original])).toBeNull();
   });
 });

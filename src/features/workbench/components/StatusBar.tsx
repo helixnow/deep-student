@@ -347,24 +347,21 @@ const StatusBarComponent: React.FC = () => {
   }, []);
 
   const cycleMenu = useCallback((delta: 1 | -1) => {
-    setActiveMenuId((cur) => {
-      if (cur === null) return null;
-      const bar = barRef.current;
-      const visibleOrder = bar
-        ? MENU_CYCLE_ORDER.filter((id) => {
-            const trigger = bar.querySelector<HTMLElement>(
-              `[data-testid="${MENU_TRIGGER_TEST_IDS[id]}"]`,
-            );
-            if (!trigger) return false;
-            return getComputedStyle(trigger).display !== 'none';
-          })
-        : [];
-      const order = visibleOrder.length > 0 ? visibleOrder : MENU_CYCLE_ORDER;
-      const idx = order.indexOf(cur);
-      const base = idx === -1 ? 0 : idx;
-      return order[(base + delta + order.length) % order.length];
+    const bar = barRef.current;
+    if (!activeMenuId || !bar) return;
+    const triggerFor = (id: StatusBarMenuId) =>
+      bar.querySelector<HTMLButtonElement>(`[data-testid="${MENU_TRIGGER_TEST_IDS[id]}"]`);
+    const order = MENU_CYCLE_ORDER.filter((id) => {
+      const trigger = triggerFor(id);
+      return trigger && getComputedStyle(trigger).display !== 'none';
     });
-  }, []);
+    if (order.length === 0) return;
+    const index = Math.max(0, order.indexOf(activeMenuId));
+    const next = order[(index + delta + order.length) % order.length];
+    // The next flyout captures its return target when it opens.
+    triggerFor(next)?.focus({ preventScroll: true });
+    setActiveMenuId(next);
+  }, [activeMenuId]);
 
   const renderedCenterPhase: 'closed' | 'open' | 'closing' = centerOpen ? 'open' : centerPhase;
 
@@ -681,18 +678,9 @@ const StatusBarComponent: React.FC = () => {
   useEventRegistry(activeMenuKeyboardEvents, [activeMenuKeyboardEvents]);
 
   useEffect(() => {
-    if (!centerOpen) return undefined;
     const panel = panelRef.current;
-    if (!panel) return undefined;
-
-    const focusInitial = () => {
-      const focusable = getFocusable(panel);
-      (focusable[0] ?? panel).focus({ preventScroll: true });
-    };
-    const raf = window.requestAnimationFrame(focusInitial);
-    return () => {
-      window.cancelAnimationFrame(raf);
-    };
+    if (!centerOpen || !panel) return;
+    (getFocusable(panel)[0] ?? panel).focus();
   }, [centerOpen]);
 
   // 控制中心 Tab 焦点陷阱（useEventRegistry）
@@ -716,11 +704,11 @@ const StatusBarComponent: React.FC = () => {
       if (e.shiftKey) {
         if (!inside || active === first) {
           e.preventDefault();
-          last.focus({ preventScroll: true });
+          last.focus();
         }
       } else if (!inside || active === last) {
         e.preventDefault();
-        first.focus({ preventScroll: true });
+        first.focus();
       }
     };
     return [
@@ -774,6 +762,7 @@ const StatusBarComponent: React.FC = () => {
   const handleFlyoutKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
     const panel = panelRef.current;
     if (!panel) return;
+    if (e.target instanceof HTMLInputElement) return;
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') {
       return;
     }
@@ -783,11 +772,11 @@ const StatusBarComponent: React.FC = () => {
     const active = document.activeElement as HTMLElement | null;
     const idx = active ? items.indexOf(active) : -1;
     if (e.key === 'Home') {
-      items[0]?.focus({ preventScroll: true });
+      items[0]?.focus();
       return;
     }
     if (e.key === 'End') {
-      items[items.length - 1]?.focus({ preventScroll: true });
+      items[items.length - 1]?.focus();
       return;
     }
     const nextIdx =
@@ -796,7 +785,7 @@ const StatusBarComponent: React.FC = () => {
         : idx <= 0
           ? items.length - 1
           : idx - 1;
-    items[nextIdx]?.focus({ preventScroll: true });
+    items[nextIdx]?.focus();
   }, []);
 
   const handleDragMouseDown = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
@@ -889,6 +878,11 @@ const StatusBarComponent: React.FC = () => {
       aria-label={t('menubar.label')}
       onPointerEnter={handleBarPointerEnter}
       onPointerLeave={handleBarPointerLeave}
+      onKeyDownCapture={(e) => {
+        if (e.repeat && (e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLButtonElement) {
+          e.preventDefault();
+        }
+      }}
       onFocusCapture={handleBarFocusCapture}
       onBlurCapture={handleBarBlurCapture}
     >
@@ -973,7 +967,9 @@ const StatusBarComponent: React.FC = () => {
             data-phase={renderedCenterPhase}
             data-testid="wb-menubar-flyout"
             role="dialog"
-            aria-modal="true"
+            aria-modal={centerOpen || undefined}
+            aria-hidden={!centerOpen || undefined}
+            {...(!centerOpen ? { inert: '' } : {})}
             aria-labelledby={titleId}
             tabIndex={-1}
             onKeyDown={handleFlyoutKeyDown}

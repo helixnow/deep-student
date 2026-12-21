@@ -212,22 +212,15 @@ const ContextRefItem: React.FC<ContextRefItemProps> = ({
   // 使用 ResourceIcons 获取统一的方形图标
   const IconComponent = getResourceIconComponent(ref_.typeId);
 
-  const displayText = useMemo(
-    () => sanitizeAttachmentDisplayLabel(ref_.displayName, typeLabel),
-    [ref_.displayName, typeLabel],
-  );
+  // A partial folder import appends e.g. " (50/203)". Keep that count out
+  // of path sanitization so the slash doesn't discard the directory name.
+  const name = ref_.displayName?.trim();
+  const count = ref_.typeId === 'folder' ? name?.match(/ \((\d+\/\d+)\)$/) : null;
+  const cleanName = sanitizeAttachmentDisplayLabel(count ? name?.slice(0, count.index) : name, '');
+  const displayText = cleanName || typeLabel;
 
-  const tooltipText = useMemo(() => {
-    const cleanName = sanitizeAttachmentDisplayLabel(ref_.displayName, '');
-    if (cleanName) {
-      return `${typeLabel}: ${cleanName}`;
-    }
-    const cleanPath = sanitizeAttachmentDisplayLabel(path, '');
-    if (cleanPath) {
-      return `${typeLabel}: ${cleanPath}`;
-    }
-    return typeLabel;
-  }, [typeLabel, path, ref_.displayName]);
+  const tooltipName = cleanName || (ref_.typeId === 'folder' ? '' : sanitizeAttachmentDisplayLabel(path, ''));
+  const tooltipText = `${typeLabel}${tooltipName ? `: ${tooltipName}` : ''}${count?.[0] ?? ''}`;
 
   if (ref_.typeId === 'selection') {
     return <SelectionRefButton label={displayText} title={tooltipText} onClick={onClick} />;
@@ -249,11 +242,12 @@ const ContextRefItem: React.FC<ContextRefItemProps> = ({
       onClick={onClick}
     >
       <div className="shrink-0 drop-shadow-sm mt-1">
-        <IconComponent size={32} />
+        <IconComponent size={count ? 24 : 32} />
       </div>
       <span className="text-2xs text-foreground/80 font-medium truncate w-full text-center px-1 mt-0.5">
         {displayText}
       </span>
+      {count && <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">{count[1]}</span>}
     </button>
   );
 };

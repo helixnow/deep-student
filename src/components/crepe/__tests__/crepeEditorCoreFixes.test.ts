@@ -4,6 +4,7 @@ import React from 'react';
 import { Crepe, CrepeFeature } from '@milkdown/crepe';
 import { editorViewCtx, serializerCtx } from '@milkdown/kit/core';
 import { undo, undoDepth } from '@milkdown/prose/history';
+import { NodeSelection, TextSelection } from '@milkdown/prose/state';
 import { act, cleanup, fireEvent, render, renderHook } from '@testing-library/react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setupMilkdownTimers } from './milkdownTimers';
@@ -72,13 +73,14 @@ async function createHeadlessCrepe(
   });
   await crepe.create();
   const view = crepe.editor.ctx.get(editorViewCtx);
+  const noteIdRef = { current: 'core-note' };
   const deps: CrepeApiBuilderDeps = {
     crepeRef: { current: crepe },
     viewRef: { current: view },
     containerRef: { current: root },
     wrapperRef: { current: root },
     uploadsRef: { current: null },
-    noteIdRef: { current: 'core-note' },
+    noteIdRef,
     readonlyRef: { current: false },
     imePlaceholderLiveRef: { current: false },
     identityOriginalRef: { current: markdown },
@@ -100,6 +102,7 @@ async function createHeadlessCrepe(
     view,
     root,
     api,
+    noteIdRef,
     destroy: async () => {
       await crepe.destroy();
       root.remove();
@@ -706,5 +709,109 @@ describe('Crepe Editor Core Fixes', () => {
 
   it('exports canonicalDocumentPlugin as a valid Milkdown plugin', () => {
     expect(typeof canonicalDocumentPlugin).toBe('function');
+  });
+});
+
+describe('Crepe selection and navigation with real node views', () => {
+  const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  const listAndHeading = '- [ ] first\n- second\n\n<!-- ds:block-id=target -->\n## End\n\nlast\n';
+
+  it('leaves selection with the caller on the first frame of simultaneous mounts and keeps task toggles undoable', async () => {
+    const [a, b] = await Promise.all([createHeadlessCrepe(listAndHeading), createHeadlessCrepe(listAndHeading)]);
+    try {
+      const selection = TextSelection.create(a.view.state.doc, 6, 3);
+      a.view.dispatch(a.view.state.tr.setSelection(selection));
+      expect(b.api.focusBlock?.('target')).toBe(true);
+      await frame();
+      expect(a.view.state.selection.eq(selection)).toBe(true);
+      expect(b.view.state.selection.$head.parent.textContent).toBe('End');
+      expect(undoDepth(b.view.state)).toBe(0);
+      const checkbox = a.root.querySelector('.milkdown-list-item-block .label-wrapper')!;
+      fireEvent.pointerDown(checkbox);
+      expect(a.view.state.doc.firstChild?.firstChild?.attrs.checked).toBe(true);
+      expect(undo(a.view.state, a.view.dispatch)).toBe(true);
+      expect(a.view.state.doc.firstChild?.firstChild?.attrs.checked).toBe(false);
+      expect(b.view.state.selection.$head.parent.textContent).toBe('End');
+    } finally {
+      await a.destroy();
+      await b.destroy();
+    }
+  });
+
+  it('keeps typed characters in order across the first frame', async () => {
+    const env = await createHeadlessCrepe(listAndHeading);
+    try {
+      env.view.dispatch(env.view.state.tr.insertText('甲'));
+      await frame();
+      env.view.dispatch(env.view.state.tr.insertText('乙'));
+      expect(env.view.state.doc.firstChild?.firstChild?.textContent).toBe('甲乙first');
+    } finally { await env.destroy(); }
+  });
+
+  it('scrolls the actual repeated or normalized heading, including newly appended lists', async () => {
+    const { root, api, view, destroy } = await createHeadlessCrepe('Prefix\n');
+    try {
+      expect(api.setMarkdown('Prefix\n\n' + listAndHeading + '\n## End\n\n## ＡＢ：第一章\n')).toBe(true);
+      const headings = Array.from(root.querySelectorAll('h2'));
+      for (const el of headings) el.scrollIntoView = vi.fn();
+      api.scrollToHeading('End', 2, undefined, undefined, 1);
+      await frame();
+      expect(view.nodeDOM(view.state.selection.from - 1)).toBe(headings[1]);
+      expect(headings[1].scrollIntoView).toHaveBeenCalledOnce();
+      expect(headings[0].scrollIntoView).not.toHaveBeenCalled();
+      api.scrollToHeading('ab:第一章', 0, undefined, text => text.normalize('NFKC').toLowerCase() === 'ab:第一章');
+      await frame();
+      expect(headings[2].scrollIntoView).toHaveBeenCalledOnce();
+      expect(headings[2]).toHaveClass('crepe-heading-locate-flash');
+    } finally { await destroy(); }
+  });
+
+  it.each(['note', 'selection'])('abandons a pending scroll when the %s changes', async (reason) => {
+    const { root, api, view, noteIdRef, destroy } = await createHeadlessCrepe('start\n\n## End\n');
+    try {
+      const heading = root.querySelector('h2')!;
+      heading.scrollIntoView = vi.fn();
+      api.scrollToHeading('End', 2);
+      if (reason === 'note') noteIdRef.current = 'different';
+      else view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1)));
+      await frame();
+      expect(heading.scrollIntoView).not.toHaveBeenCalled();
+    } finally { await destroy(); }
+  });
+
+  it.each(['note', 'toggle'])('reveals a heading in a closed %s without persisting a fold change', async type => {
+    const { root, api, view, destroy } = await createHeadlessCrepe('start\n\n> [!' + type + ']- Fold\n> ## End\n>\n> body\n\nlast');
+    try {
+      const markdown = api.getMarkdown();
+      root.querySelector('h2')!.scrollIntoView = vi.fn();
+      api.scrollToHeading('End', 0);
+      await frame();
+      expect(view.state.selection.$head.parent.textContent).toBe('End');
+      const arrow = root.querySelector<HTMLButtonElement>('.crepe-callout__fold, .milkdown-toggle__arrow')!;
+      expect(arrow).toHaveAttribute('aria-expanded', 'true');
+      arrow.click();
+      expect(arrow).toHaveAttribute('aria-expanded', 'false');
+      expect(api.getMarkdown()).toBe(markdown);
+      expect(undoDepth(view.state)).toBe(0);
+    } finally { await destroy(); }
+  });
+
+  it('restores backward selections and leaf blocks without stealing keyboard focus', async () => {
+    const { api, view, destroy } = await createHeadlessCrepe('first\n\n<!-- ds:block-id=divider -->\n---\n\nlast\n');
+    const input = document.body.appendChild(document.createElement('input'));
+    try {
+      const backward = TextSelection.create(view.state.doc, 6, 1);
+      view.dispatch(view.state.tr.setSelection(backward));
+      const text = api.captureSelection!();
+      expect(api.focusBlock?.('divider')).toBe(true);
+      expect(view.state.selection).toBeInstanceOf(NodeSelection);
+      const block = api.captureSelection!();
+      input.focus();
+      api.restoreSelection!(text);
+      expect(view.state.selection.eq(backward)).toBe(true);
+      api.restoreSelection!(block);
+      expect(view.state.selection).toBeInstanceOf(NodeSelection);
+      expect(input).toHaveFocus();
+    } finally { input.remove(); await destroy(); }
   });
 });

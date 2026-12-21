@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createVoiceInputController } from '../controller';
 import {
   createProseMirrorVoiceInputTarget,
+  createTextareaVoiceInputTarget,
   findEditableHost,
   insertTranscriptIntoEditable,
   resolveProseMirrorView,
@@ -84,6 +85,87 @@ describe('voice input ProseMirror and contenteditable target integration', () =>
       cleanups.pop()?.();
     }
   });
+
+  function startDictation(onTranscribe: () => void) {
+    const show = vi.fn();
+    const controller = createVoiceInputController({
+      config: readyConfig,
+      getActiveTarget: () => voiceInputTargetRegistry.getActiveTarget(),
+      notifications: { show },
+      getProvider: () => ({
+        id: 'mock-asr',
+        transcribeOnce: async () => {
+          onTranscribe();
+          return { text: '原话', providerId: 'mock-asr', model: 'asr-v1' };
+        },
+      }),
+      createRecorderSession: async () => ({
+        cancel: vi.fn(),
+        stop: async () => ({ blob: new Blob(['pcm']), mimeType: 'audio/wav', durationMs: 900 }),
+      }),
+    });
+    return { controller, show };
+  }
+
+  it.each(['note', 'edit', 'composition'])(
+    'keeps the transcript for copying when the same ProseMirror DOM changes during dictation (%s)',
+    async change => {
+      const editor = mountProseMirror('草稿');
+      cleanups.push(editor.cleanup);
+      // jsdom has no Range geometry for ProseMirror's composition scroll.
+      editor.view.setProps({ handleScrollToSelection: () => true });
+      editor.host.dataset.noteId = 'n1';
+      editor.pmDom.focus();
+      const { controller, show } = startDictation(() => {
+        if (change === 'note') editor.host.dataset.noteId = 'n2';
+        if (change === 'edit') editor.view.dispatch(editor.view.state.tr.insertText('已改', 1));
+        if (change === 'composition') {
+          editor.pmDom.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        }
+      });
+      await controller.startHoldRecording();
+      await controller.stopHoldRecording();
+      expect(editor.view.state.doc.textContent).toBe(change === 'edit' ? '已改草稿' : '草稿');
+      expect(show).toHaveBeenCalledWith('info', 'target-changed', { transcript: '原话' });
+    }
+  );
+
+  it.each(['edit', 'readOnly', 'composition', 'hidden', 'caret'])(
+    'rechecks a registered chat draft captured before microphone access (%s)',
+    async change => {
+      const textarea = document.createElement('textarea');
+      document.body.appendChild(textarea);
+      textarea.value = '初稿';
+      const setValue = vi.fn((value: string) => { textarea.value = value; });
+      const target = createTextareaVoiceInputTarget({
+        id: 'chat-v2-input:a', getTextarea: () => textarea, getValue: () => textarea.value, setValue,
+      });
+      voiceInputTargetRegistry.registerTarget(target);
+      cleanups.push(() => {
+        voiceInputTargetRegistry.unregisterTarget(target.id);
+        textarea.remove();
+      });
+      textarea.focus();
+      const { controller, show } = startDictation(() => {});
+      const starting = controller.startHoldRecording();
+      if (change === 'edit') textarea.value = '新稿';
+      if (change === 'readOnly') textarea.readOnly = true;
+      if (change === 'hidden') textarea.hidden = true;
+      if (change === 'composition') {
+        textarea.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      }
+      textarea.setSelectionRange(1, 2);
+      await starting;
+      await controller.stopHoldRecording();
+      if (change === 'caret') {
+        expect(setValue).toHaveBeenCalledWith('初原话');
+        expect(show).not.toHaveBeenCalled();
+      } else {
+        expect(setValue).not.toHaveBeenCalled();
+        expect(show).toHaveBeenCalledWith('info', 'target-changed', { transcript: '原话' });
+      }
+    }
+  );
 
   it('inserts dictated text at the ProseMirror caret via DOM discovery even without explicit view registration', async () => {
     const editor = mountProseMirror('课前预习：');

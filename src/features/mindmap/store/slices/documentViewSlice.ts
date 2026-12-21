@@ -7,7 +7,7 @@ import { findNodeById } from '../../utils/node/find';
 import { flattenOutlineTree, resolveSearchPathIds } from '../../utils/searchFilter';
 import { mergeMindMapViewport } from '../../utils/viewport';
 import type { MindMapViewportView, MindMapStoreState } from '../mindmapStoreTypes';
-import { getCachedNodeIndex } from '../mindmapStoreHelpers';
+import { collectOrderedBranchIds, getCachedNodeIndex, selectionIdsEqual } from '../mindmapStoreHelpers';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 
 export const createDocumentViewSlice: MindMapSliceCreator<
@@ -18,6 +18,9 @@ export const createDocumentViewSlice: MindMapSliceCreator<
   | 'setEditingNodeId'
   | 'setEditingNoteNodeId'
   | 'setSelection'
+  | 'setTouchMultiSelectMode'
+  | 'setTouchMoveTargetPending'
+  | 'moveTouchSelectionTo'
   | 'setSelectionAnchorId'
   | 'selectAllVisible'
 > = (set, get, rt) => {
@@ -35,6 +38,7 @@ export const createDocumentViewSlice: MindMapSliceCreator<
   return {
     // 设置文档
     setDocument: (doc: MindMapDocument) => {
+      rt.commitInlineEditor(true);
       const current = get();
       rt.editedRootText = undefined;
       pushHistory(current.document, captureUiSnapshot(current));
@@ -47,12 +51,9 @@ export const createDocumentViewSlice: MindMapSliceCreator<
         if (state.selectionAnchorId && !nextNodeById.has(state.selectionAnchorId)) {
           state.selectionAnchorId = null;
         }
-        if (state.editingNodeId && !nextNodeById.has(state.editingNodeId)) {
-          state.editingNodeId = null;
-        }
-        if (state.editingNoteNodeId && !nextNodeById.has(state.editingNoteNodeId)) {
-          state.editingNoteNodeId = null;
-        }
+        // 导入文档可能复用 root 等常见 ID，原输入框不能跨文档继续写入。
+        state.editingNodeId = null;
+        state.editingNoteNodeId = null;
         if (state.viewRootId && (!nextNodeById.has(state.viewRootId) || state.viewRootId === doc.root.id)) {
           state.viewRootId = null;
         }
@@ -80,9 +81,13 @@ export const createDocumentViewSlice: MindMapSliceCreator<
     setCurrentView: (view: MindMapViewType) => {
       const prev = get().currentView;
       if (prev === view) return;
+      rt.commitInlineEditor();
       set((state) => {
         state.currentView = view;
+        state.editingNodeId = null;
+        state.editingNoteNodeId = null;
       });
+      resumeDeferredSave();
     },
 
     // 设置焦点节点
@@ -150,18 +155,62 @@ export const createDocumentViewSlice: MindMapSliceCreator<
 
     // 设置选中节点（同集跳过，避免 RF onSelectionChange ↔ controlled selected 空转）
     setSelection: (nodeIds: string[]) => {
-      const current = get().selection;
-      if (
-        current.length === nodeIds.length &&
-        (current.length <= 1
-          ? current[0] === nodeIds[0]
-          : current.every((id) => nodeIds.includes(id)))
-      ) {
-        return;
-      }
+      if (selectionIdsEqual(get().selection, nodeIds)) return;
       set((state) => {
         state.selection = nodeIds;
       });
+    },
+
+    setTouchMultiSelectMode: (enabled) => {
+      set((state) => {
+        state.touchMultiSelectMode = enabled;
+        state.touchMoveTargetPending = false;
+        state.touchMoveTargetInvalid = false;
+        state.focusedNodeId = null;
+        const rootId = state.viewRootId ?? state.document.root.id;
+        state.selection = enabled ? state.selection.filter(id => id !== rootId && id !== state.document.root.id) : [];
+        state.selectionAnchorId = state.selection[0] ?? null;
+      });
+    },
+
+    setTouchMoveTargetPending: (enabled) => {
+      set((state) => {
+        state.touchMoveTargetPending = enabled && state.touchMultiSelectMode && state.selection.length > 0;
+        state.touchMoveTargetInvalid = false;
+      });
+    },
+
+    moveTouchSelectionTo: (targetId) => {
+      const s = get();
+      if (!s.touchMoveTargetPending || !s.touchMultiSelectMode || s.currentView !== 'mindmap' ||
+          !s.selection.length || s.reciteMode || s.editingNodeId || s.editingNoteNodeId) return false;
+      const root = s.document.root;
+      const index = getCachedNodeIndex(root);
+      const scope = s.viewRootId ?? root.id;
+      const inScope = (id: string) => {
+        let node = index.nodeById.get(id);
+        while (node && node.id !== scope) node = index.parentById.get(node.id) ?? undefined;
+        return !!node;
+      };
+      const target = index.nodeById.get(targetId);
+      if (!target || !inScope(targetId) || s.selection.some(id => id === scope || !inScope(id))) {
+        set({ touchMoveTargetInvalid: true });
+        return false;
+      }
+      const ids = collectOrderedBranchIds(root, s.selection);
+      // 落在原父级末尾且顺序不变时，不产生空的撤销步骤。
+      const start = target.children.length - ids.length;
+      const unchanged = !target.collapsed && ids.every((id, i) => target.children[start + i]?.id === id);
+      if (!unchanged && !s.moveNodes(ids, targetId, target.children.length)) {
+        set({ touchMoveTargetInvalid: true });
+        return false;
+      }
+      const first = ids[0];
+      set({
+        touchMultiSelectMode: false, touchMoveTargetPending: false, touchMoveTargetInvalid: false,
+        focusedNodeId: first, selection: [first], selectionAnchorId: first,
+      });
+      return true;
     },
 
     setSelectionAnchorId: (nodeId: string | null) => {

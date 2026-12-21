@@ -131,6 +131,174 @@ describe('dstu_list and dstu_list_deleted', { timeout: 30_000 }, () => {
     [`fi_${itemId}`, folderId, itemType, itemId],
   );
 
+  const listIds = async (options: Record<string, unknown>) =>
+    (await invoke<DstuNode[]>('dstu_list', { path: '/', options })).map(node => node.id);
+
+  it('paginates visible notes across a full hidden page, nested system paths and the last due note', async () => {
+    const system = await create('__system__');
+    const nested = await create('archive', system.id);
+    const normal = await create('记忆');
+    conn.transaction(() => {
+      for (let i = 0; i < 500; i++) {
+        seedNote(`note_hidden_${i}`, '\u0085__内部__\u3000', { updatedAt: '2026-03-01T00:00:00Z' });
+        seedNote(`note_${String(i).padStart(3, '0')}`, '普通', { updatedAt: '2026-02-01T00:00:00Z' });
+      }
+      seedNote('note_archived', 'snapshot', { favorite: true });
+      seedMembership(nested.id, 'note', 'note_archived');
+      seedNote('note_heading', '# __learner_profile__.md', { favorite: true });
+      seedNote('note_due', '末页', { favorite: true });
+      seedMembership(normal.id, 'note', 'note_due');
+      conn.run(`UPDATE notes SET props = '{"study_review_date":"2026-01-01"}' WHERE id = 'note_due'`);
+    });
+    const options = { typeFilter: 'note', limit: 500 };
+    const first = await listIds(options);
+    expect(first).toHaveLength(500);
+    expect(new Set(first).size).toBe(500);
+    const last = await invoke<DstuNode[]>('dstu_list', { path: '/', options: { ...options, offset: 500 } });
+    expect(last).toMatchObject([{
+      id: 'note_due', path: '记忆/note_due', metadata: { props: { study_review_date: '2026-01-01' } },
+    }]);
+    expect(await listIds({ ...options, offset: 501 })).toEqual([]);
+    expect(await listIds({ isFavorite: true })).toEqual(['note_due']);
+  });
+
+  it('applies note search, tags and stable ordering to the visible set before taking each window', async () => {
+    const tags = [' MATH ', '代数'];
+    seedNote('note_hidden', '__代数__', { tags, updatedAt: '2026-01-03T00:00:00Z' });
+    seedNote('note_other', '代数', { tags: ['代数'] });
+    for (const id of ['note_z', 'note_b', 'note_a']) seedNote(id, '代数', { tags });
+    const options = { typeFilter: 'note', tags: ['math', '代数'], search: '代数', limit: 1 };
+    expect(await listIds(options)).toEqual(['note_a']);
+    expect(await listIds({ ...options, offset: 1 })).toEqual(['note_b']);
+    expect(await listIds({ ...options, offset: 2 })).toEqual(['note_z']);
+    expect(await listIds({ ...options, offset: 3 })).toEqual([]);
+    expect(await listIds({ ...options, limit: 0 })).toEqual([]);
+    expect(await listIds({ ...options, isFavorite: true })).toEqual([]);
+  });
+
+  it('preserves ordinary names and orders the whole smart folder by the requested field', async () => {
+    seedNote('note_b', '__init__.py', { updatedAt: '2026-03-01T00:00:00Z' });
+    seedNote('note_a', '____', { updatedAt: '2026-02-01T00:00:00Z' });
+    seedNote('note_c', 'A', { updatedAt: '2026-01-01T00:00:00Z' });
+    conn.run("UPDATE notes SET created_at = '2026-04-01T00:00:00Z' WHERE id = 'note_c'");
+    const options = { typeFilter: { note: null }, limit: 1 };
+    expect(await listIds({ ...options, sortBy: 'name', sortOrder: 'asc' })).toEqual(['note_c']);
+    expect(await listIds({ ...options, sortBy: 'createdAt', sortOrder: 'desc' })).toEqual(['note_c']);
+    expect(await listIds({ ...options, sortBy: 'updatedAt', sortOrder: 'asc' })).toEqual(['note_c']);
+    expect(await listIds({ ...options, sortBy: 'name', sortOrder: 'asc', offset: 1 })).toEqual(['note_a']);
+  });
+
+  it('keeps root sections and unpaged callers intact past the former per-type cap', async () => {
+    const parent = await create('资料');
+    await create('__system__');
+    seedNote('note_root_member', '根成员');
+    seedMembership(null, 'note', 'note_root_member');
+    conn.transaction(() => {
+      for (let i = 0; i < 1000; i++) {
+        seedNote(`note_child_${i}`, '已分配', { updatedAt: '2026-02-01T00:00:00Z' });
+        seedMembership(parent.id, 'note', `note_child_${i}`);
+      }
+    });
+    seedNote('note_old', '未分配');
+    seedMindmap('mm_old', '旧导图');
+    const root = [parent.id, 'note_root_member', 'note_old', 'mm_old'];
+    expect(await listIds({})).toEqual(root);
+    expect(await listIds({ folderId: 'root', limit: 2, offset: 1 })).toEqual(root.slice(1, 3));
+    expect(await listIds({ folderId: '', limit: 2, offset: 3 })).toEqual(root.slice(3));
+    expect(await listIds({ folderId: 'null', offset: 4 })).toEqual([]);
+  });
+
+  it('paginates mixed file imports, images, exams, essays, translations and mindmaps after visibility', async () => {
+    const recent = { updatedAt: '2026-02-01T00:00:00Z' };
+    seedFile('file_hidden', '__hidden__', recent);
+    seedFile('file_old', 'file.docx', { type: 'file' });
+    seedFile('file_import', 'doc.txt', { updatedAt: '2026-01-03T00:00:00Z' });
+    seedFile('img_hidden', '__hidden__', { type: 'image', ...recent });
+    seedFile('img_old', 'icon.png', { type: 'image' });
+    seedExam('exam_hidden', '__hidden__', recent);
+    seedExam('exam_old', null);
+    seedSession('essay_session_hidden', '__hidden__', recent);
+    seedSession('essay_session_old', '普通');
+    seedTranslation('tr_hidden', { createdAt: recent.updatedAt });
+    conn.run("UPDATE translations SET title = '__hidden__' WHERE id = 'tr_hidden'");
+    seedTranslation('tr_old');
+    seedMindmap('mm_b', 'B');
+    seedMindmap('mm_a', 'A');
+    seedMindmap('mm_hidden', '__hidden__');
+    for (const [typeFilter, first] of [
+      ['file', 'file_import'], ['textbook', 'file_import'], ['image', 'img_old'], ['exam', 'exam_old'],
+      ['essay', 'essay_session_old'], ['translation', 'tr_old'], ['mindmap', 'mm_a'],
+    ]) {
+      expect(await listIds({ typeFilter, limit: 1 })).toEqual([first]);
+    }
+    expect(await listIds({ typeFilter: 'file', limit: 1, offset: 1 })).toEqual(['file_old']);
+    expect(await listIds({ typeFilter: 'mindmap', limit: 1, offset: 1 })).toEqual(['mm_b']);
+    expect(await listIds({ typeFilter: 'mindmap', limit: 1, offset: 2 })).toEqual([]);
+  });
+
+  it('keeps deleted files with stale folder memberships out of folder and favorite pages', async () => {
+    const parent = await create('资料');
+    seedFile('file_trashed', 'A.pdf', { status: 'deleted', favorite: true });
+    seedFile('file_deleted', 'B.txt', { deletedAt: '2026-02-01T00:00:00Z', favorite: true });
+    seedFile('file_visible', 'C.txt', { favorite: true });
+    for (const id of ['file_trashed', 'file_deleted', 'file_visible']) seedMembership(parent.id, 'file', id);
+    for (const options of [{ folderId: parent.id }, { isFavorite: true }, { typeFilter: 'file' }]) {
+      expect(await listIds({ ...options, limit: 1, sortBy: 'name', sortOrder: 'asc' })).toEqual(['file_visible']);
+      expect(await listIds({ ...options, limit: 1, offset: 1 })).toEqual([]);
+    }
+  });
+
+  it('combines favorite, note type and tag filters before pagination, preserving paths', async () => {
+    const parent = await create('资料');
+    seedNote('note_other', 'A', { favorite: true });
+    seedNote('note_visible', 'B', { tags: ['Math'], favorite: true });
+    seedMembership(parent.id, 'note', 'note_visible');
+    seedNote('note_plain', 'C', { tags: ['Math'] });
+    const options = { typeFilter: 'note', isFavorite: true, tags: ['math'], limit: 1 };
+    expect(await invoke<DstuNode[]>('dstu_list', { path: '/', options }))
+      .toMatchObject([{ id: 'note_visible', path: '资料/note_visible' }]);
+    expect(await listIds({ ...options, offset: 1 })).toEqual([]);
+  });
+
+  it('orders legacy seconds and zoned timestamps chronologically and falls back to translation creation', async () => {
+    seedNote('note_early', '早', { updatedAt: '2026-01-01T07:30:00+08:00' });
+    seedNote('note_middle', '中', { updatedAt: String(Date.parse('2026-01-01T00:00:00Z') / 1000) });
+    seedNote('note_late', '晚', { updatedAt: '2026-01-01T00:30:00Z' });
+    const options = { typeFilter: 'note', sortBy: 'updatedAt', sortOrder: 'desc' };
+    expect(await listIds(options)).toEqual(['note_late', 'note_middle', 'note_early']);
+    seedTranslation('tr_old');
+    seedTranslation('tr_new', { createdAt: '2026-02-01T00:00:00Z' });
+    conn.run("UPDATE translations SET updated_at = NULL WHERE id = 'tr_new'");
+    expect(await listIds({ ...options, typeFilter: 'translation', limit: 1 })).toEqual(['tr_new']);
+  });
+
+  it('counts a file only once when a legacy image alias is also mounted in its own folder', async () => {
+    const parent = await create('图片');
+    seedFile('file_photo', 'photo.png', { type: 'image' });
+    seedMembership(parent.id, 'file', 'file_photo');
+    await invoke('vfs_space_mount_add', {
+      input: { spaceId: 'space_photo', targetFolderId: parent.id, itemType: 'image', itemId: 'file_photo' },
+    });
+    const options = { folderId: parent.id, limit: 1 };
+    const nodes = await invoke<DstuNode[]>('dstu_list', { path: '/', options });
+    expect(nodes).toMatchObject([{ id: 'file_photo', type: 'image' }]);
+    expect(nodes[0]!.metadata).not.toHaveProperty('isMounted');
+    expect(await listIds({ ...options, offset: 1 })).toEqual([]);
+  });
+
+  it('uses the same visible search order on repeated FTS pages and literal LIKE fallback', async () => {
+    seedNote('note_hidden', '__needle__', { body: 'needle' });
+    seedNote('note_title', 'needle', { body: '50%_done' });
+    seedNote('note_body', 'body', { body: 'needle 50abdone' });
+    const options = { typeFilter: 'note', search: 'needle', limit: 1 };
+    const both = await listIds({ ...options, limit: 10 });
+    expect(both.slice().sort()).toEqual(['note_body', 'note_title']);
+    expect(await listIds(options)).toEqual(both.slice(0, 1));
+    expect(await listIds({ ...options, offset: 1 })).toEqual(both.slice(1));
+    expect(await listIds({ ...options, offset: 2 })).toEqual([]);
+    expect(await listIds({ ...options, search: '%_' })).toEqual(['note_title']);
+  });
+
   it('lists a smart folder by type, rewrites folder paths, hides memory folders and honors search/tags', async () => {
     const folder = await create('数学');
     seedNote('note_in', '导数', { tags: ['math', 'exam'], updatedAt: '2026-01-02T00:00:00.000Z' });

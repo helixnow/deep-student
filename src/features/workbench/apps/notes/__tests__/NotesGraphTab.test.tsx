@@ -1,17 +1,18 @@
+import { emitDstuFolderChange } from '@/dstu/folderEvents';
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu';
+import type { NotesLocalGraphViewProps } from '../graph/NotesLocalGraphView';
+
+type Watch = (event: { type: string; path: string; node?: DstuNode }) => void;
 
 const { getContent, watch, fetchBacklinks, fetchOutgoing, viewProps } = vi.hoisted(() => ({
   getContent: vi.fn(),
-  watch: vi.fn(() => () => {}),
+  watch: vi.fn((_pattern: string, _receive: Watch) => () => {}),
   fetchBacklinks: vi.fn(),
   fetchOutgoing: vi.fn(),
-  viewProps: { current: null as null | {
-    data: { nodes: Array<{ id: string; title: string; degree: number; exists: boolean }> };
-    onOpenNode: (node: { id: string; title: string; degree: number; exists: boolean }) => void;
-  } },
+  viewProps: { current: null as Pick<NotesLocalGraphViewProps, 'data' | 'onOpenNode'> | null },
 }));
 
 vi.mock('@/dstu', () => ({
@@ -376,5 +377,107 @@ describe('NotesGraphTab', () => {
     await waitFor(() => {
       expect(screen.queryByRole('alert')).toBeNull();
     });
+  });
+});
+
+describe('graph invalidation and disconnected fallback', () => {
+  const center = node();
+  const physics = node({ id: 'note_physics', name: '课堂', path: '/物理/note_physics' });
+  const math = node({ id: 'note_math', name: '课堂', path: '/数学/note_math', metadata: { props: { alias: '线代' } } });
+  const notes = [center, physics, math];
+  let changed: Watch;
+
+  beforeEach(() => {
+    fetchBacklinks.mockReset().mockResolvedValue([]);
+    fetchOutgoing.mockReset().mockResolvedValue([]);
+    getContent.mockReset();
+    window.localStorage.clear();
+    window.localStorage.setItem('notes-local-graph:depth', '1');
+    watch.mockImplementation((_pattern: string, receive: Watch) => {
+      changed = receive;
+      return () => {};
+    });
+  });
+
+  it('follows folder moves, trash and restoration without reopening a local graph', async () => {
+    fetchOutgoing.mockResolvedValue([outgoingRow(math.id, math.name)]);
+    render(<NotesGraphTab open notes={notes} activeResource={center} onOpenResource={vi.fn()} />);
+    expect(await screen.findByRole('button', { name: '课堂' })).toBeInTheDocument();
+    fetchOutgoing.mockResolvedValue([outgoingRow(null, '数学/课堂')]);
+    changed({ type: 'moved', path: '/其他/note_math', node: { ...math, path: '/其他/note_math' } });
+    await waitFor(() => expect(viewProps.current?.data.nodes).toContainEqual(expect.objectContaining({
+      title: '数学/课堂', exists: false,
+    })));
+    fetchOutgoing.mockResolvedValue([]);
+    changed({ type: 'deleted', path: '/其他/note_math' });
+    await waitFor(() => expect(screen.queryByTestId('graph-view')).not.toBeInTheDocument());
+    fetchOutgoing.mockResolvedValue([outgoingRow(math.id, math.name)]);
+    changed({ type: 'restored', path: math.path, node: math });
+    await waitFor(() => expect(viewProps.current?.data.nodes).toContainEqual(expect.objectContaining({
+      id: math.id, exists: true,
+    })));
+  });
+
+  it('refreshes an open graph on folder-only moves with no resource watcher event', async () => {
+    fetchOutgoing.mockResolvedValue([outgoingRow(math.id, math.name)]);
+    render(<NotesGraphTab open notes={notes} activeResource={center} onOpenResource={vi.fn()} />);
+    await screen.findByRole('button', { name: '课堂' });
+    fetchOutgoing.mockResolvedValue([]);
+    emitDstuFolderChange({ kind: 'item-moved', itemType: 'note', itemId: math.id });
+    await waitFor(() => expect(screen.queryByTestId('graph-view')).not.toBeInTheDocument());
+  });
+
+  it('keeps alias, qualified path and URI destinations and edge types in local fallback', async () => {
+    fetchBacklinks.mockRejectedValue(new Error('offline'));
+    getContent.mockImplementation(async (path: string) => ({ ok: true, value: path === center.path
+      ? '[[线代]] [[物理/课堂.md]] [教材](note://note_physics)' : '' }));
+    const onOpen = vi.fn();
+    render(<NotesGraphTab open notes={notes} activeResource={center} onOpenResource={onOpen} />);
+    await screen.findByTestId('graph-view');
+    expect(viewProps.current?.data.nodes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: math.id, exists: true }),
+      expect.objectContaining({ id: physics.id, exists: true }),
+    ]));
+    expect(viewProps.current?.data.nodes).toHaveLength(3);
+    expect(document.querySelector('[data-notes-graph-legend]')).toBeInTheDocument();
+  });
+
+  it('keeps both dirty sources when a slower incremental request is superseded', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<NotesGraphTab open notes={notes} activeResource={null} onOpenResource={vi.fn()}
+        requestedScope={{ mode: 'global', requestId: 1 }} />);
+      await waitFor(() => expect(fetchOutgoing).toHaveBeenCalledTimes(3));
+      let done!: () => void;
+      fetchOutgoing.mockClear().mockImplementationOnce(() => new Promise((resolve) => { done = () => resolve([]); }));
+      changed({ type: 'updated', path: math.path, node: { ...math, updatedAt: 11 } });
+      await vi.advanceTimersByTimeAsync(1300);
+      await waitFor(() => expect(fetchOutgoing).toHaveBeenCalledWith(math.id));
+      fetchOutgoing.mockClear();
+      changed({ type: 'updated', path: physics.path, node: { ...physics, updatedAt: 12 } });
+      await vi.advanceTimersByTimeAsync(1300);
+      done();
+      await waitFor(() => expect(fetchOutgoing).toHaveBeenCalledWith(physics.id));
+      expect(fetchOutgoing).toHaveBeenCalledWith(math.id);
+      expect(fetchOutgoing).not.toHaveBeenCalledWith(center.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refreshes other sources on an alias withdrawal even with a stable workspace array', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<NotesGraphTab open notes={notes} activeResource={null} onOpenResource={vi.fn()}
+        requestedScope={{ mode: 'global', requestId: 1 }} />);
+      await waitFor(() => expect(fetchOutgoing).toHaveBeenCalledTimes(3));
+      fetchOutgoing.mockClear();
+      changed({ type: 'updated', path: math.path, node: { ...math, metadata: { props: {} }, updatedAt: 13 } });
+      await vi.advanceTimersByTimeAsync(1300);
+      await waitFor(() => expect(fetchOutgoing).toHaveBeenCalledWith(math.id));
+      expect(fetchOutgoing).toHaveBeenCalledWith(center.id);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

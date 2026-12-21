@@ -1,13 +1,13 @@
 /**
  * WelcomeOnboardingDialog - 首次启动欢迎引导
  *
- * 触发时机：用户协议同意之后（同一会话或后续启动），且尚未配置任何 AI 服务。
+ * 触发时机：用户协议同意之后（同一会话或后续启动），且尚未完成引导。
  * 目标：把"空白首屏"变成一个有方向的起点——
  *   1. 选择界面语言（中/英）
  *   2. 30 秒了解三大核心能力
  *   3. 一键跳转到"模型服务"设置页完成 AI 接入（支持 SiliconFlow 一键配置）
  *
- * 已配置过模型的老用户会被静默跳过（写入完成标记，不再查询）。
+ * 已有配置和学习记录的老用户会被静默跳过。新工作区可以先用本地功能。
  * 完成状态存 localStorage（onboarding_completed_flows，随备份同步）。
  *
  * 样式：纯简洁风格，与 UserAgreementDialog 保持一致。
@@ -19,6 +19,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Books, ChatCircleText, Cards, CaretDown, Check, CheckCircle } from '@phosphor-icons/react';
 
 import { cn } from '@/utils/cn';
+import { normalizeSupportedLanguage, type SupportedLanguage } from '@/types/i18n';
 import { useInputViewport } from '@/hooks/useInputViewport';
 import { isMobilePlatform } from '@/utils/platform';
 import './startup-sheet.css';
@@ -37,7 +38,7 @@ import {
 } from '@/components/legal/UserAgreementDialog';
 import { OnboardingLegalDialog, type OnboardingLegalTab } from './OnboardingLegalDialog';
 import { QuickByokProvisionerCard } from './byok';
-import type { ApiConfig } from '@/types';
+import { readWelcomeModelStatus } from './welcomeModelStatus';
 
 // ============================================================================
 // 完成状态存取
@@ -72,108 +73,107 @@ function markWelcomeFlowDone(): void {
 // ============================================================================
 // 预配置模型状态共享（供不透传新 props 的宿主壳自动展示 AI Ready 引导）
 // ============================================================================
-interface PreconfiguredAiInfo {
-  modelLabel: string | null;
-}
+type WelcomeCheck =
+  | { status: 'empty' }
+  | { status: 'ready'; modelLabel: string }
+  | { status: 'retrying' }
+  | { status: 'error'; retry: () => void };
 
-let detectedPreconfiguredAi: PreconfiguredAiInfo | null = null;
+// AppShellChrome 只转交 dismiss。让检测结果与所属引导绑定，避免重挂载时读到另一轮的模型。
+let welcomeChecks = new WeakMap<() => void, WelcomeCheck>();
 
-/** 测试辅助：重置模块级预配置检测缓存 */
 export function resetWelcomeOnboardingRuntimeState(): void {
-  detectedPreconfiguredAi = null;
+  welcomeChecks = new WeakMap();
 }
 
-// ============================================================================
-// Hook: useWelcomeOnboarding
-// ============================================================================
-/**
- * @param agreementReady 用户协议已同意（needsAgreement === false）
- */
+function hasCompletedWelcome(): boolean {
+  if (readCompletedFlows().includes(WELCOME_FLOW_ID)) return true;
+  try {
+    return localStorage.getItem(LEGACY_SKIP_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/** @param agreementReady 用户协议已同意（needsAgreement === false） */
 export function useWelcomeOnboarding(agreementReady: boolean) {
-  const [open, setOpen] = useState(false);
-  const [aiReady, setAiReady] = useState(false);
-  const [preconfiguredModel, setPreconfiguredModel] = useState<string | null>(null);
-  const checkedRef = useRef(false);
-
-  useEffect(() => {
-    if (!agreementReady || checkedRef.current) return;
-    checkedRef.current = true;
-
-    // 已完成或旧版跳过标记 → 不再展示
-    if (
-      readCompletedFlows().includes(WELCOME_FLOW_ID) ||
-      localStorage.getItem(LEGACY_SKIP_KEY) === 'true'
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    (async () => {
-      // 注意：内置（isBuiltin）配置出厂自带中转 key，不能把"有 key"当作用户配置过；
-      // 只有「用户自己添加的带 key 配置」或「任一已启用的配置」才算真实接入。
-      const configs = await invoke<ApiConfig[]>('get_api_configurations').catch(
-        () => [] as ApiConfig[],
-      );
-      const activeConfig = configs.find(
-        (c) => c.enabled || (!c.isBuiltin && !!c.apiKey && c.apiKey.trim().length > 0),
-      );
-      if (activeConfig) {
-        // 区分「已有历史数据的升级/老用户」与「自带预配置模型的全新首启用户」：
-        // 只有已存在会话或笔记的老用户才静默跳过；全新空白工作区即使预配置了模型，
-        // 仍应展示简洁的「AI 已就绪」欢迎引导，避免首次启动完全失去引导入口。
-        const [sessionCount, notes] = await Promise.all([
-          invoke<number>('chat_v2_count_sessions', {}).catch(() => 0),
-          invoke<unknown[]>('vfs_list_notes', { params: { limit: 1 } }).catch(() => []),
-        ]);
-        const hasExistingWorkspaceData =
-          (typeof sessionCount === 'number' && sessionCount > 0) ||
-          (Array.isArray(notes) && notes.length > 0);
-        if (hasExistingWorkspaceData) {
-          detectedPreconfiguredAi = null;
-          markWelcomeFlowDone();
-          return;
-        }
-        const modelLabel =
-          activeConfig.name?.trim() ||
-          activeConfig.model?.trim() ||
-          activeConfig.vendorName?.trim() ||
-          null;
-        detectedPreconfiguredAi = { modelLabel };
-        if (!cancelled) {
-          setAiReady(true);
-          setPreconfiguredModel(modelLabel);
-          setOpen(true);
-        }
-        return;
-      }
-      detectedPreconfiguredAi = null;
-      if (!cancelled) {
-        setAiReady(false);
-        setPreconfiguredModel(null);
-        setOpen(true);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [agreementReady]);
+  const [check, setCheck] = useState<WelcomeCheck | null>(null);
+  const request = useRef(0);
 
   const dismiss = useCallback(() => {
-    detectedPreconfiguredAi = null;
+    request.current += 1;
+    const ready = welcomeChecks.get(dismiss)?.status === 'ready';
+    welcomeChecks.delete(dismiss);
     markWelcomeFlowDone();
     try {
       if (!localStorage.getItem(STARTER_FOCUS_KEY)) {
-        localStorage.setItem(STARTER_FOCUS_KEY, 'chat');
+        localStorage.setItem(STARTER_FOCUS_KEY, ready ? 'chat' : 'hub');
       }
       window.dispatchEvent(new CustomEvent('deepstudent:onboarding-starter-updated'));
     } catch {
       // Ignore storage/event failures.
     }
-    setOpen(false);
+    setCheck(null);
   }, []);
 
-  return { open, dismiss, aiReady, preconfiguredModel };
+  useEffect(() => {
+    if (!agreementReady || hasCompletedWelcome()) {
+      setCheck(null);
+      return;
+    }
+
+    const show = (next: WelcomeCheck) => {
+      welcomeChecks.set(dismiss, next);
+      setCheck(next);
+    };
+
+    const load = async () => {
+      const id = ++request.current;
+      try {
+        const { chatLabel, hasConfiguration } = await readWelcomeModelStatus();
+        if (id !== request.current) return;
+        if (hasConfiguration) {
+          const [sessionCount, notes] = await Promise.all([
+            invoke<number>('chat_v2_count_sessions', {}).catch(() => null),
+            invoke<unknown[]>('vfs_list_notes', { params: { limit: 1 } }).catch(() => null),
+          ]);
+          if (id !== request.current) return;
+          if ((typeof sessionCount === 'number' && sessionCount > 0) || (Array.isArray(notes) && notes.length > 0)) {
+            markWelcomeFlowDone();
+            welcomeChecks.delete(dismiss);
+            setCheck(null);
+            return;
+          }
+          if (sessionCount !== 0 || !Array.isArray(notes)) throw new Error('Unknown workspace');
+        }
+
+        show(chatLabel ? { status: 'ready', modelLabel: chatLabel } : { status: 'empty' });
+      } catch {
+        if (id !== request.current) return;
+        show({
+          status: 'error',
+          retry: () => {
+            if (id !== request.current) return;
+            show({ status: 'retrying' });
+            void load();
+          },
+        });
+      }
+    };
+
+    void load();
+    return () => {
+      request.current += 1;
+      welcomeChecks.delete(dismiss);
+    };
+  }, [agreementReady, dismiss]);
+
+  return {
+    open: agreementReady && check !== null,
+    dismiss,
+    aiReady: check?.status === 'ready',
+    preconfiguredModel: check?.status === 'ready' ? check.modelLabel : null,
+  };
 }
 
 // ============================================================================
@@ -263,17 +263,11 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
 }) => {
   const { t, i18n } = useTranslation(['common', 'settings']);
 
-  const resolvedPreconfigured =
-    preconfiguredAi !== undefined
-      ? preconfiguredAi === false
-        ? null
-        : {
-            modelLabel:
-              typeof preconfiguredAi === 'object' ? (preconfiguredAi.modelLabel ?? null) : null,
-          }
-      : detectedPreconfiguredAi;
-  const isAiReady = resolvedPreconfigured !== null;
-  const readyModelLabel = resolvedPreconfigured?.modelLabel ?? null;
+  const check = preconfiguredAi === undefined ? welcomeChecks.get(onSkip) : undefined;
+  const isAiReady = check?.status === 'ready' || Boolean(preconfiguredAi);
+  const readyModelLabel = check?.status === 'ready'
+    ? check.modelLabel
+    : typeof preconfiguredAi === 'object' ? preconfiguredAi.modelLabel : null;
 
   const [activeLegalDoc, setActiveLegalDoc] = useState<OnboardingLegalTab | null>(null);
   const [byokReady, setByokReady] = useState(false);
@@ -281,22 +275,24 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
   const [legalConsent, setLegalConsent] = useState<LegalConsentRecord | null>(() =>
     readLegalConsentRecord(),
   );
-  const [selectedFeature, setSelectedFeature] = useState<OnboardingStarterFocus>(() => {
+  const [starter, setStarter] = useState<OnboardingStarterFocus | null>(() => {
     try {
       const saved = localStorage.getItem(STARTER_FOCUS_KEY);
       if (saved === 'hub' || saved === 'chat' || saved === 'anki') return saved;
     } catch {
       // Ignore storage failures.
     }
-    return 'chat';
+    return null;
   });
+  const selectedFeature = starter ?? (effectiveAiReady ? 'chat' : 'hub');
   const activeLegalDocRef = useRef<OnboardingLegalTab | null>(null);
   activeLegalDocRef.current = activeLegalDoc;
 
   // 入场动画
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
-    requestAnimationFrame(() => setMounted(true));
+    const frame = requestAnimationFrame(() => setMounted(true));
+    return () => cancelAnimationFrame(frame);
   }, []);
 
   // 锁定 body 滚动
@@ -318,13 +314,15 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
     const el = bodyScrollRef.current;
     if (!el) return;
     setHasMoreBelow(el.scrollHeight - el.clientHeight - el.scrollTop > 4);
-  }, []);
+  }, [bodyScrollRef]);
 
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null;
     panelRef.current?.focus();
     return () => {
-      previouslyFocused?.focus?.();
+      if (document.activeElement === document.body && previouslyFocused?.isConnected) {
+        previouslyFocused.focus({ preventScroll: true });
+      }
     };
   }, []);
 
@@ -342,7 +340,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
     return () => {
       ro?.disconnect();
     };
-  }, [updateScrollCue]);
+  }, [bodyScrollRef, check, updateScrollCue]);
 
   // ★ 2026-07-08（移动端审计 D-9）：自绘弹窗无 Radix data-state，
   // androidBackCoordinator 的 Escape 兜底覆盖不到 —— Android 返回键
@@ -371,7 +369,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
             listener: (rawEvent) => {
               const event = rawEvent as KeyboardEvent;
               if (activeLegalDocRef.current !== null) return;
-              if (event.key === 'Escape') {
+              if (event.key === 'Escape' && !event.isComposing) {
                 event.preventDefault();
                 event.stopPropagation();
                 onSkipRef.current();
@@ -410,8 +408,35 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
     [activeLegalDoc],
   );
 
-  const currentLanguage = i18n.language === 'zh-CN' ? 'zh-CN' : 'en-US';
-  const isZh = (i18n.language || i18n.resolvedLanguage || 'zh-CN').toLowerCase().startsWith('zh');
+  const currentLanguage = normalizeSupportedLanguage(i18n.language || i18n.resolvedLanguage || 'zh-CN');
+  const isZh = currentLanguage === 'zh-CN';
+  const [pendingLanguage, setPendingLanguage] = useState<SupportedLanguage | null>(null);
+  const [languageError, setLanguageError] = useState(false);
+  const languageRevision = useRef(0);
+  const languageSave = useRef(Promise.resolve());
+
+  // 冷启动语言包可能还没加载完。选择器立即响应，持久化只跟随尚未被替代的选择。
+  const selectLanguage = async (next: SupportedLanguage) => {
+    const revision = ++languageRevision.current;
+    setPendingLanguage(next);
+    setLanguageError(false);
+    try {
+      await i18n.changeLanguage(next);
+      if (revision !== languageRevision.current) return;
+      languageSave.current = languageSave.current.then(async () => {
+        if (revision === languageRevision.current) {
+          await invoke('save_setting', { key: 'language', value: next });
+        }
+      }).catch(() => {
+        if (revision === languageRevision.current) setLanguageError(true);
+      });
+    } catch {
+      if (revision === languageRevision.current) setLanguageError(true);
+    } finally {
+      if (revision === languageRevision.current) setPendingLanguage(null);
+    }
+  };
+
   const legalLink = (tab: OnboardingLegalTab, label: string) => (
     <DsButton
       type="button"
@@ -458,7 +483,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
   const [userPickedStarter, setUserPickedStarter] = useState(false);
 
   const handleSelectFeature = useCallback((id: OnboardingStarterFocus) => {
-    setSelectedFeature(id);
+    setStarter(id);
     setUserPickedStarter(true);
     try {
       localStorage.setItem(STARTER_FOCUS_KEY, id);
@@ -474,7 +499,28 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
     onSkip();
   }, [onSkip, selectedFeature]);
 
-  const modelSetup = isAiReady ? (
+  const modelSetup = check?.status === 'error' || check?.status === 'retrying' ? (
+    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/35 px-3.5 py-2.5">
+      <p
+        className="min-w-0 flex-1 basis-48 text-xs leading-relaxed"
+        role={check.status === 'error' ? 'alert' : 'status'}
+      >
+        {check.status === 'retrying'
+          ? (isZh ? '正在读取模型和学习记录…' : 'Checking models and study history…')
+          : (isZh
+            ? '无法读取模型或学习记录。可以重试，或先在本地学习。'
+            : 'Could not load your models or study history. Retry or start studying locally.')}
+      </p>
+      <DsButton
+        size="sm"
+        variant="ghost"
+        aria-disabled={check.status === 'retrying'}
+        onClick={check.status === 'error' ? check.retry : undefined}
+      >
+        {t('actions.retry')}
+      </DsButton>
+    </div>
+  ) : isAiReady ? (
     <div
       data-testid="welcome-ai-ready-card"
       className="flex items-start gap-3 rounded-lg border border-success/25 bg-success/[0.06] px-3.5 py-2.5"
@@ -486,7 +532,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
             defaultValue: 'AI service is ready',
           })}
         </p>
-        <p className="mt-0.5 text-xs text-foreground/60 leading-relaxed">
+        <p className="mt-0.5 text-xs text-foreground/60 leading-relaxed [overflow-wrap:anywhere]">
           {readyModelLabel
             ? t('settings:vendor_panel.welcome_ai_ready_desc', {
                 model: readyModelLabel,
@@ -529,11 +575,8 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
         <div className="shrink-0">
           <SegmentedControl
             ariaLabel={t('welcome_onboarding.language_label')}
-            value={currentLanguage}
-            onValueChange={(next) => {
-              void i18n.changeLanguage(next);
-              void invoke('save_setting', { key: 'language', value: next }).catch(() => {});
-            }}
+            value={pendingLanguage ?? currentLanguage}
+            onValueChange={selectLanguage}
             size="compact"
             itemClassName="min-h-[var(--touch-target-size)] lg:min-h-7"
             options={[
@@ -543,6 +586,11 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
           />
         </div>
       </div>
+      {languageError && (
+        <p role="alert" className="mt-1 text-xs text-destructive">
+          {isZh ? '未能更新语言偏好，可稍后在设置中重试。' : 'Could not update your language preference. You can retry in Settings.'}
+        </p>
+      )}
     </div>
   );
 
@@ -606,14 +654,19 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
           {/* 三步学习指引（桌面端紧凑 3 列选择条，实现首屏零滚动） */}
           <div className={cn('space-y-2', !mobile && 'border-t border-border/35 pt-3')}>
             <p
+              id="welcome-steps-heading"
               data-testid="welcome-steps-heading"
               className="px-0.5 text-xs font-medium text-foreground/65"
             >
-              {mobile
-                ? (isZh ? '先选一项，AI 模型可以稍后配置' : 'Choose where to start. You can set up AI later.')
-                : (isZh ? '三步开始高效学习（点击选择起点）' : 'Get started in 3 simple steps (pick where to begin)')}
+              {effectiveAiReady
+                ? (isZh ? '选择学习起点' : 'Choose where to start')
+                : (isZh ? '可先在本地学习，稍后再配置 AI 模型' : 'Start studying locally. You can set up AI later.')}
             </p>
-            <div className="welcome-steps grid grid-cols-1 gap-1.5 sm:[@media(min-height:30rem)]:grid-cols-3 sm:[@media(min-height:30rem)]:gap-2">
+            <div
+              role="group"
+              aria-labelledby="welcome-steps-heading"
+              className="welcome-steps grid grid-cols-1 gap-1.5 sm:[@media(min-height:30rem)]:grid-cols-3 sm:[@media(min-height:30rem)]:gap-2"
+            >
               {features.map((f) => {
                 const isSelected = selectedFeature === f.id;
                 return (
@@ -703,6 +756,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                 (effectiveAiReady || userPickedStarter)
                   && 'border-[color:var(--button-primary-border)] bg-[color:var(--button-primary-surface)] font-medium text-[color:var(--button-primary-foreground)] hover:bg-[color:var(--button-primary-hover)]',
               )}
+              aria-describedby={effectiveAiReady || userPickedStarter ? undefined : 'welcome-steps-heading'}
               onClick={handleCompleteOnboarding}
             >
               {effectiveAiReady || userPickedStarter

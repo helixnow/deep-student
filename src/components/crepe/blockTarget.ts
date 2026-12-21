@@ -1,5 +1,8 @@
+import { isListItem } from './blockKind';
+import { BlockRangeSelection } from './plugins/blockSelection/range';
+export { isListItem } from './blockKind';
 import type { Node as ProseNode } from '@milkdown/prose/model';
-import { NodeSelection } from '@milkdown/prose/state';
+import { NodeSelection, TextSelection } from '@milkdown/prose/state';
 import type { EditorView } from '@milkdown/prose/view';
 
 /** Position capture valid for this view/snapshot; persistent IDs are root-only metadata. */
@@ -35,9 +38,6 @@ export function resolveStableBlockTarget(view: EditorView, ids: readonly string[
   return { ...first, nodes, toIndex: first.fromIndex + nodes.length,
     to: first.pos + nodes.reduce((sum, node) => sum + node.nodeSize, 0), type: nodes.length > 1 ? 'range' : first.type };
 }
-
-export const isListItem = (node: ProseNode): boolean =>
-  node.type.name === 'list_item' || node.type.name === 'listItem';
 
 export function isBlockTargetCurrent(view: EditorView, target: BlockTarget): boolean {
   return !view.isDestroyed && target.view === view && target.doc === view.state.doc;
@@ -88,7 +88,11 @@ export function resolveBlockSelection(view: EditorView): BlockTarget | null {
   const { selection, doc } = view.state;
   const first = resolveBlockTarget(view, selection.from);
   if (!first || selection.empty || selection instanceof NodeSelection) return first;
-  const last = resolveBlockTarget(view, selection.to - 1);
+  // A structural selection ends *after* the last sibling, which may itself
+  // contain nested blocks. Stepping back one token would select its last child.
+  const { $from, $to } = selection;
+  const last = resolveBlockTarget(view, $from.sameParent($to) && !$to.parent.inlineContent && $to.nodeBefore
+    ? $to.pos - $to.nodeBefore.nodeSize : selection.to - 1);
   if (!last || first.parentPos !== last.parentPos || first.depth !== last.depth) return null;
   const parent = doc.resolve(first.pos).parent;
   const nodes: ProseNode[] = [];
@@ -140,14 +144,33 @@ export function blockTargetsAtY(view: EditorView, y: number): BlockTarget | null
   return best;
 }
 
+// Preserve the hovered column and editor snapshot across the gap to the gutter.
+// A stale hover must never be silently re-targeted to whatever is now at its Y.
+export const hoveredBlockTargets = new WeakMap<Element, BlockTarget>();
+
 /** The handle menu and drag must also agree on whether the hovered block belongs
  * to the current sibling selection, not just on the single-node hit test. */
 export function resolveBlockHandleTarget(view: EditorView, handle: Element): BlockTarget | null {
   if (view.isDestroyed || !view.editable) return null;
-  const rect = handle.getBoundingClientRect();
-  const target = blockTargetsAtY(view, rect.top + rect.height / 2);
+  let target: BlockTarget | null = hoveredBlockTargets.get(handle) ?? null;
+  if (target && !isBlockTargetCurrent(view, target)) return null;
+  if (!target) {
+    const rect = handle.getBoundingClientRect();
+    target = blockTargetsAtY(view, rect.top + rect.height / 2);
+  }
+  // Text dragged across a newline is not permission to move or delete
+  // both complete blocks. Only an explicit block selection can grow a handle.
+  if (!(view.state.selection instanceof BlockRangeSelection)) return target;
   const selected = resolveBlockSelection(view);
   return target && selected && selected.nodes.length > 1
     && selected.parentPos === target.parentPos && target.pos >= selected.pos && target.to <= selected.to
     ? selected : target;
+}
+
+/** At a menu entry, an ordinary cross-line text range is ambiguous. The
+ * keyboard user can press Esc to promote it explicitly before opening it. */
+export function resolveMenuBlockSelection(view: EditorView): BlockTarget | null {
+  const sel = view.state.selection;
+  if (sel instanceof TextSelection && !sel.$from.sameParent(sel.$to)) return null;
+  return resolveBlockSelection(view);
 }

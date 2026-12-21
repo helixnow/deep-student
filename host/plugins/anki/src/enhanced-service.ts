@@ -13,8 +13,10 @@ import type { AnkiGenerationOptions } from '../../../../contracts/ipc/generated/
 import type { Context } from '../../../kernel/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
-import { deleteDocumentSession, listCardsForDocument, updateCardRows } from '../repository/anki-cards.ts';
-import { insertDocumentTask } from '../repository/document-processing.ts';
+import { deleteDocumentSession, listCardsForDocument, listCardsForTask, updateCardRows } from '../repository/anki-cards.ts';
+import { getDocumentSessionSource, isDocumentOwnedBySession } from '../repository/chatanki-surface.ts';
+import { setDocumentSessionSource } from '../repository/anki-sessions.ts';
+import { insertDocumentTask, updateDocumentTaskStatus } from '../repository/document-processing.ts';
 import { DocumentProcessingService } from './document-processing.ts';
 import type { AnkiLogger } from './logger.ts';
 import { documentTracker, releaseDocumentTracker } from './anki-qa-tracker.ts';
@@ -121,8 +123,10 @@ export function enqueueDocumentCards(
   db: SqlExecutor,
   documentId: string,
   review: ReviewEnqueuePort | null | undefined,
+  taskId?: string,
 ): FsrsEnqueueResult | null {
-  const cardIds = listCardsForDocument(db, documentId)
+  const cards = taskId === undefined ? listCardsForDocument(db, documentId) : listCardsForTask(db, taskId);
+  const cardIds = cards
     .filter((card) => card.is_error_card === 0)
     .map((card) => card.id);
   if (cardIds.length === 0) return null;
@@ -168,6 +172,9 @@ export interface EnhancedServiceDeps {
  */
 export interface RunningTaskHandle {
   readonly taskId: string;
+  readonly documentId?: string;
+  waiting?: ReturnType<typeof taskSignal>;
+  readonly released: ReturnType<typeof taskSignal>;
   readonly controller: AbortController;
   readonly signal: AbortSignal;
   readonly ready: Promise<void>;
@@ -176,19 +183,38 @@ export interface RunningTaskHandle {
 
 /** 进程级运行任务句柄（Rust `static RUNNING_HANDLES`）。 */
 export const runningTaskHandles = new Map<string, RunningTaskHandle>();
+const CONCURRENT_TASK_LIMIT = 5;
+
+function taskSignal() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 /** 调度层 spawn 前注册运行句柄；返回可 abort 的 signal 与就绪信号。 */
-export function registerRunningTask(taskId: string): RunningTaskHandle {
-  let resolveReady: () => void = () => {};
-  const ready = new Promise<void>((resolve) => { resolveReady = resolve; });
+export function registerRunningTask(taskId: string, documentId?: string): RunningTaskHandle {
+  const ready = taskSignal();
   const controller = new AbortController();
   const handle: RunningTaskHandle = {
     taskId,
+    documentId,
     controller,
     signal: controller.signal,
-    ready,
-    markReady: () => { resolveReady(); },
+    ready: ready.promise,
+    markReady: ready.resolve,
+    released: taskSignal(),
   };
+  // 手动批量重试与原调度共享同一文档的并发上限。Map 的插入顺序即等待顺序。
+  if (documentId !== undefined) {
+    let active = 0;
+    for (const other of runningTaskHandles.values()) {
+      if (other.documentId !== documentId || other.waiting) continue;
+      if (++active === CONCURRENT_TASK_LIMIT) {
+        handle.waiting = taskSignal();
+        break;
+      }
+    }
+  }
   runningTaskHandles.set(taskId, handle);
   return handle;
 }
@@ -196,8 +222,19 @@ export function registerRunningTask(taskId: string): RunningTaskHandle {
 /** 任务完成/中止后释放句柄；只删除自己注册的那个实例。 */
 export function releaseRunningTask(handle: RunningTaskHandle): void {
   handle.markReady();
+  handle.released.resolve();
   if (runningTaskHandles.get(handle.taskId) === handle) {
     runningTaskHandles.delete(handle.taskId);
+    if (handle.waiting) {
+      handle.waiting.resolve();
+    } else if (handle.documentId !== undefined) {
+      for (const next of runningTaskHandles.values()) {
+        if (next.documentId !== handle.documentId || !next.waiting) continue;
+        next.waiting.resolve();
+        next.waiting = undefined;
+        break;
+      }
+    }
   }
 }
 
@@ -213,8 +250,8 @@ export function hasRunningTask(taskId: string): boolean {
 export function abortRunningTask(taskId: string): boolean {
   const handle = runningTaskHandles.get(taskId);
   if (handle === undefined) return false;
-  runningTaskHandles.delete(taskId);
   handle.controller.abort();
+  releaseRunningTask(handle);
   return true;
 }
 
@@ -241,17 +278,7 @@ export async function deleteDocumentSessionLifecycle(
   } catch (error) {
     deps.logger.warn(`获取文档任务失败，删除将继续清理数据库: ${errorText(error)}`);
   }
-  for (const task of tasks.filter(
-    (candidate) => candidate.status === 'Processing' || candidate.status === 'Streaming',
-  )) {
-    try {
-      await deps.streaming.cancelStreaming(task.id);
-    } catch (error) {
-      deps.logger.warn(`取消流失败: ${errorText(error)}，尝试直接中止任务句柄`);
-      // Rust `RUNNING_HANDLES.remove(..).abort()`：取消通道未注册时直接中止真实运行句柄。
-      abortRunningTask(task.id);
-    }
-  }
+  await Promise.all(tasks.map(task => stopTask(deps, task)));
 
   deleteDocumentSession(deps.db, documentId, deps.fsrsOwner);
   deps.registry.remove(documentId);
@@ -270,64 +297,77 @@ function taskStatusUpdatePayload(task: DocumentTask, status: string): Record<str
   };
 }
 
-/** `pause_document_processing`：硬暂停（断开运行中的流，只暂停运行态任务）。 */
-export async function pauseDocumentProcessing(
+// 中止句柄覆盖读取配置、质检、流结束等没有取消通道的阶段。
+// 同步中止全部并发任务，避免等待第一个流时其他任务继续写入。
+async function stopTask(deps: EnhancedServiceDeps, task: DocumentTask): Promise<void> {
+  abortRunningTask(task.id);
+  if (task.status !== 'Processing' && task.status !== 'Streaming') return;
+  try {
+    await deps.streaming.cancelStreaming(task.id);
+  } catch (error) {
+    deps.logger.debug(`取消通道不可用: ${errorText(error)}`);
+  }
+}
+
+// 同步提交状态后再让出执行权，避免后一条继续命令读到暂停前的快照。
+// 任一段写失败时回滚整批，保留原调度和取消句柄。
+async function stopDocumentTasks(
   deps: EnhancedServiceDeps,
   documentId: string,
   window: AnkiEventWindow,
+  status: 'Paused' | 'Cancelled',
 ): Promise<void> {
   const { registry, logger } = deps;
-  let currentTaskId: string | null;
-  {
-    const entry = registry.entry(documentId);
-    entry.paused = true;
-    entry.running = false;
-    entry.epoch += 1;
-    currentTaskId = entry.current_task_id;
-  }
-
-  const processor = new DocumentProcessingService(deps.db);
-  let docTasks: DocumentTask[];
-  try {
-    docTasks = processor.getDocumentTasks(documentId);
-  } catch (error) {
-    logger.warn(`获取文档任务失败，暂停将尝试仅中止当前任务: ${errorText(error)}`);
-    docTasks = [];
-  }
-
-  const runningTasks = docTasks.filter(
-    (task) => task.status === 'Processing' || task.status === 'Streaming',
+  const docTasks = new DocumentProcessingService(deps.db).getDocumentTasks(documentId);
+  const tasks = docTasks.filter(task =>
+    task.status === 'Processing' || task.status === 'Streaming'
+    || (task.status === 'Pending' && (status === 'Cancelled' || hasRunningTask(task.id)))
+    || (task.status === 'Paused' && (status === 'Cancelled' || hasRunningTask(task.id))),
   );
-  if (currentTaskId !== null && !runningTasks.some((task) => task.id === currentTaskId)) {
-    try {
-      runningTasks.push(processor.getTask(currentTaskId));
-    } catch (error) {
-      logger.warn(`获取当前任务失败: ${errorText(error)}`);
-    }
+  if (status === 'Paused' && !tasks.length && !docTasks.some(task => task.status === 'Paused')) {
+    // 尚未被工作线程领取的纯 Pending 队列也要有可恢复入口。
+    const first = docTasks.find(task => task.status === 'Pending');
+    if (first) tasks.push(first);
+  }
+  try {
+    deps.db.transaction(tx => {
+      for (const task of tasks) updateDocumentTaskStatus(tx, task.id, status, null);
+    });
+  } catch (error) {
+    throw AppError.database(`更新任务状态失败: ${errorText(error)}`);
   }
 
-  for (const task of runningTasks) {
+  const entry = registry.entry(documentId);
+  entry.paused = true;
+  entry.running = false;
+  entry.epoch += 1;
+  entry.current_task_id = null;
+  const stopping = tasks.map(task => stopTask(deps, task));
+  if (status === 'Cancelled') {
+    registry.remove(documentId);
+    releaseDocumentTracker(documentId);
+  }
+  for (const task of tasks) {
     try {
-      await deps.streaming.cancelStreaming(task.id);
-    } catch (error) {
-      logger.warn(`取消流失败: ${errorText(error)}，尝试直接中止任务句柄`);
-      // Rust 暂停分支：cancel 失败 → abort 独立句柄 → 清残留取消通道。
-      abortRunningTask(task.id);
-      await deps.streaming.clearCancelSender(task.id);
-    }
-    processor.updateTaskStatus(task.id, 'Paused', null);
-    try {
-      window.emit(ANKI_GENERATION_EVENT, taskStatusUpdatePayload(task, 'Paused'));
+      window.emit(ANKI_GENERATION_EVENT, taskStatusUpdatePayload(task, status));
     } catch (error) {
       logger.warn(`发送任务状态更新事件失败: ${errorText(error)}`);
     }
   }
-
   try {
-    window.emit(ANKI_GENERATION_EVENT, { DocumentProcessingPaused: { document_id: documentId } });
+    window.emit(ANKI_GENERATION_EVENT, { [`DocumentProcessing${status}`]: { document_id: documentId } });
   } catch (error) {
-    logger.warn(`发送文档暂停事件失败: ${errorText(error)}`);
+    logger.warn(`发送文档状态更新事件失败: ${errorText(error)}`);
   }
+  await Promise.all(stopping);
+}
+
+export function pauseDocumentProcessing(
+  deps: EnhancedServiceDeps,
+  documentId: string,
+  window: AnkiEventWindow,
+): Promise<void> {
+  return stopDocumentTasks(deps, documentId, window, 'Paused');
 }
 
 /** `resume_document_processing`：清理暂停态并把 Paused/Pending 交给调度。 */
@@ -354,7 +394,7 @@ export async function resumeDocumentProcessing(
   let remaining: DocumentTask[];
   try {
     remaining = processor.getDocumentTasks(documentId).filter(
-      (task) => task.status === 'Paused' || task.status === 'Pending',
+      task => (task.status === 'Paused' || task.status === 'Pending') && !hasRunningTask(task.id),
     );
   } catch (error) {
     const entry = registry.get(documentId);
@@ -395,60 +435,12 @@ export async function resumeDocumentProcessing(
 }
 
 /** `cancel_document_processing`：停止生成，保留任务与已生成卡片。 */
-export async function cancelDocumentProcessing(
+export function cancelDocumentProcessing(
   deps: EnhancedServiceDeps,
   documentId: string,
   window: AnkiEventWindow,
 ): Promise<void> {
-  const { registry, logger } = deps;
-  {
-    const entry = registry.entry(documentId);
-    entry.paused = true;
-    entry.running = false;
-    entry.epoch += 1;
-  }
-
-  const processor = new DocumentProcessingService(deps.db);
-  let tasks: DocumentTask[];
-  try {
-    tasks = processor.getDocumentTasks(documentId);
-  } catch (error) {
-    logger.warn(`获取文档任务失败，取消仅停止调度: ${errorText(error)}`);
-    tasks = [];
-  }
-
-  for (const task of tasks) {
-    if (
-      task.status !== 'Pending' &&
-      task.status !== 'Processing' &&
-      task.status !== 'Streaming' &&
-      task.status !== 'Paused'
-    ) {
-      continue;
-    }
-    if (task.status === 'Processing' || task.status === 'Streaming') {
-      try {
-        await deps.streaming.cancelStreaming(task.id);
-      } catch (error) {
-        logger.warn(`取消流失败: ${errorText(error)}，尝试直接中止任务句柄`);
-        await deps.streaming.clearCancelSender(task.id);
-      }
-    }
-    processor.updateTaskStatus(task.id, 'Cancelled', null);
-    try {
-      window.emit(ANKI_GENERATION_EVENT, taskStatusUpdatePayload(task, 'Cancelled'));
-    } catch (error) {
-      logger.warn(`发送任务状态更新事件失败: ${errorText(error)}`);
-    }
-  }
-
-  registry.remove(documentId);
-  releaseDocumentTracker(documentId);
-  try {
-    window.emit(ANKI_GENERATION_EVENT, { DocumentProcessingCancelled: { document_id: documentId } });
-  } catch (error) {
-    logger.warn(`发送文档处理取消事件失败: ${errorText(error)}`);
-  }
+  return stopDocumentTasks(deps, documentId, window, 'Cancelled');
 }
 
 /** `get_document_state`。 */
@@ -625,19 +617,21 @@ export async function processAllTasksAsync(
   myEpoch: number,
   window: AnkiEventWindow,
 ): Promise<void> {
-  const CONCURRENT_TASK_LIMIT = 5;
+  const run = deps.registry.get(documentId);
+  if (!run || run.paused || run.epoch !== myEpoch) return;
   let completedCount = 0;
   let skippedCount = 0;
   let cursor = 0;
 
   const runTask = async (task: DocumentTask): Promise<boolean> => {
     const state = deps.registry.get(documentId);
-    if (state === undefined) return false;
-    if (state.paused || state.epoch !== myEpoch) return false;
+    if (state !== run || state.paused || state.epoch !== myEpoch) return false;
 
     deps.registry.entry(documentId).current_task_id = task.id;
-    const handle = registerRunningTask(task.id);
+    const handle = registerRunningTask(task.id, documentId);
     try {
+      if (handle.waiting) await handle.waiting.promise;
+      if (handle.signal.aborted) return false;
       if (deps.generation === null || deps.generation === undefined) {
         throw AppError.configuration(
           'Anki 生成服务不可用：无法执行 process_task_and_generate_cards_stream',
@@ -656,7 +650,7 @@ export async function processAllTasksAsync(
     }
 
     const after = deps.registry.get(documentId);
-    if (after !== undefined && after.current_task_id === task.id) {
+    if (after === run && after.epoch === myEpoch && after.current_task_id === task.id) {
       after.current_task_id = null;
     }
     return true;
@@ -666,7 +660,7 @@ export async function processAllTasksAsync(
     for (;;) {
       if (cursor >= tasks.length) return;
       const state = deps.registry.get(documentId);
-      if (state === undefined || state.paused || state.epoch !== myEpoch) return;
+      if (state !== run || state.paused || state.epoch !== myEpoch) return;
       const task = tasks[cursor]!;
       cursor += 1;
       const executed = await runTask(task);
@@ -693,47 +687,31 @@ export async function processAllTasksAsync(
     ),
   );
 
-  const retryTask = buildRetryTaskForDocument(deps, documentId);
-  if (retryTask !== null) {
-    const state = deps.registry.get(documentId);
-    const paused = state?.paused ?? false;
-    const stale = state === undefined || state.epoch !== myEpoch;
-    if (!paused && !stale) {
-      deps.registry.entry(documentId).current_task_id = retryTask.id;
-      const handle = registerRunningTask(retryTask.id);
+  // 当前文档的其他入口可能正在重试。等同一轮的任务收尾后再补建修复段、
+  // 入队并发布完成事件。每次 await 后都要重新确认调度代际和文档归属。
+  let repairAttempted = false;
+  while (deps.registry.get(documentId) === run && !run.paused && run.epoch === myEpoch) {
+    const concurrent = Array.from(runningTaskHandles.values()).filter(handle => handle.documentId === documentId);
+    if (concurrent.length > 0) {
+      await Promise.all(concurrent.map(handle => handle.released.promise));
+      continue;
+    }
+    if (!repairAttempted) {
+      repairAttempted = true;
       try {
-        if (deps.generation === null || deps.generation === undefined) {
-          throw AppError.configuration(
-            'Anki 生成服务不可用：无法执行统一重试任务',
-          );
+        const retryTask = buildRetryTaskForDocument(deps, documentId);
+        if (retryTask) {
+          await runTask(retryTask);
+          continue;
         }
-        await deps.generation.processTaskAndGenerateCardsStream(
-          retryTask,
-          window,
-          handle.signal,
-          handle.markReady,
-        );
       } catch (error) {
-        deps.logger.warn(`统一重试任务处理失败: ${errorText(error)}`);
-      } finally {
-        releaseRunningTask(handle);
+        deps.logger.warn(`统一重试任务创建失败: ${errorText(error)}`);
       }
-      const after = deps.registry.get(documentId);
-      if (after !== undefined) after.current_task_id = null;
     }
-  }
 
-  let shouldEmitCompleted = false;
-  const entry = deps.registry.get(documentId);
-  if (entry !== undefined && entry.epoch === myEpoch) {
-    entry.running = false;
-    shouldEmitCompleted = !entry.paused;
-    if (!entry.paused) {
-      deps.registry.remove(documentId);
-      releaseDocumentTracker(documentId);
-    }
-  }
-  if (shouldEmitCompleted) {
+    run.running = false;
+    deps.registry.remove(documentId);
+    releaseDocumentTracker(documentId);
     enqueueGeneratedCards(deps, documentId, window);
     try {
       window.emit(ANKI_GENERATION_EVENT, {
@@ -742,6 +720,7 @@ export async function processAllTasksAsync(
     } catch (error) {
       deps.logger.warn(`发送文档处理完成事件失败: ${errorText(error)}`);
     }
+    return;
   }
 }
 
@@ -828,7 +807,13 @@ export function buildRetryTaskForDocument(
   };
 
   try {
-    insertDocumentTask(deps.db, retryTask);
+    deps.db.transaction(tx => {
+      const source = getDocumentSessionSource(tx, documentId);
+      const owned = source !== null && isDocumentOwnedBySession(tx, documentId, source);
+      insertDocumentTask(tx, retryTask);
+      // 所有活分段必须同属一个会话。只在原归属明确时为新增修复段继承来源。
+      if (owned) setDocumentSessionSource(tx, documentId, source);
+    });
   } catch (error) {
     throw AppError.database(`插入重试任务失败: ${errorText(error)}`);
   }
@@ -884,9 +869,10 @@ export function enqueueGeneratedCards(
   deps: EnhancedServiceDeps,
   documentId: string,
   window: AnkiEventWindow,
+  taskId?: string,
 ): void {
   try {
-    const result = enqueueDocumentCards(deps.db, documentId, deps.review);
+    const result = enqueueDocumentCards(deps.db, documentId, deps.review, taskId);
     if (result === null) return;
     deps.logger.info(
       `[EnhancedAnki] 文档 ${documentId} 生成的卡已加入复习: enqueued=${result.enqueued}, skipped=${result.skipped}`,
@@ -953,9 +939,25 @@ export async function triggerTaskProcessing(
     });
   });
 
-  const handle = registerRunningTask(taskId);
+  // isStreaming 让出了执行权。再次核对状态及句柄，从检查到登记之间不再 await。
+  const latest = processor.getTask(taskId);
+  if (hasRunningTask(taskId) || latest.status !== task.status || latest.updated_at !== task.updated_at
+    || (task.status === 'Pending' && deps.registry.get(documentId)?.running)) {
+    throw AppError.validation('任务正在处理中，请勿重复触发');
+  }
+  const handle = registerRunningTask(taskId, documentId);
+  if (handle.waiting) {
+    try {
+      processor.updateTaskStatus(taskId, 'Pending', null);
+    } catch (error) {
+      releaseRunningTask(handle);
+      throw error;
+    }
+  }
   spawn(async () => {
     try {
+      if (handle.waiting) await handle.waiting.promise;
+      if (handle.signal.aborted) return;
       await deps.generation!.processTaskAndGenerateCardsStream(
         task,
         window,
@@ -968,6 +970,9 @@ export async function triggerTaskProcessing(
       releaseRunningTask(handle);
     }
 
+    if (handle.signal.aborted) return;
+    // 单段重试不经过文档调度器，兄弟分段暂停时也要将本段有效卡加入复习。
+    enqueueGeneratedCards(deps, documentId, window, taskId);
     const allTerminal = (() => {
       try {
         return processor.getDocumentTasks(documentId).every(

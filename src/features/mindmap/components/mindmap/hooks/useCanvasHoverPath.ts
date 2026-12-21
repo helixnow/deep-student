@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
-import { ViewportPortal, useStore, type Edge, type Node, type ReactFlowInstance } from '@xyflow/react';
+import { getViewportForBounds, ViewportPortal, useViewportStore, type FitViewOptions, type Edge, type Node, type ReactFlowInstance } from '@xyflow/react';
 import type { LayoutConfig, LayoutDirection, MindMapNode, SpacingTier } from '../../../types';
 import type { ILayoutEngine, IStyleTheme } from '../../../registry/types';
 import {
   DEFAULT_LAYOUT_CONFIG,
+  REACTFLOW_CONFIG,
   ROOT_NODE_STYLE,
   calculateBaseNodeHeight,
   getBranchColor,
@@ -22,6 +23,8 @@ import { DEFAULT_MINDMAP_VIEWPORT, normalizeMindMapViewport } from '../../../uti
 import { prefersReducedMotion } from '@/styles/motion-springs';
 import { computeAssociationCubicGeometry, type AssociationEdgeData } from '../edges/AssociationEdge';
 import { buildFishboneEdgePath, type FishboneEdgeData } from '../../../layouts/fishbone';
+
+import { touchReadingViewport } from './touchReadingViewport';
 
 const HOVER_PATH_CLASS = 'mm-edge-hover-path';
 
@@ -509,6 +512,55 @@ export function buildStyledCanvasEdges({
   });
 }
 
+type StyledCanvasEdgesOptions = Omit<BuildStyledCanvasEdgesParams, 'allEdges' | 'prevEdgesById'> & {
+  edges: Edge[];
+  associationEdges: Edge[];
+};
+
+/** 切换焦点时只重算祖先链和当前出边，离开焦点的边直接回到基础样式。 */
+export function useStyledCanvasEdges({
+  edges, associationEdges, layoutNodeById, ancestorPathEdgeKeys, focusedNodeId,
+  useBranchPalette, branchIndexById, isDarkTheme, spotlightActiveIds, taperedEdges,
+}: StyledCanvasEdgesOptions): Edge[] {
+  const previousBase = useRef(new Map<string, Edge>());
+  const options = useMemo(() => ({
+    layoutNodeById, useBranchPalette, branchIndexById, isDarkTheme, spotlightActiveIds, taperedEdges,
+  }), [layoutNodeById, useBranchPalette, branchIndexById, isDarkTheme, spotlightActiveIds, taperedEdges]);
+  const base = useMemo(() => {
+    const styled = buildStyledCanvasEdges({
+      ...options,
+      allEdges: associationEdges.length ? [...edges, ...associationEdges] : edges,
+      focusedNodeId: null,
+      ancestorPathEdgeKeys: null,
+      prevEdgesById: previousBase.current,
+    });
+    const byId = new Map<string, Edge>();
+    for (const edge of styled) byId.set(edge.id, edge);
+    previousBase.current = byId;
+    return styled;
+  }, [edges, associationEdges, options]);
+
+  return useMemo(() => {
+    if (!focusedNodeId) return base;
+    const indices: number[] = [];
+    const affected: Edge[] = [];
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i];
+      if (edge.source === focusedNodeId || ancestorPathEdgeKeys?.has(`${edge.source}->${edge.target}`)) {
+        indices.push(i);
+        affected.push(edge);
+      }
+    }
+    if (!affected.length) return base;
+    const highlighted = buildStyledCanvasEdges({
+      ...options, allEdges: affected, focusedNodeId, ancestorPathEdgeKeys,
+    });
+    const result = base.slice();
+    for (let i = 0; i < indices.length; i++) result[indices[i]] = highlighted[i];
+    return result;
+  }, [base, edges, options, focusedNodeId, ancestorPathEdgeKeys]);
+}
+
 /**
  * O(depth) 回溯节点 -> 根的树边键列表（"parent->child"），
  * 优先使用传入的 parentIdByNodeId，缺省走 WeakMap 缓存树索引 getCachedNodeIndex(root)。
@@ -694,17 +746,58 @@ export function useCanvasHoverPath({
   );
 }
 
+export function useCanvasFitView(
+  canvasContainerRef: React.RefObject<HTMLElement | null>,
+  isCanvasReady: boolean,
+  reactFlowInstance: ReactFlowInstance,
+  autoFitViewportRef: React.MutableRefObject<FollowViewport | null>,
+) {
+  return useCallback(
+    (duration: number, padding: FitViewOptions['padding'] = REACTFLOW_CONFIG.fitViewPadding, options?: { layoutNodes?: readonly Node[]; minZoom?: number }): boolean => {
+      const rect = canvasContainerRef.current?.getBoundingClientRect();
+      if (
+        !isCanvasReady ||
+        window.document.visibilityState === 'hidden' ||
+        !rect ||
+        rect.width <= 1 ||
+        rect.height <= 1
+      ) {
+        return false;
+      }
+      autoFitViewportRef.current = null;
+      const minZoom = options?.minZoom ?? REACTFLOW_CONFIG.minZoom;
+      const bounds = options?.layoutNodes && computeLayoutNodesBounds(options.layoutNodes);
+      const fit = bounds
+        ? reactFlowInstance.setViewport(
+            getViewportForBounds(bounds, rect.width, rect.height, minZoom, 1, padding),
+            { duration },
+          )
+        : reactFlowInstance.fitView({ padding, duration, minZoom, maxZoom: 1 });
+      void Promise.resolve(fit).then((fitted) => {
+        if (fitted) {
+          autoFitViewportRef.current = normalizeMindMapViewport(reactFlowInstance.getViewport());
+        }
+      });
+      return true;
+    },
+    [canvasContainerRef, isCanvasReady, reactFlowInstance, autoFitViewportRef],
+  );
+}
+
 export interface UseCanvasViewportLifecycleOptions {
+  touchBranchRootId?: string | null;
+  touchParents?: ReadonlyMap<string, string>;
+  canvasContainerRef?: React.RefObject<HTMLElement | null>;
   safeInitialViewport: FollowViewport | null;
   focusedNodeId: string | null;
   prevFocusedNodeIdRef: React.MutableRefObject<string | null>;
   hasFitViewRef: React.MutableRefObject<boolean>;
-  skipMountLayoutFitRef: React.MutableRefObject<boolean>;
   autoFitViewportRef: React.MutableRefObject<FollowViewport | null>;
   nodesLength: number;
   isCanvasReady: boolean;
   isLargeGraph: boolean;
   isProgressiveComplete: boolean;
+  isLayoutComputing: boolean;
   layoutNodes: Node[];
   layoutNodeById: ReadonlyMap<string, Node>;
   effectiveRootId: string;
@@ -714,22 +807,24 @@ export interface UseCanvasViewportLifecycleOptions {
   reciteMode: boolean;
   readableFitMinZoom: number;
   reactFlowInstance: ReactFlowInstance;
-  fitVisibleNodes: (duration: number, padding?: number) => boolean;
+  fitVisibleNodes: ReturnType<typeof useCanvasFitView>;
   ensureNodeVisible: (nodeId: string, mode?: 'intersecting' | 'fully') => void;
 }
 
 /** 聚合画布初始视口恢复、首帧 fitView、布局/间距切换跟随、聚焦居中与背诵模式自适应副作用 */
 export function useCanvasViewportLifecycle({
+  touchBranchRootId,
+  touchParents, canvasContainerRef,
   safeInitialViewport,
   focusedNodeId,
   prevFocusedNodeIdRef,
   hasFitViewRef,
-  skipMountLayoutFitRef,
   autoFitViewportRef,
   nodesLength,
   isCanvasReady,
   isLargeGraph,
   isProgressiveComplete,
+  isLayoutComputing,
   layoutNodes,
   layoutNodeById,
   effectiveRootId,
@@ -752,10 +847,28 @@ export function useCanvasViewportLifecycle({
   // 初始 fitView
   useEffect(() => {
     if (nodesLength === 0 || !isCanvasReady || hasFitViewRef.current) return;
+    const canvas = canvasContainerRef?.current;
+    if (touchParents && canvas && layoutNodes.length > 1 && !reciteMode) {
+      const formatBar = isLargeGraph
+        ? canvas.closest('.mm-content-stage')?.querySelector<HTMLElement>('.mm-format-dock')
+        : null;
+      const initial = touchReadingViewport(layoutNodes, effectiveRootId, focusedNodeId, touchParents, {
+        width: canvas.clientWidth, height: canvas.clientHeight,
+      }, formatBar?.offsetHeight);
+      if (initial) {
+        hasFitViewRef.current = true;
+        prevFocusedNodeIdRef.current = focusedNodeId;
+        // 阅读视口旋转时锚定当前内容。只有用户显式适应全图后才跟随画布重新 fit。
+        autoFitViewportRef.current = null;
+        void reactFlowInstance.setViewport(initial, { duration: 0 });
+        return;
+      }
+    }
     if (isLargeGraph && !isProgressiveComplete) {
       const bounds = computeLayoutNodesBounds(layoutNodes);
       if (bounds) {
-        void Promise.resolve(reactFlowInstance.fitBounds(bounds, { padding: 0.2, duration: 0 })).then(() => {
+        void Promise.resolve(reactFlowInstance.fitBounds(bounds, { padding: REACTFLOW_CONFIG.fitViewPadding, duration: 0 })).then((fitted) => {
+          if (!fitted) return;
           const fittedViewport = normalizeMindMapViewport(reactFlowInstance.getViewport());
           if (fittedViewport && fittedViewport.zoom < readableFitMinZoom) {
             const rootLayoutNode = layoutNodeById.get(effectiveRootId) ?? layoutNodes[0];
@@ -782,10 +895,14 @@ export function useCanvasViewportLifecycle({
     }
     if (!isProgressiveComplete) return;
     const timer = setTimeout(() => {
-      if (!hasFitViewRef.current && fitVisibleNodes(0)) hasFitViewRef.current = true;
+      if (hasFitViewRef.current) return;
+      hasFitViewRef.current = readableFitMinZoom > REACTFLOW_CONFIG.minZoom
+        ? fitVisibleNodes(0, undefined, { minZoom: readableFitMinZoom })
+        : fitVisibleNodes(0);
     }, 50);
     return () => clearTimeout(timer);
   }, [
+    touchParents, canvasContainerRef, reciteMode, focusedNodeId, prevFocusedNodeIdRef,
     nodesLength, isCanvasReady, isLargeGraph, isProgressiveComplete,
     layoutNodes, layoutNodeById, effectiveRootId, readableFitMinZoom,
     reactFlowInstance, fitVisibleNodes, hasFitViewRef, autoFitViewportRef,
@@ -798,35 +915,57 @@ export function useCanvasViewportLifecycle({
     }
   }, [isCanvasReady, reactFlowInstance, safeInitialViewport]);
 
-  // 当布局变化时重新适应视图
+  // 触屏切入专注时，React Flow 中的节点可能仍在旧位置。只在新分支布局就绪时定位一次。
+  const previousTouchBranch = useRef(touchBranchRootId);
   useEffect(() => {
-    if (!isCanvasReady) return;
-    if (skipMountLayoutFitRef.current) {
-      skipMountLayoutFitRef.current = false;
+    if (isLayoutComputing || previousTouchBranch.current === touchBranchRootId) return;
+    previousTouchBranch.current = touchBranchRootId;
+    if (touchBranchRootId && isCanvasReady && hasFitViewRef.current) {
+      fitVisibleNodes(prefersReducedMotion() ? 0 : 200, undefined, { layoutNodes });
+    }
+  }, [touchBranchRootId, isLayoutComputing, isCanvasReady, hasFitViewRef, fitVisibleNodes, layoutNodes]);
+
+  // 仅切换布局时调整镜头。节点测量和 Worker 回包也会改变 ensureNodeVisible
+  // 的引用，不能因此把初始阅读位置或用户刚平移的视口拉回根节点。
+  const layoutCamera = useRef({ focusedNodeId, ensureNodeVisible, fitVisibleNodes, layoutNodes });
+  useEffect(() => {
+    layoutCamera.current = { focusedNodeId, ensureNodeVisible, fitVisibleNodes, layoutNodes };
+  }, [focusedNodeId, ensureNodeVisible, fitVisibleNodes, layoutNodes]);
+  const lastLayout = useRef({ layoutId, layoutDirection, spacingTier });
+  const touch = !!touchParents;
+  useEffect(() => {
+    // Worker 计算期间 layoutNodes 仍是上次布局，等新结果提交后再定位。
+    if (isLayoutComputing) return;
+    const prev = lastLayout.current;
+    lastLayout.current = { layoutId, layoutDirection, spacingTier };
+    if (!isCanvasReady || !hasFitViewRef.current ||
+      (prev.layoutId === layoutId && prev.layoutDirection === layoutDirection && prev.spacingTier === spacingTier)) return;
+    const structureChanged = prev.layoutId !== layoutId || prev.layoutDirection !== layoutDirection;
+    if (structureChanged) {
+      // React Flow 中的坐标还在插值动画中，直接以布局引擎给出的终点计算视口。
+      const camera = layoutCamera.current;
+      camera.fitVisibleNodes(prefersReducedMotion() ? 0 : 300, undefined, { layoutNodes: camera.layoutNodes });
       return;
     }
-    if (nodesLength > 0 && hasFitViewRef.current) {
-      if (focusedNodeId) {
-        const focusTimer = setTimeout(() => ensureNodeVisible(focusedNodeId, 'intersecting'), 260);
-        return () => clearTimeout(focusTimer);
-      }
-      const timer = setTimeout(() => fitVisibleNodes(300), 50);
-      return () => clearTimeout(timer);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅布局/方向/间距/就绪时重跑
-  }, [layoutId, layoutDirection, spacingTier, isCanvasReady, fitVisibleNodes, ensureNodeVisible]);
+    const timer = setTimeout(() => {
+      const camera = layoutCamera.current;
+      if (camera.focusedNodeId) camera.ensureNodeVisible(camera.focusedNodeId, touch ? 'fully' : 'intersecting');
+      else camera.fitVisibleNodes(prefersReducedMotion() ? 0 : 300);
+    }, layoutCamera.current.focusedNodeId ? 260 : 50);
+    return () => clearTimeout(timer);
+  }, [layoutId, layoutDirection, spacingTier, isLayoutComputing, isCanvasReady, hasFitViewRef, touch]);
 
   useEffect(() => {
     if (!isCanvasReady) return;
     if (focusedNodeId && focusedNodeId !== prevFocusedNodeIdRef.current) {
       const timer = setTimeout(() => {
-        ensureNodeVisible(focusedNodeId, 'intersecting');
+        ensureNodeVisible(focusedNodeId, touch ? 'fully' : 'intersecting');
         prevFocusedNodeIdRef.current = focusedNodeId;
       }, 50);
       return () => clearTimeout(timer);
     }
     if (!focusedNodeId) prevFocusedNodeIdRef.current = null;
-  }, [focusedNodeId, isCanvasReady, ensureNodeVisible, prevFocusedNodeIdRef]);
+  }, [focusedNodeId, isCanvasReady, ensureNodeVisible, prevFocusedNodeIdRef, touch]);
 
   const prevReciteModeRef = useRef(reciteMode);
   useEffect(() => {
@@ -836,7 +975,7 @@ export function useCanvasViewportLifecycle({
     let timer: ReturnType<typeof setTimeout> | null = null;
     const raf = requestAnimationFrame(() => {
       timer = setTimeout(() => {
-        fitVisibleNodes(prefersReducedMotion() ? 0 : 250, 0.16);
+        fitVisibleNodes(prefersReducedMotion() ? 0 : 250, '6.9%');
       }, 80);
     });
     return () => {
@@ -878,34 +1017,17 @@ export interface BulgingEdgeRescueProps {
  */
 export const CanvasBulgingEdgesRescue: React.FC<BulgingEdgeRescueProps> = React.memo(
   ({ candidateEdges, nodeById, containerRef }) => {
-    const rawViewportSlice = useStore((s) => ({
-      tx: s.transform[0],
-      ty: s.transform[1],
-      tz: s.transform[2],
-      w: s.width,
-      h: s.height,
-    }));
-
+    const { transform, width, height } = useViewportStore();
     const viewportRect = useMemo(() => {
-      const tx = Array.isArray(rawViewportSlice) ? rawViewportSlice[0] : rawViewportSlice?.tx;
-      const ty = Array.isArray(rawViewportSlice) ? rawViewportSlice[1] : rawViewportSlice?.ty;
-      const tzRaw = Array.isArray(rawViewportSlice) ? rawViewportSlice[2] : rawViewportSlice?.tz;
-      const tz = typeof tzRaw === 'number' && Number.isFinite(tzRaw) && tzRaw > 1e-6 ? tzRaw : 1;
-      const w =
-        (!Array.isArray(rawViewportSlice) && rawViewportSlice?.w) ||
-        containerRef.current?.clientWidth ||
-        1280;
-      const h =
-        (!Array.isArray(rawViewportSlice) && rawViewportSlice?.h) ||
-        containerRef.current?.clientHeight ||
-        800;
+      const [tx, ty, scale] = transform;
+      const zoom = Number.isFinite(scale) && scale > 1e-6 ? scale : 1;
       return {
-        x: -(typeof tx === 'number' && Number.isFinite(tx) ? tx : 0) / tz,
-        y: -(typeof ty === 'number' && Number.isFinite(ty) ? ty : 0) / tz,
-        width: w / tz,
-        height: h / tz,
+        x: -(Number.isFinite(tx) ? tx : 0) / zoom,
+        y: -(Number.isFinite(ty) ? ty : 0) / zoom,
+        width: (width || containerRef.current?.clientWidth || 1280) / zoom,
+        height: (height || containerRef.current?.clientHeight || 800) / zoom,
       };
-    }, [rawViewportSlice, containerRef]);
+    }, [transform, width, height, containerRef]);
 
     const rescuedEdges = useMemo(
       () =>

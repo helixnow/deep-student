@@ -20,8 +20,6 @@ import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import './ParallelVariantView.css';
 import {
-  Copy,
-  Check,
   ArrowCounterClockwise,
   Trash,
   Square,
@@ -42,14 +40,17 @@ import { BlockRendererWithStore } from '../BlockRenderer';
 import { TokenUsageDisplay } from '../TokenUsageDisplay';
 import { SourcePanelV2, hasSourcesInBlocks } from '../panels';
 import { ActivityTimelineWithStore, isTimelineBlockType } from '../ActivityTimeline';
-import { isStandaloneToolBlock } from '../message/messageItemUtils';
+import { extractMessageContentFromBlocks, isStandaloneToolBlock } from '../message/messageItemUtils';
+import { MessageCopyButton } from '../message/MessageCopyButton';
 import type { StoreApi } from 'zustand';
 import type { ChatStore } from '../../core/types/store';
+import { isUnfinishedVariant } from '../../core/store/variantActions';
 import type { Variant } from '../../core/types/message';
 import type { Block } from '../../core/types/block';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
 import { getCachedModels } from '../../hooks/useAvailableModels';
+import { VariantStatusIcon } from './VariantStatusIcon';
 import { useDeleteConfirmation } from '../../hooks/useDeleteConfirmation';
 
 // ============================================================================
@@ -87,7 +88,7 @@ export interface ParallelVariantViewProps {
   /** 🆕 消息是否锁定（流式中不允许操作） */
   isLocked?: boolean;
   /** 🔧 继续执行回调（工具限制节点使用） */
-  onContinue?: () => void;
+  onContinue?: (variantId: string) => Promise<void> | void;
   /** 🆕 会话分支回调 */
   onBranchSession?: () => Promise<void>;
   /** ★ 中-8：存为笔记（移动端消息级操作栏溢出菜单） */
@@ -179,7 +180,7 @@ interface VariantCardProps {
   modelId: string;
   modelIcon?: string;
   isActive: boolean;
-  isLastVariant: boolean;
+  isLocked: boolean;
   /** 是否为移动端布局 */
   isMobile?: boolean;
   /** 变体索引（用于移动端滚动定位） */
@@ -193,7 +194,7 @@ interface VariantCardProps {
   scrollToVariant?: (index: number) => void;
   isBlockStreaming?: (blockId: string) => boolean;
   /** 🔧 继续执行回调（工具限制节点使用） */
-  onContinue?: () => void;
+  onContinue?: ParallelVariantViewProps['onContinue'];
 }
 
 const VariantCardImpl: React.FC<VariantCardProps> = ({
@@ -205,7 +206,7 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
   modelId,
   modelIcon,
   isActive,
-  isLastVariant,
+  isLocked,
   isMobile = false,
   variantIndex,
   onSwitch,
@@ -216,20 +217,26 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
   onContinue,
 }) => {
   const { t } = useTranslation('chatV2');
-  const [copied, setCopied] = useState(false);
   const [isOperating, setIsOperating] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const { pendingDeleteSessionId, requestDeleteConfirmation, resetDeleteConfirmation } = useDeleteConfirmation();
+  const confirmingDelete = pendingDeleteSessionId === variant.id;
   const [iconLoadFailed, setIconLoadFailed] = useState(false);
 
-  // P1-5: 复制反馈定时器卸载时清理，避免卸载后 setState
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-  }, []);
-
-  const isStreaming = variant.status === 'streaming';
-  const canCancel = variant.status === 'streaming' || variant.status === 'pending';
+  // A synced snapshot may belong to another window or device. Only this
+  // window's stream can be stopped here or emit a local completion event.
+  const local = useStore(store, s => s.currentStreamingMessageId === messageId && s.streamingVariantIds.has(variant.id));
+  const unconfirmed = isUnfinishedVariant(variant) && !local;
+  const isStreaming = local && variant.status === 'streaming';
+  const canCancel = local && isUnfinishedVariant(variant);
   const canRetry = variant.status === 'error' || variant.status === 'cancelled';
-  const canDelete = !isLastVariant && variant.status !== 'streaming';
+  const canDelete = !isLocked && !canCancel;
+  const actionLabel = (action: string) => `${action} · ${modelName} (${(variantIndex ?? 0) + 1})`;
+  const deleteLabel = t(confirmingDelete ? 'messageItem.actions.deleteConfirmTitle' : 'variant.delete');
+  const hasText = useStore(store, s => blockIds.some(id => {
+    const block = s.blocks.get(id);
+    return block?.messageId === messageId && block.type === 'content' && !!block.content?.trim();
+  }));
 
   // 图标地址变化时重置加载失败状态
   useEffect(() => {
@@ -237,9 +244,9 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
   }, [modelIcon]);
 
   // 🚀 P0修复：即时获取 blocks 用于操作回调（不订阅，避免不必要的重渲染）
-  const getBlocks = useCallback((): Block[] => {
+  const getBlocks = useCallback((ids = blockIds): Block[] => {
     const blocksMap = store.getState().blocks;
-    return blockIds
+    return ids
       .map((id) => blocksMap.get(id))
       .filter((b): b is Block => b !== undefined);
   }, [store, blockIds]);
@@ -275,49 +282,42 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
 
   // 🚀 P0修复：复制内容时即时获取 blocks
   const handleCopy = useCallback(async () => {
-    if (copied) return;
-    const blocks = getBlocks();
-    const contentBlocks = blocks.filter((b) => b.type === 'content');
-    const text = contentBlocks.map((b) => b.content || '').join('\n');
-    try {
-      await copyTextToClipboard(text);
-      setCopied(true);
-      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
-      showGlobalNotification('success', t('messageItem.actions.copySuccess'));
-    } catch (error: unknown) {
-      console.error('[VariantCard] Copy failed:', error);
-      showGlobalNotification('error', t('common:copy_failed'), t('messageItem.actions.copyFailed'));
-    }
-  }, [getBlocks, copied, t]);
+    // A terminal event may have just reordered this card, including an inactive one.
+    const latest = store.getState().getVariants(messageId).find(v => v.id === variant.id);
+    const text = extractMessageContentFromBlocks(
+      getBlocks(latest?.blockIds ?? []).filter(block => block.messageId === messageId)
+    );
+    if (!text) throw new Error(t('messageItem.actions.emptyContent'));
+    await copyTextToClipboard(text);
+  }, [getBlocks, messageId, store, variant.id, t]);
 
   // 切换（仅非激活卡片可切换）
   const handleSwitch = useCallback(() => {
-    if (!onSwitch || isActive) return;
+    if (!onSwitch || variant.status === 'error') return;
     if (typeof variantIndex === 'number') {
       scrollToVariant?.(variantIndex);
     }
-    onSwitch(variant.id);
-  }, [onSwitch, isActive, scrollToVariant, variantIndex, variant.id]);
-  const canSwitch = !!onSwitch && !isActive;
+    if (!isActive) onSwitch(variant.id);
+  }, [onSwitch, isActive, scrollToVariant, variantIndex, variant.id, variant.status]);
+  const canSwitch = !!onSwitch && variant.status !== 'error';
 
   // 取消
   const handleCancel = useCallback(async () => {
-    if (!onCancel || isOperating) return;
-    setIsOperating(true);
+    if (!onCancel || isCancelling) return;
+    setIsCancelling(true);
     try {
       await onCancel(variant.id);
     } catch (error: unknown) {
       console.error('[VariantCard] Cancel failed:', error);
       showGlobalNotification('error', getErrorMessage(error), t('variant.cancelFailed'));
     } finally {
-      setIsOperating(false);
+      setIsCancelling(false);
     }
-  }, [onCancel, isOperating, variant.id, t]);
+  }, [onCancel, isCancelling, variant.id, t]);
 
   // 重试
   const handleRetry = useCallback(async () => {
-    if (!onRetry || isOperating) return;
+    if (!onRetry || isOperating || isLocked) return;
     setIsOperating(true);
     try {
       await onRetry(variant.id);
@@ -327,11 +327,12 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
     } finally {
       setIsOperating(false);
     }
-  }, [onRetry, isOperating, variant.id, t]);
+  }, [onRetry, isOperating, isLocked, variant.id, t]);
 
   // 删除
   const handleDelete = useCallback(async () => {
-    if (!onDelete || isOperating) return;
+    if (!onDelete || isOperating || !canDelete || !requestDeleteConfirmation(variant.id)) return;
+    resetDeleteConfirmation();
     setIsOperating(true);
     try {
       await onDelete(variant.id);
@@ -341,59 +342,48 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
     } finally {
       setIsOperating(false);
     }
-  }, [onDelete, isOperating, variant.id, t]);
+  }, [onDelete, isOperating, canDelete, requestDeleteConfirmation, resetDeleteConfirmation, variant.id, t]);
 
   return (
     <div
       className={cn(
-        'flex flex-col rounded-xl border transition-all',
+        'flex flex-col rounded-xl border transition-colors motion-reduce:transition-none',
         'bg-card dark:bg-card/80',
         isActive
           ? 'border-primary/50 shadow-sm'
           : 'border-border hover:border-border/80',
-        isStreaming && 'border-primary/30',
-        // 移动端：固定宽度 + snap 对齐 + 高度上限（长内容由内部 CustomScrollArea 滚动，
+        !isActive && isStreaming && 'border-primary/30',
+        // 移动端：按面板宽度 + snap 对齐 + 高度上限（长内容由内部 CustomScrollArea 滚动，
         // 避免卡片撑满整页把横向 snap 滚动淹没）；桌面端：flex-1 自适应填满容器
         isMobile
-          ? 'w-[85vw] min-w-[280px] max-w-[320px] max-h-[60vh] shrink-0 snap-start'
-          : 'flex-1 min-w-[200px]'
+          ? 'w-[92%] min-w-0 max-w-[320px] max-h-[max(13rem,60dvh)] shrink-0 snap-start'
+          : 'flex-1 min-w-[200px] [@media(max-height:500px)]:max-h-[max(13rem,60dvh)]'
       )}
       data-variant-index={variantIndex}
+      role="group"
+      aria-label={`${(variantIndex ?? 0) + 1} · ${modelName}`}
       onClick={
-        canSwitch
+        canSwitch && !isActive
           ? (e) => {
               const target = e.target instanceof Element ? e.target : null;
-              const action = target?.closest('button, a, input, textarea, select, summary, [role="button"], [contenteditable="true"]');
-              if (action && action !== e.currentTarget) return;
+              if (!target || !e.currentTarget.contains(target) || e.defaultPrevented) return;
+              const action = target.closest('.variant-card-actions, button, a, input, textarea, select, summary, label, [role="button"], [role="link"], [role="menuitem"], [role="checkbox"], [contenteditable]:not([contenteditable="false"])');
+              if (action && e.currentTarget.contains(action)) return;
               const selection = window.getSelection();
-              if (selection && !selection.isCollapsed && e.currentTarget.contains(selection.anchorNode)) return;
+              if (selection && !selection.isCollapsed && (e.currentTarget.contains(selection.anchorNode) || e.currentTarget.contains(selection.focusNode))) return;
               handleSwitch();
             }
           : undefined
       }
-      onKeyDown={
-        canSwitch
-          ? (e) => {
-              if (e.target !== e.currentTarget) return;
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                handleSwitch();
-              }
-            }
-          : undefined
-      }
-      role={canSwitch ? 'button' : undefined}
-      tabIndex={canSwitch ? 0 : undefined}
     >
-      {/* 头部：模型信息 + 时间戳 */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-border/50">
-        <div className="flex items-center gap-2.5">
+      <CustomScrollArea fullHeight={false} className="min-h-0 flex-auto" viewportClassName="[overflow-wrap:anywhere]">
+        <div className="flex min-w-0 items-center gap-2.5 px-4 py-3 border-b border-border/50">
           {/* 模型图标 - 使用 ProviderIcon 自动识别供应商并显示对应图标；自定义图标加载失败时降级 */}
           {modelIcon && !iconLoadFailed ? (
             <img
               src={modelIcon}
-              alt={modelName}
-              className="w-7 h-7 rounded-full object-cover"
+              alt=""
+              className="w-7 h-7 shrink-0 rounded-full object-cover"
               onError={() => setIconLoadFailed(true)}
             />
           ) : (
@@ -405,21 +395,33 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
           )}
           {/* 模型名称 */}
           <div className="flex flex-col min-w-0 flex-1">
-            <span className="text-sm font-medium text-foreground line-clamp-2 break-all">
-              {modelName}
-            </span>
-            {variant.createdAt && (
-              <span className="text-xs text-muted-foreground">
-                {formatTimestamp(variant.createdAt)}
-              </span>
+            {canSwitch ? (
+              <DsButton
+                variant="ghost"
+                size="sm"
+                aria-pressed={isActive}
+                aria-label={t('variant.switchTo', { model: modelName })}
+                onClick={handleSwitch}
+                className="!h-auto !min-w-0 !justify-start !whitespace-normal !p-0 text-left !leading-snug [overflow-wrap:anywhere]"
+              >
+                {modelName}
+              </DsButton>
+            ) : (
+              <span className="text-sm font-medium text-foreground">{modelName}</span>
             )}
+            <span className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+              {variant.createdAt ? formatTimestamp(variant.createdAt) : null}
+              <span role="status" className="inline-flex min-w-0 items-center gap-1">
+                {!unconfirmed && <VariantStatusIcon status={variant.status} size="sm" />}
+                {unconfirmed ? t('variant.unconfirmed') : variant.status === 'interrupted'
+                  ? t('messageItem.truncation.interruptedBanner')
+                  : t(`variant.${variant.status}`)}
+              </span>
+            </span>
           </div>
         </div>
 
-      </div>
-
-      {/* 🚀 P0修复：使用与单变体一致的分组渲染逻辑（ActivityTimeline + BlockRenderer） */}
-      <CustomScrollArea className="min-h-[100px] flex-1" viewportClassName="px-4 py-3">
+        <div className="min-w-0 px-4 py-3" aria-busy={canCancel}>
         {blockIds.length > 0 ? (
           <div className="space-y-2">
             {(() => {
@@ -469,15 +471,16 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
               }
 
               // 渲染所有段落
-              return segments.map((segment) => {
+              return segments.map((segment, index) => {
                 if (segment.type === 'timeline') {
-                  // 🔧 P0修复：使用 ActivityTimelineWithStore 响应式订阅块状态变化
+                  // A limit before a later answer segment has already been handled.
                   return (
                     <ActivityTimelineWithStore
                       key={segment.key}
                       store={store}
                       blockIds={segment.blockIds}
-                      onContinue={onContinue}
+                      onContinue={!isLocked && onContinue && index === segments.length - 1
+                        ? () => onContinue(variant.id) : undefined}
                     />
                   );
                 } else {
@@ -493,62 +496,79 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
               });
             })()}
           </div>
-        ) : isStreaming ? (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <span className="inline-block w-2 h-4 bg-primary animate-pulse motion-reduce:animate-none" />
-            <span>{t('variant.streaming')}</span>
-          </div>
-        ) : variant.status === 'error' ? (
-          <p className="text-sm text-destructive">
-            {variant.error || t('variant.error')}
-          </p>
-        ) : variant.status === 'pending' ? (
-          <p className="text-sm text-muted-foreground">
-            {t('variant.pending')}
-          </p>
+        ) : variant.status === 'success' ? (
+          <p className="text-sm text-muted-foreground">{t('queue.bubble.empty')}</p>
         ) : null}
+        {variant.status === 'error' && variant.error && (
+          <p className="text-sm text-destructive whitespace-pre-wrap [overflow-wrap:anywhere]">
+            {variant.error}
+          </p>
+        )}
+        </div>
+        {hasSources && (
+          <div className="px-4 pb-3">
+            <SourcePanelV2 store={store} messageId={messageId} blockIds={blockIds} className="text-left" />
+          </div>
+        )}
       </CustomScrollArea>
 
-      {/* 🚀 P0修复：来源面板不传 blocks，让它自己订阅 */}
-      {/* P0-3: 按当前变体的 blockIds 过滤，避免把其他变体的来源串进本卡片 */}
-      {hasSources && (
-        <div className="px-4 pb-3">
-          <SourcePanelV2
-            store={store}
-            messageId={messageId}
-            blockIds={blockIds}
-            className="text-left"
-          />
-        </div>
-      )}
-
       {/* 底部工具栏 */}
-      <div className="isolate flex items-center justify-between px-3 py-2 border-t border-border/50 bg-muted/20">
+      <div className="isolate flex shrink-0 flex-wrap items-center justify-between gap-1 px-3 py-2 border-t border-border/50 bg-muted/20">
         {/* 操作按钮 */}
-        <div className="relative z-10 flex items-center gap-0.5">
+        <div className="variant-card-actions relative z-10 flex min-w-0 max-w-full flex-wrap items-center gap-0.5">
           {/* 复制 */}
-          <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); handleCopy(); }} aria-label={t('messageItem.actions.copy')} title={t('messageItem.actions.copy')}>
-            {copied ? <Check size={16} className="text-success" /> : <Copy size={16} />}
-          </DsButton>
+          <MessageCopyButton
+            onCopy={handleCopy}
+            disabled={!hasText}
+            label={actionLabel(t('messageItem.actions.copy'))}
+            source={{ store, variant }}
+          />
 
           {/* 重试（可重试状态） */}
           {canRetry && onRetry && (
-            <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); handleRetry(); }} disabled={isOperating} aria-label={t('variant.retry')} title={t('variant.retry')}>
+            <DsButton
+              variant="ghost"
+              size="icon"
+              onClick={() => void handleRetry()}
+              disabled={isOperating || isLocked}
+              aria-label={actionLabel(t('variant.retry'))}
+              title={t('variant.retry')}
+            >
               <ArrowCounterClockwise size={16} className={cn(isOperating && 'animate-spin motion-reduce:animate-none')} />
             </DsButton>
           )}
 
           {/* 取消（流式中） */}
           {canCancel && onCancel && (
-            <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); handleCancel(); }} disabled={isOperating} aria-label={t('variant.cancel')} title={t('variant.cancel')}>
+            <DsButton
+              variant="ghost"
+              size="icon"
+              onClick={() => void handleCancel()}
+              disabled={isCancelling || variant.status === 'pending' || variant.id.startsWith('var_pending_')}
+              aria-label={actionLabel(t('variant.cancel'))}
+              title={t('variant.cancel')}
+            >
               <Square size={16} />
             </DsButton>
           )}
 
           {/* 删除（非最后一个） */}
           {canDelete && onDelete && (
-            <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); handleDelete(); }} disabled={isOperating} className={isOperating ? undefined : 'hover:text-destructive'} aria-label={t('variant.delete')} title={t('variant.delete')}>
-              <Trash size={16} />
+            <DsButton
+              variant="ghost"
+              size={confirmingDelete ? 'sm' : 'icon'}
+              onClick={() => void handleDelete()}
+              onBlur={resetDeleteConfirmation}
+              onKeyDown={e => { if (e.key === 'Escape') resetDeleteConfirmation(); }}
+              disabled={isOperating}
+              className={confirmingDelete
+                ? 'max-w-full !h-auto min-h-[var(--button-height-sm)] !whitespace-normal !leading-snug [overflow-wrap:anywhere] text-destructive'
+                : 'hover:text-destructive'}
+              aria-label={actionLabel(deleteLabel)}
+              aria-live="polite"
+              title={deleteLabel}
+            >
+              {confirmingDelete ? deleteLabel : <Trash size={16} />}
             </DsButton>
           )}
         </div>
@@ -573,7 +593,40 @@ const VariantCard = React.memo(VariantCardImpl);
 // 子组件：消息级操作栏
 // ============================================================================
 
+/** The desktop footer lives outside the cards. Confirm the scope before deleting all answers. */
+export function ParallelMessageDeleteButton({ onDelete, disabled, pending, className }: {
+  onDelete: () => Promise<void>;
+  disabled: boolean;
+  pending: boolean;
+  className?: string;
+}) {
+  const { t } = useTranslation('chatV2');
+  return (
+    <AppMenu>
+      <AppMenuTrigger asChild>
+        <DsButton
+          variant="ghost"
+          size="icon"
+          disabled={disabled || pending}
+          className={cn(className, !disabled && !pending && 'hover:text-destructive')}
+          aria-label={t('messageItem.actions.delete')}
+          title={t('variant.deleteMessage')}
+        >
+          {pending ? <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" /> : <Trash size={16} />}
+        </DsButton>
+      </AppMenuTrigger>
+      <AppMenuContent align="start" width="max-content" className="[&_.app-menu-item-content]:!whitespace-normal">
+        <AppMenuItem onClick={onDelete} disabled={disabled || pending} destructive icon={<Trash size={16} />}>
+          {t('variant.deleteMessage')}
+        </AppMenuItem>
+      </AppMenuContent>
+    </AppMenu>
+  );
+}
+
 interface MessageLevelActionsProps {
+  store: StoreApi<ChatStore>;
+  activeVariant: Variant;
   messageId: string;
   compact: boolean;
   variants: Variant[];
@@ -590,6 +643,8 @@ interface MessageLevelActionsProps {
 }
 
 const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
+  store,
+  activeVariant,
   messageId,
   compact,
   variants,
@@ -607,19 +662,10 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
   const locale = i18n.resolvedLanguage ?? i18n.language;
   const [isRetryingAll, setIsRetryingAll] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [copied, setCopied] = useState(false);
   const { pendingDeleteSessionId, requestDeleteConfirmation, resetDeleteConfirmation } = useDeleteConfirmation();
 
-  // P1-5: 复制反馈定时器卸载时清理，避免卸载后 setState
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-  }, []);
-
   // 检查是否有正在流式的变体
-  const hasStreamingVariant = variants.some(
-    (v) => v.status === 'streaming' || v.status === 'pending'
-  );
+  const hasStreamingVariant = variants.some(isUnfinishedVariant);
 
   // 检查是否可以重试（有失败或已取消的变体，或全部完成）
   const canRetryAll = !isLocked && !hasStreamingVariant;
@@ -634,7 +680,6 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
       await onRetryAll();
     } catch (error: unknown) {
       console.error('[MessageLevelActions] Retry all failed:', error);
-      showGlobalNotification('error', getErrorMessage(error));
     } finally {
       setIsRetryingAll(false);
     }
@@ -652,19 +697,6 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
       setIsDeleting(false);
     }
   }, [onDeleteMessage, isDeleting, canDelete]);
-
-  const handleCopy = useCallback(async () => {
-    if (!onCopy || copied) return;
-    try {
-      await onCopy();
-      setCopied(true);
-      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
-    } catch (error: unknown) {
-      console.error('[MessageLevelActions] Copy failed:', error);
-      showGlobalNotification('error', getErrorMessage(error));
-    }
-  }, [onCopy, copied]);
 
   const [isBranching, setIsBranching] = useState(false);
   const handleBranch = useCallback(async () => {
@@ -730,13 +762,9 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
       ? 'mt-3 max-w-thread mx-auto'
       : 'mt-3 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity max-w-thread mx-auto'}>
       <div className="isolate flex flex-wrap items-center gap-1">
-        <div className="relative z-10 flex shrink-0 items-center gap-1">
+        <div className="variant-card-actions relative z-10 flex shrink-0 items-center gap-1">
           {/* 复制按钮 */}
-        {onCopy && (
-          <DsButton variant="ghost" size="icon" iconOnly onClick={handleCopy} aria-label={t('messageItem.actions.copy')} title={t('messageItem.actions.copy')}>
-            {copied ? <Check size={16} className="text-success" /> : <Copy size={16} />}
-          </DsButton>
-        )}
+          <MessageCopyButton onCopy={onCopy} source={{ store, variant: activeVariant }} />
 
         {/* 会话分支按钮 */}
         {!compact && onBranchSession && (
@@ -754,23 +782,7 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
 
         {/* 删除消息按钮（带确认） */}
         {!compact && onDeleteMessage && (
-          <AppMenu>
-            <AppMenuTrigger asChild>
-              <DsButton variant="ghost" size="icon" iconOnly disabled={!canDelete || isDeleting} className={!canDelete || isDeleting ? undefined : 'hover:text-destructive'} aria-label={t('messageItem.actions.delete')} title={t('messageItem.actions.delete')}>
-                {isDeleting ? <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" /> : <Trash size={16} />}
-              </DsButton>
-            </AppMenuTrigger>
-            <AppMenuContent align="start" width={180}>
-              <AppMenuItem
-                onClick={handleDelete}
-                disabled={!canDelete || isDeleting}
-                destructive
-                icon={<Trash size={16} />}
-              >
-                {t('variant.deleteMessage')}
-              </AppMenuItem>
-            </AppMenuContent>
-          </AppMenu>
+          <ParallelMessageDeleteButton onDelete={handleDelete} disabled={!canDelete} pending={isDeleting} />
         )}
 
         {/* ★ 中-8：次要动作溢出菜单（存为笔记 / 导出 Markdown），
@@ -788,7 +800,14 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
                 <DotsThree size={16} />
               </DsButton>
             </AppMenuTrigger>
-            <AppMenuContent align="start" width={180} className={compact ? '[&_.app-menu-item]:!min-h-[var(--touch-target-size)]' : undefined}>
+            <AppMenuContent
+              align="start"
+              width="max-content"
+              className={cn(
+                '[&_.app-menu-item-content]:!whitespace-normal',
+                compact && '[&_.app-menu-item]:!min-h-[var(--touch-target-size)]',
+              )}
+            >
               {compact && onBranchSession && (
                 <AppMenuItem onClick={handleBranch} disabled={isLocked || isBranching} icon={<GitBranch size={16} />}>
                   {t('messageItem.actions.branch')}
@@ -829,7 +848,7 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
         {/* ★ 中-8：时间戳 + 聚合 Token 用量（对齐单变体消息 footer 的元信息） */}
         {timestamp && (
           <span
-            className="ml-1 select-none text-2xs text-muted-foreground/70"
+            className="ml-1 select-none text-caption text-muted-foreground/70"
             title={new Date(timestamp).toLocaleString(locale)}
           >
             {new Date(timestamp).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}
@@ -882,9 +901,11 @@ export const ParallelVariantView: React.FC<ParallelVariantViewProps> = ({
   // 检测移动端（< 768px）
   const { isSmallScreen } = useBreakpoint();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [previewId, setPreviewId] = useState<string>();
 
   // 滚动到指定变体卡片
   const scrollToVariant = useCallback((index: number, smooth: boolean = true) => {
+    setPreviewId(undefined);
     if (!scrollContainerRef.current) return;
 
     const container = scrollContainerRef.current;
@@ -903,151 +924,96 @@ export const ParallelVariantView: React.FC<ParallelVariantViewProps> = ({
       // 目标位置：使卡片居中
       const scrollTarget = container.scrollLeft + cardOffsetFromContainer - (containerRect.width - cardRect.width) / 2;
 
-      container.scrollTo({
+      container.scrollTo?.({
         left: Math.max(0, scrollTarget),
-        behavior: smooth ? 'smooth' : 'instant',
+        behavior: smooth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant',
       });
     }
   }, []);
 
-  // 🔧 修复：初始加载时滚动到 activeVariantId 对应的变体位置
-  // 使用 ref 追踪是否已完成首次滚动，避免每次 variants 更新都触发滚动
-  const initialScrollDoneRef = useRef(false);
-
+  // Failed answers and read-only conversations can be browsed without changing
+  // the persisted answer. Keep navigation anchored to the card being read.
+  const activeIndex = Math.max(0, variants.findIndex(v => v.id === activeVariantId));
+  const previewIndex = variants.findIndex(v => v.id === previewId);
+  const currentIndex = previewIndex < 0 ? activeIndex : previewIndex;
+  const hasCards = variants.length > 1;
   useEffect(() => {
-    // 只在首次加载时执行滚动
-    if (initialScrollDoneRef.current) return;
-    if (!activeVariantId || variants.length < 2) return;
+    if (!hasCards) return;
+    const frame = requestAnimationFrame(() => scrollToVariant(activeIndex, false));
+    return () => cancelAnimationFrame(frame);
+  }, [messageId, activeVariantId, activeIndex, isSmallScreen, hasCards, scrollToVariant]);
 
-    // 找到 activeVariantId 对应的索引
-    const activeIndex = variants.findIndex(v => v.id === activeVariantId);
-
-    // 如果不是第一个变体，需要滚动到对应位置
-    if (activeIndex > 0) {
-      // 使用 requestAnimationFrame 确保 DOM 已渲染
-      requestAnimationFrame(() => {
-        // 初始加载时使用 instant 避免用户看到滚动动画
-        scrollToVariant(activeIndex, false);
-        initialScrollDoneRef.current = true;
-      });
-    } else {
-      // 第一个变体无需滚动，标记为已完成
-      initialScrollDoneRef.current = true;
+  const browse = (index: number) => {
+    const target = variants[index];
+    if (!target) return;
+    scrollToVariant(index);
+    if (target.status === 'error' || !onSwitchVariant) {
+      setPreviewId(target.id);
+    } else if (target.id !== activeVariantId) {
+      onSwitchVariant(target.id);
     }
-  }, [isSmallScreen, activeVariantId, variants, scrollToVariant]);
+  };
 
-  // 至少需要 2 个变体才显示并行视图
-  if (variants.length < 2) {
-    return null;
-  }
-
-  const isLastVariant = variants.length <= 1;
+  if (!hasCards) return null;
+  const locked = isLocked || variants.some(isUnfinishedVariant);
 
   return (
-    <div className={cn('w-full', className)}>
-      {/* 变体导航栏：左箭头 + 指示器圆点 + 右箭头 */}
-      {variants.length > 1 && (() => {
-        const activeIndex = variants.findIndex(v => v.id === activeVariantId);
-        const hasPrev = activeIndex > 0;
-        const hasNext = activeIndex < variants.length - 1;
-        return (
-          <div className="flex items-center justify-center gap-2 mb-3">
-            {/* 左箭头 */}
-            {/* eslint-disable-next-line ds-components/no-native-button -- 24px 紧凑视觉 + 伪元素扩大触控区的导航箭头，共享按钮组件 的 icon 尺寸体系不适配 */}
-            <button
-              type="button"
-              onClick={() => {
-                if (hasPrev) {
-                  scrollToVariant(activeIndex - 1);
-                  onSwitchVariant?.(variants[activeIndex - 1].id);
-                }
-              }}
-              disabled={!hasPrev}
-              className={cn(
-                // 视觉 24px，透明伪元素扩大触控命中区至 ~44px
-                'p-1 rounded-md transition-colors relative after:absolute after:-inset-2.5 after:content-[\'\']',
-                hasPrev
-                  ? 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] cursor-pointer'
-                  : 'text-muted-foreground/20 cursor-default'
-              )}
-              aria-label={t('variant.switchToVariant', { index: Math.max(1, activeIndex)})}
-              title={t('variant.switchToVariant', { index: Math.max(1, activeIndex)})}
-            >
-              <CaretLeft size={16} />
-            </button>
-
-            {/* 指示器圆点（★ 低-10：加大间距 + 扩横向命中区，圆点更易点中） */}
-            <div className="flex items-center gap-4">
-              {variants.map((variant, index) => {
-                const isActive = variant.id === activeVariantId;
-                return (
-                  <DsButton
-                    key={variant.id}
-                    variant="ghost"
-                    size="icon"
-                    iconOnly
-                    onClick={() => {
-                      scrollToVariant(index);
-                      if (onSwitchVariant && !isActive) {
-                        onSwitchVariant(variant.id);
-                      }
-                    }}
-                    className={cn(
-                      '!rounded-full flex-shrink-0 !p-0',
-                      // P1-9: 圆点视觉 10px，用透明伪元素扩大命中区（纵向 ±17px → 10+34=44px；
-                      // ★ 低-10：gap 提到 16px 后横向可外扩到 ±8px 而不压相邻点，横向命中约 26px）
-                      'relative after:absolute after:content-[\'\'] after:-inset-x-2 after:-inset-y-[17px]',
-                      isActive
-                        ? 'variant-indicator-dot-active bg-primary'
-                        : 'variant-indicator-dot bg-muted-foreground/30 hover:bg-muted-foreground/50'
-                    )}
-                    aria-current={isActive ? 'true' : undefined}
-                    aria-label={t('variant.switchToVariant', { index: index + 1})}
-                  />
-                );
-              })}
-            </div>
-
-            {/* 右箭头 */}
-            {/* eslint-disable-next-line ds-components/no-native-button -- 24px 紧凑视觉 + 伪元素扩大触控区的导航箭头，共享按钮组件 的 icon 尺寸体系不适配 */}
-            <button
-              type="button"
-              onClick={() => {
-                if (hasNext) {
-                  scrollToVariant(activeIndex + 1);
-                  onSwitchVariant?.(variants[activeIndex + 1].id);
-                }
-              }}
-              disabled={!hasNext}
-              className={cn(
-                // 视觉 24px，透明伪元素扩大触控命中区至 ~44px
-                'p-1 rounded-md transition-colors relative after:absolute after:-inset-2.5 after:content-[\'\']',
-                hasNext
-                  ? 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] cursor-pointer'
-                  : 'text-muted-foreground/20 cursor-default'
-              )}
-              aria-label={t('variant.switchToVariant', { index: Math.min(variants.length, activeIndex + 2)})}
-              title={t('variant.switchToVariant', { index: Math.min(variants.length, activeIndex + 2)})}
-            >
-              <CaretRight size={16} />
-            </button>
-          </div>
-        );
-      })()}
+    <div className={cn('w-full min-w-0', className)}>
+      <div role="group" aria-label={t('variant.switcher')} className="variant-navigation flex min-w-0 items-center justify-center mb-2">
+        <DsButton
+          variant="ghost"
+          size="icon"
+          onClick={() => browse(currentIndex - 1)}
+          disabled={currentIndex === 0}
+          aria-label={t('variant.prevVariant')}
+          title={t('variant.prevVariant')}
+        >
+          <CaretLeft size={16} />
+        </DsButton>
+        <div className="flex min-w-0 overflow-x-auto">
+          {variants.map((variant, index) => {
+            const name = resolveVariantModelDisplayName(variant, getModelDisplayName);
+            return (
+              <DsButton
+                key={variant.id}
+                variant="ghost"
+                size="icon"
+                onClick={() => browse(index)}
+                className="!p-0"
+                aria-current={index === currentIndex ? 'true' : undefined}
+                aria-label={`${t('variant.switchToVariant', { index: index + 1 })} · ${name}`}
+                title={name}
+              >
+                <span className={cn(
+                  'h-2.5 rounded-full',
+                  index === currentIndex ? 'w-6 bg-primary' : 'w-2.5 bg-muted-foreground/40',
+                )} />
+              </DsButton>
+            );
+          })}
+        </div>
+        <DsButton
+          variant="ghost"
+          size="icon"
+          onClick={() => browse(currentIndex + 1)}
+          disabled={currentIndex === variants.length - 1}
+          aria-label={t('variant.nextVariant')}
+          title={t('variant.nextVariant')}
+        >
+          <CaretRight size={16} />
+        </DsButton>
+      </div>
 
       {/* 变体卡片容器 */}
       <CustomScrollArea
         viewportRef={scrollContainerRef}
         orientation="horizontal"
         fullHeight={false}
-        className={cn(
-          'w-full',
-          isSmallScreen && '-mx-4'
-        )}
+        className="w-full min-w-0"
         viewportClassName={cn(
           'flex gap-4 pb-2',
           // 移动端保留 snap 对齐；桌面端变体较多时由同一横向 viewport 承载。
-          isSmallScreen && 'snap-x snap-mandatory px-4'
+          isSmallScreen && 'snap-x snap-mandatory'
         )}
       >
         {/* 🚀 P0修复：传递 blockIds 而非 blocks；按 id 回调直接透传，保持引用稳定以命中 VariantCard 的 memo */}
@@ -1056,7 +1022,7 @@ export const ParallelVariantView: React.FC<ParallelVariantViewProps> = ({
 
           return (
             <VariantCard
-              key={variant.id}
+              key={`${messageId}:${variant.id}`}
               store={store}
               messageId={messageId}
               variant={variant}
@@ -1065,7 +1031,7 @@ export const ParallelVariantView: React.FC<ParallelVariantViewProps> = ({
               modelId={variant.modelId}
               modelIcon={getModelIcon?.(variant.modelId)}
               isActive={isActive}
-              isLastVariant={isLastVariant}
+              isLocked={locked}
               isMobile={isSmallScreen}
               variantIndex={index}
               onSwitch={onSwitchVariant}
@@ -1082,6 +1048,8 @@ export const ParallelVariantView: React.FC<ParallelVariantViewProps> = ({
       {/* 🆕 消息级操作栏：全部重试 + 删除消息 */}
       {!hideMessageLevelActions && (
         <MessageLevelActions
+          store={store}
+          activeVariant={variants[activeIndex]}
           messageId={messageId}
           compact={isSmallScreen}
           variants={variants}

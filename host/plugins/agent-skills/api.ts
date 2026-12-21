@@ -305,7 +305,7 @@ export interface AgentSkillsService {
   listPackageFiles(path: string): Promise<SkillPackageFileEntry[]>;
   readFile(path: string): Promise<SkillFileContent>;
   create(basePath: string, skillId: string, content: string): Promise<SkillFileContent>;
-  update(path: string, content: string): Promise<SkillFileContent>;
+  update(path: string, content: string, expectedContent?: string): Promise<SkillFileContent>;
   delete(path: string): Promise<null>;
   importZip(zipPath: string, basePath: string, overwrite: boolean, dryRun: boolean | null | undefined): Promise<SkillImportZipResult>;
   tapCatalog(repoUrl: string): Promise<TapCatalog>;

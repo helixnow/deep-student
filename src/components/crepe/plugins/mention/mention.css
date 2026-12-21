@@ -7,6 +7,7 @@
  * （--notes-radius-popup / --notes-popover-shadow / 150ms scale+opacity 入场）
  */
 
+.crepe-turn-suggest-anchor,
 .crepe-mention-suggest-anchor {
   z-index: 0;
 }
@@ -23,6 +24,7 @@
   }
 }
 
+.crepe-turn-suggest,
 .crepe-mention-suggest {
   position: fixed;
   z-index: var(--z-popover);
@@ -42,11 +44,13 @@
   transform-origin: top left;
 }
 
+.crepe-turn-suggest.crepe-turn-suggest--enter,
 .crepe-mention-suggest.crepe-mention-suggest--enter {
   animation: crepe-suggest-enter var(--notes-popup-enter-duration, 150ms)
     var(--dropdown-ease, ease-out);
 }
 
+.crepe-turn-suggest__item,
 .crepe-mention-suggest__item {
   display: block;
   width: 100%;
@@ -65,7 +69,9 @@
   text-overflow: ellipsis;
 }
 
+.crepe-turn-suggest__item:hover,
 .crepe-mention-suggest__item:hover,
+.crepe-turn-suggest__item--active,
 .crepe-mention-suggest__item--active {
   background: hsl(var(--accent));
   color: hsl(var(--accent-foreground));
@@ -141,6 +147,7 @@
 }
 
 /* 底部提示行（与 wikilink 浮层同参数；mention 暂未使用，保持视觉契约） */
+.crepe-turn-suggest__hint,
 .crepe-mention-suggest__hint {
   margin-top: 0.25rem;
   padding: 0.35rem 0.55rem 0.2rem;
@@ -155,6 +162,7 @@
 
 /* 触屏：候选行放大到 ≥44px 触控目标 */
 @media (pointer: coarse) {
+  .crepe-turn-suggest__item,
   .crepe-mention-suggest__item {
     min-height: 44px;
     display: flex;
@@ -164,6 +172,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .crepe-turn-suggest.crepe-turn-suggest--enter,
   .crepe-mention-suggest.crepe-mention-suggest--enter {
     animation: none;
   }

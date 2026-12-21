@@ -14,7 +14,7 @@ import { noteResourceRepos, vfsRepoCall } from './resource-deps.ts';
 import { runWithoutChangeLogEcho } from '../../vfs-repos/api.ts';
 import { notesLog } from './log.ts';
 import { decodeJson, decodeJsonExact } from './json.ts';
-import { charCount, rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
+import { charCount, rustTrim, takeChars, utf8ByteLength } from '../../../platform/util/index.ts';
 import { nowEpochNanos, parseRfc3339, toRfc3339Opts } from '../../../platform/time/index.ts';
 
 let defaultConnection: SqlExecutor | null = null;
@@ -113,10 +113,17 @@ function noteFromRow(row: NoteRow, exactProps: boolean): VfsNote {
   };
 }
 
+const MAX_TITLE_CHARS = 500;
+
+function numberedTitle(title: string, index: number): string {
+  const suffix = ` (${index})`;
+  return takeChars(title, MAX_TITLE_CHARS - suffix.length) + suffix;
+}
+
 function validateTitle(title: string): void {
   if (rustTrim(title).length === 0) invalidParam('title', '标题不能为空');
-  if (charCount(title) > 500) invalidParam('title', '标题过长（最多 500 个字符）');
-  if (/[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/.test(title)) {
+  if (charCount(title) > MAX_TITLE_CHARS) invalidParam('title', '标题过长（最多 500 个字符）');
+  if (/(?!\t)\p{Cc}/u.test(title)) {
     invalidParam('title', '标题不能包含换行等控制字符');
   }
 }
@@ -133,7 +140,7 @@ function validateTags(tags: readonly string[]): void {
   if (tags.length > 100) invalidParam('tags', '标签数量超出上限（最多 100 个）');
   for (const tag of tags) {
     if (charCount(tag) > 100) invalidParam('tags', '标签过长（最多 100 个字符）');
-    if (/[\u0000-\u001f\u007f-\u009f]/.test(tag)) invalidParam('tags', '标签不能包含控制字符');
+    if (/\p{Cc}/u.test(tag)) invalidParam('tags', '标签不能包含控制字符');
   }
 }
 
@@ -409,7 +416,9 @@ function normalizeUnresolvedLinkNorm(rawDisplayTitle: string): string {
   if (!trimmed.includes('/') && !trimmed.includes('\\')) return trimmed.toLowerCase();
   const segments = trimmed.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
     .split('/').map((seg) => rustTrim(seg)).filter((seg) => seg.length > 0);
-  return segments.length === 0 ? trimmed.toLowerCase() : segments.join('/').toLowerCase();
+  // Keep paths out of the shipped LOWER(title) trigger. A later literal
+  // title containing a slash must not steal a qualified folder link.
+  return 'PATH://' + (segments.length === 0 ? trimmed : segments.join('/')).toLowerCase();
 }
 
 interface CatalogNoteEntry {
@@ -548,26 +557,27 @@ function createNoteLinkResolutionCatalog(conn: SqlExecutor) {
 }
 
 function collectNoteUnresolvedMatchNorms(conn: SqlExecutor, note: VfsNote): string[] {
-  const norms = new Set<string>();
-  const titleLower = rustTrim(note.title).toLowerCase();
-  if (titleLower.length > 0) norms.add(titleLower);
+  const norms = new Set<string>([NOTE_ID_PREFIX + note.id]);
+  const addTitle = (value: string) => {
+    for (const ext of ['', '.md', '.markdown']) norms.add(normalizeUnresolvedLinkNorm(value + ext));
+  };
+  const title = rustTrim(note.title);
+  addTitle(title);
   for (const alias of extractNoteAliasesFromPropsObject(note.props)) {
-    const lower = rustTrim(alias).toLowerCase();
-    if (lower.length > 0) norms.add(lower);
+    norms.add(normalizeUnresolvedLinkNorm(alias));
   }
-  if (titleLower.length > 0) {
-    let chains: string[][] = [];
-    try {
-      chains = noteResourceRepos().folders.listActiveItemAncestorTitles?.(conn, 'note', note.id) ?? [];
-    } catch (error) {
-      notesLog.debugError('[VFS::NoteRepo] folder ancestor lookup failed', error);
-      chains = [];
-    }
-    for (const chain of chains) {
-      const segments = chain.map((title) => rustTrim(title).toLowerCase()).filter((seg) => seg.length > 0);
-      for (let i = 0; i < segments.length; i += 1) {
-        norms.add(`${segments.slice(i).join('/')}/${titleLower}`);
-      }
+  let chains: string[][] = [];
+  try {
+    chains = noteResourceRepos().folders.listActiveItemAncestorTitles?.(conn, 'note', note.id) ?? [];
+  } catch (error) {
+    notesLog.debugError('[VFS::NoteRepo] folder ancestor lookup failed', error);
+  }
+  for (const chain of [[], ...chains]) {
+    const segments = chain.map((part) => rustTrim(part)).filter(Boolean);
+    for (let i = 0; i < Math.max(1, segments.length); i += 1) {
+      const folder = segments.slice(i).join('/');
+      addTitle(`${folder}/${title}`);
+      if (stripMarkdownExt(title) !== title) addTitle(`${folder}/${stripMarkdownExt(title)}`);
     }
   }
   return [...norms];
@@ -650,7 +660,20 @@ export function extractNoteLinks(content: string): ParsedNoteLink[] {
     if (inCode(startByte)) continue;
     const id = content.slice(idStart, idEnd);
     if (id.length === 0) continue;
-    links.push({ raw_target: id, heading: null, alias: null, position: startByte, kind: 'noteref' });
+    // Keep the URI byte offset used by existing indexes, but carry the
+    // visible label and decoded anchor of [label](note://id#heading).
+    const labelStart = content.startsWith('](', start - 2) ? content.lastIndexOf('[', start - 2) : -1;
+    const label = labelStart >= 0 ? content.slice(labelStart + 1, start - 2) : '';
+    const suffix = label && !/[\]\r\n]/.test(label)
+      ? /^(?:\?[^\s)#]*)?(?:#([^\s)]*))?\)/.exec(content.slice(idEnd))
+      : null;
+    const rawHeading = suffix?.[1];
+    let heading: string | null = null;
+    if (rawHeading) {
+      try { heading = rustTrim(decodeURIComponent(rawHeading)) || null; }
+      catch { heading = rawHeading; } // Preserve malformed escapes as literal heading text.
+    }
+    links.push({ raw_target: id, heading, alias: suffix ? rustTrim(label) || null : null, position: startByte, kind: 'noteref' });
   }
   return links.sort((a, b) => a.position - b.position);
 }
@@ -659,49 +682,110 @@ export function extractNoteLinks(content: string): ParsedNoteLink[] {
 // explicit, case-sensitive IDs out of that namespace, even for a title equal
 // to the literal URI. This is local derived data, never sent over sync.
 const NOTE_ID_PREFIX = 'NOTE://';
+const AUTOCOMPLETE_NOTE_ID = /^note_[A-Za-z0-9_-]{10}$/;
 
 function resolveIncomingNoteRefs(conn: SqlExecutor, id: string): void {
   conn.run(`UPDATE note_links SET target_id=?1
-    WHERE target_id IS NULL AND target_title_norm=?2 AND link_type='noteref' AND target_title=?1
+    WHERE target_id IS NULL AND target_title_norm=?2 AND target_title=?1
       AND EXISTS (SELECT 1 FROM notes WHERE id=?1 AND deleted_at IS NULL)`, [id, NOTE_ID_PREFIX + id]);
 }
 
 // A pre-upgrade index may already point to a namesake after a purge. Recover
 // the written ID from the original byte position, not the cached target/title.
 // Leave resolved title links alone: their targets may since have been renamed.
-function repairLegacyNoteRefs(conn: SqlExecutor, batchSize: number): void {
+function repairLegacyNoteRefs(conn: SqlExecutor, batchSize: number, rebuilt: boolean): void {
+  const owner = noteResourceRepos().noteOwnerWrites;
+  // A legacy [[id|title]] and a title link have identical old graph rows. Read
+  // their bodies in batches once, including sources still in the trash.
+  const upgrade = !vfsRepoCall(() => owner.isNoteLinkIdentityRepairDoneWithConn(conn));
+  const candidates = upgrade
+    ? (rebuilt ? 'n.deleted_at IS NOT NULL' : '1')
+    : "l.link_type='noteref' AND l.target_title_norm != ('NOTE://' || l.target_title)";
   let after = '';
   const size = Math.min(2000, Math.max(1, batchSize));
   for (;;) {
     const sources = conn.all<{ id: string; resource_id: string }>(
       `SELECT l.source_id AS id, n.resource_id FROM note_links l JOIN notes n ON n.id=l.source_id
-       WHERE l.source_id > ?1 AND l.link_type='noteref' AND l.target_title_norm != (?2 || l.target_title)
-       GROUP BY l.source_id ORDER BY l.source_id LIMIT ?3`, [after, NOTE_ID_PREFIX, size]);
-    if (sources.length === 0) return;
+       WHERE l.source_id > ?1 AND ${candidates}
+       GROUP BY l.source_id ORDER BY l.source_id LIMIT ?2`, [after, size]);
+    if (sources.length === 0) break;
     noteTransaction(conn, () => {
       const bodies = vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
         conn, sources.map((row) => row.resource_id)));
       for (const source of sources) {
         for (const link of extractNoteLinks(bodies.get(source.resource_id) ?? '')) {
-          if (link.kind !== 'noteref') continue;
           const id = rustTrim(link.raw_target);
+          if (link.kind !== 'noteref' && !AUTOCOMPLETE_NOTE_ID.test(id)) {
+            // Older clients substituted the owner's title for an alias or path.
+            // Preserve literal title bindings even when their owner was renamed.
+            if (upgrade) {
+              conn.run(`UPDATE note_links SET target_title=?1, target_title_norm=?2, target_id=NULL
+                WHERE source_id=?3 AND position=?4 AND link_type='wikilink'
+                  AND target_title_norm!=?5 AND target_title_norm!=?6`,
+              [id, normalizeUnresolvedLinkNorm(id), source.id, link.position,
+                NOTE_ID_PREFIX + id, /[\\/]/.test(id) ? normalizeUnresolvedLinkNorm(id) : id.toLowerCase()]);
+            }
+            continue;
+          }
           conn.run(`UPDATE note_links SET target_title=?1, target_title_norm=?2,
-            target_id=(SELECT id FROM notes WHERE id=?1 AND deleted_at IS NULL)
-            WHERE source_id=?3 AND position=?4 AND link_type='noteref'`,
-          [id, NOTE_ID_PREFIX + id, source.id, link.position]);
+            target_id=(SELECT id FROM notes WHERE id=?1 AND deleted_at IS NULL), heading=?6, alias=?7
+            WHERE source_id=?3 AND position=?4 AND link_type=?5`,
+          [id, NOTE_ID_PREFIX + id, source.id, link.position, link.kind, link.heading, link.alias]);
         }
       }
     });
     after = sources[sources.length - 1]!.id;
   }
+  if (upgrade) vfsRepoCall(() => owner.markNoteLinkIdentityRepairDoneWithConn(conn, Date.now()));
 }
 
-// In a single download a replacement title may arrive before its old owner
-// is purged, so the INSERT trigger could not resolve the now-dangling title.
-const linkedNoteJoin = `LEFT JOIN notes t ON t.deleted_at IS NULL AND t.id=COALESCE(l.target_id,
-  CASE WHEN l.link_type='wikilink' THEN
-    (SELECT id FROM notes WHERE title=l.target_title COLLATE NOCASE AND deleted_at IS NULL ORDER BY id LIMIT 1)
-  END)`;
+interface StoredLink {
+  target_id: string | null;
+  target_title: string;
+  target_title_norm: string;
+  link_type: string;
+  heading: string | null;
+  alias: string | null;
+  position: number;
+}
+
+interface SourceLink extends StoredLink {
+  source_id: string;
+  title: string;
+  updated_at: string;
+}
+
+// Alias properties and folder membership can change without touching a
+// source note. Only literal titles and explicit IDs are durable bindings.
+// Resolve the other rows against one lazy snapshot per query, in ID order.
+function createPendingLinkResolver(conn: SqlExecutor) {
+  const catalog = createNoteLinkResolutionCatalog(conn);
+  type Owner = { id: string; title: string };
+  const owners = new Map<string, Owner | undefined>();
+  return (row: StoredLink): Owner | undefined => {
+    const target = row.target_title;
+    if (row.link_type === 'noteref' || row.target_title_norm === NOTE_ID_PREFIX + target) {
+      return conn.get<Owner>('SELECT id, title FROM notes WHERE id=?1 AND deleted_at IS NULL', [target]);
+    }
+    if (!owners.has(target)) {
+      owners.set(target, catalog.resolveByPath(target) ?? catalog.resolveByTitle(target) ?? catalog.resolveByAlias(target));
+    }
+    return owners.get(target);
+  };
+}
+
+function incomingLinks(conn: SqlExecutor, note: VfsNote): SourceLink[] {
+  const norms = collectNoteUnresolvedMatchNorms(conn, note);
+  const resolve = createPendingLinkResolver(conn);
+  return conn.all<SourceLink>(
+    `SELECT l.*, n.title, n.updated_at
+     FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
+     WHERE l.source_id != ? AND (l.target_id = ? OR
+       (l.target_id IS NULL AND l.target_title_norm IN (${norms.map(() => '?').join(',')})))
+     ORDER BY n.updated_at DESC, l.source_id ASC, l.position ASC`,
+    [note.id, note.id, ...norms],
+  ).filter((row) => row.target_id === note.id || resolve(row)?.id === note.id);
+}
 
 export const noteRepository = {
   getNote(id: string, conn?: SqlExecutor): VfsNote | null {
@@ -1376,7 +1460,7 @@ export const noteRepository = {
     noteRevisionRepository.snapshot(conn, id, 'baseline');
     let restoredTitle: string | null = null;
     for (let index = 0; index < 1000; index += 1) {
-      const candidate = index === 0 ? note.title : `${note.title} (${index})`;
+      const candidate = index === 0 ? note.title : numberedTitle(note.title, index);
       const changed = conn.run(`UPDATE notes SET deleted_at=NULL, title=?1, updated_at=?2
         WHERE id=?3 AND deleted_at IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM notes WHERE title=?1 AND deleted_at IS NULL AND id != ?3)`,
@@ -1395,10 +1479,10 @@ export const noteRepository = {
   generateUniqueNoteTitle(conn: SqlExecutor, baseTitle: string, excludeId: string | null): string {
     if (!this.noteTitleExists(conn, baseTitle, excludeId)) return baseTitle;
     for (let index = 1; index < 100; index += 1) {
-      const candidate = `${baseTitle} (${index})`;
+      const candidate = numberedTitle(baseTitle, index);
       if (!this.noteTitleExists(conn, candidate, excludeId)) return candidate;
     }
-    return `${baseTitle} (${Date.now()})`;
+    return numberedTitle(baseTitle, Date.now());
   },
 
   noteTitleExists(conn: SqlExecutor, title: string, excludeId: string | null): boolean {
@@ -1613,31 +1697,25 @@ export const noteRepository = {
         if (target.length === 0) continue;
         let resolved = conn.get<{ id: string; title: string }>(
           'SELECT id, title FROM notes WHERE id=?1 AND deleted_at IS NULL', [target]);
-        if (resolved === undefined && link.kind === 'wikilink') {
-          if (target.includes('/') || target.includes('\\')) {
-            const cat = getCatalog();
-            resolved = cat.resolveByPath(target) ?? cat.resolveByTitle(target) ?? cat.resolveByAlias(target);
+        // Autocomplete writes [[note_<nanoid>|label]] for duplicate titles.
+        // A deleted ID must never enter the title resolver on a rebuild.
+        const byId = link.kind === 'noteref' || resolved !== undefined || AUTOCOMPLETE_NOTE_ID.test(target);
+        if (!byId && !/[\\/]/.test(target)) {
+          const asciiOrCaseless = !/\P{ASCII}/u.test(target) || target.toLowerCase() === target.toUpperCase();
+          if (asciiOrCaseless) {
+            resolved = conn.get<{ id: string; title: string }>(
+              'SELECT id, title FROM notes WHERE deleted_at IS NULL AND title=?1 COLLATE NOCASE ORDER BY id ASC LIMIT 1', [target]);
           } else {
-            const asciiOrCaseless = !/[^\x00-\x7f]/.test(target) || target.toLowerCase() === target.toUpperCase();
-            if (asciiOrCaseless) {
-              resolved = conn.get<{ id: string; title: string }>(
-                'SELECT id, title FROM notes WHERE deleted_at IS NULL AND title=?1 COLLATE NOCASE ORDER BY id ASC LIMIT 1', [target]);
-            }
-            if (resolved === undefined) {
-              const cat = getCatalog();
-              resolved = cat.resolveByTitle(target) ?? cat.resolveByAlias(target);
-            }
+            const match = getCatalog().resolveByTitle(target);
+            if (match && rustTrim(match.title).toLowerCase() === target.toLowerCase()) resolved = match;
           }
         }
         const targetId = resolved?.id ?? null;
-        const displayTitle = link.kind === 'noteref' ? target : resolved?.title ?? target;
-        const normTitle = link.kind === 'noteref' ? NOTE_ID_PREFIX + target : resolved !== undefined
-          ? rustTrim(displayTitle).toLowerCase()
-          : normalizeUnresolvedLinkNorm(displayTitle);
+        const normTitle = byId ? NOTE_ID_PREFIX + target : normalizeUnresolvedLinkNorm(target);
         conn.run(`INSERT OR REPLACE INTO note_links
           (source_id, position, target_id, target_title, target_title_norm, heading, alias, link_type)
           VALUES (?1,?2,?3,?4,?5,?6,?7,?8)`,
-        [sourceId, link.position, targetId, displayTitle, normTitle, link.heading, link.alias, link.kind]);
+        [sourceId, link.position, targetId, target, normTitle, link.heading, link.alias, link.kind]);
         written += 1;
       }
       conn.exec('RELEASE replace_note_links');
@@ -1662,55 +1740,56 @@ export const noteRepository = {
     const executor = connection(conn);
     const note = this.getNote(id, executor);
     if (note === null) notFound('Note', id);
-    const normTerms = collectNoteUnresolvedMatchNorms(executor, note);
-    const sql = normTerms.length > 0
-      ? `SELECT l.source_id, n.title, l.heading, l.alias, l.position, n.updated_at
-         FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
-         WHERE l.source_id != ?
-           AND (l.target_id = ? OR (l.target_id IS NULL AND l.link_type='wikilink' AND l.target_title_norm IN (${normTerms.map(() => '?').join(',')})))
-         ORDER BY n.updated_at DESC, l.source_id ASC, l.position ASC`
-      : `SELECT l.source_id, n.title, l.heading, l.alias, l.position, n.updated_at
-         FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
-         WHERE l.source_id != ? AND l.target_id = ?
-         ORDER BY n.updated_at DESC, l.source_id ASC, l.position ASC`;
-    const params: SqlParam[] = normTerms.length > 0 ? [id, id, ...normTerms] : [id, id];
-    return executor.all<{
-      source_id: string; title: string; heading: string | null; alias: string | null; position: number; updated_at: string;
-    }>(sql, params)
-      .map((row) => ({
-        sourceId: row.source_id, sourceTitle: row.title, heading: row.heading, alias: row.alias,
-        position: Number(row.position), sourceUpdatedAt: row.updated_at,
-      }));
+    return incomingLinks(executor, note).map((row) => ({
+      sourceId: row.source_id, sourceTitle: row.title, heading: row.heading, alias: row.alias,
+      position: Number(row.position), sourceUpdatedAt: row.updated_at,
+    }));
   },
 
   outgoingLinksFor(id: string, conn?: SqlExecutor): NoteOutgoingLink[] {
-    return connection(conn).all<{
-      target_id: string | null; target_title: string; heading: string | null; alias: string | null;
-      position: number; link_type: string; resolved: number;
-    }>(`SELECT COALESCE(l.target_id, t.id) AS target_id, COALESCE(t.title, l.target_title) AS target_title, l.heading, l.alias,
-         l.position, l.link_type, (t.id IS NOT NULL) AS resolved
-       FROM note_links l ${linkedNoteJoin}
+    const executor = connection(conn);
+    const resolve = createPendingLinkResolver(executor);
+    return executor.all<StoredLink & { live_title: string | null }>(
+      `SELECT l.*, t.title AS live_title
+       FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
+       LEFT JOIN notes t ON t.id=l.target_id AND t.deleted_at IS NULL
        WHERE l.source_id=?1 ORDER BY l.position ASC`, [id])
-      .map((row) => ({
-        targetId: row.target_id, targetTitle: row.target_title, heading: row.heading,
-        alias: row.alias, position: Number(row.position), linkType: row.link_type,
-        resolved: Number(row.resolved) !== 0,
-      }));
+      .map((row) => {
+        const target = row.target_id === null ? resolve(row)
+          : row.live_title === null ? undefined : { id: row.target_id, title: row.live_title };
+        return {
+          targetId: target?.id ?? null, targetTitle: target?.title ?? row.target_title, heading: row.heading,
+          alias: row.alias, position: Number(row.position), linkType: row.link_type,
+          resolved: target !== undefined,
+        };
+      });
   },
 
   unresolvedLinks(limit: number, conn?: SqlExecutor): NoteUnresolvedLink[] {
-    return connection(conn).all<{
-      source_id: string; title: string; target_title: string; heading: string | null;
-      alias: string | null; position: number; link_type: string;
-    }>(`SELECT l.source_id, n.title, l.target_title, l.heading, l.alias, l.position, l.link_type
-       FROM note_links l JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
-       ${linkedNoteJoin}
-       WHERE l.target_id IS NULL AND t.id IS NULL
-       ORDER BY l.target_title_norm ASC, n.updated_at DESC, l.position ASC LIMIT ?1`, [limit])
-      .map((row) => ({
-        sourceId: row.source_id, sourceTitle: row.title, targetTitle: row.target_title,
-        heading: row.heading, alias: row.alias, position: Number(row.position), linkType: row.link_type,
-      }));
+    const executor = connection(conn);
+    const resolve = createPendingLinkResolver(executor);
+    const results: NoteUnresolvedLink[] = [];
+    // Apply the result limit after excluding aliases and paths that now resolve.
+    const pageSize = 256;
+    for (let offset = 0; results.length < limit; offset += pageSize) {
+      const rows = executor.all<SourceLink>(
+        `SELECT l.*, n.title, n.updated_at FROM note_links l
+         JOIN notes n ON n.id=l.source_id AND n.deleted_at IS NULL
+         LEFT JOIN notes t ON t.id=l.target_id AND t.deleted_at IS NULL
+         WHERE t.id IS NULL
+         ORDER BY l.target_title_norm, n.updated_at DESC, l.position, l.source_id LIMIT ?1 OFFSET ?2`,
+        [pageSize, offset]);
+      for (const row of rows) {
+        if (row.target_id === null && resolve(row)) continue;
+        results.push({
+          sourceId: row.source_id, sourceTitle: row.title, targetTitle: row.target_title,
+          heading: row.heading, alias: row.alias, position: Number(row.position), linkType: row.link_type,
+        });
+        if (results.length === limit) break;
+      }
+      if (rows.length < pageSize) break;
+    }
+    return results;
   },
 
   unlinkedMentionCandidates(id: string, limit: number, conn?: SqlExecutor): Array<[VfsNote, string | null]> {
@@ -1730,12 +1809,7 @@ export const noteRepository = {
     }
     if (searchTerms.length === 0) return [];
 
-    const normTerms = collectNoteUnresolvedMatchNorms(executor, note);
-    const linkedSql = normTerms.length > 0
-      ? `SELECT DISTINCT source_id FROM note_links WHERE target_id = ? OR (target_id IS NULL AND link_type='wikilink' AND target_title_norm IN (${normTerms.map(() => '?').join(',')}))`
-      : 'SELECT DISTINCT source_id FROM note_links WHERE target_id = ?';
-    const linkedParams: SqlParam[] = normTerms.length > 0 ? [id, ...normTerms] : [id];
-    const linked = new Set(executor.all<{ source_id: string }>(linkedSql, linkedParams).map((row) => row.source_id));
+    const linked = new Set(incomingLinks(executor, note).map((row) => row.source_id));
 
     const fetch = Math.min(200, Math.max(limit, limit * 3));
     const merged: Array<[VfsNote, string | null]> = [];
@@ -1797,13 +1871,13 @@ export const noteRepository = {
   backfillNoteLinksOnce(batchSize: number): boolean {
     const executor = connection();
     if (vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.isNoteLinksBackfillDoneWithConn(executor))) {
-      repairLegacyNoteRefs(executor, batchSize);
+      repairLegacyNoteRefs(executor, batchSize, false);
       return false;
     }
     const { noteCount, linkCount } = this.rebuildNoteLinks(batchSize);
     // The full rebuild visits only live sources. A restored trash item can
     // carry a pre-upgrade direct reference too.
-    repairLegacyNoteRefs(executor, batchSize);
+    repairLegacyNoteRefs(executor, batchSize, true);
     vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.markNoteLinksBackfillDoneWithConn(executor, Date.now()));
     notesLog.info(`[VFS::NoteRepo] One-time note links backfill done: ${noteCount} notes, ${linkCount} links`);
     return true;

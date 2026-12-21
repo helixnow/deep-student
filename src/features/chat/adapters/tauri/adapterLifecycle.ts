@@ -27,6 +27,7 @@ import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
 import { blockEventChannel, sessionEventChannel } from './sessionEvents';
 import type { TauriAdapterHost, LlmRequestBodyEventPayload } from './adapterHost';
 import { consumePendingBranchContinuation } from '../../navigation/pendingBranchContinuation';
+import { recoverDetachedStream } from './cancelAlignment';
 
 /**
  * 🔧 P1 修复（2026-07-08 审阅 20 P1-2）：逐个注册监听器并收集 unlisten，失败时回滚。
@@ -39,20 +40,21 @@ import { consumePendingBranchContinuation } from '../../navigation/pendingBranch
 export async function registerEventListenersWithRollback(host: TauriAdapterHost): Promise<UnlistenFn[]> {
   const blockChannel = blockEventChannel(host.sessionId);
   const sessionChannel = sessionEventChannel(host.sessionId);
+  const generation = host.setupGeneration;
 
   const results = await Promise.allSettled([
     listen<BackendEvent>(blockChannel, (event) => {
-      host.handleBlockEvent(event.payload);
+      if (generation === host.setupGeneration) host.handleBlockEvent(event.payload);
     }),
     listen<SessionEventPayload>(sessionChannel, (event) => {
-      host.handleSessionEvent(event.payload);
+      if (generation === host.setupGeneration) host.handleSessionEvent(event.payload);
     }),
     listen<unknown>('anki_generation_event', (event) => {
-      host.handleAnkiGenerationEvent(event.payload);
+      if (generation === host.setupGeneration) host.handleAnkiGenerationEvent(event.payload);
     }),
     // ★ 2026-02-14: 监听后端真实 LLM 请求体，替换前端 rawRequest
     listen<LlmRequestBodyEventPayload>('chat_v2_llm_request_body', (event) => {
-      host.handleLlmRequestBody(event.payload);
+      if (generation === host.setupGeneration) host.handleLlmRequestBody(event.payload);
     }),
   ]);
 
@@ -143,6 +145,7 @@ export async function retrySetupListeners(host: TauriAdapterHost): Promise<boole
 
     await host.waitForListenersReady();
     await restoreActiveStream(host, currentGeneration);
+    if (currentGeneration !== host.setupGeneration || !host.isSessionRuntimeOwner()) return false;
 
     console.log(LOG_PREFIX, `Retry successful: ${host.unlisteners.length} event listeners registered`);
     clearAdapterErrorFlag(host.sessionId, host.getErrorStoreApi(), [
@@ -182,12 +185,31 @@ export async function retrySetupListeners(host: TauriAdapterHost): Promise<boole
 
 async function restoreActiveStream(host: TauriAdapterHost, generation: number): Promise<void> {
   const terminalRevision = host.streamTerminalRevision;
+  const before = host.getCurrentState();
   try {
-    const active = await invoke<boolean>('chat_v2_has_active_stream', { sessionId: host.sessionId });
-    if (active === true && host.setupGeneration === generation && host.isSessionRuntimeOwner()
-      && terminalRevision === host.streamTerminalRevision && host.getCurrentState().sessionStatus === 'idle') {
-      // History may not contain the in-flight reply yet. Stop is scoped to the session.
+    const active = await invoke<TauriAdapterHost['awaitingDetachedTerminal']>('chat_v2_has_active_stream', {
+      sessionId: host.sessionId, includeDetails: true,
+    });
+    if (host.setupGeneration !== generation || !host.isSessionRuntimeOwner()) return;
+    const missed = host.terminalDuringSetup;
+    host.terminalDuringSetup = undefined;
+    if (missed?.messageId && host.getCurrentState().sessionStatus === 'idle') {
+      await recoverDetachedStream(host, missed.messageId);
+      if (host.setupGeneration !== generation || !host.isSessionRuntimeOwner()) return;
+    }
+    if (terminalRevision !== host.streamTerminalRevision) return;
+    const current = host.getCurrentState();
+    if ((active === true || (active && typeof active === 'object' && active.streamGeneration))
+      && !current.currentStreamingMessageId && !current.messageOperationLock && !host.streamExpectation) {
+      // History may not contain the in-flight reply yet. Remember the observed
+      // generation so a delayed Stop cannot cancel a later stream.
+      host.awaitingDetachedTerminal = active;
       host.storeApi?.setState({ sessionStatus: 'streaming', currentStreamingMessageId: null });
+    } else if (active === false && current.sessionStatus !== 'idle' && current.currentStreamingMessageId
+      && current.currentStreamingMessageId === before.currentStreamingMessageId
+      && !current.messageOperationLock && !host.pendingStreamCompletion && !host.streamExpectation
+      && (!current.continuation || current.continuation.phase === 'started' || current.continuation.acknowledged)) {
+      await recoverDetachedStream(host, current.currentStreamingMessageId);
     }
   } catch (error) {
     console.warn(LOG_PREFIX, 'Unable to restore stream state:', getErrorMessage(error));
@@ -233,8 +255,7 @@ export async function setup(host: TauriAdapterHost): Promise<void> {
     // 🚀 性能优化 V2：事件监听、数据加载、回调注入三者并行
     // 检查是否需要加载数据
     const alreadyLoaded = host.getCurrentState().isDataLoaded;
-    let isNewSession = false;
-    let loadError: Error | null = null;
+    let loadError: unknown;
     const loadStartTs = performance.now();
 
     // 📊 细粒度打点：listen 开始
@@ -390,7 +411,30 @@ export async function setup(host: TauriAdapterHost): Promise<void> {
 
     // setup 的就绪语义与监听真正挂载一致：这里必须等待 listenersReadyPromise
     await host.waitForListenersReady();
+    if (currentGeneration !== host.setupGeneration || !host.isSessionRuntimeOwner()) return;
+    if (loadResult === 'error') {
+      // The host row may contain a draft we could not read. Leave the adapter
+      // uninitialized so ChatContainer can retry setup on the same session.
+      host.releaseUnlisteners(host.unlisteners.splice(0), 'session load failed');
+      host.releaseAnkiEventOwnershipIfHeld('session load failed');
+      const message = i18n.t('chatV2:error.sessionLoadFailedMessage');
+      reportAdapterError({
+        code: 'session_load_failed',
+        level: 'user',
+        sessionId: host.sessionId,
+        message,
+        title: i18n.t('chatV2:error.sessionLoadFailed'),
+        cause: loadError,
+        retryable: true,
+        notify: false,
+        storeApi: host.getErrorStoreApi(),
+      });
+      sessionSwitchPerf.mark('adapter_setup_end', { error: true });
+      sessionSwitchPerf.endTrace();
+      throw new Error(message);
+    }
     await restoreActiveStream(host, currentGeneration);
+    if (currentGeneration !== host.setupGeneration || !host.isSessionRuntimeOwner()) return;
 
     host.isSetup = true;
     console.log(LOG_PREFIX, 'Setup complete');
@@ -400,39 +444,9 @@ export async function setup(host: TauriAdapterHost): Promise<void> {
       console.log(LOG_PREFIX, '✅ Session already loaded (cached), skipping loadSession:', host.sessionId);
       sessionSwitchPerf.mark('adapter_setup_end', { fromCache: true });
       sessionSwitchPerf.endTrace();
-    } else if (loadResult === 'loaded') {
+    } else {
       console.log(LOG_PREFIX, 'Session loaded after setup');
       sessionSwitchPerf.mark('adapter_setup_end');
-    } else {
-      // loadResult === 'error'
-      isNewSession = true;
-      // 🔧 用户通知：会话加载失败时提示用户（降级为新会话）
-      reportAdapterError({
-        code: 'session_load_failed',
-        level: 'user',
-        sessionId: host.sessionId,
-        message: i18n.t('chatV2:error.sessionLoadFailedMessage'),
-        title: i18n.t('chatV2:error.sessionLoadFailed'),
-        cause: loadError,
-        notificationType: 'warning',
-        retryable: true,
-        retry: () => host.loadSession(),
-        storeApi: host.getErrorStoreApi(),
-      });
-      // 🔧 P27 修复：新会话加载失败时也要标记 isDataLoaded=true
-      // 否则 ChatContainer 会一直显示空白（因为 isDataLoaded 永远是 false）
-      // 对于新会话，数据为空但状态是"已加载"，UI 应该正常渲染空态
-      // 
-      // 注意：AdapterManager 创建 adapter 时总是传递 storeApi，所以这里一定存在
-      // 但为安全起见添加 null 检查
-      if (host.storeApi) {
-        host.storeApi.setState({ isDataLoaded: true });
-        console.log(LOG_PREFIX, '✅ New session marked as loaded (empty state) via storeApi');
-      } else {
-        console.warn(LOG_PREFIX, '⚠️ storeApi is null, cannot mark isDataLoaded');
-      }
-      sessionSwitchPerf.mark('adapter_setup_end', { error: true, markedAsLoaded: !!host.storeApi });
-      sessionSwitchPerf.endTrace();
     }
 
     // 🔧 性能优化：已缓存的会话无需再执行 initSession
@@ -456,39 +470,26 @@ export async function setup(host: TauriAdapterHost): Promise<void> {
           // 清除待执行配置，避免重复执行
           sessionManager.clearPendingInitConfig(host.sessionId);
         }
-      } else if (isNewSession) {
-        // 新会话且没有 pendingInitConfig，使用默认模式初始化
-        const mode = meta?.mode || 'chat';
-        if (mode !== 'chat') {
-          console.log(LOG_PREFIX, `Initializing new session with mode '${mode}'`);
-          try {
-            await host.store.initSession(mode);
-          } catch (initError) {
-            console.error(LOG_PREFIX, `Failed to init mode '${mode}':`, getErrorMessage(initError));
-          }
-        }
       }
     }
 
-    if (loadResult !== 'error') {
-      const branchAction = consumePendingBranchContinuation(host.sessionId);
-      if (branchAction) {
-        await host.waitForListenersReady();
-        const latestState = host.storeApi?.getState();
-        const messageOrder = latestState?.messageOrder ?? host.store.messageOrder;
-        const targetMessageId = messageOrder[messageOrder.length - 1];
-        if (targetMessageId) {
-          if (branchAction.type === 'regenerate_last') {
-            const retryFn = latestState?.retryMessage ?? host.store.retryMessage;
-            void retryFn(targetMessageId).catch((branchError) => {
-              console.error(LOG_PREFIX, 'Failed to regenerate branched session:', getErrorMessage(branchError));
-            });
-          } else if (branchAction.type === 'resend_last_edited') {
-            const editAndResendFn = latestState?.editAndResend ?? host.store.editAndResend;
-            void editAndResendFn(targetMessageId, branchAction.content).catch((branchError) => {
-              console.error(LOG_PREFIX, 'Failed to resend edited branch session:', getErrorMessage(branchError));
-            });
-          }
+    const branchAction = consumePendingBranchContinuation(host.sessionId);
+    if (branchAction) {
+      await host.waitForListenersReady();
+      const latestState = host.storeApi?.getState();
+      const messageOrder = latestState?.messageOrder ?? host.store.messageOrder;
+      const targetMessageId = messageOrder[messageOrder.length - 1];
+      if (targetMessageId) {
+        if (branchAction.type === 'regenerate_last') {
+          const retryFn = latestState?.retryMessage ?? host.store.retryMessage;
+          void retryFn(targetMessageId).catch((branchError) => {
+            console.error(LOG_PREFIX, 'Failed to regenerate branched session:', getErrorMessage(branchError));
+          });
+        } else if (branchAction.type === 'resend_last_edited') {
+          const editAndResendFn = latestState?.editAndResend ?? host.store.editAndResend;
+          void editAndResendFn(targetMessageId, branchAction.content).catch((branchError) => {
+            console.error(LOG_PREFIX, 'Failed to resend edited branch session:', getErrorMessage(branchError));
+          });
         }
       }
     }
@@ -507,6 +508,9 @@ export async function setup(host: TauriAdapterHost): Promise<void> {
 
 export async function cleanup(host: TauriAdapterHost): Promise<void> {
   console.log(LOG_PREFIX, 'Cleaning up...');
+  host.cancelReplayPreparation?.();
+  host.awaitingDetachedTerminal = false;
+  host.terminalDuringSetup = undefined;
   host.unregisterBridgeStoreResolver?.();
   host.unregisterBridgeStoreResolver = null;
   host.cancelPendingStreamCompletion();

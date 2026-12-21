@@ -549,6 +549,9 @@ async function restoreCryptoKeysTransactional(
     }
     return restored;
   } finally {
-    rmSync(staging, { recursive: true, force: true });
+    // afterPublish may already have committed the slot switch. A cleanup error
+    // must never send the caller down the pre-commit rollback path.
+    try { rmSync(staging, { recursive: true, force: true, maxRetries: 2 }); }
+    catch (error) { ctx.logger('backup').warn(`清理恢复密钥暂存目录失败: ${ioMessage(error)}`); }
   }
 }

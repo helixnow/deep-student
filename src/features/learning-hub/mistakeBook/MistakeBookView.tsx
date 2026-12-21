@@ -13,6 +13,11 @@ import { Checkbox } from '@/components/ui/shad/Checkbox';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { QuestionFollowUpBar } from '@/components/practice/QuestionFollowUpBar';
+import { QuestionMaterialView } from '@/components/QuestionMaterialView';
+import { AnswerImageStrip, ImageAnswerDisplay } from '@/components/question-types/AnswerImageStrip';
+import { paperAnswer } from '@/components/practice/paperDocument';
+import { practiceAnswerText } from '@/components/practice/practiceAnswerText';
+import { isAnswerQuestionImage, parseImageAnswerEnvelope } from '@/api/questionBankApi';
 import { getReviewQuestionTypeMeta } from '@/components/review/reviewQuestionTypeMeta';
 import { ERROR_CAUSE_STYLE, getErrorCauses } from '@/components/review/errorCauses';
 import { openDueMistakesReview } from '@/features/learning-today/dueMistakesReview';
@@ -65,8 +70,15 @@ const MistakeRow: React.FC<{
     t('learningHub:mistakeBook.wrongTimes', { count: errors }),
     relativeDay(question.lastAttemptAt, i18n.language),
   ].filter(Boolean).join(' · ');
-  const detailId = `mb-detail-${question.id}`;
-  const stemId = `mb-stem-${question.id}`;
+  const detailId = React.useId();
+  const stemId = React.useId();
+  const imageAnswer = expanded ? parseImageAnswerEnvelope(question.userAnswer ?? '') : null;
+  const mine = expanded ? practiceAnswerText(question, imageAnswer?.text ?? question.userAnswer ?? '') : '';
+  const correct = expanded ? paperAnswer({
+    question_type: question.questionType, answer: question.answer, structured_data: question.structured_data,
+  }) : '';
+  const stemImages = question.images?.filter(image => !isAnswerQuestionImage(image));
+  const answerImages = question.images?.filter(isAnswerQuestionImage);
 
   return (
     <li className="mb-item" data-expanded={expanded ? 'true' : undefined}>
@@ -98,7 +110,11 @@ const MistakeRow: React.FC<{
       </div>
       {expanded ? (
         <div id={detailId} className="mb-detail">
+          {question.materials?.length ? (
+            <QuestionMaterialView materials={question.materials} compact canRevealAnswer />
+          ) : null}
           <p className="mb-detail-stem"><CardMathText text={question.content} /></p>
+          {stemImages?.length ? <AnswerImageStrip images={stemImages} readOnly /> : null}
           {question.options?.length ? (
             <ul className="mb-detail-options">
               {question.options.map((option) => (
@@ -112,15 +128,17 @@ const MistakeRow: React.FC<{
             <div data-tone="mine">
               <dt>{t('learningHub:mistakeBook.myAnswer')}</dt>
               <dd>
-                {question.userAnswer?.trim()
-                  ? <CardMathText text={question.userAnswer} />
-                  : t('learningHub:mistakeBook.noAnswer')}
+                {imageAnswer ? <ImageAnswerDisplay images={imageAnswer.images} text={mine} />
+                  : mine.trim() ? <CardMathText text={mine} /> : t('learningHub:mistakeBook.noAnswer')}
               </dd>
             </div>
-            {question.answer?.trim() ? (
+            {correct.trim() || answerImages?.length ? (
               <div data-tone="correct">
                 <dt>{t('learningHub:mistakeBook.correctAnswer')}</dt>
-                <dd><CardMathText text={question.answer} /></dd>
+                <dd>
+                  {correct.trim() ? <CardMathText text={correct} /> : null}
+                  {answerImages?.length ? <AnswerImageStrip images={answerImages} readOnly /> : null}
+                </dd>
               </div>
             ) : null}
           </dl>
@@ -150,7 +168,7 @@ export const MistakeBookView: React.FC<{ search: string }> = ({ search }) => {
   const [items, setItems] = useState<MistakeItem[]>([]);
   const [exams, setExams] = useState<MistakeExamCount[]>([]);
   const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
+  const lastPage = useRef(1);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -164,14 +182,23 @@ export const MistakeBookView: React.FC<{ search: string }> = ({ search }) => {
   const load = useCallback(async () => {
     const requestId = ++requestRef.current;
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
     try {
-      const result = await listMistakes({ examId, search, sort, page: 1 });
+      // Refresh the displayed pages together. Saving a cause on page two
+      // must not remove the focused row or silently shrink a redo selection.
+      let result = await listMistakes({ examId, search, sort, page: 1 });
       if (requestId !== requestRef.current) return;
-      setItems(result.items);
+      const rows = new Map(result.items.map(item => [item.question.id, item]));
+      for (let page = 2; page <= lastPage.current && result.hasMore; page++) {
+        result = await listMistakes({ examId, search, sort, page });
+        if (requestId !== requestRef.current) return;
+        for (const item of result.items) rows.set(item.question.id, item);
+      }
+      setItems([...rows.values()]);
       setExams(result.exams);
       setTotal(result.total);
-      setPage(1);
+      lastPage.current = result.page;
       setHasMore(result.hasMore);
     } catch (err) {
       if (requestId !== requestRef.current) return;
@@ -182,7 +209,12 @@ export const MistakeBookView: React.FC<{ search: string }> = ({ search }) => {
   }, [examId, search, sort, t]);
 
   useEffect(() => {
+    lastPage.current = 1;
+    setItems([]);
+    setExpandedId(null);
+    setSelectedIds(new Set());
     void load();
+    return () => { requestRef.current += 1; };
   }, [load]);
 
   useRefreshOnReturn(load);
@@ -223,13 +255,13 @@ export const MistakeBookView: React.FC<{ search: string }> = ({ search }) => {
     const requestId = requestRef.current;
     setLoadingMore(true);
     try {
-      const result = await listMistakes({ examId, search, sort, page: page + 1 });
+      const result = await listMistakes({ examId, search, sort, page: lastPage.current + 1 });
       if (requestId !== requestRef.current) return;
       setItems((prev) => {
         const seen = new Set(prev.map((item) => item.question.id));
         return [...prev, ...result.items.filter((item) => !seen.has(item.question.id))];
       });
-      setPage(result.page);
+      lastPage.current = result.page;
       setHasMore(result.hasMore);
       setTotal(result.total);
     } catch (err) {
@@ -237,9 +269,9 @@ export const MistakeBookView: React.FC<{ search: string }> = ({ search }) => {
         showGlobalNotification('error', getErrorMessage(err) || t('learningHub:mistakeBook.loadFailed'));
       }
     } finally {
-      setLoadingMore(false);
+      if (requestId === requestRef.current) setLoadingMore(false);
     }
-  }, [examId, hasMore, loadingMore, page, search, sort, t]);
+  }, [examId, hasMore, loadingMore, search, sort, t]);
 
   // 重读 / 换筛选后，不在列表里的勾选作废
   useEffect(() => {
@@ -337,7 +369,7 @@ export const MistakeBookView: React.FC<{ search: string }> = ({ search }) => {
             </DsButton>
           ) : null}
           {redoSet.length > 0 ? (
-            <DsButton variant="ghost" size="sm" onClick={() => setRedoIds(redoSet)}>
+            <DsButton variant="ghost" size="sm" disabled={loading || !!error} onClick={() => setRedoIds(redoSet)}>
               <ArrowCounterClockwise size={14} aria-hidden="true" />
               {selectedIds.size > 0
                 ? t('learningHub:mistakeBook.redoSelected', { count: redoSet.length })
@@ -353,6 +385,7 @@ export const MistakeBookView: React.FC<{ search: string }> = ({ search }) => {
 
       <ScrollArea
         className="mb-body"
+        aria-busy={loading || loadingMore}
         viewportClassName="h-full"
         applyDefaultViewportClassName={false}
       >

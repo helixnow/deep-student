@@ -3,18 +3,18 @@
  */
 
 import type { ResolvedPos } from '@milkdown/prose/model';
-import type { EditorState, Transaction } from '@milkdown/prose/state';
+import { TextSelection, type EditorState, type Transaction } from '@milkdown/prose/state';
 
 import { normalizePasteHref } from './isSinglePasteUrl';
 
 const TABLE_CELL_NAMES = new Set(['table_cell', 'table_header']);
 const CODE_MARK_NAMES = new Set(['code', 'inlineCode', 'code_inline']);
 
-function isInsideCodeOrTable($pos: ResolvedPos): boolean {
+function isInsideCodeOrTable($pos: ResolvedPos, allowCellText: boolean): boolean {
   for (let depth = $pos.depth; depth > 0; depth -= 1) {
     const node = $pos.node(depth);
     if (node.type.spec.code) return true;
-    if (TABLE_CELL_NAMES.has(node.type.name)) return true;
+    if (!allowCellText && TABLE_CELL_NAMES.has(node.type.name)) return true;
   }
   return false;
 }
@@ -36,11 +36,13 @@ function hasCodeMarkInSelection(state: EditorState): boolean {
   return found;
 }
 
-/** 代码块 / 行内代码 / 表格单元格内不接管，交还默认粘贴。 */
+/** 代码、表格多选和空光标交给默认粘贴。单元格内选中的文字与普通段落一样保留原文。 */
 export function shouldSkipPasteLinkContext(state: EditorState): boolean {
   const { $from, $to } = state.selection;
-  if (isInsideCodeOrTable($from)) return true;
-  if (!state.selection.empty && isInsideCodeOrTable($to)) return true;
+  const textInOneBlock = state.selection instanceof TextSelection && !state.selection.empty &&
+    $from.sameParent($to) && $from.parent.isTextblock;
+  if (isInsideCodeOrTable($from, textInOneBlock)) return true;
+  if (!state.selection.empty && isInsideCodeOrTable($to, textInOneBlock)) return true;
   return hasCodeMarkInSelection(state);
 }
 
@@ -62,5 +64,7 @@ export function applyPasteUrlLink(state: EditorState, rawUrl: string): Transacti
   }
 
   const textNode = state.schema.text(rawUrl, [mark]);
-  return state.tr.replaceSelectionWith(textNode, false).scrollIntoView();
+  const previousMarks = state.storedMarks ?? state.selection.$from.marks();
+  return state.tr.replaceSelectionWith(textNode, false)
+    .setStoredMarks(linkType.removeFromSet(previousMarks)).scrollIntoView();
 }

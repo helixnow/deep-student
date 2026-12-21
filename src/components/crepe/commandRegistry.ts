@@ -16,6 +16,7 @@ import { isBlockTargetCurrent, resolveBlockSelection, resolveBlockTarget, type B
 import { createToggleNode } from './plugins/toggle';
 import { createColumnsValidator, columnsKey, canWriteColumns, containsColumns } from './plugins/columns';
 import { noteLayoutCommand, type NoteLayoutAction } from '@/features/notes/components/NoteLayoutCommands';
+import { forgetAddedParagraph, readSlashQuery } from './slashQuery';
 import { copyBlockWithFreshIdentity } from './plugins/blockIdentity';
 
 export const LAYOUT_COMMANDS: readonly NoteLayoutAction[] = ['insert-columns', 'insert-cornell',
@@ -94,11 +95,10 @@ function prepare(view: EditorView, id: CrepeCommandId, request: CrepeCommandRequ
   let state = initial;
   let prefix: Transaction | null = null;
   if (request.slash) {
-    const { $from, empty } = state.selection;
-    if (!empty || $from.parent.type.name !== 'paragraph') return null;
-    const query = $from.parent.textBetween(0, $from.parentOffset);
-    if (!/^\/[^\n]*$/.test(query)) return null;
-    prefix = state.tr.delete($from.start(), $from.pos);
+    const query = readSlashQuery(state, view);
+    if (!query || (query.turn && (!(id in crepeBlockCommands) || id === 'delete' || id === 'duplicate'))) return null;
+    if (id === 'math' && query.filter === 'equation') id = 'inline-math';
+    prefix = state.tr.delete(query.from, query.to);
     state = state.apply(prefix);
   }
   // 块柄指向当前选区时，让格式转换保留段内位置。异处块柄和布局命令仍按捕获的整块执行。
@@ -129,7 +129,21 @@ function prepare(view: EditorView, id: CrepeCommandId, request: CrepeCommandRequ
     const alreadyThatBlock = request.toggle && target.nodes.length > 0 && target.nodes.every((node) =>
       headingLevel ? node.type.name === 'heading' && node.attrs.level === Number(headingLevel)
         : id === 'code-block' && node.type.name === 'code_block');
-    applied = alreadyThatBlock
+    // Confirming /text in a paragraph or /h2 in the same heading is still
+    // a successful slash operation. The sole document change removes the query.
+    const parent = state.selection.$from.parent;
+    const sameType = prefix && target.nodes.length === 1 && target.nodes[0] === parent &&
+      ((id === 'paragraph' && parent.type.name === 'paragraph') ||
+       (headingLevel && parent.type.name === 'heading' && parent.attrs.level === Number(headingLevel)));
+    const item = target.nodes[0];
+    const sameList = prefix && target.nodes.length === 1 && item.type === state.schema.nodes.list_item &&
+      (id === 'ordered-list' ? state.doc.resolve(target.pos).parent.type.name === 'ordered_list' :
+        state.doc.resolve(target.pos).parent.type.name === 'bullet_list' &&
+        (id === 'task-list' && item.attrs.checked != null || id === 'bullet-list' && item.attrs.checked == null));
+    if (sameType || sameList) {
+      capture(state.tr);
+      applied = true;
+    } else applied = alreadyThatBlock
       ? crepeBlockCommands.paragraph(projection, target)
       : request.toggle && ['bullet-list', 'ordered-list', 'task-list', 'quote'].includes(id)
         ? toggleCrepeBlockFormat(projection, target, id as 'bullet-list' | 'ordered-list' | 'task-list' | 'quote')
@@ -218,6 +232,7 @@ export function runCrepeCommand(view: EditorView, id: CrepeCommandId, request: C
     }
     const tr = prepare(view, id, request);
     if (!tr) return false;
+    if (request.slash) forgetAddedParagraph(view);
     view.dispatch(tr.scrollIntoView()); view.focus();
     return !tr.docChanged || view.state.doc.eq(tr.doc) || view.state.doc !== tr.before;
   } catch (error) { hosts.get(view)?.onError?.(error); return false; }
@@ -253,6 +268,22 @@ export const crepeExecuteCommand = $command('DsCrepeExecute', ctx =>
 export const crepeCommandBindingsPlugin = $prose(ctx => new Plugin({
   view(view) {
     const dispose = bindCrepeCommandHost(view, { ctx, canWriteLayout: () => canWriteColumns(view.state) });
-    return { destroy: dispose, update: () => notifyCrepeCommandState(view) };
+    // Milkdown's clipboard handlers dispatch synchronously without paste
+    // metadata. Bracket the editor's listener so typing on either side stays
+    // out of the paste's undo group, including for HTML and table pastes.
+    const closePasteGroup = (event: ClipboardEvent) => {
+      if (event.target !== view.dom || !view.editable || view.composing || !event.clipboardData) return;
+      view.dispatch(closeHistory(view.state.tr));
+    };
+    view.dom.addEventListener('paste', closePasteGroup, true);
+    view.dom.addEventListener('paste', closePasteGroup);
+    return {
+      update: () => notifyCrepeCommandState(view),
+      destroy() {
+        view.dom.removeEventListener('paste', closePasteGroup, true);
+        view.dom.removeEventListener('paste', closePasteGroup);
+        dispose();
+      },
+    };
   },
 }));

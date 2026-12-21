@@ -178,6 +178,7 @@
   "unsynced": {
     "title": "Unsynced files ({{count}})",
     "pendingUploadTitle": "Pending uploads ({{count}})",
+    "pendingUploadLoadFailed": "Couldn’t load this device’s pending uploads. {{error}}",
     "pendingUploadEmpty": "No pending local uploads",
     "description": "A read-only comparison of the cloud manifest against local files: objects that exist in the cloud but not on this device, with the reason and how to fix it. Nothing is written or deleted.",
     "checkNow": "Check again",

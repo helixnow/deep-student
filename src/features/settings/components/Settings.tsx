@@ -4,7 +4,8 @@ import { useTranslation } from 'react-i18next';
 import '../styles/settings.css';
 import '../styles/api-config-section.css';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
-import { DsDialog, DsDialogHeader, DsDialogTitle, DsDialogDescription, DsDialogBody } from '@/components/ui/DsDialog';
+import { DsButton } from '@/components/ui/DsButton';
+import { DsAlertDialog, DsDialog, DsDialogHeader, DsDialogTitle, DsDialogDescription, DsDialogBody } from '@/components/ui/DsDialog';
 import UnifiedErrorHandler from '@/components/UnifiedErrorHandler';
 import { AppMenuDemo } from '@/components/ui/app-menu';
 import { Stack } from '@phosphor-icons/react';
@@ -12,6 +13,7 @@ import { MacTopSafeDragZone } from '@/components/layout/MacTopSafeDragZone';
 import { useMobileHeader, MobileSlidingLayout } from '@/components/layout';
 import { ShellViewSwitch } from '@/components/ui/ShellViewSwitch';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
+import { isBackHostActive } from '@/platform/navigation/backTarget';
 import { useViewVisibility } from '@/hooks/useViewVisibility';
 import { useVendorModels } from '@/hooks/useVendorModels';
 import { consumePendingSettingsRoute } from '@/utils/pendingSettingsTab';
@@ -22,7 +24,7 @@ import { useSlot } from '@/ui-kernel/react';
 import type { SettingsSection, SettingsSectionPropsFactories } from '@/ui-kernel/contracts/settings';
 import { settingsNavigation } from '@/ui-plugins/official/settings/navigation';
 import { mergeDataGovernanceSearchEntries } from './useSettingsNavigation';
-import { SettingsMobileNavigation } from './SettingsMobileNavigation';
+import { SettingsMobileNavigation, type SettingsDirectoryPosition } from './SettingsMobileNavigation';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { useGlobalSyncStore } from '@/stores/syncStatusStore';
@@ -34,6 +36,7 @@ import type { SettingsExtra, McpToolConfig } from './hookDepsTypes';
 import type { McpStatusInfo } from '@/mcp/mcpService';
 import type { VendorConfigModalRef } from './VendorConfigModal';
 import { getBuiltinServer, BUILTIN_SERVER_ID } from '@/mcp/builtinMcpServer';
+import { ModelSettingsContext, type ModelSettingsSession } from './modelSettingsSession';
 import { useSettingsVendorState } from './useSettingsVendorState';
 import { useMcpEditorSection } from './McpEditorSection';
 import { McpWorkbenchDraftProvider } from './mcp-editor/McpWorkbenchDraft';
@@ -42,6 +45,7 @@ import { createDefaultSystemConfig } from './settingsConfigDefaults';
 import { useSettingsAppearanceSection } from './useSettingsAppearanceSection';
 import { useSettingsGeneralSection } from './useSettingsGeneralSection';
 import { useSettingsParamsSection } from './useSettingsParamsSection';
+import { runAssignmentWrite } from './settingsModelAssignments';
 import { useSettingsConfigSources } from './useSettingsConfigSources';
 import { useSettingsMcpBootstrap } from './useSettingsMcpBootstrap';
 import { useSettingsMcpPreviewPanel } from './useSettingsMcpPreviewPanel';
@@ -122,11 +126,11 @@ export const Settings: React.FC<SettingsComponentProps> = ({
   // 宿主已提供 WorkbenchSidebarLayout（含 compact 抽屉）时不再重复套嵌 MobileSlidingLayout，
   // 直接渲染当前分区内容，避免 360px 桌面 WebUI 首次打开出现空白页或双层导航冲突。
   const useStandaloneMobileShell = isSmallScreen && !embeddedInWorkbench;
-  // 移动端设置以全屏 sheet 承载；桌面端及 Workbench 窗口宿主使用直接工作区内容视图。
+  // 独立移动页使用三屏布局，桌面端及 Workbench 窗口宿主直接展示工作区。
   const effectiveMobilePanelMode = useStandaloneMobileShell;
   const isTauriEnvironment = typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
 
-  // 移动端 Sheet header 标题（面包屑）所需状态
+  // 移动端顶栏标题（面包屑）所需状态
   // 获取当前标签页的显示名称（需要在 useMobileHeader 之前定义）
   const activeTab = useSettingsShellStore((state) => state.activeTab);
   const setActiveTab = useSettingsShellStore((state) => state.setActiveTab);
@@ -154,10 +158,15 @@ export const Settings: React.FC<SettingsComponentProps> = ({
       settingsSearchIndex: mergeDataGovernanceSearchEntries(nav.settingsSearchIndex, navigationT),
     };
   }, [sectionEntries, navigationT, isMobile]);
-  const activeSectionEntry = sectionEntries.find((entry) => entry.key === activeTab);
+  const hasPluginManager = sidebarNavItems.some((item) => item.value === 'plugin-manager');
+  const activeSectionEntry = activeTab === 'plugin-manager' && !hasPluginManager
+    ? undefined
+    : sectionEntries.find((entry) => entry.key === activeTab);
   // Keep legacy section IDs as the single navigation source of truth.
   const activeCategory = sidebarCategories.find((category) => category.items.some((item) => item.value === activeTab));
   const settingsNavigationId = useId();
+  const directoryPosition = useRef<SettingsDirectoryPosition | null>(null);
+  const [tabOffsets] = useState(() => new Map<string, number>());
   // 当前分区的导航项（分区内容态顶栏标题用）
   const activeNavItem = useMemo(
     () => sidebarNavItems.find((item) => item.value === activeTab) ?? null,
@@ -184,6 +193,8 @@ export const Settings: React.FC<SettingsComponentProps> = ({
     resolvedApiConfigs,
     openAICodexAuthenticated,
     loading: vendorLoading,
+    error: vendorError,
+    loadAll: retryLoadVendors,
     saving: vendorSaving,
     upsertVendor,
     deleteVendor,
@@ -193,20 +204,25 @@ export const Settings: React.FC<SettingsComponentProps> = ({
     persistModelProfiles,
     persistVendors,
   } = useVendorModels();
+  // 初次读取未成功时，不能把空数组当作可供新增服务商的持久化基线。
+  const vendorLoadState = vendors.length ? 'ready' : vendorLoading ? 'loading' : vendorError ? 'failed' : 'ready';
 
   // 供应商/模型配置变更时从后端刷新 ApiConfig 列表（单一事实来源），
   // 并同步模型分配/主题/MCP 工具列表到 config。
-  const refreshApiConfigsFromBackend = useSettingsConfigSources({ config, setConfig, modelAssignments, themeMode, themePalette });
+  const { refreshApiConfigsFromBackend, modelLoadState, retryModels } = useSettingsConfigSources({ config, setConfig, modelAssignments, themeMode, themePalette });
+
+  const [editorDrafts] = useState<ModelSettingsSession['editorDrafts']>(() => new WeakMap());
+  const mobileFormRef = useRef<HTMLFormElement>(null);
 
   const updateIndicatorRaf = useSettingsTabIndicator({ loading, activeTab });
 
-  const { loadConfig, handleSave, saveSingleAssignmentField } = useSettingsConfig({ setLoading, configLoadedRef, setExtra, setActiveTab, activeTab, modelAssignments, vendors, modelProfiles, resolvedApiConfigs, refreshVendors: undefined, refreshProfiles: undefined, refreshApiConfigsFromBackend, persistAssignments, saving, setSaving, t, config, setConfig, loading, updateIndicatorRaf });
+  const { loadConfig, handleSave, saveSingleAssignmentField } = useSettingsConfig({ setLoading, configLoadedRef, setExtra, setActiveTab, activeTab, modelAssignments, vendors, modelProfiles, resolvedApiConfigs, refreshVendors: undefined, refreshProfiles: undefined, refreshApiConfigsFromBackend, persistAssignments, saving, setSaving, t, config, setConfig, loading, updateIndicatorRaf }, false);
 
   const {
     handleSaveChatStreamTimeout, handleToggleChatStreamAutoCancel, retryLoadParams,
   } = useSettingsParamsSection({ extra, setExtra, invoke, t });
 
-  const shell = useSettingsMobileShell({ isSmallScreen: useStandaloneMobileShell, isActive, activeTab, handleSave, loading, configLoadedRef, onBack });
+  const shell = useSettingsMobileShell({ isSmallScreen: useStandaloneMobileShell, embeddedInWorkbench, isActive, activeTab, config, handleSave, loading, configLoadedRef, onBack });
   const {
     screenPosition, rightPanelType, setRightPanelType,
     mobileNavView, setMobileNavView, mobileSearchQuery, setMobileSearchQuery,
@@ -214,8 +230,18 @@ export const Settings: React.FC<SettingsComponentProps> = ({
     closeRightPanel, handleMobileHeaderBack,
   } = shell;
 
-  const vendorState = useSettingsVendorState({ resolvedApiConfigs, vendorLoading, vendorSaving, vendors, modelProfiles, modelAssignments, config, t, loading, upsertVendor, upsertModelProfile, deleteModelProfile, persistAssignments, persistModelProfiles, persistVendors, closeRightPanel, refreshVendors: undefined, refreshProfiles: undefined, refreshApiConfigsFromBackend, isSmallScreen: effectiveMobilePanelMode, setScreenPosition: shell.setScreenPosition, setRightPanelType, activeTab, deleteVendorById: deleteVendor });
+  const vendorState = useSettingsVendorState({ resolvedApiConfigs, vendorLoading, vendorSaving, vendors, modelProfiles, modelAssignments, config, t, loading, upsertVendor, upsertModelProfile, deleteModelProfile, persistAssignments, persistModelProfiles, persistVendors, closeRightPanel, refreshVendors: undefined, refreshProfiles: retryLoadVendors, refreshApiConfigsFromBackend, isSmallScreen: effectiveMobilePanelMode, setScreenPosition: shell.setScreenPosition, setRightPanelType, activeTab, deleteVendorById: deleteVendor });
   const { selectedVendorId, setSelectedVendorId, vendorModalOpen, setVendorModalOpen, editingVendor, setEditingVendor, isEditingVendor, vendorFormData, setVendorFormData, modelEditor, setModelEditor, inlineEditState, setInlineEditState, isAddingNewModel, setIsAddingNewModel, modelDeleteDialog, setModelDeleteDialog, vendorDeleteDialog, setVendorDeleteDialog, testingApi, vendorBusy, sortedVendors, selectedVendor, selectedVendorModels, profileCountByVendor, selectedVendorIsSiliconflow, testApiConnection, handleOpenVendorModal, handleStartEditVendor, handleCancelEditVendor, handleSaveEditVendor, handleSaveVendorModal, handleDeleteVendor, handleSaveVendorApiKey, handleSaveVendorBaseUrl, handleReorderVendors, confirmDeleteVendor, handleOpenModelEditor, handleSaveModelProfile, handleSaveInlineEdit, handleAddModelInline, handleCloseModelEditor, handleSaveModelProfileAndClose, handleDeleteModelProfile, confirmDeleteModelProfile, handleToggleModelProfile, handleToggleFavorite, handleSiliconFlowConfig, handleAddVendorModels, getAllEnabledApis, getEmbeddingApis, getRerankerApis, getAsrApis, getImageGenerationApis, toUnifiedModelInfo, handleBatchCreateConfigs, handleApplyPreset, handleBatchConfigsCreated, handleClearVendorApiKey, triggerPostSaveAutoFlow, isSensitiveKey, maskApiKey, apiConfigsForApisTab } = vendorState;
+  const { modelSave } = vendorState;
+  // The vendor hook retains the last good list on errors (including write
+  // errors). Offer a refresh in place without replacing the active form.
+  const vendorRefreshAvailable = Boolean(vendorError && !vendorBusy);
+  useRefreshOnReturn(retryLoadVendors, isActive && activeTab === 'apis' && vendorRefreshAvailable);
+  useRefreshOnReturn(retryModels, isActive && activeTab === 'models' && modelLoadState === 'failed');
+  const modelSession = useMemo<ModelSettingsSession>(() => ({
+    vendors, vendorLoadState, retryLoadVendors, modelLoadState, retryModels,
+    vendorBusy, vendorRefreshAvailable, modelSave, mobileFormRef, editorDrafts,
+  }), [vendors, vendorLoadState, retryLoadVendors, modelLoadState, retryModels, vendorBusy, vendorRefreshAvailable, modelSave, editorDrafts]);
 
   const voiceInputAssignedModel = useMemo(
     () =>
@@ -254,7 +280,10 @@ export const Settings: React.FC<SettingsComponentProps> = ({
   } = useSettingsMobileHeaderContent({
     t, activeTab, activeNavItem, activeCategory, screenPosition, mobileNavView, mobileVendorDetailOpen,
     isSmallScreen, rightPanelType, mcpPreview, mcpToolModal, modelEditor, editingVendor, selectedVendor,
-    vendorConfigModalRef, mcpToolSubmitRef, mcpPolicySaveRef, handleOpenVendorModal, handleCreateMcpTool,
+    vendorConfigModalRef, mcpToolSubmitRef, mcpPolicySaveRef,
+    mobileFormRef, modelSaveDisabled: vendorBusy,
+    handleOpenVendorModal: vendorLoadState === 'ready' ? handleOpenVendorModal : undefined,
+    handleCreateMcpTool,
     onMenuClick: handleHeaderBack,
   });
 
@@ -287,7 +316,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
       // 程序化直达某分区：移动端跳过分区列表，直接进入内容态
       setMobileNavView('content');
     }
-  }, [applySettingsRoute, isSettingsViewActive]);
+  }, [applySettingsRoute, isSettingsViewActive, setMobileNavView]);
 
   // P1-09: 监听命令面板的 tab 跳转事件
   useAppEvent(
@@ -296,14 +325,17 @@ export const Settings: React.FC<SettingsComponentProps> = ({
       const tab = detail.tab;
       if (tab) {
         // 事件已直达：同时清掉配套写入的 pending route，免得下次挂载/切回时重复跳转
-        consumePendingSettingsRoute();
+        const pending = consumePendingSettingsRoute();
+        const matching = pending?.tab === tab ? pending : null;
+        const requestedSubTab = detail.dataGovernanceTab ?? matching?.dataGovernanceTab;
         const inferredSubTab =
           (tab === 'data-governance' || (tab as string) === 'data') &&
-          !detail.dataGovernanceTab
+          !requestedSubTab
             ? resolveMaintenanceGovernanceTab()
-            : detail.dataGovernanceTab;
+            : requestedSubTab;
         applySettingsRoute({
-          tab,
+          ...matching,
+          ...detail,
           dataGovernanceTab: inferredSubTab,
         });
         // 程序化直达某分区：移动端跳过分区列表，直接进入内容态
@@ -323,10 +355,6 @@ export const Settings: React.FC<SettingsComponentProps> = ({
 
   // 「插件管理」挂载后并入旧「插件」页签（微信渠道插件已内置进管理页）：
   // 历史入口、命令面板或搜索直达 'plugins' 时统一落到 'plugin-manager'，避免出现第二个插件页。
-  const hasPluginManager = useMemo(
-    () => sectionEntries.some((entry) => entry.key === 'plugin-manager'),
-    [sectionEntries],
-  );
   useEffect(() => {
     if (hasPluginManager && activeTab === 'plugins') {
       setActiveTab('plugin-manager');
@@ -342,8 +370,10 @@ export const Settings: React.FC<SettingsComponentProps> = ({
     if (prevTab === 'apis' && activeTab !== 'apis') {
       (async () => {
         try {
-          const { autoAssignAllModels } = await import('@/features/chat/readiness/autoAssignModel');
-          const result = await autoAssignAllModels();
+          const result = await runAssignmentWrite(async () => {
+            const { autoAssignAllModels } = await import('@/features/chat/readiness/autoAssignModel');
+            return autoAssignAllModels();
+          });
           if (result.assigned) {
             console.log(`[Settings] Auto-assigned ${result.assignedCount} model(s): ${result.assignedModelNames.join(', ')}`);
           } else {
@@ -360,23 +390,15 @@ export const Settings: React.FC<SettingsComponentProps> = ({
     loadConfig();
   }, []);
 
-  // 自动保存配置（当配置发生变化时）
-  // 注意：模型分配已经在onChange中立即保存，这里主要处理其他配置项
-  // 🔧 使用 ref 持有 handleSave，避免 handleSave 引用变化（因 config 对象重建）导致 auto-save effect 无限重跑
-  const handleSaveRef = useRef(handleSave);
-  handleSaveRef.current = handleSave;
+  // 宽窄窗口共用同一个增量保存队列。初次读取以及跨断点不应全量回写旧配置。
+  const { savePreferences } = shell;
   useEffect(() => {
-    // 🔧 修复：仅在 config 成功加载后才允许 auto-save
-    // 防止 loadConfig 失败（setConfig 被跳过）时，用空默认值覆写后端真实配置
     if (!loading && config.autoSave && configLoadedRef.current) {
-      const timeoutId = setTimeout(() => {
-        // 只保存API配置和通用设置，模型分配已经立即保存了
-        handleSaveRef.current(true); // 静默保存
-      }, 1000); // 1秒后自动保存
-
+      const timeoutId = setTimeout(() => { void savePreferences(); }, 1000);
       return () => clearTimeout(timeoutId);
     }
-  }, [config.autoSave, config.theme, config.themePalette, loading,
+  }, [config.autoSave, config.theme, config.themePalette, loading, savePreferences,
+    config.webSearchGoogleEndpoint,
     // 🔧 修复：搜索引擎 API key 变更也需触发自动保存，避免用户配置后未保存即离开
     config.webSearchGoogleKey, config.webSearchSerpApiKey, config.webSearchTavilyKey,
     config.webSearchBraveKey, config.webSearchSearxngKey, config.webSearchZhipuKey,
@@ -395,11 +417,24 @@ export const Settings: React.FC<SettingsComponentProps> = ({
     settingsScrollElement.style.overflowY = 'auto';
   }, [settingsScrollElement, activeTab, mobileNavView]);
 
+  const pendingTabChange = useSettingsShellStore((state) => state.pendingTabChange);
+  const [discardVersion, setDiscardVersion] = useState(0);
+  const lastEditor = useRef<HTMLElement | null>(null);
+  const restoreEditor = useRef(false);
+  React.useLayoutEffect(() => {
+    if (!isActive) return;
+    return () => {
+      const store = useSettingsShellStore.getState();
+      restoreEditor.current = false;
+      if (store.pendingTabChange) store.cancelPendingTabChange();
+    };
+  }, [isActive]);
+
   if (loading && !useStandaloneMobileShell) {
     return (
       <div className="settings absolute inset-0 min-w-0 max-w-full flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]">
         <div className="flex-1 flex items-center justify-center">
-          <div className="text-muted-foreground">{t('settings:loading')}</div>
+          <div className="text-muted-foreground" role="status">{t('settings:loading')}</div>
         </div>
       </div>
     );
@@ -409,11 +444,11 @@ export const Settings: React.FC<SettingsComponentProps> = ({
   const openMobileSection = (tab: string) => {
     setActiveTab(tab);
     setMobileNavView('content');
-    setMobileSearchQuery('');
   };
 
   const renderMobileSectionList = () => (
     <SettingsMobileNavigation
+      returnPosition={directoryPosition}
       categories={sidebarCategories}
       items={sidebarNavItems}
       searchIndex={settingsSearchIndex}
@@ -518,9 +553,11 @@ export const Settings: React.FC<SettingsComponentProps> = ({
     about: () => ({}),
   };
 
-  // 渲染主内容区域（mobilePageMode：移动端 sheet 内的二级内容页）
+  // 渲染主内容区域（mobilePageMode：移动端二级内容页）
   const renderSettingsMainContent = ({ mobilePageMode = false }: { mobilePageMode?: boolean } = {}) => (
     <SettingsMainContent
+      key={discardVersion}
+      tabOffsets={tabOffsets}
       activeTab={activeTab}
       setActiveTab={setActiveTab}
       activeCategory={activeCategory}
@@ -583,112 +620,145 @@ export const Settings: React.FC<SettingsComponentProps> = ({
     </DsDialog>
   );
 
-  if (useStandaloneMobileShell) {
-    // 移动端设置按普通页面承载（2026-09 起不再使用底部 Sheet）：
-    // 统一顶栏由上方 useMobileHeader('settings') 注册（标题面包屑 + 返回箭头 + 右侧动作），
-    // 返回链 handleMobileHeaderBack：分区列表态退出设置，内容态逐级回退。
-    const isSectionsLevel = mobileNavView === 'sections';
+  const withModelSession = (content: React.ReactNode) => (
+    <ModelSettingsContext.Provider value={modelSession}>{content}</ModelSettingsContext.Provider>
+  );
 
-    return (
-      <>
-        <UnifiedErrorHandler errors={mcpErrors} onDismiss={dismissMcpError} onClearAll={clearMcpErrors} />
-        <div
-          className="settings relative flex h-full min-h-0 flex-1 w-full min-w-0 max-w-full flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]"
-          data-wb-settings-content-ready
-          data-wb-settings-active-tab={activeTab}
-          data-settings-mobile-sheet-level={isSectionsLevel ? 'sections' : 'content'}
-          style={{
-            paddingBottom: 'var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))',
-          }}
+  const isSectionsLevel = useStandaloneMobileShell && mobileNavView === 'sections';
+  const saveFeedback = shell.saveStatus === 'failed' ? (
+    <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2 text-sm">
+      <span className="min-w-0 flex-1 text-destructive [overflow-wrap:anywhere]">{t('settings:notifications.silent_save_failed')}</span>
+      <DsButton variant="outline" size="sm" onClick={shell.retrySave}>
+        {t('common:retry')}
+      </DsButton>
+    </div>
+  ) : shell.saveStatus === 'saving' ? (
+    <div role="status" className="shrink-0 px-4 py-2 text-sm text-muted-foreground">{t('common:saving')}</div>
+  ) : null;
+
+  // 确认属于设置页，不能留在退场的分区或 Suspense 后面。保活页仅在明确放弃后重建草稿。
+  const decideLeave = (discard: boolean) => {
+    const store = useSettingsShellStore.getState();
+    restoreEditor.current = !discard;
+    if (discard) setDiscardVersion(version => version + 1);
+    if (discard && store.pendingTabChange) store.confirmPendingTabChange();
+    else if (store.pendingTabChange) store.cancelPendingTabChange();
+    shell.decideBack(discard && !store.pendingTabChange);
+  };
+  const leaveDialog = (
+    <DsAlertDialog
+      open={isActive && (pendingTabChange !== null || !!shell.confirmBack)}
+      onOpenChange={(open) => { if (!open) decideLeave(false); }}
+      onExitComplete={() => {
+        // 旋转可能移除发起确认的顶栏或侧栏按钮。优先保留弹窗自身恢复的焦点。
+        if (!restoreEditor.current) return;
+        restoreEditor.current = false;
+        requestAnimationFrame(() => {
+          const editor = lastEditor.current;
+          if (document.activeElement !== document.body || !editor || !isBackHostActive(editor)) return;
+          editor.focus({ preventScroll: true });
+          editor.scrollIntoView({ block: 'nearest' });
+        });
+      }}
+      title={t('workbench:settings.unsavedTabGuard.title', {
+        defaultValue: '有未保存的更改，确定要切换吗？',
+      })}
+      description={t('workbench:settings.unsavedTabGuard.desc', {
+        defaultValue: '当前设置页还有尚未保存的修改，切换标签页将放弃这些未保存内容。',
+      })}
+      confirmText={t('workbench:settings.unsavedTabGuard.confirm', {
+        defaultValue: '放弃并切换',
+      })}
+      cancelText={t('workbench:settings.unsavedTabGuard.cancel', {
+        defaultValue: '留在此页',
+      })}
+      confirmVariant="warning"
+      onConfirm={() => decideLeave(true)}
+    />
+  );
+
+  // 独立页面在 768px 两侧复用同一棵分区树，避免旋转时丢失未提交的输入、选区和焦点。
+  // 宽屏没有滑动侧栏、遮罩或右屏。嵌入式窗口继续由 WorkbenchSidebarLayout 承载。
+  const standaloneContent = (
+    <ShellViewSwitch
+      viewKey={loading ? 'loading' : isSectionsLevel ? 'sections' : 'content'}
+      direction={isSectionsLevel ? -1 : 1}
+      className="flex min-h-0 flex-1 flex-col"
+    >
+      {loading ? (
+        <SettingsMobileLoadingSkeleton categories={sidebarCategories} />
+      ) : (
+        <MobileSlidingLayout
+          sidebar={useStandaloneMobileShell ? <div aria-hidden className="h-0" /> : null}
+          rightPanel={useStandaloneMobileShell && !isSectionsLevel ? renderRightPanel() : undefined}
+          screenPosition={screenPosition}
+          onScreenPositionChange={handleScreenPositionChange}
+          sidebarWidth={useStandaloneMobileShell ? 'auto' : 0}
+          rightPanelEnabled={rightPanelType !== 'none'}
+          rightPanelSwipeEnabled={false}
+          enableGesture={false}
+          threshold={0.3}
+          showSidebarAppNavigation={false}
+          showContentOverlay={useStandaloneMobileShell}
+          mainContentClassName={useStandaloneMobileShell ? 'settings-mobile-sheet-layout-content' : undefined}
+          className="min-h-0 flex-1"
         >
-          <MacTopSafeDragZone className="settings-top-safe-drag-zone shrink-0" style={SETTINGS_TOP_SAFE_DRAG_ZONE_STYLE} />
-          <ShellViewSwitch
-            viewKey={loading ? 'loading' : isSectionsLevel ? 'sections' : 'content'}
-            direction={isSectionsLevel ? -1 : 1}
-            className="flex min-h-0 flex-1 flex-col"
+          <div
+            className="flex h-full min-h-0 w-full flex-col overflow-hidden text-foreground"
+            data-settings-mobile-level={useStandaloneMobileShell ? mobileNavView : undefined}
           >
-          {loading ? (
-            <SettingsMobileLoadingSkeleton categories={sidebarCategories} />
-          ) : isSectionsLevel ? (
-            <MobileSlidingLayout
-              sidebar={
-                // 设置分区导航由分组列表首页承载；抽屉只保留统一应用导航，与其他页面同构
-                <div aria-hidden className="h-0" />
-              }
-              showSidebarAppNavigation={false}
-              showContentOverlay
-              enableGesture={false}
-              mainContentClassName="settings-mobile-sheet-layout-content"
-              className="min-h-0 flex-1"
-            >
-              <div className="flex h-full min-h-0 w-full flex-col overflow-hidden text-foreground" data-settings-mobile-level="sections">
-                {renderMobileSectionList()}
-              </div>
-            </MobileSlidingLayout>
-          ) : (
-            <MobileSlidingLayout
-              sidebar={
-                // 设置分区导航由分组列表首页承载；抽屉只保留统一应用导航，与其他页面同构
-                <div aria-hidden className="h-0" />
-              }
-              rightPanel={renderRightPanel()}
-              screenPosition={screenPosition}
-              onScreenPositionChange={handleScreenPositionChange}
-              sidebarWidth="auto"
-              rightPanelEnabled={rightPanelType !== 'none'}
-              rightPanelSwipeEnabled={false}
-              enableGesture={false}
-              threshold={0.3}
-              showSidebarAppNavigation={false}
-              showContentOverlay
-              mainContentClassName="settings-mobile-sheet-layout-content"
-              className="min-h-0 flex-1"
-            >
-              <div className="flex h-full min-h-0 w-full flex-col overflow-hidden text-foreground" data-settings-mobile-level="content">
-                {renderSettingsMainContent({ mobilePageMode: true })}
-              </div>
-            </MobileSlidingLayout>
-          )}
-          </ShellViewSwitch>
-        </div>
-
-        {appMenuDemoDialog}
-      </>
-    );
-  }
+            {saveFeedback}
+            {isSectionsLevel ? renderMobileSectionList() : renderSettingsMainContent({ mobilePageMode: useStandaloneMobileShell })}
+          </div>
+        </MobileSlidingLayout>
+      )}
+    </ShellViewSwitch>
+  );
+  const dragZone = useStandaloneMobileShell && (
+    <MacTopSafeDragZone className="settings-top-safe-drag-zone shrink-0" style={SETTINGS_TOP_SAFE_DRAG_ZONE_STYLE} />
+  );
 
   // ===== 桌面端布局 =====
-  return (
+  return withModelSession(
     <div
-      className="settings absolute inset-0 flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)] min-w-0 max-w-full"
+      ref={shell.mobileRootRef}
+      onFocusCapture={({ target }) => {
+        if (target.matches('input, textarea, [contenteditable="true"]') && target.closest('[data-settings-panel-tab]')) {
+          lastEditor.current = target;
+        }
+      }}
+      className={useStandaloneMobileShell
+        ? 'settings relative flex h-full min-h-0 flex-1 w-full min-w-0 max-w-full flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]'
+        : 'settings absolute inset-0 flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)] min-w-0 max-w-full'}
       data-wb-settings-content-ready
       data-wb-settings-active-tab={activeTab}
       data-wb-settings-embedded={embeddedInWorkbench ? 'true' : undefined}
+      data-settings-mobile-sheet-level={useStandaloneMobileShell ? mobileNavView : undefined}
+      style={useStandaloneMobileShell ? { paddingBottom: 'var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))' } : undefined}
     >
       <UnifiedErrorHandler errors={mcpErrors} onDismiss={dismissMcpError} onClearAll={clearMcpErrors} />
-
-      {/* 主内容区域 */}
-      {renderSettingsMainContent()}
-
-      <SettingsDesktopDialogs
-        modelEditor={modelEditor}
-        handleSaveModelProfile={handleSaveModelProfile}
-        setModelEditor={setModelEditor}
-        vendorModalOpen={vendorModalOpen}
-        editingVendor={editingVendor}
-        setVendorModalOpen={setVendorModalOpen}
-        setEditingVendor={setEditingVendor}
-        handleSaveVendorModal={handleSaveVendorModal}
-        modelDeleteDialog={modelDeleteDialog}
-        setModelDeleteDialog={setModelDeleteDialog}
-        confirmDeleteModelProfile={confirmDeleteModelProfile}
-        vendorDeleteDialog={vendorDeleteDialog}
-        setVendorDeleteDialog={setVendorDeleteDialog}
-        confirmDeleteVendor={confirmDeleteVendor}
-        t={t}
-      />
-
-      {/* 现代化菜单演示对话框 */}
+      {dragZone}
+      {embeddedInWorkbench ? <>{saveFeedback}{renderSettingsMainContent()}</> : standaloneContent}
+      {!useStandaloneMobileShell && (
+        <SettingsDesktopDialogs
+          modelEditor={modelEditor}
+          handleSaveModelProfile={handleSaveModelProfile}
+          setModelEditor={setModelEditor}
+          vendorModalOpen={vendorModalOpen}
+          editingVendor={editingVendor}
+          setVendorModalOpen={setVendorModalOpen}
+          setEditingVendor={setEditingVendor}
+          handleSaveVendorModal={handleSaveVendorModal}
+          modelDeleteDialog={modelDeleteDialog}
+          setModelDeleteDialog={setModelDeleteDialog}
+          confirmDeleteModelProfile={confirmDeleteModelProfile}
+          vendorDeleteDialog={vendorDeleteDialog}
+          setVendorDeleteDialog={setVendorDeleteDialog}
+          confirmDeleteVendor={confirmDeleteVendor}
+          t={t}
+        />
+      )}
+      {leaveDialog}
       {appMenuDemoDialog}
     </div>
   );

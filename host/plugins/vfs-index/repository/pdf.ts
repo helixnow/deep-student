@@ -71,11 +71,17 @@ export function cancelMediaRow(db: SqlExecutor, fileId: string): number {
   return requirePdfFileOwnerMethod(pdfFileOwnerWrites(db), 'cancelProcessing')(db, fileId);
 }
 
-export function listFilesWithStatuses(db: SqlExecutor, stages: readonly string[]): string[] {
+// L11 markProcessingRecovered leaves this marker until a recovered PDF starts.
+export const RESTART_RECOVERY_REASON = 'recovered: interrupted by app restart';
+
+export function listInterruptedFiles(db: SqlExecutor, stages: readonly string[]): string[] {
   const placeholders = stages.map((_, index) => `?${index + 1}`).join(',');
   return db.all<Row>(
-    `SELECT id FROM files WHERE processing_status IN (${placeholders})`,
-    [...stages],
+    `SELECT id FROM files WHERE processing_status IN (${placeholders})
+       OR (processing_status = 'pending' AND processing_error = ?${stages.length + 1}
+           AND (mime_type = 'application/pdf' OR file_name LIKE '%.pdf')
+           AND status = 'active' AND deleted_at IS NULL)`,
+    [...stages, RESTART_RECOVERY_REASON],
   ).map((row) => text(row['id']));
 }
 

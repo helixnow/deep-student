@@ -1,16 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { emptyTrashBin, permanentlyDeleteTrashBatch, permanentlyDeleteTrashItem, restoreTrashItem, showSoftDeleteUndo } from '../trashActions';
+import { emptyTrashBin, permanentlyDeleteTrashBatch, permanentlyDeleteTrashItem, restoreTrashBatch, restoreTrashItem, showSoftDeleteUndo } from '../trashActions';
 import { confirmBatchMove, moveMultipleItems, moveSingleItem, undoLastFinderOperation } from '../moveActions';
 import { finderUndoStack } from '../../utils/finderUndoStack';
+import { toVfsError } from '@/shared/result';
 import type { SidebarT } from '../sidebarConstants';
 
 const host = vi.hoisted(() => ({
-  notify: vi.fn(), restoreItem: vi.fn(), restoreShortcuts: vi.fn(), getFolder: vi.fn(), renameFolder: vi.fn(), moveItem: vi.fn(),
+  notify: vi.fn(), restoreMany: vi.fn(), restoreItem: vi.fn(), restoreShortcuts: vi.fn(), getFolder: vi.fn(), renameFolder: vi.fn(), moveItem: vi.fn(),
   permanentlyDelete: vi.fn(), emptyTrash: vi.fn(), getResourceLocation: vi.fn(),
   pruneShortcutsForTargets: vi.fn((ids: string[]) => ids.map(resourceId => ({ target: { resourceId } }))),
 }));
 vi.mock('@/dstu', () => ({
-  dstu: {}, trashApi: {
+  dstu: { restoreMany: host.restoreMany }, trashApi: {
     restoreItem: host.restoreItem,
     permanentlyDelete: host.permanentlyDelete,
     emptyTrash: host.emptyTrash,
@@ -42,6 +43,7 @@ describe('finder undo entry points', () => {
     finderUndoStack.clear();
     vi.clearAllMocks();
     host.restoreItem.mockResolvedValue({ ok: true });
+    host.restoreMany.mockReset().mockImplementation(async (paths: string[]) => ({ ok: true, value: paths.length }));
     host.permanentlyDelete.mockResolvedValue({ ok: true });
     host.emptyTrash.mockResolvedValue({ ok: true, value: 1 });
     host.getResourceLocation.mockReset().mockResolvedValue({ folderId: 'C' });
@@ -171,6 +173,52 @@ describe('finder undo entry points', () => {
     expect(host.restoreItem.mock.calls.map(([id]) => id)).toEqual(['a', 'c']);
     expect(host.renameFolder).toHaveBeenCalledWith('a', 'B', 'C');
     expect(finderUndoStack.size()).toBe(0);
+  });
+
+  it('restores a subtree as a single transaction and consumes its shortcuts only on success', async () => {
+    const [leaf, parent] = trashItems('note_child', 'fld_parent');
+    const items = [leaf, { ...parent, type: 'folder' as const }];
+    showSoftDeleteUndo(ctx, items);
+    const readTrash = vi.fn();
+    host.restoreMany.mockResolvedValueOnce({ ok: false, error: toVfsError('conflict') });
+    await restoreTrashBatch(ctx, items, readTrash);
+    expect(host.restoreMany).toHaveBeenCalledWith(['/_trash/note_child', '/_trash/fld_parent']);
+    expect(host.restoreItem).not.toHaveBeenCalled();
+    expect(host.restoreShortcuts).not.toHaveBeenCalled();
+    expect(finderUndoStack.pendingDeletions()).toEqual(new Set(['note_child', 'fld_parent']));
+    expect(host.notify.mock.calls.at(-1)?.[0]).toBe('error');
+    await restoreTrashBatch(ctx, items, readTrash);
+    expect(host.restoreShortcuts).toHaveBeenCalledOnce();
+    expect(finderUndoStack.size()).toBe(0);
+    expect(readTrash).not.toHaveBeenCalled();
+    expect(ctx.handleRefresh).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps only the failed chunk pending when a folder also restores later rows', async () => {
+    const items = [
+      ...trashItems(...Array.from({ length: 101 }, (_, index) => 'note_' + index)),
+      { ...trashItems('fld_root')[0], type: 'folder' as const },
+    ];
+    showSoftDeleteUndo(ctx, items);
+    host.restoreMany.mockResolvedValueOnce({ ok: true, value: 100 })
+      .mockResolvedValueOnce({ ok: false, error: toVfsError('permission denied') });
+    const readTrash = vi.fn().mockResolvedValue({ ok: true, value: trashItems('note_100') });
+    await restoreTrashBatch(ctx, items, readTrash);
+    expect(readTrash).toHaveBeenCalledOnce();
+    expect(host.restoreMany.mock.calls[0]?.[0]).toHaveLength(100);
+    expect(host.restoreMany.mock.calls[0]?.[0]).toContain('/_trash/fld_root');
+    expect(host.restoreMany).toHaveBeenLastCalledWith(['/_trash/note_100']);
+    expect(finderUndoStack.pendingDeletions()).toEqual(new Set(['note_100']));
+    expect(host.notify.mock.calls.at(-1)?.slice(0, 2)).toEqual(['warning', 'finder.trash.restorePartial']);
+    expect(ctx.handleRefresh).toHaveBeenCalledOnce();
+  });
+
+  it('skips a row already restored by the preceding queued action', async () => {
+    const items = trashItems('note_a', 'note_b');
+    showSoftDeleteUndo(ctx, items);
+    await Promise.all([restoreTrashItem(ctx, 'note_a', 'note'), restoreTrashBatch(ctx, items, vi.fn())]);
+    expect(host.restoreMany).toHaveBeenCalledWith(['/_trash/note_b']);
+    expect(finderUndoStack.pendingDeletions().size).toBe(0);
   });
 
   it('consumes only the directly restored part of a batch and leaves older operations reachable', async () => {

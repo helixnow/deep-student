@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
+import { createSettingsService } from '../../../platform/settings/index.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { getContentByType, type DstuNode, type VfsFolder } from '../api.ts';
 import plugin from '../index.ts';
@@ -13,6 +14,8 @@ import pathsPlugin from '../../../platform/paths/index.ts';
 import notesPlugin from '../../notes/index.ts';
 // boundary-allow cross-plugin-impl: 安装真实 L11 vfs-repos 插件，验证 resources 只经其写入
 import reposPlugin from '../../vfs-repos/index.ts';
+// boundary-allow cross-plugin-impl: exercise the default, untagged memory_write producer through IPC.
+import memoryPlugin from '../../memory/index.ts';
 import { notesRepository } from '../repository/services.ts';
 
 describe('dstu_get_content, dstu_search and dstu_search_in_folder', { timeout: 30_000 }, () => {
@@ -262,6 +265,94 @@ describe('dstu_get_content, dstu_search and dstu_search_in_folder', { timeout: 3
     expect(results[0]!.metadata).toMatchObject({
       snippet: '这里包含索引召回的正文片段', matchSource: 'index',
     });
+  });
+
+  it('identifies memory by active folder membership, including default facts and space roots', async () => {
+    host.ctx.provide('settings', createSettingsService({
+      db: () => storage.database('mistakes'), secureStore: () => null,
+      secrets: { isSensitiveKey: () => false },
+    }));
+    const quiet = () => undefined;
+    host.ctx.provide('log', {
+      logger: (target: string) => ({ target, error: quiet, warn: quiet, info: quiet, debug: quiet, trace: quiet }),
+      write: quiet,
+    });
+    await host.install(memoryPlugin);
+    const fact = await invoke<{ noteId: string }>('memory_write', {
+      title: '偏好', content: '复习喜欢用图解', folderPath: '经历/学科状态',
+    });
+    const repo = notesRepository();
+    const ordinary = await create('同名目录');
+    const other = repo.createNoteInFolder({ title: '课堂', content: '复习喜欢用图解', tags: ['_type:study'] }, ordinary.id, conn);
+    const root = await create('空间');
+    const space = await create('独立记忆');
+    host.ctx.vfsRepo.studySpaces.upsertProfile(conn, {
+      spaceId: 'grp_search', rootFolderId: root.id, memoryFolderId: space.id, memoryScope: 'space_isolated',
+    });
+    const study = repo.createNoteInFolder({ title: '空间图解', content: '课程', tags: ['_type:study'] }, space.id, conn);
+    const query = '图解';
+    const hits = await invoke<DstuNode[]>('dstu_search', { query });
+    expect(hits.find(item => item.id === fact.noteId)?.metadata).toMatchObject({ tags: [], isMemory: true });
+    expect(hits.find(item => item.id === other.id)?.metadata).toMatchObject({ tags: ['_type:study'], isMemory: false });
+    expect(hits.find(item => item.id === study.id)?.metadata).toMatchObject({ isMemory: true });
+    const folderHits = await invoke<DstuNode[]>('dstu_search_in_folder', { folderId: space.id, query });
+    expect(folderHits[0]?.metadata).toMatchObject({ isMemory: true });
+    conn.run("UPDATE vfs_study_space_profiles SET deleted_at = 1 WHERE memory_folder_id = ?1", [space.id]);
+    const after = await invoke<DstuNode[]>('dstu_search', { query, options: { typeFilter: 'note' } });
+    expect(after.find(item => item.id === study.id)?.metadata).toMatchObject({ isMemory: false });
+  });
+
+  it('finds live folder bodies before paging and keeps matches even when the title also matches', async () => {
+    const folder = await create('课堂');
+    for (const [id, title, content, day] of [
+      ['note_title', 'ATP', '另一段', 1],
+      ['note_both', 'ATP 标题', '正文也有 atp', 2],
+      ['note_body', '正文命中', '光反应 ATP 和 NADPH', 3],
+      ['note_hidden', '__hidden__', 'ATP', 4],
+    ] as const) {
+      seedNote(id, title, { content, updatedAt: iso(day) });
+      seedMembership(folder.id, 'note', id);
+    }
+    seedNote('note_outside', '其他课', { content: 'ATP' });
+    const search = (options = {}) => invoke<DstuNode[]>('dstu_search_in_folder', {
+      folderId: folder.id, query: 'ATP', options,
+    });
+    const hits = await search();
+    expect(hits.map(node => node.id)).toEqual(['note_body', 'note_both', 'note_title']);
+    expect(hits[0]!.metadata).toMatchObject({ snippet: '光反应 ATP 和 NADPH' });
+    expect(hits[1]!.metadata).toMatchObject({ snippet: '正文也有 atp' });
+    expect(hits[2]!.metadata).not.toHaveProperty('snippet');
+    expect((await search({ limit: 1, offset: 1 })).map(node => node.id)).toEqual(['note_both']);
+    expect(await search({ types: ['file'] })).toEqual([]);
+  });
+
+  it('keeps a long pasted match intact when it fits the snippet, with literal LIKE characters', async () => {
+    const folder = await create('长句');
+    const query = '温度提高了10%_'.repeat(12) + '🧪';
+    const prefix = '观测记录'.repeat(30);
+    for (const [id, text] of [['note_target', query], ['note_other', query.replaceAll('%_', 'xx')]] as const) {
+      seedNote(id, '观测', { content: prefix + text + '后续'.repeat(90) });
+      seedMembership(folder.id, 'note', id);
+    }
+    const hits = await invoke<DstuNode[]>('dstu_search_in_folder', { folderId: folder.id, query });
+    expect(hits).toMatchObject([{ id: 'note_target', metadata: { snippet: expect.stringContaining(query) } }]);
+  });
+
+  it('scopes index recall before any limit, even past 50 outside matches', async () => {
+    const folder = await create('课程');
+    for (let i = 0; i < 55; i++) {
+      const resourceId = 'res_aa' + i;
+      seedResource(resourceId, '', { sourceId: 'file_aa' + i, sourceTable: 'files' });
+      seedIndexSegment(resourceId, '光合作用');
+    }
+    seedFile('file_zz', 'lecture.txt');
+    seedMembership(folder.id, 'file', 'file_zz');
+    seedResource('res_zz', '', { sourceId: 'file_zz', sourceTable: 'files' });
+    seedIndexSegment('res_zz', '课件里的光合作用');
+    for (const options of [{}, { limit: 1 }]) {
+      const hits = await invoke<DstuNode[]>('dstu_search_in_folder', { folderId: folder.id, query: '光合作用', options });
+      expect(hits).toMatchObject([{ id: 'file_zz', metadata: { snippet: '课件里的光合作用', matchSource: 'index' } }]);
+    }
   });
 
   it('searches inside a folder by title, ignores essay members and applies limit', async () => {

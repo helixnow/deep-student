@@ -101,7 +101,109 @@ describe('NotesSearchOverlay', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('quick-opens only passed workspace resources without issuing a DSTU search', async () => {
+  it('appends unique body hits without moving a keyboard-selected title', async () => {
+    const a = node({ name: 'Algebra A' });
+    const b = node({ id: 'note_2', path: '/course/note_2', name: 'Algebra B' });
+    const c = node({ id: 'note_3', path: '/course/note_3', name: 'Geometry' });
+    const open = vi.fn();
+    let reply!: (value: unknown) => void;
+    search.mockReturnValue(new Promise(resolve => { reply = resolve; }));
+    render(<NotesSearchOverlay open resources={[a, b, c]} initialQuery="Algebra"
+      onOpenResource={open} onClose={vi.fn()} searchDebounceMs={0} />);
+    const input = screen.getByRole('combobox');
+    const titles = screen.getAllByRole('option');
+    expect(titles).toHaveLength(2);
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+    await act(async () => reply({ ok: true, value: [b, c, a, c] }));
+    expect(screen.getAllByRole('option')).toHaveLength(3);
+    expect(screen.getAllByRole('option')[2]).toHaveTextContent('Geometry');
+    expect(titles[1]).toHaveAttribute('aria-selected', 'true');
+    expect(input).toHaveAttribute('aria-activedescendant', titles[1].id);
+    expect(getContent).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter', metaKey: true });
+    expect(open).toHaveBeenCalledWith(b, { mode: 'quick-open', query: 'Algebra', newTab: true });
+  });
+
+  it('does not open a different resource if a workspace refresh removes the first hit', async () => {
+    const a = node({ name: 'Algebra A' });
+    const b = node({ id: 'note_2', path: '/course/note_2', name: 'Algebra B' });
+    const open = vi.fn();
+    search.mockResolvedValue({ ok: true, value: [] });
+    const overlay = (resources: DstuNode[]) => (
+      <NotesSearchOverlay open resources={resources} initialQuery="Algebra"
+        onOpenResource={open} onClose={vi.fn()} searchDebounceMs={0} />
+    );
+    const { rerender } = render(overlay([a, b]));
+    expect(screen.getAllByRole('option')[0]).toHaveAttribute('aria-selected', 'true');
+    rerender(overlay([b]));
+    const input = screen.getByRole('combobox');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(open).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(open).toHaveBeenCalledWith(b, { mode: 'quick-open', query: 'Algebra' });
+  });
+
+  it('opens a specific occurrence even when the same note also matches by title', async () => {
+    const match = node();
+    search.mockResolvedValue({ ok: true, value: [match] });
+    getContent.mockResolvedValue({ ok: true, value: 'First Algebra\nSecond Algebra!' });
+    const open = vi.fn();
+    render(<NotesSearchOverlay open resources={[match]} initialQuery="Algebra"
+      onOpenResource={open} onClose={vi.fn()} searchDebounceMs={0} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Show matches in this note' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Second.*Algebra/ }), { ctrlKey: true });
+    expect(open).toHaveBeenCalledWith(match, { mode: 'full-text', query: 'Algebra', newTab: true,
+      match: { index: 1, before: 'Second ', after: '!' } });
+  });
+
+  it('retains a selected body hit when loading more titles inserts rows above it', async () => {
+    const a = node({ name: 'Algebra A' });
+    const b = node({ id: 'note_2', path: '/course/note_2', name: 'Algebra B' });
+    const c = node({ id: 'note_3', path: '/course/note_3', name: 'Geometry' });
+    const open = vi.fn();
+    search.mockResolvedValue({ ok: true, value: [a, b, c] });
+    render(<NotesSearchOverlay open resources={[a, b, c]} initialQuery="Algebra" maxResults={1}
+      onOpenResource={open} onClose={vi.fn()} searchDebounceMs={0} />);
+    const body = await screen.findByRole('option', { name: /Geometry/ });
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'ArrowDown' });
+    expect(body).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(screen.getByRole('button', { name: /Load more results/ }));
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(2));
+    expect(screen.getAllByRole('option')).toHaveLength(3);
+    expect(screen.getByRole('option', { name: /Geometry/ })).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(screen.getByRole('option', { name: /Geometry/ }), { ctrlKey: true });
+    expect(open).toHaveBeenCalledWith(c, { mode: 'full-text', query: 'Algebra', newTab: true });
+  });
+
+  it('keeps titles usable on index failure and discards late hits even on Enter', async () => {
+    const title = node();
+    const open = vi.fn();
+    let reply!: (value: unknown) => void;
+    search.mockReturnValueOnce(new Promise(resolve => { reply = resolve; }))
+      .mockResolvedValueOnce({ ok: false, error: 'offline' })
+      .mockReturnValueOnce(new Promise(() => {}));
+    render(<NotesSearchOverlay open resources={[title]} initialQuery="old"
+      onOpenResource={open} onClose={vi.fn()} searchDebounceMs={0} />);
+    const input = screen.getByRole('combobox');
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+    fireEvent.change(input, { target: { value: 'Algebra' } });
+    expect(await screen.findByRole('alert')).toBeVisible();
+    expect(screen.getByRole('option')).toHaveTextContent('Algebra');
+    fireEvent.change(input, { target: { value: 'new' } });
+    await act(async () => reply({ ok: true, value: [title] }));
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.queryByRole('option')).toBeNull();
+    expect(open).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: 'Algebra' } });
+    fireEvent.keyDown(input, { key: 'Enter', repeat: true });
+    expect(open).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(open).toHaveBeenCalledWith(title, { mode: 'quick-open', query: 'Algebra' });
+  });
+
+  it('quick-opens passed workspace resources before the delayed DSTU search starts', async () => {
     const algebra = node();
     const geometry = node({
       id: 'mindmap_2',

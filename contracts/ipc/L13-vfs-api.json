@@ -10518,6 +10518,9 @@
     "CreatePomodoroInput": {
       "type": "object",
       "properties": {
+        "requestId": {
+          "type": "string"
+        },
         "todoItemId": {
           "anyOf": [
             {
@@ -18434,6 +18437,16 @@
         "base64Content": {
           "type": "string"
         },
+        "stagedUploadId": {
+          "type": "string"
+        },
+        "duplicateMode": {
+          "type": "string",
+          "enum": [
+            "shared",
+            "independent"
+          ]
+        },
         "fileType": {
           "anyOf": [
             {
@@ -18459,8 +18472,7 @@
       },
       "required": [
         "name",
-        "mimeType",
-        "base64Content"
+        "mimeType"
       ],
       "x-rust": "dstu_vfs::vfs::handlers::VfsUploadFileParams"
     },
@@ -18518,6 +18530,9 @@
           "type": "string"
         },
         "base64Content": {
+          "type": "string"
+        },
+        "sharedUpdateConfirmation": {
           "type": "string"
         },
         "syncOriginalPath": {

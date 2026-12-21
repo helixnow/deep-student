@@ -1,6 +1,7 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { invoke } from '@tauri-apps/api/core';
 import type { AnkiCard } from '@/types';
 import { AnkiTemplateCardFace } from '../AnkiTemplateCardFace';
@@ -74,6 +75,36 @@ describe('AnkiTemplateCardFace SOTA06 media & layout regressions', () => {
     expect(revisitIframe).not.toBeNull();
     expect(revisitIframe!.getAttribute('srcdoc')).toContain(`src="${DATA_URL}"`);
     expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('loads a different data directory even when the previous APKG used the same filename', async () => {
+    const second = 'data:image/png;base64,QUJD';
+    vi.mocked(invoke).mockResolvedValueOnce(DATA_URL).mockResolvedValueOnce(second);
+    const { container, rerender } = render(<AnkiTemplateCardFace card={apkgImageCard()} side="front" />);
+    await waitFor(() => expect(container.querySelector('iframe')?.srcdoc).toContain(DATA_URL));
+    const card = apkgImageCard({ id: 'other', images: ['/other/anki_media/real_protein_plots.png'] });
+    rerender(<AnkiTemplateCardFace card={card} side="front" />);
+    expect(container.querySelector('iframe')?.srcdoc ?? '').not.toContain(DATA_URL);
+    await waitFor(() => expect(container.querySelector('iframe')?.srcdoc).toContain(second));
+    expect(invoke).toHaveBeenLastCalledWith('read_anki_media', { path: card.images![0] });
+  });
+
+  it('lets a keyboard user retry an unavailable inline APKG image without flipping the card', async () => {
+    const user = userEvent.setup();
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce(DATA_URL);
+    const card = apkgImageCard({ images: [] });
+    const flipped = vi.fn();
+    const { container } = render(
+      <div onClick={flipped}><AnkiTemplateCardFace card={card} side="front" interactiveFrame /></div>,
+    );
+    const retry = await screen.findByRole('button', { name: '重试' });
+    expect(screen.getByRole('status')).toHaveTextContent('加载失败');
+    retry.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(container.querySelector('iframe')?.srcdoc).toContain(DATA_URL));
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+    expect(flipped).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 
   it('does not leak front inline images onto a plain-text back face', async () => {

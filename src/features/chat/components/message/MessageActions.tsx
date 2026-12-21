@@ -2,13 +2,13 @@
  * MessageActions - 消息操作按钮组件
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CopySimple, Check, ArrowCounterClockwise, Trash, PencilSimple, BookmarkSimple, Cards, CheckSquare, GitBranch, DotsThree, FileArrowDown, SpeakerHigh, Stop } from '@phosphor-icons/react';
+import { ArrowCounterClockwise, Trash, PencilSimple, BookmarkSimple, Cards, CheckSquare, GitBranch, DotsThree, FileArrowDown, SpeakerHigh, Stop } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
 import { computeCacheHitPercent, sanitizePositiveTokens } from '@/utils/promptCacheMetrics';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { DsButton } from '@/components/ui/DsButton';
-import { IconSwap } from '@/components/ui/IconSwap';
+import { MessageCopyButton } from './MessageCopyButton';
 import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem, AppMenuSeparator } from '@/components/ui/app-menu/AppMenu';
 import { useOptionalSlot, useOptionalUiKernel } from '@/ui-kernel/react';
 import { SlotEntryScope, runSlotCallback } from '@/ui-kernel/outlet';
@@ -27,7 +27,7 @@ export interface MessageActionsProps {
   canDelete: boolean;
   alwaysExpanded?: boolean;
   anchorCopyToEnd?: boolean;
-  onCopy: () => Promise<void>;
+  onCopy?: () => Promise<void>;
   onRetry?: () => Promise<void>;
   onResend?: () => Promise<void>;
   onEdit?: () => void;
@@ -81,7 +81,6 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
   className,
 }) => {
   const { t } = useTranslation('chatV2');
-  const [copied, setCopied] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
   const [isResending, setIsResending] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -116,22 +115,6 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
     setMenuOpen(next);
     if (!next) disarmDelete();
   }, [disarmDelete]);
-
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-  }, []);
-
-  const handleCopy = useCallback(async () => {
-    if (copied) return;
-    try {
-      await onCopy();
-    } catch {
-      return;
-    }
-    setCopied(true);
-    copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
-  }, [copied, onCopy]);
 
   const handleSaveAsNote = useCallback(async () => {
     if (!onSaveAsNote || isSavingNote) return;
@@ -227,8 +210,10 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
     handleDelete();
   }, [deleteArmed, disarmDelete, handleDelete]);
 
+  // DsButton already guarantees the touch size. Extending the target sideways
+  // would let Regenerate intercept taps near the right edge of Copy.
   const compactButtonClassName = compactMobile
-    ? '!h-9 !w-9 rounded-full [&_svg]:h-3.5 [&_svg]:w-3.5 relative after:absolute after:-inset-1 after:rounded-full after:content-[\'\']'
+    ? '!h-9 !w-9 rounded-full [&_svg]:h-3.5 [&_svg]:w-3.5'
     : undefined;
 
   const kernel = useOptionalUiKernel();
@@ -282,13 +267,7 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
     ? 'flex items-center gap-0.5 transition-opacity'
     : 'flex items-center gap-0.5 transition-opacity md:pointer-events-none md:w-0 md:overflow-hidden md:opacity-0 md:group-hover:pointer-events-auto md:group-hover:w-auto md:group-hover:overflow-visible md:group-hover:opacity-100 md:group-focus-within:pointer-events-auto md:group-focus-within:w-auto md:group-focus-within:overflow-visible md:group-focus-within:opacity-100';
   const desktopCopyButton = showInlineCopyOnly ? (
-    <DsButton variant="ghost" size="icon" iconOnly className="h-7 w-7" onClick={handleCopy} aria-label={t('messageItem.actions.copy')} title={t('messageItem.actions.copy')}>
-      <IconSwap
-        active={copied}
-        a={<CopySimple className="w-4 h-4" />}
-        b={<Check className="w-4 h-4 text-success" />}
-      />
-    </DsButton>
+    <MessageCopyButton className="h-7 w-7" onCopy={onCopy} />
   ) : null;
 
   const actionsMenu = (
@@ -451,21 +430,7 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
       <div className={cn('flex shrink-0 items-center gap-0.5 whitespace-nowrap', className)}>
         {!primaryInTouchBar && (
           <>
-            <DsButton
-              variant="ghost"
-              size="icon"
-              iconOnly
-              className={compactButtonClassName}
-              onClick={handleCopy}
-              aria-label={t('messageItem.actions.copy')}
-              title={t('messageItem.actions.copy')}
-            >
-              <IconSwap
-                active={copied}
-                a={<CopySimple className="w-4 h-4" />}
-                b={<Check className="w-4 h-4 text-success" />}
-              />
-            </DsButton>
+            <MessageCopyButton className={compactButtonClassName} onCopy={onCopy} />
             {!isUser && onRetry && (
               <DsButton
                 variant="ghost"

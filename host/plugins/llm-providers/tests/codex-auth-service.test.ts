@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createDesktopHttp } from '../../../platform/http/index.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import type { JsonValue } from '../api.ts';
@@ -104,6 +105,34 @@ async function server(handler: (req: import('node:http').IncomingMessage, res: i
 }
 
 describe('llmCodexAuth service', () => {
+  it('routes a Codex response, OAuth refresh and retry through the Host proxy', async () => {
+    const targets: string[] = [];
+    const proxy = await server((req, res) => {
+      targets.push(req.url!);
+      req.resume();
+      if (targets.length === 1) { res.writeHead(401).end(); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(req.url?.endsWith('/oauth/token') ? tokenResponse('renewed-access') : { ok: true }));
+    });
+    const http = createDesktopHttp({ env: { HTTP_PROXY: proxy } });
+    const settings = new MemorySettings();
+    settings.save(CODEX_CREDENTIAL_KEY, sessionJson());
+    const endpoints = CodexEndpointConfig.forTest('http://codex.invalid/');
+    const host = await createTestHost({
+      plugins: [[plugin, { codexEndpoints: endpoints }]], provide: { settings, http },
+    });
+    try {
+      const adapter = host.ctx.llmAdapters.createAdapter('openai_responses');
+      const prepared = await host.ctx.llmCodexAuth.prepareRequest(adapter, config, requestBody, { sessionId: 's' });
+      const response = await host.ctx.llmCodexAuth.sendWithSingleRefresh(prepared);
+      expect(await response.json()).toEqual({ ok: true });
+      expect(targets).toEqual([endpoints.responsesUrl, endpoints.tokenUrl, endpoints.responsesUrl]);
+    } finally {
+      await host.dispose();
+      await http.close();
+    }
+  });
+
   it('uses the same active manager as the auth_status command', async () => {
     const { host } = await hostWithSession();
     try {

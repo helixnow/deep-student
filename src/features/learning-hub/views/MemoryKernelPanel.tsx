@@ -22,6 +22,7 @@ import {
   WarningCircle,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { StudyRecords } from './StudyRecords';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
@@ -65,12 +66,13 @@ const RULE_UNDO_DURATION_MS = 5000;
 const CUSTOM_SCOPE_VALUE = '__custom__';
 
 /** Display the stored mastery snapshot without changing the text used for the model preview. */
-function WeakPointDetails({ point }: { point: LearnerWeakPoint }) {
+function WeakPointDetails({ point, labelId }: { point: LearnerWeakPoint; labelId: string }) {
   const { t } = useTranslation(['learningHub', 'common']);
   const [expanded, setExpanded] = useState(false);
   const [titles, setTitles] = useState<(string | null)[] | null>(null);
+  const loading = useRef(false);
   const listId = useId();
-  if (point.source !== 'mastery') {
+  if (point.source !== 'mastery' || !point.error_pattern.startsWith('[mastery]')) {
     return <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{point.error_pattern}</p>;
   }
   // See profile-store.upsertWeakPointFromMastery and review.recentWrongSummary.
@@ -83,13 +85,22 @@ function WeakPointDetails({ point }: { point: LearnerWeakPoint }) {
   const attempts = recent && recent !== '(none)' ? recent.split(', ') : [];
   const toggle = async () => {
     setExpanded(!expanded);
-    if (expanded || titles) return;
-    setTitles(await Promise.all(attempts.map(async attempt => {
-      const questionId = attempt.split('@')[0];
-      const question = await invoke<{ content: string } | null>('qbank_get_question', { questionId })
-        .catch(() => null);
-      return question?.content?.trim() || null;
-    })));
+    if (expanded || loading.current || titles?.every(Boolean)) return;
+    loading.current = true;
+    try {
+      const reads = new Map<string, Promise<string | null>>();
+      setTitles(await Promise.all(attempts.map((attempt, index) => {
+        if (titles?.[index]) return titles[index];
+        const questionId = attempt.split('@')[0]!;
+        if (!reads.has(questionId)) {
+          reads.set(questionId, invoke<{ content: string } | null>('qbank_get_question', { questionId })
+            .then(question => question?.content?.trim() || null).catch(() => null));
+        }
+        return reads.get(questionId)!;
+      })));
+    } finally {
+      loading.current = false;
+    }
   };
   return (
     <div className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
@@ -103,16 +114,16 @@ function WeakPointDetails({ point }: { point: LearnerWeakPoint }) {
         <>
           <DsButton
             variant="ghost" size="sm" type="button" className="gap-1 !px-1 text-xs text-foreground"
-            aria-expanded={expanded} aria-controls={listId} onClick={() => void toggle()}
+            aria-expanded={expanded} aria-controls={listId} aria-describedby={labelId} onClick={() => void toggle()}
           >
             {expanded ? <CaretDown size={12} /> : <CaretRight size={12} />}
             {t('learningHub:memory.kernelPanel.recentMistakes')}
           </DsButton>
-          <div id={listId} hidden={!expanded}>
+          <div id={listId} hidden={!expanded} aria-live="polite">
             {titles ? (
               <ol className="list-decimal space-y-1 pl-4">
                 {titles.map((title, index) => (
-                  <li key={attempts[index]}>{title ?? t('learningHub:memory.kernelPanel.questionUnavailable')}</li>
+                  <li key={index}>{title ?? t('learningHub:memory.kernelPanel.questionUnavailable')}</li>
                 ))}
               </ol>
             ) : <span role="status">{t('common:loading')}</span>}
@@ -151,8 +162,10 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   refreshSignal = 0,
   defaultExpanded,
 }) => {
-  const { t, i18n } = useTranslation(['learningHub', 'settings', 'common']);
+  const { t, i18n } = useTranslation(['learningHub', 'settings', 'common', 'exam_sheet']);
   const pinCheckboxId = useId();
+  const weakPointListId = useId();
+  const weakPointHeading = useRef<HTMLDivElement>(null);
   const ruleInputRef = useRef<HTMLInputElement | null>(null);
 
   const [view, setView] = useState<MemoryInspectionView | null>(null);
@@ -189,17 +202,12 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     return map;
   }, [spaceChoices]);
 
-  const activeInspectionScope = useMemo<MemoryInspectionScope | null>(() => {
-    if (!selectedBindingValue.startsWith('space:')) return null;
-    const spaceId = selectedBindingValue.slice('space:'.length).trim();
-    if (!spaceId) return null;
-    const choice = spaceChoices.find((sp) => sp.spaceId === spaceId);
-    return {
-      spaceId,
-      memoryScope: choice?.memoryScope ?? 'space_and_global',
-      contextLabel: choice?.name ?? null,
-    };
-  }, [selectedBindingValue, spaceChoices]);
+  const selectedSpace = spaceChoices.find(sp => `space:${sp.spaceId}` === selectedBindingValue);
+  const activeInspectionScope = useMemo<MemoryInspectionScope | null>(() => selectedSpace?.spaceId ? {
+    spaceId: selectedSpace.spaceId,
+    memoryScope: selectedSpace.memoryScope,
+    contextLabel: selectedSpace.name,
+  } : null, [selectedSpace?.spaceId, selectedSpace?.memoryScope, selectedSpace?.name]);
 
   const bindingViewOptions = useMemo(
     () => [
@@ -237,10 +245,32 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     };
   }, [clearUndoTimer]);
 
-  const viewRef = useRef<MemoryInspectionView | null>(null);
-  viewRef.current = view;
+  const loadSequence = useRef(0);
+  // null is the global view. While no view is displayed, no write receipt
+  // can be applied, even if its request predates the next inspection.
+  const visibleScope = useRef<MemoryInspectionScope | null | undefined>(undefined);
+  const clearScopeView = useCallback(() => {
+    loadSequence.current += 1;
+    visibleScope.current = undefined;
+    setView(null);
+    setUnavailable(false);
+    clearUndoTimer();
+    setPendingUndoRule(null);
+    setReflectionReport(null);
+  }, [clearUndoTimer]);
+
+  const applyMutation = useCallback((updated: MemoryInspectionView) => {
+    if (visibleScope.current !== activeInspectionScope) return false;
+    loadSequence.current += 1;
+    setView(updated);
+    setUnavailable(false);
+    invalidateMemoryKernelAttributionCache(activeInspectionScope ? undefined : updated);
+    return true;
+  }, [activeInspectionScope]);
 
   const load = useCallback(async () => {
+    const sequence = ++loadSequence.current;
+    setUnavailable(false);
     try {
       const [next, logs, spaces] = await Promise.all([
         activeInspectionScope ? inspectMemoryKernel(activeInspectionScope) : inspectMemoryKernel(),
@@ -251,10 +281,21 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
           ? listStudySpaceBindingChoices().catch(() => [] as StudySpaceBindingChoice[])
           : Promise.resolve([] as StudySpaceBindingChoice[]),
       ]);
-      if (Array.isArray(spaces)) {
-        setSpaceChoices(spaces);
+      if (sequence !== loadSequence.current) return;
+      if (activeInspectionScope) {
+        // A refreshed binding can redirect writes between the space and the
+        // global profile. Never expose actions for the old destination.
+        const choice = spaces.find(sp => sp.spaceId === activeInspectionScope.spaceId);
+        if (!choice || choice.memoryScope !== activeInspectionScope.memoryScope) {
+          clearScopeView();
+          if (choice) setSpaceChoices(spaces);
+          else setUnavailable(true);
+          return;
+        }
       }
+      if (Array.isArray(spaces)) setSpaceChoices(spaces);
       if (next && typeof next === 'object' && next.hardRules && next.learnerProfile) {
+        visibleScope.current = activeInspectionScope;
         setView(next);
         setUnavailable(false);
         if (!userToggledRef.current) {
@@ -262,17 +303,14 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
             next.hardRules.rules.length > 0 || next.learnerProfile.goals.length > 0;
           setExpanded(hasCustomRulesOrGoals);
         }
-      }
+      } else setUnavailable(true);
       if (Array.isArray(logs)) {
         setAuditLogs(logs);
       }
     } catch {
-      // Never wipe an already-loaded panel on a transient background refresh error.
-      if (!viewRef.current) {
-        setUnavailable(true);
-      }
+      if (sequence === loadSequence.current) setUnavailable(true);
     }
-  }, [activeInspectionScope]);
+  }, [activeInspectionScope, clearScopeView]);
 
   const refreshAuditLogs = useCallback(async () => {
     if (typeof getMemoryAuditLogs !== 'function') return;
@@ -288,6 +326,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
 
   useEffect(() => {
     void load();
+    return () => { loadSequence.current += 1; };
   }, [load, refreshSignal]);
 
   const handleToggleExpand = useCallback(() => {
@@ -304,13 +343,12 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   }, []);
 
   const handleSelectBindingView = useCallback((nextBinding: string) => {
-    clearUndoTimer();
-    setPendingUndoRule(null);
-    setReflectionReport(null);
+    if (nextBinding === selectedBindingValue || busy) return;
+    clearScopeView();
     setSelectedBindingValue(nextBinding);
     setNewRuleScope(nextBinding);
     setCustomScopeLabel('');
-  }, [clearUndoTimer]);
+  }, [busy, selectedBindingValue, clearScopeView]);
 
   const handleAddRule = useCallback(async () => {
     const instruction = newRuleText.trim();
@@ -344,8 +382,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
       const updated = activeInspectionScope
         ? await mutateMemoryKernel(mutation, activeInspectionScope)
         : await mutateMemoryKernel(mutation);
-      setView(updated);
-      invalidateMemoryKernelAttributionCache(updated);
+      if (!applyMutation(updated)) return;
       setNewRuleText('');
       if (newRuleScope === CUSTOM_SCOPE_VALUE) {
         setCustomScopeLabel('');
@@ -365,6 +402,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     newRulePinned,
     busy,
     activeInspectionScope,
+    applyMutation,
     refreshAuditLogs,
     t,
   ]);
@@ -377,8 +415,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
       const updated = activeInspectionScope
         ? await mutateMemoryKernel(mutation, activeInspectionScope)
         : await mutateMemoryKernel(mutation);
-      setView(updated);
-      invalidateMemoryKernelAttributionCache(updated);
+      if (!applyMutation(updated)) return;
       clearUndoTimer();
       setPendingUndoRule({
         instruction: rule.instruction,
@@ -397,7 +434,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [busy, activeInspectionScope, clearUndoTimer, refreshAuditLogs, t]);
+  }, [busy, activeInspectionScope, applyMutation, clearUndoTimer, refreshAuditLogs, t]);
 
   const handleUndoRemoveRule = useCallback(async () => {
     if (!pendingUndoRule || busy) return;
@@ -418,8 +455,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
       const updated = activeInspectionScope
         ? await mutateMemoryKernel(mutation, activeInspectionScope)
         : await mutateMemoryKernel(mutation);
-      setView(updated);
-      invalidateMemoryKernelAttributionCache(updated);
+      if (!applyMutation(updated)) return;
       setPendingUndoRule(null);
       void refreshAuditLogs();
     } catch (error) {
@@ -427,14 +463,19 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [pendingUndoRule, busy, activeInspectionScope, clearUndoTimer, refreshAuditLogs, t]);
+  }, [pendingUndoRule, busy, activeInspectionScope, applyMutation, clearUndoTimer, refreshAuditLogs, t]);
 
-  const handleRemoveWeakPoint = useCallback(async (subject: string, knowledge_point: string) => {
+  const handleRemoveWeakPoint = useCallback(async (
+    subject: string, knowledge_point: string, trigger: HTMLButtonElement,
+    expectedRetirement?: { profileVersion: number; lastSeen: string },
+  ) => {
     if (busy) return;
+    const restoreFocus = document.activeElement === trigger;
     setBusy(true);
     try {
       const mutation = {
         kind: 'update_profile' as const,
+        ...(expectedRetirement && { expectedRetirement }),
         update: {
           weak_points_add: [],
           weak_points_remove: [{ subject, knowledge_point }],
@@ -445,14 +486,18 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
       const updated = activeInspectionScope
         ? await mutateMemoryKernel(mutation, activeInspectionScope)
         : await mutateMemoryKernel(mutation);
-      setView(updated);
+      if (!applyMutation(updated)) return;
+      if (expectedRetirement) setReflectionReport(null);
+      if (restoreFocus && (document.activeElement === trigger || document.activeElement === document.body)) {
+        weakPointHeading.current?.focus();
+      }
       void refreshAuditLogs();
     } catch (error) {
       showGlobalNotification('error', error instanceof Error ? error.message : t('settings:memory.kernel.weakPointRemoveError'));
     } finally {
       setBusy(false);
     }
-  }, [busy, activeInspectionScope, refreshAuditLogs, t]);
+  }, [busy, activeInspectionScope, applyMutation, refreshAuditLogs, t]);
 
   const handleAddGoal = useCallback(async () => {
     const goal = newGoalText.trim();
@@ -471,7 +516,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
       const updated = activeInspectionScope
         ? await mutateMemoryKernel(mutation, activeInspectionScope)
         : await mutateMemoryKernel(mutation);
-      setView(updated);
+      if (!applyMutation(updated)) return;
       setNewGoalText('');
       void refreshAuditLogs();
     } catch (error) {
@@ -479,7 +524,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [newGoalText, busy, activeInspectionScope, refreshAuditLogs, t]);
+  }, [newGoalText, busy, activeInspectionScope, applyMutation, refreshAuditLogs, t]);
 
   const handleRemoveGoal = useCallback(async (goal: string) => {
     if (busy) return;
@@ -497,14 +542,14 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
       const updated = activeInspectionScope
         ? await mutateMemoryKernel(mutation, activeInspectionScope)
         : await mutateMemoryKernel(mutation);
-      setView(updated);
+      if (!applyMutation(updated)) return;
       void refreshAuditLogs();
     } catch (error) {
       showGlobalNotification('error', error instanceof Error ? error.message : t('settings:memory.kernel.goalRemoveError'));
     } finally {
       setBusy(false);
     }
-  }, [busy, activeInspectionScope, refreshAuditLogs, t]);
+  }, [busy, activeInspectionScope, applyMutation, refreshAuditLogs, t]);
 
   const handleRollback = useCallback(async (version: number) => {
     if (busy) return;
@@ -514,8 +559,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
       const updated = activeInspectionScope
         ? await mutateMemoryKernel(mutation, activeInspectionScope)
         : await mutateMemoryKernel(mutation);
-      setView(updated);
-      invalidateMemoryKernelAttributionCache(updated);
+      if (!applyMutation(updated)) return;
       setShowHistory(false);
       void refreshAuditLogs();
       showGlobalNotification('success', t('settings:memory.kernel.rollbackSuccess', { version }));
@@ -524,7 +568,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [busy, activeInspectionScope, refreshAuditLogs, t]);
+  }, [busy, activeInspectionScope, applyMutation, refreshAuditLogs, t]);
 
   const handleToggleReflection = useCallback(async () => {
     if (reflectionReport) {
@@ -556,8 +600,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
       const updated = activeInspectionScope
         ? await mutateMemoryKernel(mutation, activeInspectionScope)
         : await mutateMemoryKernel(mutation);
-      setView(updated);
-      invalidateMemoryKernelAttributionCache(updated);
+      if (!applyMutation(updated)) return;
       setReflectionReport(
         await (activeInspectionScope
           ? reflectMemoryKernel(activeInspectionScope)
@@ -571,16 +614,14 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [busy, activeInspectionScope, refreshAuditLogs, t]);
+  }, [busy, activeInspectionScope, applyMutation, refreshAuditLogs, t]);
 
-  if (unavailable || !view) return null;
-
-  const rules = view.hardRules.rules;
-  const profile = view.learnerProfile;
-  const historyCount = view.profileHistory.length + auditLogs.length;
-  const isEmptyPreferences = rules.length === 0 && profile.goals.length === 0;
-  const rulesOverflowCount = view.budgets.rulesOverflowCount ?? 0;
-  const omittedRuleIdsSet = new Set(view.budgets.omittedRuleIds ?? []);
+  const rules = view?.hardRules.rules ?? [];
+  const profile = view?.learnerProfile;
+  const historyCount = (view?.profileHistory.length ?? 0) + auditLogs.length;
+  const isEmptyPreferences = rules.length === 0 && !profile?.goals.length;
+  const rulesOverflowCount = view?.budgets.rulesOverflowCount ?? 0;
+  const omittedRuleIdsSet = new Set(view?.budgets.omittedRuleIds ?? []);
 
   return (
     <section
@@ -593,7 +634,8 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
           type="button"
           variant="ghost"
           size="sm"
-          aria-expanded={expanded}
+          aria-expanded={!!view && expanded}
+          disabled={!view}
           onClick={handleToggleExpand}
           className="max-w-full shrink-0 @[520px]/kernel:min-w-0 @[520px]/kernel:flex-1 !justify-start gap-1.5 border-transparent px-1 text-left font-medium text-foreground hover:bg-[var(--interactive-hover)]"
         >
@@ -605,25 +647,27 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
           <span className="shrink-0 text-sm font-semibold text-foreground">
             {t('learningHub:memory.kernelPanel.title')}
           </span>
-          <span
-            className={cn(
-              'min-w-0 truncate text-xs font-normal text-muted-foreground',
-              expanded && 'hidden @[480px]/kernel:inline',
-            )}
-          >
-            {'· '}
-            {expanded
-              ? t('learningHub:memory.kernelPanel.subtitle')
-              : isEmptyPreferences
-                ? t('learningHub:memory.kernelPanel.collapsedEmptyHint')
-                : t('learningHub:memory.kernelPanel.collapsedSummary', {
-                    rules: rules.length,
-                    goals: profile.goals.length,
-                  })}
-          </span>
+          {view && (
+            <span
+              className={cn(
+                'min-w-0 truncate text-xs font-normal text-muted-foreground',
+                expanded && 'hidden @[480px]/kernel:inline',
+              )}
+            >
+              {'· '}
+              {expanded
+                ? t('learningHub:memory.kernelPanel.subtitle')
+                : isEmptyPreferences
+                  ? t('learningHub:memory.kernelPanel.collapsedEmptyHint')
+                  : t('learningHub:memory.kernelPanel.collapsedSummary', {
+                      rules: rules.length,
+                      goals: view.learnerProfile.goals.length,
+                    })}
+            </span>
+          )}
         </DsButton>
 
-        {view.privacyMode && (
+        {view?.privacyMode && (
           <span className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-2xs bg-warning/15 text-warning">
             <WarningCircle size={11} aria-hidden="true" />
             {t('learningHub:memory.kernelPanel.privacyPaused')}
@@ -639,10 +683,20 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
               size="sm"
               disabled={busy}
               ariaLabel={t('learningHub:memory.kernelPanel.bindingScopeAria')}
-              className="min-w-[6.5rem]"
+              rootClassName="min-w-0 max-w-full"
+              className="min-w-[6.5rem] max-w-full"
             />
           )}
-          {!expanded ? (
+          {unavailable ? (
+            <>
+              <span role="alert" className="text-xs text-destructive">{t('learningHub:error.loadFailed')}</span>
+              <DsButton type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void load()}>
+                {t('common:retry')}
+              </DsButton>
+            </>
+          ) : !view ? (
+            <span role="status" className="text-xs text-muted-foreground">{t('common:loading')}</span>
+          ) : !expanded ? (
             <>
               <DsButton
                 type="button"
@@ -737,8 +791,9 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
         </div>
       </div>
 
-      {expanded && (
+      {view && profile && expanded && (
         <div className="space-y-3.5 pt-2">
+          {!view.privacyMode && <StudyRecords />}
           {reflectionReport && (
             <div
               data-testid="memory-kernel-reflection-drawer"
@@ -794,8 +849,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                               const updated = activeInspectionScope
                                 ? await mutateMemoryKernel(mutation, activeInspectionScope)
                                 : await mutateMemoryKernel(mutation);
-                              setView(updated);
-                              invalidateMemoryKernelAttributionCache(updated);
+                              if (!applyMutation(updated)) return;
                               setReflectionReport(
                                 await (activeInspectionScope
                                   ? reflectMemoryKernel(activeInspectionScope)
@@ -817,14 +871,21 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                       )}
                       {p.kind === 'retire_stale_weak_point'
                         && typeof p.suggestedPayload?.subject === 'string'
-                        && typeof p.suggestedPayload?.knowledge_point === 'string' && (
+                        && typeof p.suggestedPayload?.knowledge_point === 'string'
+                        && p.suggestedPayload.profileVersion === profile.version
+                        && typeof p.suggestedPayload.last_seen === 'string' && p.suggestedPayload.last_seen.trim() !== ''
+                        && profile.weak_points.some(point => point.subject === p.suggestedPayload?.subject
+                          && point.knowledge_point === p.suggestedPayload?.knowledge_point
+                          && point.last_seen === p.suggestedPayload?.last_seen) && (
                         <DsButton
                           variant="ghost"
                           size="sm"
                           disabled={busy}
-                          onClick={() => void handleRemoveWeakPoint(
+                          onClick={event => void handleRemoveWeakPoint(
                             String(p.suggestedPayload?.subject ?? ''),
                             String(p.suggestedPayload?.knowledge_point ?? ''),
+                            event.currentTarget,
+                            { profileVersion: profile.version, lastSeen: String(p.suggestedPayload?.last_seen) },
                           )}
                           className="lg:h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
                         >
@@ -959,7 +1020,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                 className="lg:h-9 w-full min-w-0 text-lg md:text-sm [@media(pointer:coarse)]:text-lg @[680px]/kernel:flex-1"
                 disabled={busy}
               />
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex max-w-full flex-wrap items-center gap-2 @[680px]/kernel:max-w-[65%]">
                 <AppSelect
                   value={newRuleScope}
                   onValueChange={setNewRuleScope}
@@ -967,7 +1028,8 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                   size="sm"
                   disabled={busy}
                   ariaLabel={t('learningHub:memory.kernelPanel.scopeAria')}
-                  className="min-w-[6.5rem]"
+                  rootClassName="min-w-0 max-w-full"
+                  className="min-w-[6.5rem] max-w-full"
                 />
                 {newRuleScope === CUSTOM_SCOPE_VALUE && (
                   <Input
@@ -1022,7 +1084,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
           <div className="grid grid-cols-1 gap-4 border-t border-border/40 px-1 pt-3 @[560px]/kernel:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
             {/* Weak points */}
             <div className="min-w-0 space-y-1.5">
-              <div className="text-xs font-medium text-foreground/85">
+              <div ref={weakPointHeading} tabIndex={-1} aria-live="polite" className="text-xs font-medium text-foreground/85">
                 {t('learningHub:memory.kernelPanel.weakPointsTitle', { count: profile.weak_points.length })}
               </div>
               {profile.weak_points.length === 0 ? (
@@ -1031,36 +1093,47 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                 </p>
               ) : (
                 <div className="max-h-40 divide-y divide-border/35 overflow-y-auto pr-1">
-                  {profile.weak_points.slice(0, 12).map((wp) => (
-                    <div
-                      key={`${wp.subject}:${wp.knowledge_point}`}
-                      className="flex items-start gap-1.5 py-1.5 text-xs"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <span className="mr-1.5 rounded bg-warning/15 px-1.5 py-0.5 text-2xs font-medium text-warning">
-                          {localizeMemorySubjectLabel(wp.subject, i18n.language)}
-                        </span>
-                        <span className="font-medium text-foreground [overflow-wrap:anywhere]">{wp.knowledge_point}</span>
-                        <span className="ml-1 tabular-nums text-muted-foreground">×{wp.evidence_count}</span>
-                        {wp.error_pattern && (
-                          <WeakPointDetails key={wp.error_pattern} point={wp} />
-                        )}
-                      </div>
-                      <DsButton
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        iconOnly
-                        disabled={busy}
-                        onClick={() => void handleRemoveWeakPoint(wp.subject, wp.knowledge_point)}
-                        className="lg:h-6 lg:w-6 lg:min-h-6 lg:min-w-6 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive"
-                        aria-label={t('learningHub:memory.kernelPanel.removeWeakPointTitle')}
-                        title={t('learningHub:memory.kernelPanel.removeWeakPointTitle')}
+                  {profile.weak_points.map((wp, index) => {
+                    const labelId = `${weakPointListId}-${index}`;
+                    const subject = wp.source === 'mastery' && wp.subject === '掌握度'
+                      ? t('common:editor.mistakeReference.unknownSubjectShort')
+                      : localizeMemorySubjectLabel(wp.subject, i18n.language);
+                    const title = wp.source === 'mastery' && wp.knowledge_point.startsWith('item:q_')
+                      ? `${t('exam_sheet:question_title')} ${index + 1}`
+                      : wp.knowledge_point;
+                    return (
+                      <div
+                        key={JSON.stringify([wp.binding?.kind, wp.binding?.id, wp.subject, wp.knowledge_point])}
+                        className="flex items-start gap-1.5 py-1.5 text-xs"
                       >
-                        <Trash size={11} />
-                      </DsButton>
-                    </div>
-                  ))}
+                        <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                          <span id={labelId}>
+                            <span className="mr-1.5 rounded bg-warning/15 px-1.5 py-0.5 text-2xs font-medium text-warning">
+                              {subject}
+                            </span>{' '}
+                            <span className="font-medium text-foreground">{title}</span>
+                          </span>
+                          <span className="ml-1 tabular-nums text-muted-foreground">×{wp.evidence_count}</span>
+                          {wp.error_pattern && (
+                            <WeakPointDetails key={wp.error_pattern} point={wp} labelId={labelId} />
+                          )}
+                        </div>
+                        <DsButton
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          iconOnly
+                          disabled={busy}
+                          onClick={event => void handleRemoveWeakPoint(wp.subject, wp.knowledge_point, event.currentTarget)}
+                          className="lg:h-6 lg:w-6 lg:min-h-6 lg:min-w-6 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive"
+                          aria-label={`${t('learningHub:memory.kernelPanel.removeWeakPointTitle')} · ${subject} / ${title}`}
+                          title={t('learningHub:memory.kernelPanel.removeWeakPointTitle')}
+                        >
+                          <Trash size={11} />
+                        </DsButton>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

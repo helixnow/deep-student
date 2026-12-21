@@ -14,6 +14,10 @@ import type {
   TurnStudyContext,
 } from '../../chat/api.ts';
 import type { MemoryOperationScope } from '../api.ts';
+import { isInternalMemoryVfsNode } from '../../../../contracts/memory-vfs.ts';
+import { readGuard, spaceGuard, watchNote } from '../repository/write-guards.ts';
+import { TAG_ARCHIVED } from './memory-utils.ts';
+import { currentRecallRows, packMemoryToolRows } from './recall-delivery.ts';
 import { containsSensitivePattern } from './json.ts';
 import {
   MEMORY_TOOL_NAMES, listPagination, memoryConcurrency, memorySensitivity, needsRootBootstrap,
@@ -120,6 +124,11 @@ export interface MemoryToolDeps {
   log: MemoryToolLog;
 }
 
+class PendingMemoryRead {
+  readonly deliver: () => unknown;
+  constructor(deliver: () => unknown) { this.deliver = deliver; }
+}
+
 type Args = Record<string, unknown>;
 type Body = (args: Args, service: MemoryServiceImpl, ctx: ExecutionContext) => Promise<unknown>;
 
@@ -171,7 +180,7 @@ export class MemoryToolExecutor implements ToolExecutor {
     };
     this.bodies = {
       memory_search: (args, service, ctx) => this.search(args, service, ctx),
-      memory_read: (args, service) => this.read(args, service),
+      memory_read: (args, service, ctx) => this.read(args, service, ctx),
       memory_write: (args, service) => this.write(args, service),
       memory_list: async (args, service) => this.list(args, service),
       memory_update_by_id: (args, service) => this.updateById(args, service),
@@ -205,7 +214,15 @@ export class MemoryToolExecutor implements ToolExecutor {
       ? call.arguments as Args : {};
     let output: unknown;
     let failure: string | null = null;
-    try { output = await this.dispatch(stripped, call.name, args, ctx); }
+    try {
+      output = await this.dispatch(stripped, call.name, args, ctx);
+      // Check after the final await, immediately before the tool result event.
+      if (output instanceof PendingMemoryRead) output = output.deliver();
+      if (stripped === 'memory_search' && Array.isArray(output)) {
+        const ledger = ctx.services?.get?.('chatPipeline')?.citationLedgerForReply(ctx.session_id, ctx.message_id, ctx.variant_id);
+        output = packMemoryToolRows(!ctx.isCancelled() && currentRecallRows(output) ? output : [], undefined, ledger);
+      }
+    }
     catch (error) { failure = errorText(error); }
     const durationMs = Math.floor(performance.now() - started);
     const base = { toolCallId: call.id, blockId: ctx.block_id, toolName: call.name, input: call.arguments, durationMs };
@@ -282,26 +299,34 @@ export class MemoryToolExecutor implements ToolExecutor {
   private async search(args: Args, service: MemoryServiceImpl, ctx: ExecutionContext): Promise<unknown> {
     const query = asStr(args.query);
     if (query === null) throw new Error("Missing 'query' parameter");
-    const topK = typeof args.top_k === 'number' && Number.isInteger(args.top_k) && args.top_k >= 0 ? args.top_k : 5;
-    const results = await cancellable(ctx, service.searchWithRerank(query, topK, false),
+    const topK = typeof args.top_k === 'number' && Number.isInteger(args.top_k) && args.top_k >= 0 ? Math.min(100, args.top_k) : 5;
+    const results = await cancellable(ctx, service.searchWithRerank(query, topK, false, undefined, ctx.cancellation_token),
       'Memory search cancelled during execution', this.deps.log, 'search');
-    return {
-      sources: results.map(item => ({
-        title: item.noteTitle, snippet: item.chunkText, score: item.score,
-        metadata: { document_id: item.noteId, memory_id: item.noteId, note_id: item.noteId,
-          folder_path: item.folderPath, source_type: 'memory' },
-      })),
-      results,
-      count: results.length,
-    };
+    return results;
   }
 
   /** memory_executor.rs:568 `execute_read`. */
-  private async read(args: Args, service: MemoryServiceImpl): Promise<unknown> {
+  private async read(args: Args, service: MemoryServiceImpl, ctx: ExecutionContext): Promise<unknown> {
     const noteId = asStr(args.note_id);
     if (noteId === null) throw new Error("Missing 'note_id' parameter");
-    const note = service.read(noteId);
-    if (note === null) return { found: false, note_id: noteId };
+    const missing = { found: false, note_id: noteId };
+    const epoch = service.config.getWriteEpoch();
+    const space = spaceGuard(service.db, service.activeScope?.spaceId);
+    if (service.config.isPrivacyMode() || service.read(noteId) === null) return missing;
+    const incarnation = watchNote(service.db, noteId);
+    return new PendingMemoryRead(() => {
+      if (ctx.isCancelled() || service.config.isPrivacyMode() || service.config.getWriteEpoch() !== epoch
+        || spaceGuard(service.db, service.activeScope?.spaceId) !== space) return missing;
+      const note = service.read(noteId);
+      if (note === null || isInternalMemoryVfsNode({ name: note.title, path: note.folderPath })
+        || service.getTags(noteId).includes(TAG_ARCHIVED)) return missing;
+      try { if (readGuard(service.db, 'note:' + noteId) !== incarnation) return missing; }
+      catch { return missing; }
+      return this.formatRead(service, note);
+    });
+  }
+
+  private formatRead(service: MemoryServiceImpl, note: NonNullable<ReturnType<MemoryServiceImpl['read']>>): unknown {
     // System notes (`__user_profile__`, `__cat_*`) stay out of usage statistics.
     if (!note.title.startsWith('__')) {
       const usedId = note.noteId;

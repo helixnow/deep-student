@@ -2,13 +2,13 @@
  * FE-B6 evidence: the remark/rehype plugin lists MarkdownRenderer hands to react-markdown, in order, with options,
  * for every input that changes them (citations, search query, extra remark plugins, streaming) with and without the
  * UI kernel. Also records whether the lists keep their identity across a re-render with unchanged inputs (react-markdown
- * re-parses when they change). Captured before FE-B6; the golden is never rewritten.
+ * re-parses when they change). V2 includes the sanitizer rule for question targets. The pre-FE-B6 golden is unchanged.
  */
 import React from 'react';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
 import { cleanup, render } from '@testing-library/react';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, it, vi } from 'vitest';
+import { expectGolden } from '@/ui-plugins/testing/__tests__/evidence/harness';
 
 const captured = vi.hoisted(() => ({ props: [] as Array<{ remarkPlugins: unknown[]; rehypePlugins: unknown[] }> }));
 
@@ -28,8 +28,6 @@ import { UiKernel } from '@/ui-kernel/kernel';
 import { UiKernelProvider } from '@/ui-kernel/react';
 import contentPlugin from '../index';
 
-const GOLDEN = 'src/ui-plugins/official/content/__golden__/markdown-plugin-order.json';
-
 const kernel = new UiKernel();
 beforeAll(async () => { await kernel.install(contentPlugin, { origin: 'builtin' }); });
 afterAll(async () => { await kernel.dispose(); });
@@ -43,7 +41,8 @@ const name = (plugin: unknown) => (typeof plugin === 'function' ? plugin.name ||
 
 function describeOptions(options: unknown): unknown {
   if (!options || typeof options !== 'object') return options ?? null;
-  const json = JSON.stringify(options);
+  // Plain JSON turns every RegExp into {} and misses changes to the allowed question target IDs.
+  const json = JSON.stringify(options, (_, value) => value instanceof RegExp ? value.toString() : value);
   return json.length > 200 ? { keys: Object.keys(options).sort(), sha256: createHash('sha256').update(json).digest('hex') } : options;
 }
 
@@ -80,6 +79,5 @@ it('records the plugin order for every input combination (provider and lightweig
       view.unmount();
     }
   cleanup();
-  if (process.env.FE_B6_CAPTURE_GOLDEN === '1') writeFileSync(GOLDEN, `${JSON.stringify(cases, null, 2)}\n`, { flag: 'wx' });
-  expect(cases).toEqual(JSON.parse(readFileSync(GOLDEN, 'utf8')));
+  expectGolden('v2/markdown-plugin-order.json', cases);
 });

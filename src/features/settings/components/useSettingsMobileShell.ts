@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { MutableRefObject } from 'react';
 import type { ScreenPosition } from '@/components/layout';
-import { registerBackHandler, BACK_PRIORITY, hasOpenRadixOverlayBesides } from '@/app/navigation/androidBackCoordinator';
+import { registerBackHandler, BACK_PRIORITY } from '@/platform/navigation/backHandlers';
+import { isBackHostActive } from '@/platform/navigation/backTarget';
+import { isEditableElement } from '@/hooks/useKeyboardHeight';
+import { hasDirtySettings, useSettingsShellStore } from '@/stores/settingsShellStore';
+import { useSettingsPreferenceSave } from './settingsPreferences';
+import type { SystemConfig } from './types';
 import type { SettingsRightPanelType } from './hookDepsTypes';
 
 /**
@@ -13,17 +18,21 @@ import type { SettingsRightPanelType } from './hookDepsTypes';
  */
 export function useSettingsMobileShell({
   isSmallScreen,
+  embeddedInWorkbench = false,
   isActive,
   activeTab,
   handleSave,
+  config,
   loading,
   configLoadedRef,
   onBack,
 }: {
   isSmallScreen: boolean;
+  embeddedInWorkbench?: boolean;
   isActive: boolean;
   activeTab: string;
-  handleSave: (silent?: boolean) => Promise<void>;
+  handleSave: (silent?: boolean, changedKeys?: ReadonlySet<string>) => Promise<void>;
+  config?: SystemConfig;
   loading: boolean;
   configLoadedRef: MutableRefObject<boolean>;
   onBack: () => void;
@@ -33,7 +42,11 @@ export function useSettingsMobileShell({
   // 右侧面板类型：用于统一管理移动端右侧滑动面板内容
   const [rightPanelType, setRightPanelType] = useState<SettingsRightPanelType>('none');
   // P0-1 移动端两级导航：分区列表态（iOS 式分组列表 + 搜索） / 分区内容态
-  const [mobileNavView, setMobileNavView] = useState<'sections' | 'content'>('sections');
+  const [mobileNavView, setMobileNavView] = useState<'sections' | 'content'>(isSmallScreen ? 'sections' : 'content');
+  // 宽屏直接展示分区。缩回小屏时继续编辑同一分区，不要卸载到目录。
+  useLayoutEffect(() => {
+    if (!isSmallScreen) setMobileNavView('content');
+  }, [isSmallScreen]);
   const [mobileSearchQuery, setMobileSearchQuery] = useState('');
   // P1-6 移动端 API 配置页两级导航：供应商列表 → 供应商详情
   const [mobileVendorDetailOpen, setMobileVendorDetailOpen] = useState(false);
@@ -57,81 +70,117 @@ export function useSettingsMobileShell({
     setScreenPosition('center');
   }, []);
 
-  const handleMobileSettingsBack = useCallback((dismissRightPanel: () => void) => {
-    if (screenPosition !== 'right') {
-      // 左抽屉展开时先收起
-      if (screenPosition === 'left') {
-        setScreenPosition('center');
-        return;
-      }
-      // P0-1 / P1-6 两级导航返回链：
-      // 供应商详情 → 供应商列表 → 分区内容 → 分区列表 →（菜单键）应用导航抽屉
-      if (mobileNavView === 'content') {
-        if (activeTab === 'apis' && mobileVendorDetailOpen) {
-          setMobileVendorDetailOpen(false);
-          return;
-        }
-        setMobileNavView('sections');
-        return;
-      }
-      setScreenPosition('left');
+  const mobileRootRef = useRef<HTMLDivElement>(null);
+  const [confirmBack, setConfirmBack] = useState<'sections' | (() => void) | null>(null);
+  const { flush, needsSave, status } = useSettingsPreferenceSave(
+    !loading && configLoadedRef.current ? config : undefined,
+    handleSave,
+  );
+  const exitRequest = useRef<symbol | null>(null);
+  const retryExit = useRef<(() => void) | null>(null);
+
+  // 旋转时草稿和放弃确认仍属当前分区。已提交的写入可完成，但不替新视图执行旧的退出。
+  useLayoutEffect(() => {
+    setConfirmBack(null);
+  }, [activeTab, mobileNavView, screenPosition, isActive]);
+  useLayoutEffect(() => () => {
+    exitRequest.current = null;
+    retryExit.current = null;
+  }, [activeTab, mobileNavView, screenPosition, isSmallScreen, isActive]);
+
+  const saveAndExit = useCallback((leave: () => void) => {
+    if (!isActive || exitRequest.current) return;
+    retryExit.current = null;
+    if (!needsSave()) {
+      leave();
       return;
     }
-    dismissRightPanel();
-  }, [
-    screenPosition,
-    mobileNavView,
-    activeTab,
-    mobileVendorDetailOpen,
-  ]);
+    const request = Symbol();
+    exitRequest.current = request;
+    void flush().then(ok => {
+      if (exitRequest.current !== request) return;
+      exitRequest.current = null;
+      if (!ok) retryExit.current = leave;
+      else if (!needsSave()) leave();
+    });
+  }, [isActive, flush, needsSave]);
 
-  // 处理返回按钮，确保在返回前保存配置
-  // 🔧 修复：仅在 config 成功加载后才保存，防止 loadConfig 失败时覆写后端真实配置
-  const handleBack = useCallback(async () => {
-    if (!loading && configLoadedRef.current) {
-      await handleSave(true); // 静默保存
+  const handleBack = useCallback(() => saveAndExit(onBack), [saveAndExit, onBack]);
+
+  useLayoutEffect(() => {
+    if (embeddedInWorkbench || isSmallScreen || !isActive) return;
+    const beforeStandaloneExit = (leave: () => void) => {
+      if (hasDirtySettings()) setConfirmBack(() => leave);
+      else saveAndExit(leave);
+    };
+    useSettingsShellStore.setState({ beforeStandaloneExit });
+    return () => {
+      if (useSettingsShellStore.getState().beforeStandaloneExit === beforeStandaloneExit) {
+        useSettingsShellStore.setState({ beforeStandaloneExit: null });
+      }
+    };
+  }, [embeddedInWorkbench, isSmallScreen, isActive, saveAndExit]);
+
+  const decideBack = (discard: boolean) => {
+    setConfirmBack(null);
+    if (!discard) return;
+    if (confirmBack === 'sections') {
+      if (isSmallScreen) setMobileNavView('sections');
+    } else if (confirmBack) saveAndExit(confirmBack);
+  };
+
+  const retrySave = () => {
+    if (retryExit.current) saveAndExit(retryExit.current);
+    else if (isSmallScreen && mobileNavView === 'sections') handleBack();
+    else void flush();
+  };
+
+  const backFromContent = useCallback(() => {
+    if (activeTab === 'apis' && mobileVendorDetailOpen) {
+      setMobileVendorDetailOpen(false);
+      return;
     }
-    onBack();
-  }, [handleSave, loading, onBack]);
+    if (hasDirtySettings()) {
+      setConfirmBack('sections');
+      return;
+    }
+    // 数字框、域名列表等在 blur 时才提交或规范化。硬件返回不会自动移焦。
+    const focus = document.activeElement;
+    if (focus instanceof HTMLElement && mobileRootRef.current?.contains(focus) && isEditableElement(focus)) {
+      focus.blur();
+    }
+    setMobileNavView('sections');
+  }, [activeTab, mobileVendorDetailOpen]);
+
+  const clearDirectorySearch = useCallback(() => {
+    if (!mobileSearchQuery) return false;
+    setMobileSearchQuery('');
+    const input = mobileRootRef.current?.querySelector<HTMLElement>('[data-settings-search]');
+    input?.scrollIntoView({ block: 'nearest' });
+    return true;
+  }, [mobileSearchQuery]);
 
   const handleMobileHeaderBack = useCallback((dismissRightPanel: () => void) => {
-    if (screenPosition === 'center' && mobileNavView === 'sections') {
-      // 分区列表态退出设置：走 handleBack 先静默保存再返回（与历史 Sheet 关闭路径一致）。
-      void handleBack();
-      return;
-    }
-    handleMobileSettingsBack(dismissRightPanel);
-  }, [screenPosition, mobileNavView, handleBack, handleMobileSettingsBack]);
+    if (!isActive || !isSmallScreen) return;
+    if (screenPosition === 'right') dismissRightPanel();
+    else if (screenPosition === 'left') setScreenPosition('center');
+    else if (mobileNavView === 'content') backFromContent();
+    else if (!clearDirectorySearch()) handleBack();
+  }, [isActive, isSmallScreen, screenPosition, mobileNavView, backFromContent, clearDirectorySearch, handleBack]);
 
-  // Android 返回键：设置两级导航逐级回退（供应商详情 → 供应商列表 → 分区内容 → 分区列表）。
-  //
-  // 必须注册在 overlay 档而非 view 档：移动端 Settings 整页是 Radix Sheet
-  // （role="dialog" data-state="open"），协调器的 Radix Escape 兜底探测跑在
-  // view 档之前且常驻命中本 Sheet——view 档 handler 永远轮不到，逐级回退失效。
-  // overlay 档显式 handler 先于兜底探测执行（见 androidBackCoordinator 文件头），
-  // 且同优先级后注册先执行：打开更晚的 DsDialog / 浮动编辑器等仍最先消费；
-  // MobileSlidingLayout 的抽屉/右滑面板 handler 靠本 handler 在非中屏时返回
-  // false 让行。上方叠着未显式注册的 Radix 浮层（shad/Select 下拉等）时同样
-  // 让行，交给兜底探测先关浮层。分区列表态返回 false → 兜底探测派发 Escape
-  // → Sheet onOpenChange → handleSheetBack 关闭整个 Sheet（回退链的最后一级）。
-  // Settings 是 LRU 保活视图：必须 gate isActive，非活跃时注销 handler，否则会吞掉其他页面的返回键。
-  const sheetContentRef = useRef<HTMLDivElement | null>(null);
-  const settingsBackStateRef = useRef({ screenPosition, mobileNavView, activeTab, mobileVendorDetailOpen });
-  settingsBackStateRef.current = { screenPosition, mobileNavView, activeTab, mobileVendorDetailOpen };
-  useEffect(() => {
+  // 设置是普通保活页面。键盘、弹层和左右侧屏先处理，干净的目录直接交给页栈。
+  useLayoutEffect(() => {
     if (!isSmallScreen || !isActive) return;
     return registerBackHandler(() => {
-      if (hasOpenRadixOverlayBesides(sheetContentRef.current)) return false;
-      const s = settingsBackStateRef.current;
-      if (s.screenPosition !== 'center' || s.mobileNavView !== 'content') return false;
-      if (s.activeTab === 'apis' && s.mobileVendorDetailOpen) {
-        setMobileVendorDetailOpen(false);
-      } else {
-        setMobileNavView('sections');
-      }
+      if (mobileRootRef.current && !isBackHostActive(mobileRootRef.current)) return false;
+      if (screenPosition !== 'center') return false;
+      if (mobileNavView === 'content') backFromContent();
+      else if (clearDirectorySearch()) return true;
+      else if (exitRequest.current || needsSave()) handleBack();
+      else return false;
       return true;
-    }, BACK_PRIORITY.overlay);
-  }, [isSmallScreen, isActive]);
+    }, BACK_PRIORITY.view);
+  }, [isSmallScreen, isActive, screenPosition, mobileNavView, backFromContent, clearDirectorySearch, needsSave, handleBack]);
 
   return {
     screenPosition,
@@ -145,7 +194,12 @@ export function useSettingsMobileShell({
     mobileVendorDetailOpen,
     setMobileVendorDetailOpen,
     closeRightPanel,
-    handleMobileSettingsBack,
+    mobileRootRef,
+    confirmBack,
+    decideBack,
+    retrySave,
+    saveStatus: status,
+    savePreferences: flush,
     handleMobileHeaderBack,
     handleBack,
   };

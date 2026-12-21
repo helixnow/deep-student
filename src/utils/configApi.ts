@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { VendorConfig, ModelProfile, ApiConfig } from '../types';
+import type { VendorConfig, ModelProfile, ApiConfig, ModelAssignments } from '../types';
 // ★ 2026-07-08（审计 30-P1-2）：错误重抛统一走 getErrorMessage，
 // 避免 `${error}` 对对象错误产生 "[object Object]"，且保留结构化 message 可解析性
 import { getErrorMessage } from './errorUtils';
@@ -118,12 +118,27 @@ export async function getVendorConfigs(): Promise<VendorConfig[]> {
   }
 }
 
-export async function saveVendorConfigs(configs: VendorConfig[]): Promise<void> {
+// Keep the host conflict distinct from a transient write failure. Retrying a
+// stale edit without reviewing the new values cannot resolve it.
+export class ConfigEditConflict extends Error {}
+
+function throwIfConfigConflict(error: unknown) {
+  if (error && typeof error === 'object' && 'error_type' in error && error.error_type === 'Conflict') {
+    throw new ConfigEditConflict(getErrorMessage(error));
+  }
+}
+
+// Settings edits supply the masked snapshot they actually edited. Callers
+// replacing a whole catalog intentionally keep the legacy one-argument form.
+export async function saveVendorConfigs(configs: VendorConfig[], base?: VendorConfig[]): Promise<void> {
   try {
     const serialized = (configs || []).map(serializeConfigForWire);
-    await invoke<void>('save_vendor_configs', { configs: serialized });
+    await invoke<void>('save_vendor_configs', {
+      configs: serialized,
+      ...(base && { base: base.map(serializeConfigForWire) }),
+    });
   } catch (error) {
-    console.error('Failed to save vendor configs:', error);
+    throwIfConfigConflict(error);
     throw new Error(`Failed to save vendor configs: ${getErrorMessage(error)}`);
   }
 }
@@ -137,11 +152,11 @@ export async function getModelProfiles(): Promise<ModelProfile[]> {
   }
 }
 
-export async function saveModelProfiles(profiles: ModelProfile[]): Promise<void> {
+export async function saveModelProfiles(profiles: ModelProfile[], base?: ModelProfile[]): Promise<void> {
   try {
-    await invoke<void>('save_model_profiles', { profiles });
+    await invoke<void>('save_model_profiles', { profiles, ...(base && { base }) });
   } catch (error) {
-    console.error('Failed to save model profiles:', error);
+    throwIfConfigConflict(error);
     throw new Error(`Failed to save model profiles: ${getErrorMessage(error)}`);
   }
 }
@@ -156,9 +171,9 @@ export async function getModelAssignments(): Promise<any> {
   }
 }
 
-export async function saveModelAssignments(assignments: any): Promise<void> {
+export async function saveModelAssignments(assignments: ModelAssignments, base?: ModelAssignments): Promise<void> {
   try {
-    await invoke<void>('save_model_assignments', { assignments });
+    await invoke<void>('save_model_assignments', { assignments, ...(base && { base }) });
   } catch (error) {
     console.error('Failed to save model assignments:', error);
     throw new Error(`Failed to save model assignments: ${getErrorMessage(error)}`);

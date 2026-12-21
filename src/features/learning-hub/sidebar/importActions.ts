@@ -1,5 +1,5 @@
 import type React from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { importDirectories, type DroppedDirectoryFile } from './directoryImport';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { lookupDroppedPathKind } from '@/hooks/useTauriDragAndDrop';
 import { nanoid } from 'nanoid';
@@ -32,7 +32,8 @@ import {
   type SidebarT,
   type TextbookImportProgress,
 } from './sidebarConstants';
-import type { MarkdownNoteImport } from './useMarkdownNoteImport';
+import type { MarkdownNoteImport, MarkdownResult } from './useMarkdownNoteImport';
+import { markdownRetryOptions, notifyImportFailure, refreshAfterImport } from './importFeedback';
 import { canParseAsMobileTextbook, withStagedTextbookFile } from '../textbookFileImport';
 import { findCompleteZipEndOffset } from '../apps/views/officeZipContainer';
 
@@ -43,12 +44,13 @@ interface ImportQueueState {
   pendingCount: number;
   activeFingerprints: Set<string>;
   lastAutoOpenedPdfAt: number;
+  directoryOnlyDrop: boolean;
 }
 
 const AUTO_OPEN_PDF_COOLDOWN_MS = 10_000;
 
 // U03 弱网连点幂等 + 串行队列：按侧栏实例（isMountedRef）隔离，跨重渲染稳定且卸载自动 GC；
-// 相同文件指纹（name+size+lastModified / path）在途去重，不同文件按 FIFO 排队绝不静默丢弃。
+// 只去重同一目标上的相同 File 或原生路径；同名同大小同时间的 File 可能来自不同目录。
 const importQueueByInstance = new WeakMap<object, ImportQueueState>();
 
 function getImportQueueState(instanceKey: object): ImportQueueState {
@@ -59,14 +61,19 @@ function getImportQueueState(instanceKey: object): ImportQueueState {
       pendingCount: 0,
       activeFingerprints: new Set<string>(),
       lastAutoOpenedPdfAt: 0,
+      directoryOnlyDrop: false,
     };
     importQueueByInstance.set(instanceKey, state);
   }
   return state;
 }
 
+const fileIds = new WeakMap<File, number>();
+let nextFileId = 0;
+
 function getFileImportFingerprint(file: File): string {
-  return `file::${file.name}::${file.size}::${file.lastModified}`;
+  if (!fileIds.has(file)) fileIds.set(file, ++nextFileId);
+  return `file::${fileIds.get(file)}`;
 }
 
 function getPathImportFingerprint(filePath: string): string {
@@ -74,7 +81,8 @@ function getPathImportFingerprint(filePath: string): string {
 }
 
 async function enqueueImportBatch<T>(
-  instanceKey: object,
+  instanceKey: React.MutableRefObject<boolean>,
+  folderId: string | null,
   items: T[],
   getFingerprint: (item: T) => string,
   run: (queuedItems: T[], queueState: ImportQueueState) => Promise<void>,
@@ -84,7 +92,7 @@ async function enqueueImportBatch<T>(
   const addedFingerprints: string[] = [];
 
   for (const item of items) {
-    const fp = getFingerprint(item);
+    const fp = JSON.stringify([folderId, getFingerprint(item)]);
     if (state.activeFingerprints.has(fp)) continue;
     state.activeFingerprints.add(fp);
     addedFingerprints.push(fp);
@@ -104,7 +112,7 @@ async function enqueueImportBatch<T>(
     if (prev) {
       await prev;
     }
-    await run(queuedItems, state);
+    if (instanceKey.current) await run(queuedItems, state);
   } finally {
     for (const fp of addedFingerprints) {
       state.activeFingerprints.delete(fp);
@@ -962,6 +970,37 @@ function canFallbackToVfsFile(ext: string): boolean {
   return ext !== 'pdf';
 }
 
+async function importMarkdownBatch<T>(
+  files: T[],
+  nameOf: (file: T) => string,
+  run: (files: T[], folderId: string | null, onProgress: (done: number) => void) =>
+    ReturnType<MarkdownNoteImport['importMarkdownFileObjects']>,
+  folderId: string | null,
+  isMountedRef: React.MutableRefObject<boolean>,
+  setProgress: React.Dispatch<React.SetStateAction<AttachImportProgress>>,
+) {
+  const update = (done: number) => {
+    if (isMountedRef.current) setProgress({ done, total: files.length });
+  };
+  update(0);
+  try {
+    const result = await run(files, folderId, update);
+    const failedDetails = result.failedDetails ?? result.failedFiles.map(name => ({
+      name, reason: result.firstError ?? undefined,
+    }));
+    return { importedNodes: result.importedNodes, failedCount: result.failedCount, failedDetails, retry: result.retry };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      importedNodes: [],
+      failedCount: files.length,
+      failedDetails: files.map(file => ({ name: nameOf(file), reason })),
+    };
+  } finally {
+    if (isMountedRef.current) setProgress(null);
+  }
+}
+
 export interface ImportPathsContext {
   importProgress: Pick<ImportProgressState, 'isImporting'>;
   currentPath?: FinderPath;
@@ -997,7 +1036,7 @@ export async function importPathsIntoLibrary(
   paths: string[],
 ): Promise<void> {
   void _importProgress;
-  if (paths.length === 0) return;
+  if (!isMountedRef.current || paths.length === 0) return;
 
   debugLog.log('[LearningHub] 导入文件:', paths.length, '个文件');
 
@@ -1011,48 +1050,21 @@ export async function importPathsIntoLibrary(
     }
   }
 
+  // A directory-only drop has no companion File[] callback in UnifiedDragDropZone.
+  // Do not let its handled flag swallow a later independent browser drop.
+  getImportQueueState(isMountedRef).directoryOnlyDrop = filePaths.length === 0;
   if (directoryPaths.length > 0) {
     await enqueueImportBatch(
       isMountedRef,
+      currentCreatableFolderId,
       directoryPaths,
       (dirPath) => `dir::${dirPath}`,
-      async (queuedDirs) => {
-        let importedItems = 0;
-        let skippedItems = 0;
-        for (const dirPath of queuedDirs) {
-          const dirName = extractFileName(dirPath) || 'Folder';
-          try {
-            const res = await invoke<{
-              summary: { imported: number; reused: number; skipped: number; rejected: number; failed: number };
-              rootFolderTitle: string | null;
-            }>('vfs_import_directory', {
-              mode: 'import',
-              droppedDirectoryPath: dirPath,
-              targetFolderId: currentCreatableFolderId,
-              createSubfolder: true,
-            });
-            importedItems += res.summary.imported + res.summary.reused;
-            skippedItems += res.summary.skipped + res.summary.rejected + res.summary.failed;
-          } catch (dirErr) {
-            const errMsg = dirErr instanceof Error ? dirErr.message : String(dirErr);
-            showGlobalNotification(
-              'error',
-              i18n.t('drag_drop:errors.folder_import_failed', { name: dirName, error: errMsg }),
-            );
-          }
-        }
-        if (importedItems > 0) {
-          await handleRefresh();
-          showGlobalNotification(
-            skippedItems > 0 ? 'warning' : 'success',
-            t('finder.dragDrop.importSuccess', { count: importedItems }),
-          );
-        }
-      },
+      (paths) => importDirectories(
+        paths.map(path => ({ path, name: extractFileName(path) })),
+        { currentCreatableFolderId, isMountedRef, handleRefresh, setAttachImportProgress, t },
+      ),
     );
-    if (filePaths.length === 0) {
-      return;
-    }
+    if (!isMountedRef.current || filePaths.length === 0) return;
   }
 
   const guidanceNames: Record<'flashcards' | 'mindmap', string[]> = {
@@ -1093,6 +1105,7 @@ export async function importPathsIntoLibrary(
 
   await enqueueImportBatch(
     isMountedRef,
+    currentCreatableFolderId,
     importablePaths,
     getPathImportFingerprint,
     async (queuedPaths) => {
@@ -1157,28 +1170,20 @@ export async function importPathsIntoLibrary(
       try {
     const dropTargetFolderId = currentCreatableFolderId;
 
+    let markdownRetry: MarkdownResult['retry'];
+    let markdownFailures = 0;
     if (markdownNotePaths.length > 0) {
-      const markdownResult = await importMarkdownPathNotes(markdownNotePaths, dropTargetFolderId);
-
-      totalSuccess += markdownResult.importedNodes.length;
-      totalFailed += markdownResult.failedCount;
-      firstImportedNode = markdownResult.importedNodes[0] ?? firstImportedNode;
-      for (const failedFile of markdownResult.failedFiles ?? []) {
-        failedDetails.push({
-          name: failedFile,
-          reason: markdownResult.firstError || undefined,
-        });
-      }
-      if (markdownResult.failedCount > 0 && (markdownResult.failedFiles?.length ?? 0) === 0) {
-        failedDetails.push({
-          name: markdownNotePaths[0] ? extractDisplayFileName(markdownNotePaths[0]) : 'markdown',
-          reason: markdownResult.firstError || undefined,
-        });
-      }
-
-      if (markdownResult.importedNodes.length === 0 && markdownResult.failedCount > 0) {
-        debugLog.error('[LearningHub] Markdown 笔记导入失败:', markdownResult.firstError);
-      }
+      const result = await importMarkdownBatch(
+        markdownNotePaths, extractDisplayFileName, importMarkdownPathNotes,
+        dropTargetFolderId, isMountedRef, setAttachImportProgress,
+      );
+      if (!isMountedRef.current) return;
+      totalSuccess += result.importedNodes.length;
+      totalFailed += result.failedCount;
+      markdownRetry = result.retry;
+      markdownFailures = result.failedCount;
+      firstImportedNode = result.importedNodes[0] ?? null;
+      failedDetails.push(...result.failedDetails);
     }
 
     if (mindmapPaths.length > 0) {
@@ -1198,6 +1203,7 @@ export async function importPathsIntoLibrary(
       }
     }
 
+    if (!isMountedRef.current) return;
     // 1. 文档类：通过 textbookDstuAdapter 导入（未接收的非 PDF 文档自动兜底进入 VFS 文件表）
     const fallbackAttachmentPaths: string[] = [];
     if (textbookPaths.length > 0) {
@@ -1213,6 +1219,7 @@ export async function importPathsIntoLibrary(
 
       // 监听后端进度事件
       unlisten = await listen<TextbookImportProgress>('textbook-import-progress', (event) => {
+        if (!isMountedRef.current || !textbookProgressStarted) return;
         const { file_name, stage, current_page, total_pages, progress, error: progressError } = event.payload;
         if (progressError) {
           lastTextbookError = progressError;
@@ -1228,6 +1235,7 @@ export async function importPathsIntoLibrary(
         }));
       });
 
+      if (!isMountedRef.current) return;
       let docResult: Awaited<ReturnType<typeof textbookDstuAdapter.addTextbooks>>;
       try {
         docResult = await textbookDstuAdapter.addTextbooks(textbookPaths, dropTargetFolderId);
@@ -1281,6 +1289,7 @@ export async function importPathsIntoLibrary(
       }
     }
 
+    if (!isMountedRef.current) return;
     // 2. 图片类/其他文件（含被教材管道跳过的 Office/文本兜底）：通过 attachmentDstuAdapter 创建
     const attachmentPaths = [...imagePaths, ...otherPaths, ...fallbackAttachmentPaths];
     if (attachmentPaths.length > 0) {
@@ -1293,6 +1302,7 @@ export async function importPathsIntoLibrary(
       // 后端创建时会把暂存文件整份读入内存：按字节预算串行化大文件
       const byteBudget = createByteBudgetLimiter(64 * 1024 * 1024);
 
+      if (!isMountedRef.current) return;
       attachProgressStarted = true;
       setAttachImportProgress({ done: 0, total: attachmentPaths.length });
 
@@ -1353,6 +1363,7 @@ export async function importPathsIntoLibrary(
         setAttachImportProgress(null);
       }
 
+      reportSharedImports(attachResults, t);
       for (const r of attachResults) {
         if (r.ok) totalSuccess++;
         else {
@@ -1366,7 +1377,11 @@ export async function importPathsIntoLibrary(
       }
     }
 
+    if (!isMountedRef.current) return;
     // 3. 显示结果通知（失败时附具体文件与原因，最多 3 条）
+    const retryOptions = totalFailed === markdownFailures
+      ? markdownRetryOptions(markdownRetry, { t, isMountedRef, handleRefresh })
+      : undefined;
     const failedSummary = failedDetails.length > 0
       ? t('finder.dragDrop.importFailedFiles', {
           names: formatFailedImportSummary(failedDetails, format),
@@ -1382,24 +1397,13 @@ export async function importPathsIntoLibrary(
         t('finder.dragDrop.importSuccess', { count: totalSuccess }),
         duplicateSummary,
       );
-    } else if (totalSuccess > 0 && totalFailed > 0) {
-      showGlobalNotification('warning',
-        t('finder.dragDrop.importPartial', {
-          success: totalSuccess,
-          failed: totalFailed,
-        }),
-        failedSummary
-      );
     } else if (totalFailed > 0) {
-      showGlobalNotification('error',
-        t('finder.dragDrop.importFailed'),
-        failedSummary
-      );
+      notifyImportFailure(t, totalSuccess, totalFailed, failedSummary, retryOptions);
     }
 
     // 4. 刷新文件列表（全是已有文件时也打开它，让用户看到在哪）
     if (totalSuccess > 0 || duplicateNames.length > 0) {
-      await handleRefresh();
+      await refreshAfterImport({ t, isMountedRef, handleRefresh });
       if (isMountedRef.current && firstImportedNode) {
         if (firstImportedNode.type === 'note') {
           openImportedMarkdownNote(firstImportedNode);
@@ -1416,7 +1420,7 @@ export async function importPathsIntoLibrary(
     }
       } catch (error) {
         debugLog.error('[LearningHub] 导入异常:', error);
-        showGlobalNotification('error', t('finder.dragDrop.importFailed'));
+        if (isMountedRef.current) showGlobalNotification('error', t('finder.dragDrop.importFailed'));
       } finally {
         if (unlisten) {
           unlisten();
@@ -1530,8 +1534,9 @@ export async function importDroppedFiles(
   files: File[],
   fromPicker = false,
 ): Promise<void> {
-  if (files.length === 0) return;
-  if (!fromPicker && consumePathsDropHandledFlag(pathsDropHandledRef)) {
+  if (!isMountedRef.current || files.length === 0) return;
+  if (!fromPicker && consumePathsDropHandledFlag(pathsDropHandledRef)
+      && !getImportQueueState(isMountedRef).directoryOnlyDrop) {
     debugLog.log('[LearningHub] 跳过 files 回调，统一走 paths 导入链路');
     return;
   }
@@ -1542,7 +1547,7 @@ export async function importDroppedFiles(
 
   debugLog.log('[LearningHub] 浏览器拖拽导入:', files.length, '个文件');
 
-  const relativeDirGroups = new Map<string, Array<{ file: File; relativePath: string }>>();
+  const relativeDirGroups = new Map<string, DroppedDirectoryFile[]>();
   const flatFiles: File[] = [];
   for (const file of files) {
     const rel = typeof file.webkitRelativePath === 'string' ? file.webkitRelativePath.trim() : '';
@@ -1551,7 +1556,11 @@ export async function importDroppedFiles(
       const rootName = rel.slice(0, slashIdx);
       const innerRel = rel.slice(slashIdx + 1);
       const group = relativeDirGroups.get(rootName) ?? [];
-      group.push({ file, relativePath: innerRel });
+      group.push({
+        file,
+        relativePath: innerRel,
+        mimeType: resolveUploadMimeType(file.name, file.type, IMAGE_EXTENSIONS.has(getFileExtension(file.name))),
+      });
       relativeDirGroups.set(rootName, group);
     } else {
       flatFiles.push(file);
@@ -1561,66 +1570,15 @@ export async function importDroppedFiles(
   if (relativeDirGroups.size > 0) {
     await enqueueImportBatch(
       isMountedRef,
-      Array.from(relativeDirGroups.entries()),
-      ([dirName]) => `webdir::${dirName}`,
-      async (queuedDirGroups) => {
-        const { stageBlobUpload, abortStagedUpload } = await import('@/utils/stagedUpload');
-        let importedItems = 0;
-        let skippedItems = 0;
-        for (const [dirName, groupEntries] of queuedDirGroups) {
-          const stagedIds: string[] = [];
-          try {
-            const stagedEntries: Array<{
-              relativePath: string;
-              stagedUploadId: string;
-              name: string;
-              mimeType: string;
-              size: number;
-            }> = [];
-            for (const entry of groupEntries) {
-              const uploadId = await stageBlobUpload(entry.file, { name: entry.file.name });
-              stagedIds.push(uploadId);
-              stagedEntries.push({
-                relativePath: entry.relativePath,
-                stagedUploadId: uploadId,
-                name: entry.file.name,
-                mimeType: resolveUploadMimeType(entry.file.name, entry.file.type, IMAGE_EXTENSIONS.has(getFileExtension(entry.file.name))),
-                size: entry.file.size,
-              });
-            }
-            const res = await invoke<{
-              summary: { imported: number; reused: number; skipped: number; rejected: number; failed: number };
-            }>('vfs_import_directory', {
-              mode: 'import',
-              stagedEntries,
-              folderTitle: dirName,
-              targetFolderId: currentCreatableFolderId,
-              createSubfolder: true,
-            });
-            stagedIds.length = 0;
-            importedItems += res.summary.imported + res.summary.reused;
-            skippedItems += res.summary.skipped + res.summary.rejected + res.summary.failed;
-          } catch (dirErr) {
-            for (const uid of stagedIds) {
-              void abortStagedUpload(uid);
-            }
-            const errMsg = dirErr instanceof Error ? dirErr.message : String(dirErr);
-            showGlobalNotification(
-              'error',
-              i18n.t('drag_drop:errors.folder_import_failed', { name: dirName, error: errMsg }),
-            );
-          }
-        }
-        if (importedItems > 0) {
-          await handleRefresh();
-          showGlobalNotification(
-            skippedItems > 0 ? 'warning' : 'success',
-            t('finder.dragDrop.importSuccess', { count: importedItems }),
-          );
-        }
-      },
+      currentCreatableFolderId,
+      Array.from(relativeDirGroups, ([name, files]) => ({ name, files })),
+      ({ files }) => `webdir::${files.map(({ file }) => getFileImportFingerprint(file)).join(',')}`,
+      (sources) => importDirectories(
+        sources,
+        { currentCreatableFolderId, isMountedRef, handleRefresh, setAttachImportProgress, t },
+      ),
     );
-    if (flatFiles.length === 0) return;
+    if (!isMountedRef.current || flatFiles.length === 0) return;
   }
 
   // ★ P3 引导：apkg/colpkg 等不进资源库，提示到对应模块导入；.xmind/.mmap/.opml/.mm 直接导入为思维导图
@@ -1656,6 +1614,7 @@ export async function importDroppedFiles(
 
   await enqueueImportBatch(
     isMountedRef,
+    currentCreatableFolderId,
     importableFiles,
     getFileImportFingerprint,
     async (queuedFiles, queueState) => {
@@ -1688,32 +1647,20 @@ export async function importDroppedFiles(
     let firstImportedMindmap: DstuNode | null = null;
     const failedDetails: { name: string; reason?: string }[] = [];
 
+    let markdownRetry: MarkdownResult['retry'];
+    let markdownFailures = 0;
     if (markdownFiles.length > 0) {
-      try {
-        const markdownResult = await importMarkdownFileObjects(markdownFiles, currentCreatableFolderId);
-
-        totalSuccess += markdownResult.importedNodes.length;
-        totalFailed += markdownResult.failedCount;
-        firstImportedNode = markdownResult.importedNodes[0] ?? null;
-        for (const failedFile of markdownResult.failedFiles ?? []) {
-          failedDetails.push({
-            name: failedFile,
-            reason: markdownResult.firstError || undefined,
-          });
-        }
-        if (markdownResult.failedCount > 0 && (markdownResult.failedFiles?.length ?? 0) === 0) {
-          failedDetails.push({
-            name: markdownFiles[0]?.name ?? 'markdown',
-            reason: markdownResult.firstError || undefined,
-          });
-        }
-      } catch (e) {
-        totalFailed += markdownFiles.length;
-        const reason = e instanceof Error ? e.message : String(e);
-        for (const mdFile of markdownFiles) {
-          failedDetails.push({ name: mdFile.name, reason });
-        }
-      }
+      const result = await importMarkdownBatch(
+        markdownFiles, file => file.name, importMarkdownFileObjects,
+        currentCreatableFolderId, isMountedRef, setAttachImportProgress,
+      );
+      if (!isMountedRef.current) return;
+      totalSuccess += result.importedNodes.length;
+      totalFailed += result.failedCount;
+      markdownRetry = result.retry;
+      markdownFailures = result.failedCount;
+      firstImportedNode = result.importedNodes[0] ?? null;
+      failedDetails.push(...result.failedDetails);
     }
 
     if (mindmapFiles.length > 0) {
@@ -1735,7 +1682,8 @@ export async function importDroppedFiles(
       }
     }
 
-    if (attachmentFiles.length > 0 && isMountedRef.current) {
+    if (!isMountedRef.current) return;
+    if (attachmentFiles.length > 0) {
       attachProgressStarted = true;
       setAttachImportProgress({ done: 0, total: attachmentFiles.length });
     }
@@ -1817,6 +1765,7 @@ export async function importDroppedFiles(
       }
     }
 
+    reportSharedImports(results, t);
     for (const r of results) {
       if (r.ok) totalSuccess++;
       else {
@@ -1825,7 +1774,11 @@ export async function importDroppedFiles(
       }
     }
 
+    if (!isMountedRef.current) return;
     // ★ 失败时附具体文件与原因（最多 3 条），不再只报笼统"导入失败"
+    const retryOptions = totalFailed === markdownFailures
+      ? markdownRetryOptions(markdownRetry, { t, isMountedRef, handleRefresh })
+      : undefined;
     const failedSummary = failedDetails.length > 0
       ? t('finder.dragDrop.importFailedFiles', {
           names: formatFailedImportSummary(failedDetails, format),
@@ -1835,20 +1788,13 @@ export async function importDroppedFiles(
       showGlobalNotification('success',
         t('finder.dragDrop.importSuccess', { count: totalSuccess })
       );
-    } else if (totalSuccess > 0) {
-      showGlobalNotification('warning',
-        t('finder.dragDrop.importPartial', {
-          success: totalSuccess,
-          failed: totalFailed,
-        }),
-        failedSummary
-      );
     } else if (totalFailed > 0) {
-      showGlobalNotification('error', t('finder.dragDrop.importFailed'), failedSummary);
+      notifyImportFailure(t, totalSuccess, totalFailed, failedSummary, retryOptions);
     }
 
     if (totalSuccess > 0) {
-      await handleRefresh();
+      if (firstImportedNode) await refreshAfterImport({ t, isMountedRef, handleRefresh });
+      else await handleRefresh();
       if (isMountedRef.current) {
         if (firstImportedNode) openImportedMarkdownNote(firstImportedNode);
         else if (firstImportedMindmap && onOpenApp) {
@@ -1891,4 +1837,60 @@ export async function importDroppedFiles(
   }
     },
   );
+}
+
+function reportSharedImports(rows: Array<{ ok: boolean; node?: DstuNode }>, t: SidebarT): void {
+  const shared = rows.filter(row => row.ok && row.node?.metadata?.sharedImport === true);
+  if (shared.length) {
+    showGlobalNotification('info', t('finder.dragDrop.sharedImport', {
+      count: shared.length, name: shared[0]?.node?.name,
+    }));
+  }
+}
+
+/** Explicit file-only import. Do not convert these bytes to notes or route through
+ * the legacy textbook importer, both of which have separate identity semantics. */
+export async function importIndependentFiles(
+  files: File[],
+  folderId: string,
+  t: SidebarT,
+  isMountedRef: React.MutableRefObject<boolean>,
+  refresh: () => Promise<void>,
+): Promise<void> {
+  await enqueueImportBatch(isMountedRef, folderId, files, file => 'independent:' + getFileImportFingerprint(file),
+    async queued => {
+      const [{ vfsFileApi }, { stageBlobUpload, abortStagedUpload }] = await Promise.all([
+        import('@/api/vfsFileApi'), import('@/utils/stagedUpload'),
+      ]);
+      let completed = 0;
+      const failed: string[] = [];
+      for (const file of queued) {
+        if (!isMountedRef.current) break;
+        let stagedUploadId: string | undefined;
+        try {
+          const ext = getFileExtension(file.name);
+          const reason = await validateImportFileObject(file, ext, t);
+          if (reason) throw new Error(reason);
+          stagedUploadId = await stageBlobUpload(file, { name: file.name });
+          if (!isMountedRef.current) {
+            await abortStagedUpload(stagedUploadId);
+            break;
+          }
+          await vfsFileApi.upload({
+            name: file.name, mimeType: resolveUploadMimeType(file.name, file.type, IMAGE_EXTENSIONS.has(ext)),
+            stagedUploadId, folderId, duplicateMode: 'independent',
+          });
+          completed++;
+        } catch (error) {
+          if (stagedUploadId) await abortStagedUpload(stagedUploadId);
+          failed.push(file.name + ' — ' + (error instanceof Error ? error.message : String(error)));
+        }
+      }
+      if (!isMountedRef.current) return;
+      if (completed > 0) {
+        showGlobalNotification('success', t('finder.dragDrop.independentImport', { count: completed }));
+      }
+      if (failed.length) showGlobalNotification('error', t('finder.dragDrop.importFailed'), failed.slice(0, 3).join('\n'));
+      if (completed > 0) await refresh();
+    });
 }

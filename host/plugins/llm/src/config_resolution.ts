@@ -91,7 +91,12 @@ export function mergeVendorProfile(vendor: VendorConfig, profile: ModelProfile, 
 export function mergeBuiltinProfileUserAware(profiles: ModelProfile[], builtinProfile: ModelProfile,
   previousBuiltinProfile: ModelProfile | undefined): void {
   const existing = profiles.find(profile => profile.id === builtinProfile.id);
-  if (existing === undefined) { profiles.push(builtinProfile); return; }
+  if (existing === undefined) {
+    // The catalog template is also serialized as the migration snapshot.
+    // Expose the same flag before and after another window persists this row.
+    profiles.push({ ...builtinProfile, isBuiltin: true });
+    return;
+  }
   existing.isBuiltin = true;
   if (previousBuiltinProfile === undefined) {
     existing.isMultimodal = builtinProfile.isMultimodal; existing.isReasoning = builtinProfile.isReasoning;

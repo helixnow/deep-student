@@ -102,6 +102,7 @@
     "intro": "讲义把字幕整理成分节笔记，配关键画面，每节带可跳回视频的时间锚点。",
     "listTitle": "本课讲义",
     "empty": "还没有讲义",
+    "listFailed": "本课讲义列表加载失败。",
     "untitled": "未命名讲义",
     "wordHint": "在笔记里可导出为 Word。",
     "inlineReaderOpen": "内联讲义阅读器",

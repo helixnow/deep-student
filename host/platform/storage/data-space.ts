@@ -3,12 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { CryptoPublication } from '../secrets/api.ts';
-import { DataSpace, dirHasData, isLegacyRootEntry, slotFromName, type SlotName, type RestoreCutoverLease } from './locations.ts';
-import { atomicWriteJson, copyPathDurable, errorText, isDirectory, isFile, pathsEqual, readJson, removePath, renameSyncWithRetry, syncDirectory, timestampCompact, utcNow } from './data-space-files.ts';
-// `data_space.rs:1` imports `copy_directory_safe` from `backup_common`; keep the same module edge
-// so the backup helpers are reachable from the plugin entry (the wrapper delegates to data-space-files).
-import { copyDirectorySafe } from './backup-common.ts';
+import { assertDataSpaceRoot, DataSpace, dirHasData, existingCoreFiles, legacyRootEntryNames, slotFromName, type SlotName, type RestoreCutoverLease } from './locations.ts';
+import { atomicWriteBytes, atomicWriteJson, copyPathDurable, errorText, isDirectory, isFile, movePathPreserving, pathsEqual, readJson, removeFileIfExists, removePath, renameSyncWithRetry, syncDirectory, timestampCompact, utcNow } from './data-space-files.ts';
 import { storageLog } from './logging.ts';
+import { isValidSqliteDatabase } from './repository/data-space.ts';
+import { shouldPurgeOnStart } from './startup-cleanup.ts';
 import { rustTrim } from '../util/portable.ts';
 
 const LOG_TARGET = 'dstu_storage::data_space';
@@ -32,10 +31,6 @@ export function calculateDirSize(dir: string): number {
   }
   return total;
 }
-function lstatOrNull(file: string): fs.Stats | null {
-  try { return fs.lstatSync(file); } catch { return null; }
-}
-
 export class DataSpaceManager extends DataSpace {
   readonly publication: Pick<CryptoPublication, 'recover'>;
   constructor(baseDir: string, publication: Pick<CryptoPublication, 'recover'>) { super(baseDir); this.publication = publication; }
@@ -43,38 +38,33 @@ export class DataSpaceManager extends DataSpace {
   get legacyCompletePath(): string { return path.join(this.slotsDir, '.legacy_migration_complete'); }
   get recoveryBackupsDir(): string { return path.join(this.baseDir, 'recovery/backups'); }
   ensureLayout(): void {
+    assertDataSpaceRoot(this.baseDir);
     for (const slot of ['slotA', 'slotB', 'slotC', 'slotD'] as const) fs.mkdirSync(this.slotDir(slot), { recursive: true });
-    if (!fs.existsSync(this.statePath)) this.writeState({ active: 'slotA', pending: null });
+    if (!fs.existsSync(this.statePath)) this.readState();
     if (!fs.existsSync(this.legacyCompletePath)) {
       const retry = fs.existsSync(this.legacyPendingPath);
-      const entries = fs.readdirSync(this.baseDir).filter(isLegacyRootEntry);
-      if (entries.length === 0) {
-        fs.writeFileSync(this.legacyCompletePath, '1'); if (retry) fs.unlinkSync(this.legacyPendingPath);
-        this.migrateLegacySlotBackups(); return;
+      const entries = legacyRootEntryNames(this.baseDir);
+      const slotA = this.slotDir('slotA');
+      // Unknown files alone are not evidence of a pre-slot installation. In particular
+      // don't sweep a directory supplied by a path override into a new slot.
+      const migrate = retry || existingCoreFiles(this.baseDir).length > 0;
+      const data = migrate ? entries : entries.filter(name => name === 'backups');
+      if (data.length && (dirHasData(this.slotDir('slotB')) || (migrate && !retry && existingCoreFiles(slotA).length))) {
+        throw new Error('旧版根目录和数据槽均有数据，为避免合并不同时间线，已停止迁移，请先备份并确认');
       }
-      if (dirHasData(this.slotDir('slotB')) && !retry) throw new Error(`检测到旧版根目录仍有 ${entries.length} 个数据条目，但 slotB 已包含数据；为避免把不同时间线静默合并，已停止启动，请先备份并人工确认`);
-      fs.writeFileSync(this.legacyPendingPath, '1'); const errors: string[] = [];
-      for (const name of entries) {
-        const source = path.join(this.baseDir, name), destination = path.join(this.slotDir('slotA'), name);
-        if (fs.existsSync(destination)) {
-          if (retry) {
-            try { removePath(destination); } catch (error) { errors.push(`[DataSpace] 清理上次未完成迁移的目标失败 ${JSON.stringify(destination)}: ${errorText(error)}`); continue; }
-          } else { errors.push(`[DataSpace] 旧版部分迁移存在源/目标冲突 ${JSON.stringify(source)} -> ${JSON.stringify(destination)}，拒绝覆盖可能已更新的数据`); continue; }
+      if (data.length || retry) {
+        if (!retry) atomicWriteBytes(this.legacyPendingPath, '1');
+        for (const name of data) {
+          const source = path.join(this.baseDir, name), destination = path.join(slotA, name);
+          if (!retry && fs.existsSync(destination)) throw new Error('旧版部分迁移存在源/目标冲突，拒绝覆盖可能已更新的数据');
+          movePathPreserving(source, destination);
         }
-        try { renameSyncWithRetry(source, destination); continue; }
-        catch (error) { storageLog(LOG_TARGET, 'warn', `[DataSpace] rename 失败，尝试复制: ${errorText(error)}`); }
-        if (isDirectory(source)) {
-          try { copyDirectorySafe(source, this.slotDir('slotA')); } catch (error) { errors.push(`[DataSpace] 复制目录失败 ${JSON.stringify(source)}: ${errorText(error)}`); continue; }
-          try { fs.rmSync(source, { recursive: true }); } catch (error) { errors.push(`[DataSpace] 迁移后清理源目录失败 ${JSON.stringify(source)}: ${errorText(error)}`); }
-        } else {
-          try { fs.mkdirSync(this.slotDir('slotA'), { recursive: true }); } catch (error) { errors.push(`[DataSpace] 创建目标目录失败 ${JSON.stringify(this.slotDir('slotA'))}: ${errorText(error)}`); continue; }
-          try { fs.copyFileSync(source, destination); } catch (error) { errors.push(`[DataSpace] 复制文件失败 ${JSON.stringify(source)} -> ${JSON.stringify(destination)}: ${errorText(error)}`); continue; }
-          try { fs.unlinkSync(source); } catch (error) { errors.push(`[DataSpace] 迁移后清理源文件失败 ${JSON.stringify(source)}: ${errorText(error)}`); }
-        }
+        const errors: string[] = [];
+        this.copyLegacySecurityEntries(retry, errors);
+        if (errors.length) throw new Error(`数据迁移失败 (${errors.length} 个错误): ${errors.join('; ')}`);
       }
-      this.copyLegacySecurityEntries(retry, errors);
-      if (errors.length) throw new Error(`数据迁移失败 (${errors.length} 个错误): ${errors.join('; ')}`);
-      fs.writeFileSync(this.legacyCompletePath, '1'); fs.unlinkSync(this.legacyPendingPath);
+      atomicWriteBytes(this.legacyCompletePath, '1');
+      removeFileIfExists(this.legacyPendingPath);
     }
     this.migrateLegacySlotBackups();
   }
@@ -86,13 +76,15 @@ export class DataSpaceManager extends DataSpace {
   private copyLegacySecurityEntries(retry: boolean, errors: string[]): void {
     const slotA = this.slotDir('slotA');
     for (const [name, evidence] of [['.master_key', '.master_key'], ['.secure', path.join('.secure', '.key_seed')]] as const) {
-      if (lstatOrNull(path.join(this.baseDir, evidence))?.isFile() !== true) continue;
+      if (!fs.lstatSync(path.join(this.baseDir, evidence), { throwIfNoEntry: false })?.isFile()) continue;
       const source = path.join(this.baseDir, name), destination = path.join(slotA, name);
-      if (lstatOrNull(destination) !== null) {
-        if (!retry) continue;
-        try { removePath(destination); } catch (error) { errors.push(`[DataSpace] 清理上次未完成迁移的目标失败 ${JSON.stringify(destination)}: ${errorText(error)}`); continue; }
-      }
       try {
+        if (fs.lstatSync(destination, { throwIfNoEntry: false })) {
+          if (!retry || pathsEqual(source, destination)) continue;
+          // A pending marker cannot distinguish a partial copy from an independent key.
+          const archive = fs.mkdtempSync(path.join(this.slotsDir, '.legacy-security-'));
+          movePathPreserving(destination, path.join(archive, name));
+        }
         copyPathDurable(source, destination);
         if (process.platform !== 'win32') fs.chmodSync(destination, fs.statSync(source).mode & 0o777);
       } catch (error) { errors.push(`[DataSpace] 复制安全文件失败 ${JSON.stringify(source)} -> ${JSON.stringify(destination)}: ${errorText(error)}`); }
@@ -110,7 +102,7 @@ export class DataSpaceManager extends DataSpace {
         if (fs.existsSync(destination)) {
           if (!pathsEqual(source, destination)) throw new Error(`槽内备份迁移发现同名异内容产物，拒绝覆盖: ${source} -> ${destination}`);
         } else {
-          const temporary = path.join(root, `.migrating-${slot}-${name}`); if (fs.existsSync(temporary)) removePath(temporary);
+          const temporary = path.join(root, `.migrating-${slot}-${randomUUID()}`);
           copyPathDurable(source, temporary);
           if (!pathsEqual(source, temporary)) { removePath(temporary); throw new Error(`槽内备份复制校验失败: ${source}`); }
           renameSyncWithRetry(temporary, destination); syncDirectory(root);
@@ -123,15 +115,38 @@ export class DataSpaceManager extends DataSpace {
   }
   async initializeOnStart(): Promise<void> {
     this.ensureLayout(); const state = this.readState();
+    const lease = state.restore_cutover_pending;
+    const current = state.active === 'slotB' ? 'slotB' : 'slotA';
+    const pending = state.pending ? slotFromName(state.pending) : undefined;
+    const switching = pending !== undefined && !isTestSlot(pending) && dirHasData(this.slotDir(pending));
+    const active = switching ? pending : current;
+    // Validate before consuming pending. A temporarily missing target must be retryable
+    // with the original active slot, lease and previous contents still intact.
+    if (lease && (lease.target_slot !== active || !dirHasData(this.slotDir(active)))) {
+      throw new Error(`恢复维护租约目标 ${lease.target_slot} 未激活（当前 ${state.active}），拒绝在不确定数据槽上启动`);
+    }
+    if (!shouldPurgeOnStart(this.baseDir)) {
+      if (switching && !existingCoreFiles(this.slotDir(active)).length && existingCoreFiles(this.slotDir(current)).length) {
+        throw new Error(`目标数据槽 ${active} 未找到核心数据库，请检查数据目录后重启`);
+      }
+      this.checkCoreFiles(active, switching || Boolean(lease));
+    }
     if (state.pending !== null) {
-      const pending = state.pending; state.pending = null; const target = slotFromName(pending);
-      if (target && dirHasData(this.slotDir(target))) state.active = pending;
+      state.active = active;
+      state.pending = null;
       this.writeState(state);
     }
-    const lease = state.restore_cutover_pending;
-    if (lease && state.active !== lease.target_slot) throw new Error(`恢复维护租约目标 ${lease.target_slot} 未激活（当前 ${state.active}），拒绝在不确定数据槽上启动`);
     await this.publication.recover(this.baseDir, lease ? [lease.backup_id, lease.target_slot] : null);
-    const active = slotFromName(state.active); if (active) this.cleanupRestoreTrash(active);
+    // Finalizers run after migrations. Retain the previous slot until activation has completed.
+    if (!lease) this.cleanupRestoreTrash(active);
+  }
+  private checkCoreFiles(slot: SlotName, verify: boolean): void {
+    for (const file of existingCoreFiles(this.slotDir(slot))) {
+      const meta = fs.lstatSync(file);
+      if (!meta.isFile() || meta.size === 0 || (verify && !isValidSqliteDatabase(file))) {
+        throw new Error(`数据槽 ${slot} 的核心数据库 ${path.basename(file)} 为空或未通过检查，请保留原文件并检查数据目录后重试`);
+      }
+    }
   }
   inactiveSlot(): SlotName { return this.activeSlot() === 'slotA' ? 'slotB' : 'slotA'; }
   inactiveDir(): string { return this.slotDir(this.inactiveSlot()); }
@@ -191,6 +206,7 @@ export class DataSpaceManager extends DataSpace {
     if (!dirHasData(dir)) throw new Error(`目标插槽 ${target} 目录为空，没有可用数据，无法切换`);
     const state = this.readState();
     if (state.restore_cutover_pending) throw new Error('已有待激活的恢复，请先重启应用');
+    this.checkCoreFiles(target, true);
     state.pending = target; this.writeState(state);
   }
   markRestoreCutoverPending(target: SlotName, backupId: string): void {
@@ -199,6 +215,7 @@ export class DataSpaceManager extends DataSpace {
     const state = this.readState(), lease = state.restore_cutover_pending;
     if (lease && (lease.target_slot !== target || lease.backup_id !== backupId)) throw new Error(`已有恢复维护租约: backup=${lease.backup_id}, target=${lease.target_slot}`);
     if (lease) return;
+    this.checkCoreFiles(target, false);
     state.pending = target; state.restore_cutover_pending = { target_slot: target, backup_id: backupId, created_at: utcNow(), activation_committed: false }; this.writeState(state);
   }
   restoreCutoverPending(): RestoreCutoverLease | null { return this.readState().restore_cutover_pending ?? null; }

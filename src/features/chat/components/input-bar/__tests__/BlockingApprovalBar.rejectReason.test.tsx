@@ -1,6 +1,6 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { BlockingApprovalBar } from '../BlockingApprovalBar';
 import type { ToolApprovalBlockingInteraction } from '../../../core/types/store';
@@ -54,6 +54,63 @@ describe('BlockingApprovalBar reject reason', () => {
     expect(screen.getByPlaceholderText('approval.rejectReasonPlaceholder')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'approval.rejectDirectly' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'approval.rejectSend' })).toBeInTheDocument();
+  });
+
+  it.each([
+    { key: 'Enter', keyCode: 229 },
+    { key: 'Escape', isComposing: true },
+    { key: 'Enter', repeat: true },
+  ])('does not submit an IME key or held key ($key)', async key => {
+    const outer = vi.fn();
+    render(<div onKeyDown={outer}><BlockingApprovalBar interaction={createInteraction()} sessionId="sess-1" /></div>);
+    fireEvent.click(screen.getByRole('button', { name: 'approval.reject' }));
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '请保留' } });
+    fireEvent.keyDown(input, key);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(input).toHaveValue('请保留');
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('chat_v2_tool_approval_respond',
+      expect.objectContaining({ approved: false, reason: '请保留' }));
+    expect(outer).not.toHaveBeenCalled();
+  });
+
+  it('keeps the rejection draft, caret and keyboard focus when retrying a failed reply', async () => {
+    invokeMock.mockRejectedValueOnce(new Error('offline'));
+    render(<BlockingApprovalBar interaction={createInteraction()} sessionId="sess-1" />);
+    fireEvent.click(screen.getByRole('button', { name: 'approval.reject' }));
+    const input = screen.getByRole('textbox', { name: 'approval.rejectReasonPlaceholder' }) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '先保留草稿' } });
+    input.setSelectionRange(1, 3);
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+    expect(input).toHaveFocus();
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 3]);
+    expect(input).toHaveValue('先保留草稿');
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock).toHaveBeenLastCalledWith('chat_v2_tool_approval_respond',
+      expect.objectContaining({ approved: false, reason: '先保留草稿' }));
+  });
+
+  it('treats the Enter following compositionend as part of the IME, then permits a fresh Enter', async () => {
+    vi.useFakeTimers();
+    try {
+      render(<BlockingApprovalBar interaction={createInteraction()} sessionId="sess-1" />);
+      fireEvent.click(screen.getByRole('button', { name: 'approval.reject' }));
+      const input = screen.getByRole('textbox');
+      fireEvent.compositionStart(input);
+      fireEvent.keyDown(input, { key: 'Escape' });
+      fireEvent.change(input, { target: { value: '保留原稿' } });
+      fireEvent.compositionEnd(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(invokeMock).not.toHaveBeenCalled();
+      act(() => { vi.advanceTimersByTime(200); });
+      await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+      expect(invokeMock).toHaveBeenCalledExactlyOnceWith('chat_v2_tool_approval_respond',
+        expect.objectContaining({ approved: false, reason: '保留原稿' }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('submits rejection with custom reason on Enter', async () => {

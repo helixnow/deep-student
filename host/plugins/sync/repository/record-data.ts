@@ -84,6 +84,11 @@ export function normalizeSqliteSecondDeleteTimestamp(changedAt: string): string 
   return changedAt;
 }
 
+/** A published SQLite DELETE ceiling is indistinguishable from an exact .999Z deletion. */
+export function mayBeSqliteDeleteCeiling(changedAt: string): boolean {
+  return changedAt.trim().endsWith('.999Z');
+}
+
 /** A decision or rollback republishes a version without changing its
  * schedule. Only carry forward a previously valid FSRS revision. */
 export function stampPublishedRecord(table: string, data: Record<string, DbJson>, next: string | number | bigint): void {

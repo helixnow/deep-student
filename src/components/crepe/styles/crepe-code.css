@@ -181,12 +181,11 @@
   transition: opacity var(--notes-hover-transition, 120ms ease);
 }
 
-:where(.crepe-editor-wrapper) .milkdown-code-block:hover .tools-button-group button,
-:where(.crepe-editor-wrapper) .milkdown-code-block:focus-within .tools-button-group button {
+:where(.crepe-editor-wrapper) .milkdown-code-block:is(:hover, :focus-within) .tools .tools-button-group button {
   opacity: 1;
 }
 
-@media (pointer: coarse) {
+@media (hover: none), (pointer: coarse) {
   .crepe-editor-wrapper .milkdown-code-block .tools .tools-button-group button {
     opacity: 1;
   }
@@ -276,38 +275,82 @@
   transition: background-color var(--notes-hover-transition, 120ms ease);
 }
 
-:where(.crepe-editor-wrapper) .milkdown-code-block:has(> .codemirror-host.hidden):hover {
-  background: hsl(var(--foreground) / 3.5%);
-}
-
-:where(.crepe-editor-wrapper) .milkdown-code-block:has(> .codemirror-host.hidden) > .tools {
+/* Preview controls must never intercept taps on invisible buttons. Keep
+   buttons keyboard reachable, and reveal on explicit touch or focus. */
+.crepe-editor-wrapper .milkdown .milkdown-code-block:where(:has(> .codemirror-host.hidden)) > .tools {
   position: absolute;
-  top: 4px;
-  right: 4px;
-  z-index: 1;
+  top: 0;
+  right: 0;
+  z-index: 2;
+  max-width: 100%;
+  width: max-content;
+  pointer-events: none;
   opacity: 0;
-  transition: opacity 120ms ease;
+  border-radius: var(--notes-radius-control, 5px);
+  background: hsl(var(--popover));
+  box-shadow: 0 1px 4px hsl(var(--shadow-base) / 10%);
+  transition: opacity var(--notes-hover-transition, 120ms ease);
 }
 
-:where(.crepe-editor-wrapper) .milkdown-code-block:has(> .codemirror-host.hidden) .language-button {
+.crepe-editor-wrapper .milkdown-code-block:where(:has(> .codemirror-host.hidden)) .tools .language-button {
   display: none;
 }
 
-:where(.crepe-editor-wrapper .milkdown-code-block:has(> .codemirror-host.hidden)):hover > .tools,
-:where(.crepe-editor-wrapper .milkdown-code-block:has(> .codemirror-host.hidden)) > .tools:focus-within {
+.crepe-editor-wrapper .milkdown-code-block:where(:has(> .codemirror-host.hidden)) > .tools .tools-button-group button {
+  opacity: 1;
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  border-radius: var(--notes-radius-control, 5px);
+  font-weight: 500;
+}
+
+.crepe-editor-wrapper .milkdown-code-block:where(:has(> .codemirror-host.hidden)) > .tools button:is(:hover, :focus-visible) {
+  background: var(--interactive-hover, hsl(var(--muted)));
+  color: hsl(var(--foreground));
+}
+
+.crepe-editor-wrapper .milkdown-code-block:where(:has(> .codemirror-host.hidden)) > .tools:has(:focus-visible),
+.crepe-editor-wrapper .milkdown-code-block[data-preview-tools]:where(:has(> .codemirror-host.hidden)) > .tools {
+  pointer-events: auto;
   opacity: 1;
 }
 
-:where(.crepe-editor-wrapper) .milkdown-code-block:has(> .codemirror-host.hidden) .preview-panel,
-:where(.crepe-editor-wrapper) .milkdown-code-block:has(> .codemirror-host.hidden) .preview {
+@media (hover: hover) and (pointer: fine) {
+  .crepe-editor-wrapper .milkdown-code-block:where(:has(> .codemirror-host.hidden)):hover > .tools {
+    pointer-events: auto;
+    opacity: 1;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .crepe-editor-wrapper .milkdown .milkdown-code-block:where(:has(> .codemirror-host.hidden)) > .tools {
+    top: auto;
+    bottom: calc(100% - var(--ds-preview-inset, 0px));
+  }
+
+  .crepe-editor-wrapper .milkdown-code-block:where(:has(> .codemirror-host.hidden)) > .tools button {
+    min-width: 44px;
+    min-height: 44px;
+    padding-inline: 9px;
+    gap: 4px;
+  }
+
+  .crepe-editor-wrapper .milkdown-code-block[data-preview-tools='below']:where(:has(> .codemirror-host.hidden)) > .tools {
+    top: calc(100% - var(--ds-preview-inset, 0px));
+    bottom: auto;
+  }
+}
+
+:where(.crepe-editor-wrapper) .milkdown-code-block:where(:has(> .codemirror-host.hidden)) .preview-panel,
+:where(.crepe-editor-wrapper) .milkdown-code-block:where(:has(> .codemirror-host.hidden)) .preview {
   background: transparent;
   border: none;
   margin: 0;
   padding: 6px 0;
 }
 
-:where(.crepe-editor-wrapper) .milkdown-code-block:has(> .codemirror-host.hidden) .preview-divider,
-:where(.crepe-editor-wrapper) .milkdown-code-block:has(> .codemirror-host.hidden) .preview-label {
+:where(.crepe-editor-wrapper) .milkdown-code-block:where(:has(> .codemirror-host.hidden)) .preview-divider,
+:where(.crepe-editor-wrapper) .milkdown-code-block:where(:has(> .codemirror-host.hidden)) .preview-label {
   display: none;
 }
 
@@ -321,4 +364,19 @@
   .crepe-editor-wrapper .milkdown-code-block:has(> .codemirror-host.hidden) .tools .tools-button-group button {
     opacity: 1;
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crepe-editor-wrapper .milkdown-code-block:where(:has(> .codemirror-host.hidden)),
+  .crepe-editor-wrapper .milkdown-code-block:where(:has(> .codemirror-host.hidden)) > .tools,
+  .crepe-editor-wrapper .milkdown-code-block .tools .tools-button-group button {
+    transition: none;
+  }
+}
+
+/* Preview-only formula and diagram shells normally clear their background.
+   Explicit structural selection still needs a visible, single-layer wash. */
+/* stylelint-disable-next-line selector-class-pattern */
+.crepe-editor-wrapper .milkdown .milkdown-code-block:is(.selected, .ds-block-selected, .ProseMirror-selectednode) {
+  background-color: var(--ds-selection-wash);
 }

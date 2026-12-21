@@ -97,6 +97,20 @@
   gap: 2px;
 }
 
+.mm-view-switcher .study-shell-segmented-thumb {
+  background: color-mix(in srgb, var(--mm-primary) 12%, var(--mm-bg-elevated));
+  border-color: color-mix(in srgb, var(--mm-primary) 22%, transparent);
+}
+
+.mm-view-switcher [aria-checked='true'] {
+  color: var(--mm-primary);
+  font-weight: 600;
+}
+
+.mm-view-switcher [aria-checked='false'] {
+  color: var(--mm-text-secondary);
+}
+
 .mm-view-switcher-button {
   height: 28px;
   padding: 0 8px;

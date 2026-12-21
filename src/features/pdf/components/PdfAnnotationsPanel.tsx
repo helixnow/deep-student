@@ -23,6 +23,7 @@ import { cn } from '@/utils/cn';
 import { Input } from '@/components/ui/shad/Input';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { SaveAsNoteFolderPicker, useSaveAsNoteFlow } from '@/shared/notes';
+import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { resolveHighlightSemanticKey } from '../pdfAcademicText';
 import {
@@ -48,6 +49,36 @@ export interface PdfAnnotationsPanelProps {
   failedComments?: ReadonlyMap<string, string>;
   onDismissFailedComment?: (id: string) => void;
   onUpdateHighlightComment?: (id: string, comment: string) => void;
+}
+
+function RemovedCommentDraft({ text }: { text: string }) {
+  const { t } = useTranslation('pdf');
+  const [status, setStatus] = useState<'copying' | 'copied' | 'copy_failed' | null>(null);
+  const copy = async () => {
+    setStatus('copying');
+    try {
+      setStatus(await copyTextToClipboard(text) ? 'copied' : 'copy_failed');
+    } catch {
+      setStatus('copy_failed');
+    }
+  };
+  return (
+    <div className="min-w-0 shrink-0 rounded-md bg-muted/50 p-2 text-xs">
+      <label className="block">
+        <span role="status">{t('pdf:annotations.removed_draft')}</span>
+        <textarea readOnly rows={3} value={text} className="ds-highlight-note-textarea mt-1.5" />
+      </label>
+      <div className="ds-highlight-note-actions mt-1 flex-wrap">
+        <span role="status" className="min-w-0">
+          {status === 'copied' && t('pdf:selection.copied')}
+          {status === 'copy_failed' && t('pdf:selection.copy_failed')}
+        </span>
+        <DsButton size="sm" variant="outline" onClick={copy} disabled={status === 'copying'}>
+          {t('pdf:selection.copy')}
+        </DsButton>
+      </div>
+    </div>
+  );
 }
 
 export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
@@ -150,6 +181,14 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
   }, [visible, resourcePath, fileName, startSaveAsNote, t]);
 
   const hasAnyHighlights = sorted.length > 0;
+  // These session maps are mutated in place. Prefer the latest typed value,
+  // including an explicit clear, and never treat a filtered row as deleted.
+  const removedDrafts = new Map(failedComments);
+  drafts.forEach((text, id) => removedDrafts.set(id, text));
+  if (removedDrafts.size) {
+    for (const hl of sorted) removedDrafts.delete(hl.id);
+    for (const [id, text] of removedDrafts) if (!text.trim()) removedDrafts.delete(id);
+  }
 
   return (
     <div className="ds-annotations-panel">
@@ -220,7 +259,10 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
         className="ds-highlights-list"
         viewportClassName="ds-highlights-list-viewport"
       >
-        {!hasAnyHighlights ? (
+        {Array.from(removedDrafts, ([id, text]) => (
+          <RemovedCommentDraft key={`${resourcePath}:${id}`} text={text} />
+        ))}
+        {!hasAnyHighlights ? removedDrafts.size ? null : (
           <div className="ds-bookmarks-empty">
             <Highlighter size={24} className="ds-bookmarks-empty-icon" />
             <p>{t('pdf:toolbar.no_highlights')}</p>
@@ -256,7 +298,20 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
                 title={t('pdf:annotations.locate', { page: hl.pageIndex })}
               >
                 <div className="ds-highlight-content">
-                  <div className="ds-highlight-text">{hl.text}</div>
+                  {isEditing ? <div className="ds-highlight-text">{hl.text}</div> : (
+                    <DsButton
+                      variant="ghost"
+                      size="sm"
+                      className="!block !h-auto !min-h-0 w-full !whitespace-normal !p-0 text-left"
+                      aria-label={`${t('pdf:annotations.locate', { page: hl.pageIndex })} · ${hl.text}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectHighlight(hl);
+                      }}
+                    >
+                      <span className="ds-highlight-text">{hl.text}</span>
+                    </DsButton>
+                  )}
                   {failed && (
                     <div className="text-xs text-destructive" role="alert">
                       {t('pdf:annotations.draft_kept')}
@@ -295,6 +350,7 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
                             cancelEditComment();
                           }
                         }}
+                        aria-label={t('pdf:annotations.edit_note')}
                         placeholder={t('pdf:annotations.note_placeholder')}
                         className="ds-highlight-note-textarea [@media(pointer:coarse)]:!text-base"
                         autoFocus

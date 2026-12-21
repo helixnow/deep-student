@@ -6,6 +6,7 @@
  */
 
 import type { Mark, ResolvedPos } from '@milkdown/prose/model';
+import { isNotionEditing } from '../../editingProfile';
 import type { EditorState } from '@milkdown/prose/state';
 
 export type LinkKeymapAction =
@@ -119,6 +120,9 @@ export function resolveLinkKeymapAction(state: EditorState): LinkKeymapAction | 
     if (linkRange) {
       return { type: 'edit', ...linkRange };
     }
+    // With no selection the compatible key opens search. A Chinese sentence
+    // without spaces must never silently become the label of a new link.
+    if (isNotionEditing()) return null;
     const wordRange = findWordRangeAtCaret(selection.$from);
     if (!wordRange) return null;
 

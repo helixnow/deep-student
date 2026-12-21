@@ -1992,6 +1992,10 @@ export class DailySprintService {
     const repos = this.tryVfsRepos();
 
     let passedCount = 0;
+    let firstRatingPassedCount = 0;
+    const aiHelpItems = Array.isArray(request.aiHelpItemIds) ? new Set(request.aiHelpItemIds) : null;
+    let aiHelpOpenedCount = 0;
+    let firstRatingWithoutAiCount = 0;
     let againCount = 0;
     let masteryEventsWritten = 0;
     const byKind = {
@@ -2272,7 +2276,15 @@ export class DailySprintService {
 
       if (confirmedPass === null) continue;
       confirmedItems.push(item);
-      if (confirmedPass) passedCount += 1;
+      if (confirmedPass) {
+        passedCount += 1;
+        // Only Again triggers a retry. Its eventual pass is not a first-rating pass.
+        if (!againByItem.has(item.sprintItemId)) {
+          firstRatingPassedCount += 1;
+          if (aiHelpItems && !aiHelpItems.has(item.sprintItemId)) firstRatingWithoutAiCount += 1;
+        }
+      }
+      if (aiHelpItems?.has(item.sprintItemId)) aiHelpOpenedCount += 1;
       againCount += againByItem.get(item.sprintItemId) ?? 0;
       if (item.kind === 'fsrs_card') byKind.fsrsCards += 1;
       if (item.kind === 'mindmap_cloze') byKind.mindmapNodes += 1;
@@ -2406,6 +2418,8 @@ export class DailySprintService {
       totalCompleted: confirmedItems.length,
       unconfirmedCount: dedupedMap.size - confirmedItems.length,
       passedCount,
+      firstRatingPassedCount,
+      ...(aiHelpItems ? { aiHelpOpenedCount, firstRatingWithoutAiCount } : {}),
       againCount,
       totalElapsedSeconds,
       studyTimeRecordedSeconds,

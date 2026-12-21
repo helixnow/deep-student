@@ -39,6 +39,25 @@ function renderControl(overrides: Partial<React.ComponentProps<typeof VoiceInput
 }
 
 describe('VoiceInputControl', () => {
+  it('keeps transcription keyboard focusable, prevents duplicate starts and offers cancellation', () => {
+    const onCancelRecording = vi.fn();
+    const onToggleRecording = vi.fn();
+    renderControl({
+      state: { phase: 'transcribing', elapsedMs: 1200, level: 0, hotkey: 'mod+shift+space', errorCode: null },
+      onCancelRecording, onToggleRecording,
+    });
+    const button = screen.getByRole('button', { name: /voice input/i });
+    expect(button).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('status')).toHaveTextContent('inputBar.voiceInput.transcribing');
+    fireEvent.click(button);
+    expect(onToggleRecording).not.toHaveBeenCalled();
+    const cancel = screen.getByTestId('voice-input-cancel-btn');
+    cancel.focus();
+    fireEvent.click(cancel);
+    expect(onCancelRecording).toHaveBeenCalledTimes(1);
+    expect(button).toHaveFocus();
+  });
+
   it('keeps the pressed button mounted and stops on release of the same pointer outside it', () => {
     vi.useFakeTimers();
     try {

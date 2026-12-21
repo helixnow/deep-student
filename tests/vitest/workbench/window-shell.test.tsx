@@ -156,6 +156,49 @@ describe('WindowShell 三键 / 双击 / 平铺菜单', () => {
     expect(win.restoreFrame).toBeNull();
   });
 
+  it.each(['tiled-right', 'maximized', 'move', 'resize'] as const)(
+    '外部恢复后、下一帧前发生 %s，不得写回旧浮窗位置和尺寸',
+    (change) => {
+      const id = openTestWindow();
+      const store = useWindowStore.getState();
+      store.setDisplayMode(id, 'tiled-left');
+      renderShell(id);
+      const el = getWinEl(id);
+      const frames: FrameRequestCallback[] = [];
+      const request = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(cb => frames.push(cb));
+      try {
+        act(() => store.setDisplayMode(id, 'floating'));
+        act(() => {
+          if (change === 'move') store.moveWindow(id, { x: 77, y: 83, w: 520, h: 370 });
+          else if (change === 'resize') store.setDesktopSize({ w: 620, h: 330 });
+          else store.setDisplayMode(id, change);
+        });
+        const bounds = () => [el.style.left, el.style.top, el.style.width, el.style.height];
+        const next = bounds();
+        act(() => { for (const cb of frames.splice(0)) cb(performance.now()); });
+        expect(bounds()).toEqual(next);
+      } finally {
+        request.mockRestore();
+      }
+    },
+  );
+
+  it('恢复动画期间再次平铺会立即归还原生表面并清理 transform-origin', () => {
+    const id = openTestWindow();
+    renderShell(id);
+    const el = getWinEl(id);
+    const origin = el.style.transformOrigin;
+    const cancel = vi.fn();
+    el.animate = vi.fn(() => Object.assign(new EventTarget(), { cancel })) as unknown as typeof el.animate;
+    const zoom = screen.getByRole('button', { name: '进入沉浸模式' });
+    fireEvent.click(zoom, { altKey: true });
+    fireEvent.click(zoom, { altKey: true });
+    expect(el.animate).toHaveBeenCalledOnce();
+    act(() => useWindowStore.getState().setDisplayMode(id, 'tiled-right'));
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(el.style.transformOrigin).toBe(origin);
+  });
+
   it('连续 restore FLIP 的延迟 cancel 不会提前恢复后继动画的原生表面', () => {
     const originalAnimate = HTMLElement.prototype.animate;
     const animations: EventTarget[] = [];

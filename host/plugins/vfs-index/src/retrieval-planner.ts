@@ -5,6 +5,7 @@ import type {
   QueryDerivationProvenance, QueryModality, RetrievalHit, RetrievalIdentity, RetrievalPlan,
   RetrievalRouteFailure, RetrievalRouteKind, RetrievalRouteResult,
 } from '../api.ts';
+import { editionIntent, rankTemporalCandidates } from './temporal-ranking.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 
 export type ProfileCircuitDecision = { kind: 'allow' | 'allow_half_open_probe' | 'reject_half_open' }
@@ -111,11 +112,14 @@ function profileRoute(p: IndexProfileCapability, kind: RetrievalRouteKind, fetch
     dimension: p.dimension, modality: p.modality,
     weight: Number.isFinite(p.weight) && p.weight > 0 ? p.weight : 1, fetchLimit };
 }
-export function planRetrieval(snapshot: CapabilitySnapshot, queryModality: QueryModality, profiles: readonly IndexProfileCapability[], topK: number): RetrievalPlan {
+export function planRetrieval(snapshot: CapabilitySnapshot, queryModality: QueryModality, profiles: readonly IndexProfileCapability[], topK: number, editionQuery?: string | null): RetrievalPlan {
   topK = Math.max(1, topK);
   // Rust usize::clamp panics when its lower bound exceeds 500.
   if (topK > 500) throw new RangeError('assertion failed: min <= max');
-  const fetchLimit = Math.min(500, Math.max(topK, topK * 3));
+  // A narrow display window can discard sibling editions before fusion.
+  // For explicit edition requests use at least the usual ten-result search pool.
+  const poolSize = topK < 10 && queryModality === 'text' && editionQuery && editionIntent(editionQuery) ? 10 : topK;
+  const fetchLimit = Math.min(500, poolSize * 3);
   const routes: PlannedRetrievalRoute[] = [];
   if (queryModality !== 'image') routes.push({ routeId: 'fts', kind: 'full_text', profileId: null,
     modelConfigId: null, dimension: null, modality: 'text', weight: 1, fetchLimit });
@@ -244,9 +248,27 @@ export function fuseRouteResultsPooled(results: readonly (RetrievalRouteResult |
   }
   return { hits, failures };
 }
-export function fuseRouteResults(results: readonly (RetrievalRouteResult | RetrievalRouteFailure)[], topK: number): FusedRetrievalResult {
+/** Edition selection permutes positions within a topic. Keep the score of each
+ * ranking position for downstream score cuts, without changing the underlying
+ * route scores or provenance. */
+export function rankScoredEditions<T extends { score?: number | null }>(
+  query: string, rows: T[], describe: (row: T) => { title: string | null; text: string; resourceId?: string },
+): T[] {
+  const pool = rows.map(row => ({ hit: describe(row), row }));
+  return rankTemporalCandidates(query, pool).map(({ row }, i) =>
+    row === rows[i] ? row : { ...row, score: rows[i]!.score });
+}
+
+export function fuseRouteResults(results: readonly (RetrievalRouteResult | RetrievalRouteFailure)[],
+  topK: number, query?: string | null): FusedRetrievalResult {
   const result = fuseRouteResultsPooled(results);
-  result.hits = result.hits.slice(0, topK);
+  const pool = result.hits;
+  if (query) {
+    result.hits = rankTemporalCandidates(query, pool).slice(0, topK);
+    result.hits.forEach((entry, i) => {
+      if (entry !== pool[i]) entry.rerankScore = pool[i]!.normalizedScore ?? null;
+    });
+  } else result.hits = pool.slice(0, topK);
   return result;
 }
 export function applyMaxPerResource(hits: FusedRetrievalHit[], maxPerResource: number): void {

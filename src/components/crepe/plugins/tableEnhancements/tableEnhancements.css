@@ -17,8 +17,24 @@ table[data-ds-has-col-widths='true'] {
   min-width: var(--ds-table-min-width, 100%);
 }
 
-table[data-ds-has-col-widths='true'] :is(th, td) {
-  overflow-wrap: break-word;
+.ds-table-scroll-shell table :is(th, td) {
+  overflow-wrap: anywhere;
+}
+
+/* Crepe hides inactive add controls with opacity alone. Keep invisible
+   buttons out of the tab order and leave the cell edge available to taps. */
+.milkdown-table-block .handle[data-show='false']:not(:focus-within) {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.milkdown-table-block .handle:focus-within {
+  opacity: 1;
+}
+
+.milkdown-table-block .handle button:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }
 
 .ds-table-resize-rail {
@@ -66,7 +82,12 @@ table[data-ds-has-col-widths='true'] :is(th, td) {
   }
 }
 
-.ds-table-col-resizer:hover::after,
+@media (hover: hover) {
+  .ds-table-col-resizer:hover::after {
+    background-color: hsl(var(--primary) / 60%);
+  }
+}
+
 .ds-table-col-resizer:focus-visible::after {
   background-color: hsl(var(--primary) / 60%);
 }
@@ -86,6 +107,13 @@ table[data-ds-has-col-widths='true'] :is(th, td) {
   .ds-table-col-resizer {
     display: none;
     pointer-events: none;
+  }
+}
+
+/* A touch on a hybrid laptop should pan the table even over a separator. */
+@media (any-pointer: coarse) {
+  .ds-table-col-resizer {
+    touch-action: auto;
   }
 }
 

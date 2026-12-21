@@ -305,3 +305,77 @@ it('compaction_flush_recovery_threads_space_scope_and_skips_deleted_or_unresolva
     },
   ]);
 });
+
+it('redacts explicit opt-outs and stale plans at enqueue before either reaches durable storage', () => {
+  const db = setupMemoryFlushLedger();
+  const pending = {
+    ...pendingMemoryFlush(), scopeStatus: 'resolved',
+    segmentText: '[#2 USER]\n我想试试这项练习，请不要保存本次对话。\n[#3 ASSISTANT]\n收到。',
+    extractionJson: JSON.stringify({ facts: [], activities: ['敏感回声'] }),
+  };
+  expect(enqueueMemoryFlushWithConn(db, pending, 100)).toBe(true);
+  const job = claimNextPendingMemoryFlushWithConn(db, pending.sessionId, 'worker', 101);
+  expect(job?.segmentText).toBe('');
+  expect(job?.extractionJson).toBeNull();
+  expect(job?.scopeStatus).toBe('unavailable:excluded_source');
+});
+
+it('screens pre-upgrade bodies even when a cached plan exists and source policy has changed', async () => {
+  const db = setupMemoryFlushLedger();
+  const pending = pendingMemoryFlush();
+  const policy = 'v2';
+  for (const [index, extractionJson] of [
+    JSON.stringify({ facts: [], activities: ['旧内容'], policy }),
+    JSON.stringify({ phase: 'queued', policy: 'v1' }),
+    JSON.stringify({ phase: 'queued', policy }),
+  ].entries()) {
+    enqueueMemoryFlushWithConn(db, { ...pending, segmentId: 'job' + index, extractionJson,
+      segmentOrdinal: index, scopeStatus: 'resolved', memoryScope: 'global_only' }, 100);
+  }
+  db.run(`UPDATE ${MEMORY_FLUSH_LEDGER_TABLE} SET segment_text='请不要保存这次对话。' WHERE segment_id='job0'`);
+  let extracted = 0;
+  let applied = 0;
+  const memory = {
+    isPrivacyMode: () => false, getAutoExtractFrequency: () => 'balanced',
+    captureFlushPolicy: () => policy, hasFlushRevocation: () => true,
+    extractCompactionSegment: async () => { extracted++; return { facts: [], activities: [] }; },
+    applyFlushExtraction: async () => { applied++; return { report: {} }; },
+    cleanupFlushReceipts: () => 0,
+  };
+  const logger = { info() {}, debug() {}, warn() {}, error() {} };
+  const recovery = composeMemoryFlushRecovery({
+    logger, chatSession: { database: { getConnSafe: () => db } },
+    get: (key: string) => key === 'memory' ? memory : key === 'vfs' ? {} : undefined,
+  } as never, new MissingCapabilityLog(logger));
+  await recovery.flushPendingSegments(pending.sessionId);
+  expect({ extracted, applied }).toEqual({ extracted: 1, applied: 1 });
+  expect(db.all<{ status: string }>(`SELECT status FROM ${MEMORY_FLUSH_LEDGER_TABLE} ORDER BY segment_ordinal`)
+    .map(row => row.status)).toEqual(['skipped', 'skipped', 'completed']);
+});
+
+it('does not send a legacy fragment that began in the middle of a protected tool result', async () => {
+  const db = setupMemoryFlushLedger();
+  const pending = pendingMemoryFlush();
+  enqueueMemoryFlushWithConn(db, { ...pending, scopeStatus: 'resolved', memoryScope: 'global_only',
+    segmentText: 'the second half of an old tool output after splitting at the previous segment boundary' }, 100);
+  let calls = 0;
+  const memory = {
+    isPrivacyMode: () => false, getAutoExtractFrequency: () => 'balanced', cleanupFlushReceipts: () => 0,
+    extractCompactionSegment: async () => { calls++; return { facts: [], activities: [] }; },
+    applyFlushExtraction: async () => { calls++; return { report: {} }; },
+  };
+  const logger = { info() {}, debug() {}, warn() {}, error() {} };
+  const recovery = composeMemoryFlushRecovery({
+    logger,
+    chatSession: {
+      database: { getConnSafe: () => db },
+      getCompactionByIdWithConn: () => ({ rangeStartMessageId: 'm1', rangeEndMessageId: 'm3', tailStartMessageId: 'm3' }),
+      getSessionMessageIdsWithConn: () => ['m1', 'm2', 'm3'],
+      getHistoryBlocksWithReplayWithConn: () => [new Map([['m2', [{ type: 'mcp_tool', toolName: 'builtin-resource_read' }]]])],
+    },
+    get: (key: string) => key === 'memory' ? memory : key === 'vfs' ? {} : undefined,
+  } as never, new MissingCapabilityLog(logger));
+  await recovery.flushPendingSegments(pending.sessionId);
+  expect(calls).toBe(0);
+  expect(db.get(`SELECT status,segment_text FROM ${MEMORY_FLUSH_LEDGER_TABLE}`)).toEqual({ status: 'skipped', segment_text: '' });
+});

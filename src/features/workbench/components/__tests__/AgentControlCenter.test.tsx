@@ -21,6 +21,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: listenMock,
 }));
 
+import { useAgentMeshWorkbenchStore } from '@/features/agent-mesh';
 import { workbenchBus } from '../../core/workbenchBus';
 import {
   AGENT_CONTROL_DISCOVERY_SEEN_KEY,
@@ -205,6 +206,22 @@ describe('AgentControlDockEntry', () => {
     await waitFor(() => {
       expect(screen.getByTestId('wb-agent-kill-switch')).not.toHaveAttribute('aria-busy');
     });
+  });
+
+  it('shows the real kill switch and recovery controls if an external task cannot be stopped', async () => {
+    const original = useAgentMeshWorkbenchStore.getState().emergencyStopAllExternal;
+    useAgentMeshWorkbenchStore.setState({ emergencyStopAllExternal: async () => { throw new Error('offline'); } });
+    try {
+      render(<AgentControlDockEntry tabIndex={0} />);
+      fireEvent.click(screen.getByTestId('wb-dock-agent-control-button'));
+      fireEvent.click(await screen.findByTestId('wb-agent-emergency-stop'));
+      fireEvent.click(await screen.findByTestId('wb-agent-emergency-stop-confirm'));
+      expect(await screen.findByRole('alert')).toHaveTextContent('外部任务');
+      expect(screen.getByTestId('wb-agent-kill-switch-banner')).toBeVisible();
+      expect(screen.getByTestId('wb-agent-resume-agents')).toBeEnabled();
+    } finally {
+      useAgentMeshWorkbenchStore.setState({ emergencyStopAllExternal: original });
+    }
   });
 
   it('resume agents keeps automations paused, then resume_automations clears pause', async () => {

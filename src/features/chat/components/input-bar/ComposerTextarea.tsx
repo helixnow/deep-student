@@ -13,7 +13,7 @@
 
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { isAndroid } from '@/utils/platform';
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import type { SlashApplyTrigger, UseSkillSlashCommandsReturn } from './SkillSlashPopover';
 import { shouldHandleSkillSlashKey } from './SkillSlashPopover';
 import { shouldHandleModelMentionKey } from './useModelMentionAutocomplete';
@@ -26,6 +26,7 @@ export interface ComposerTextareaProps {
   ghostRef: React.RefObject<HTMLDivElement | null>;
   viewportRef: React.RefObject<HTMLDivElement | null>;
 
+  sessionId?: string;
   inputValue: string;
   /** 已解析的占位符（父级完成 i18n 回退） */
   placeholder: string;
@@ -73,6 +74,7 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
   textareaRef,
   ghostRef,
   viewportRef,
+  sessionId,
   inputValue,
   placeholder,
   isMobile,
@@ -96,6 +98,20 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
 }) => {
   // 🔧 IME 合成态追踪：防止 WKWebView 中文输入法重复追加文本
   const isComposingRef = useRef(false);
+  const [initialDraft] = React.useState(inputValue);
+  // Keep keyboard focus on session switches, but never carry the old composition across.
+  useLayoutEffect(() => {
+    isComposingRef.current = false;
+  }, [sessionId]);
+  // The browser can expose the IME candidate before firing input. Reapplying a
+  // controlled value on focus or layout changes would erase that pending text.
+  useLayoutEffect(() => {
+    const field = textareaRef.current;
+    if (field && !isComposingRef.current && field.value !== inputValue) {
+      field.value = inputValue;
+    }
+  }, [inputValue, sessionId, textareaRef]);
+
   // 🔧 跨端 IME 时序修复：Safari/WebKit、Linux IBus/Fcitx、Playwright/CDP 中
   // compositionend 可能先于确认候选词的 Enter keydown 触发，且该 keydown 的 isComposing 已为 false。
   // 记录 compositionend 时间戳，在短窗口内拦截紧随其后的确认 Enter（遇非 Enter 按键或新文本改动立即解除）。
@@ -221,7 +237,7 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
           data-testid="input-bar-v2-textarea"
           ref={textareaRef}
           aria-label={placeholder}
-          value={inputValue}
+          defaultValue={initialDraft}
           onCompositionStart={() => {
             isComposingRef.current = true;
             clearCompositionEndGrace();
@@ -259,7 +275,7 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
             ) {
               clearCompositionEndGrace();
             }
-            // Gboard updates the composing word on each key. Keep the controlled value in sync.
+            // Gboard updates the composing word on each key. Keep the draft in sync.
             if (!isComposingRef.current || !isMobile || isAndroid()) {
               onInputChange(e.target.value);
             }

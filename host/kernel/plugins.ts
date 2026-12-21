@@ -5,7 +5,8 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { CommandError, definePlugin, errorDisplay } from './api.ts';
 import type { PluginJsonValue as JsonValue } from './plugin-types.ts';
-import { IlinkBotPlugin } from '../plugins/ilink/api.ts';
+import { IlinkBotPlugin, IlinkClient } from '../plugins/ilink/api.ts';
+import { createHostFetch } from '../platform/http/api.ts';
 import { PluginManager, asAppError } from './plugin-manager.ts';
 import type { ChannelPlugin, PluginState } from './plugin-types.ts';
 
@@ -70,6 +71,7 @@ export default definePlugin<PluginHostConfig>({
     };
     manager.register(
       new IlinkBotPlugin({
+        client: new IlinkClient({ fetch: createHostFetch(() => ctx.get('http')) }),
         events: ctx.backendEvents,
         onState: setBotState,
         log,

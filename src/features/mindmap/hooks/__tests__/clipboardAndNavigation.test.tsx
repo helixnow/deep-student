@@ -9,10 +9,10 @@ import { cutNodesWithSystemClipboard } from '../mindMapClipboardActions';
 import { useMindMapClipboard } from '../useMindMapClipboard';
 import { useMindMapKeyboard } from '../useMindMapKeyboard';
 
-const system = vi.hoisted(() => ({ text: '' }));
+const system = vi.hoisted(() => ({ text: '', pending: null as Promise<string> | null }));
 vi.mock('@/utils/clipboardUtils', () => ({
   copyTextToClipboard: async (text: string) => { system.text = text; },
-  readTextFromClipboard: async () => system.text,
+  readTextFromClipboard: async () => system.pending ?? system.text,
 }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
 
@@ -69,6 +69,7 @@ function setup(mode: 'outline' | 'canvas') {
 afterEach(() => {
   cleanup();
   system.text = '';
+  system.pending = null;
 });
 
 describe('clipboard actions across input surfaces', () => {
@@ -151,5 +152,45 @@ describe('clipboard actions across input surfaces', () => {
     fireEvent.keyDown(input, { key: 'c', ctrlKey: true });
     expect(store.getState().clipboard?.nodes[0].text).toBe('光合反应');
     expect(store.getState().document.root.children[0].children).toHaveLength(1);
+  });
+
+  it('leaves the native selection intact after a draft became dirty while waiting for paste', async () => {
+    const { store, container } = setup('outline');
+    const input = container.querySelector<HTMLTextAreaElement>('textarea[data-mm-outline-input]')!;
+    input.setSelectionRange(1, 1);
+    fireEvent.keyDown(input, { key: 'c', ctrlKey: true });
+    let finish!: (text: string) => void;
+    system.pending = new Promise(resolve => { finish = resolve; });
+    fireEvent.keyDown(input, { key: 'v', ctrlKey: true });
+    fireEvent.change(input, { target: { value: '新输入' } });
+    input.setSelectionRange(0, 2);
+    expect(fireEvent.keyDown(input, { key: 'x', ctrlKey: true })).toBe(true);
+    await act(async () => finish('延迟回执'));
+    expect(input.value).toBe('新输入');
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, 2]);
+    expect(store.getState().clipboard?.nodes[0].text).toBe('光反应');
+  });
+
+  it('does not add old clipboard rows to a newly imported document reusing the same node id', async () => {
+    const { store, getByText } = setup('canvas');
+    let finish!: (text: string) => void;
+    system.pending = new Promise(resolve => { finish = resolve; });
+    fireEvent.keyDown(getByText('a'), { key: 'v', ctrlKey: true });
+    const imported = makeStore().getState().document;
+    act(() => store.getState().setDocument(imported));
+    await act(async () => finish('旧一\n旧二'));
+    expect(store.getState().document).toBe(imported);
+  });
+
+  it('preserves a newer cut when an older structured paste resolves', async () => {
+    const { store, getByText } = setup('canvas');
+    let finish!: (text: string) => void;
+    system.pending = new Promise(resolve => { finish = resolve; });
+    fireEvent.keyDown(getByText('a'), { key: 'v', ctrlKey: true });
+    act(() => store.getState().cutNodes(['b']));
+    const after = store.getState();
+    await act(async () => finish('旧一\n旧二'));
+    expect(store.getState().clipboard).toBe(after.clipboard);
+    expect(store.getState().document).toBe(after.document);
   });
 });

@@ -1,5 +1,5 @@
 import { Hlc } from './hlc.ts';
-import { parseFlexibleTimestampMillis } from '../../../platform/time/index.ts';
+import { parseFlexibleTimestampMillis, parseFlexibleTimestampPublic } from '../../../platform/time/index.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 export { parseFlexibleTimestampMillis } from '../../../platform/time/index.ts';
@@ -17,25 +17,28 @@ export function parseFlexibleTimestamp(value: string): Date | null {
 export interface LwwKey {
   readonly millis: bigint;
   readonly counter: number;
-  readonly deviceId: string;
+  readonly subMillisNanos: number;
+  readonly deviceId: string | null;
   readonly tiebreaker: string;
 }
 
 /** sync/mod.rs:4626-4655. */
-export function canonicalLwwKey(timestamp: string, deviceId: string, contentTiebreaker: string): LwwKey {
+export function canonicalLwwKey(timestamp: string, deviceId: string | null, contentTiebreaker: string): LwwKey {
   const hlc = Hlc.parse(timestamp);
   if (hlc) {
     return {
       millis: hlc.millis > I64_MAX ? I64_MAX : hlc.millis,
       counter: hlc.counter,
+      subMillisNanos: 0,
       deviceId,
       tiebreaker: contentTiebreaker,
     };
   }
-  const parsed = parseFlexibleTimestampMillis(timestamp);
+  const parsed = parseFlexibleTimestampPublic(timestamp);
   return {
-    millis: parsed === null ? I64_MIN : BigInt(parsed),
+    millis: parsed === null ? I64_MIN : BigInt(parsed.millis),
     counter: 0,
+    subMillisNanos: parsed === null ? 0 : parsed.nanos % 1_000_000,
     deviceId,
     tiebreaker: parsed === null ? `${timestamp}|${contentTiebreaker}` : contentTiebreaker,
   };
@@ -43,14 +46,23 @@ export function canonicalLwwKey(timestamp: string, deviceId: string, contentTieb
 
 /** sync/mod.rs:4657-4670. Returns -1, 0 or 1. */
 export function compareLwwTimestamps(
-  localTimestamp: string, localDeviceId: string, localContentTiebreaker: string,
-  cloudTimestamp: string, cloudDeviceId: string, cloudContentTiebreaker: string,
+  localTimestamp: string, localDeviceId: string | null, localContentTiebreaker: string,
+  cloudTimestamp: string, cloudDeviceId: string | null, cloudContentTiebreaker: string,
 ): number {
   const local = canonicalLwwKey(localTimestamp, localDeviceId, localContentTiebreaker);
   const cloud = canonicalLwwKey(cloudTimestamp, cloudDeviceId, cloudContentTiebreaker);
   if (local.millis !== cloud.millis) return local.millis < cloud.millis ? -1 : 1;
   if (local.counter !== cloud.counter) return local.counter < cloud.counter ? -1 : 1;
-  const device = compareUtf8(local.deviceId, cloud.deviceId);
+  // SQLite publishes second-only deletions at .999Z. Every version in that
+  // millisecond needs the same writer-first order, or two edits and a delete
+  // can form a cycle. Neutral clocks still compare at full precision.
+  const device = local.deviceId === cloud.deviceId ? 0
+    : local.deviceId === null ? 1 : cloud.deviceId === null ? -1
+    : compareUtf8(local.deviceId, cloud.deviceId);
+  if (device !== 0 && (local.millis + 1n) % 1000n === 0n) return device;
+  if (local.subMillisNanos !== cloud.subMillisNanos) {
+    return local.subMillisNanos < cloud.subMillisNanos ? -1 : 1;
+  }
   if (device !== 0) return device;
   return Math.sign(compareUtf8(local.tiebreaker, cloud.tiebreaker));
 }
@@ -73,15 +85,21 @@ function dataDeviceId(data: unknown): string | null {
   return typeof value === 'string' && rustTrim(value) !== '' ? value : null;
 }
 
-/** sync/mod.rs:4688-4709. Never uses evaluator-side constants. */
+/** Upserts keep their row writer after replay. Only a deletion has no row
+ * and uses the publisher stored in the delete ledger. Unknown live writers
+ * (null) sort last, retaining the legacy preference for content over an
+ * unattributable deletion. Unknown delete origins use the empty key. */
+export function lwwWriterId(data: unknown, sourceDeviceId: string | null | undefined): string | null {
+  if (data != null) return dataDeviceId(data);
+  return sourceDeviceId && rustTrim(sourceDeviceId) !== '' ? sourceDeviceId : '';
+}
+
 export function lwwDevicePair(
   localData: unknown,
   cloudData: unknown,
   cloudDeviceHint: string | null | undefined,
-): [string, string] {
-  const local = dataDeviceId(localData);
-  const cloud = cloudDeviceHint && rustTrim(cloudDeviceHint) !== '' ? cloudDeviceHint : dataDeviceId(cloudData);
-  return local !== null && cloud !== null ? [local, cloud] : ['', ''];
+): [string | null, string | null] {
+  return [lwwWriterId(localData, null), lwwWriterId(cloudData, cloudDeviceHint)];
 }
 
 /** sync/mod.rs:4711-4716. */

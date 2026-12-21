@@ -46,6 +46,7 @@ export interface AudioPlayerProps {
   handleRef?: React.Ref<MediaPlayerHandle>;
   /** 播放状态变化（~10Hz，用于字幕跟随高亮与断点续播） */
   onStatusChange?: (status: MediaPlayerStatus) => void;
+  onManualSeek?: () => void;
   /** 紧凑布局（与字幕面板同屏时缩小封面与留白） */
   compact?: boolean;
   /** 进度条上的时间标记（检查点 / 章节）与需回看区间 */
@@ -63,6 +64,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   onError,
   handleRef,
   onStatusChange,
+  onManualSeek,
   compact = false,
   scrubberMarkers,
   scrubberHighlights,
@@ -84,6 +86,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
     play,
     pause,
     seekTo,
+    seekManually,
     seekBy,
     setVolume,
     toggleMute,
@@ -94,6 +97,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
     isActive,
     allowBackgroundPlayback,
     title: fileName,
+    onManualSeek,
     onError,
   });
 
@@ -109,8 +113,8 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   );
 
   useEffect(() => {
-    onStatusChange?.({ currentTime, duration, isPlaying, isReady });
-  }, [onStatusChange, currentTime, duration, isPlaying, isReady]);
+    onStatusChange?.({ currentTime, duration, isPlaying, isReady, isBuffering });
+  }, [onStatusChange, currentTime, duration, isPlaying, isReady, isBuffering]);
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -208,7 +212,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
               bufferedEnd={bufferedEnd}
               disabled={!isReady}
               ariaLabel={t('learningHub:mediaPreview.progress')}
-              onSeek={seekTo}
+              onSeek={seekManually}
               markers={scrubberMarkers}
               highlightRanges={scrubberHighlights}
             />

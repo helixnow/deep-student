@@ -33,6 +33,12 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// A cold search and a cold append can both observe a missing table. Native
+// createTable may overwrite the first caller's table under the second caller.
+// Serialize only the open/create/upgrade phase, per physical table. Keep model
+// calls, ANN queries and unrelated tables concurrent. Reopen after any failure.
+const opening = new Map<string, Promise<void>>();
+
 export class LanceTables {
   private readonly db: SqlExecutor;
   private readonly basePath: string;
@@ -191,9 +197,23 @@ export class LanceTables {
     }
   }
 
+  private async openSafely(name: string, fn: () => Promise<LanceTable>): Promise<LanceTable> {
+    const key = JSON.stringify([this.basePath, name]);
+    const prior = opening.get(key);
+    const run = (prior ?? Promise.resolve()).then(fn);
+    const settled = run.then(() => {}, () => {});
+    opening.set(key, settled);
+    try { return await run; }
+    finally { if (opening.get(key) === settled) opening.delete(key); }
+  }
+
   async ensureTable(modality: string, dim: number): Promise<LanceTable> {
+    const name = this.activeTableName(modality, dim);
+    return this.openSafely(name, () => this.ensureNamedTable(modality, dim, name));
+  }
+
+  private async ensureNamedTable(modality: string, dim: number, tableName: string): Promise<LanceTable> {
     const connection = await this.connect();
-    const tableName = this.activeTableName(modality, dim);
     const alreadyEnsured = this.ensuredTables.has(tableName);
     let table: LanceTable | null;
     try {
@@ -271,6 +291,10 @@ export class LanceTables {
   }
 
   async openProfileTable(profile: VfsIndexProfile): Promise<LanceTable> {
+    return this.openSafely(profile.lance_table_name, () => this.openNamedProfileTable(profile));
+  }
+
+  private async openNamedProfileTable(profile: VfsIndexProfile): Promise<LanceTable> {
     const connection = await this.connect();
     let table = await connection.openTable(profile.lance_table_name);
     if (table === null) {

@@ -6,7 +6,7 @@ import {
 } from '@phosphor-icons/react';
 import { AppMenu, AppMenuContent, AppMenuItem, AppMenuSeparator, AppMenuTrigger } from '@/components/ui/app-menu/AppMenu';
 import { DsButton } from '@/components/ui/DsButton';
-import { WorkshopConfirmationCard, workshopRetryable, WorkshopErrorNotice, type WorkshopConfirmationCardProps } from '../WorkshopConfirmationCard';
+import { namedActionClass, WorkshopConfirmationCard, workshopRetryable, WorkshopErrorNotice, type WorkshopConfirmationCardProps } from '../WorkshopConfirmationCard';
 import { primaryPlace, type WorkshopItem, type WorkshopPlace } from '../types';
 import { describeWorkshopError, isEnvironmentErrorKey } from '../errors';
 
@@ -140,10 +140,11 @@ export function WorkshopProposalCard({ onRepair, exportPath, onReveal, ...props 
     {item.phase === 'disabled' && item.error && <WorkshopErrorNotice raw={item.error} name={item.name} busy={busy} emphasis={false} onRepair={onRepair} onRedo={() => onAction('redo')} />}
     {item.phase === 'undone' && <p role="status" data-testid="workshop-undone" className="text-sm text-muted-foreground">{t('workshop.undone')}</p>}
     {(live || item.phase === 'undone' || (item.phase === 'failed' && item.installed?.phase === 'installed')) && (
-      <div className="flex flex-wrap items-center gap-2 pt-0.5" data-testid="workshop-installed-actions">
+      <div key={JSON.stringify([item.proposalId, item.phase, item.name, item.version, item.installed?.previousVersion])}
+        className="flex flex-wrap items-center gap-2 pt-0.5" data-testid="workshop-installed-actions">
         {(item.phase === 'installed' || (item.phase === 'failed' && item.installed?.phase === 'installed')) && (place !== undefined || item.places === undefined) && (
-          <DsButton size="sm" variant="primary" disabled={busy || opening} aria-busy={busy || opening || undefined} className="gap-1.5" data-testid="workshop-primary" data-place={place?.kind ?? 'app'} onClick={tryIt}>
-            <PrimaryIcon place={place} />{opening ? t('workshop.opening') : workshopPrimaryLabel(t, item, place)}
+          <DsButton size="sm" variant="primary" disabled={busy || opening} aria-busy={busy || opening || undefined} className={`gap-1.5 ${namedActionClass}`} data-testid="workshop-primary" data-place={place?.kind ?? 'app'} onClick={tryIt}>
+            <PrimaryIcon place={place} /><span className="min-w-0">{opening ? t('workshop.opening') : workshopPrimaryLabel(t, item, place)}</span>
           </DsButton>
         )}
         {item.phase === 'disabled' && (

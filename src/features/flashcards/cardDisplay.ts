@@ -1,3 +1,6 @@
+import { clozeIndexForCard, replaceClozeDeletions } from '../../../contracts/anki-cloze';
+import { hasValidCloze } from './cloze';
+
 /**
  * 卡片在列表里的显示标题 / 摘要（卡片库、今日「接下来」共用）。
  *
@@ -7,7 +10,6 @@
  */
 const FRONT_FIELD_KEYS = ['question', 'term', 'word', 'name', 'symbol', 'title', 'text', 'front'];
 const BACK_FIELD_KEYS = ['answer', 'definition', 'explanation', 'expl', 'detail', 'backdetail', 'meaning', 'extra', 'back'];
-const CLOZE_PATTERN = /\{\{c([1-9]\d*)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/g;
 
 export interface DisplayableCard {
   template_id?: string | null;
@@ -19,30 +21,8 @@ export interface DisplayableCard {
   extraFields?: Record<string, string> | null;
 }
 
-function resolveCardClozeOrdinal(card: DisplayableCard): number | null {
-  const raw =
-    card.extraFields?.AnkiCardOrd
-    ?? card.extra_fields?.AnkiCardOrd
-    ?? card.fields?.AnkiCardOrd;
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return null;
-  const ord = Number.parseInt(trimmed, 10);
-  return Number.isSafeInteger(ord) && ord >= 0 ? ord + 1 : null;
-}
-
-/** 列表里遮住填空答案，避免标题直接剧透；若指定 activeOrdinal，则只遮当前编号 */
 export function collapseCloze(value: string, activeOrdinal?: number | null): string {
-  const hasTarget = typeof activeOrdinal === 'number' && Number.isInteger(activeOrdinal) && activeOrdinal >= 1;
-  return value.replace(CLOZE_PATTERN, (_match, indexStr: string, answer: string) => {
-    if (hasTarget && Number(indexStr) !== activeOrdinal) return answer;
-    return '[…]';
-  });
-}
-
-function hasClozeSyntax(value: string): boolean {
-  CLOZE_PATTERN.lastIndex = 0;
-  return CLOZE_PATTERN.test(value);
+  return replaceClozeDeletions(value, activeOrdinal, ({ answer }, targeted) => targeted ? '[…]' : answer);
 }
 
 function pickField(card: DisplayableCard, keys: string[]): string {
@@ -89,7 +69,7 @@ export function getVisibleCardTags(tags: readonly string[] | null | undefined): 
 
 export function cardDisplayFront(card: DisplayableCard): string {
   const raw = rawDisplayFront(card);
-  return collapseCloze(raw, resolveCardClozeOrdinal(card));
+  return collapseCloze(raw, clozeIndexForCard({ ...card.fields, ...card.extra_fields, ...card.extraFields }));
 }
 
 /** 列表摘要复用题面已有的标题。只有脚注模板把 Source 作为页眉，其他模板可能是出处链接。 */
@@ -101,7 +81,7 @@ export function cardDisplayHeading(card: DisplayableCard, front: string, back: s
 
 export function cardDisplayBack(card: DisplayableCard): string {
   const rawFront = rawDisplayFront(card).trim();
-  const frontIsCloze = hasClozeSyntax(rawFront);
+  const frontIsCloze = hasValidCloze(rawFront);
   const rawSemantic = pickField(card, BACK_FIELD_KEYS).trim();
   if (rawSemantic) {
     if (!(frontIsCloze && rawSemantic === rawFront)) {

@@ -62,14 +62,15 @@ import {
 } from '@/components/layout/desktopTitlebarTokens';
 import { useTodoStore } from '../stores/useTodoStore';
 import { PomodoroPanel } from '@/features/pomodoro';
+import { shiftLocalDateKey } from '@/shared/utils/localDate';
+import { useLocalDateKey } from '@/hooks/useLocalDateKey';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import '../styles/todo-motion.css';
 import type { EisenhowerQuadrant, TodoDueBucket, TodoItem, TodoPriority, TodoSortBy } from '../types';
 import {
   PRIORITY_CONFIG,
-  addDays,
   classifyEisenhower,
   detailBackTarget,
-  formatLocalDate,
   groupItemsByDueBucket,
   localToday,
   sortTodoItems,
@@ -79,7 +80,7 @@ import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useKeyboardInset } from '@/hooks/useKeyboardHeight';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { isEffectivelyVisible } from '../utils/domVisibility';
-import { PriorityIcon, TodoItemRow, SortableTodoItemRow } from './main/TodoItemRow';
+import { PriorityIcon, TodoDayContext, TodoItemRow, SortableTodoItemRow } from './main/TodoItemRow';
 import { TodoRowsList, type TodoRowSpec } from './main/TodoRowsList';
 import { TodoItemDetail } from './main/TodoItemDetail';
 import { MatrixBoard } from './main/MatrixBoard';
@@ -346,6 +347,8 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
   const setActiveList = useTodoStore((s) => s.setActiveList);
   const lists = useTodoStore((s) => s.lists);
   const isLoadingItems = useTodoStore((s) => s.isLoadingItems);
+  const itemsLoadFailed = useTodoStore((s) => s.itemsLoadFailed);
+  const itemsReady = !isLoadingItems && !itemsLoadFailed;
   const filter = useTodoStore((s) => s.filter);
   const selectedItemId = useTodoStore((s) => s.selectedItemId);
   const toggleItem = useTodoStore((s) => s.toggleItem);
@@ -361,6 +364,19 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
   const counts = useTodoStore((s) => s.counts);
   const overdueCount = useTodoStore((s) => s.overdueCount);
   const todayCompletedCount = useTodoStore((s) => s.todayCompletedCount);
+
+  // Keep the open panel and quick-add draft in place across local midnight and wake-up.
+  const todayKey = useLocalDateKey();
+  const previousDay = useRef(todayKey);
+  useEffect(() => {
+    if (previousDay.current === todayKey) return;
+    previousDay.current = todayKey;
+    const state = useTodoStore.getState();
+    void state.refreshCounts();
+    if (!state.filter.search.trim() && ['today', 'overdue', 'upcoming'].includes(state.filter.view)) {
+      void state.reloadCurrentView({ background: true });
+    }
+  }, [todayKey]);
 
   const activeList = lists.find((l) => l.id === activeListId);
   const selectedItem = items.find((i) => i.id === selectedItemId);
@@ -417,6 +433,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
   const [focusedItemId, setFocusedItemId] = useState<string | null>(null);
 
   // 窄屏：搜索折叠为图标（或由全局顶栏触发），开启后在顶部展开内联输入行
+  const mobileSearchTriggerRef = useRef<HTMLButtonElement>(null);
   const [internalMobileSearchOpen, setInternalMobileSearchOpen] = useState(false);
   const mobileSearchOpen = mobileSearchOpenProp ?? internalMobileSearchOpen;
   const setMobileSearchOpen = useCallback(
@@ -528,18 +545,17 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
   // ===== 'upcoming'/'today' 视图：按时间段分组（仅活跃顶层任务参与分桶） =====
   const upcomingGroups = useMemo(() => {
     if (filter.view !== 'upcoming' && filter.view !== 'today') return null;
-    const groups = groupItemsByDueBucket(activeTopLevelItems);
+    const groups = groupItemsByDueBucket(activeTopLevelItems, todayKey);
     // today 视图只有逾期/今天两组；只有「今天」一组时无需组头，退回普通列表
     if (filter.view === 'today' && groups.length === 1 && groups[0].bucket === 'today') {
       return null;
     }
     return groups;
-  }, [filter.view, activeTopLevelItems]);
+  }, [filter.view, activeTopLevelItems, todayKey]);
 
   // ===== 'matrix' 视图：四象限归类 =====
   const matrixQuadrants = useMemo(() => {
     if (filter.view !== 'matrix') return null;
-    const today = localToday();
     const map: Record<EisenhowerQuadrant, TodoItem[]> = {
       urgentImportant: [],
       importantNotUrgent: [],
@@ -547,10 +563,10 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
       neither: [],
     };
     for (const item of topLevelItems) {
-      map[classifyEisenhower(item, today)].push(item);
+      map[classifyEisenhower(item, todayKey)].push(item);
     }
     return map;
-  }, [filter.view, topLevelItems]);
+  }, [filter.view, topLevelItems, todayKey]);
 
   // 计算子任务进度（含被 showCompleted 过滤掉的已完成子任务，进度才真实）。
   // 一次 O(n) 预聚合成 Map，替代此前每个父行 O(n) 过滤（大列表 O(n²) 热点）
@@ -614,9 +630,9 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
   }, [matrixQuadrants, upcomingGroupRows, listRows, collapsedBuckets, completedCollapsed, completedSectionRows]);
 
   const visibleRowIdsRef = useRef<string[]>(visibleRowIds);
-  visibleRowIdsRef.current = visibleRowIds;
+  visibleRowIdsRef.current = itemsReady ? visibleRowIds : [];
   const focusedItemIdRef = useRef<string | null>(focusedItemId);
-  focusedItemIdRef.current = focusedItemId;
+  focusedItemIdRef.current = itemsReady ? focusedItemId : null;
 
   // 焦点行不在当前可见集合时清除（切换视图/过滤/删除后）
   useEffect(() => {
@@ -662,8 +678,8 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
   // 焦点行滚动到可见区域（虚拟化分支由 TodoRowsList 内部 scrollToIndex 兜底）
   useEffect(() => {
     if (!focusedItemId) return;
-    document
-      .querySelector(`[data-agent-entity="todo:${focusedItemId}"]`)
+    panelRootRef.current
+      ?.querySelector(`[data-agent-entity="todo:${focusedItemId}"]`)
       ?.scrollIntoView({ block: 'nearest' });
   }, [focusedItemId]);
 
@@ -674,6 +690,8 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
   //   聚焦窗口内（窗壳 data-focused 仅聚焦时存在，见 WindowShell）。
   const handleDocumentKeyDown = useCallback((event: Event) => {
     const e = event as KeyboardEvent;
+    if (e.defaultPrevented || isComposingKeyEvent(e)) return;
+    if (e.repeat && [' ', 'x', 'Enter', 'Backspace', 'Delete'].includes(e.key)) return;
     if (listColumnRef.current?.hasAttribute('inert') && e.key !== 'Escape') return;
     const moveFocus = (delta: number) => {
       const ids = visibleRowIdsRef.current;
@@ -690,10 +708,10 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     };
 
     if (e.metaKey || e.ctrlKey || e.altKey) return;
-    const target = e.target as HTMLElement | null;
+    const target = e.target instanceof HTMLElement ? e.target : null;
     const wbHost = panelRootRef.current?.closest<HTMLElement>('[data-wb-sys-app="todo"]');
+    const windowShell = wbHost?.closest<HTMLElement>('[data-wb-window]');
     if (wbHost) {
-      const windowShell = wbHost.closest<HTMLElement>('[data-wb-window]');
       if (windowShell && !windowShell.hasAttribute('data-focused')) return;
       const scope = windowShell ?? wbHost;
       if (!target || !scope.contains(target)) return;
@@ -725,10 +743,15 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     ].includes(e.key);
     if (inControl && isListNavKey) return;
     if (e.key === '/') {
-      e.preventDefault();
-      document.querySelector<HTMLInputElement>('[data-todo-search]')?.focus();
+      const searchHost = windowShell ?? wbHost ?? (useClassicDesktopHeader ? document : panelRootRef.current);
+      const search = searchHost?.querySelector<HTMLInputElement>('[data-todo-search]');
+      if (search || isSmallScreen) {
+        e.preventDefault();
+        if (search) search.focus();
+        else setMobileSearchOpen(true);
+      }
     } else if (e.key === 'n' || e.key === 'N') {
-      const quickAdd = document.querySelector<HTMLInputElement>('[data-todo-quick-add]');
+      const quickAdd = panelRootRef.current?.querySelector<HTMLInputElement>('[data-todo-quick-add]');
       if (quickAdd) {
         e.preventDefault();
         quickAdd.focus();
@@ -776,7 +799,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
         setFocusedItemId(null);
       }
     }
-  }, [clearChecked, closeDetail, detailCloseGuardRef]);
+  }, [clearChecked, closeDetail, detailCloseGuardRef, isSmallScreen, setMobileSearchOpen, useClassicDesktopHeader]);
 
   useEventRegistry(
     [{ target: 'document', type: 'keydown', listener: handleDocumentKeyDown }],
@@ -1016,9 +1039,9 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     switch (filter.view) {
       case 'today':
       case 'overdue':
-        return localToday();
+        return todayKey;
       case 'upcoming':
-        return formatLocalDate(addDays(new Date(), 1));
+        return shiftLocalDateKey(todayKey, 1);
       default:
         return undefined;
     }
@@ -1049,7 +1072,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     (filter.showCompleted && filter.view !== 'completed') ||
     checkMode;
 
-  const statsMeta = (
+  const statsMeta = itemsReady ? (
     <span className="inline-flex min-w-0 items-center gap-2">
       <span className="min-w-0 truncate font-mono text-xs tabular-nums text-muted-foreground/60">
         {pendingCount}&nbsp;{t('todo:stats.pending')}
@@ -1086,6 +1109,44 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
         </span>
       )}
     </span>
+  ) : null;
+
+  const closeMobileSearch = () => {
+    if (filter.search) setSearch('');
+    setMobileSearchOpen(false);
+    mobileSearchTriggerRef.current?.focus({ preventScroll: true });
+  };
+  // 窄窗标题栏只能放触发按钮。搜索行留在内容区，供标题栏、移动顶栏和内联工具栏共用。
+  const mobileSearchRow = isSmallScreen && mobileSearchOpen && (
+    <div className={cn('ui-rise-in flex w-full min-w-0 shrink-0 items-center gap-2',
+      toolbarPortalTarget || hideMobileToolbar
+        ? 'border-b border-[color:var(--shell-workspace-border)] px-4 py-2'
+        : 'pb-1',
+    )}>
+      <div className="relative min-w-0 flex-1">
+        <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground/60" size={15} />
+        <Input
+          type="search"
+          autoFocus
+          value={filter.search}
+          onChange={(e) => setSearch(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== 'Escape' || isComposingKeyEvent(e)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            closeMobileSearch();
+          }}
+          aria-label={t('todo:actions.search')}
+          placeholder={t('todo:actions.search')}
+          data-todo-search
+          className="h-10 w-full pl-9 pr-3 text-base [@media(pointer:coarse)]:h-11"
+        />
+      </div>
+      <DsButton variant="ghost" size="icon" iconOnly onClick={closeMobileSearch}
+        aria-label={t('common:actions.close', '关闭')} className="flex-shrink-0">
+        <X size={16} />
+      </DsButton>
+    </div>
   );
 
   const actionControls = (
@@ -1096,7 +1157,8 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
           variant="ghost"
           size="icon"
           iconOnly
-          onClick={() => setMobileSearchOpen((v) => !v)}
+          ref={mobileSearchTriggerRef}
+          onClick={() => mobileSearchOpen ? closeMobileSearch() : setMobileSearchOpen(true)}
           aria-expanded={mobileSearchOpen}
           aria-label={t('todo:actions.search')}
           title={t('todo:actions.search')}
@@ -1120,6 +1182,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
             type="search"
             value={filter.search}
             onChange={(e) => setSearch(e.target.value)}
+            aria-label={t('todo:actions.search')}
             placeholder={t('todo:actions.search')}
             data-todo-search
             className={inTitlebar
@@ -1213,7 +1276,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
               checked={filter.priorityFilter === p}
               icon={<PriorityIcon priority={p} className="h-3.5 w-3.5" />}
               suffix={
-                countByPriority[p] > 0 ? (
+                itemsReady && countByPriority[p] > 0 ? (
                   <span className="text-xs tabular-nums text-muted-foreground/60">
                     {countByPriority[p]}
                   </span>
@@ -1259,6 +1322,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     [
       t,
       viewTitle,
+      itemsReady,
       pendingCount,
       completedCount,
       todayPomodoroLoad,
@@ -1300,92 +1364,26 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
       <div ref={listColumnRef} className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* 顶部工具栏：经典壳桌面端走 useDesktopHeader；Workbench 窗口 portal 进窗口标题栏；移动端由 UnifiedMobileHeader 承载 */}
         {useClassicDesktopHeader ? null : toolbarPortalTarget ? (
-          createPortal(
-            <div className="pointer-events-none flex h-full min-w-0 items-center gap-3 px-2">
-              {toolbarClusters}
-            </div>,
-            toolbarPortalTarget,
-          )
+          <>
+            {createPortal(
+              <div className="pointer-events-none flex h-full min-w-0 items-center gap-3 px-2">
+                {toolbarClusters}
+              </div>,
+              toolbarPortalTarget,
+            )}
+            {mobileSearchRow}
+          </>
         ) : isSmallScreen && hideMobileToolbar ? (
-          mobileSearchOpen ? (
-            <div className="ui-rise-in flex flex-shrink-0 items-center gap-2 border-b border-[color:var(--shell-workspace-border)] px-4 py-2">
-              <div className="relative min-w-0 flex-1">
-                <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground/60" size={15} />
-                <Input
-                  type="search"
-                  autoFocus
-                  value={filter.search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      setSearch('');
-                      setMobileSearchOpen(false);
-                    }
-                  }}
-                  placeholder={t('todo:actions.search')}
-                  data-todo-search
-                  className="h-10 w-full pl-9 pr-3 text-base [@media(pointer:coarse)]:h-11"
-                />
-              </div>
-              <DsButton
-                variant="ghost"
-                size="icon"
-                iconOnly
-                onClick={() => {
-                  setSearch('');
-                  setMobileSearchOpen(false);
-                }}
-                aria-label={t('common:actions.close', '关闭')}
-                className="flex-shrink-0"
-              >
-                <X size={16} />
-              </DsButton>
-            </div>
-          ) : null
+          mobileSearchRow
         ) : (
           <div className="study-shell-toolbar flex flex-shrink-0 flex-wrap items-center gap-3 px-4 py-3 sm:px-6">
             {toolbarClusters}
-            {/* 窄屏内联搜索行（flex-wrap 下换行占满整行；关闭时清空搜索词） */}
-          {isSmallScreen && mobileSearchOpen && (
-            <div className="ui-rise-in flex w-full items-center gap-2 pb-1">
-              <div className="relative min-w-0 flex-1">
-                <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground/60" size={15} />
-                <Input
-                  type="search"
-                  autoFocus
-                  value={filter.search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      setSearch('');
-                      setMobileSearchOpen(false);
-                    }
-                  }}
-                  placeholder={t('todo:actions.search')}
-                  data-todo-search
-                  className="h-10 w-full pl-9 pr-3 text-base [@media(pointer:coarse)]:h-11"
-                />
-              </div>
-              <DsButton
-                variant="ghost"
-                size="icon"
-                iconOnly
-                onClick={() => {
-                  setSearch('');
-                  setMobileSearchOpen(false);
-                }}
-                aria-label={t('common:actions.close', '关闭')}
-                className="flex-shrink-0"
-              >
-                <X size={16} />
-              </DsButton>
-            </div>
-          )}
+            {mobileSearchRow}
           </div>
         )}
 
         {/* 批量多选操作条（内联，非弹窗）：Cmd/Ctrl/Shift 点选行或多选模式勾选后出现 */}
-        {checkedIds.size > 0 && (
+        {checkedIds.size > 0 && itemsReady && (
           <BulkActionBar
             checkedIds={checkedIds}
             onClear={checkMode ? exitCheckMode : clearChecked}
@@ -1393,8 +1391,9 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
         )}
 
         {/* 内容区 */}
+        <TodoDayContext.Provider value={todayKey}>
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {matrixQuadrants && !isLoadingItems ? (
+          {matrixQuadrants && itemsReady ? (
             <>
               {showQuickAdd && <TodoQuickAdd defaultDueDate={quickAddDefaultDueDate} />}
               <MatrixBoard
@@ -1425,7 +1424,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
             )}
 
             {/* 今日学习汇总：仅在「今日」视图以紧凑双行（窄屏）/单行（宽容器）展示到期复习与冲刺入口，收件箱/自定义清单保持纯粹待办流 */}
-            {filter.view === 'today' && !filter.search.trim() && (
+            {filter.view === 'today' && !filter.search.trim() && itemsReady && (
               <TodayTodoSummaryBar
                 inTodayTodoView
                 todoDueCount={pendingCount}
@@ -1437,8 +1436,15 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
             )}
 
             {isLoadingItems ? (
-              <div className="flex items-center justify-center py-20">
-                <CircleNotch size={24} className="animate-spin text-muted-foreground/60" />
+              <div role="status" aria-label={t('common:loading')} className="flex items-center justify-center py-20">
+                <CircleNotch aria-hidden="true" size={24} className="animate-spin text-muted-foreground/60" />
+              </div>
+            ) : itemsLoadFailed ? (
+              <div role="alert" className="flex flex-wrap items-center justify-center gap-3 px-4 py-8 text-sm">
+                <span className="min-w-0 break-words">{t('todo:itemsLoadFailed')}</span>
+                <DsButton variant="outline" size="sm" onClick={() => void useTodoStore.getState().reloadCurrentView()}>
+                  {t('common:retry')}
+                </DsButton>
               </div>
             ) : topLevelItems.length === 0 ? (
               <div
@@ -1741,6 +1747,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
           </ScrollArea>
           )}
         </div>
+        </TodoDayContext.Provider>
 
         <PomodoroPanel
           onOpenSettingsSubView={

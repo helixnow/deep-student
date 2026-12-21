@@ -21,6 +21,8 @@ import {
   remapWorkbenchBlockType,
 } from '@/features/chat/utils/workbenchBlockRemap';
 import { revokeAttachmentBlobUrls } from './attachmentBlobUtils';
+import { restoreSharedContext } from './sharedContext';
+import { isUnfinishedVariant } from './variantActions';
 import { resetTransientRuntimes } from './transientRuntimeRegistry';
 import { parsePendingContextRefsJson } from './pendingContextRefsParser';
 import { normalizeRestoredComposerState, resolveDraftFile, restoreDraftFiles } from './composerStateMigration';
@@ -236,6 +238,21 @@ function getLatestSentUserMessageText(
   return null;
 }
 
+function isParallelReply(message: Message): boolean {
+  const variants = message.variants;
+  return !!variants && variants.length > 1 && !variants.every(v => v.meta?.versioned);
+}
+
+/** A remote partial block is awaiting a new snapshot. Don't leave it in the
+ * local running set swept up when an unrelated stream finishes. */
+function restoredParallelBlock(block: Block, message?: Message): Block | undefined {
+  if (!message || !isParallelReply(message) || block.error
+    || (block.status !== 'running' && block.status !== 'pending')) return;
+  if (message.variants?.some(v => isUnfinishedVariant(v) && v.blockIds.includes(block.id))) {
+    return block.status === 'running' ? { ...block, status: 'pending' } : block;
+  }
+}
+
 function settleStaleRestoredBlock(
   block: Block,
   now: number,
@@ -245,6 +262,8 @@ function settleStaleRestoredBlock(
   if (!block.isPreparing && block.status !== 'running' && block.status !== 'pending') {
     return block;
   }
+  const unresolved = restoredParallelBlock(block, msg);
+  if (unresolved) return unresolved;
   const settledEndedAt = block.endedAt ?? block.startedAt ?? now;
   if (block.isPreparing) {
     return {
@@ -352,11 +371,12 @@ function applyStoppedBlockFlagsToMaps(
 }
 
 /** 后端消息 → 前端 Message（restoreFromBackend / prependHistoryFromBackend 共用） */
-function convertBackendMessage(msg: LoadSessionResponseType['messages'][number]): Message {
+function convertBackendMessage(msg: LoadSessionResponseType['messages'][number], blocks: ReadonlyMap<string, Block>): Message {
+  const owned = (id: string) => blocks.get(id)?.messageId === msg.id;
   return {
     id: msg.id,
     role: msg.role,
-    blockIds: msg.blockIds, // 直接使用后端返回的 blockIds
+    blockIds: msg.blockIds.filter(owned),
     timestamp: msg.timestamp,
     persistentStableId: msg.persistentStableId,
     // 🔧 P0 分支模型补齐：后端已返回 parentId/supersedes，此前恢复时被丢弃，
@@ -386,9 +406,24 @@ function convertBackendMessage(msg: LoadSessionResponseType['messages'][number])
       : undefined,
     // 🔧 变体字段恢复
     activeVariantId: msg.activeVariantId,
-    variants: msg.variants,
-    sharedContext: msg.sharedContext,
+    variants: msg.variants?.map(variant => ({ ...variant, blockIds: variant.blockIds.filter(owned) })),
+    sharedContext: restoreSharedContext(msg, blocks),
   };
+}
+
+/** Use the same conversion as session restore for a single missed terminal
+ * reply, without restoring the composer, settings, or the rest of history. */
+export function restoreArchivedReply(
+  row: LoadSessionResponseType['messages'][number],
+  rows: LoadSessionResponseType['blocks'],
+) {
+  const blocks = new Map<string, Block>();
+  for (const block of rows) {
+    if (block.messageId === row.id) blocks.set(block.id, convertBackendBlock(block, row));
+  }
+  const message = convertBackendMessage(row, blocks);
+  applyStoppedBlockFlagsToMaps(new Map([[message.id, message]]), blocks);
+  return { message, blocks };
 }
 
 /**
@@ -461,9 +496,10 @@ function hasSameIdOrder(left: readonly string[], right: readonly string[]): bool
 function mergeExistingMessageReferences(
   currentMessage: Message,
   backendMessage: LoadSessionResponseType['messages'][number],
-  availableBlockIds: ReadonlySet<string>,
+  blocks: ReadonlyMap<string, Block>,
 ): Message {
-  const backendBlockIds = backendMessage.blockIds.filter((id) => availableBlockIds.has(id));
+  const owned = (id: string) => blocks.get(id)?.messageId === currentMessage.id;
+  const backendBlockIds = backendMessage.blockIds.filter(owned);
   const blockIds = mergeAnchoredReferenceOrder(currentMessage.blockIds, backendBlockIds);
 
   const currentVariants = currentMessage.variants ?? [];
@@ -478,7 +514,7 @@ function mergeExistingMessageReferences(
   const mergedVariantById = new Map(currentVariantById);
   for (const backendVariant of backendVariants) {
     const currentVariant = currentVariantById.get(backendVariant.id);
-    const filteredBackendBlockIds = backendVariant.blockIds.filter((id) => availableBlockIds.has(id));
+    const filteredBackendBlockIds = backendVariant.blockIds.filter(owned);
     if (currentVariant) {
       mergedVariantById.set(backendVariant.id, {
         ...backendVariant,
@@ -538,19 +574,13 @@ function mergeExistingMessageReferences(
 function shouldRestoreMissingMessage(
   message: LoadSessionResponseType['messages'][number],
   baseline?: SessionRestoreBaseline,
+  beforeLoadedWindow = false,
 ): boolean {
   if (!baseline) return true;
   if (baseline.messageIds.has(message.id)) return false;
-  if (
-    baseline.oldestMessageTimestamp !== undefined
-    && message.timestamp >= baseline.oldestMessageTimestamp
-  ) {
-    // Full-history completion is expected to add messages before the loaded
-    // tail. A same/newer missing row was removed locally or created by a stale
-    // backend snapshot and must not be resurrected.
-    return false;
-  }
-  return true;
+  const oldest = baseline.oldestMessageTimestamp;
+  return oldest === undefined || message.timestamp < oldest
+    || (beforeLoadedWindow && message.timestamp === oldest);
 }
 
 function hasIdentitySetChanged(
@@ -626,6 +656,7 @@ export function mergeHistoryMessageOrder(
   currentOrder: string[],
   currentMessages: ReadonlyMap<string, Message>,
   backendMessages: LoadSessionResponseType['messages'],
+  earlierBoundary?: number,
 ): string[] {
   const messageById = new Map<string, Pick<Message, 'timestamp'>>();
   for (const [id, message] of currentMessages) {
@@ -699,7 +730,9 @@ export function mergeHistoryMessageOrder(
         const middle = Math.floor((low + high) / 2);
         const candidateTimestamp =
           messageById.get(currentOrder[middle])?.timestamp ?? Number.POSITIVE_INFINITY;
-        if (candidateTimestamp <= timestamp) {
+        // A preceding page can end in the same millisecond the current page starts.
+        // Its rows precede the tail even if their IDs would sort after it.
+        if (candidateTimestamp < timestamp || (candidateTimestamp === timestamp && timestamp !== earlierBoundary)) {
           low = middle + 1;
         } else {
           high = middle;
@@ -752,8 +785,16 @@ export function createRestoreActions(
             return;
           }
 
-          const missingMessages = response.messages.filter(
-            (msg) => !current.messageMap.has(msg.id) && shouldRestoreMissingMessage(msg, baseline),
+          // SQLite uses rowid to order equal timestamps. The page request ends
+          // at the window start. A full fallback contains the tail as an anchor.
+          const firstLoaded = baseline
+            ? response.messages.findIndex((msg) => baseline.messageIds.has(msg.id))
+            : -1;
+          const prefixLength = firstLoaded >= 0
+            ? firstLoaded
+            : response.totalMessageCount === undefined ? 0 : response.messages.length;
+          const missingMessages = response.messages.filter((msg, index) =>
+            !current.messageMap.has(msg.id) && shouldRestoreMissingMessage(msg, baseline, index < prefixLength),
           );
           const retainedMessageIds = new Set(current.messageMap.keys());
           for (const message of missingMessages) retainedMessageIds.add(message.id);
@@ -776,21 +817,12 @@ export function createRestoreActions(
             blocksChanged = true;
           }
 
-          const availableBlockIds = new Set(blocksMap.keys());
           let messagesChanged = false;
           for (const msg of response.messages) {
             const currentMessage = messageMap.get(msg.id);
             if (!currentMessage) {
               if (!retainedMessageIds.has(msg.id)) continue;
-              const converted = convertBackendMessage(msg);
-              messageMap.set(msg.id, {
-                ...converted,
-                blockIds: converted.blockIds.filter((id) => availableBlockIds.has(id)),
-                variants: converted.variants?.map((variant) => ({
-                  ...variant,
-                  blockIds: variant.blockIds.filter((id) => availableBlockIds.has(id)),
-                })),
-              });
+              messageMap.set(msg.id, convertBackendMessage(msg, blocksMap));
               messagesChanged = true;
               continue;
             }
@@ -798,7 +830,7 @@ export function createRestoreActions(
             const mergedMessage = mergeExistingMessageReferences(
               currentMessage,
               msg,
-              availableBlockIds,
+              blocksMap,
             );
             if (mergedMessage !== currentMessage) {
               messageMap.set(msg.id, mergedMessage);
@@ -806,11 +838,19 @@ export function createRestoreActions(
             }
           }
 
+          for (const blk of response.blocks) {
+            if (current.blocks.has(blk.id) || blk.messageId === current.currentStreamingMessageId) continue;
+            const block = blocksMap.get(blk.id);
+            if (!block) continue;
+            const unresolved = restoredParallelBlock(block, messageMap.get(blk.messageId));
+            if (unresolved) blocksMap.set(blk.id, unresolved);
+          }
           const retainedBackendMessages = response.messages.filter((msg) => retainedMessageIds.has(msg.id));
           const messageOrder = mergeHistoryMessageOrder(
             current.messageOrder,
             messageMap,
             retainedBackendMessages,
+            baseline?.oldestMessageTimestamp,
           );
           const orderChanged = !hasSameIdOrder(messageOrder, current.messageOrder);
           // 分页状态重算：页响应带回总数时按合并后的已加载数更新；
@@ -907,8 +947,6 @@ export function createRestoreActions(
           });
 
           // 3. 转换消息数据
-          // 注意：所有块（包括检索块、工具调用块等）现在都统一存储在 blocks 表中，
-          // 直接通过 msg.blockIds 引用，无需从 meta 中恢复
           const tMsgMapStart = performance.now();
           const messageMap = new Map<string, Message>();
           const messageOrder: string[] = [];
@@ -920,15 +958,7 @@ export function createRestoreActions(
                 skippedMessageCount++;
                 continue;
               }
-              const converted = convertBackendMessage(msg);
-              // Drop references to blocks that were isolated above. The
-              // message itself remains visible even when one block is corrupt.
-              converted.blockIds = converted.blockIds.filter((id) => blocksMap.has(id));
-              converted.variants = converted.variants?.map((variant) => ({
-                ...variant,
-                blockIds: variant.blockIds.filter((id) => blocksMap.has(id)),
-              }));
-              messageMap.set(msg.id, converted);
+              messageMap.set(msg.id, convertBackendMessage(msg, blocksMap));
               messageOrder.push(msg.id);
             } catch (error) {
               skippedMessageCount++;
@@ -1094,7 +1124,6 @@ export function createRestoreActions(
               );
             }
 
-            const availableBlockIds = new Set(finalBlocksMap.keys());
             finalMessageMap = new Map(liveState.messageMap);
             for (const backendMessage of sortedMessages) {
               const existingMessage = finalMessageMap.get(backendMessage.id);
@@ -1104,19 +1133,11 @@ export function createRestoreActions(
                   mergeExistingMessageReferences(
                     existingMessage,
                     backendMessage,
-                    availableBlockIds,
+                    finalBlocksMap,
                   ),
                 );
               } else if (retainedMessageIds.has(backendMessage.id)) {
-                const converted = convertBackendMessage(backendMessage);
-                finalMessageMap.set(backendMessage.id, {
-                  ...converted,
-                  blockIds: converted.blockIds.filter((id) => availableBlockIds.has(id)),
-                  variants: converted.variants?.map((variant) => ({
-                    ...variant,
-                    blockIds: variant.blockIds.filter((id) => availableBlockIds.has(id)),
-                  })),
-                });
+                finalMessageMap.set(backendMessage.id, convertBackendMessage(backendMessage, finalBlocksMap));
               }
             }
             const retainedBackendMessages = sortedMessages.filter((message) => retainedMessageIds.has(message.id));
@@ -1143,7 +1164,9 @@ export function createRestoreActions(
               }
             }
             for (const [msgId, msg] of finalMessageMap) {
-              if (msg.variants?.some((v) => v.status === 'streaming' || v.status === 'pending')) {
+              // The host reconciles interrupted local reservations on startup.
+              // A parallel reservation still open here has no known outcome.
+              if (!isParallelReply(msg) && msg.variants?.some(isUnfinishedVariant)) {
                 finalMessageMap.set(msgId, {
                   ...msg,
                   variants: msg.variants.map((v) =>

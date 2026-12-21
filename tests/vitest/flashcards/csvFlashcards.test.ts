@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import {
   countCsvCardsByDeck,
+  csvReviewSlots,
   parseFlashcardsFromCsv,
   serializeFlashcardsToCsv,
 } from '@/features/flashcards/library/csvFlashcards';
@@ -198,6 +199,38 @@ describe('csvFlashcards', () => {
     expect(parsed.skippedRows).toBe(0);
     expect(parsed.cards[0].front).toBe('{{c1::西安}}在{{c2::陕西}}，又称{{c1::长安}}');
     expect([...countCsvCardsByDeck(parsed.cards)]).toEqual([['城市', 3], ['地理', 2]]);
+  });
+
+  it('retains full text, the selected ordinal and file-local sibling groups, including empty legacy slots', () => {
+    const Text = '{{c1::}}在{{c2::江苏}}';
+    const cards = ['0', '1'].map((AnkiCardOrd) => ({
+      front: AnkiCardOrd === '0' ? '{{c1::}}在江苏' : '在{{c2::江苏}}',
+      extra_fields: { Text, AnkiCardOrd, _deck: '地理', _note_key: 'internal-key' },
+    }));
+    const csv = serializeFlashcardsToCsv([...cards, { ...cards[1], task_id: 'an unrelated task' }]);
+    expect(csv).not.toContain('internal-key');
+    expect(csv).not.toContain('an unrelated task');
+    const result = parseFlashcardsFromCsv(csv);
+    expect(result.cards.map((card) => card.front)).toEqual([Text, Text, Text]);
+    expect(result.cards.map((card) => card.clozeIndex)).toEqual([1, 2, 2]);
+    expect(result.cards.map((card) => card.noteGroup)).toEqual(['1', '1', '2']);
+    expect(result.cards.flatMap(csvReviewSlots)).toEqual([false, true, true]);
+    expect([...countCsvCardsByDeck(result.cards)]).toEqual([['地理', 3]]);
+    const partial = parseFlashcardsFromCsv(serializeFlashcardsToCsv(cards.slice(0, 1)));
+    expect(partial.cards.flatMap(csvReviewSlots)).toEqual([false]);
+  });
+
+  it('skips rows with no answer and unknown ordinals, and respects a collapsed note', () => {
+    const parsed = parseFlashcardsFromCsv([
+      'Front,Back,Type,AnkiCardOrd,AnkiCardScope',
+      '{{c1::}},,Cloze,,',
+      '{{c1::{{c2::}}}},hint,Cloze,,',
+      '{{c3::abc}} {{c4::def}},,Cloze,8,card',
+      '{{c3::abc}} {{c4::def}},,Cloze,,note',
+    ].join('\n'));
+    expect(parsed.skippedRows).toBe(3);
+    expect(parsed.cards[0].clozeIndex).toBe('note');
+    expect(parsed.cards.flatMap(csvReviewSlots)).toEqual([true]);
   });
 
   it('auto-detects tab vs comma delimiter even when commas appear inside quoted TSV cells', () => {

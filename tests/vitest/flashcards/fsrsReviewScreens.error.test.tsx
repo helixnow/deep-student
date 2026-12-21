@@ -86,4 +86,16 @@ describe('flashcard review error screens', () => {
     fireEvent.click(screen.getByRole('button', { name: '重试' }));
     expect(retryBatchSession).toHaveBeenCalledTimes(1);
   });
+
+  it('offers an in-place retry after Continue fails to load the next due batch', () => {
+    const loadDue = vi.fn(async () => false);
+    useFsrsReviewStore.setState({
+      screen: 'session', sessionMode: 'due', queue: [{ id: 'one', front: 'Q', back: 'A' }],
+      queueIndex: 1, errorKind: 'prepare', error: 'offline', loadDue,
+    });
+    render(<ReviewSessionScreen />);
+    expect(screen.getByRole('alert')).toHaveTextContent('offline');
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(loadDue).toHaveBeenCalledOnce();
+  });
 });

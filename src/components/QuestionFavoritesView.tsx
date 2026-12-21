@@ -31,7 +31,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 interface QuestionFavoritesViewProps {
   examId: string;
   onSelectQuestion?: (question: ApiQuestion) => void;
-  onToggleFavorite?: (questionId: string) => Promise<void>;
+  onToggleFavorite?: (questionId: string, favorite: boolean, displayed: ApiQuestion) => Promise<void>;
   onViewHistory?: (questionId: string) => void;
   onBrowseQuestions?: () => void;
 }
@@ -62,7 +62,11 @@ const staggerStyle = (index: number): React.CSSProperties => ({
   animationDelay: `${Math.min(index, 16) * 24}ms`,
 });
 
-export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
+export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = props => (
+  <ExamFavorites key={props.examId} {...props} />
+);
+
+const ExamFavorites: React.FC<QuestionFavoritesViewProps> = ({
   examId,
   onSelectQuestion,
   onToggleFavorite,
@@ -109,6 +113,8 @@ export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
     lastAttemptAt: q.last_attempt_at,
     isFavorite: q.is_favorite,
     images: q.images,
+    materials: q.materials,
+    structured_data: q.structured_data,
   }), []);
 
   const loadFavorites = useCallback(async (options?: { silent?: boolean }) => {
@@ -150,7 +156,9 @@ export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
   }, [loadFavorites]);
 
   // 乐观更新：先移除卡片，失败时回滚并提示
-  const handleToggleFavorite = useCallback(async (questionId: string) => {
+  const handleToggleFavorite = useCallback(async (question: ApiQuestion) => {
+    if (actionLoading) return;
+    const questionId = question.id;
     if (!onToggleFavorite) {
       showGlobalNotification(
         'warning',
@@ -158,40 +166,36 @@ export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
       );
       return;
     }
+    const request = ++requestSeqRef.current;
     const prevFavorites = favorites;
     const prevTotal = totalCount;
     setActionLoading(questionId);
     setFavorites((current) => current.filter((q) => q.id !== questionId));
     setTotalCount((count) => Math.max(0, count - 1));
     try {
-      await onToggleFavorite(questionId);
+      await onToggleFavorite(questionId, false, question);
+      if (!mountedRef.current || request !== requestSeqRef.current) return;
       // 静默同步一次，修正截断计数等边缘状态（乐观结果已呈现，不闪 loading）
       void loadFavorites({ silent: true });
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        setFavorites(prevFavorites);
-        setTotalCount(prevTotal);
+      if (!mountedRef.current || request !== requestSeqRef.current) return;
+      setFavorites(prevFavorites);
+      setTotalCount(prevTotal);
+      if (!(err as { __notified?: boolean } | null)?.__notified) {
+        showGlobalNotification('error', t('learningHub:exam.library.unfavoriteFailedRollback'));
       }
-      showGlobalNotification(
-        'error',
-        `${t('learningHub:exam.library.unfavoriteFailedRollback')}: ${err instanceof Error ? err.message : String(err)}`
-      );
     } finally {
       if (mountedRef.current) {
         setActionLoading(null);
       }
     }
-  }, [onToggleFavorite, favorites, totalCount, loadFavorites, t]);
+  }, [actionLoading, onToggleFavorite, favorites, totalCount, loadFavorites, t]);
 
   // 简洁风格卡片：与题库列表视图统一（单层轻卡片 + 6px 状态圆点 + 单色胶囊）
   const renderQuestionCard = (question: ApiQuestion, index: number) => (
     <div
       key={question.id}
-      role="button"
-      tabIndex={0}
       style={staggerStyle(index)}
-      onClick={() => onSelectQuestion?.(question)}
-      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectQuestion?.(question); } }}
       className={cn(
         'ui-rise-in group relative cursor-pointer rounded-xl border border-border/40 bg-card/30 p-3.5',
         // 长列表渲染优化：视口外卡片跳过渲染（记忆上次尺寸避免滚动条跳动）
@@ -200,6 +204,14 @@ export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
         'hover:border-border/70 hover:bg-foreground/[0.03]'
       )}
     >
+      {onSelectQuestion && (
+        <DsButton
+          variant="ghost"
+          aria-label={`${question.questionLabel || '#' + (index + 1)} ${question.content}`}
+          className="absolute inset-0 !h-full w-full rounded-xl border-transparent !bg-transparent"
+          onClick={() => onSelectQuestion(question)}
+        />
+      )}
       <div className="flex items-start justify-between gap-2">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-1.5">
@@ -213,12 +225,12 @@ export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
             {question.content.length > 80 && '...'}
           </p>
         </div>
-        <div className="flex flex-shrink-0 items-center opacity-60 transition-opacity group-hover:opacity-100">
+        <div className="relative flex flex-shrink-0 items-center opacity-60 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
           <DsButton
             variant="ghost"
             size="icon"
             iconOnly
-            className="!w-8 !h-8 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11"
+            className="lg:h-8 lg:w-8"
             title={t('exam_sheet:questionBank.history.title')}
             aria-label={t('exam_sheet:questionBank.history.title')}
             onClick={(e) => {
@@ -232,13 +244,13 @@ export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
             variant="ghost"
             size="icon"
             iconOnly
-            className="!w-8 !h-8 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11"
+            className="lg:h-8 lg:w-8"
             title={t('exam_sheet:questionBank.unfavorite')}
             aria-label={t('exam_sheet:questionBank.unfavorite')}
-            disabled={!onToggleFavorite || actionLoading === question.id}
+            disabled={!onToggleFavorite || actionLoading !== null}
             onClick={(e) => {
               e.stopPropagation();
-              void handleToggleFavorite(question.id);
+              void handleToggleFavorite(question);
             }}
           >
             {actionLoading === question.id ? (
@@ -256,12 +268,12 @@ export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
             <span>{t(statusLabelKeys[question.status])}</span>
           </span>
           {question.difficulty && (
-            <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-[11px] text-muted-foreground">
+            <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
               {t(difficultyLabelKeys[question.difficulty])}
             </span>
           )}
           {question.questionType && question.questionType !== 'other' && (
-            <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-[11px] text-muted-foreground">
+            <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
               {t(getQuestionTypeMeta(question.questionType).labelKey)}
             </span>
           )}
@@ -311,7 +323,7 @@ export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
           <p className="text-sm text-muted-foreground">
             {t('exam_sheet:questionBank.favorites.loadFailed')}
           </p>
-          <DsButton variant="ghost" size="sm" className="mt-3 [@media(pointer:coarse)]:!min-h-11" onClick={() => void loadFavorites()}>
+          <DsButton variant="ghost" size="sm" className="mt-3" onClick={() => void loadFavorites()}>
             {t('common:actions.retry')}
           </DsButton>
         </div>
@@ -325,7 +337,7 @@ export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
             {t('exam_sheet:questionBank.favorites.hint')}
           </p>
           {onBrowseQuestions && (
-            <DsButton variant="ghost" size="sm" className="mt-3 [@media(pointer:coarse)]:!min-h-11" onClick={onBrowseQuestions}>
+            <DsButton variant="ghost" size="sm" className="mt-3" onClick={onBrowseQuestions}>
               {t('exam_sheet:questionBank.favorites.browse')}
             </DsButton>
           )}

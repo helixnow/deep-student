@@ -182,3 +182,16 @@ describe('TranslationMain mobile chrome & language select sizing', () => {
     expect(setFormality).toHaveBeenCalledWith('formal');
   });
 });
+
+it('leaves Enter to the IME while searching for a target language', async () => {
+  const setTgtLang = vi.fn();
+  renderTranslationMain({ setTgtLang });
+  fireEvent.click(screen.getByTestId('translation-target-lang-select'));
+  const search = await screen.findByPlaceholderText('translation:language_select.search_placeholder');
+  fireEvent.change(search, { target: { value: 'japanese' } });
+  fireEvent.keyDown(search, { key: 'Enter', isComposing: true });
+  fireEvent.keyDown(search, { key: 'Enter', keyCode: 229 });
+  expect(setTgtLang).not.toHaveBeenCalled();
+  fireEvent.keyDown(search, { key: 'Enter' });
+  expect(setTgtLang).toHaveBeenCalledWith('ja');
+});

@@ -26,7 +26,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@/features/learning-hub/navigation/quickAccessRequest', () => ({ requestLearningHubQuickAccess: vi.fn() }));
 
 import { loadTodayLearning } from '../todayLearning';
-import { loadWeeklyReportData } from '../weeklyReport';
+import { buildWeeklyReportMarkdown, loadWeeklyReportData, type Translate } from '../weeklyReport';
 
 const note = (id: string, name: string, props: Record<string, unknown>) => ({
   id,
@@ -88,6 +88,8 @@ function replyWithRustShapes() {
 }
 
 const NOW = new Date(2027, 0, 5, 12, 0, 0);
+const translate: Translate = (key, opts) => String(opts?.defaultValue ?? key)
+  .replace(/\{\{(\w+)\}\}/g, (_, name) => String(opts?.[name] ?? ''));
 
 beforeEach(() => {
   h.replies.clear();
@@ -138,6 +140,38 @@ describe('today learning against the Rust command shapes', () => {
 });
 
 describe('weekly report against the Rust command shapes', () => {
+  it('preserves the readable sources without giving zero-based advice on partial data', async () => {
+    const offline = () => { throw new Error('offline'); };
+    h.replies.set('fsrs_get_review_statistics', offline);
+    h.replies.set('fsrs_get_stats', offline);
+    h.replies.set('mastery_get_overview', offline);
+    h.replies.set('pomodoro_stats_overview', () => ({ daily: null }));
+    h.replies.set('study_time_range', offline);
+    const report = await loadWeeklyReportData(NOW);
+    const md = buildWeeklyReportMarkdown(report, translate);
+    expect(md).toContain('做题：8 道');
+    expect(md).toContain('错题 4 道、笔记 2 篇');
+    expect(md).toContain('暂时无法读取');
+    expect(md).not.toMatch(/卡片复习：0|卡片 0 张|番茄专注：0|暂无足够|学习天数偏少|学习天数：\d/);
+  });
+
+  it('does not claim a weekly practice delta if the other calendar year is unavailable', async () => {
+    const readYear = h.replies.get('qbank_get_activity_heatmap')!;
+    h.replies.set('qbank_get_activity_heatmap', args => {
+      if ((args?.request as { year: number }).year === 2026) throw new Error('offline');
+      return readYear(args);
+    });
+    const md = buildWeeklyReportMarkdown(await loadWeeklyReportData(NOW), translate);
+    expect(md).toContain('卡片复习：20 次');
+    expect(md).not.toContain('做题：6 道');
+    expect(md).toContain('暂时无法读取');
+  });
+
+  it('surfaces an outage instead of creating a fictitious empty report', async () => {
+    h.replies.clear();
+    await expect(loadWeeklyReportData(NOW)).rejects.toThrow();
+  });
+
   it('buckets every source into this week and last week across a year boundary', async () => {
     expect(await loadWeeklyReportData(NOW)).toEqual({
       start: '2026-12-30',

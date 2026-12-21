@@ -332,11 +332,26 @@ export function createOcrPagesService(runtime: OcrPagesRuntime): LlmOcrPages {
       throw lastError ?? AppError.configuration('所有 OCR 引擎均失败');
     },
 
-    async testOcrWithEngine(imagePath: string, engineType: OcrEngineType, configId: string | null) {
+    async testOcrWithEngine(imagePath, engineType, configId, expected) {
       const adapter = OcrAdapterFactory.create(engineType);
       const engineName = adapter.displayName();
       let config: ApiConfig;
-      if (configId !== null) {
+      if (expected) {
+        // The settings tab may predate edits in another window. Only send the test
+        // image to the exact current candidate. A fallback would test a different model.
+        const candidates = await runtime.models.getFreeTextOcrCandidatesByPriority().catch(error => {
+          // The resolver reports an empty list as a configuration error.
+          if (isAppError(error) && error.error_type === 'Configuration') return [];
+          throw error;
+        });
+        const target = candidates.find(item => item.kind === 'remote' && item.config.id === configId);
+        if (target?.kind !== 'remote' || target.engineType !== engineType
+          || target.config.model !== expected.model
+          || (expected.vendorId !== undefined && target.config.vendorId !== expected.vendorId)) {
+          throw AppError.conflict('所选 OCR 引擎已更改或不可用，请重新选择');
+        }
+        config = target.config;
+      } else if (configId !== null) {
         const found = (await runtime.manager.getApiConfigs()).find(candidate => candidate.id === configId);
         if (found === undefined) throw AppError.configuration(`找不到配置 ID: ${configId}`);
         config = found;

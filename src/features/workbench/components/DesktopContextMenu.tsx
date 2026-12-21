@@ -17,6 +17,9 @@
  */
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { addVisualViewportChangeListener, getVisualViewportSize } from '@/components/ui/visualViewport';
+import { suppressTouchRelease, useLongPress } from '@/hooks/mobile/useLongPress';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import type { AppMenuDesktop } from '@/ui-sdk';
@@ -102,7 +105,7 @@ const ARRANGE_STEP = 28;
 export function arrangeDesktopWindows(): void {
   const store = useWindowStore.getState();
   const wins = Object.values(store.windows)
-    .filter((w) => !w.minimized)
+    .filter((w) => !w.minimized && store.transientPhases?.[w.id] !== 'closing')
     .sort((a, b) => a.zIndex - b.zIndex);
   if (wins.length === 0) return;
   const { desktopSize } = store;
@@ -135,8 +138,8 @@ export function arrangeDesktopWindows(): void {
 export function tileAllDesktopWindows(): void {
   const store = useWindowStore.getState();
   const wins = Object.values(store.windows)
-    .filter((w) => !w.minimized)
-    .sort((a, b) => b.lastFocusedAt - a.lastFocusedAt);
+    .filter((w) => !w.minimized && store.transientPhases?.[w.id] !== 'closing')
+    .sort((a, b) => b.lastFocusedAt - a.lastFocusedAt || b.zIndex - a.zIndex);
   if (wins.length === 0) return;
 
   const entries: Array<{ id: string; mode: DisplayMode }> = [];
@@ -180,6 +183,7 @@ export interface DesktopGestures {
   onDesktopContextMenu: React.MouseEventHandler<HTMLElement>;
   onDesktopKeyDown: React.KeyboardEventHandler<HTMLElement>;
   onDesktopDoubleClick: React.MouseEventHandler<HTMLElement>;
+  desktopPress: React.DOMAttributes<HTMLElement>;
 }
 
 export function useDesktopGestures(
@@ -188,6 +192,43 @@ export function useDesktopGestures(
   const [menuAnchor, setMenuAnchor] = useState<DesktopMenuAnchor | null>(null);
 
   const closeMenu = useCallback(() => setMenuAnchor(null), []);
+  const held = useRef(false);
+
+  const { bind, cancel } = useLongPress({
+    onLongPress: ({ x, y }) => {
+      const root = rootRef.current;
+      if (!root) return;
+      const rect = root.getBoundingClientRect();
+      held.current = true;
+      suppressTouchRelease(root);
+      setMenuAnchor({ x: x - rect.left, y: y - rect.top });
+    },
+  });
+
+  // A hold belongs only to the empty desktop. Child windows, icons and the
+  // backdrop own their own gestures, including the next tap after opening.
+  const desktopPress: React.DOMAttributes<HTMLElement> = {
+    onPointerDown(event) {
+      held.current = false;
+      if (event.target !== event.currentTarget || event.isPrimary === false || event.pointerType === 'mouse') {
+        cancel();
+        return;
+      }
+      bind.onPointerDown(event);
+    },
+    onPointerMove: bind.onPointerMove,
+    onPointerUp: cancel,
+    onPointerCancel: cancel,
+    onPointerLeave: cancel,
+    onTouchStart(event) {
+      held.current = false;
+      if (event.target !== event.currentTarget || event.touches.length !== 1) cancel();
+      else bind.onTouchStart(event);
+    },
+    onTouchMove: bind.onTouchMove,
+    onTouchEnd: bind.onTouchEnd,
+    onTouchCancel: cancel,
+  };
 
   const toggleShowDesktop = useCallback(() => {
     toggleShowDesktopShared();
@@ -198,13 +239,15 @@ export function useDesktopGestures(
       // 只处理真正落在桌面空白处的事件（窗口/Dock 等自带 pointer-events 的元素 target ≠ root）
       if (e.target !== e.currentTarget) return;
       e.preventDefault();
+      cancel();
+      if (held.current && menuAnchor) return;
       const rect = rootRef.current?.getBoundingClientRect();
       setMenuAnchor({
         x: e.clientX - (rect?.left ?? 0),
         y: e.clientY - (rect?.top ?? 0),
       });
     },
-    [rootRef],
+    [rootRef, cancel, menuAnchor],
   );
 
   const onDesktopDoubleClick = useCallback<React.MouseEventHandler<HTMLElement>>(
@@ -233,6 +276,7 @@ export function useDesktopGestures(
 
   return {
     menuAnchor,
+    desktopPress,
     closeMenu,
     toggleShowDesktop,
     onDesktopContextMenu,
@@ -253,9 +297,26 @@ const SUBMENU_APPROX_W = 190;
 /** 离场编排：wb-kf-window-close(90ms) 播完再卸载 + 余量 */
 const DESK_MENU_EXIT_MS = 180;
 
-interface SubmenuPosition {
+interface MenuPosition {
   left: number;
   top: number;
+  maxHeight: number;
+  maxWidth: number;
+}
+
+function visibleBounds() {
+  const { width, height } = getVisualViewportSize();
+  const left = window.visualViewport?.offsetLeft || 0;
+  const top = window.visualViewport?.offsetTop || 0;
+  return { left, top, right: left + width, bottom: top + height };
+}
+
+function samePosition(a: MenuPosition, b: MenuPosition) {
+  return a.left === b.left && a.top === b.top && a.maxWidth === b.maxWidth && a.maxHeight === b.maxHeight;
+}
+
+function firstEnabledItem(panel: HTMLElement | null) {
+  return panel?.querySelector<HTMLButtonElement>('button[data-wb-desk-item]:not(:disabled)');
 }
 
 /** 按 id 查全局快捷键的展示文案（无绑定时返回 undefined，菜单不渲染提示槽） */
@@ -282,18 +343,19 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
   const desktopSize = useWindowStore((s) => s.desktopSize);
   const hasWindows = useWindowStore((s) => getSortedWindows(s.windows).length > 0);
   const hasVisibleWindows = useWindowStore((s) =>
-    getSortedWindows(s.windows).some((w) => !w.minimized),
+    getSortedWindows(s.windows).some((w) => !w.minimized && s.transientPhases?.[w.id] !== 'closing'),
   );
 
   const panelRef = useRef<HTMLDivElement | null>(null);
   const subPanelRef = useRef<HTMLDivElement | null>(null);
-  const prevFocusRef = useRef<HTMLElement | null>(null);
-  const [pos, setPos] = useState({ left: 0, top: 0 });
-  /** 展开的子菜单：父项行的 key */
-  const [openSub, setOpenSub] = useState<string | null>(null);
+  const focusedItemRef = useRef<HTMLElement | null>(null);
+  const [pos, setPos] = useState<MenuPosition>({ left: 0, top: 0, maxHeight: desktopSize.h, maxWidth: desktopSize.w });
+  // 指针进入仅预览，首次点击确认展开，之后再次点击同一父项才收起。
+  const [submenu, setSubmenu] = useState<{ key: string; source: 'hover' | 'click' | 'keyboard' } | null>(null);
+  const openSub = submenu?.key ?? null;
   /** 子菜单父项的包裹层（按行 key），定位与键盘回焦用 */
   const subParentRefs = useRef(new Map<string, HTMLElement>());
-  const [submenuPosition, setSubmenuPosition] = useState<SubmenuPosition | null>(null);
+  const [submenuPosition, setSubmenuPosition] = useState<(MenuPosition & { opensLeft: boolean }) | null>(null);
   const [tierSetting, setTierSetting] = useState<MaterialTierSetting>('auto');
   const [widgetsVisible, setWidgetsVisible] = useState(true);
   const open = anchor !== null;
@@ -302,7 +364,9 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
 
   // ---- 离场编排：anchor 置空后保留面板播 wb-kf-window-close，播完再卸载 ----
   const [renderedAnchor, setRenderedAnchor] = useState<DesktopMenuAnchor | null>(anchor);
-  const [closing, setClosing] = useState(false);
+  // Mount on the opening render so the focus effect and lens see the panel.
+  // renderedAnchor only keeps it alive during exit.
+  const mounted = open || renderedAnchor !== null;
   const renderedAnchorRef = useRef(renderedAnchor);
   const exitTimerRef = useRef<number | null>(null);
   useEffect(() => {
@@ -316,18 +380,15 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
         exitTimerRef.current = null;
       }
       setRenderedAnchor(anchor);
-      setClosing(false);
       return;
     }
     // renderedAnchor 走 ref 镜像、不列入依赖：closing 置位不应重触发本 effect
     if (!renderedAnchorRef.current) return;
-    setClosing(true);
     // 主面板淡出时子菜单同步卸载（此前子菜单 portal 会在 body 上多挂 ~180ms）
-    setOpenSub(null);
+    setSubmenu(null);
     exitTimerRef.current = window.setTimeout(() => {
       exitTimerRef.current = null;
       setRenderedAnchor(null);
-      setClosing(false);
     }, DESK_MENU_EXIT_MS);
   }, [anchor]);
 
@@ -342,8 +403,7 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
     [],
   );
 
-  const subOpensLeft = pos.left + (panelRef.current?.offsetWidth || MENU_FALLBACK_W) + SUBMENU_APPROX_W >
-    desktopSize.w - MENU_EDGE_PAD;
+  const subOpensLeft = submenuPosition?.opensLeft;
   const subClassName = `wb-desk-menu wb-glass-lens wb-desk-menu-sub${subOpensLeft ? ' wb-desk-menu-sub--left' : ''}`;
 
   // ---- 开合副作用：定位钳制 / 焦点管理 / 全局兜底监听 ----
@@ -351,9 +411,49 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
   const anchorRef = useRef(anchor);
   anchorRef.current = anchor;
 
+  const lastParentPoint = useRef<{ x: number; y: number } | null>(null);
+  const hoverTimer = useRef<number | null>(null);
+  const cancelHover = useCallback(() => {
+    if (hoverTimer.current !== null) window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = null;
+  }, []);
+  useLayoutEffect(() => {
+    if (!openSub) lastParentPoint.current = null;
+    return cancelHover;
+  }, [open, openSub, cancelHover]);
+
+  const hoverRow = (event: React.PointerEvent, enter: () => void) => {
+    cancelHover();
+    if (event.pointerType === 'touch' || event.pointerType === 'pen') return;
+    const from = lastParentPoint.current;
+    const panel = subPanelRef.current?.getBoundingClientRect();
+    if (from && panel && panel.width > 0) {
+      // Crossing a sibling row on a diagonal path to the open portal must not
+      // close it. Limit the delay to the triangle between the cursor and its edge.
+      const edge = from.x < panel.left ? panel.left : from.x > panel.right ? panel.right : from.x;
+      const progress = edge === from.x ? 0 : (event.clientX - from.x) / (edge - from.x);
+      const dy = event.clientY - from.y;
+      if (progress > 0 && progress <= 1 && dy >= (panel.top - from.y) * progress
+        && dy <= (panel.bottom - from.y) * progress) {
+        hoverTimer.current = window.setTimeout(enter, 300);
+        return;
+      }
+    }
+    enter();
+  };
+
+  const dismissSubmenu = useCallback(() => {
+    if (subPanelRef.current?.contains(document.activeElement)) {
+      panelRef.current
+        ?.querySelector<HTMLButtonElement>('button[data-wb-desk-sub][aria-expanded="true"]')
+        ?.focus({ preventScroll: true });
+    }
+    setSubmenu(null);
+  }, []);
+
   useLayoutEffect(() => {
     if (!anchor) return;
-    setOpenSub(null);
+    dismissSubmenu();
     const clampToViewport = () => {
       const activeAnchor = anchorRef.current;
       if (!activeAnchor) return;
@@ -362,27 +462,47 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
       const rect = el?.getBoundingClientRect();
       const w = el?.offsetWidth || (rect && rect.width > 0 ? Math.ceil(rect.width) : 0) || MENU_FALLBACK_W;
       const h = el?.offsetHeight || (rect && rect.height > 0 ? Math.ceil(rect.height) : 0) || MENU_FALLBACK_H;
-      const nextLeft = Math.max(MENU_EDGE_PAD, Math.min(activeAnchor.x, desktopSize.w - w - MENU_EDGE_PAD));
-      const nextTop = Math.max(MENU_EDGE_PAD, Math.min(activeAnchor.y, desktopSize.h - h - MENU_EDGE_PAD));
-      setPos((prev) => (prev.left === nextLeft && prev.top === nextTop ? prev : { left: nextLeft, top: nextTop }));
+      // The main panel uses desktop-local coordinates, unlike its fixed portal.
+      const root = el?.offsetParent?.getBoundingClientRect();
+      const view = visibleBounds();
+      const left = Math.max(0, view.left - (root?.left ?? 0)) + MENU_EDGE_PAD;
+      const top = Math.max(0, view.top - (root?.top ?? 0)) + MENU_EDGE_PAD;
+      const right = Math.min(desktopSize.w, view.right - (root?.left ?? 0)) - MENU_EDGE_PAD;
+      const bottom = Math.min(desktopSize.h, view.bottom - (root?.top ?? 0)) - MENU_EDGE_PAD;
+      const next = {
+        left: Math.max(left, Math.min(activeAnchor.x, right - w)),
+        top: Math.max(top, Math.min(activeAnchor.y, bottom - h)),
+        maxHeight: Math.max(0, bottom - top),
+        maxWidth: Math.max(0, right - left),
+      };
+      setPos((prev) => samePosition(prev, next) ? prev : next);
     };
     clampToViewport();
     const el = panelRef.current;
-    if (!el || typeof ResizeObserver !== 'function') return undefined;
-    const ro = new ResizeObserver(clampToViewport);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [anchor, renderedAnchor, desktopSize]);
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(clampToViewport) : null;
+    if (el) ro?.observe(el);
+    const unlisten = addVisualViewportChangeListener(clampToViewport);
+    const unlistenResize = registerEventEntries([{ target: 'window', type: 'resize', listener: clampToViewport }]);
+    return () => {
+      ro?.disconnect();
+      unlisten();
+      unlistenResize();
+    };
+  }, [anchor, desktopSize, dismissSubmenu]);
 
   useEffect(() => {
     if (!open) return undefined;
-    prevFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    panelRef.current?.focus({ preventScroll: true });
+    const prev = document.activeElement;
+    const panel = panelRef.current;
+    (firstEnabledItem(panel) ?? panel)?.focus();
     return () => {
-      const prev = prevFocusRef.current;
-      prevFocusRef.current = null;
-      if (prev && prev.isConnected) prev.focus({ preventScroll: true });
+      const focused = focusedItemRef.current;
+      focusedItemRef.current = null;
+      const active = document.activeElement;
+      if (prev instanceof HTMLElement && prev.isConnected &&
+          (active === document.body || panel?.contains(active) || active === focused)) {
+        prev.focus({ preventScroll: true });
+      }
     };
   }, [open]);
 
@@ -390,7 +510,10 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
     if (!open) return undefined;
     // 焦点逃逸（hover 子菜单开合等）时的兜底关闭通道
     const onDocKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
     };
     const onWindowBlur = () => onClose();
     document.addEventListener('keydown', onDocKeyDown);
@@ -419,38 +542,11 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
     };
   }, [open]);
 
-  // 键盘打开子菜单时聚焦第一项（hover 打开不抢焦点）
-  const subOpenedByKeyboardRef = useRef(false);
-  useEffect(() => {
-    if (!open || !openSub || !subOpenedByKeyboardRef.current) return;
-    subOpenedByKeyboardRef.current = false;
-    subPanelRef.current
-      ?.querySelector<HTMLButtonElement>('button[data-wb-desk-item]:not(:disabled)')
-      ?.focus({ preventScroll: true });
-  }, [open, openSub]);
-
+  // Portal 首帧以 visibility:hidden 测量，浏览器只能在定位完成后聚焦。
+  const positioned = submenuPosition !== null;
   useLayoutEffect(() => {
-    if (!openSub) {
-      setSubmenuPosition(null);
-      return;
-    }
-
-    const parentItem = subParentRefs.current.get(openSub)?.querySelector<HTMLElement>('[data-wb-desk-sub]');
-    const submenu = subPanelRef.current;
-    if (!parentItem || !submenu) return;
-
-    const parentRect = parentItem.getBoundingClientRect();
-    const submenuRect = submenu.getBoundingClientRect();
-    const left = subOpensLeft
-      ? parentRect.left - submenuRect.width - 2
-      : parentRect.right + 2;
-    const maxTop = Math.max(MENU_EDGE_PAD, window.innerHeight - submenuRect.height - MENU_EDGE_PAD);
-
-    setSubmenuPosition({
-      left: Math.max(MENU_EDGE_PAD, Math.min(left, window.innerWidth - submenuRect.width - MENU_EDGE_PAD)),
-      top: Math.max(MENU_EDGE_PAD, Math.min(parentRect.top - 6, maxTop)),
-    });
-  }, [desktopSize, openSub, pos, subOpensLeft]);
+    if (open && positioned && submenu?.source === 'keyboard') firstEnabledItem(subPanelRef.current)?.focus();
+  }, [open, positioned, submenu]);
 
   // ---- 动作（菜单行来自 app.menu 的 workbench.desktop；行执行后关闭菜单，closeOnRun: false 的行先关再执行） ----
 
@@ -497,12 +593,71 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
       void persistWorkbenchSetting(DESKTOP_WIDGETS_SETTING_KEY, String(next), next);
     },
   };
-  const rows = useAppMenuRows('workbench.desktop', renderedAnchor ? desktop : null, officialDesktopMenuEntries);
+  const rows = useAppMenuRows('workbench.desktop', mounted ? desktop : null, officialDesktopMenuEntries);
   const openSubRow = openSub ? rows.find((row) => row.key === openSub) : undefined;
-  const subRows = openSubRow && openSubRow.kind !== 'separator' && openSubRow.submenu
+  const subRows = openSubRow && openSubRow.kind !== 'separator' && !openSubRow.disabled && openSubRow.submenu?.length
     ? inlineAppMenuSubmenus(openSubRow.submenu)
     : null;
 
+  useLayoutEffect(() => {
+    const parent = openSub && subParentRefs.current.get(openSub)?.querySelector<HTMLElement>('[data-wb-desk-sub]');
+    const panel = subPanelRef.current;
+    if (!parent || !panel) {
+      setSubmenuPosition(null);
+      return;
+    }
+    const place = () => {
+      const rect = parent.getBoundingClientRect();
+      const viewport = visibleBounds();
+      const left = viewport.left + MENU_EDGE_PAD;
+      const right = viewport.right - MENU_EDGE_PAD;
+      const top = viewport.top + MENU_EDGE_PAD;
+      const bottom = viewport.bottom - MENU_EDGE_PAD;
+      const width = panel.offsetWidth || panel.getBoundingClientRect().width || SUBMENU_APPROX_W;
+      const height = panel.offsetHeight || panel.getBoundingClientRect().height;
+      const opensLeft = rect.right + 2 + width > right && rect.left - 2 - width >= left;
+      const stacked = !opensLeft && rect.right + 2 + width > right;
+      // On narrow screens preserve the whole trigger so a second tap can close it.
+      const above = rect.top - 2 - top;
+      const below = bottom - rect.bottom - 2;
+      const placeAbove = stacked && above > below;
+      const maxHeight = Math.max(0, stacked ? Math.max(above, below) : bottom - top);
+      const x = stacked ? rect.left : opensLeft ? rect.left - width - 2 : rect.right + 2;
+      const y = !stacked ? rect.top - 6 : placeAbove ? rect.top - 2 - height : rect.bottom + 2;
+      const next = {
+        left: Math.max(left, Math.min(x, right - width)),
+        top: Math.max(top, Math.min(y, bottom - height)),
+        maxWidth: Math.max(0, right - left),
+        maxHeight,
+        opensLeft,
+      };
+      setSubmenuPosition((prev) => prev && prev.opensLeft === opensLeft && samePosition(prev, next) ? prev : next);
+    };
+    place();
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(place) : null;
+    ro?.observe(panel);
+    ro?.observe(parent);
+    const unlisten = addVisualViewportChangeListener(place);
+    return () => {
+      ro?.disconnect();
+      unlisten();
+    };
+    // Contributions above the active item can move its origin without resizing it.
+  }, [openSub, pos, rows]);
+
+  // 插件卸载、窗口最小化等会移除或禁用当前行。不要让旧 key 在插件重载后重新展开。
+  useLayoutEffect(() => {
+    if (!open) return;
+    if (openSub && !subRows) setSubmenu(null);
+    const focused = focusedItemRef.current;
+    if (!focused || (focused.isConnected && !focused.matches(':disabled'))) return;
+    if (document.activeElement !== document.body && document.activeElement !== focused) return;
+    (firstEnabledItem(subPanelRef.current) ?? firstEnabledItem(panelRef.current) ?? panelRef.current)?.focus();
+  }, [open, openSub, subRows, rows]);
+
+  const rememberFocus = (event: React.FocusEvent<HTMLDivElement>) => {
+    focusedItemRef.current = event.target;
+  };
 
   // ---- 键盘导航 ----
 
@@ -513,63 +668,64 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
     ).filter((el) => !mainPanelOnly || !el.closest('.wb-desk-menu-sub'));
   };
 
-  const focusSubParent = (subKey: string) => {
-    subParentRefs.current.get(subKey)
-      ?.querySelector<HTMLButtonElement>('button[data-wb-desk-sub]')
-      ?.focus({ preventScroll: true });
-  };
-
   const onPanelKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!open) return;
+    if (e.repeat && (e.key === 'Enter' || e.key === ' ' || e.key === 'Escape')) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     const active = document.activeElement as HTMLButtonElement | null;
     const inSub = openSub !== null && Boolean(subPanelRef.current?.contains(active));
+    const atSub = inSub || active?.getAttribute('aria-expanded') === 'true';
     const items = inSub
       ? collectItems(subPanelRef.current, false)
       : collectItems(panelRef.current, true);
     const idx = active ? items.indexOf(active) : -1;
+    if (!inSub && openSub && ['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+      setSubmenu(null);
+    }
 
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault();
-        items[(idx + 1 + items.length) % Math.max(items.length, 1)]?.focus({ preventScroll: true });
+        items[(idx + 1 + items.length) % Math.max(items.length, 1)]?.focus();
         break;
       case 'ArrowUp':
         e.preventDefault();
-        items[idx <= 0 ? items.length - 1 : idx - 1]?.focus({ preventScroll: true });
+        items[idx <= 0 ? items.length - 1 : idx - 1]?.focus();
         break;
       case 'Home':
         e.preventDefault();
-        items[0]?.focus({ preventScroll: true });
+        items[0]?.focus();
         break;
       case 'End':
         e.preventDefault();
-        items[items.length - 1]?.focus({ preventScroll: true });
+        items[items.length - 1]?.focus();
         break;
+      case 'Enter':
+      case ' ':
       case 'ArrowRight': {
         const subKey = active?.dataset.wbDeskSub !== undefined
           ? [...subParentRefs.current].find(([, wrap]) => wrap.contains(active))?.[0]
           : undefined;
         if (!inSub && subKey) {
           e.preventDefault();
-          subOpenedByKeyboardRef.current = true;
-          setOpenSub(subKey);
+          setSubmenu({ key: subKey, source: 'keyboard' });
         }
         break;
       }
       case 'ArrowLeft':
-        if (inSub && openSub) {
+        if (atSub) {
           e.preventDefault();
-          const parent = openSub;
-          setOpenSub(null);
-          focusSubParent(parent);
+          dismissSubmenu();
         }
         break;
       case 'Escape':
         e.preventDefault();
         e.stopPropagation();
-        if (inSub && openSub) {
-          const parent = openSub;
-          setOpenSub(null);
-          focusSubParent(parent);
+        if (atSub) {
+          dismissSubmenu();
         } else {
           onClose();
         }
@@ -583,7 +739,7 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
     }
   };
 
-  if (!renderedAnchor) return null;
+  if (!mounted) return null;
 
   return (
     <>
@@ -593,28 +749,35 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
         className="wb-desk-menu-backdrop"
         data-wb-desk-menu-backdrop
         aria-hidden="true"
-        onPointerDown={closing ? undefined : onClose}
+        onPointerDown={open ? onClose : undefined}
         onContextMenu={(e) => {
           e.preventDefault();
-          if (!closing) onClose();
+          if (open) onClose();
         }}
       />
       <div
         ref={panelRef}
         className="wb-desk-menu wb-glass-lens"
         data-wb-desk-menu
-        data-phase={closing ? 'closing' : 'open'}
+        data-phase={open ? 'open' : 'closing'}
+        aria-hidden={!open || undefined}
+        {...(!open ? { inert: '' } : {})}
         role="menu"
         aria-label={t('workbench:desktopMenu.label')}
         tabIndex={-1}
-        style={{ left: pos.left, top: pos.top }}
+        style={pos}
+        onPointerLeave={cancelHover}
+        onPointerDownCapture={cancelHover}
+        onKeyDownCapture={cancelHover}
         onKeyDown={onPanelKeyDown}
+        onFocus={rememberFocus}
+        onScroll={dismissSubmenu}
         onContextMenu={(e) => e.preventDefault()}
       >
         <WallpaperReplica hostRef={panelRef} enabled={open} />
         {rows.map((row) => {
           if (row.kind === 'separator' || !row.submenu) {
-            return <DeskMenuRow key={row.key} row={row} onDone={onClose} onPointerEnter={() => setOpenSub(null)} />;
+            return <DeskMenuRow key={row.key} row={row} onDone={onClose} onPointerEnter={(event) => hoverRow(event, dismissSubmenu)} />;
           }
           const subKey = row.key;
           return (
@@ -625,6 +788,25 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
                 else subParentRefs.current.delete(subKey);
               }}
               className="wb-desk-menu-subwrap"
+              onPointerMove={(event) => {
+                if (openSub === subKey && event.pointerType === 'mouse') {
+                  lastParentPoint.current = { x: event.clientX, y: event.clientY };
+                }
+              }}
+              onPointerEnter={(event) => {
+                if (openSub === subKey) return cancelHover();
+                const target = event.currentTarget;
+                const point = { x: event.clientX, y: event.clientY };
+                hoverRow(event, () => {
+                  if (!target.isConnected) return;
+                  if (row.disabled) return dismissSubmenu();
+                  if (subPanelRef.current?.contains(document.activeElement)) {
+                    target.querySelector('button')?.focus({ preventScroll: true });
+                  }
+                  lastParentPoint.current = point;
+                  setSubmenu({ key: subKey, source: 'hover' });
+                });
+              }}
             >
               <ActionItem
                 icon={row.icon}
@@ -634,8 +816,10 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
                 testId={row.testId}
                 subId={row.id}
                 subOpen={openSub === subKey}
-                onClick={() => setOpenSub(openSub === subKey ? null : subKey)}
-                onPointerEnter={() => setOpenSub(subKey)}
+                onClick={() => {
+                  if (submenu?.key === subKey && submenu.source !== 'hover') dismissSubmenu();
+                  else setSubmenu({ key: subKey, source: 'click' });
+                }}
               />
             </div>
           );
@@ -645,15 +829,20 @@ const DesktopContextMenuComponent: React.FC<DesktopContextMenuProps> = ({
         ? createPortal(
             <div
               ref={subPanelRef}
+              onPointerEnter={cancelHover}
               className={subClassName}
               role="menu"
               aria-label={openSubRow.label}
               style={{
                 left: submenuPosition?.left ?? 0,
                 top: submenuPosition?.top ?? 0,
+                maxHeight: submenuPosition?.maxHeight,
+                maxWidth: submenuPosition?.maxWidth,
                 visibility: submenuPosition ? 'visible' : 'hidden',
               }}
               onKeyDown={onPanelKeyDown}
+              onFocus={rememberFocus}
+              onContextMenu={(e) => e.preventDefault()}
             >
               <WallpaperReplica hostRef={subPanelRef} enabled={open && openSub !== null} />
               {subRows.map((row) => <DeskMenuRow key={row.key} row={row} onDone={onClose} />)}

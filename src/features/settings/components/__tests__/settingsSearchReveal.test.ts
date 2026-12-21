@@ -1,3 +1,4 @@
+import { useSettingsShellStore } from '@/stores/settingsShellStore';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -65,10 +66,74 @@ describe('revealSettingsSection 轮询定位 + 高亮脉冲', () => {
 
   afterEach(() => {
     activeCancel?.();
+    useSettingsShellStore.setState(useSettingsShellStore.getInitialState(), true);
     activeCancel = null;
     scrollSpy.mockRestore();
     vi.useRealTimers();
     document.body.innerHTML = '';
+  });
+
+  it('切页退出动画期间不选中旧分区同名项，等目标挂载后只突出可见设置行', () => {
+    useSettingsShellStore.getState().setActiveTab('appearance');
+    const root = makeRoot();
+    root.dataset.settingsActiveTab = 'appearance';
+    root.innerHTML = '<div data-settings-panel-tab="general"><h3>共享名称</h3></div>';
+    activeCancel = revealSettingsSection('共享名称');
+    expect(scrollSpy).not.toHaveBeenCalled();
+    root.innerHTML = `
+      <div data-settings-panel-tab="appearance">
+        <div hidden><h3>共享名称</h3></div>
+        <div inert><h3>共享名称</h3></div>
+        <div aria-hidden="true"><h3>共享名称</h3></div>
+        <div style="display:none"><h3>共享名称</h3></div>
+        <h3>共享名称</h3>
+        <div class="group" id="visible"><h3>共享名称</h3></div>
+      </div>`;
+    vi.advanceTimersByTime(150);
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('.settings-search-hit')?.id).toBe('visible');
+  });
+
+  it('快速切走再返回不会重放上次尚未命中的定位', () => {
+    const store = useSettingsShellStore.getState();
+    store.setActiveTab('appearance');
+    const root = makeRoot();
+    activeCancel = revealSettingsSection('字体');
+    store.requestTabChange('general');
+    store.requestTabChange('appearance');
+    root.innerHTML = '<h3>字体</h3>';
+    vi.advanceTimersByTime(500);
+    expect(scrollSpy).not.toHaveBeenCalled();
+  });
+
+  it('高亮到期和 Tab 按下时保留焦点锚点，移到控件后才移除临时 tabindex', () => {
+    const root = makeRoot();
+    root.innerHTML = '<h3>界面语言</h3><button>切换语言</button>';
+    const heading = root.querySelector('h3')!;
+    activeCancel = revealSettingsSection('界面语言');
+    expect(heading).toHaveFocus();
+    vi.advanceTimersByTime(2300);
+    expect(heading).not.toHaveClass(SETTINGS_SEARCH_HIT_CLASS);
+    heading.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    expect(heading).toHaveAttribute('tabindex', '-1');
+    root.querySelector('button')!.focus();
+    expect(heading).not.toHaveAttribute('tabindex');
+  });
+
+  it('只有可见宿主命中，用户开始另一轮输入后不再抢位置', () => {
+    const hidden = makeRoot();
+    hidden.setAttribute('aria-hidden', 'true');
+    hidden.innerHTML = '<h3>语言</h3>';
+    const visible = makeRoot();
+    visible.innerHTML = '<h3>语言</h3>';
+    activeCancel = revealSettingsSection('语言');
+    expect(visible.querySelector('.settings-search-hit')).not.toBeNull();
+    expect(hidden.querySelector('.settings-search-hit')).toBeNull();
+    activeCancel = revealSettingsSection('主题');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+    visible.innerHTML = '<h3>主题</h3>';
+    vi.advanceTimersByTime(500);
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
   });
 
   it('目标已挂载时立即滚动并高亮所在设置行，到时自动褪去', () => {

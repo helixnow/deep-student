@@ -171,7 +171,7 @@ function isActiveSuperMetadata(metadata: unknown): boolean {
 
 export function archiveSessionAction(db: DatabaseHandle, sessionId: string): void {
   databaseOperation(() => db.transaction(tx => {
-    const existing = getSession(tx, sessionId);
+    const existing = getSession(tx, sessionId, 'history');
     if (!existing) throw new ChatV2Error('SessionNotFound', sessionId);
     if (isActiveSuperMetadata(existing.metadata)) {
       throw new ChatV2Error('Validation',
@@ -210,7 +210,7 @@ export function retireSuperMetadata(metadata: Record<string, unknown>): void {
 
 export function restoreSessionAction(db: DatabaseHandle, sessionId: string): ChatSession {
   return databaseOperation(() => db.transaction(tx => {
-    const existing = getSession(tx, sessionId);
+    const existing = getSession(tx, sessionId, 'restore');
     if (!existing) throw new ChatV2Error('SessionNotFound', sessionId);
     const original = existing.metadata;
     const isObject = original !== null && typeof original === 'object' && !Array.isArray(original);
@@ -285,10 +285,12 @@ export function mergeSessionSkillState(existing: SessionState | null, incoming: 
 }
 
 export function saveSessionAction(db: DatabaseHandle, sessionId: string, state: SessionState): void {
-  const session = getSession(db, sessionId);
-  if (!session) throw new ChatV2Error('SessionNotFound', sessionId);
-  const existing = loadSessionState(db, sessionId);
-  saveSessionState(db, sessionId, mergeSessionSkillState(existing, state));
+  // A late autosave from another window must not replace the draft held in trash.
+  databaseOperation(() => db.transaction(tx => {
+    if (!getSession(tx, sessionId, 'history')) throw new ChatV2Error('SessionNotFound', sessionId);
+    const existing = loadSessionState(tx, sessionId);
+    saveSessionState(tx, sessionId, mergeSessionSkillState(existing, state));
+  }, { behavior: 'immediate' }));
 }
 
 // ============================================================

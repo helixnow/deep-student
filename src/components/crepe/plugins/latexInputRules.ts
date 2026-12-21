@@ -4,8 +4,13 @@ import { TextSelection, type EditorState, type Transaction } from '@milkdown/pro
 
 const INLINE_CODE_MARK_NAMES = new Set(['inlineCode', 'code']);
 
-/** Crepe `CrepeFeature.Latex` 内置单美元 InputRule 源码特征（缺少对 `$$` 与 `\uFFFC` 的守卫） */
-const CREPE_DEFAULT_MATH_INLINE_SOURCE = '(?:\\$)([^$]+)(?:\\$)$';
+/** Match only Crepe's single-dollar rule. The 7.26 pattern excludes
+ * embedded atoms, but still consumes a price range and the inner dollars
+ * of a display equation. Replacing it prevents a second conversion pass. */
+const CREPE_DEFAULT_MATH_INLINE_SOURCES = new Set([
+  /(?:\$)([^$]+)(?:\$)$/.source,
+  /\$([^\s$\uFFFC](?:[^$\uFFFC]*[^\s$\uFFFC])?)\$$/.source,
+]);
 
 /**
  * 合并版安全 LaTeX 输入规则（1:1 替换默认 `mathInlineInputRule`，保持 `inputRulesCtx` 长度不变）：
@@ -250,7 +255,7 @@ export function patchCrepeLatexInputRules(rules: InputRule[], schema: Schema): v
 
   const nextRules = rules.map((rule) => {
     const internal = rule as unknown as InternalInputRule;
-    if (!replaced && internal.match?.source === CREPE_DEFAULT_MATH_INLINE_SOURCE) {
+    if (!replaced && CREPE_DEFAULT_MATH_INLINE_SOURCES.has(internal.match?.source)) {
       replaced = true;
       return safeRule;
     }

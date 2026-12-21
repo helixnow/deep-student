@@ -99,6 +99,9 @@
   transform: translateX(-50%);
   z-index: calc(var(--wb-z-menubar-flyout, 9150) + 1);
   min-width: 184px;
+  max-height: calc(100dvh - var(--wb-menubar-height, 32px) - 16px - env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: var(--wb-glass-edge), var(--wb-shadow-popover);
 }
 

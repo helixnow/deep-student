@@ -66,6 +66,7 @@ import { KERNEL_ONLY_SERVICES } from './kernel.ts';
 import { assertInstallable, parseVersion, type PluginManifest } from './manifest.ts';
 import { workshopDirectoryWithin } from './workshop-paths.ts';
 import { pluginExecution } from './plugin-execution.ts';
+import { createHostFetch } from '../platform/http/api.ts';
 import { fetchRemotePackArchive } from '../plugins/plugin-workshop/src/remote-pack-fetch.ts';
 
 export const PLUGIN_MANAGER_INSTALL_URL_COMMAND = 'plugin:manager|install-url';
@@ -1174,7 +1175,9 @@ export class PluginAdmin {
     }
     let downloaded: Awaited<ReturnType<typeof fetchRemotePackArchive>>;
     try {
-      downloaded = await fetchRemotePackArchive(url);
+      downloaded = await fetchRemotePackArchive(url, {
+        fetchImpl: createHostFetch(() => this.runtime.ctx.get('http'), { destination: 'public', allowLoopback: false }),
+      });
     } catch (error) {
       const message = errorText(error);
       const code = /^([A-Z][A-Z0-9_]+):/.exec(message)?.[1] ?? 'REMOTE_PACK_FETCH_FAILED';

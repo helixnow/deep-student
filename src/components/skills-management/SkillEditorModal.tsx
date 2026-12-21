@@ -5,24 +5,22 @@
  * 支持 embeddedMode 用于移动端三屏布局
  */
 
-import React, { useState, useCallback, useEffect, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsDialog } from '../ui/DsDialog';
 import { Input } from '../ui/shad/Input';
 import { DsButton } from '@/components/ui/DsButton';
-import { Switch } from '../ui/shad/Switch';
 import { Label } from '../ui/shad/Label';
 import { Textarea } from '../ui/shad/Textarea';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '../ui/shad/Tabs';
-import TagInput from '../ui/shad/TagInput';
+import { SkillIdListInput } from './SkillIdListInput';
 import { CustomScrollArea } from '../custom-scroll-area';
 import { FileText, Gear, Trash, X, Wrench } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
-import { showGlobalNotification } from '../UnifiedNotification';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import type { SkillDefinition, SkillLocation } from '@/features/chat/skills/types';
 import {
-  normalizeSkillIdList, SkillDiscardDialog, useSkillEditorDraft, useSkillEditorPosition, type SkillEditorDraftProps, type SkillFormData,
+  SkillActivationField, SkillPriorityField, SkillDiscardDialog, useSkillEditorForm, useSkillTextarea, type SkillEditorDraftProps, type SkillFormData, type SkillEditorPosition,
 } from './skillEditorDraft';
 export type { SkillFormData } from './skillEditorDraft';
 import { EmbeddedToolsEditor } from './EmbeddedToolsEditor';
@@ -54,69 +52,6 @@ export interface SkillEditorModalProps extends SkillEditorDraftProps {
   requestCloseRef?: React.MutableRefObject<(() => void) | null>;
 }
 
-// ============================================================================
-// 验证函数
-// ============================================================================
-
-interface ValidationErrors {
-  id?: string;
-  name?: string;
-  description?: string;
-  content?: string;
-}
-
-function validateForm(
-  data: SkillFormData,
-  isEdit: boolean,
-  isBuiltinSkill: boolean,
-  t: (key: string, ...args: unknown[]) => string
-): ValidationErrors {
-  const errors: ValidationErrors = {};
-
-  const trimmedId = data.id.trim();
-  const trimmedName = data.name.trim();
-  const trimmedDesc = data.description.trim();
-  const trimmedContent = data.content.trim();
-
-  // ID 验证（仅创建模式，与后端目录/元数据要求保持一致）
-  if (!isEdit) {
-    if (!trimmedId) {
-      errors.id = t('skills:validation.id_required');
-    } else if (!/^[a-z0-9-]+$/.test(trimmedId)) {
-      errors.id = t('skills:validation.id_invalid');
-    } else if (trimmedId.length > 64) {
-      errors.id = t('skills:validation.id_invalid');
-    }
-  }
-
-  // 名称验证
-  // 支持中英文等自然语言名称，仅限制长度并过滤保留字
-  if (!trimmedName) {
-    errors.name = t('skills:validation.name_required');
-  } else if (trimmedName.length > 64) {
-    errors.name = t('skills:validation.name_too_long');
-  } else if (!isBuiltinSkill) {
-    if (/(deep-student|deepstudent)/i.test(trimmedName)) {
-      errors.name = t('skills:validation.name_reserved');
-    }
-  }
-
-  // 描述验证（后端上限 1024）
-  if (!trimmedDesc) {
-    errors.description = t('skills:validation.description_required');
-  } else if (trimmedDesc.length > 1024) {
-    errors.description = t('skills:validation.description_too_long');
-  }
-
-  // 指令正文验证（不允许空白正文导致保存后空技能）
-  if (!trimmedContent) {
-    errors.content = t('skills:validation.content_required');
-  }
-
-  return errors;
-}
-
-// ============================================================================
 // 组件
 // ============================================================================
 
@@ -124,7 +59,6 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
   open,
   onOpenChange,
   skill,
-  location,
   onSave,
   onDelete,
   embeddedMode = false,
@@ -132,137 +66,44 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
   draftRef,
   positionRef,
   onDirtyChange,
+  onComposingChange,
   saveState,
   deleteConfirmation,
 }) => {
   const { t } = useTranslation(['skills', 'common']);
   const isEdit = Boolean(skill);
-  const dialogHeight = 'min(88vh, 760px)';
-  const dialogMaxHeight = 'min(90vh, 800px)';
 
-  // 表单状态
-  const {
-    formData, setFormData, isDirty, confirmDiscard, setConfirmDiscard, isSaving, setIsSaving, savingRef,
-  } = useSkillEditorDraft(open, skill, { draftRef, onDirtyChange, saveState });
-  const { fieldId, fieldEvents } = useSkillEditorPosition(open, positionRef);
-  const [errors, setErrors] = useState<ValidationErrors>({});
-  const [activeTab, setActiveTab] = useState<string>(() =>
-    positionRef?.current?.field === 'content' ? 'content' : 'basic');
-
-  // Refs for auto-grow textareas in embedded mode
-  const descriptionRef = useRef<HTMLTextAreaElement>(null);
-  const contentRef = useRef<HTMLTextAreaElement>(null);
-
-  // Auto-grow textarea helper
-  const autoGrow = useCallback((textarea: HTMLTextAreaElement | null) => {
-    if (!textarea || !embeddedMode) return;
-    textarea.style.height = 'auto';
-    textarea.style.height = `${textarea.scrollHeight}px`;
-  }, [embeddedMode]);
-
-  // Auto-grow on content change
-  useEffect(() => {
-    if (embeddedMode) {
-      autoGrow(descriptionRef.current);
-    }
-  }, [formData.description, embeddedMode, autoGrow]);
-
-  useEffect(() => {
-    if (embeddedMode) {
-      autoGrow(contentRef.current);
-    }
-  }, [formData.content, embeddedMode, autoGrow]);
-
-  useEffect(() => {
-    setErrors({});
-    setActiveTab(positionRef?.current?.field === 'content' ? 'content' : 'basic');
-  }, [skill, open, positionRef]);
-
-  // 更新字段
-  const updateField = useCallback(<K extends keyof SkillFormData>(
-    field: K,
-    value: SkillFormData[K]
-  ) => {
-    if (savingRef.current || deleteConfirmation) return;
-    setFormData((prev) => ({ ...prev, [field]: value }));
-    // 清除该字段的错误
-    if (errors[field as keyof ValidationErrors]) {
-      setErrors((prev) => ({ ...prev, [field]: undefined }));
-    }
-  }, [errors, savingRef, deleteConfirmation, setFormData]);
-
-  // 判断是否为内置技能
   const isBuiltinSkill = skill?.isBuiltin === true;
+  const [activeTab, setActiveTab] = useState<string>(() => {
+    const field = positionRef?.current?.field;
+    return field === 'content' ? 'content' : field?.startsWith('tool-') ? 'tools' : 'basic';
+  });
+  const tabs = useRef<Record<string, SkillEditorPosition | null>>({});
+  const onClose = useCallback(() => onOpenChange(false), [onOpenChange]);
 
-  // 处理保存
-  const handleSubmit = useCallback(async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (savingRef.current || isSaving || deleteConfirmation) return;
+  const {
+    fieldId, formProps, listProps, formData, errors, updateField, suggestId,
+    isSaving, confirmDiscard, setConfirmDiscard, handleCloseRequest,
+  } = useSkillEditorForm({
+    open, skill, draftRef, positionRef, onDirtyChange, onComposingChange, saveState, deleteConfirmation,
+    onSave, onClose, setActiveTab,
+  });
 
-    // 验证（内置技能放宽 name 格式验证）
-    const validationErrors = validateForm(formData, isEdit, isBuiltinSkill, t as any);
-    if (Object.keys(validationErrors).length > 0) {
-      setErrors(validationErrors);
-      // 如果基本信息有错误，切换到基本信息标签；仅指令正文缺失时切换到内容标签
-      if (validationErrors.id || validationErrors.name || validationErrors.description) {
-        setActiveTab('basic');
-      } else if (validationErrors.content) {
-        setActiveTab('content');
-      }
-      return;
+  const descriptionRef = useSkillTextarea(formData.description, embeddedMode && activeTab === 'basic');
+  const contentRef = useSkillTextarea(formData.content, embeddedMode && activeTab === 'content');
+
+  useLayoutEffect(() => {
+    const last = tabs.current[activeTab];
+    if (!last || last.start === null || last.end === null) return;
+    const input = document.getElementById(`${fieldId}-${last.field}`);
+    if (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement) {
+      input.setSelectionRange(last.start, last.end, last.direction ?? 'none');
     }
-
-    const trimmedPayload = {
-      ...formData,
-      id: formData.id.trim(),
-      name: formData.name.trim(),
-      description: formData.description.trim(),
-      version: formData.version?.trim(),
-      author: formData.author?.trim(),
-      skillType: formData.skillType,
-      relatedSkills: normalizeSkillIdList(formData.relatedSkills),
-      dependencies: normalizeSkillIdList(formData.dependencies),
-      allowedTools: normalizeSkillIdList(formData.allowedTools),
-      content: formData.content.trim(),
-      embeddedTools: formData.embeddedTools,
-    };
-
-    savingRef.current = true;
-    setIsSaving(true);
-    try {
-      await onSave(trimmedPayload);
-      onOpenChange(false);
-    } catch (error) {
-      console.error('[SkillEditor] 保存失败:', error);
-      // 操作闭环：保存失败必须有可见反馈（成功通知由 onSave 内部发出）
-      showGlobalNotification(
-        'error',
-        t('skills:management.save_failed'),
-        String(error),
-      );
-    } finally {
-      savingRef.current = false;
-      setIsSaving(false);
-    }
-  }, [formData, isEdit, isBuiltinSkill, isSaving, savingRef, setIsSaving, deleteConfirmation, onSave, onOpenChange, t]);
-
-  // 处理取消
-  const handleCancel = useCallback(() => {
-    if (savingRef.current || isSaving) return;
-    if (deleteConfirmation) {
-      deleteConfirmation.onCancel();
-      return;
-    }
-    if (isDirty) {
-      setConfirmDiscard(true);
-      return;
-    }
-    onOpenChange(false);
-  }, [isDirty, isSaving, savingRef, deleteConfirmation, onOpenChange, setConfirmDiscard]);
+  }, [activeTab, fieldId]);
 
   // 保持最新的取消逻辑，供返回键 / 页面顶栏返回箭头调用（注册保持稳定）
-  const handleCancelRef = useRef(handleCancel);
-  handleCancelRef.current = handleCancel;
+  const handleCloseRequestRef = useRef(handleCloseRequest);
+  handleCloseRequestRef.current = handleCloseRequest;
 
   // 保活可见性守卫锚点：skills-management 保活隐藏后编辑器可能带着 open=true
   // 滞留在隐藏层里，返回键 handler 须先确认嵌入根节点可见才消费事件
@@ -281,11 +122,11 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
       const el = embeddedRootRef.current;
       if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
       if (window.getComputedStyle(el).visibility === 'hidden') return false;
-      handleCancelRef.current();
+      handleCloseRequestRef.current();
       return true;
     }, BACK_PRIORITY.overlay);
     if (requestCloseRef) {
-      requestCloseRef.current = () => handleCancelRef.current();
+      requestCloseRef.current = () => handleCloseRequestRef.current();
     }
     return () => {
       unregister();
@@ -297,29 +138,13 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
 
   const handleModalOpenChange = useCallback((nextOpen: boolean) => {
     if (nextOpen) onOpenChange(true);
-    else handleCancel();
-  }, [handleCancel, onOpenChange]);
-
-  // 根据名称生成建议 ID
-  const suggestId = useCallback(() => {
-    if (isEdit) return;
-    const suggested = formData.name
-      .toLowerCase()
-      .replace(/\s+/g, '-')
-      .replace(/[^a-z0-9_-]/g, '')
-      .slice(0, 32);
-    if (suggested && !formData.id) {
-      updateField('id', suggested);
-    }
-  }, [formData.name, formData.id, isEdit, updateField]);
+    else handleCloseRequest();
+  }, [handleCloseRequest, onOpenChange]);
 
   // 表单内容
   const formContent = (
     <form
-      {...fieldEvents}
-      ref={(node) => { node?.toggleAttribute('inert', isSaving); }}
-      aria-busy={isSaving}
-      onSubmit={handleSubmit}
+      {...formProps}
       className={cn(
         deleteConfirmation && '!hidden',
         'flex h-full flex-col min-h-0 overflow-hidden bg-gradient-to-b from-background via-background to-background/98',
@@ -338,9 +163,10 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
             type="button"
             variant="ghost"
             size="icon"
-            onClick={handleCancel}
+            onClick={handleCloseRequest}
+            aria-label={t('common:actions.close')}
             disabled={isSaving}
-            className="w-8 h-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 rounded-full text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
+            className="rounded-full text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
           >
             <X size={18} />
           </DsButton>
@@ -351,35 +177,39 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
       <Tabs
         value={activeTab}
         onValueChange={(tab) => {
-          if (positionRef) positionRef.current = {
-            field: tab === 'content' ? 'content' : isEdit ? 'name' : 'id',
-            start: null, end: null, direction: null,
-          };
+          if (positionRef && tab !== activeTab) {
+            tabs.current[activeTab] = positionRef.current;
+            positionRef.current = tabs.current[tab] ?? {
+              highlight: positionRef.current?.highlight,
+              field: tab === 'content' ? 'content' : tab === 'tools' ? 'tool-add' : isEdit ? 'name' : 'id',
+              start: null, end: null, direction: null,
+            };
+          }
           setActiveTab(tab);
         }}
         className="flex-1 flex flex-col min-h-0"
       >
         <div className="flex-none px-4 pt-3 border-b border-border/20 bg-gradient-to-b from-background/80 to-background">
-          <TabsList className="bg-muted/20 border border-border/30 rounded-xl px-1.5 py-1 h-auto gap-2 shadow-sm">
+          <TabsList className="@container bg-muted/20 border border-border/30 rounded-xl px-1.5 py-1 h-auto gap-1 shadow-sm">
             <TabsTrigger
               value="basic"
-              className="max-lg:min-h-11 [@media(pointer:coarse)]:!min-h-11 data-[state=active]:bg-background data-[state=active]:shadow-sm data-[state=active]:border-border/50 data-[state=active]:text-foreground border border-transparent rounded-lg px-3 py-2 transition-colors font-medium text-muted-foreground text-sm hover:text-foreground/80"
+              className="max-lg:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] data-[state=active]:bg-background data-[state=active]:shadow-sm data-[state=active]:border-border/50 data-[state=active]:text-foreground border border-transparent rounded-lg px-2 @xs:px-3 py-2 transition-colors font-medium text-muted-foreground text-sm hover:text-foreground/80"
             >
-              <Gear size={14} className="mr-1.5" />
+              <Gear size={14} className="mr-1.5 hidden @xs:inline" />
               {t('skills:editor.tab_basic')}
             </TabsTrigger>
             <TabsTrigger
               value="content"
-              className="max-lg:min-h-11 [@media(pointer:coarse)]:!min-h-11 data-[state=active]:bg-background data-[state=active]:shadow-sm data-[state=active]:border-border/50 data-[state=active]:text-foreground border border-transparent rounded-lg px-3 py-2 transition-colors font-medium text-muted-foreground text-sm hover:text-foreground/80"
+              className="max-lg:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] data-[state=active]:bg-background data-[state=active]:shadow-sm data-[state=active]:border-border/50 data-[state=active]:text-foreground border border-transparent rounded-lg px-2 @xs:px-3 py-2 transition-colors font-medium text-muted-foreground text-sm hover:text-foreground/80"
             >
-              <FileText size={14} className="mr-1.5" />
+              <FileText size={14} className="mr-1.5 hidden @xs:inline" />
               {t('skills:editor.tab_content')}
             </TabsTrigger>
             <TabsTrigger
               value="tools"
-              className="max-lg:min-h-11 [@media(pointer:coarse)]:!min-h-11 data-[state=active]:bg-background data-[state=active]:shadow-sm data-[state=active]:border-border/50 data-[state=active]:text-foreground border border-transparent rounded-lg px-3 py-2 transition-colors font-medium text-muted-foreground text-sm hover:text-foreground/80"
+              className="max-lg:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] data-[state=active]:bg-background data-[state=active]:shadow-sm data-[state=active]:border-border/50 data-[state=active]:text-foreground border border-transparent rounded-lg px-2 @xs:px-3 py-2 transition-colors font-medium text-muted-foreground text-sm hover:text-foreground/80"
             >
-              <Wrench size={14} className="mr-1.5" />
+              <Wrench size={14} className="mr-1.5 hidden @xs:inline" />
               {t('skills:editor.tab_tools')}
               {formData.embeddedTools && formData.embeddedTools.length > 0 && (
                 <span className="ml-1.5 text-2xs bg-primary/20 text-primary px-1.5 py-0.5 rounded-full">
@@ -394,7 +224,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
           className="flex-1 min-h-0"
           viewportClassName="pr-2 pb-10"
         >
-          <div className="p-4">
+          <div className="@container/skill p-4 [overflow-wrap:anywhere]">
             {/* 基本信息标签 */}
             <TabsContent value="basic" className="mt-0 space-y-4 focus-visible:outline-none">
               {/* ID 字段（仅创建模式） */}
@@ -404,7 +234,9 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                     {t('skills:editor.id')} *
                   </Label>
                   <Input
-                    id={`${fieldId}-id`} aria-describedby={`${fieldId}-id-hint`}
+                    id={`${fieldId}-id`}
+                    aria-invalid={Boolean(errors.id)}
+                    aria-describedby={`${fieldId}-id-hint${errors.id ? ` ${fieldId}-id-error` : ''}`}
                     value={formData.id}
                     onChange={(e) => updateField('id', (e.target as HTMLInputElement).value)}
                     placeholder={t('skills:editor.id_placeholder')}
@@ -414,7 +246,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                     )}
 />
                   {errors.id && (
-                    <p className="text-xs text-destructive">{errors.id}</p>
+                    <p id={`${fieldId}-id-error`} role="alert" className="text-xs text-destructive">{errors.id}</p>
                   )}
                   <p id={`${fieldId}-id-hint`} className="text-2xs text-muted-foreground/60">
                     {t('skills:editor.id_hint')}
@@ -432,6 +264,8 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                 )}
                 <Input
                   id={`${fieldId}-name`}
+                  aria-invalid={Boolean(errors.name)}
+                  aria-describedby={errors.name ? `${fieldId}-name-error` : undefined}
                   value={formData.name}
                   onChange={(e) => updateField('name', (e.target as HTMLInputElement).value)}
                   onBlur={suggestId}
@@ -442,7 +276,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                   )}
 />
                 {errors.name && (
-                  <p className="text-xs text-destructive">{errors.name}</p>
+                  <p id={`${fieldId}-name-error`} role="alert" className="text-xs text-destructive">{errors.name}</p>
                 )}
               </div>
 
@@ -453,12 +287,11 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                 </Label>
                 <Textarea
                   id={`${fieldId}-description`}
+                  aria-invalid={Boolean(errors.description)}
+                  aria-describedby={errors.description ? `${fieldId}-description-error` : undefined}
                   ref={descriptionRef}
                   value={formData.description}
-                  onChange={(e) => {
-                    updateField('description', (e.target as HTMLTextAreaElement).value);
-                    if (embeddedMode) autoGrow(e.target as HTMLTextAreaElement);
-                  }}
+                  onChange={(e) => updateField('description', e.currentTarget.value)}
                   placeholder={t('skills:editor.description_placeholder')}
                   rows={embeddedMode ? undefined : 2}
                   className={cn(
@@ -468,7 +301,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                   )}
 />
                 {errors.description && (
-                  <p className="text-xs text-destructive">{errors.description}</p>
+                  <p id={`${fieldId}-description-error`} role="alert" className="text-xs text-destructive">{errors.description}</p>
                 )}
                 <p className="text-2xs text-muted-foreground/60 text-right">
                   {formData.description.length}/1024
@@ -476,7 +309,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
               </div>
 
               {/* 版本和作者 */}
-              <div className="grid gap-4 md:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 @lg/skill:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor={`${fieldId}-version`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                     {t('skills:editor.version')}
@@ -504,41 +337,26 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
               </div>
 
               {/* 优先级 */}
-              <div className="space-y-2">
-                <Label htmlFor={`${fieldId}-priority`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
-                  {t('skills:editor.priority')}
-                </Label>
-                <Input
-                  id={`${fieldId}-priority`} aria-describedby={`${fieldId}-priority-hint`}
-                  type="number"
-                  min={1}
-                  max={10}
-                  value={formData.priority}
-                  onChange={(e) => {
-                    const value = parseInt((e.target as HTMLInputElement).value, 10);
-                    if (!isNaN(value)) {
-                      updateField('priority', Math.max(1, Math.min(10, value)));
-                    }
-                  }}
-                  className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-background transition-colors h-10 w-24"
-/>
-                <p id={`${fieldId}-priority-hint`} className="text-2xs text-muted-foreground/60">
-                  {t('skills:editor.priority_hint')}
-                </p>
-              </div>
+              <SkillPriorityField
+                id={`${fieldId}-priority`}
+                value={formData.priority}
+                initialValue={skill?.priority}
+                error={errors.priority}
+                onChange={(priority) => updateField('priority', priority)}
+              />
 
               {/* 组合关系 */}
-              <div className="grid gap-4 md:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 @lg/skill:grid-cols-2">
                 <div className="space-y-2">
                   <span id={`${fieldId}-skill_type`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                     {t('skills:editor.skill_type')}
                   </span>
-                  <div role="group" aria-labelledby={`${fieldId}-skill_type`} className="grid grid-cols-2 gap-2">
+                  <div role="group" aria-labelledby={`${fieldId}-skill_type`} className="grid grid-cols-1 gap-2 @[15rem]/skill:grid-cols-2">
                     <DsButton
                       type="button"
                       aria-pressed={formData.skillType === 'standalone'} variant={formData.skillType === 'standalone' ? 'default' : 'ghost'}
                       onClick={() => updateField('skillType', 'standalone')}
-                      className="w-full [@media(pointer:coarse)]:!min-h-11"
+                      className="w-full px-2 aria-pressed:bg-primary/15 aria-pressed:text-primary"
                     >
                       {t('skills:editor.skill_type_standalone')}
                     </DsButton>
@@ -546,7 +364,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                       type="button"
                       aria-pressed={formData.skillType === 'composite'} variant={formData.skillType === 'composite' ? 'default' : 'ghost'}
                       onClick={() => updateField('skillType', 'composite')}
-                      className="w-full [@media(pointer:coarse)]:!min-h-11"
+                      className="w-full px-2 aria-pressed:bg-primary/15 aria-pressed:text-primary"
                     >
                       {t('skills:editor.skill_type_composite')}
                     </DsButton>
@@ -559,12 +377,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                   <Label htmlFor={`${fieldId}-dependencies`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                     {t('skills:editor.dependencies')}
                   </Label>
-                  <TagInput
-                    id={`${fieldId}-dependencies`} aria-describedby={`${fieldId}-dependencies-hint`}
-                    value={formData.dependencies ?? []}
-                    onChange={(next) => updateField('dependencies', next)}
-                    placeholder={t('skills:editor.skill_list_placeholder')}
-/>
+                  <SkillIdListInput id={`${fieldId}-dependencies`} {...listProps('dependencies')} />
                   <p id={`${fieldId}-dependencies-hint`} className="text-2xs text-muted-foreground/60">
                     {t('skills:editor.dependencies_hint')}
                   </p>
@@ -575,37 +388,17 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                 <Label htmlFor={`${fieldId}-related_skills`} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider">
                   {t('skills:editor.related_skills')}
                 </Label>
-                <TagInput
-                  id={`${fieldId}-related_skills`} aria-describedby={`${fieldId}-related_skills-hint`}
-                  value={formData.relatedSkills ?? []}
-                  onChange={(next) => updateField('relatedSkills', next)}
-                  placeholder={t('skills:editor.skill_list_placeholder')}
-/>
+                <SkillIdListInput id={`${fieldId}-related_skills`} {...listProps('relatedSkills')} />
                 <p id={`${fieldId}-related_skills-hint`} className="text-2xs text-muted-foreground/60">
                   {t('skills:editor.related_skills_hint')}
                 </p>
               </div>
 
-              {/* 禁用自动激活 */}
-              <div className="flex items-center justify-between p-4 rounded-xl border border-border/40 hover:border-border/60 transition-colors">
-                <div className="space-y-1">
-                  {/* htmlFor 关联 Switch：点标签即切换；触屏标签自身抬到 44px 命中高度 */}
-                  <Label
-                    htmlFor={`${fieldId}-disable-auto`}
-                    className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11"
-                  >
-                    {t('skills:editor.disable_auto_invoke')}
-                  </Label>
-                  <p className="text-xs text-muted-foreground/70">
-                    {t('skills:editor.disable_auto_invoke_hint')}
-                  </p>
-                </div>
-                <Switch
-                  id={`${fieldId}-disable-auto`}
-                  checked={formData.disableAutoInvoke}
-                  onCheckedChange={(checked) => updateField('disableAutoInvoke', checked)}
-/>
-              </div>
+              <SkillActivationField
+                id={`${fieldId}-disable-auto`}
+                checked={formData.disableAutoInvoke}
+                onChange={(value) => updateField('disableAutoInvoke', value)}
+              />
             </TabsContent>
 
             {/* 内容标签 */}
@@ -619,12 +412,10 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                   ref={contentRef}
                   data-testid="skill-content-textarea"
                   value={formData.content}
-                  onChange={(e) => {
-                    updateField('content', (e.target as HTMLTextAreaElement).value);
-                    if (embeddedMode) autoGrow(e.target as HTMLTextAreaElement);
-                  }}
+                  onChange={(e) => updateField('content', e.currentTarget.value)}
                   placeholder={t('skills:editor.content_placeholder')}
                   aria-invalid={Boolean(errors.content)}
+                  aria-describedby={errors.content ? `${fieldId}-content-error` : undefined}
                   className={cn(
                     'bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-background transition-colors font-mono text-sm',
                     embeddedMode ? 'overflow-hidden resize-none min-h-[200px]' : 'resize-none flex-1 min-h-[300px]',
@@ -632,7 +423,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
                   )}
 />
                 {errors.content && (
-                  <p role="alert" data-testid="skill-content-error" className="text-xs text-destructive flex-none">
+                  <p role="alert" id={`${fieldId}-content-error`} data-testid="skill-content-error" className="text-xs text-destructive flex-none">
                     {errors.content}
                   </p>
                 )}
@@ -645,6 +436,9 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
             {/* 绑定工具标签 */}
             <TabsContent value="tools" className="mt-0 focus-visible:outline-none">
               <EmbeddedToolsEditor
+                fieldId={fieldId}
+                positionRef={positionRef}
+                error={errors.embeddedTools}
                 tools={formData.embeddedTools || []}
                 onChange={(tools) => updateField('embeddedTools', tools)}
 />
@@ -672,7 +466,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
               data-testid="skill-editor-delete"
               onClick={() => onDelete(skill)}
               disabled={isSaving}
-              className="gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive [@media(pointer:coarse)]:!min-h-11"
+              className="gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive"
             >
               <Trash size={15} />
               <span>{t('skills:management.delete')}</span>
@@ -683,16 +477,16 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
           <DsButton
             type="button"
             variant="ghost"
-            onClick={handleCancel}
+            onClick={handleCloseRequest}
             disabled={isSaving}
-            className="hover:bg-[var(--interactive-hover)] text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:!min-h-11"
+            className="hover:bg-[var(--interactive-hover)] text-muted-foreground hover:text-foreground"
           >
             {t('common:actions.cancel')}
           </DsButton>
           <DsButton
             type="submit"
             disabled={isSaving}
-            className="min-w-[100px] shadow-md hover:shadow-lg transition-colors [@media(pointer:coarse)]:!min-h-11"
+            className="min-w-[100px] shadow-md hover:shadow-lg transition-colors"
           >
             {isSaving
               ? t('common:actions.saving')
@@ -729,6 +523,7 @@ export const SkillEditorModal: React.FC<SkillEditorModalProps> = ({
       onOpenChange={handleModalOpenChange}
       closeOnOverlay={false}
       showClose={false}
+      aria-label={t(isEdit ? 'skills:management.edit' : 'skills:management.create')}
       maxWidth="max-w-[640px]"
       className="p-0 overflow-hidden"
     >

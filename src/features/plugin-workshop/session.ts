@@ -1,4 +1,5 @@
 import i18n from 'i18next';
+import { sessionTitleFromText } from '@/shared/chat/sessionTitleFromText';
 
 export interface WorkshopSessionTarget { pluginId: string; version: string; workshopId: string; revision: number }
 
@@ -91,8 +92,12 @@ export function resolveWorkshopSessionTitle(target?: WorkshopSessionTarget, expl
   return fallback;
 }
 
-export async function openWorkshopSession(port: WorkshopSessionPort, target?: WorkshopSessionTarget, prompt?: string): Promise<string> {
-  const title = resolveWorkshopSessionTitle(target);
+export async function openWorkshopSession(
+  port: WorkshopSessionPort, target?: WorkshopSessionTarget, prompt?: string, intent: 'prefill' | 'submit' = 'prefill',
+): Promise<string> {
+  const text = prompt?.trim();
+  // Name the new conversation at creation, before a later rename can race an automatic title update.
+  const title = sessionTitleFromText(text) ?? resolveWorkshopSessionTitle(target);
   const session = await port.create({
     mode: 'chat', title,
     metadata: { dstuWorkshop: { kind: target ? 'modify' : 'create', ...target } },
@@ -101,9 +106,13 @@ export async function openWorkshopSession(port: WorkshopSessionPort, target?: Wo
   if (target) await port.bindSession(target.workshopId, target.revision, session.id);
   // Only this new session is touched. Existing session input/attachments and global defaults are preserved.
   const activated = await port.activateSkill(session.id, 'dstu-plugin-development');
-  // RUST-FIX(RF-P6-manager-cards): conversation starters from the plugin manager arrive as an editable draft.
-  if (prompt?.trim()) await port.prefill?.(session.id, prompt.trim());
+  // Only starters are editable. An explicit request already has a recovery copy in WorkshopComposer.
+  if (text && intent === 'prefill') await port.prefill?.(session.id, text);
   port.navigate(session.id);
   if (!activated) throw new Error('WORKSHOP_SKILL_MISSING: workshop skill is not ready; the new conversation was kept');
+  if (text && intent === 'submit') {
+    if (!port.submit) throw new Error('WORKSHOP_UNAVAILABLE: direct submission is unavailable');
+    await port.submit(session.id, text);
+  }
   return session.id;
 }

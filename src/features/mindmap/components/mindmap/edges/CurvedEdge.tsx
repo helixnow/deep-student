@@ -19,7 +19,7 @@ import './edges.css';
  * 3. 按 Handle 的 Position 分轴计算张力：水平布局用 dx、垂直布局用 dy，
  *    上下布局（top/bottom）不再套用水平公式导致曲率粗糙。
  */
-function getMindMapPath({
+export function getMindMapControlPoints({
   sourceX,
   sourceY,
   sourcePosition,
@@ -33,7 +33,7 @@ function getMindMapPath({
   targetX: number;
   targetY: number;
   targetPosition: Position;
-}): string {
+}) {
   const dx = Math.abs(targetX - sourceX);
   const dy = Math.abs(targetY - sourceY);
 
@@ -86,7 +86,7 @@ function getMindMapPath({
       break;
   }
 
-  return `M${sourceX},${sourceY} C${controlX1},${controlY1} ${controlX2},${controlY2} ${targetX},${targetY}`;
+  return { controlX1, controlY1, controlX2, controlY2 };
 }
 
 const CurvedEdgeComponent: React.FC<EdgeProps> = ({
@@ -102,7 +102,7 @@ const CurvedEdgeComponent: React.FC<EdgeProps> = ({
   markerStart,
   style,
 }) => {
-  const edgePath = getMindMapPath({
+  const { controlX1, controlY1, controlX2, controlY2 } = getMindMapControlPoints({
     sourceX,
     sourceY,
     sourcePosition,
@@ -110,6 +110,7 @@ const CurvedEdgeComponent: React.FC<EdgeProps> = ({
     targetY,
     targetPosition,
   });
+  const edgePath = `M${sourceX},${sourceY} C${controlX1},${controlY1} ${controlX2},${controlY2} ${targetX},${targetY}`;
 
   const edgeData = data as TreeEdgeVisualData | undefined;
   const emphasized = getEdgeEmphasis(data);

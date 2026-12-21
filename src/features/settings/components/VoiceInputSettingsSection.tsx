@@ -25,6 +25,7 @@ import {
 } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 
+import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { cn } from '@/utils/cn';
 import { formatShortcut, buildShortcutString } from '@/command-palette';
 import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
@@ -123,20 +124,37 @@ const Subsection: React.FC<{
 
 function StatusBar({
   support,
+  requestError,
   requestingAccess,
   onRequestAccess,
   t,
 }: {
   support: VoiceRecordingSupport | null;
+  requestError: string | null;
   requestingAccess: boolean;
   onRequestAccess: () => void;
   t: ReturnType<typeof useTranslation>['t'];
 }) {
   const { tone, label } = useMemo(() => {
+    if (requestingAccess) {
+      return {
+        tone: 'muted' as const,
+        label: t('chatV2:inputBar.voiceInput.awaitingMicrophone', { defaultValue: 'Waiting for microphone access' }),
+      };
+    }
+    if (requestError) {
+      return { tone: 'warn' as const, label: translatePermissionFailure(t, requestError) };
+    }
     if (!support) {
       return {
         tone: 'muted' as const,
         label: t('settings:voice_input.status.checking', { defaultValue: 'Checking microphone support…' }),
+      };
+    }
+    if (support.canRecord && support.permissionState === 'prompt') {
+      return {
+        tone: 'muted' as const,
+        label: t('settings:voice_input.permission_states.prompt', { defaultValue: 'Not requested yet' }),
       };
     }
     if (support.canRecord) {
@@ -168,7 +186,7 @@ function StatusBar({
         (code && map[code]) ??
         t('settings:voice_input.status.unavailable', { defaultValue: 'Recording backend unavailable' }),
     };
-  }, [support, t]);
+  }, [support, requestError, requestingAccess, t]);
 
   const labelClass =
     tone === 'ok'
@@ -178,19 +196,20 @@ function StatusBar({
         : 'text-muted-foreground/70';
 
   return (
-    <div className="flex items-center justify-between gap-3 py-2.5 px-1 rounded">
-      <div className="flex items-center gap-2 min-w-0">
-        <span className={cn('text-sm truncate', labelClass)}>{label}</span>
+    <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-1 rounded">
+      <div role="status" aria-atomic="true" className="min-w-0 flex-[1_1_12rem]">
+        <span className={cn('text-sm [overflow-wrap:anywhere]', labelClass)}>{label}</span>
       </div>
       <DsButton
         type="button"
         variant="primary"
         size="sm"
-        onClick={onRequestAccess}
-        disabled={requestingAccess}
-        className="shrink-0 rounded-xl border-primary/40 bg-primary/12 px-3 font-medium text-primary hover:bg-primary/20 [@media(pointer:coarse)]:!min-h-11"
+        onClick={() => { if (!requestingAccess) onRequestAccess(); }}
+        aria-disabled={requestingAccess}
+        aria-busy={requestingAccess}
+        className="max-w-full !h-auto !whitespace-normal py-2 rounded-xl border-primary/40 bg-primary/12 px-3 font-medium text-primary hover:bg-primary/20"
       >
-        {requestingAccess ? <CircleNotch size={14} className="animate-spin" /> : null}
+        {requestingAccess && <CircleNotch size={14} aria-hidden="true" className="animate-spin motion-reduce:animate-none" />}
         {t('settings:voice_input.request_access', { defaultValue: 'Request microphone access' })}
       </DsButton>
     </div>
@@ -276,7 +295,6 @@ function HotkeyModeSegmented({
       ariaLabel={t('settings:voice_input.trigger_mode_title', { defaultValue: 'Trigger Mode' })}
       value={value}
       onValueChange={onChange}
-      itemClassName="[@media(pointer:coarse)]:!min-h-11"
       options={segments.map((segment) => ({
         value: segment.mode,
         label: segment.label,
@@ -298,10 +316,11 @@ function HistoryEntryCard({
   onCopy: (entry: VoiceInputHistoryEntry) => void;
   copyLabel: string;
 }) {
+  const metadataId = React.useId();
   return (
     <div className="py-2.5 px-1 rounded">
       <div className="mb-1 flex items-start justify-between gap-3">
-        <div className="text-xs text-muted-foreground/70">
+        <div id={metadataId} className="min-w-0 text-xs text-muted-foreground/70 [overflow-wrap:anywhere]">
           {formatVoiceHistoryTime(entry.createdAt)}
           {entry.providerId ? ` · ${entry.providerId}` : ''}
           {entry.model ? ` · ${entry.model}` : ''}
@@ -309,7 +328,7 @@ function HistoryEntryCard({
             ? ` · ${Math.max(1, Math.round(entry.durationMs / 1000))}s`
             : ''}
         </div>
-        <DsButton type="button" variant="outline" size="sm" onClick={() => onCopy(entry)} className="[@media(pointer:coarse)]:!min-h-11">
+        <DsButton type="button" variant="outline" size="sm" aria-describedby={metadataId} onClick={() => onCopy(entry)} className="shrink-0">
           <Copy size={14} />
           {copyLabel}
         </DsButton>
@@ -340,67 +359,78 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
   const [vocabularyDraft, setVocabularyDraft] = useState('');
   const [hotkeyEditing, setHotkeyEditing] = useState(false);
   const [hotkeyDraft, setHotkeyDraft] = useState(DEFAULT_VOICE_INPUT_CONFIG.hotkey);
-  const [hotkeyDirty, setHotkeyDirty] = useState(false);
+  const hotkeyDirty = useRef(false);
   const [maxDurationDraft, setMaxDurationDraft] = useState(
     () => String(DEFAULT_VOICE_INPUT_CONFIG.maxDurationMs),
   );
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const savedConfigRef = useRef<VoiceInputConfig>(DEFAULT_VOICE_INPUT_CONFIG);
 
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [requestError, setRequestError] = useState<string | null>(null);
+  const [historyState, setHistoryState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [clearing, setClearing] = useState(false);
+  const versions = useRef({ support: 0, history: 0 });
+
   const refreshSupport = useCallback(async () => {
-    const nextSupport = await detectVoiceRecordingSupport();
-    setSupport(nextSupport);
+    const version = ++versions.current.support;
+    try {
+      const next = await detectVoiceRecordingSupport();
+      if (version !== versions.current.support) return;
+      setSupport(next);
+      setRequestError(null);
+    } catch {
+      if (version === versions.current.support) setRequestError('recording-unavailable');
+    }
   }, []);
 
-  useRefreshOnReturn(refreshSupport);
+  useRefreshOnReturn(refreshSupport, !requestingAccess);
 
   const refreshHistory = useCallback(async () => {
-    const entries = await loadVoiceInputHistory();
-    setHistoryEntries(entries);
+    const version = ++versions.current.history;
+    try {
+      const entries = await loadVoiceInputHistory();
+      if (version !== versions.current.history) return;
+      setHistoryEntries(entries);
+      setHistoryState('ready');
+    } catch {
+      if (version === versions.current.history) setHistoryState('failed');
+    }
   }, []);
+
+  useEffect(() => {
+    const current = versions.current;
+    void refreshSupport();
+    void refreshHistory();
+    const off = addTypedEventListener(VOICE_INPUT_HISTORY_CHANGED_EVENT, () => {
+      void refreshHistory();
+    });
+    return () => {
+      current.support++;
+      current.history++;
+      off();
+    };
+  }, [refreshHistory, refreshSupport]);
 
   useEffect(() => {
     let disposed = false;
-
-    void (async () => {
-      try {
-        const [loadedConfig, loadedSupport, loadedHistory] = await Promise.all([
-          loadVoiceInputConfig(),
-          detectVoiceRecordingSupport(),
-          loadVoiceInputHistory(),
-        ]);
-        if (disposed) return;
-        savedConfigRef.current = loadedConfig;
-        setConfig(loadedConfig);
-        setHotkeyDraft(loadedConfig.hotkey);
-        setMaxDurationDraft(String(loadedConfig.maxDurationMs));
-        setVocabularyDraft(serializeVocabularyDraft(loadedConfig.dictationVocabulary));
-        setSupport(loadedSupport);
-        setHistoryEntries(loadedHistory);
-      } catch {
-        if (!disposed) {
-          showGlobalNotification(
-            'error',
-            t('settings:voice_input.load_failed', {
-              defaultValue: 'Failed to load voice input settings.',
-            })
-          );
-        }
-      } finally {
-        if (!disposed) setLoading(false);
-      }
-    })();
-
-    return () => {
-      disposed = true;
-    };
-  }, [t]);
-
-  useEffect(() => {
-    return addTypedEventListener(VOICE_INPUT_HISTORY_CHANGED_EVENT, () => {
-      void refreshHistory();
+    setLoading(true);
+    void loadVoiceInputConfig().then(loaded => {
+      if (disposed) return;
+      savedConfigRef.current = loaded;
+      setConfig(loaded);
+      setHotkeyDraft(loaded.hotkey);
+      setMaxDurationDraft(String(loaded.maxDurationMs));
+      setVocabularyDraft(serializeVocabularyDraft(loaded.dictationVocabulary));
+      setLoadFailed(false);
+    }).catch(() => {
+      if (!disposed) setLoadFailed(true);
+    }).finally(() => {
+      if (!disposed) setLoading(false);
     });
-  }, [refreshHistory]);
+    return () => { disposed = true; };
+  }, [reload]);
 
   const persist = useCallback(
     async (nextConfig: VoiceInputConfig) => {
@@ -456,7 +486,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
   const handleCopyHistoryEntry = useCallback(
     async (entry: VoiceInputHistoryEntry) => {
       try {
-        await navigator.clipboard.writeText(entry.text);
+        await copyTextToClipboard(entry.text);
         showGlobalNotification(
           'success',
           t('settings:voice_input.history_copy_success', { defaultValue: 'Dictation text copied.' })
@@ -474,9 +504,12 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
   );
 
   const handleClearHistory = useCallback(async () => {
+    setClearing(true);
     try {
       await clearVoiceInputHistory();
+      versions.current.history++;
       setHistoryEntries([]);
+      setHistoryState('ready');
       showGlobalNotification(
         'success',
         t('settings:voice_input.history_clear_success', {
@@ -490,13 +523,18 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
           defaultValue: 'Unable to clear recent dictation history.',
         })
       );
+    } finally {
+      setClearing(false);
     }
   }, [t]);
 
   const requestMicrophoneAccess = useCallback(async () => {
+    const version = ++versions.current.support;
     setRequestingAccess(true);
+    setRequestError(null);
     try {
       const nextSupport = await requestVoiceRecordingPermission();
+      if (version !== versions.current.support) return;
       setSupport(nextSupport);
       if (nextSupport.canRecord) {
         showGlobalNotification(
@@ -513,28 +551,86 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
         showGlobalNotification('error', translatePermissionFailure(t, reasonCode));
       }
     } catch (error) {
+      if (version !== versions.current.support) return;
       const code = error instanceof Error ? error.message : 'recording-unavailable';
+      setRequestError(code);
+      if (code === 'permission-denied') {
+        setSupport(current => current && {
+          ...current, canRecord: false, permissionState: 'denied', reasonCode: 'permission-denied',
+        });
+      }
       showGlobalNotification(
         code === 'permission-denied' || code === 'microphone-not-found' || code === 'microphone-busy'
           ? 'warning'
           : 'error',
         translatePermissionFailure(t, code)
       );
-      await refreshSupport();
     } finally {
-      setRequestingAccess(false);
+      if (version === versions.current.support) setRequestingAccess(false);
     }
-  }, [refreshSupport, t]);
+  }, [t]);
+
+  const retryLoad = (retry: () => void) => (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+      {t('settings:voice_input.load_failed', { defaultValue: 'Failed to load voice input settings.' })}
+      <DsButton type="button" variant="outline" size="sm" onClick={retry}>
+        {t('common:actions.retry', { defaultValue: 'Retry' })}
+      </DsButton>
+    </div>
+  );
+
+  const heading = (
+    <div className="flex flex-wrap items-start justify-between gap-x-3">
+      <div className="min-w-0 flex-[1_1_12rem]">
+        <GroupTitle
+          title={t('settings:voice_input.title', { defaultValue: 'Dictation' })}
+          description={t('settings:voice_input.description_short', {
+            defaultValue: 'Shortcuts, vocabulary, and history for dictation.',
+          })}
+        />
+      </div>
+      <div className="mb-3 flex max-w-full flex-wrap items-center gap-2 px-1">
+        <DsButton
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => openSettingsTab('models')}
+          className="rounded-lg border-border/65 bg-background/50 px-2.5 text-foreground hover:bg-muted/50"
+        >
+          <GearSix size={14} />
+          {t('settings:voice_input.open_model_settings', { defaultValue: 'Open Model Assignments' })}
+        </DsButton>
+        <DsButton
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => openSettingsTab('apis')}
+          className="rounded-lg border-border/65 bg-background/50 px-2.5 text-foreground hover:bg-muted/50"
+        >
+          <Wrench size={14} />
+          {t('settings:voice_input.open_api_settings', { defaultValue: 'Open API Settings' })}
+        </DsButton>
+        <DsButton
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => openSettingsTab('statistics')}
+          className="rounded-lg border-border/65 bg-background/50 px-2.5 text-foreground hover:bg-muted/50"
+        >
+          <ChartBar size={14} />
+          {t('settings:voice_input.open_usage_statistics', { defaultValue: 'Open Usage Statistics' })}
+        </DsButton>
+      </div>
+    </div>
+  );
 
   if (loading) {
     return (
       <section className={embedded ? undefined : 'mt-8'}>
-        <GroupTitle
-          title={t('settings:voice_input.title', { defaultValue: 'Dictation' })}
-        />
+        {heading}
         <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4">
-          <div className="flex items-center gap-2 py-3 px-1 text-sm text-muted-foreground">
-            <CircleNotch size={16} className="animate-spin" />
+          <div role="status" aria-busy="true" className="flex items-center gap-2 py-3 px-1 text-sm text-muted-foreground">
+            <CircleNotch size={16} aria-hidden="true" className="animate-spin motion-reduce:animate-none" />
             <span>
               {t('settings:voice_input.loading', {
                 defaultValue: 'Loading voice input settings…',
@@ -542,6 +638,15 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
             </span>
           </div>
         </div>
+      </section>
+    );
+  }
+
+  if (loadFailed) {
+    return (
+      <section className={embedded ? undefined : 'mt-8'}>
+        {heading}
+        {retryLoad(() => setReload(current => current + 1))}
       </section>
     );
   }
@@ -557,51 +662,13 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
 
   return (
     <section className={embedded ? undefined : 'mt-8'}>
-      <GroupTitle
-        title={t('settings:voice_input.title', { defaultValue: 'Dictation' })}
-        description={t('settings:voice_input.description_short', {
-          defaultValue: 'Shortcuts, vocabulary, and history for dictation.',
-        })}
-        actions={
-          <>
-            <DsButton
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => openSettingsTab('models')}
-              className="rounded-lg border-border/65 bg-background/50 px-2.5 text-foreground hover:bg-muted/50 [@media(pointer:coarse)]:!min-h-11"
-            >
-              <GearSix size={14} />
-              {t('settings:voice_input.open_model_settings', { defaultValue: 'Open Model Assignments' })}
-            </DsButton>
-            <DsButton
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => openSettingsTab('apis')}
-              className="rounded-lg border-border/65 bg-background/50 px-2.5 text-foreground hover:bg-muted/50 [@media(pointer:coarse)]:!min-h-11"
-            >
-              <Wrench size={14} />
-              {t('settings:voice_input.open_api_settings', { defaultValue: 'Open API Settings' })}
-            </DsButton>
-            <DsButton
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => openSettingsTab('statistics')}
-              className="rounded-lg border-border/65 bg-background/50 px-2.5 text-foreground hover:bg-muted/50 [@media(pointer:coarse)]:!min-h-11"
-            >
-              <ChartBar size={14} />
-              {t('settings:voice_input.open_usage_statistics', { defaultValue: 'Open Usage Statistics' })}
-            </DsButton>
-          </>
-        }
-      />
+      {heading}
 
       <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4 [container-type:inline-size]">
       <div className="space-y-px">
         <StatusBar
           support={support}
+          requestError={requestError}
           requestingAccess={requestingAccess}
           onRequestAccess={() => {
             void requestMicrophoneAccess();
@@ -612,8 +679,9 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
         <SettingRow
           title={t('settings:voice_input.assigned_model', { defaultValue: 'Assigned ASR Model' })}
           description={assignedProvider ?? undefined}
+          controlClassName="[@container_(min-width:600px)]:!max-w-[60%]"
         >
-          <div className="text-sm text-foreground/80 text-right">{assignedLabel}</div>
+          <div className="min-w-0 text-sm text-foreground/80 [overflow-wrap:anywhere] [@container_(min-width:600px)]:text-right">{assignedLabel}</div>
         </SettingRow>
         <ModelStatusHint assignedModel={assignedModel} t={t} />
 
@@ -642,13 +710,15 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
             onFocus={() => {
               setHotkeyEditing(true);
               setHotkeyDraft(config.hotkey);
-              setHotkeyDirty(false);
+              hotkeyDirty.current = false;
             }}
             onKeyDown={(event) => {
+              if (event.key === 'Tab' || event.nativeEvent.isComposing || event.keyCode === 229) return;
+              event.stopPropagation();
               if (event.key === 'Escape') {
                 event.preventDefault();
                 setHotkeyEditing(false);
-                setHotkeyDirty(false);
+                hotkeyDirty.current = false;
                 setHotkeyDraft(savedConfigRef.current.hotkey);
                 setConfig((current) => ({ ...current, hotkey: savedConfigRef.current.hotkey }));
                 event.currentTarget.blur();
@@ -660,7 +730,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
                 const nextConfig = { ...config, hotkey: captured };
                 setConfig(nextConfig);
                 setHotkeyDraft(captured);
-                setHotkeyDirty(false);
+                hotkeyDirty.current = false;
                 setHotkeyEditing(false);
                 void persist(nextConfig);
                 event.currentTarget.blur();
@@ -669,15 +739,15 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
             onChange={(event) => {
               const value = event.target.value;
               setHotkeyEditing(true);
-              setHotkeyDirty(true);
+              hotkeyDirty.current = true;
               setHotkeyDraft(value);
               setConfig((current) => ({ ...current, hotkey: value }));
             }}
             onBlur={(event) => {
-              const shouldPersist = hotkeyDirty;
+              const shouldPersist = hotkeyDirty.current;
               const rawValue = event.currentTarget.value;
               setHotkeyEditing(false);
-              setHotkeyDirty(false);
+              hotkeyDirty.current = false;
               if (!shouldPersist) {
                 setHotkeyDraft(config.hotkey);
                 return;
@@ -686,7 +756,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
               setConfig(nextConfig);
               void persist(nextConfig);
             }}
-            className="w-40 font-mono [@media(pointer:coarse)]:h-11"
+            className="w-40 font-mono"
           />
         </SettingRow>
         </>
@@ -698,6 +768,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
           <Input
             disabled={saving}
             type="number"
+            aria-label={t('settings:voice_input.max_duration_ms', { defaultValue: 'Max Duration (ms)' })}
             min={1000}
             max={600000}
             inputMode="numeric"
@@ -721,7 +792,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
                 void persist(nextConfig);
               }
             }}
-            className="w-32 [@media(pointer:coarse)]:h-11"
+            className="w-32"
           />
         </SettingRow>
 
@@ -733,6 +804,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
         >
           <Textarea
             className="scroll-area--native"
+            aria-label={t('settings:voice_input.dictionary_title', { defaultValue: 'Dictation Vocabulary' })}
             disabled={saving}
             value={vocabularyDraft}
             onChange={(event) => setVocabularyDraft(event.target.value)}
@@ -755,7 +827,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
             defaultValue: 'Recent Dictation History',
           })}
           description={
-            historyEntries.length === 0
+            historyState === 'ready' && historyEntries.length === 0
               ? t('settings:voice_input.history_empty', {
                   defaultValue: 'Your recent dictation transcripts will appear here.',
                 })
@@ -767,7 +839,9 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
                 type="button"
                 variant="outline"
                 size="sm"
-                className="!text-destructive [@media(pointer:coarse)]:!min-h-11"
+                className="!text-destructive"
+                disabled={clearing}
+                aria-busy={clearing}
                 onClick={() => void handleClearHistory()}
               >
                 <Trash size={14} />
@@ -776,6 +850,10 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
             ) : null
           }
         >
+          {historyState === 'loading' && (
+            <span role="status" className="text-xs text-muted-foreground">{t('common:loading')}</span>
+          )}
+          {historyState === 'failed' && retryLoad(() => void refreshHistory())}
           {historyEntries.length > 0 && (
             <div className="space-y-px">
               {historyEntries.map((entry) => (
@@ -797,7 +875,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
             size="sm"
             onClick={() => setDiagnosticsOpen((prev) => !prev)}
             aria-expanded={diagnosticsOpen}
-            className="!h-auto !px-0 !py-2 text-xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:!min-h-11"
+            className="!h-auto !px-0 !py-2 text-xs text-muted-foreground hover:text-foreground"
           >
             <CaretDown
               className={cn(
@@ -880,7 +958,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
 
 function DiagnosticItem({ label, value }: { label: string; value: React.ReactNode }) {
   return (
-    <div>
+    <div className="min-w-0 [overflow-wrap:anywhere]">
       <div className="text-2xs uppercase tracking-wide text-muted-foreground/60">{label}</div>
       <div className="mt-0.5 text-xs text-foreground/80">{value}</div>
     </div>

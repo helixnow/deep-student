@@ -7,11 +7,14 @@
  */
 import React from 'react';
 import { ArrowClockwise } from '@phosphor-icons/react';
+import { clozeIndexForCard } from '../../../../contracts/anki-cloze';
+import { extractAccessibleCardText } from '@/components/anki/utils/cardAccessibleText';
 import { AnkiTemplateCardFace } from '@/components/anki/AnkiTemplateCardFace';
 import { renderCardInlineHtml } from '@/components/anki/utils/cardFaceLatex';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import type { CustomAnkiTemplate } from '@/types';
 import { cn } from '@/utils/cn';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { hasValidCloze, renderClozeText } from '../cloze';
 import { withoutCardMediaSourceRefs } from '../library/cardMediaSource';
 import type {
@@ -60,22 +63,7 @@ function stripHtmlTagsForAccessibleSummary(raw: string): string {
   const html = /<[^>]+>|&(?:#(?:x[0-9a-f]+|\d+)|[a-z]+);/i.test(cleaned)
     ? cleaned
     : renderCardInlineHtml(cleaned, () => null);
-  if (typeof DOMParser !== 'undefined' && html) {
-    try {
-      const doc = new DOMParser().parseFromString(html, 'text/html');
-      doc.querySelectorAll('style, script, noscript, template').forEach((n) => n.remove());
-      doc.querySelectorAll('br').forEach((n) => n.replaceWith(' '));
-      return (doc.body?.textContent ?? '').replace(/\s+/g, ' ').trim();
-    } catch {
-      // fall through
-    }
-  }
-  return cleaned
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return extractAccessibleCardText(html ?? cleaned).replace(/\s+/g, ' ').trim();
 }
 
 /** 拖动跟手 / 飞出 / 回弹的内联变换（回弹与飞出的过渡由 .wb-fc-swipe-card 提供） */
@@ -122,7 +110,7 @@ export interface ReviewCardSurfaceProps {
    * agentFlash 定位当前复习卡（agent 改卡/入队后的实体级演出）。
    */
   agentEntityId?: string;
-  /** 翻面后浮在卡面左下角的附加操作（如「▶ 回看 mm:ss」）；不触发翻面与滑动手势 */
+  /** 翻面后卡面下方的出处操作，可水平滚动，不触发翻面与滑动手势 */
   backAccessory?: React.ReactNode;
   /** 正反面均常驻浮在卡面右上角的语音操作（如 APKG 音频重播）；不触发翻面与滑动手势 */
   audioAccessory?: React.ReactNode;
@@ -153,18 +141,9 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
   const side = flipped ? 'back' : 'front';
   // 媒体出处锚点由 backAccessory 的回看按钮承载，卡面不再露出原文
   const displayCard = React.useMemo(() => withoutCardMediaSourceRefs(card), [card]);
-  const clozeSource = hasValidCloze(displayCard.text)
-    ? displayCard.text!
-    : hasValidCloze(displayCard.front)
-      ? displayCard.front
-      : hasValidCloze(displayCard.extraFields?.Text)
-        ? displayCard.extraFields!.Text
-        : null;
-  const isCloze = clozeSource !== null;
-  const rawClozeOrd = displayCard.extraFields?.AnkiCardOrd?.trim();
-  const activeClozeIndex = rawClozeOrd && /^\d+$/.test(rawClozeOrd)
-    ? Number.parseInt(rawClozeOrd, 10) + 1
-    : null;
+  const clozeSource = [displayCard.extraFields?.Text, displayCard.text, displayCard.front].find(hasValidCloze);
+  const isCloze = !!clozeSource;
+  const activeClozeIndex = clozeIndexForCard(displayCard.extraFields);
   const revealedClozeText = isCloze ? renderClozeText(clozeSource, flipped, activeClozeIndex) : '';
   const clozeExtraText = isCloze && flipped
     ? normalizeReviewBackPunctuation(displayCard.extraFields?.Extra ?? displayCard.back ?? '').trim()
@@ -275,6 +254,10 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
   const [imageLightboxOpen, setImageLightboxOpen] = React.useState(false);
 
   const swipeState = swipe?.state ?? null;
+  const hasSources = flipped && Boolean(backAccessory);
+  const touchStyle = swipe && swipeEnabled && !imageLightboxOpen
+    ? { touchAction: contentFits ? 'none' : 'pan-y' }
+    : undefined;
   const band = swipeState && swipeState.dragging && swipeState.direction
     ? SWIPE_BANDS[swipeState.direction]
     : null;
@@ -286,19 +269,23 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
       {...(swipe
         ? swipeEnabled && !imageLightboxOpen
           ? swipe.handlers
-          // 手势关闭时仍保留 click 捕获：吞掉拖动收尾的合成 click，避免误翻面
-          : { onClickCapture: swipe.handlers.onClickCapture }
+          // 保留捕获阶段，只拦截上次拖动收尾的 click，下一次按下即可翻面。
+          : {
+            onPointerDownCapture: swipe.handlers.onPointerDownCapture,
+            onClickCapture: swipe.handlers.onClickCapture,
+          }
         : {})}
-      style={swipe && swipeEnabled && !imageLightboxOpen
-        ? { touchAction: contentFits ? 'none' : 'pan-y' }
-        : undefined}
+      style={hasSources ? undefined : touchStyle}
     >
       <div
-        className={cn('relative flex min-h-0 min-w-0 flex-1', swipe && 'wb-fc-swipe-card')}
+        className={cn('relative flex min-h-0 min-w-0 flex-1', hasSources && 'flex-col', swipe && 'wb-fc-swipe-card')}
         style={swipeState ? swipeTransformStyle(swipeState) : undefined}
       >
         <CustomScrollArea
           viewportRef={setScrollElement}
+          // The browser checks touch-action only up to the nearest scrollable element.
+          viewportProps={{ style: touchStyle }}
+          style={hasSources ? touchStyle : undefined}
           role="button"
           tabIndex={disabled ? -1 : 0}
           aria-disabled={disabled}
@@ -307,9 +294,11 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
           aria-keyshortcuts="Space Enter"
           onKeyDown={(event) => {
             if (event.target !== event.currentTarget || disabled || imageLightboxOpen) return;
+            if (event.defaultPrevented || isComposingKeyEvent(event)
+              || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
             if (event.key !== 'Enter' && event.key !== ' ') return;
             event.preventDefault();
-            if (!event.repeat && !event.nativeEvent.isComposing) onFlip();
+            if (!event.repeat) onFlip();
           }}
           onClick={disabled || imageLightboxOpen ? undefined : (event) => {
             if (
@@ -396,7 +385,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
             {audioAccessory}
           </div>
         ) : null}
-        {flipped && backAccessory ? (
+        {hasSources ? (
           <div
             className="wb-fc-card-accessory"
             onPointerDown={(event) => event.stopPropagation()}

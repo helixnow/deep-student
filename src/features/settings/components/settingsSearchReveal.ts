@@ -1,13 +1,5 @@
-/**
- * 设置搜索 → 内容区定位高亮。
- *
- * 侧栏搜索命中项只携带 tab + label（见 useSettingsNavigation 的
- * settingsSearchIndex）：切换 tab 后内容区 lazy 加载，无法同步拿到目标行。
- * 这里以「标题文本匹配」轮询定位——SettingRow / GroupTitle / SwitchRow 均以
- * 与索引同源的 t() 文案渲染标题（h3 等），命中后滚动到视口中央并施加一次性
- * 高亮脉冲（settings.css 的 .settings-search-hit）。超时未命中（如虚拟化
- * 列表尚未挂载对应行）则静默放弃，保底行为是 tab 已切换。
- */
+import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { useSettingsShellStore } from '@/stores/settingsShellStore';
 
 /** 标题类候选元素；data-settings-anchor 允许各 Tab 显式打点优先匹配 */
 const CANDIDATE_SELECTOR = '[data-settings-anchor], h2, h3, h4, legend, label';
@@ -18,6 +10,16 @@ const HIGHLIGHT_DURATION_MS = 2_200;
 export const SETTINGS_SEARCH_HIT_CLASS = 'settings-search-hit';
 /** 内容区根节点 id（Settings.tsx renderSettingsMainContent） */
 export const SETTINGS_MAIN_CONTENT_ID = 'settings-main-content';
+
+function isVisibleTarget(element: HTMLElement): boolean {
+  if (element.closest('[hidden], [inert], [aria-hidden="true"], .sr-only')) return false;
+  // 仅在标题命中时读样式。content-visibility:auto 的离屏行没有布局盒，仍须允许定位。
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+  }
+  return true;
+}
 
 function normalize(text: string | null | undefined): string {
   return (text ?? '').replace(/\s+/g, ' ').trim();
@@ -35,14 +37,16 @@ export function findSettingsRevealTarget(root: ParentNode, label: string): HTMLE
   let exactHit: HTMLElement | null = null;
   let prefixHit: HTMLElement | null = null;
   for (const el of candidates) {
-    // anchor 命中立即返回：显式打点不受 DOM 顺序影响，始终压过文本匹配
-    if (el.getAttribute('data-settings-anchor') === needle) return el;
-    if (exactHit) continue;
+    const anchor = el.getAttribute('data-settings-anchor') === needle;
     const text = normalize(el.textContent);
-    if (!text) continue;
-    if (text === needle) {
+    const exact = text === needle || text.endsWith(` / ${needle}`);
+    if (!anchor && !exact && !text.startsWith(needle)) continue;
+    if (!isVisibleTarget(el)) continue;
+    if (anchor) return el;
+    // 同名分组标题和控制项同时存在时，定位到具体行。
+    if (exact && (!exactHit || (!exactHit.closest('.group') && el.closest('.group')))) {
       exactHit = el;
-    } else if (!prefixHit && text.startsWith(needle)) {
+    } else if (!prefixHit) {
       prefixHit = el;
     }
   }
@@ -71,17 +75,26 @@ let cancelActiveReveal: (() => void) | null = null;
  */
 export function revealSettingsSection(
   label: string,
-  options?: { timeoutMs?: number },
+  options?: { timeoutMs?: number; expandSpecializedModels?: boolean },
 ): () => void {
   cancelActiveReveal?.();
 
+  const { activeTab, dataGovernanceTabTarget } = useSettingsShellStore.getState();
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const startedAt = Date.now();
   let intervalId: ReturnType<typeof setInterval> | null = null;
   let highlightTimerId: ReturnType<typeof setTimeout> | null = null;
   let highlighted: HTMLElement | null = null;
+  let expanded = false;
 
+  // 不在引用 DOM 的旧页上定位，也不回放到相同标签的下一次打开。
+  const unsubscribe = useSettingsShellStore.subscribe((state) => {
+    if (state.activeTab !== activeTab || state.dataGovernanceTabTarget !== dataGovernanceTabTarget) cleanup();
+  });
+  const userEvents = ['keydown', 'pointerdown', 'wheel', 'touchstart'] as const;
   const cleanup = () => {
+    unsubscribe();
+    unregisterEvents();
     if (intervalId != null) clearInterval(intervalId);
     intervalId = null;
     if (highlightTimerId != null) clearTimeout(highlightTimerId);
@@ -91,16 +104,62 @@ export function revealSettingsSection(
     if (cancelActiveReveal === cleanup) cancelActiveReveal = null;
   };
   cancelActiveReveal = cleanup;
+  const unregisterEvents = registerEventEntries(userEvents.map((type) => ({
+    target: 'document' as const, type, listener: cleanup, options: { capture: true, passive: true },
+  })));
 
   const tryReveal = (): boolean => {
-    const root = document.getElementById(SETTINGS_MAIN_CONTENT_ID);
+    // 外层 activeTab 先变化，ShellViewSwitch 退出动画和 Suspense 之后内层 panel 才替换。
+    const roots = document.querySelectorAll<HTMLElement>(`[id="${SETTINGS_MAIN_CONTENT_ID}"]`);
+    const root = Array.from(roots).find((el) =>
+      (!el.dataset.settingsActiveTab || el.dataset.settingsActiveTab === activeTab) && isVisibleTarget(el));
     if (!root) return false;
-    const target = findSettingsRevealTarget(root, label);
+    const panel = root.dataset.settingsActiveTab
+      ? Array.from(root.querySelectorAll<HTMLElement>('[data-settings-panel-tab]'))
+        .find((el) => el.dataset.settingsPanelTab === activeTab && isVisibleTarget(el))
+      : root;
+    if (!panel) return false;
+    const focus = document.activeElement;
+    const canFocus = focus === document.body || focus === panel || focus?.matches('[data-settings-search], [data-wb-sys-drawer-handle]');
+    // 直接搜索分区名时回到顶端；只有从普通目录返回才沿用上次的阅读位置。
+    if (panel.dataset.settingsPanelTitle === label) {
+      const viewport = panel.closest<HTMLElement>('.settings-scroll-viewport');
+      if (viewport) viewport.scrollTop = 0;
+      if (canFocus) panel.focus({ preventScroll: true });
+      cleanup();
+      return true;
+    }
+    if (activeTab === 'models' && options?.expandSpecializedModels && !expanded) {
+      const disclosure = panel.querySelector<HTMLButtonElement>(
+        'button[aria-controls="specialized-models-panel"][aria-expanded="false"]',
+      );
+      if (disclosure && isVisibleTarget(disclosure)) {
+        expanded = true;
+        disclosure.click();
+        return false;
+      }
+    }
+    const target = findSettingsRevealTarget(panel, label);
     if (!target) return false;
 
     if (intervalId != null) clearInterval(intervalId);
     intervalId = null;
 
+    // 让下一次 Tab 从命中行继续，避免重新走完侧栏。若用户已在别处输入则不抢焦点。
+    if (canFocus && target.matches('h2, h3, h4, legend')) {
+      const temporary = !target.hasAttribute('tabindex');
+      if (temporary) target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      if (temporary) {
+        // 键盘事件或高亮超时清理得太早时，Chromium 的 Tab 会从整个页面开头重新走。
+        const restore = () => {
+          if (target.getAttribute('tabindex') === '-1') target.removeAttribute('tabindex');
+        };
+        if (target === document.activeElement) {
+          registerEventEntries([{ target, type: 'blur', listener: restore, options: { once: true } }]);
+        } else restore();
+      }
+    }
     target.scrollIntoView({
       block: 'center',
       behavior: prefersReducedMotion() ? 'auto' : 'smooth',

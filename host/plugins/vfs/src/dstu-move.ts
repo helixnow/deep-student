@@ -25,10 +25,12 @@ import {
 } from './node-converters.ts';
 import { extractResourceInfo } from './path-utils.ts';
 import { canonicalFolderItemType } from './folder-types.ts';
+import { validateFolderTitle } from './folders.ts';
 import {
   clearFolderItemCachedPathWithConn,
   moveItemToFolderWithConn,
-  updateFolderWithConn,
+  moveFolderWithConn,
+  renameFolderIfVersionWithConn,
 } from '../repository/folders.ts';
 import {
   getEssaySessionWithConn,
@@ -107,32 +109,35 @@ export function moveCommand(deps: DstuMoveDeps, src: string, dst: string): DstuN
       destFolderId = destination.id;
     }
 
-    try {
-      moveItemToFolderWithConn(deps.database.getConnSafe(), itemType, srcId, destFolderId);
-    } catch (error) {
-      deps.log.error(
-        '[DSTU::handlers] dstu_move: FAILED - type=%s, id=%s, error=%s', itemType, srcId, errorText(error),
-      );
-      throw error;
-    }
-
-    let node: DstuNode | null;
-    try {
-      node = getResourceByTypeAndId(deps, resourceType, srcId);
-    } catch (error) {
-      deps.log.error(
-        '[DSTU::handlers] dstu_move: FAILED - get_resource error, id=%s, error=%s', srcId, errorText(error),
-      );
-      throw error;
-    }
-    if (node === null) {
-      deps.log.error('[DSTU::handlers] dstu_move: FAILED - resource not found after move, id=%s', srcId);
-      throw new DstuFailure('NotFound', src);
-    }
+    const node = deps.database.getConnSafe().transaction(tx => {
+      if (itemType === 'folder') {
+        moveFolderWithConn(tx, srcId, destFolderId, deps.log);
+        return readFolderNode(tx, srcId);
+      }
+      // Reading a missing resource must not leave an active folder_items row.
+      const resource = getResourceByTypeAndId(deps, resourceType === 'images' ? 'files' : resourceType, srcId);
+      if (resource === null) throw new DstuFailure('NotFound', src);
+      moveItemToFolderWithConn(tx, itemType, srcId, destFolderId);
+      return resource;
+    }, { behavior: 'immediate' });
     emitDstuWatchEvent(deps, movedEvent(src, node.path, node));
     deps.log.info('[DSTU::handlers] dstu_move: moved %s to %s', src, node.path);
     return node;
   });
+}
+
+function readFolderNode(conn: SqlExecutor, id: string): DstuNode {
+  const folder = getFolderWithConn(conn, id);
+  if (folder === undefined) throw new DstuFailure('NotFound', id);
+  return withNodeMetadata(
+    withNodeTimestamps(createFolderNode(id, `/${id}`, folder.title), folder.createdAt, folder.updatedAt),
+    {
+      isExpanded: folder.isExpanded,
+      isFavorite: folder.isFavorite,
+      icon: folder.icon ?? null,
+      color: folder.color ?? null,
+    },
+  );
 }
 
 /** handlers.rs:1998-2024: strict RFC3339, created→0 / updated→created fallback with warn. */
@@ -189,13 +194,17 @@ export function renameCommand(deps: DstuMoveDeps, path: string, newName: string,
     }
     const { resourceType, id } = parsed;
     const db = deps.database.getConnSafe();
-    const node = expectedName == null ? renameWithConn(db, deps, resourceType, id, path, newName) : db.transaction(tx => {
-      const name = resourceType === 'folders'
-        ? getFolderWithConn(tx, id)?.title
-        : getResourceByTypeAndId(deps, resourceType, id)?.name;
-      if (name !== expectedName) throw new CommandError('resources.conflict');
-      return renameWithConn(tx, deps, resourceType, id, path, newName);
-    }, { behavior: 'immediate' });
+    const node = expectedName == null && resourceType !== 'folders'
+      ? renameWithConn(db, deps, resourceType, id, path, newName)
+      : db.transaction(tx => {
+        if (expectedName != null) {
+          const name = resourceType === 'folders'
+            ? getFolderWithConn(tx, id)?.title
+            : getResourceByTypeAndId(deps, resourceType, id)?.name;
+          if (name !== expectedName) throw new CommandError('resources.conflict');
+        }
+        return renameWithConn(tx, deps, resourceType, id, path, newName);
+      }, { behavior: 'immediate' });
     emitDstuWatchEvent(deps, updatedEvent(path, node));
     deps.log.info('[DSTU::handlers] dstu_rename: renamed %s to %s (cached_path cleared)', path, newName);
     return node;
@@ -270,42 +279,11 @@ function renameWithConn(
       break;
     }
     case 'folders': {
-      let folder: ReturnType<typeof getFolderWithConn>;
-      try {
-        folder = getFolderWithConn(conn, id);
-      } catch (error) {
-        deps.log.error(
-          '[DSTU::handlers] dstu_rename: FAILED - get_folder error, id=%s, error=%s', id, errorText(error),
-        );
-        throw error;
-      }
-      if (folder === undefined) {
-        deps.log.error('[DSTU::handlers] dstu_rename: FAILED - folder not found, id=%s', id);
-        throw new DstuFailure('NotFound', path);
-      }
-      try {
-        updateFolderWithConn(conn, { ...folder, title: newName }, deps.log);
-      } catch (error) {
-        deps.log.error(
-          '[DSTU::handlers] dstu_rename: FAILED - update_folder error, id=%s, error=%s', id, errorText(error),
-        );
-        throw error;
-      }
-      deps.log.info('[DSTU::handlers] dstu_rename: SUCCESS - type=folder, id=%s', id);
-      node = withNodeMetadata(
-        withNodeTimestamps(
-          createFolderNode(folder.id, `/${folder.id}`, newName),
-          folder.createdAt,
-          folder.updatedAt,
-        ),
-        {
-          isExpanded: folder.isExpanded,
-          isFavorite: folder.isFavorite,
-          icon: folder.icon ?? null,
-          color: folder.color ?? null,
-        },
-      );
-      break;
+      validateFolderTitle(newName, deps.log);
+      const folder = getFolderWithConn(conn, id);
+      if (folder === undefined) throw new DstuFailure('NotFound', path);
+      renameFolderIfVersionWithConn(conn, id, newName, folder.updatedAt, deps.log);
+      return readFolderNode(conn, id);
     }
     default:
       throw new DstuFailure('InvalidNodeType', resourceType);

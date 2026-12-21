@@ -63,7 +63,8 @@
   .notes-find-replace__spacer { display: block; }
 }
 
-.notes-find-replace .notes-find-replace__settings { display: none; }
+.notes-find-replace .notes-find-replace__settings,
+.notes-find-replace__summary { display: none; }
 
 /* Keep the query, count and navigation visible above the phone keyboard. */
 @container notes-find-replace (width < 680px) {
@@ -91,6 +92,14 @@
     grid-row: 2;
     grid-column: 2 / 6;
     flex-wrap: wrap;
+  }
+
+  /* The collapsed options hide the scope row, but Undo still needs context. */
+  .notes-find-replace__summary {
+    display: block;
+    grid-row: 2;
+    grid-column: 1 / 6;
+    overflow-wrap: anywhere;
   }
 
   .notes-find-replace .notes-find-replace__undo {

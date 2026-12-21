@@ -96,10 +96,6 @@ export function registerBatchAndSearchHandlers(
       return ctx.reflect.get('nativePdfium', false) as refs.RefDeps['pdfium'];
     },
   };
-  ctx.inject(['qbank'], scoped => {
-    refDeps.qbank = scoped.qbank as unknown as refs.RefDeps['qbank'];
-    scoped.effect(() => () => { refDeps.qbank = undefined; });
-  });
   ctx.commands.register<{ params: refs.GetResourceRefsInput }>(
     'vfs_get_resource_refs',
     ({ params }) => refs.getResourceRefs(refDeps, params),

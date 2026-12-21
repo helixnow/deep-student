@@ -32,7 +32,7 @@ import { ChatHtmlPreview } from '@/components/previews/ChatHtmlPreview';
 import { InteractiveHtmlCanvas } from '@/components/previews/InteractiveHtmlCanvas';
 import { registerArtifactRenderer } from '@/components/previews/artifactRendererRegistry';
 import { DiagramAndLiveSvgView } from '@/components/previews/DiagramAndLiveSvgView';
-import { htmlUsesScripts, shouldAutoPreviewHtml } from '@/components/previews/chatHtmlPreviewDocument';
+import { htmlUsesScripts, repairPartialHtml, shouldAutoPreviewHtml } from '@/components/previews/chatHtmlPreviewDocument';
 import { OpenUILangRenderer } from '@/features/generative-ui';
 import {
   launchSandboxWorkbench,
@@ -541,8 +541,34 @@ const htmlFileNameFor = (source: string): string => {
   return `${safe || 'page'}.html`;
 };
 
-export const CodeBlock: React.FC<CodeBlockProps> = ({
-  children,
+export const CodeBlock: React.FC<CodeBlockProps> = ({ children, ...props }) => {
+  // Markdown 插件可能传入带搜索高亮 <mark> 的节点。仅去掉解析器添加的最后一个换行。
+  const rawChildren = extractTextFromReactNode(children);
+  const codeContent = rawChildren.replace(/\n$/, '');
+  // 拆块 key 是位置 + 类型。重试或改写该位置时不得沿用旧图、交互运行授权或展开状态。
+  // 正常追加和收流保留组件、滚动位置和焦点。只与上次提交比较，避免中断渲染污染版本。
+  const previous = useRef({ codeContent, streaming: props.isStreaming, revision: 0 });
+  const last = previous.current;
+  const isHtml = /^language-html?$/i.test(props.className ?? '');
+  // 流式 HTML 会重写尚未进预览的半截标签，只以已提交的安全前缀判定是否沿用双缓冲。
+  const continued = codeContent.startsWith(last.codeContent) ||
+    (isHtml && last.streaming && codeContent.startsWith(repairPartialHtml(last.codeContent).html));
+  const replaced = !continued || (!last.streaming && (props.isStreaming || (isHtml && codeContent !== last.codeContent)));
+  const revision = last.revision + (replaced ? 1 : 0);
+  useLayoutEffect(() => {
+    previous.current = { codeContent, streaming: props.isStreaming, revision };
+  }, [codeContent, props.isStreaming, revision]);
+
+  return (
+    <CodeBlockContent key={`${props.className}:${revision}`} {...props} codeContent={codeContent}>
+      {rawChildren}
+    </CodeBlockContent>
+  );
+};
+
+const CodeBlockContent: React.FC<CodeBlockProps & { codeContent: string }> = ({
+  children: rawChildren,
+  codeContent,
   className,
   isStreaming,
   rendererCapabilities = DEFAULT_RENDERER_CAPABILITIES,
@@ -556,7 +582,8 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
   );
   const hostLookupRef = useRef<HTMLDivElement | null>(null);
   const renderSkipEnabled = useContext(BlockRenderSkipContext);
-  const [copied, setCopied] = useState(false);
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const copied = copiedCode === codeContent;
   const [running, setRunning] = useState(false);
   const [renderedSvg, setRenderedSvg] = useState<string | null>(null);
   const [showRendered, setShowRendered] = useState(false);
@@ -598,21 +625,14 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
   }, []);
   const [contentSize, setContentSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
 
-  // 复制状态定时器引用，用于清理
+  // 新片段、重试或第二次点击后，旧异步回执不能给新代码标记“已复制”。
+  const copyRequestRef = useRef(0);
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useLayoutEffect(() => () => {
+    copyRequestRef.current++;
+    if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+  }, [codeContent]);
 
-  // 组件卸载时清理定时器
-  useEffect(() => {
-    return () => {
-      if (copyTimeoutRef.current) {
-        clearTimeout(copyTimeoutRef.current);
-      }
-    };
-  }, []);
-
-  // 兼容 children 为字符串、数组或带搜索高亮 <mark> 的 React 节点
-  const rawChildren = extractTextFromReactNode(children);
-  const codeContent = rawChildren.replace(/\n$/, '');
   const mermaidRequestRef = useRef(0);
   const renderedMermaidThemeRef = useRef<'dark' | 'light' | null>(null);
   const pendingMermaidThemeRef = useRef<'dark' | 'light' | null>(null);
@@ -701,20 +721,17 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
   }, [rendererCapabilities]);
 
   const handleCopy = async () => {
+    const request = ++copyRequestRef.current;
+    if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+    setCopiedCode(null);
     try {
       await copyTextToClipboard(codeContent);
-      setCopied(true);
-      // 清理之前的定时器，避免多次点击累积
-      if (copyTimeoutRef.current) {
-        clearTimeout(copyTimeoutRef.current);
-      }
-      copyTimeoutRef.current = setTimeout(() => {
-        if (isMountedRef.current) {
-          setCopied(false);
-        }
-      }, 2000);
+      if (request !== copyRequestRef.current) return;
+      setCopiedCode(codeContent);
+      copyTimeoutRef.current = setTimeout(() => setCopiedCode(null), 2000);
       try { showGlobalNotification('success', t('codeBlock.copySuccess'), t('codeBlock.copySuccessTitle')); } catch {}
     } catch (err: unknown) {
+      if (request !== copyRequestRef.current) return;
       console.error('[CodeBlock] Copy failed:', getErrorMessage(err));
       try { showGlobalNotification('error', t('codeBlock.copyFailed'), t('codeBlock.copyFailedTitle')); } catch {}
     }
@@ -1437,7 +1454,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
   const scriptsIgnored = hasHtmlScripts && !htmlInlineInteractive;
 
   const liveHeader = (
-    <div className="code-block-header" ref={hostLookupRef}>
+    <div className="code-block-header flex-wrap" ref={hostLookupRef}>
       <span className="code-block-lang">{language}</span>
       {scriptsIgnored && (
         <>
@@ -1467,7 +1484,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
           <span>{t('codeBlock.exitInlineInteractive')}</span>
         </DsButton>
       )}
-      <div className="code-block-actions">
+      <div className="code-block-actions min-w-0 max-w-full flex-wrap">
         {openuiPreviewActive && !isStreaming && (
           <>
             <DsButton
@@ -1522,7 +1539,8 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
             onClick={() => setHtmlExpanded((v) => !v)}
             aria-label={htmlExpanded ? t('codeBlock.collapsePreview') : t('codeBlock.expandPreview')}
             title={htmlExpanded ? t('codeBlock.collapsePreview') : t('codeBlock.expandPreview')}
-            aria-pressed={htmlExpanded}
+            aria-expanded={htmlExpanded}
+            aria-controls={reactBlockId}
           >
             {htmlExpanded ? <ArrowsInSimple size={14} /> : <ArrowsOutSimple size={14} />}
           </DsButton>
@@ -1533,9 +1551,9 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
   );
 
   const legacyHeader = (
-    <div className="code-block-header">
+    <div className="code-block-header flex-wrap">
       <span className="code-block-lang">{language}</span>
-      <div className="code-block-actions">
+      <div className="code-block-actions min-w-0 max-w-full flex-wrap">
         <DsButton variant="ghost" size="sm" className="code-block-copy" onClick={handleCopy}>
           <IconSwap
             active={copied}
@@ -1590,7 +1608,15 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
   );
 
   const sourceView = (
-    <ScrollArea orientation="both" className="code-block-scroll-area w-full max-w-full overflow-x-auto min-w-0 [contain:inline-size]">
+    <ScrollArea
+      orientation="both"
+      className="code-block-scroll-area w-full max-w-full overflow-x-auto min-w-0 [contain:inline-size]"
+      viewportProps={{
+        tabIndex: 0,
+        role: 'group',
+        'aria-label': `${t('common:editor.blockedit.code_block')} · ${language}`,
+      }}
+    >
       <pre className="code-block code-block-inner">
         <HighlightedCode className={className} isStreaming={isStreaming}>{rawChildren}</HighlightedCode>
       </pre>
@@ -1721,6 +1747,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
       header={hasLivePreview ? liveHeader : legacyHeader}
       stickyHeader
       bodyClassName="code-block-body-shell"
+      bodyProps={{ id: reactBlockId }}
       style={isStreaming || !renderSkipEnabled ? undefined : IDLE_CODE_SHELL_STYLE}
     >
       {body}

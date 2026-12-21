@@ -1,11 +1,5 @@
+import type { ContextRefPreviewDetail } from '@/dstu/contextRefPreview';
 import type { ContextRef } from '../context/types';
-
-export interface ContextRefPreviewDetail {
-  resourceId: string;
-  hash: string;
-  typeId: string;
-  path?: string;
-}
 
 export function buildContextRefPreviewDetail(
   ref: ContextRef,

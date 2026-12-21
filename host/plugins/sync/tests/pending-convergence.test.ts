@@ -32,9 +32,10 @@ import { hasUnappliedRemoteChanges, readRemoteInstanceId } from '../src/change-a
 import { listAllChangeKeys } from '../src/change-keys.ts';
 import { createPayloadCodec } from '../src/payload.ts';
 import { applyDependencyRank } from '../repository/apply-order.ts';
+import { cascadeHistory } from '../repository/cascade-history.ts';
 import { foreignKeyColumns } from '../repository/apply-id-aliases.ts';
 import { snapshotTables } from '../repository/snapshot-scope.ts';
-import { deviceManifestKey } from '../src/remote-manifest.ts';
+import { deviceManifestKey, parseSyncManifest } from '../src/remote-manifest.ts';
 import { FULL_SNAPSHOT_PUSH_SETTING_KEY, runSyncV5 } from '../src/run-sync.ts';
 import type { LocalSyncCommandPorts } from '../src/sync-command-needs.ts';
 import { getRecordData, recordsSemanticallyEqualForSync } from '../repository/record-data.ts';
@@ -272,6 +273,85 @@ async function syncDevice(host: DeviceHost, direction: string, strategy = 'keep_
 }
 
 const onReviewDevice = <T>(device: DeviceSpec, run: Parameters<typeof onDevice<T>>[1]) => onDevice(device, run, { review: true });
+
+it.each(['data_governance_run_sync_with_progress', 'data_governance_run_sync'].flatMap(command =>
+  ['download', 'bidirectional'].map(direction => ({ command, direction }))))(
+  'retries a failed download manifest after restart without stranding the superseded edit ($command $direction)', async ({ command, direction }) => {
+    const cloud = new MemoryStorage('webdav');
+    const writer = await initDevice('writer', cloud);
+    const reader = await initDevice('reader', cloud);
+    const key = deviceManifestKey(reader.deviceId);
+    await onDevice(writer, async ({ host, storage }) => {
+      storage.database('vfs').run(`INSERT INTO todo_lists(id,title,created_at,updated_at)
+        VALUES ('shared','cloud','2026-01-01T00:00:00Z','2026-01-03T00:00:00Z')`);
+      await syncDevice(host, 'upload');
+    });
+    const instance = (await readRemoteInstanceId(cloud))!;
+    const put = cloud.put.bind(cloud);
+    cloud.put = async (path, data) => {
+      if (path === key) throw new Error('WebDAV PUT HTTP 503');
+      return put(path, data);
+    };
+    const args = { direction: 'download', strategy: 'use_cloud' };
+    await onDevice(reader, async ({ host, storage }) => {
+      const db = storage.database('vfs');
+      db.run(`INSERT INTO todo_lists(id,title,created_at,updated_at)
+        VALUES ('shared','local','2026-01-01T00:00:00Z','2026-01-02T00:00:00Z')`);
+      const failed = host.invoke<SyncResponse>(command, { ...args, direction });
+      if (command.endsWith('_with_progress')) {
+        expect(await failed).toMatchObject({ success: false, error_message: expect.stringContaining('HTTP 503') });
+      } else await expect(failed).rejects.toContain('HTTP 503');
+      expect(db.pluck("SELECT title FROM todo_lists WHERE id='shared'")).toBe('cloud');
+      expect(cloud.text(key)).toBeNull();
+      db.run(`INSERT INTO todo_lists(id,title,created_at,updated_at)
+        VALUES ('other','离线新增','2026-01-01T00:00:00Z','2026-01-02T00:00:00Z')`);
+    });
+    cloud.put = put;
+    await onDevice(reader, async ({ host, storage }) => {
+      expect(await host.invoke(command, args)).toMatchObject({ success: true, changes_downloaded: 0 });
+      expect(host.ctx.syncSupport.state.getCursor(instance, writer.deviceId)).toBe(1n);
+      expect(parseSyncManifest(cloud.text(key)!).cursors.writer).toBe(1);
+      expect(storage.database('vfs').all('SELECT record_id FROM __change_log WHERE sync_version=0'))
+        .toEqual([{ record_id: 'other' }]);
+      const puts = cloud.putLog.filter(path => path === key).length;
+      expect(await host.invoke(command, args)).toMatchObject({ success: true, changes_downloaded: 0 });
+      expect(cloud.putLog.filter(path => path === key)).toHaveLength(puts);
+      expect(await syncDevice(host, 'bidirectional')).toMatchObject({ changes_uploaded: 1, changes_downloaded: 0 });
+      expect(pendingRowCount(storage.database('vfs'), 'vfs')).toBe(0);
+      expect(await syncDevice(host, 'bidirectional')).toMatchObject({ changes_uploaded: 0, changes_downloaded: 0 });
+    });
+  },
+);
+
+it('republishes a missing download manifest for legacy-only history without replaying the row', async () => {
+  const cloud = new MemoryStorage('webdav');
+  const reader = await initDevice('legacy-reader', cloud);
+  const key = deviceManifestKey(reader.deviceId);
+  const legacy = 'data_governance/changes/legacy-device/1700000000.json';
+  await cloud.put(legacy, Buffer.from(JSON.stringify({
+    device_id: 'legacy-device', total_count: 1,
+    changes: [{ database_name: 'vfs', table_name: 'todo_lists', record_id: 'shared', operation: 'Insert',
+      changed_at: '2026-01-03T00:00:00Z',
+      data: { id: 'shared', title: 'legacy', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-03T00:00:00Z' } }],
+  })));
+  const put = cloud.put.bind(cloud);
+  cloud.put = async (path, data) => {
+    if (path === key) throw new Error('WebDAV PUT HTTP 503');
+    return put(path, data);
+  };
+  await onDevice(reader, async ({ host, storage }) => {
+    expect(await host.invoke('data_governance_run_sync_with_progress', { direction: 'download' }))
+      .toMatchObject({ success: false, error_message: expect.stringContaining('HTTP 503') });
+    expect(storage.database('vfs').pluck("SELECT title FROM todo_lists WHERE id='shared'")).toBe('legacy');
+    expect(host.ctx.syncSupport.state.isLegacyProcessed((await readRemoteInstanceId(cloud))!, legacy)).toBe(true);
+  });
+  cloud.put = put;
+  await onDevice(reader, async ({ host }) => {
+    expect(await syncDevice(host, 'download')).toMatchObject({ changes_downloaded: 0 });
+    expect(await syncDevice(host, 'download')).toMatchObject({ changes_downloaded: 0 });
+    expect(cloud.putLog.filter(path => path === key)).toHaveLength(1);
+  });
+});
 
 async function rateCard(host: DeviceHost, db: SqlExecutor, card: string, durationMs: number) {
   const cardStateId = db.pluck<string>('SELECT id FROM fsrs_card_states WHERE anki_card_id=?1', [card])
@@ -569,6 +649,40 @@ it.each(['missing-column', 'legacy-root'])('does not infer restoration or old cl
     }
   });
 }, 60_000);
+
+it('retains a pin from either publisher when rebuilding a purged note at the same clock', async () => {
+  await onDevice(await initDevice('history-pin', new MemoryStorage('webdav')), async ({ host, storage }) => {
+    const db = storage.database('vfs');
+    const { id } = await host.invoke<{ id: string }>('notes_create', { note: { title: 'Pin', content_md: 'first' } });
+    await host.invoke('notes_update', { note: { id, content_md: 'second' } });
+    await host.invoke('notes_delete', { id });
+    const stamp = { database_name: 'vfs', changed_at: '2026-12-20 19:41:00', source_seq: 1 };
+    const owner: EngineChange = { ...stamp, table_name: 'notes', record_id: id, operation: 'Update',
+      data: getRecordData(db, 'notes', id, 'id') };
+    const version = db.pluck<string>('SELECT version_id FROM note_document_revisions WHERE note_id=?1 LIMIT 1', [id])!;
+    const data = getRecordData(db, 'note_document_revisions', version, 'version_id');
+    assert(isJsonObject(data));
+    const loose: EngineChange = { ...stamp, source_device_id: 'author', table_name: 'note_document_revisions',
+      record_id: version, operation: 'Insert', data: { ...data, pinned: 0 } };
+    const kept: EngineChange = { ...loose, source_device_id: 'peer', data: { ...data, pinned: 1 } };
+    await host.invoke('notes_hard_delete', { id });
+    const rebuild = (...rows: EngineChange[]) => {
+      const history = cascadeHistory(db, 'vfs', [owner], new Set());
+      assert(history);
+      history.observe(owner);
+      for (const row of rows) history.observe(row);
+      return history.groups()[0]!.rows.find(row => row.record_id === version)?.data;
+    };
+    expect(rebuild(kept, loose)).toMatchObject({ version_id: version, pinned: 1 });
+    expect(rebuild(loose, kept)).toMatchObject({ version_id: version, pinned: 1 });
+    expect(rebuild(kept, { ...loose, source_seq: 2 })).toMatchObject({ pinned: 1 });
+    expect(rebuild(loose, { ...loose, source_seq: 2 })).toMatchObject({ pinned: 0 });
+    expect(() => rebuild(kept, { ...loose, data: { ...data, pinned: 'true' } }))
+      .toThrow('E_SYNC_CASCADE_DELETE_CONFLICT');
+    expect(() => rebuild(kept, { ...loose, data: { ...data, pinned: 0, content_md: 'changed' } }))
+      .toThrow('E_SYNC_CASCADE_DELETE_CONFLICT');
+  });
+});
 
 it.each(['same writer', 'other writer', 'subsequent edit'])('keeps the chosen note body, format and history on late pull (%s)', async mode => {
   const peer = mode !== 'same writer';

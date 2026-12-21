@@ -162,6 +162,34 @@ describe('RAG recall deduplication and descending score ordering', () => {
     expect(fused.hits).toHaveLength(3);
   });
 
+  it('selects the requested edition before truncation and keeps both routes and raw ranks', async () => {
+    const query = '2026年12月课程材料终稿';
+    const old = { ...makeHit('old', 0, null, .9), title: '课程材料 2025年旧版' };
+    const other = makeHit('other', 0, null, .95);
+    const current = { ...makeHit('current', 0, null, .92), title: '课程材料 终稿', text: '2026-12-01 课程材料' };
+    const routes = ['full_text', 'text_embedding'].map(kind => ({
+      route: makeRoute(kind, kind as PlannedRetrievalRoute['kind']), hits: [old, other, current], elapsedMs: 1,
+    }));
+    expect(fuseRouteResults(routes, 1).hits[0]!.hit).toEqual(old);
+    const best = fuseRouteResults(routes, 1, query).hits[0]!;
+    expect(best.hit).toEqual(current);
+    expect(best.provenance.map(row => row.rawRank)).toEqual([3, 3]);
+    expect(best.rrfScore).toBeCloseTo(2 / 63);
+    expect(best.normalizedScore).toBeCloseTo(61 / 63);
+    const response = { result: fuseRouteResults(routes, 3, query) } as UnifiedRetrievalResponse;
+    const service = new VfsFullSearchService({
+      db: {} as SqlExecutor,
+      backend: { search: async () => response, searchMultimodal: async () => response },
+      rerank: { rerank: async (_, rows) => [...rows].reverse().map((row, i) => ({ ...row, score: 1 - i / 4 })) },
+    });
+    for (const rerank of [false, true]) {
+      const rows = await service.searchCrossDimension(query, { query, modality: 'text', topK: 3 }, true, rerank);
+      expect(rows.map(row => row.resourceId)).toEqual(['current', 'other', 'old']);
+      expect(rows[0]!.score).toBeGreaterThan(rows[1]!.score);
+      expect(rows[1]!.score).toBeGreaterThan(rows[2]!.score);
+    }
+  });
+
   it('re-sorts crossDimensionSearch results strictly descending after weak-vector attenuation', async () => {
     // Hit A: pure-vector rank #1 in RRF (higher rrfScore), but weak cosine similarity 0.60 -> attenuated heavily
     // Hit B: FTS rank #2 in RRF (slightly lower rrfScore), has lexical match -> NOT attenuated

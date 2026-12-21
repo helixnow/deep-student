@@ -15,6 +15,8 @@ import { errorText, type ChatLogger } from './logger.ts';
 /** Backend-only generation is deliberately absent from the IPC SendOptions schema. */
 export type BackendSendRequest = Omit<SendMessageRequest, 'options'> & {
   options?: (BackendSendOptions & { streamGeneration?: bigint }) | null;
+  /** Source for history replay when retry rewinds the answer without saving a new user row. */
+  retrySourceUserId?: string;
 };
 
 /** Requested L03 execution seam: send_message.rs:319-321,339-341. */

@@ -378,11 +378,13 @@ export const noteRevisionRepository = {
     for (let index = 0; index < content.length; index += 1) {
       if (content.charCodeAt(index) === 10) starts.push(index + 1);
     }
-    if (selection.start_line === 0 || selection.end_line < selection.start_line || selection.end_line > starts.length) {
+    if (!Number.isInteger(selection.start_line) || !Number.isInteger(selection.end_line)
+      || selection.start_line < 1 || selection.end_line < selection.start_line || selection.end_line > starts.length) {
       invalid('History line selection is out of range');
     }
     const start = starts[selection.start_line - 1]!;
-    const end = selection.end_line < starts.length ? starts[selection.end_line]! - 1 : content.length;
+    let end = selection.end_line < starts.length ? starts[selection.end_line]! - 1 : content.length;
+    if (end < content.length && content[end - 1] === '\r') end--;
     if (start === 0 && end === content.length) return content;
 
     const spans: Array<[number, number]> = [];
@@ -459,9 +461,11 @@ export const noteRevisionRepository = {
       const note = noteRepository.updateNoteWithFormat(conn, noteId, {
         content, title: revision.title, tags: revision.tags, expectedUpdatedAt: expected,
       }, format);
-      const withProps = this.exactNote(conn, noteRepository.updateNoteMetadata(noteId, {
+      // The outer transaction already snapshots the complete restore. A
+      // transient metadata snapshot would evict a real version under quota.
+      const withProps = this.exactNote(conn, noteRepository.updateNoteMetadataUncommitted(conn, noteId, {
         props: revision.props === undefined ? {} : revision.props, expectedUpdatedAt: note.updatedAt,
-      }, conn));
+      }));
       conn.run('DELETE FROM note_document_revisions WHERE note_id=?1 AND seq>?2', [noteId, beforeSeq]);
       this.discardUnpublishedHistoryLogs(conn);
       this.snapshotRestored(conn, noteId, 'restore_current', versionId);

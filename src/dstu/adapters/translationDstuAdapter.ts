@@ -212,7 +212,7 @@ export function buildTranslationContent(session: TranslationSession): string {
  * 正文是 SSOT：source/translated 总是覆盖；meta 设置存在时补齐
  * formality/domain/glossary/customPrompt 与语向。
  */
-function mergeContentIntoNode(node: DstuNode, parsed: ParsedTranslationContent): DstuNode {
+export function mergeTranslationContentIntoNode(node: DstuNode, parsed: ParsedTranslationContent): DstuNode {
   const metadata: Record<string, unknown> = {
     ...node.metadata,
     sourceText: parsed.source,
@@ -398,7 +398,7 @@ export const translationDstuAdapter = {
     }
     const contentResult = await dstu.getContent(path);
     if (contentResult.ok && typeof contentResult.value === 'string' && contentResult.value) {
-      return ok(mergeContentIntoNode(result.value, parseTranslationContent(contentResult.value)));
+      return ok(mergeTranslationContentIntoNode(result.value, parseTranslationContent(contentResult.value)));
     }
     if (!contentResult.ok) {
       const meta = result.value?.metadata;
@@ -560,7 +560,7 @@ export const translationDstuAdapter = {
       return ok(node);
     }
     return ok(
-      mergeContentIntoNode(
+      mergeTranslationContentIntoNode(
         bodyResult.value,
         parseTranslationContent(buildTranslationContent({ ...session, id: node.id }))
       )

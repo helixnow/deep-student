@@ -1,15 +1,15 @@
 /**
  * FE-B5 evidence: the note editor's Milkdown assembly as `CrepeEditor` builds it (production component, real
  * Crepe, real `applyCrepePlugins`), for the notes editor (wikilink host config) and the plain template editor.
- * - `editor.<variant>.assembly.json`: Crepe constructor config, the ordered `editor.use` calls, and what the
+ * - `v3/editor.<variant>.assembly.json`: Crepe constructor config, the ordered `editor.use` calls, and what the
  *   editor ends up with: schema nodes/marks, ProseMirror plugins in order (masked key + props), remark plugins,
  *   input rules, node/mark views, and which plugin handles each probed key.
- * - `editor.<variant>.slash-menu.dom.txt` / `editor.<variant>.toolbar.dom.txt`: the slash menu and selection
+ * - `v3/editor.<variant>.slash-menu.dom.txt` / `editor.<variant>.toolbar.dom.txt`: the slash menu and selection
  *   toolbar as Crepe renders them.
- * After FE-B5 the extensions arrive through `editor.extensions` / `editor.slashMenu`; these must stay equal.
+ * V3 uses Milkdown 7.26, the searchable slash menu, and the current table and IME plugins.
  */
 import React from 'react';
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, render, waitFor } from '@testing-library/react';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setupMilkdownTimers } from '@/components/crepe/__tests__/milkdownTimers';
 setupMilkdownTimers();
@@ -201,11 +201,19 @@ describe('FE-B5 evidence: editor extensions', () => {
         keys: keyMatrix(editorView, baseline),
         ipcOnMount: [...new Set(getCtInvokeCalls().map((call) => callShape(call.command, call.payload)))].sort(),
       };
-      expectGolden(`editor.${variant}.assembly.json`, assembly);
+      expectGolden(`v3/editor.${variant}.assembly.json`, assembly);
       const slash = view.container.ownerDocument.querySelector('.milkdown-slash-menu');
+      // Crepe 7.26 mounts toolbar actions on the first focused, non-empty text selection.
+      // Exercise that transition before comparing the original collapsed toolbar.
       const toolbar = view.container.ownerDocument.querySelector('.milkdown-toolbar');
+      expect(toolbar, 'selection toolbar mounted').not.toBeNull();
+      editorView.focus();
+      editorView.dispatch(editorView.state.tr.setSelection(TextSelection.create(editorView.state.doc, 1, 3)));
+      await waitFor(() => expect(toolbar!.querySelector('[data-toolbar-item="bold"]')).not.toBeNull());
+      editorView.updateState(baseline);
+      await waitFor(() => expect(toolbar!.getAttribute('data-show')).toBe('false'));
       expect(slash, 'slash menu mounted').not.toBeNull();
-      expectGolden(`editor.${variant}.slash-menu.dom.txt`, serializeDom(slash!));
+      expectGolden(`v3/editor.${variant}.slash-menu.dom.txt`, serializeDom(slash!));
       expectGolden(`editor.${variant}.toolbar.dom.txt`, toolbar ? serializeDom(toolbar) : '(no toolbar element)');
       view.unmount();
       cleanup();

@@ -10,6 +10,10 @@
 export interface PendingChatGroupAction {
   action: 'create-group' | 'create-session' | 'rename-group' | 'edit-group' | 'archive-group';
   groupId?: string | null;
+  /** Only a confirmed removal may replace the corresponding active chat. */
+  replacingSessionId?: string;
+  /** Other rows with pending removal commands must not become the replacement. */
+  pendingRemovalIds?: string[];
   group?: unknown;
 }
 

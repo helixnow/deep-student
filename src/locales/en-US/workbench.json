@@ -205,6 +205,7 @@
       "resumeAutomations": "Resume automations",
       "resumeAutomationsConfirm": "Resume scheduled automations? They may start running again.",
       "confirmResumeAutomations": "Resume automations",
+      "externalStopFailed": "Local agents are paused. Check the external tasks in chat and retry any that are still running.",
       "stopFailed": "Could not power off agents. Try again.",
       "resumeFailed": "Could not resume. Try again."
     },
@@ -1179,6 +1180,8 @@
       "clear": "Clear search"
     },
     "searchOverlay": {
+      "titleGroup": "Titles and paths",
+      "backgroundHint": "Ctrl/⌘ + click to open in a background tab",
       "bodyGroup": "Content matches",
       "expandMatches": "Show matches in this note",
       "previewHint": "↑↓ Select · Alt+↓ Preview · Enter Open · Esc Back",

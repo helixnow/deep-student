@@ -1,3 +1,5 @@
+import { pLimit } from '@/utils/concurrency';
+import { watchNoteFolderChanges } from '@/dstu/watchNoteFolderChanges';
 import { useMobileResourceMenu } from '@/components/layout/MobileResourceMenuContext';
 import { insertImageFromDevice, runEditorCommand } from '@/features/notes/mobileEditorCommands';
 /**
@@ -82,6 +84,8 @@ import {
 import { loadInitialLineWindowSetting } from '@/features/notes/markdownWindowSettings';
 import { noteNeedsColumnsWriter } from '@/features/notes/noteEditorHost';
 import { useNotesChromeSlot } from '@/features/notes/notesChromeSlot';
+import { isAutocompleteNoteId } from '@/shared/notes/wikilinkPaths';
+import { noteOccurrenceMatch, outgoingByStart, storedNoteLinkRange, type StoredOutgoingLink } from '@/shared/notes/wikilinkLocations';
 import type { DstuOpenNoteDetail } from '@/features/notes/openNoteEvent';
 import {
   isContentDirty,
@@ -236,8 +240,7 @@ async function readOccSafeNoteSnapshot(path: string): Promise<OccNoteSnapshot> {
 /**
  * 标题/标签写回。在途的正文自动保存会先推进 updated_at，拿旧基线的元数据写回必然 CONFLICT；
  * 磁盘上该字段仍是修改前的值时冲突与它无关，以最新基线重试一次。字段已被别处改过则照常返回冲突。
- * `retried` 为真时，调用方不得据此推进正文的乐观锁基线：重试只核对了这一个字段，
- * 越过的那次写入可能是别处的正文，要由下一次正文保存的冲突路径比对磁盘正文。
+ * 元数据写入不返回版本，调用方需比对回读的内容后才能推进乐观锁基线。
  */
 async function setNoteMetadataWithOcc(
   path: string,
@@ -246,12 +249,11 @@ async function setNoteMetadataWithOcc(
   untouchedOnDisk: (latest: DstuNode) => boolean,
 ) {
   const first = await dstu.setMetadata(path, metadata, updatedAtToVersionToken(expectedUpdatedAt));
-  if (first.ok || first.error.code !== VfsErrorCode.CONFLICT) return { result: first, retried: false };
+  if (first.ok || first.error.code !== VfsErrorCode.CONFLICT) return first;
   // RUST-FIX(RF-W09-note-metadata-conflict-retry): the Tauri frontend surfaced this conflict and rolled the title/tags input back
   const latest = await dstu.get(path);
-  if (!latest.ok || !latest.value || !untouchedOnDisk(latest.value)) return { result: first, retried: false };
-  const result = await dstu.setMetadata(path, metadata, updatedAtToVersionToken(latest.value.updatedAt ?? null));
-  return { result, retried: true };
+  if (!latest.ok || !latest.value || !untouchedOnDisk(latest.value)) return first;
+  return dstu.setMetadata(path, metadata, updatedAtToVersionToken(latest.value.updatedAt ?? null));
 }
 
 const sameTags = (a: readonly string[], b: readonly string[]) =>
@@ -271,7 +273,8 @@ interface StandaloneBacklinkEntry {
   key: string;
   noteId: string;
   title: string;
-  heading?: string;
+  query: string;
+  match?: ReturnType<typeof noteOccurrenceMatch>;
   snippet?: string;
 }
 
@@ -284,26 +287,12 @@ interface StandaloneOutgoingEntry {
 
 interface StandaloneUnresolvedEntry {
   key: string;
+  canCreate: boolean;
   title: string;
 }
 
 const STANDALONE_BACKLINK_SEARCH_LIMIT = 64;
 const STANDALONE_SNIPPET_SOURCE_LIMIT = 24;
-
-function utf8ByteOffsetToCharIndex(text: string, byteOffset: number): number {
-  if (byteOffset <= 0) return 0;
-  let bytes = 0;
-  let idx = 0;
-  while (idx < text.length) {
-    const code = text.codePointAt(idx) ?? 0;
-    const size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
-    if (bytes + size > byteOffset) return idx;
-    bytes += size;
-    idx += code > 0xffff ? 2 : 1;
-    if (bytes === byteOffset) return idx;
-  }
-  return text.length;
-}
 
 function buildCompactExcerpt(content: string, start: number, end: number, radius = 72): string | undefined {
   if (!content || start < 0 || start >= content.length) return undefined;
@@ -313,19 +302,6 @@ function buildCompactExcerpt(content: string, start: number, end: number, radius
   const raw = content.slice(from, to).replace(/\s+/g, ' ').trim();
   if (!raw) return undefined;
   return `${from > 0 ? '…' : ''}${raw}${to < content.length ? '…' : ''}`;
-}
-
-function buildBacklinkCandidateQueries(noteId: string, noteTitle: string): string[] {
-  const targets = [noteId, noteTitle.trim()].filter(Boolean);
-  const queries = new Set<string>();
-  for (const target of targets) {
-    queries.add(`[[${target}]]`);
-    queries.add(`[[${target}|`);
-    queries.add(`[[${target}#`);
-    queries.add(`[[ ${target}]]`);
-  }
-  queries.add(`note://${noteId}`);
-  return [...queries];
 }
 
 interface StandaloneBacklinksDialogProps {
@@ -349,13 +325,28 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
 }) => {
   const { t } = useTranslation(['notes', 'common']);
   const titleId = useId();
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [incoming, setIncoming] = useState<StandaloneBacklinkEntry[]>([]);
   const [outgoing, setOutgoing] = useState<StandaloneOutgoingEntry[]>([]);
   const [unresolved, setUnresolved] = useState<StandaloneUnresolvedEntry[]>([]);
   const [creatingTitle, setCreatingTitle] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+
+  useEffect(() => {
+    if (!open) return;
+    let timer: number | undefined;
+    const refresh = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setReloadTick((tick) => tick + 1), 120);
+    };
+    const unwatchFolder = watchNoteFolderChanges(refresh);
+    const unwatch = dstu.watch('*', (event) => {
+      if (event.node && event.node.type !== 'note' && event.node.type !== 'folder') return;
+      refresh();
+    });
+    return () => { window.clearTimeout(timer); unwatchFolder(); unwatch(); };
+  }, [open]);
 
   useEffect(() => {
     if (!open || !noteId) return undefined;
@@ -382,13 +373,22 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
 
         // 1) 解析当前笔记正文中的出链与未解析双链
         const parsedOutgoing = bridge.parseNoteLinks(noteMarkdown || '');
+        // A draft may have different links at the same positions. Only consult
+        // persisted owners when this snapshot exactly matches the saved body.
+        const saved = parsedOutgoing.length ? await dstu.getContent(`/${noteId}`).catch(() => null) : null;
+        const rows = saved?.ok && saved.value === noteMarkdown
+          ? await invoke<StoredOutgoingLink[]>('notes_get_outgoing_links', { noteId }).catch(() => null)
+          : null;
+        if (cancelled) return;
+        const stored = outgoingByStart(noteMarkdown, Array.isArray(rows) ? rows : []);
         const nextOutgoing: StandaloneOutgoingEntry[] = [];
         const seenOutgoing = new Set<string>();
         const nextUnresolved: StandaloneUnresolvedEntry[] = [];
         const seenUnresolved = new Set<string>();
 
         for (const link of parsedOutgoing) {
-          const resolution = index.resolve(link.target);
+          const row = stored.get(link.start);
+          const resolution = bridge.resolveNoteLink(index, link, row);
           if (resolution.noteId) {
             const dedupKey = `${resolution.noteId}#${link.heading ?? ''}`;
             if (!seenOutgoing.has(dedupKey)) {
@@ -396,7 +396,8 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
               nextOutgoing.push({
                 key: dedupKey,
                 noteId: resolution.noteId,
-                title: titleById.get(resolution.noteId) || link.label || link.target,
+                title: (row?.targetId === resolution.noteId && row.targetTitle)
+                  || titleById.get(resolution.noteId) || link.label || link.target,
                 heading: link.heading,
               });
             }
@@ -405,7 +406,10 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
             const lowerKey = rawTitle.toLowerCase();
             if (rawTitle && !seenUnresolved.has(lowerKey)) {
               seenUnresolved.add(lowerKey);
-              nextUnresolved.push({ key: lowerKey, title: rawTitle });
+              nextUnresolved.push({
+                key: lowerKey, title: rawTitle,
+                canCreate: !bridge.isNoteReference(link) && !isAutocompleteNoteId(rawTitle),
+              });
             }
           }
         }
@@ -433,19 +437,17 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
             const contentBySourceId = new Map<string, string>(contentPairs);
             nextIncoming = filteredRows.map((row, idx) => {
               const body = contentBySourceId.get(row.sourceId) ?? '';
-              let snippet: string | undefined;
-              if (body) {
-                const start = utf8ByteOffsetToCharIndex(body, row.position);
-                const closeIdx = body.indexOf(']]', start);
-                const end = closeIdx >= 0 ? closeIdx + 2 : start + 12;
-                snippet = buildCompactExcerpt(body, start, end);
-              }
+              const range = storedNoteLinkRange(body, row.position);
+              const raw = range ? body.slice(range.start, range.end) : '';
+              const query = row.alias || /^\[([^\]\n]+)\]\(note:\/\//.exec(raw)?.[1]
+                || /^(?:\[\[|【【)([^|｜\]】]+)/.exec(raw)?.[1]?.trim() || noteTitle;
               return {
                 key: `${row.sourceId}:${row.position}:${idx}`,
                 noteId: row.sourceId,
                 title: row.sourceTitle || titleById.get(row.sourceId) || row.sourceId,
-                heading: row.heading ?? undefined,
-                snippet,
+                query,
+                match: range && noteOccurrenceMatch(body, range.start, range.end, query) || undefined,
+                snippet: range ? buildCompactExcerpt(body, range.start, range.end) : undefined,
               };
             });
           }
@@ -454,16 +456,24 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
         }
 
         if (!backendHandled && typeof dstu.search === 'function') {
-          const queries = buildBacklinkCandidateQueries(noteId, noteTitle);
+          const queries = bridge.buildBacklinkCandidateQueries({
+            ...cachedNotes.find((note) => note.id === noteId),
+            id: noteId,
+            title: noteTitle,
+          });
+          const limit = pLimit(8);
           const batches = await Promise.all(
-            queries.map(async (query) => {
+            queries.map((query) => limit(async () => {
+              if (cancelled) return [];
               const res = await dstu.search(query, {
                 typeFilter: 'note',
                 limit: STANDALONE_BACKLINK_SEARCH_LIMIT,
               });
-              return res.ok && Array.isArray(res.value) ? res.value : [];
-            }),
+              if (!res.ok) throw res.error;
+              return res.value;
+            })),
           );
+          if (cancelled) return;
           const candidateMap = new Map<string, DstuNode>();
           for (const nodes of batches) {
             for (const candidate of nodes) {
@@ -473,25 +483,26 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
             }
           }
           const candidates = Array.from(candidateMap.values()).slice(0, STANDALONE_SNIPPET_SOURCE_LIMIT);
+          const fallbackIndex = bridge.createWikiLinkIndex([
+            ...notesForIndex,
+            ...candidates.map((c) => ({ id: c.id, title: c.name, path: c.path, metadata: c.metadata })),
+          ]);
           const candidateEntries = await Promise.all(
             candidates.map(async (candidate) => {
               const bodyRes = await dstu.getContent(candidate.path || `/${candidate.id}`).catch(() => null);
               if (!bodyRes || !bodyRes.ok || typeof bodyRes.value !== 'string') return [];
               const body = bodyRes.value;
-              const fallbackIndex = bridge.createWikiLinkIndex([
-                ...notesForIndex,
-                ...candidates.map((c) => ({ id: c.id, title: c.name })),
-              ]);
               const links = bridge.parseNoteLinks(body);
               const matched: StandaloneBacklinkEntry[] = [];
               for (const link of links) {
-                const resolved = fallbackIndex.resolve(link.target);
+                const resolved = bridge.resolveNoteLink(fallbackIndex, link);
                 if (resolved.noteId === noteId) {
                   matched.push({
                     key: `${candidate.id}:${link.start}`,
                     noteId: candidate.id,
                     title: candidate.name || titleById.get(candidate.id) || candidate.id,
-                    heading: link.heading,
+                    query: link.label || link.target,
+                    match: noteOccurrenceMatch(body, link.start, link.end, link.label || link.target),
                     snippet: buildCompactExcerpt(body, link.start, link.end),
                   });
                 }
@@ -572,7 +583,7 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
           </div>
         )}
 
-        {!loading && (
+        {!loading && !errorMessage && (
           <>
             <section aria-label={t('notes:backlinks.incoming', { defaultValue: '反向链接' })} className="space-y-1.5">
               <div className="flex items-center justify-between px-1">
@@ -592,10 +603,13 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
                       key={item.key}
                       variant="ghost"
                       size="sm"
-                      className="h-auto w-full flex-col items-start justify-start gap-1 px-2.5 py-2 text-left"
+                      className="h-auto w-full min-w-0 flex-col items-start justify-start gap-1 px-2.5 py-2 text-left"
                       onClick={() => {
                         onOpenChange(false);
-                        onNavigateNote(item.noteId, item.heading);
+                        cachedNotesPublicBridge?.publishNotesFindQuery({
+                          noteId: item.noteId, query: item.query, readFirst: true, match: item.match,
+                        });
+                        onNavigateNote(item.noteId);
                       }}
                     >
                       <span className="flex w-full min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
@@ -606,7 +620,6 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
                         />
                         <span className="min-w-0 flex-1 truncate">
                           {item.title}
-                          {item.heading ? ` #${item.heading}` : ''}
                         </span>
                         <ArrowUpRight size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
                       </span>
@@ -678,7 +691,7 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
                       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
                         [[{item.title}]]
                       </span>
-                      {!readOnly && (
+                      {!readOnly && item.canCreate && (
                         <DsButton
                           variant="ghost"
                           size="sm"
@@ -1027,42 +1040,71 @@ const NoteContentView: React.FC<ContentViewProps> = ({
 
   const [content, setContent] = useState<string | null>(null);
   const [markdownWindow, setMarkdownWindowState] = useState<MarkdownWindow | null>(null);
-  const markdownWindowRef = useRef<MarkdownWindow | null>(null);
+  // A queued save may start after this view has switched notes. Its callback
+  // owns the full document and revision from that opening, even across A → B → A.
+  const noteDocument = useMemo(() => ({
+    id: node.id,
+    active: false,
+    window: null as MarkdownWindow | null,
+    windowRevision: 0,
+    fullContent: '',
+    persisted: null as string | null,
+    updatedAt: null as number | null,
+    title: '',
+    tags: [] as string[],
+    saving: false,
+    softRefresh: null as Promise<void> | null,
+  }), [node.id]);
+  useLayoutEffect(() => {
+    noteDocument.active = true;
+    return () => { noteDocument.active = false; };
+  }, [noteDocument]);
   const [initialLineWindow, setInitialLineWindow] = useState(DEFAULT_INITIAL_LINE_WINDOW);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const isLoadingMoreRef = useRef(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
-  const fullContentRef = useRef<string>('');
-  const markdownWindowRevisionRef = useRef(0);
   const setMarkdownWindow = useCallback((nextWindow: MarkdownWindow | null) => {
-    markdownWindowRevisionRef.current += 1;
-    markdownWindowRef.current = nextWindow;
-    setMarkdownWindowState(nextWindow);
-  }, []);
+    noteDocument.windowRevision += 1;
+    noteDocument.window = nextWindow;
+    if (noteDocument.active) setMarkdownWindowState(nextWindow);
+  }, [noteDocument]);
   const [contentNoteId, setContentNoteId] = useState<string | null>(null);
   const [title, setTitle] = useState<string>(node.name || '');
-  const titleRef = useRef(title);
-  titleRef.current = title;
   const [tags, setTags] = useState<string[]>((node.metadata?.tags as string[]) || []);
-  const tagsRef = useRef(tags);
-  tagsRef.current = tags;
+  useLayoutEffect(() => {
+    if (contentNoteId !== noteDocument.id) return;
+    noteDocument.title = title;
+    noteDocument.tags = tags;
+  }, [contentNoteId, noteDocument, tags, title]);
   const editorApiRef = useRef<CrepeEditorApi | null>(null);
 
   const loadingNoteIdRef = React.useRef<string | null>(null);
-  const lastKnownUpdatedAtRef = useRef<number | null>(null);
   const [lastKnownUpdatedAt, setLastKnownUpdatedAt] = useState<number | null>(null);
   const updateKnownBaseline = useCallback((ms: number | null) => {
-    lastKnownUpdatedAtRef.current = ms;
-    setLastKnownUpdatedAt(ms);
-  }, []);
-  const persistedContentRef = useRef<string | null>(null);
+    noteDocument.updatedAt = ms;
+    if (noteDocument.active) setLastKnownUpdatedAt(ms);
+  }, [noteDocument]);
+  const refreshMetadataBaseline = useCallback(async () => {
+    // A different window can write between a successful metadata change and
+    // the readback, even on the very first attempt. Keep the old token unless
+    // all editable fields at the observed version still match this view.
+    const { nodeResult, contentResult } = await readOccSafeNoteSnapshot(node.path);
+    if (!noteDocument.active || !nodeResult.ok || !nodeResult.value || !contentResult.ok) return;
+    const latest = nodeResult.value;
+    if (
+      latest.updatedAt != null &&
+      typeof contentResult.value === 'string' &&
+      contentResult.value === noteDocument.persisted &&
+      latest.name === noteDocument.title &&
+      sameTags((latest.metadata?.tags as string[] | undefined) ?? [], noteDocument.tags)
+    ) {
+      updateKnownBaseline(latest.updatedAt);
+    }
+  }, [node.path, noteDocument, updateKnownBaseline]);
   const pendingExternalUpdatedAtRef = useRef<number | null>(null);
   const maintenanceWarnedAtRef = useRef(0);
-  const savingContentNoteIdRef = useRef<string | null>(null);
   const savingMetadataCountsRef = useRef<Map<string, number>>(new Map());
   const renameSyncChainRef = useRef<Promise<void>>(Promise.resolve());
-  const softRefreshInFlightRef = useRef<{ noteId: string; promise: Promise<void> } | null>(null);
-  const noteBaselinesRef = useRef<Map<string, { title: string; updatedAt: number | null }>>(new Map());
 
   const isSavingMetadataForNote = useCallback(
     (targetNoteId: string) => (savingMetadataCountsRef.current.get(targetNoteId) ?? 0) > 0,
@@ -1084,12 +1126,6 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   const noteId = node.id;
   const renderedNoteIdRef = useRef(noteId);
   renderedNoteIdRef.current = noteId;
-  if (loadingNoteIdRef.current === noteId) {
-    noteBaselinesRef.current.set(noteId, {
-      title,
-      updatedAt: lastKnownUpdatedAtRef.current,
-    });
-  }
 
   const lineWindowSettingCacheRef = useRef<{
     value: number | null;
@@ -1120,6 +1156,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   // ========== 加载笔记内容（严格保持 OCC 基线先于正文读取，并复用视图内窗口行数缓存与防属性回声重拉） ==========
   const loadNoteContent = useCallback(async (_options?: { forceNodeRefresh?: boolean }) => {
     const targetNode = latestNodeRef.current;
+    if (!noteDocument.active || targetNode.id !== noteDocument.id) return;
     const currentNoteId = targetNode.id;
     const currentNotePath = targetNode.path;
     loadingNoteIdRef.current = currentNoteId;
@@ -1139,7 +1176,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       result = snapshot.contentResult;
       settingValue = loadedSettingValue;
     } catch (unexpected) {
-      if (loadingNoteIdRef.current !== currentNoteId) return;
+      if (!noteDocument.active || loadingNoteIdRef.current !== currentNoteId) return;
       setError(
         toVfsError(
           unexpected,
@@ -1150,7 +1187,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       return;
     }
 
-    if (loadingNoteIdRef.current !== currentNoteId) {
+    if (!noteDocument.active || loadingNoteIdRef.current !== currentNoteId) {
       return;
     }
 
@@ -1171,7 +1208,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     const freshNode = nodeResult.ok ? nodeResult.value : null;
     const nextWindow = projectMarkdownWindow(contentStr, settingValue);
 
-    fullContentRef.current = contentStr;
+    noteDocument.fullContent = contentStr;
     setContent(contentStr);
     setContentNoteId(currentNoteId);
     setInitialLineWindow(settingValue);
@@ -1179,19 +1216,16 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     isLoadingMoreRef.current = false;
     setIsLoadingMore(false);
     setLoadMoreError(null);
-    persistedContentRef.current = contentStr;
+    noteDocument.persisted = contentStr;
     pendingExternalUpdatedAtRef.current = null;
     const resolvedUpdatedAt = freshNode?.updatedAt ?? targetNode.updatedAt ?? null;
     const resolvedTitle = freshNode?.name ?? targetNode.name ?? '';
     updateKnownBaseline(resolvedUpdatedAt);
     setTitle(resolvedTitle);
-    noteBaselinesRef.current.set(currentNoteId, {
-      title: resolvedTitle,
-      updatedAt: resolvedUpdatedAt,
-    });
+    noteDocument.title = resolvedTitle;
     setTags(((freshNode?.metadata?.tags ?? targetNode.metadata?.tags) as string[]) || []);
     setIsLoading(false);
-  }, [readInstanceLineWindowSetting, setMarkdownWindow, updateKnownBaseline]);
+  }, [noteDocument, readInstanceLineWindowSetting, setMarkdownWindow, updateKnownBaseline]);
 
   const loadNoteContentRef = useRef(loadNoteContent);
   loadNoteContentRef.current = loadNoteContent;
@@ -1202,10 +1236,6 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     setBacklinksOpen(false);
     pendingExternalUpdatedAtRef.current = null;
     updateKnownBaseline(node.updatedAt ?? null);
-    noteBaselinesRef.current.set(node.id, {
-      title: node.name || '',
-      updatedAt: node.updatedAt ?? null,
-    });
     void loadNoteContent({ forceNodeRefresh: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在切换 node.id 时重拉，避免保存回写标题/标签引发自触发重拉瀑布
   }, [node.id]);
@@ -1223,16 +1253,13 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     const currentNotePath = node.path;
 
     if (!forceApply && !requireSuccess && !preloadedSnapshot) {
-      const existing = softRefreshInFlightRef.current;
-      if (existing && existing.noteId === currentNoteId) {
-        return existing.promise;
-      }
+      if (noteDocument.softRefresh) return noteDocument.softRefresh;
     }
 
     const runRefresh = async () => {
       const { nodeResult, contentResult } = preloadedSnapshot
         ?? await readOccSafeNoteSnapshot(currentNotePath);
-      if (loadingNoteIdRef.current !== null && loadingNoteIdRef.current !== currentNoteId) {
+      if (!noteDocument.active || loadingNoteIdRef.current !== currentNoteId) {
         if (requireSuccess) {
           throw new Error(
             i18n.t('backend_errors:note_content.refresh_after_note_switch', {
@@ -1248,7 +1275,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       if (
         !forceApply &&
         (
-          savingContentNoteIdRef.current === currentNoteId ||
+          noteDocument.saving ||
           isSavingMetadataForNote(currentNoteId) ||
           isContentDirty('note', currentNoteId)
         )
@@ -1278,18 +1305,18 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         return;
       }
       if (nodeResult.ok && nodeResult.value) {
-        updateKnownBaseline(nodeResult.value.updatedAt ?? lastKnownUpdatedAtRef.current);
+        updateKnownBaseline(nodeResult.value.updatedAt ?? noteDocument.updatedAt);
         setTitle(nodeResult.value.name || '');
         setTags((nodeResult.value.metadata?.tags as string[]) || []);
         onTitleChangeRef.current?.(nodeResult.value.name || '');
       }
       const latest = typeof contentResult.value === 'string' ? contentResult.value : '';
       const nextWindow = projectMarkdownWindow(latest, initialLineWindow);
-      fullContentRef.current = latest;
+      noteDocument.fullContent = latest;
       setContent(latest);
       setContentNoteId(currentNoteId);
       setMarkdownWindow(nextWindow);
-      persistedContentRef.current = latest;
+      noteDocument.persisted = latest;
       pendingExternalUpdatedAtRef.current = null;
       window.dispatchEvent(new CustomEvent('notes:external-updated', {
         detail: {
@@ -1303,15 +1330,16 @@ const NoteContentView: React.FC<ContentViewProps> = ({
 
     const promise = runRefresh();
     if (!forceApply && !requireSuccess && !preloadedSnapshot) {
-      softRefreshInFlightRef.current = { noteId: currentNoteId, promise };
-      void promise.finally(() => {
-        if (softRefreshInFlightRef.current?.promise === promise) {
-          softRefreshInFlightRef.current = null;
-        }
-      });
+      noteDocument.softRefresh = promise;
+      try {
+        await promise;
+      } finally {
+        noteDocument.softRefresh = null;
+      }
+      return;
     }
     return promise;
-  }, [hostWindowId, initialLineWindow, isSavingMetadataForNote, node.id, node.path, setMarkdownWindow, updateKnownBaseline]);
+  }, [noteDocument, hostWindowId, initialLineWindow, isSavingMetadataForNote, node.id, node.path, setMarkdownWindow, updateKnownBaseline]);
 
   const refreshFromDiskRef = useRef(refreshFromDisk);
   refreshFromDiskRef.current = refreshFromDisk;
@@ -1350,11 +1378,11 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       }
       if (event.type !== 'updated' || !event.node) return;
       if (event.node.id !== currentNoteId) return;
-      const known = lastKnownUpdatedAtRef.current ?? 0;
+      const known = noteDocument.updatedAt ?? 0;
       const incoming = event.node.updatedAt ?? 0;
       if (incoming <= known) return;
       if (
-        savingContentNoteIdRef.current === currentNoteId ||
+        noteDocument.saving ||
         isSavingMetadataForNote(currentNoteId) ||
         isContentDirty('note', currentNoteId)
       ) {
@@ -1367,12 +1395,12 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       void refreshFromDiskRef.current(false);
     });
     return unwatch;
-  }, [isSavingMetadataForNote, node.id, node.path]);
+  }, [noteDocument, isSavingMetadataForNote, node.id, node.path]);
 
   const handleRequestLoadMore = useCallback(async (
     currentMarkdown: string,
   ): Promise<MarkdownLoadMoreResult | null> => {
-    const currentWindow = markdownWindowRef.current;
+    const currentWindow = noteDocument.window;
     if (!currentWindow || !currentWindow.hasMore || isLoadingMoreRef.current) {
       return null;
     }
@@ -1382,7 +1410,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     setIsLoadingMore(true);
     try {
       const result = expandMarkdownWindow(
-        fullContentRef.current,
+        noteDocument.fullContent,
         currentMarkdown,
         currentWindow.loadedLineCount,
         getLoadMoreLineChunk(initialLineWindow),
@@ -1397,7 +1425,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       isLoadingMoreRef.current = false;
       setIsLoadingMore(false);
     }
-  }, [initialLineWindow, setMarkdownWindow, t]);
+  }, [noteDocument, initialLineWindow, setMarkdownWindow, t]);
 
   // ========== 保存回调 ==========
   const handleSave = useCallback(async (newContent: string) => {
@@ -1414,25 +1442,26 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       throw blocked;
     }
     const savedNoteId = node.id;
-    const persistedSnapshot = persistedContentRef.current;
-    const isViewStillCurrent = () => loadingNoteIdRef.current === savedNoteId;
-    const currentWindow = markdownWindowRef.current;
-    const currentWindowRevision = markdownWindowRevisionRef.current;
-    const fullContentSnapshot = fullContentRef.current;
+    const persistedSnapshot = noteDocument.persisted;
+    const isViewStillCurrent = () => noteDocument.active && loadingNoteIdRef.current === savedNoteId;
+    const currentWindow = noteDocument.window;
+    const currentWindowRevision = noteDocument.windowRevision;
+    const fullContentSnapshot = noteDocument.fullContent;
     const saveContent = currentWindow
       ? composeWindowedSave(newContent, fullContentSnapshot, currentWindow.loadedLineCount, currentWindow.hasMore)
       : newContent;
     const applySuccess = (updatedAt?: number) => {
-      if (!isViewStillCurrent()) return;
-      fullContentRef.current = saveContent;
-      setContent(saveContent);
-      setContentNoteId(savedNoteId);
-      persistedContentRef.current = saveContent;
+      noteDocument.fullContent = saveContent;
+      noteDocument.persisted = saveContent;
+      if (isViewStillCurrent()) {
+        setContent(saveContent);
+        setContentNoteId(savedNoteId);
+      }
       if (currentWindow) {
-        if (markdownWindowRevisionRef.current !== currentWindowRevision) {
-          const liveWindow = markdownWindowRef.current;
+        if (noteDocument.windowRevision !== currentWindowRevision) {
+          const liveWindow = noteDocument.window;
           if (liveWindow) {
-            const editorMarkdown = editorApiRef.current?.getMarkdown();
+            const editorMarkdown = isViewStillCurrent() ? editorApiRef.current?.getMarkdown() : undefined;
             const liveMarkdown = editorMarkdown && (
               editorMarkdown !== newContent || liveWindow.loadedMarkdown === newContent
             )
@@ -1470,22 +1499,22 @@ const NoteContentView: React.FC<ContentViewProps> = ({
           });
         }
       }
-      updateKnownBaseline(updatedAt ?? lastKnownUpdatedAtRef.current);
+      updateKnownBaseline(updatedAt ?? noteDocument.updatedAt);
       if (
-        updatedAt !== undefined &&
+        isViewStillCurrent() && updatedAt !== undefined &&
         (pendingExternalUpdatedAtRef.current ?? 0) <= updatedAt
       ) {
         pendingExternalUpdatedAtRef.current = null;
       }
     };
 
-    const writeContent = async (expectedUpdatedAtMs: number | undefined): Promise<Result<{ updatedAt: number | undefined }>> => {
+    const writeContent = async (expectedUpdatedAtMs: number | undefined, markdown = saveContent): Promise<Result<{ updatedAt: number | undefined }>> => {
       if (noteNeedsColumnsWriter(savedNoteId)) {
         try {
           const saved = await invoke<{ updated_at: string }>('notes_update', {
             note: {
               id: savedNoteId,
-              content_md: saveContent,
+              content_md: markdown,
               expected_updated_at: updatedAtToVersionToken(expectedUpdatedAtMs),
               capabilities: ['ds-columns-v1'],
             },
@@ -1495,12 +1524,12 @@ const NoteContentView: React.FC<ContentViewProps> = ({
           return { ok: false, error: toVfsError(error) };
         }
       }
-      return dstu.update(node.path, saveContent, node.type, { expectedUpdatedAtMs });
+      return dstu.update(node.path, markdown, node.type, { expectedUpdatedAtMs });
     };
 
-    savingContentNoteIdRef.current = savedNoteId;
+    noteDocument.saving = true;
     try {
-      let result = await writeContent(lastKnownUpdatedAtRef.current ?? undefined);
+      let result = await writeContent(noteDocument.updatedAt ?? undefined);
       if (result.ok) {
         applySuccess(result.value.updatedAt);
         return;
@@ -1527,9 +1556,9 @@ const NoteContentView: React.FC<ContentViewProps> = ({
             break;
           }
 
-          const nextExpectedUpdatedAt = latestNode.value.updatedAt ?? lastKnownUpdatedAtRef.current ?? undefined;
+          const nextExpectedUpdatedAt = latestNode.value.updatedAt ?? noteDocument.updatedAt ?? undefined;
           if (isViewStillCurrent()) {
-            updateKnownBaseline(latestNode.value.updatedAt ?? lastKnownUpdatedAtRef.current);
+            updateKnownBaseline(latestNode.value.updatedAt ?? noteDocument.updatedAt);
             setTitle(latestNode.value.name || '');
             setTags((latestNode.value.metadata?.tags as string[]) || []);
           }
@@ -1547,16 +1576,40 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       if (result.error.code === VfsErrorCode.CONFLICT) {
         console.warn('[NoteContentView] Save conflict, refreshing from latest version:', result.error);
         const conflictNoteId = savedNoteId;
-        const conflictNotePath = node.path;
-        const userVersionFull = saveContent;
+        const conflictVersion = lastSnapshot?.nodeResult.ok && latestStr !== null
+          ? lastSnapshot.nodeResult.value?.updatedAt
+          : undefined;
+        // Reading the conflicting version can take long enough for the user
+        // to have typed more. Capture those edits before the forced refresh
+        // replaces the editor and cancels its queued writes.
+        const readEditorSnapshot = () => {
+          if (!isViewStillCurrent()) return;
+          try {
+            return editorApiRef.current?.getFullDocument?.();
+          } catch {
+            // A disposing editor can reject reads. Keep the queued text.
+            return;
+          }
+        };
+        const userVersionFull = readEditorSnapshot()?.markdown ?? saveContent;
+        let refreshedRevision: number | undefined;
         const restoreMine = () => {
+          // "Restore mine" authorizes replacing the version shown in this
+          // conflict, never another edit made after the notification appeared.
+          if (conflictVersion == null || (isViewStillCurrent() && (
+            noteDocument.updatedAt !== conflictVersion ||
+            noteDocument.saving ||
+            readEditorSnapshot()?.revision !== refreshedRevision
+          ))) {
+            showGlobalNotification('warning', t('notes:editor.conflict_restore_outdated'));
+            return false;
+          }
           if (isViewStillCurrent()) {
             const userWindow = projectMarkdownWindow(userVersionFull, initialLineWindow);
-            fullContentRef.current = userVersionFull;
+            noteDocument.fullContent = userVersionFull;
             setContent(userVersionFull);
             setContentNoteId(conflictNoteId);
             setMarkdownWindow(userWindow);
-            persistedContentRef.current = userVersionFull;
             window.dispatchEvent(new CustomEvent('notes:external-updated', {
               detail: { noteId: conflictNoteId, content: userWindow.loadedMarkdown, force: true, windowId: hostWindowId },
             }));
@@ -1565,23 +1618,23 @@ const NoteContentView: React.FC<ContentViewProps> = ({
             }));
             return;
           }
-          void (async () => {
-            const latest = await dstu.get(conflictNotePath);
-            const expected = latest.ok && latest.value ? latest.value.updatedAt : undefined;
-            const restore = await writeContent(expected ?? undefined);
+          return writeContent(conflictVersion, userVersionFull).then((restore) => {
             if (restore.ok) showGlobalNotification('success', t('notes:actions.save_success'));
             else showGlobalNotification('error', restore.error.toUserMessage());
-          })();
+          });
         };
-        window.dispatchEvent(new CustomEvent('notes:content-conflict', {
-          detail: {
-            noteId: conflictNoteId,
-            restoreMine,
-            mineContent: userVersionFull,
-            baseContent: persistedSnapshot,
-            serverContent: latestStr ?? undefined,
-          },
-        }));
+        if (isViewStillCurrent()) {
+          window.dispatchEvent(new CustomEvent('notes:content-conflict', {
+            detail: {
+              noteId: conflictNoteId,
+              windowId: hostWindowId,
+              restoreMine,
+              mineContent: userVersionFull,
+              baseContent: persistedSnapshot,
+              serverContent: latestStr ?? undefined,
+            },
+          }));
+        }
         showGlobalNotification(
           'warning',
           t('notes:editor.conflict_refreshed'),
@@ -1597,7 +1650,10 @@ const NoteContentView: React.FC<ContentViewProps> = ({
           lastSnapshot && lastSnapshot.nodeResult.ok && lastSnapshot.contentResult.ok
             ? lastSnapshot
             : undefined;
-        await refreshFromDisk(true, false, reusableSnapshot);
+        if (isViewStillCurrent()) {
+          await refreshFromDisk(true, false, reusableSnapshot);
+          refreshedRevision = readEditorSnapshot()?.revision;
+        }
         const conflictError = new Error(result.error.toUserMessage());
         (conflictError as Error & { isNoteConflict?: boolean }).isNoteConflict = true;
         throw conflictError;
@@ -1607,11 +1663,9 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       reportError(result.error, i18n.t('backend_errors:note_content.save_note_action', { defaultValue: '保存笔记' }));
       throw new Error(result.error.toUserMessage());
     } finally {
-      if (savingContentNoteIdRef.current === savedNoteId) {
-        savingContentNoteIdRef.current = null;
-      }
+      noteDocument.saving = false;
     }
-  }, [hostWindowId, initialLineWindow, node.id, node.path, node.type, readOnly, t, refreshFromDisk, setMarkdownWindow, updateKnownBaseline]);
+  }, [noteDocument, hostWindowId, initialLineWindow, node.id, node.path, node.type, readOnly, t, refreshFromDisk, setMarkdownWindow, updateKnownBaseline]);
 
   // 标题变更（仅由 NotesEditorHeader 失焦/回车/切篇/卸载提交态调用，绝不在草稿键入期触发）
   const handleTitleChange = useCallback(async (newTitle: string) => {
@@ -1623,14 +1677,8 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     }
     const savedNoteId = node.id;
     const savedNotePath = node.path;
-    const isStillActiveNote = loadingNoteIdRef.current === savedNoteId;
-    const archivedBaseline = noteBaselinesRef.current.get(savedNoteId);
-    const previousTitle = isStillActiveNote
-      ? titleRef.current
-      : (archivedBaseline?.title ?? '');
-    const expectedUpdatedAt = isStillActiveNote
-      ? lastKnownUpdatedAtRef.current
-      : (archivedBaseline?.updatedAt ?? null);
+    const previousTitle = noteDocument.title;
+    const expectedUpdatedAt = noteDocument.updatedAt;
     const trimmedNext = newTitle.trim();
     const trimmedPrevious = (previousTitle || '').trim();
 
@@ -1640,11 +1688,11 @@ const NoteContentView: React.FC<ContentViewProps> = ({
 
     const bridgeForSnapshot = cachedNotesPublicBridge ?? await loadNotesPublicBridge().catch(() => null);
     const rawKnownNotes = bridgeForSnapshot
-      ? bridgeForSnapshot.getWikilinkNotesCache().map((entry) => ({ id: entry.id, title: entry.title }))
+      ? bridgeForSnapshot.getWikilinkNotesCache().map(({ id, title, path }) => ({ id, title, path }))
       : [];
     const knownNotes = rawKnownNotes.some((entry) => entry.id === savedNoteId)
       ? rawKnownNotes.map((entry) => (
-          entry.id === savedNoteId ? { id: savedNoteId, title: trimmedPrevious || entry.title } : entry
+          entry.id === savedNoteId ? { ...entry, title: trimmedPrevious || entry.title } : entry
         ))
       : trimmedPrevious
         ? [...rawKnownNotes, { id: savedNoteId, title: trimmedPrevious }]
@@ -1652,7 +1700,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
 
     beginMetadataSave(savedNoteId);
     try {
-      const { result, retried } = await setNoteMetadataWithOcc(
+      const result = await setNoteMetadataWithOcc(
         savedNotePath,
         { title: trimmedNext },
         expectedUpdatedAt,
@@ -1663,30 +1711,11 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         reportError(result.error, i18n.t('backend_errors:note_content.update_title_action', { defaultValue: '更新标题' }));
         throw new Error(result.error.toUserMessage());
       }
-      noteBaselinesRef.current.set(savedNoteId, {
-        title: trimmedNext,
-        updatedAt: expectedUpdatedAt,
-      });
-      if (loadingNoteIdRef.current === savedNoteId) {
+      noteDocument.title = trimmedNext;
+      if (noteDocument.active) {
         setTitle(trimmedNext);
-        const refreshed = await dstu.get(savedNotePath);
-        if (refreshed.ok && loadingNoteIdRef.current === savedNoteId) {
-          let safeToAdvanceBaseline = !retried;
-          if (retried) {
-            const latestBody = await dstu.getContent(savedNotePath);
-            safeToAdvanceBaseline = latestBody.ok
-              && typeof latestBody.value === 'string'
-              && latestBody.value === persistedContentRef.current;
-          }
-          if (safeToAdvanceBaseline && loadingNoteIdRef.current === savedNoteId) {
-            updateKnownBaseline(refreshed.value.updatedAt ?? null);
-            noteBaselinesRef.current.set(savedNoteId, {
-              title: trimmedNext,
-              updatedAt: refreshed.value.updatedAt ?? null,
-            });
-          }
-        }
-        onTitleChange?.(trimmedNext);
+        await refreshMetadataBaseline();
+        if (noteDocument.active) onTitleChange?.(trimmedNext);
       }
     } finally {
       endMetadataSave(savedNoteId);
@@ -1720,20 +1749,20 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       });
       renameSyncChainRef.current = nextSync.catch(() => {});
     }
-  }, [node.id, node.path, readOnly, onTitleChange, t, updateKnownBaseline, beginMetadataSave, endMetadataSave]);
+  }, [noteDocument, node.id, node.path, readOnly, onTitleChange, t, refreshMetadataBaseline, beginMetadataSave, endMetadataSave]);
 
   // 标签变更
   const handleTagsChange = useCallback(async (newTags: string[]) => {
     if (readOnly) return;
     const savedNoteId = node.id;
-    const previousTags = tagsRef.current;
+    const previousTags = noteDocument.tags;
     const mergedTags = mergePreservingSystemNoteTags(previousTags, newTags);
     beginMetadataSave(savedNoteId);
     try {
-      const { result, retried } = await setNoteMetadataWithOcc(
+      const result = await setNoteMetadataWithOcc(
         node.path,
         { tags: mergedTags },
-        lastKnownUpdatedAtRef.current,
+        noteDocument.updatedAt,
         (latest) => sameTags((latest.metadata?.tags as string[] | undefined) ?? [], previousTags),
       );
       if (!result.ok) {
@@ -1741,25 +1770,14 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         reportError(result.error, i18n.t('backend_errors:note_content.update_tags_action', { defaultValue: '更新标签' }));
         throw new Error(result.error.toUserMessage());
       }
-      if (loadingNoteIdRef.current !== savedNoteId) return;
+      noteDocument.tags = mergedTags;
+      if (!noteDocument.active) return;
       setTags(mergedTags);
-      const refreshed = await dstu.get(node.path);
-      if (refreshed.ok && loadingNoteIdRef.current === savedNoteId) {
-        let safeToAdvanceBaseline = !retried;
-        if (retried) {
-          const latestBody = await dstu.getContent(node.path);
-          safeToAdvanceBaseline = latestBody.ok
-            && typeof latestBody.value === 'string'
-            && latestBody.value === persistedContentRef.current;
-        }
-        if (safeToAdvanceBaseline && loadingNoteIdRef.current === savedNoteId) {
-          updateKnownBaseline(refreshed.value.updatedAt ?? null);
-        }
-      }
+      await refreshMetadataBaseline();
     } finally {
       endMetadataSave(savedNoteId);
     }
-  }, [node.id, node.path, readOnly, updateKnownBaseline, beginMetadataSave, endMetadataSave]);
+  }, [noteDocument, node.id, node.path, readOnly, refreshMetadataBaseline, beginMetadataSave, endMetadataSave]);
 
   const isFocusAlreadyInsideHost = useCallback(() => {
     if (typeof document === 'undefined') return false;
@@ -1819,14 +1837,14 @@ const NoteContentView: React.FC<ContentViewProps> = ({
 
   const handleEditorReady = useCallback((api: CrepeEditorApi | null) => {
     editorApiRef.current = api;
-    const titleTakesFocus = !readOnlyRef.current && !fullContentRef.current.trim();
+    const titleTakesFocus = !readOnlyRef.current && !noteDocument.fullContent.trim();
     if (api && !isSmallScreen && focusOnActiveRef.current && isActiveRef.current && !titleTakesFocus) {
       window.requestAnimationFrame(() => {
         if (api === editorApiRef.current && isActiveRef.current && focusOnActiveRef.current
           && !isFocusAlreadyInsideHost()) api.focus();
       });
     }
-  }, [isFocusAlreadyInsideHost, isSmallScreen]);
+  }, [noteDocument, isFocusAlreadyInsideHost, isSmallScreen]);
 
   useEffect(() => {
     if (isSmallScreen || !focusOnActive || !isActive) return;
@@ -1841,7 +1859,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
 
   const extendEditorApi = useCallback((api: CrepeEditorApi): CrepeEditorApi => {
     const assertCurrentNote = () => {
-      if (renderedNoteIdRef.current !== node.id || loadingNoteIdRef.current !== node.id) {
+      if (!noteDocument.active || renderedNoteIdRef.current !== node.id || loadingNoteIdRef.current !== node.id) {
         throw new Error(
           i18n.t('backend_errors:note_content.stale_editor_write_rejected', {
             defaultValue: '笔记实例已切换，拒绝写入过期编辑器',
@@ -1852,11 +1870,11 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     const getLiveFullMarkdown = () => {
       assertCurrentNote();
       const visible = api.getMarkdown();
-      const currentWindow = markdownWindowRef.current;
+      const currentWindow = noteDocument.window;
       return currentWindow
         ? composeWindowedSave(
             visible,
-            fullContentRef.current,
+            noteDocument.fullContent,
             currentWindow.loadedLineCount,
             currentWindow.hasMore,
           )
@@ -1864,11 +1882,14 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     };
     const acrApi: FullDocumentViewHost = {
       ...api,
-      getStorageUpdatedAt: () => updatedAtToVersionToken(lastKnownUpdatedAtRef.current) ?? undefined,
-      refreshDocumentFromDisk: () => refreshFromDiskRef.current(true, true),
+      getStorageUpdatedAt: () => updatedAtToVersionToken(noteDocument.updatedAt) ?? undefined,
+      refreshDocumentFromDisk: async () => {
+        assertCurrentNote();
+        await refreshFromDiskRef.current(true, true);
+      },
       acceptFullDocumentView: (markdown) => {
         assertCurrentNote();
-        fullContentRef.current = markdown;
+        noteDocument.fullContent = markdown;
         const lines = getMarkdownLineCount(markdown);
         setMarkdownWindow({
           loadedMarkdown: markdown,
@@ -1879,7 +1900,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         setContent(markdown);
       },
       getFullMarkdown: getLiveFullMarkdown,
-      isDocumentWindowed: () => markdownWindowRef.current?.hasMore === true,
+      isDocumentWindowed: () => noteDocument.window?.hasMore === true,
       replaceFullMarkdown: async (markdown, options) => {
         assertCurrentNote();
         if (api.isReadonly()) {
@@ -1915,7 +1936,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
           );
         }
 
-        const previousWindow = markdownWindowRef.current;
+        const previousWindow = noteDocument.window;
         const lineCount = getMarkdownLineCount(markdown);
         const fullWindow: MarkdownWindow = {
           loadedMarkdown: markdown,
@@ -1924,7 +1945,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
           hasMore: false,
         };
 
-        fullContentRef.current = markdown;
+        noteDocument.fullContent = markdown;
         setContent(markdown);
         setContentNoteId(node.id);
         setMarkdownWindow(fullWindow);
@@ -1944,7 +1965,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         } catch (error) {
           assertCurrentNote();
           if (editorApiRef.current === owner) {
-            fullContentRef.current = previousFull;
+            noteDocument.fullContent = previousFull;
             setContent(previousFull);
             const totalLineCount = getMarkdownLineCount(previousFull);
             setMarkdownWindow({
@@ -1960,7 +1981,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
 
         await api.flushPendingSave();
         assertCurrentNote();
-        if (persistedContentRef.current !== markdown) {
+        if (noteDocument.persisted !== markdown) {
           throw new Error(
             i18n.t('backend_errors:note_content.full_replace_persist_failed', {
               defaultValue: '笔记全文替换未通过持久化验证',
@@ -1971,7 +1992,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       },
     };
     return acrApi;
-  }, [node.id, setMarkdownWindow]);
+  }, [noteDocument, node.id, setMarkdownWindow]);
 
   const handleEditorApiReady = useCallback((api: CrepeEditorApi | null, previousApi?: CrepeEditorApi) => {
     if (api) {

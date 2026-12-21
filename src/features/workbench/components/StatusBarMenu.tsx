@@ -45,7 +45,6 @@ export const StatusBarMenu: React.FC<StatusBarMenuProps> = ({
   children,
 }) => {
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const prevFocusRef = useRef<HTMLElement | null>(null);
   const instantExitRef = useRef(instantExit);
   instantExitRef.current = instantExit;
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
@@ -109,26 +108,29 @@ export const StatusBarMenu: React.FC<StatusBarMenuProps> = ({
 
   useEventRegistry(openEvents, [openEvents]);
 
-  // 焦点：打开时记录前一焦点并聚焦首个菜单项（macOS 菜单键盘语义）；关闭时归还（切相邻菜单时不抢焦）
+  // Arrow-key cycling can detach the previous menu item before this one opens.
+  // Always use this menu's own trigger, unless focus already moved to another surface.
   useEffect(() => {
     if (!open) return undefined;
     const anchor = anchorRef.current;
-    prevFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const panel = panelRef.current;
     const firstItem = panelRef.current?.querySelector<HTMLButtonElement>(
       'button[data-wb-desk-item]:not(:disabled)',
     );
     (firstItem ?? panelRef.current)?.focus({ preventScroll: true });
     return () => {
-      const prev = prevFocusRef.current;
-      prevFocusRef.current = null;
       if (instantExitRef.current) return;
-      if (prev && prev.isConnected) prev.focus({ preventScroll: true });
-      else anchor?.focus({ preventScroll: true });
+      if (document.activeElement === document.body || panel?.contains(document.activeElement)) {
+        anchor?.focus({ preventScroll: true });
+      }
     };
   }, [open, anchorRef]);
 
   const onPanelKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.repeat && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      return;
+    }
     const items = Array.from(
       panelRef.current?.querySelectorAll<HTMLButtonElement>(
         'button[data-wb-desk-item]:not(:disabled)',
@@ -140,19 +142,19 @@ export const StatusBarMenu: React.FC<StatusBarMenuProps> = ({
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault();
-        items[(idx + 1 + items.length) % items.length]?.focus({ preventScroll: true });
+        items[(idx + 1 + items.length) % items.length]?.focus();
         break;
       case 'ArrowUp':
         e.preventDefault();
-        items[idx <= 0 ? items.length - 1 : idx - 1]?.focus({ preventScroll: true });
+        items[idx <= 0 ? items.length - 1 : idx - 1]?.focus();
         break;
       case 'Home':
         e.preventDefault();
-        items[0]?.focus({ preventScroll: true });
+        items[0]?.focus();
         break;
       case 'End':
         e.preventDefault();
-        items[items.length - 1]?.focus({ preventScroll: true });
+        items[items.length - 1]?.focus();
         break;
       case 'Escape':
         e.preventDefault();
@@ -192,11 +194,14 @@ export const StatusBarMenu: React.FC<StatusBarMenuProps> = ({
         data-testid={testId}
         role="menu"
         aria-label={label}
+        aria-hidden={!open || undefined}
+        {...(!open ? { inert: '' } : {})}
         tabIndex={-1}
         style={{
           position: 'fixed',
           left: pos?.left ?? 0,
           top: pos?.top ?? 0,
+          maxHeight: `calc(100dvh - ${(pos?.top ?? 0) + EDGE_PAD}px)`,
           visibility: pos ? 'visible' : 'hidden',
         }}
         onKeyDown={onPanelKeyDown}

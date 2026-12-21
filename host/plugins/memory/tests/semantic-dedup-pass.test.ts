@@ -90,6 +90,40 @@ describe('process_candidate (semantic_dedup.rs:246-430)', () => {
     expect(f.mh.infos).toContain(`[SemanticDedup] Merged duplicate: kept '配方法掌握不牢' (${b}), deleted '数学二次函数薄弱' (${a})`);
   });
 
+  it.each(['privacy', 'restore', 'content'])('abandons a stale model merge after %s', async change => {
+    const f = await fixture(() => {
+      if (change === 'privacy') {
+        f.service.setPrivacyMode(true);
+        f.service.setPrivacyMode(false);
+      } else if (change === 'restore') {
+        f.mh.db.run("UPDATE notes SET deleted_at='2026-11-01' WHERE id=?1", [a]);
+        f.mh.db.run('UPDATE notes SET deleted_at=NULL WHERE id=?1', [a]);
+      } else {
+        f.service.updateById(b, null, '人工更新');
+      }
+      return mergeReply(b, '过期合并');
+    });
+    const a = f.note('A', '内容 A', [REVIEW]);
+    const b = f.note('B', '内容 B', []);
+    const host = f.host({searchForPurpose: async () => [hit(b, 1)]});
+    expect(await processCandidate(host, a, 0.35)).toEqual(['skipped', true]);
+    expect(f.service.read(a)?.content).toBe('内容 A');
+    expect(f.service.read(b)?.content).toBe(change === 'content' ? '人工更新' : '内容 B');
+    expect(f.tagsOf(a)).toContain(REVIEW);
+  });
+
+  it('withholds a stale candidate from the provider if the learner edits it during search', async () => {
+    const f = await fixture(() => { throw new Error('provider should not run'); });
+    const a = f.note('A', '旧内容', [REVIEW]);
+    const b = f.note('B', '内容 B', []);
+    const host = f.host({ searchForPurpose: async () => {
+      f.service.updateById(a, null, '人工更新');
+      return [hit(b, 1)];
+    } });
+    expect(await processCandidate(host, a, 0.35)).toEqual(['skipped', false]);
+    expect(f.mh.memoryDecision?.calls).toHaveLength(0);
+  });
+
   it('keeping the reviewed note folds the other note into it and clears its review tag', async () => {
     const f = await fixture(() => mergeReply(a, '合并后'));
     const a = f.note('A', '内容A', [REVIEW, '_hits:1']);
@@ -328,7 +362,9 @@ describe('run_dedup_pass (semantic_dedup.rs:162-242, 437-460)', () => {
     const base = f.host();
     const host = f.host({ read: id => { read.push(id); return base.read(id); }, searchForPurpose: async () => [] });
     expect(await runSemanticDedupPass(host)).toEqual({ reviewed: 10, merged: 0, llm_calls: 0 });
-    expect(read).toEqual([...ids].reverse().slice(0, 10));
+    // One read to ask for neighbours and one to revalidate the candidate
+    // before clearing the review flag across that asynchronous boundary.
+    expect(read).toEqual([...ids].reverse().slice(0, 10).flatMap(id => [id, id]));
     expect(read).not.toContain(fresh);
     expect(f.tagsOf(ids[0]!)).toEqual([REVIEW]);
     expect(f.tagsOf(ids[11]!)).toEqual([]);
@@ -383,7 +419,8 @@ describe('run_dedup_pass (semantic_dedup.rs:162-242, 437-460)', () => {
     const base = f.host();
     const host = f.host({ read: id => { read.push(id); return base.read(id); }, searchForPurpose: async () => [hit(other, 0.9)] });
     expect(await runSemanticDedupPass(host)).toEqual({ reviewed: 0, merged: 0, llm_calls: 2 });
-    expect(read.filter(id => id !== other)).toEqual(order.slice(0, 3));
+    // The skipped system row is never retrieved or re-read.
+    expect(read.filter(id => id !== other)).toEqual([order[0], order[0], order[1], order[2], order[2]]);
     expect(f.mh.warnings).toContain('[SemanticDedup] 2 consecutive LLM failures, ending round early');
   });
 

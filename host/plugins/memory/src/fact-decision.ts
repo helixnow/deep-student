@@ -1,9 +1,11 @@
 /** R5-M1: Rust MemoryService::write_smart_with_source, service.rs:1968-2175. */
 import type { MemoryDecisionCompletion, MemorySearchResult, SmartWriteOutput } from '../api.ts';
 import { countActiveMemories, countIndexedMemoryUnits } from '../repository/dedup-readiness.ts';
-import { buildDecisionPrompt, parseDecisionResponse, type MemoryDecisionResponse } from './llm-decision.ts';
+import { editFactLine } from './fact-revision.ts';
+import { buildDecisionPrompt, buildNewFactPrompt, parseDecisionResponse, type MemoryDecisionResponse } from './llm-decision.ts';
 import { errorText } from './memory-utils.ts';
 import type { WriteStoreHost } from './write-store.ts';
+import { decisionCandidates, verifyFact, type FactFence } from './fact-fence.ts';
 import { f32 } from './f32.ts';
 
 export type SmartWriteSource = 'handler' | 'tool_call' | 'auto_extract';
@@ -15,7 +17,7 @@ export interface FactDecisionHost extends WriteStoreHost {
 }
 export type FactPlan = { kind: 'skip'; output: SmartWriteOutput } | {
   kind: 'decision'; decision: MemoryDecisionResponse; similar: MemorySearchResult[];
-  needsDedupReview: boolean;
+  needsDedupReview: boolean; versions: ReadonlyMap<string, string>;
 };
 
 /** Rust's process-wide breaker statics: one instance per memory plugin, shared by every write path. */
@@ -26,9 +28,18 @@ export class FactDecisionBreaker {
 const FAILURE_THRESHOLD = 5;
 const COOLDOWN_MS = 10 * 60 * 1000;
 
-function skipped(reason: string): FactPlan {
-  return { kind: 'skip', output: { noteId: '', event: 'SKIPPED', isNew: false,
-    confidence: 1, reason, resourceId: null, downgraded: false } };
+// Ephemeral hint on the in-process result only. A cold index or open circuit
+// must not cause an immediate second request. No IPC or receipt schema changes.
+const temporarySkips = new WeakSet<SmartWriteOutput>();
+export function canRetryAutoFact(output: SmartWriteOutput): boolean {
+  return temporarySkips.has(output);
+}
+
+function skipped(reason: string, retryable = false): FactPlan {
+  const output: SmartWriteOutput = { noteId: '', event: 'SKIPPED', isNew: false,
+    confidence: 1, reason, resourceId: null, downgraded: false };
+  if (retryable) temporarySkips.add(output);
+  return { kind: 'skip', output };
 }
 
 function logBreaker(host: FactDecisionHost, opened: boolean, source: SmartWriteSource): void {
@@ -60,16 +71,26 @@ function detectNotReady(host: FactDecisionHost): number | null {
 
 /** No transaction is held while retrieval or the decision model is awaited. */
 export async function planFactWrite(host: FactDecisionHost, title: string, content: string,
-  folder: string | null | undefined, source: SmartWriteSource, sessionId: string | null): Promise<FactPlan> {
+  folder: string | null | undefined, source: SmartWriteSource, sessionId: string | null,
+  before: FactFence, correctionContext?: string): Promise<FactPlan> {
   let similar: MemorySearchResult[];
   let searchDegraded = false;
-  try { similar = await host.searchForDedup(content); }
+  // The only object an automatic mutation may edit is a unique, writable
+  // exact target. Do not retrieve or expose its unrelated neighbours.
+  try { similar = source === 'auto_extract' && before.matches.length
+    ? [] : await host.searchForDedup(content); }
   catch (error) {
     host.warn(`[Memory] Similar search failed (embedding unavailable?), skipping dedup: ${errorText(error)}`);
     searchDegraded = true;
     similar = [];
   }
-  let needsDedupReview = false;
+  verifyFact(host, before, title);
+  const materialized = decisionCandidates(host, before, similar);
+  similar = materialized.hits;
+  if (searchDegraded && source === 'auto_extract' && similar.length === 0) {
+    return skipped('去重服务不可用，暂缓自动写入', true);
+  }
+  let needsDedupReview = searchDegraded;
   if (!searchDegraded && similar.length === 0) {
     const active = detectNotReady(host);
     if (active !== null) {
@@ -107,15 +128,29 @@ export async function planFactWrite(host: FactDecisionHost, title: string, conte
     try {
       let response: string;
       try {
-        response = (await completion.callMemoryDecisionRawPrompt(buildDecisionPrompt(content, title,
-          similar.map(hit => ({ note_id: hit.noteId, title: hit.noteTitle,
-            content_preview: hit.chunkText }))))).assistant_message;
+        const candidates = similar.map(hit => ({ note_id: hit.noteId, title: hit.noteTitle, content_preview: hit.chunkText }));
+        const prompt = source === 'auto_extract' && !before.matches.length
+          ? buildNewFactPrompt(content, title, candidates)
+          : buildDecisionPrompt(content, title, candidates, source === 'auto_extract',
+            before.matches.length === 1 ? correctionContext : undefined);
+        response = (await completion.callMemoryDecisionRawPrompt(prompt)).assistant_message;
       } catch (error) { throw new Error(`LLM 调用失败: ${errorText(error)}`); }
       const parsed = parseDecisionResponse(response);
       if (parsed === null) {
-        host.warn('[MemoryLLMDecision] 所有 JSON 解析策略失败, raw(前300): '
-          + Array.from(response).slice(0, 300).join(''));
+        host.warn('[MemoryLLMDecision] Invalid structured decision');
         throw new Error('LLM 决策响应 JSON 解析失败');
+      }
+      // Resolve against the exact text shown to the model. verifyCandidate
+      // checks that version again inside the write transaction.
+      if (source === 'auto_extract' && parsed.event === 'UPDATE' && parsed.replace_line_number != null) {
+        const hit = similar.find(row => row.noteId === parsed.target_note_id);
+        parsed.replace_line = hit?.chunkText.split(/\r?\n/u)[parsed.replace_line_number - 1] ?? null;
+        const edits = parsed.edits ?? (parsed.edit && [parsed.edit]);
+        if (edits) {
+          const merged = parsed.replace_line && editFactLine(parsed.replace_line, edits);
+          if (merged) parsed.merged_line = merged;
+          else parsed.replace_line = null; // Without an exact target, the transaction declines the entire update.
+        }
       }
       decision = parsed;
       host.info(`[MemoryLLMDecision] event=${decision.event}, target=${rustTarget(decision.target_note_id)}, `
@@ -130,18 +165,20 @@ export async function planFactWrite(host: FactDecisionHost, title: string, conte
       breaker.consecutiveFailures += 1;
       const newlyOpened = breaker.consecutiveFailures >= FAILURE_THRESHOLD && breaker.openUntilMs <= now;
       if (breaker.consecutiveFailures >= FAILURE_THRESHOLD) breaker.openUntilMs = now + COOLDOWN_MS;
-      host.warn(`[Memory] LLM 决策失败（连续第 ${breaker.consecutiveFailures} 次），来源=${source}，降级为 ADD: ${errorText(error)}`);
+      host.warn(`[Memory] LLM 决策失败（连续第 ${breaker.consecutiveFailures} 次），来源=${source}: ${errorText(error)}`);
       if (newlyOpened) {
         host.warn(`[Memory] LLM 决策熔断开启：连续失败 ${breaker.consecutiveFailures} 次达到阈值 5，冷却 10 分钟内自动提取写入将被跳过`);
         logBreaker(host, true, source);
       }
+      if (source === 'auto_extract') return skipped('决策失败，暂缓自动写入', !newlyOpened);
+      needsDedupReview = true;
       decision = { event: 'ADD', target_note_id: null, confidence: f32(0.6),
         reason: `LLM 决策失败（${errorText(error)}），降级为新增` };
     }
   }
   host.info(`[Memory] Smart write decision: ${decision.event}, target=${rustTarget(decision.target_note_id)}, `
     + `confidence=${decision.confidence.toFixed(2)}`);
-  return { kind: 'decision', decision, similar, needsDedupReview };
+  return { kind: 'decision', decision, similar, needsDedupReview, versions: materialized.versions };
 }
 
 function rustTarget(target: string | null): string {

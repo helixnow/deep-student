@@ -26,8 +26,9 @@ import {
 } from '../../repository/resource-scope.ts';
 import { resolveNoteEntitiesForResourcesWithConn } from '../../repository/retrieval-tools.ts';
 import { isSessionImportedResource } from './mindmap-import.ts';
-import type { ResourceToolContext } from './resource-executor.ts';
+import { fileResourceIds, liveResourceHeader, resourceEvidence } from '../../repository/resource-evidence.ts';
 import type { ResolvedReadTarget } from './resource-read.ts';
+import { grantsAllow, folderIntersection, type ResourceGrant } from './resource-grants.ts';
 import { toolVfsDatabase } from './tool-services.ts';
 
 export interface ResourceStudyContextLike {
@@ -47,6 +48,7 @@ export interface ResolvedResourceTurnScope {
   readonly excludedFolderIds: ReadonlySet<string>;
   readonly allowedFolderIds: ReadonlySet<string> | null;
   readonly mountedResourceIds: ReadonlySet<string>;
+  readonly readGrants?: readonly ResourceGrant[];
   readonly companionNoteId: string;
   readonly explicitReadIds?: ReadonlySet<string>;
   readonly sessionId: string;
@@ -99,6 +101,7 @@ export function resolveTurnScopeWithConn(
   conn: SqlExecutor,
   ctx: DstuScopeContextInput,
   extraMemoryRootIds: readonly (string | null | undefined)[] = [],
+  expandRoot = true,
 ): ResolvedResourceTurnScope {
   let study: TurnStudyContext | ResourceStudyContextLike | null = null;
   const resolution = ctx.study_context_resolution;
@@ -133,7 +136,7 @@ export function resolveTurnScopeWithConn(
   const rawRoot = study?.rootFolderId ? rustTrim(study.rootFolderId) : '';
   const rootFolderId = rawRoot !== '' && !excludedFolderIds.has(rawRoot) ? rawRoot : null;
   // The turn context predates folders created by tools during this turn.
-  if (rootFolderId !== null && allowedFolderIds?.has(rootFolderId)) {
+  if (expandRoot && rootFolderId !== null && allowedFolderIds?.has(rootFolderId)) {
     const repos = ctx.services?.get('vfsRepo') as VfsReposService | undefined;
     for (const id of repos?.folders.getFolderIdsRecursive(conn, rootFolderId) ?? []) {
       if (!excludedFolderIds.has(id)) allowedFolderIds.add(id);
@@ -153,26 +156,62 @@ export function resolveTurnScopeWithConn(
   };
 }
 
-export function resolveResourceTurnScope(ctx: ResourceToolContext, includeExplicitReads = false): ResolvedResourceTurnScope {
+type ReadContext = DstuScopeContextInput & { readonly services: Context };
+
+/** Read tools do not inherit new grants after turn admission. Do not use the
+ * write-side descendant expansion here: the live resolver already expands
+ * the permitted roots and may contain a narrower, explicitly selected scope. */
+function currentReadScope(conn: SqlExecutor, ctx: ReadContext, requireLive: boolean): ResolvedResourceTurnScope {
+  const initial = ctx.study_context_resolution;
+  if (initial?.kind === 'unavailable') throw new Error(`学习空间上下文当前不可用（${initial.reason}），已拒绝执行资源操作`);
+  const frozen = initial?.value ?? ctx.study_context;
+  const database = ctx.chat_v2_db ?? ctx.services.get('chatSession')?.database;
+  const sid = ctx.session_id?.trim();
+  const service = ctx.services.get('chatRetrievalScope');
+  if (!database || !sid || !service?.resolveTurnStudyContext) {
+    if (requireLive || (database && (frozen || sid))) throw new Error('无法核验当前学习空间');
+    return resolveTurnScopeWithConn(conn, ctx, [], false);
+  }
+  if (conn.inTransaction || database.getConnSafe().inTransaction) throw new Error('无法在已有事务内核验当前授权');
+  const resolved = service.resolveTurnStudyContext(database, sid);
+  if (resolved.kind !== 'resolved' || resolved.value.sessionId !== sid) throw new Error('当前学习空间不可用');
+  const live = resolved.value;
+  const now = resolveTurnScopeWithConn(conn, { ...ctx, study_context_resolution: resolved }, [], false);
+  if (!frozen) return now;
+  if (frozen.spaceId !== live.spaceId || frozen.rootFolderId !== live.rootFolderId
+    || ('sessionId' in frozen && frozen.sessionId !== sid)
+    || ('workspaceId' in frozen && frozen.workspaceId !== live.workspaceId)) throw new Error('学习空间已切换，请重新发起读取');
+  const before = resolveTurnScopeWithConn(conn, ctx, [], false);
+  return {
+    ...now,
+    allowedFolderIds: folderIntersection(before.allowedFolderIds, now.allowedFolderIds),
+    mountedResourceIds: new Set([...before.mountedResourceIds].filter(id => now.mountedResourceIds.has(id))),
+    readGrants: [before, now],
+  };
+}
+
+export function resolveResourceTurnScope(ctx: ReadContext, includeExplicitReads = false, readOnly = false,
+  requireLive = false): ResolvedResourceTurnScope {
   const vfsDb = ctx.services.get('vfsDatabase') as { getConnSafe(): SqlExecutor } | undefined;
   if (!vfsDb) {
+    if (requireLive) throw new Error('VFS database not available');
     const resolution = ctx.study_context_resolution as StudyContextResolution | ResourceStudyContextResolutionLike | null | undefined;
     if (resolution?.kind === 'unavailable') {
       throw new Error(`学习空间上下文当前不可用（${resolution.reason}），已拒绝执行资源操作`);
     }
     return defaultResourceTurnScope(ctx.services);
   }
-  const scope = resolveTurnScopeWithConn(vfsDb.getConnSafe(), ctx);
+  const scope = readOnly ? currentReadScope(vfsDb.getConnSafe(), ctx, requireLive)
+    : resolveTurnScopeWithConn(vfsDb.getConnSafe(), ctx);
   if (!includeExplicitReads || scope.allowedFolderIds === null || !ctx.session_id) return scope;
   const chat = ctx.services.get('chatSession') as ChatSessionService | undefined;
   const explicitReadIds = new Set<string>();
-  const repos = ctx.services.get('vfsRepo') as VfsReposService | undefined;
   for (const message of chat?.getSessionMessages(ctx.session_id) ?? []) {
     if (message.role !== 'user') continue;
     for (const ref of message._meta?.contextSnapshot?.userRefs ?? []) {
       explicitReadIds.add(ref.resourceId);
       if (ref.resourceId.startsWith('res_')) {
-        const sourceId = repos?.resources.getLiveResource(vfsDb.getConnSafe(), ref.resourceId)?.sourceId;
+        const sourceId = liveResourceHeader(vfsDb.getConnSafe(), ref.resourceId)?.sourceId;
         if (sourceId) explicitReadIds.add(sourceId);
       }
     }
@@ -198,7 +237,7 @@ export function unassignedResourceHint(ctx: Context, scope: ResolvedResourceTurn
   const unassigned = unassignedFolderRoots(conn, scope);
   if (unassigned.size === 0 || (folder !== null && !unassigned.has(folder))) return undefined;
   const matches = filterDstuNodesForScope(conn, candidates(), {
-    ...scope, allowedFolderIds: new Set(unassigned.keys()), mountedResourceIds: new Set(), sessionId: '',
+    ...scope, allowedFolderIds: new Set(unassigned.keys()), mountedResourceIds: new Set(), readGrants: undefined, sessionId: '',
   });
   const matchedIds = new Set(matches.map(node => node.id));
   const itemIds = matches.flatMap(node => [node.id, ...(node.sourceId ? [node.sourceId] : [])]);
@@ -250,6 +289,7 @@ export function filterDstuNodesForScope(
     if (typeof node.sourceId === 'string' && node.sourceId !== '') candidateItemIds.push(node.sourceId);
     if (node.type === 'essay') essayNodeIds.push(node.id);
   }
+  const files = fileResourceIds(conn, nodes.filter(n => n.id.startsWith('file_') || n.id.startsWith('att_')).map(n => n.id));
   const needFolderCheck = scope.excludedFolderIds.size > 0 || scope.allowedFolderIds !== null;
   const itemFolders = needFolderCheck ? loadItemFolderIdsMapWithConn(conn, candidateItemIds) : new Map<string, string[]>();
   const essaySessionFolders =
@@ -283,10 +323,10 @@ export function filterDstuNodesForScope(
         }
         if (inAllowedFolder) return true;
 
-        const candidateIds = [node.id, node.sourceId, node.resourceId].filter(
+        const candidateIds = [node.id, node.sourceId, files.get(node.id) ?? node.resourceId].filter(
           (id): id is string => typeof id === 'string' && id !== '',
         );
-        if (candidateIds.some((id) => scope.mountedResourceIds.has(id))) return true;
+        if (grantsAllow(scope.readGrants ?? [scope], [...folders], candidateIds)) return true;
         if (isSessionImportedResource(scope.sessionId, candidateIds)) return true;
         return false;
       }
@@ -303,6 +343,10 @@ function isEntityAllowedInResourceScope(
   resourceType: string,
   inspection: ReadEntityInspection,
 ): boolean {
+  // Legacy user attachments can be an alias resource pointing at a live file.
+  // Such an alias is readable only when that exact alias was attached.
+  if (requestedId.startsWith('res_') && inspection.resourceId !== requestedId
+    && !(resourceType === 'files' && scope.explicitReadIds?.has(requestedId))) return false;
   if (!inspection.exists) return scope.allowedFolderIds === null;
   if (isHiddenResourceTitle(inspection.title)) return false;
   if (inspection.folderIds.some((fid) => scope.excludedFolderIds.has(fid))) return false;
@@ -312,7 +356,7 @@ function isEntityAllowedInResourceScope(
   const candidateIds = [requestedId, readId, inspection.resourceId, ...inspection.extraIds].filter(
     (id): id is string => typeof id === 'string' && id !== '',
   );
-  if (candidateIds.some((id) => scope.mountedResourceIds.has(id))) return true;
+  if (grantsAllow(scope.readGrants ?? [scope], inspection.folderIds, candidateIds)) return true;
   if (resourceType === 'files' && candidateIds.some(id => scope.explicitReadIds?.has(id))) return true;
   if (isSessionImportedResource(scope.sessionId, candidateIds)) return true;
   if (resourceType === 'notes' && scope.companionNoteId !== '' && scope.companionNoteId === readId) {
@@ -519,4 +563,12 @@ export function filterTrashedNodesForScope(
     }
     return true;
   });
+}
+
+/** Batch only the authorized page of catalog entries. */
+export function catalogEvidence(conn: SqlExecutor, nodes: readonly DstuNode[]) {
+  const files = fileResourceIds(conn, nodes.filter(n => n.id.startsWith('file_') || n.id.startsWith('att_')).map(n => n.id));
+  const id = (node: DstuNode) => files.get(node.id) ?? node.resourceId ?? '';
+  const revisions = resourceEvidence(conn, nodes.map(id).filter(Boolean));
+  return (node: DstuNode) => revisions.get(id(node));
 }

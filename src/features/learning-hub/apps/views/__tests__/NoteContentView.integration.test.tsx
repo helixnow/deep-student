@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   search: vi.fn(),
   invoke: vi.fn(),
   loadLineWindow: vi.fn(async () => 120),
-  renameSync: vi.fn(async () => ({
+  renameSync: vi.fn(async (_request: unknown) => ({
     scanFailed: false,
     updatedSources: 1,
     rewrittenLinks: 1,
@@ -114,6 +114,7 @@ const ok = <T,>(value: T) => ({ ok: true as const, value });
 function makeNode(overrides: Partial<DstuNode> = {}): DstuNode {
   return {
     id: 'note_cur',
+    sourceId: overrides.id ?? 'note_cur',
     path: '/folder_a/note_cur',
     type: 'note',
     name: '线性代数讲义',
@@ -296,6 +297,36 @@ describe('NoteContentView integration — barrel diet, IPC waterfall, backlinks 
     } finally {
       unregisterView();
     }
+  });
+
+  it('locates the incoming URI in its source instead of publishing the destination heading', async () => {
+    const { consumeNotesHeadingTarget } = await import('@/features/notes/headingTargetBridge');
+    const { consumeNotesFindRequest } = await import('@/events/notesFindQuery');
+    const source = 'note_route';
+    const prefix = '📘见 [课文](';
+    mocks.getContent.mockImplementation(async (path: string) => ok(path === '/note_route'
+      ? prefix + 'note://note_cur#章节) 后文' : '[[线代#导论]]'));
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'notes_get_outgoing_links') return [{
+        targetId: 'note_course', targetTitle: '数学课程', heading: '导论', alias: null, position: 0,
+        linkType: 'wikilink', resolved: true,
+      }];
+      if (cmd === 'notes_get_backlinks') return [{
+        sourceId: source, sourceTitle: '课后练习', heading: '章节', alias: '课文',
+        position: new TextEncoder().encode(prefix).length, sourceUpdatedAt: new Date(3000).toISOString(),
+      }];
+      throw new Error('unused');
+    });
+    render(<NoteContentView node={makeNode()} isActive />);
+    await screen.findByTestId('mock-crepe-editor');
+    const trigger = screen.getByTestId('note-content-backlinks-trigger');
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole('button', { name: /课后练习/ }));
+    expect(consumeNotesHeadingTarget(source)).toBeNull();
+    expect(consumeNotesFindRequest(source)).toMatchObject({ noteId: source, query: '课文' });
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole('button', { name: /数学课程/ }));
+    expect(consumeNotesHeadingTarget('note_course')).toBe('导论');
   });
 
   it('triggers syncWikiLinksAfterNoteRename only on committed title changes and preserves sync across note-switch flush', async () => {

@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   BookOpenText,
   Cards,
@@ -11,6 +11,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { useRovingFocus } from '@/shared/hooks/useRovingFocus';
 import { cn } from '@/utils/cn';
 import { useActiveSpaceContextStore } from '../core/spaceSnapshots';
 import {
@@ -92,12 +93,33 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
 
   const [isCompact, setIsCompact] = useState<boolean>(readIsCompactViewport);
   const [menuOpen, setMenuOpen] = useState(false);
-  const compactWrapRef = useRef<HTMLDivElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const restoreOnResize = useRef(false);
+
+  useRovingFocus({
+    container: menuRef,
+    disabled: !menuOpen,
+    orientation: 'vertical',
+    itemSelector: '[role="menuitemradio"], [role="menuitemcheckbox"]',
+  });
+  useEffect(() => {
+    if (menuOpen) menuRef.current?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')?.focus();
+  }, [menuOpen]);
+
+  useLayoutEffect(() => {
+    if (!restoreOnResize.current) return;
+    restoreOnResize.current = false;
+    const target = triggerRef.current ?? wrapRef.current?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    target?.focus({ preventScroll: true });
+  }, [isCompact]);
 
   const updateMenuOpen = useCallback(
-    (next: boolean) => {
+    (next: boolean, returnFocus = true) => {
       setMenuOpen(next);
       onOpenChange?.(next);
+      if (!next && returnFocus) triggerRef.current?.focus({ preventScroll: true });
     },
     [onOpenChange],
   );
@@ -109,6 +131,8 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
         type: 'resize',
         listener: () => {
           const compact = readIsCompactViewport();
+          if (compact === isCompact) return;
+          restoreOnResize.current = Boolean(wrapRef.current?.contains(document.activeElement));
           setIsCompact(compact);
           if (!compact) {
             setMenuOpen(false);
@@ -117,7 +141,7 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
         },
       },
     ],
-    [onOpenChange],
+    [isCompact, onOpenChange],
   );
 
   useEventRegistry(
@@ -125,11 +149,12 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
       ? [
           {
             target: 'document',
-            type: 'mousedown',
+            type: 'pointerdown',
+            options: true,
             listener: (event) => {
               const target = event.target as Node | null;
-              if (target && compactWrapRef.current?.contains(target)) return;
-              updateMenuOpen(false);
+              if (target && wrapRef.current?.contains(target)) return;
+              updateMenuOpen(false, false);
             },
           },
           {
@@ -138,6 +163,7 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
             options: true,
             listener: (event) => {
               if ((event as KeyboardEvent).key === 'Escape') {
+                event.preventDefault();
                 event.stopPropagation();
                 updateMenuOpen(false);
               }
@@ -158,78 +184,68 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
       (sidecarMode === 'chat' || sidecarMode === 'flashcards')) ||
     (activeStagePreset === 'note-cocreation' && sidecarMode === 'flashcards');
 
-  const handleToggleDualReader = useCallback(() => {
-    if (!supportsDualReader) return;
-    const nextSidecar: StudyFlowSidecarKind = dualReaderActive ? null : 'dual_reader';
-    updateMenuOpen(false);
-    void applyStudyFlowStagePreset('deep-reading-map', {
-      spaceId: spaceContext.spaceId,
-      rootFolderId: spaceContext.rootFolderId,
-      defaultDeckId: spaceContext.defaultDeckId,
-      sidecar: nextSidecar,
-    });
-  }, [
-    dualReaderActive,
-    spaceContext.defaultDeckId,
-    spaceContext.rootFolderId,
-    spaceContext.spaceId,
-    supportsDualReader,
-    updateMenuOpen,
-  ]);
-
   const handleSelectStage = useCallback(
-    (presetId: StudyFlowStagePresetId) => {
+    (presetId: StudyFlowStagePresetId, sidecar?: StudyFlowSidecarKind) => {
       updateMenuOpen(false);
       void applyStudyFlowStagePreset(presetId, {
         spaceId: spaceContext.spaceId,
         rootFolderId: spaceContext.rootFolderId,
         defaultDeckId: spaceContext.defaultDeckId,
+        sidecar,
+        // The active space changes before its window snapshot finishes loading.
+        isSpaceCurrent: () => useActiveSpaceContextStore.getState().context === spaceContext,
       });
     },
-    [spaceContext.defaultDeckId, spaceContext.rootFolderId, spaceContext.spaceId, updateMenuOpen],
+    [spaceContext, updateMenuOpen],
   );
+
+  const handleToggleDualReader = useCallback(() => {
+    if (!supportsDualReader) return;
+    handleSelectStage('deep-reading-map', dualReaderActive ? null : 'dual_reader');
+  }, [dualReaderActive, supportsDualReader, handleSelectStage]);
 
   const handleToggleSidecar = useCallback(() => {
     if (!supportsSidecar) return;
-    const nextSidecar: StudyFlowSidecarKind =
-      activeStagePreset === 'deep-reading-map'
-        ? sidecarActive
-          ? null
-          : 'chat'
-        : sidecarActive
-          ? null
-          : 'flashcards';
-    updateMenuOpen(false);
-    void applyStudyFlowStagePreset(activeStagePreset, {
-      spaceId: spaceContext.spaceId,
-      rootFolderId: spaceContext.rootFolderId,
-      defaultDeckId: spaceContext.defaultDeckId,
-      sidecar: nextSidecar,
-    });
-  }, [
-    activeStagePreset,
-    sidecarActive,
-    spaceContext.defaultDeckId,
-    spaceContext.rootFolderId,
-    spaceContext.spaceId,
-    supportsSidecar,
-    updateMenuOpen,
-  ]);
+    const sidecar = activeStagePreset === 'deep-reading-map' ? 'chat' : 'flashcards';
+    handleSelectStage(activeStagePreset, sidecarActive ? null : sidecar);
+  }, [activeStagePreset, sidecarActive, supportsSidecar, handleSelectStage]);
 
   if (isCompact) {
     const currentItem =
       STAGE_ITEMS.find((item) => item.id === activeStagePreset) ?? STAGE_ITEMS[3];
     const CurrentIcon = currentItem.Icon;
     return (
-      <div ref={compactWrapRef} className="wb-stage-compact-wrap">
+      <div
+        ref={wrapRef}
+        className="wb-stage-compact-wrap"
+        onBlur={(event) => {
+          const next = event.relatedTarget;
+          if (menuOpen && next instanceof Node && !event.currentTarget.contains(next)) updateMenuOpen(false, false);
+        }}
+        onKeyDown={(event) => {
+          if (event.repeat && (event.key === 'Enter' || event.key === ' ')) {
+            event.preventDefault();
+          } else if (event.key === 'Tab' && menuOpen) {
+            // Let native Tab continue from the trigger, outside the collapsing list.
+            updateMenuOpen(false);
+          }
+        }}
+      >
         <button
+          ref={triggerRef}
           type="button"
           data-testid="wb-stage-compact-trigger"
-          aria-label={t('stagePresets.groupLabel')}
+          aria-label={`${t('stagePresets.groupLabel')} ${t(currentItem.labelKey)}`}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           title={t(currentItem.hintKey)}
           onClick={() => updateMenuOpen(!menuOpen)}
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            event.preventDefault();
+            event.stopPropagation();
+            updateMenuOpen(true);
+          }}
           className={cn(
             'wb-stage-compact-trigger inline-flex items-center gap-1.5 px-2.5 text-xs leading-none font-medium text-foreground hover:bg-foreground/8',
           )}
@@ -241,6 +257,7 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
 
         {menuOpen ? (
           <div
+            ref={menuRef}
             role="menu"
             aria-label={t('stagePresets.groupLabel')}
             data-testid="wb-stage-compact-menu"
@@ -331,6 +348,7 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
 
   return (
     <div
+      ref={wrapRef}
       role="group"
       aria-label={t('stagePresets.groupLabel')}
       data-testid="wb-stage-switcher"

@@ -33,13 +33,14 @@ import {
   type ShareFile,
 } from './android-native';
 
-async function importFile(file: ShareFile): Promise<DstuNode> {
+async function importFile(file: ShareFile, incomingShareId: string): Promise<DstuNode> {
   const name = file.name.split(/[\\/]/).pop() || 'attachment';
   const { uploadId, size } = await stageIncomingFile(file);
   try {
     const result = await attachmentDstuAdapter.createFromStagedUpload(
       { name, uploadId, size, mimeType: file.mime },
       file.mime.startsWith('image/') ? 'image' : 'file',
+      { incomingShareId },
     );
     if (!result.ok) throw new Error(result.error.toUserMessage());
     return result.value;
@@ -152,7 +153,10 @@ async function openChat() {
   });
 }
 
-type SavedNode = Pick<DstuNode, 'id' | 'name' | 'type'>;
+type SavedNode = Pick<DstuNode, 'id' | 'name' | 'type'> & {
+  createdForShare?: boolean;
+  previousIds?: string[];
+};
 type ImportProgress = {
   nodes: Record<string, SavedNode>;
   attached: string[];
@@ -201,6 +205,7 @@ async function updateNoteWithOccRetry(
     }
     const existing = typeof contentRes.value === 'string' ? contentRes.value : '';
     const nextMarkdown = composeNextMarkdown(existing);
+    if (nextMarkdown === existing) return nodeRes.value;
     const updated = await dstu.update(path, nextMarkdown, 'note', {
       expectedUpdatedAtMs: nodeRes.value.updatedAt,
     });
@@ -253,14 +258,15 @@ export function ShareDialog({
     localStorage.setItem(progressKey, JSON.stringify(progress));
   }
 
-  function remember(key: string, { id, name, type }: SavedNode) {
-    progress.nodes[key] = { id, name, type };
+  function remember(key: string, { id, name, type, metadata }: DstuNode, previousIds?: string[]) {
+    progress.nodes[key] = { id, name, type, previousIds, createdForShare: metadata?.createdForShare === true };
     persistProgress();
   }
 
-  function rememberAttached(id: string) {
-    if (progress.attached.includes(id)) return;
-    progress.attached.push(id);
+  function rememberRetained(...ids: string[]) {
+    // The destination may have accepted the file even if the native receipt fails.
+    if (ids.every(id => progress.attached.includes(id))) return;
+    progress.attached = [...new Set([...progress.attached, ...ids])];
     persistProgress();
   }
 
@@ -272,8 +278,10 @@ export function ShareDialog({
 
   async function ensureFilesImported(action: ShareAction, restoreId?: string): Promise<void> {
     const files = share.files ?? [];
+    const noteIds = [progress.inlinedForNoteId, progress.dailyAppendedId].filter((id): id is string => !!id);
     for (const [index, file] of files.entries()) {
       const previous = progress.nodes[file.id];
+      let needsImport = !previous;
       // A previous attempt may have imported the file and failed only at
       // native acknowledgement. Recheck it even when the dialog stayed open.
       if (previous) {
@@ -281,8 +289,9 @@ export function ShareDialog({
         const node = await dstu.get(path);
         if (!node.ok && node.error.code !== VfsErrorCode.NOT_FOUND) throw new Error(node.error.toUserMessage());
         if (!node.ok || !node.value) {
-          delete progress.nodes[file.id];
-          persistProgress();
+          // Keep the old ID until staging succeeds. A failed retry must not
+          // forget which link the original note or journal still contains.
+          needsImport = true;
         } else if (node.value.metadata?.deletedAt) {
           setTrashedFile({ id: previous.id, action });
           const message = t('incomingShare.trashedFile', { name: previous.name });
@@ -294,11 +303,45 @@ export function ShareDialog({
           setTrashedFile(null);
         }
       }
-      if (!progress.nodes[file.id]) {
+      if (needsImport) {
         setStage(t('incomingShare.importing', { index: index + 1, total: files.length, name: file.name }));
-        remember(file.id, await importFile(file));
+        const imported = await importFile(file, share.id);
+        const previousIds = previous && noteIds.length && previous.id !== imported.id
+          ? [...(previous.previousIds ?? []), previous.id] : previous?.previousIds;
+        remember(file.id, imported, previousIds);
       }
     }
+
+    const replaced = files.map(file => progress.nodes[file.id]).filter(node => node.previousIds?.length);
+    if (!replaced.length) return;
+    setStage(t('incomingShare.savingNote'));
+    const [{ fromMarkdown }, { visit }] = await Promise.all([
+      import('mdast-util-from-markdown'), import('unist-util-visit'),
+    ]);
+    const replacements = new Map<string, string>();
+    for (const node of replaced) {
+      for (const oldId of node.previousIds ?? []) replacements.set(`vfs://${oldId}`, `vfs://${node.id}`);
+    }
+    // Keep pending replacements in the existing share progress until both
+    // writes succeed. Re-read on conflict to retain intervening note edits.
+    for (const noteId of new Set(noteIds)) {
+      await updateNoteWithOccRetry(noteId, existing => {
+        // Patch only the generated link destinations. Serializing the tree
+        // would also rewrite the user's formatting and literal code examples.
+        let next = '';
+        let cursor = 0;
+        visit(fromMarkdown(existing), 'link', link => {
+          const target = replacements.get(link.url);
+          const end = link.position?.end.offset;
+          if (!target || !end || !existing.endsWith(`](${link.url})`, end)) return;
+          next += existing.slice(cursor, end - 1 - link.url.length) + target;
+          cursor = end - 1;
+        });
+        return next + existing.slice(cursor);
+      });
+    }
+    for (const node of replaced) node.previousIds = undefined;
+    persistProgress();
   }
 
   async function requireSavedNote(id: string): Promise<void> {
@@ -377,16 +420,25 @@ export function ShareDialog({
   async function cleanupOrphanedStagedNodes(): Promise<void> {
     if (progress.inlinedForNoteId || progress.dailyAppendedId) return;
     const attachedIds = new Set(progress.attached);
-    const orphanNodes = Object.entries(progress.nodes).filter(
-      ([key, node]) => key !== 'daily' && Boolean(node?.id) && !attachedIds.has(node.id),
-    );
+    // A matching upload can reuse a file that was already in the library.
+    // Legacy progress does not establish ownership of any saved item.
+    const orphanNodes = (share.files ?? [])
+      .map(file => [file.id, progress.nodes[file.id]] as const)
+      .filter(([, node]) => node?.createdForShare === true && !attachedIds.has(node.id));
     if (orphanNodes.length === 0) return;
 
     const results = await Promise.allSettled(
       orphanNodes.map(async ([key, node]) => {
-        const result = await dstu.delete('/' + node.id);
-        if (!result.ok && result.error.code !== VfsErrorCode.NOT_FOUND) {
-          throw new Error(result.error.toUserMessage());
+        const path = '/' + node.id;
+        const current = await dstu.get(path);
+        if (!current.ok && current.error.code !== VfsErrorCode.NOT_FOUND) throw new Error(current.error.toUserMessage());
+        // A user may have renamed or starred the file before returning to the share.
+        if (current.ok && current.value?.id === node.id && current.value.name === node.name &&
+          current.value.type === node.type && !current.value.metadata?.deletedAt && !current.value.metadata?.isFavorite) {
+          const result = await dstu.delete(path);
+          if (!result.ok && result.error.code !== VfsErrorCode.NOT_FOUND) {
+            throw new Error(result.error.toUserMessage());
+          }
         }
         delete progress.nodes[key];
         persistProgress();
@@ -437,7 +489,9 @@ export function ShareDialog({
           sharedText = await createOrUpdateSharedNote();
         }
 
-        if (action === 'chat') {
+        if (action === 'library') {
+          rememberRetained(...(share.files ?? []).map(file => progress.nodes[file.id].id));
+        } else if (action === 'chat') {
           // Legacy progress can also contain the destination journal or a note
           // created by a different action. Only attach this share's inputs.
           const nodes = (share.files ?? []).map(file => progress.nodes[file.id]);
@@ -450,7 +504,7 @@ export function ShareDialog({
             const present = state?.attachments.some(file => file.sourceId === node.id &&
               state.pendingContextRefs.some(ref => ref.resourceId === file.resourceId && !ref.autoLoaded));
             if (present) {
-              rememberAttached(node.id);
+              rememberRetained(node.id);
               continue;
             }
             setStage(t('incomingShare.attaching', { index: index + 1, total: nodes.length, name: node.name }));
@@ -462,7 +516,7 @@ export function ShareDialog({
               openAttachmentPanel: false,
             });
             if (!result.success) throw new Error(result.error || t('incomingShare.attachError'));
-            rememberAttached(node.id);
+            rememberRetained(node.id);
           }
           if (sessionId !== sessionManager.getCurrentSessionId()) throw new Error(t('incomingShare.openChat'));
         }

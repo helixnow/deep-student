@@ -1,6 +1,8 @@
 import React from 'react';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import zhChat from '@/locales/zh-CN/chatV2.json';
+import enChat from '@/locales/en-US/chatV2.json';
 
 const { invokeMock, notifyMock, mutateMemoryMock, inspectMemoryMock, getMemoryConfigMock, setMemoryPrivacyMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -34,6 +36,7 @@ vi.mock('@/api/memoryApi', () => ({
 
 import {
   BUILTIN_SLASH_COMMANDS,
+  buildAnswerFirstQuizDraft,
   isZeroModelSlashSubmission,
   parseGoalCommandArgs,
   parseRememberRuleArgs,
@@ -248,6 +251,37 @@ describe('Unified Slash Command Suite', () => {
       };
       return { deps, state, cards };
     }
+
+    it.each([
+      ['', zhChat, /一次只出一道题/, /等我作答后再/],
+      ['orbits\nvelocity', enChat, /one question at a time/, /Only after I answer/],
+    ] as const)('sends a localized answer-first quiz without pinning skills for "%s"', async (topic, locale, one, wait) => {
+      const draft = buildAnswerFirstQuizDraft(topic);
+      expect(buildAnswerFirstQuizDraft(draft)).toBe(draft);
+      const quiz = parseSubmittedBuiltinSlashCommand(draft)!;
+      const { deps } = makeMockDeps({
+        t: ((key: string) => key === 'chatV2:slashCommands.quiz.answerFirstPrompt'
+          ? locale.slashCommands.quiz.answerFirstPrompt : key) as SlashCommandExecutorDeps['t'],
+      });
+      await executeBuiltinSlashCommand(deps, { commandId: quiz.spec.id, args: quiz.rawArgs });
+      expect(deps.activateSkill).not.toHaveBeenCalled();
+      expect(deps.sendRawPrompt).toHaveBeenCalledTimes(1);
+      const prompt = vi.mocked(deps.sendRawPrompt).mock.calls[0]![0];
+      expect(prompt).toContain(topic);
+      expect(prompt).toMatch(one);
+      expect(prompt).toMatch(wait);
+      expect(prompt).not.toContain('--wait');
+    });
+
+    it('reuses quiz aliases and leaves normal quiz submissions unchanged', async () => {
+      expect(buildAnswerFirstQuizDraft('/practice 轨道')).toBe('/practice --wait 轨道');
+      expect(buildAnswerFirstQuizDraft('/quiz 轨道')).toBe('/quiz --wait 轨道');
+      expect(buildAnswerFirstQuizDraft(' /Exam\n  轨道 ')).toBe(' /Exam --wait\n  轨道 ');
+      const { deps } = makeMockDeps();
+      await executeBuiltinSlashCommand(deps, { commandId: 'quiz', args: '' });
+      expect(deps.activateSkill).toHaveBeenCalledWith('qbank-tools');
+      expect(deps.sendRawPrompt).toHaveBeenCalledWith(expect.stringContaining('5 道'));
+    });
 
     it('executes /goal creation, /plan task, /undo turn rollback, /think, and /remember', async () => {
       const { deps, state } = makeMockDeps();

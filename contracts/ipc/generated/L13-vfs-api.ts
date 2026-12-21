@@ -72,6 +72,7 @@ export type CreateNoteInput = {
 };
 /** dstu_vfs::vfs::todo_handlers::CreatePomodoroInput */
 export type CreatePomodoroInput = {
+  requestId?: string;
   todoItemId?: string | null;
   startTime: string;
   endTime?: string | null;
@@ -1384,7 +1385,9 @@ export type VfsUploadAttachmentResult = {
 export type VfsUploadFileParams = {
   name: string;
   mimeType: string;
-  base64Content: string;
+  base64Content?: string;
+  stagedUploadId?: string;
+  duplicateMode?: "shared" | "independent";
   fileType?: string | null;
   folderId?: string | null;
 };
@@ -1401,6 +1404,7 @@ export type VfsUploadFileResult = {
 export type VfsUpdateFileContentParams = {
   fileId: string;
   base64Content: string;
+  sharedUpdateConfirmation?: string;
   syncOriginalPath?: boolean | null;
 };
 /** VfsUpdateFileContentResult */

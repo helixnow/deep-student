@@ -3,7 +3,7 @@ import type { SqlExecutor } from '../../../../platform/storage/api.ts';
 import type { VfsReposService } from '../../../vfs-repos/api.ts';
 import type { DocsService } from '../../../media/api.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
-import { fileExtractedTextRow, pdfFileRow } from '../../repository/vfs-resolver-repository.ts';
+import { fileExtractedTextRow, pdfFileRow, readableFileBinding, sameFileBinding } from '../../repository/vfs-resolver-repository.ts';
 import { buildPdfMetaBlock, formatPdfPagesText, formatPdfTextWithPageMarkers,
   formatPdfPageText, parsePreviewJson, resolveMultimodalPages,
   MULTIMODAL_BUDGET_MAX_PAGES } from './pdf.ts';
@@ -24,44 +24,65 @@ export { resolveImage } from './image.ts';
 
 /** `resolve_file` / `resolve_pdf_fallback`: separate repository failures from parser failures. */
 async function parseFileFallback(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,
-  logger: VfsResolverLogger, services: VfsResolverServices, pdf: boolean): Promise<ContentBlock[]> {
+  logger: VfsResolverLogger, services: VfsResolverServices, pdf: boolean, fileId: string): Promise<ContentBlock[]> {
   let content: string | null;
   const label = pdf ? 'PDF' : 'file';
   try {
-    content = services.vfsRepo.files.getContent(db, blobsDir, ref.sourceId);
+    content = services.vfsRepo.files.getContent(db, blobsDir, fileId);
   } catch (error) {
     logger.warn(`[VfsResolver] Failed to get ${label} ${ref.sourceId}: ${errorMessage(error)}`);
     return [];
   }
   if (content === null) return [];
+  let text: string | null = null;
   try {
-    const text = await services.docs.extractTextFromBase64(ref.name, content);
-    return [textBlock(pdf
-      ? `<pdf_text name="${escapeXmlAttr(ref.name)}">${formatPdfTextWithPageMarkers(ref, text)}</pdf_text>`
-      : `<file name="${escapeXmlAttr(ref.name)}">${escapeXmlContent(text)}</file>`)];
+    text = await services.docs.extractTextFromBase64(ref.name, content);
   } catch (error) {
     logger.warn(`[VfsResolver] Failed to parse ${pdf ? 'PDF' : 'document'} ${ref.sourceId}: ${errorMessage(error)}`);
-    return [textBlock(pdf ? formatPdfPageText(ref, 1, '[PDF 解析失败]') : `[文档解析失败: ${ref.name}]`)];
   }
+  if (text === null) return [textBlock(pdf ? formatPdfPageText(ref, 1, '[PDF 解析失败]') : `[文档解析失败: ${ref.name}]`)];
+  return [textBlock(pdf
+    ? `<pdf_text name="${escapeXmlAttr(ref.name)}">${formatPdfTextWithPageMarkers(ref, text)}</pdf_text>`
+    : `<file name="${escapeXmlAttr(ref.name)}">${escapeXmlContent(text)}</file>`)];
+}
+
+/** Only parsing needs to yield. Keep the result private until all parsers in
+ * the batch have finished, then read OCR, previews and cached text together. */
+export async function prepareFile(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,
+  isMultimodal: boolean, logger: VfsResolverLogger, services: VfsResolverServices,
+  pdf = ref.name.toLowerCase().endsWith('.pdf')): Promise<() => ContentBlock[]> {
+  const file = readableFileBinding(db, ref.sourceId);
+  if (!file) return () => [];
+  const includeText = !pdf || resolvePdfInjectModes(ref.injectModes?.pdf, isMultimodal)[0];
+  const stored = includeText ? fileExtractedTextRow(db, file.id) : null;
+  const fallback = includeText && (stored === null || (pdf ? stored === '' : rustTrim(stored) === ''))
+    ? await parseFileFallback(db, blobsDir, ref, logger, services, pdf, file.id) : [];
+  return () => {
+    if (!sameFileBinding(file, readableFileBinding(db, ref.sourceId))) return [];
+    if (pdf) return pdfBlocks(db, blobsDir, ref, isMultimodal, logger, fallback);
+    const text = fileExtractedTextRow(db, file.id);
+    return text !== null && rustTrim(text) !== ''
+      ? [textBlock(`<file name="${escapeXmlAttr(ref.name)}">${escapeXmlContent(text)}</file>`)] : fallback;
+  };
 }
 
 export async function resolveFile(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,
   isMultimodal: boolean, logger: VfsResolverLogger, services: VfsResolverServices): Promise<ContentBlock[]> {
-  if (ref.name.toLowerCase().endsWith('.pdf')) {
-    return resolvePdf(db, blobsDir, ref, isMultimodal, logger, services);
-  }
-  const stored = fileExtractedTextRow(db, ref.sourceId);
-  if (stored !== null && rustTrim(stored) !== '') {
-    return [textBlock(`<file name="${escapeXmlAttr(ref.name)}">${escapeXmlContent(stored)}</file>`)];
-  }
-  return parseFileFallback(db, blobsDir, ref, logger, services, false);
+  const finish = await prepareFile(db, blobsDir, ref, isMultimodal, logger, services);
+  return finish();
 }
 
 export async function resolvePdf(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,
   isMultimodal: boolean, logger: VfsResolverLogger, services: VfsResolverServices): Promise<ContentBlock[]> {
+  const finish = await prepareFile(db, blobsDir, ref, isMultimodal, logger, services, true);
+  return finish();
+}
+
+function pdfBlocks(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,
+  isMultimodal: boolean, logger: VfsResolverLogger, fallback: ContentBlock[]): ContentBlock[] {
   const [includeText, includeOcr, includeImage, downgraded] = resolvePdfInjectModes(ref.injectModes?.pdf, isMultimodal);
   const row = pdfFileRow(db, ref.sourceId);
-  if (row === null) return parseFileFallback(db, blobsDir, ref, logger, services, true);
+  if (row === null) return fallback;
   const preview = parsePreviewJson(row.previewJson, logger, 'PDF');
   const totalPages = preview?.totalPages ?? (row.pageCount !== null && row.pageCount > 0 ? row.pageCount : null);
   const blocks: ContentBlock[] = [buildPdfMetaBlock(ref, totalPages)];
@@ -88,7 +109,7 @@ export async function resolvePdf(db: SqlExecutor, blobsDir: string, ref: VfsReso
   if (includeText) {
     const textBlocks = row.extractedText !== null && row.extractedText !== ''
       ? [textBlock(`<pdf_text name="${escapeXmlAttr(ref.name)}">${formatPdfTextWithPageMarkers(ref, row.extractedText)}</pdf_text>`)]
-      : await parseFileFallback(db, blobsDir, ref, logger, services, true);
+      : fallback;
     blocks.push(...textBlocks);
     contentAdded ||= textBlocks.length > 0;
   }

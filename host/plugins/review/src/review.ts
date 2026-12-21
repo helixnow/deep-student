@@ -279,12 +279,13 @@ export class FsrsReviewService {
           if (state === null) {
             throw appError('NotFound', `fsrs card state not found: ${cardStateId}`);
           }
+          const note = repo.loadSiblingNoteIdentity(tx, state.ankiCardId);
           return {
             cardState: state,
             logId: existing.logId,
             scheduledDays: existing.scheduledDays,
             dueMs: existing.dueMs,
-            buriedSiblings: [],
+            buriedSiblings: repo.buriedSiblingsAtStamp(tx, note, state.id, existing.createdAt, nowMs),
           };
         }
         if (existing.kind === 'soft_deleted') {
@@ -323,7 +324,13 @@ export class FsrsReviewService {
         && (outcome.lapses - threshold) % halfThreshold === 0;
       const leechFlag = before.leech || leechTriggered;
       const autoSuspend = leechTriggered && config.leechAction === 'suspend';
-      const rateRfc = nextReviewStamp(now, before.updatedAt);
+      const note = repo.loadSiblingNoteIdentity(tx, before.ankiCardId);
+      let rateRfc = nextReviewStamp(now, before.updatedAt);
+      // After clock rollback, cards enqueued together can share a write stamp.
+      // Keep existing manual buries distinct for both retry and undo.
+      while (repo.buriedSiblingsAtStamp(tx, note, before.id, rateRfc, nowMs).length > 0) {
+        rateRfc = nextReviewStamp(now, rateRfc);
+      }
 
       const updated = repo.updateStateAfterRate(
         tx, cardStateId, outcome, nowMs, rateRfc, config.desiredRetention,
@@ -345,8 +352,8 @@ export class FsrsReviewService {
       const cardState = repo.loadStateById(tx, cardStateId);
       if (cardState === null) throw appError('Database', 'state missing after update');
       const buriedSiblings = repo.burySiblings(
-        tx, cardState, config.buryNewSiblings, config.buryReviewSiblings,
-        nowMs, logicalDayBoundsMs(nowMs, config.dayRolloverHour)[1], rateRfc,
+        tx, note, cardState.id, config.buryNewSiblings, config.buryReviewSiblings,
+        logicalDayBoundsMs(nowMs, config.dayRolloverHour)[1], rateRfc,
       );
       return {
         cardState,

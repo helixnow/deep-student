@@ -1,10 +1,11 @@
 import type React from 'react';
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
-import type { Connection, Node, NodeChange, ReactFlowInstance } from '@xyflow/react';
+import type { Connection, Node, NodeChangeset, ReactFlowInstance } from '@xyflow/react';
 import type { useMindMapStoreApi } from '../../../store';
 import { getCachedNodeIndex } from '../../../store/mindmapStoreHelpers';
 import type { MindMapNode } from '../../../types';
 import { normalizeMindMapViewport } from '../../../utils/viewport';
+import { TOUCH_READING_MIN_ZOOM } from './touchReadingViewport';
 import { captureRfNodeDimensions } from './useCanvasNodeDrag';
 import { isNodeIntersectingViewport } from './useCanvasExcerptDrop';
 
@@ -93,6 +94,8 @@ interface CanvasTouchController {
 }
 
 export interface UseCanvasPointerHandlersOptions {
+  reactFlowInstance?: ReactFlowInstance;
+  onFitView?: () => void;
   root: MindMapNode;
   storeApi: ReturnType<typeof useMindMapStoreApi>;
   assoc: CanvasAssociationController;
@@ -111,6 +114,8 @@ export interface UseCanvasPointerHandlersOptions {
  * 所有传给 <ReactFlow> 的事件处理器引用恒定，不击穿 GraphView / NodeRenderer 的 React.memo。
  */
 export function useCanvasPointerHandlers({
+  reactFlowInstance,
+  onFitView,
   root,
   storeApi,
   assoc,
@@ -148,6 +153,41 @@ export function useCanvasPointerHandlers({
     reciteMode,
   };
 
+  // 缩小的相邻节点可能被浏览器合成为一次双击。用实际指针和节点判断，
+  // 保留同一节点正文双击及混合设备上的鼠标和触笔。
+  const lastTouchNode = useRef<string | null>(null);
+  const crossedNodes = useRef(false);
+  const lastTouchOnPane = useRef(false);
+  const bothTouchesOnPane = useRef(false);
+  const onTouchPointerDownCapture = useCallback((event: React.PointerEvent) => {
+    const touch = event.pointerType === 'touch' && event.isPrimary;
+    const target = event.target as Element;
+    const pane = touch && target.classList.contains('react-flow__pane');
+    bothTouchesOnPane.current = pane && lastTouchOnPane.current;
+    lastTouchOnPane.current = pane;
+    const id = touch ? target.closest<HTMLElement>('.react-flow__node')?.dataset.id : null;
+    crossedNodes.current = !!id && !!lastTouchNode.current && id !== lastTouchNode.current;
+    lastTouchNode.current = id ?? null;
+  }, []);
+  const onDoubleClickCapture = useCallback((event: React.MouseEvent) => {
+    const multiSelect = storeApi.getState().touchMultiSelectMode;
+    const target = event.target as Element;
+    // 复用浏览器双击判定，触控双击空白收回全图，节点双击仍进入编辑。
+    if (!multiSelect && bothTouchesOnPane.current && target.classList.contains('react-flow__pane')) {
+      onFitView?.();
+      return;
+    }
+    // 快速点击正文末尾和折叠按钮也可能合成为双击，避免折叠时同时唤起键盘。
+    if (lastTouchNode.current && target.closest('.mm-collapse-btn')) {
+      event.stopPropagation();
+      return;
+    }
+    if (!multiSelect && !crossedNodes.current) return;
+    if (target.closest('textarea, input, button, [contenteditable="true"]')) return;
+    const id = target.closest<HTMLElement>('.react-flow__node')?.dataset.id;
+    if (id && (multiSelect || id === lastTouchNode.current)) event.stopPropagation();
+  }, [storeApi, onFitView]);
+
   const onConnect = useCallback(
     (connection: Connection) => {
       const { source: sourceId, target: targetId } = connection;
@@ -164,7 +204,7 @@ export function useCanvasPointerHandlers({
   );
 
   const onNodesChange = useCallback(
-    (changes: NodeChange[]) => {
+    (changes: NodeChangeset) => {
       captureRfNodeDimensions(changes, rfMeasuredRef.current);
     },
     [rfMeasuredRef],
@@ -196,23 +236,49 @@ export function useCanvasPointerHandlers({
 
       setSelectedAssociationId(null);
       setEditingAssociationId(null);
-      if (event.metaKey || event.ctrlKey || event.shiftKey) {
+      if (state.touchMoveTargetPending) {
+        if (!state.moveTouchSelectionTo(node.id)) state.setFocusedNodeId(null);
+        // 工具条会按移动后的最终位置做最小避让，避免焦点监听再次居中。
+        prevFocusedNodeIdRef.current = storeApi.getState().focusedNodeId;
+        return;
+      }
+      if (state.touchMultiSelectMode || event.metaKey || event.ctrlKey || event.shiftKey) {
         const curSel = state.selection;
-        state.setSelection(
-          curSel.includes(node.id) ? curSel.filter((id) => id !== node.id) : [...curSel, node.id],
-        );
-        state.setFocusedNodeId(node.id);
+        if (state.touchMultiSelectMode && (node.id === state.document.root.id || node.id === state.viewRootId)) {
+          // 节点自身的 click 先于画布回调设置焦点。根不能加入移动组，恢复选区焦点。
+          state.setFocusedNodeId(curSel[curSel.length - 1] ?? null);
+          return;
+        }
+        const selection = curSel.includes(node.id)
+          ? curSel.filter((id) => id !== node.id)
+          : [...curSel, node.id];
+        // 空选区会回退高亮焦点节点，反选时必须一起移走焦点，防止 Delete 误删。
+        const focusedNodeId = selection[selection.length - 1] ?? null;
+        if (state.touchMultiSelectMode) prevFocusedNodeIdRef.current = focusedNodeId;
+        storeApi.setState({ selection, focusedNodeId, selectionAnchorId: focusedNodeId });
         return;
       }
 
       if (curCoarse && !curRecite) {
+        // 底部工具条会按可见区域微调画布，不要同时居中，避免第二次点按落空。
+        prevFocusedNodeIdRef.current = node.id;
+        if (reactFlowInstance && reactFlowInstance.getZoom() < TOUCH_READING_MIN_ZOOM) {
+          // 全图中的一次轻触只用于定位。即便之前已选中，也不直接唤起键盘。
+          state.setSelection([node.id]);
+          state.setFocusedNodeId(node.id);
+          // 保持主题中心的屏幕坐标不变，双击第二下仍落在同一主题。仅在遮挡时由底栏避让。
+          const { x, y, zoom } = reactFlowInstance.getViewport();
+          const cx = node.position.x + (node.measured?.width ?? node.width ?? 140) / 2;
+          const cy = node.position.y + (node.measured?.height ?? node.height ?? 36) / 2;
+          void reactFlowInstance.setViewport({ x: x + cx * (zoom - 1), y: y + cy * (zoom - 1), zoom: 1 });
+          return;
+        }
         const wasSoleSelection =
           state.focusedNodeId === node.id &&
           state.selection.length === 1 &&
           state.selection[0] === node.id &&
           state.editingNodeId !== node.id;
         if (wasSoleSelection) {
-          prevFocusedNodeIdRef.current = node.id;
           state.setSelection([node.id]);
           state.setFocusedNodeId(node.id);
           state.setEditingNodeId(node.id);
@@ -225,6 +291,7 @@ export function useCanvasPointerHandlers({
     },
     [
       suppressNodeClickRef,
+      reactFlowInstance,
       storeApi,
       clearAssociationMode,
       setSelectedAssociationId,
@@ -237,7 +304,7 @@ export function useCanvasPointerHandlers({
     (_: React.MouseEvent, node: Node) => {
       if (liveRef.current.reciteMode) return;
       const state = storeApi.getState();
-      if (state.editingNodeId === node.id) return;
+      if (state.touchMultiSelectMode || state.editingNodeId === node.id) return;
       prevFocusedNodeIdRef.current = node.id;
       state.setSelection([node.id]);
       state.setFocusedNodeId(node.id);
@@ -252,6 +319,7 @@ export function useCanvasPointerHandlers({
       return;
     }
     const state = storeApi.getState();
+    if (state.touchMoveTargetPending) return;
     state.setFocusedNodeId(null);
     state.setSelection([]);
     state.setEditingNodeId(null);
@@ -265,20 +333,23 @@ export function useCanvasPointerHandlers({
     (event: React.MouseEvent, node: Node) => {
       event.preventDefault();
       const { reciteMode: curRecite, isCoarsePointer: curCoarse } = liveRef.current;
-      if (curRecite) return;
+      if (curRecite || storeApi.getState().touchMultiSelectMode) return;
       if (curCoarse) {
         cancelLongPress();
+        if ((event.target as Element | null)?.closest?.('.mm-collapse-btn')) return;
         suppressNextNodeClick();
         openMobileNodeActions(node.id);
         return;
       }
       openNodeContextMenu(node.id, { x: event.clientX, y: event.clientY });
     },
-    [openNodeContextMenu, cancelLongPress, suppressNextNodeClick, openMobileNodeActions],
+    [storeApi, openNodeContextMenu, cancelLongPress, suppressNextNodeClick, openMobileNodeActions],
   );
 
   return useMemo(
     () => ({
+      onTouchPointerDownCapture,
+      onDoubleClickCapture,
       onConnect,
       onNodesChange,
       onNodeClick,
@@ -286,6 +357,9 @@ export function useCanvasPointerHandlers({
       onPaneClick,
       onNodeContextMenu,
     }),
-    [onConnect, onNodesChange, onNodeClick, onNodeDoubleClick, onPaneClick, onNodeContextMenu],
+    [
+      onTouchPointerDownCapture, onDoubleClickCapture,
+      onConnect, onNodesChange, onNodeClick, onNodeDoubleClick, onPaneClick, onNodeContextMenu,
+    ],
   );
 }

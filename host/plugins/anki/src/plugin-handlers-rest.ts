@@ -76,7 +76,7 @@ export function createRestHandlers(rt: AnkiPluginRuntime): Record<string, Comman
       list_document_sessions: async (args) => {
         const { limit } = args as { limit: number | null };
         try {
-          return listDocumentSessions(db(), limit ?? 50);
+          return listDocumentSessions(db(), limit ?? 50, 'generated');
         } catch (error) {
           dbFailure('获取任务列表失败', error);
         }

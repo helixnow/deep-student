@@ -3,7 +3,7 @@
  * semver 比较、下载事件与 minisign 校验。安装器只在本机替换应用，不在测试中执行。
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import {
   checkForUpdate,
   compareVersions,
@@ -344,6 +344,24 @@ it('download_rejects_a_bad_signature_after_finishing_the_event_stream', async ()
   await expect(downloadPackage(checkedUpdate(`${base}/pkg`), encoded(key), hooks, new Headers(), null))
     .rejects.toThrow('The signature verification failed');
   expect(events.at(-1)).toEqual({ event: 'Finished' });
+});
+
+it('uses the same automatic proxy for update discovery and the signed download', async () => {
+  const seen: string[] = [];
+  const endpoint = 'http://updates.invalid/latest.json';
+  const url = 'http://packages.invalid/app';
+  const proxy = await listen((req, res) => {
+    seen.push(req.url!);
+    res.end(req.url === endpoint ? JSON.stringify({ version: '2.0.0', url, signature: encoded(signature) }) : 'test');
+  });
+  vi.stubEnv('HTTP_PROXY', proxy);
+  try {
+    const update = await checkForUpdate(runtime({ updater: { endpoints: [endpoint], pubkey: encoded(key) } }), options());
+    expect(update).not.toBeNull();
+    const bytes = await downloadPackage(update!, encoded(key), recorder().hooks, new Headers(), null);
+    expect(Buffer.from(bytes).toString()).toBe('test');
+    expect(seen).toEqual([endpoint, url]);
+  } finally { vi.unstubAllEnvs(); }
 });
 
 it('download_keeps_explicit_headers_and_reports_http_failures', async () => {

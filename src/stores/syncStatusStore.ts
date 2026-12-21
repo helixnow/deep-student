@@ -10,6 +10,7 @@
  */
 import { create } from 'zustand';
 import { notifyLearningSync } from '@/events/learningSync';
+import { useSystemStatusStore } from './systemStatusStore';
 import {
   persist,
   type PersistStorage,
@@ -112,6 +113,8 @@ interface GlobalSyncState {
   progress: SyncProgress | null;
   /** 已发出取消请求、等待后端协作式停止（新同步开始时复位） */
   cancelRequested: boolean;
+  /** A distinct object for each cancellable step. Once committed, only status checks remain. */
+  cancelTarget: { preflight?: AbortController } | null;
   /** 未解决记录级冲突组数（跨 toast 消失与页面刷新持久化，供全局入口持续提醒） */
   unresolvedConflictCount: number;
   /** 各数据库未解决冲突分布 */
@@ -126,7 +129,7 @@ interface GlobalSyncState {
    * 尝试开始一次同步。成功占用时把进度置为「准备中」并复位取消标记。
    * @returns true 表示成功占用；false 表示已有同步在进行，调用方应放弃本次触发
    */
-  beginSync: (source: string) => boolean;
+  beginSync: (source: string, preflight?: AbortController) => boolean;
   /**
    * 同步结束（无论成功失败）时调用，释放占用。
    * @param finalProgress 结束后保留展示的进度（如失败时带 error 的进度，供
@@ -182,17 +185,21 @@ export function createFailedSyncProgress(
   };
 }
 
+// A delayed background read must not overwrite a newer conflict decision.
+let conflictRevision = 0;
+
 export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
   isSyncing: false,
   source: null,
   progress: null,
   cancelRequested: false,
+  cancelTarget: null,
   unresolvedConflictCount: readPersistedUnresolvedConflictCount(),
   unresolvedConflictPerDb: {},
   hasUnsavedCloudDraft: false,
   conflictJumpRequestSeq: 0,
   syncStrategy: readPersistedMergeStrategy(),
-  beginSync: (source) => {
+  beginSync: (source, preflight) => {
     if (get().isSyncing) {
       return false;
     }
@@ -200,6 +207,7 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
       isSyncing: true,
       source,
       progress: createPreparingSyncProgress(),
+      cancelTarget: { preflight },
       cancelRequested: false,
     });
     // 兜底：应用级监听通常已在 App 启动时注册；幂等
@@ -211,6 +219,7 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
       isSyncing: false,
       source: null,
       progress: finalProgress,
+      cancelTarget: null,
       cancelRequested: false,
     }),
   applyProgress: (progress) => {
@@ -218,21 +227,28 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
     set({ progress });
   },
   requestCancel: async () => {
-    if (!get().isSyncing || get().cancelRequested) return;
+    const { cancelTarget, isSyncing, cancelRequested } = get();
+    if (!isSyncing || cancelRequested || !cancelTarget) return;
     set({ cancelRequested: true });
+    if (cancelTarget.preflight) {
+      cancelTarget.preflight.abort();
+      return;
+    }
     try {
       const { cancelSync } = await import('@/api/dataGovernance');
+      // The host cancellation slot is global. Never hit a successor's slot
+      // after the import or reset its pending state after a delayed reply.
+      if (get().cancelTarget !== cancelTarget) return;
       const accepted = await cancelSync();
-      if (!accepted) {
-        // 后端无进行中同步（可能刚好结束）——复位让 UI 回到真实状态
-        set({ cancelRequested: false });
-      }
+      if (!accepted && get().cancelTarget === cancelTarget) set({ cancelRequested: false });
     } catch (error) {
+      if (get().cancelTarget !== cancelTarget) return;
       console.error('[SyncStatus] cancel sync failed:', error);
       set({ cancelRequested: false });
     }
   },
   setUnresolvedConflictCount: (count, perDb) => {
+    conflictRevision += 1;
     const safeCount = Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0;
     writePersistedUnresolvedConflictCount(safeCount);
     set((state) => ({
@@ -240,42 +256,8 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
       unresolvedConflictPerDb: perDb ?? (safeCount === 0 ? {} : state.unresolvedConflictPerDb),
     }));
   },
-  refreshUnresolvedConflictCount: async () => {
-    try {
-      const api = await import('@/api/dataGovernance');
-      let countFn: (() => Promise<{ total_groups?: number; per_database?: UnresolvedConflictPerDb }>) | undefined;
-      try {
-        if (typeof api.DataGovernanceApi?.countRecordConflicts === 'function') {
-          countFn = api.DataGovernanceApi.countRecordConflicts;
-        }
-      } catch {
-        // ignore partial mock
-      }
-      if (!countFn) {
-        try {
-          if (typeof api.countRecordConflicts === 'function') {
-            countFn = api.countRecordConflicts;
-          }
-        } catch {
-          // ignore partial mock
-        }
-      }
-      if (typeof countFn !== 'function') {
-        return get().unresolvedConflictCount;
-      }
-      const result = await countFn();
-      const total = typeof result?.total_groups === 'number' && Number.isFinite(result.total_groups)
-        ? Math.max(0, Math.trunc(result.total_groups))
-        : 0;
-      const perDb = result?.per_database && typeof result.per_database === 'object'
-        ? result.per_database
-        : {};
-      get().setUnresolvedConflictCount(total, perDb);
-      return total;
-    } catch {
-      return get().unresolvedConflictCount;
-    }
-  },
+  refreshUnresolvedConflictCount: async () =>
+    (await refreshSyncConflictCount()) ?? get().unresolvedConflictCount,
   setHasUnsavedCloudDraft: (dirty) => {
     const next = Boolean(dirty);
     if (get().hasUnsavedCloudDraft !== next) {
@@ -341,6 +323,53 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
     return mergeStrategyHydratePromise;
   },
 }));
+
+/** Race read-only IPC with local cancellation. Only a submitted sync owns the host cancel slot. */
+export function beginSyncPreflight(source: string) {
+  const controller = new AbortController();
+  if (!useGlobalSyncStore.getState().beginSync(source, controller)) return null;
+  const { signal } = controller;
+  const cancelled = new Promise<never>((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  return {
+    signal,
+    wait: <T>(read: Promise<T>) => Promise.race([read, cancelled]),
+    submit: async <T>(command: () => Promise<T>) => {
+      if (signal.aborted) throw signal.reason;
+      useGlobalSyncStore.setState({ cancelTarget: {} });
+      try {
+        return await command();
+      } finally {
+        useGlobalSyncStore.setState({ cancelTarget: null });
+      }
+    },
+  };
+}
+
+/** A cached badge is useful for display, but cannot prove that a sync finished cleanly. */
+export async function refreshSyncConflictCount(detected = 0): Promise<number | null> {
+  const revision = ++conflictRevision;
+  const store = useGlobalSyncStore;
+  try {
+    const api = await import('@/api/dataGovernance');
+    const count = ('DataGovernanceApi' in api && api.DataGovernanceApi?.countRecordConflicts)
+      || api.countRecordConflicts;
+    const result = await count();
+    if (revision !== conflictRevision) return null;
+    if (Number.isSafeInteger(result?.total_groups) && result.total_groups >= 0) {
+      const total = Math.max(result.total_groups, detected);
+      store.getState().setUnresolvedConflictCount(total, result.per_database);
+      return total;
+    }
+  } catch {
+    // Keep the last known count when the host cannot read the conflict table.
+  }
+  if (revision === conflictRevision && detected > store.getState().unresolvedConflictCount) {
+    store.getState().setUnresolvedConflictCount(detected);
+  }
+  return null;
+}
 
 // ==================== 应用级同步进度监听（#447） ====================
 
@@ -540,7 +569,7 @@ export function createAutoSyncScheduler(
   const maxBackoffMs = options.maxBackoffMs ?? AUTO_SYNC_MAX_BACKOFF_MS;
 
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let running = false;
+  let running: { stopped: boolean; restart: boolean } | null = null;
   let consecutiveFailures = 0;
 
   const computeNextDelayMs = () => {
@@ -578,14 +607,21 @@ export function createAutoSyncScheduler(
       schedule(10_000);
       return;
     }
-    running = true;
+    const run = { stopped: false, restart: false };
+    running = run;
     let outcome: AutoSyncOutcome;
     try {
       outcome = await options.runAutoSync();
     } catch {
       outcome = 'failure';
     } finally {
-      running = false;
+      running = null;
+    }
+    // A stop invalidates the run, even if the switch was turned on again
+    // before its reply. Restart only after the previous owner has released.
+    if (run.stopped) {
+      if (run.restart && options.isEnabled()) schedule(startupDelayMs);
+      return;
     }
     if (outcome === 'success') {
       consecutiveFailures = 0;
@@ -600,11 +636,17 @@ export function createAutoSyncScheduler(
 
   return {
     start: () => {
-      if (timer !== null || running) return;
-      if (!options.isEnabled()) return;
-      schedule(startupDelayMs);
+      if (timer !== null || !options.isEnabled()) return;
+      if (running?.stopped) running.restart = true;
+      if (!running) schedule(startupDelayMs);
     },
-    stop: clearTimer,
+    stop: () => {
+      clearTimer();
+      if (running) {
+        running.stopped = true;
+        running.restart = false;
+      }
+    },
     isScheduled: () => timer !== null,
     getConsecutiveFailures: () => consecutiveFailures,
     computeNextDelayMs,
@@ -628,86 +670,83 @@ export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
   const shouldSkip = () => (auto.enabled && !useAutoSyncStore.getState().enabled)
     || useGlobalSyncStore.getState().hasUnsavedCloudDraft;
   if (shouldSkip()) return 'skipped_unconfigured';
-  const cloudApi = await import('@/utils/cloudStorageApi');
-
-  // A WebUI client may have been offline while another client restored the
-  // server. Its old local toggle cannot authorize the restored cloud target.
-  if (auto.enabled) {
-    let device: string;
-    try { device = await cloudApi.getDeviceId(); }
-    catch { return 'skipped_unconfigured'; }
-    if (!device || shouldSkip()) return 'skipped_unconfigured';
-    if (auto.enabledForDevice && auto.enabledForDevice !== device) {
-      pauseAutoSyncAfterRestore();
-      return 'skipped_unconfigured';
-    }
-    if (!auto.enabledForDevice) useAutoSyncStore.setState({ enabledForDevice: device });
-  }
-
-  const config = await cloudApi.loadStoredCloudStorageConfigWithCredentials();
-  if (!config) return 'skipped_unconfigured';
-
-  // 半配置防线：安全存储里没有当前 provider 的凭据（例如配置导入了但密码
-  // 没录入）时绝不自动同步；凭据状态查询失败也 fail-close 跳过本轮。
+  const busy = () => useSystemStatusStore.getState().maintenanceMode;
+  if (busy()) return 'skipped_busy';
+  const previous = useGlobalSyncStore.getState().progress;
+  const preflight = beginSyncPreflight('auto-sync');
+  if (!preflight) return 'skipped_busy';
+  let submitted = false;
   try {
-    const status = await cloudApi.getCredentialStatus();
-    const credentialReady =
+    const cloudApi = await preflight.wait(import('@/utils/cloudStorageApi'));
+    // A browser may have been offline while another client restored the server.
+    // Never authorize a new device using a previous device's local switch.
+    const sameDevice = async () => {
+      const device = await preflight.wait(cloudApi.getDeviceId().catch(() => null));
+      if (!device || shouldSkip()) return false;
+      const { enabledForDevice } = useAutoSyncStore.getState();
+      if (enabledForDevice && enabledForDevice !== device) {
+        pauseAutoSyncAfterRestore();
+        return false;
+      }
+      if (!enabledForDevice) useAutoSyncStore.setState({ enabledForDevice: device });
+      return true;
+    };
+    if (auto.enabled && !await sameDevice()) return 'skipped_unconfigured';
+
+    const config = await preflight.wait(cloudApi.loadStoredCloudStorageConfigWithCredentials());
+    if (!config || shouldSkip()) return 'skipped_unconfigured';
+    const status = await preflight.wait(cloudApi.getCredentialStatus().catch(() => null));
+    const credentialReady = status && (
       (config.provider === 'webdav' && status.webdavPasswordConfigured)
       || (config.provider === 's3' && status.s3SecretAccessKeyConfigured)
-      || (config.provider === 'ftp' && status.ftpPasswordConfigured);
-    if (!credentialReady) return 'skipped_unconfigured';
-  } catch {
-    return 'skipped_unconfigured';
-  }
-  if (shouldSkip()) return 'skipped_unconfigured';
+      || (config.provider === 'ftp' && status.ftpPasswordConfigured)
+    );
+    if (!credentialReady || shouldSkip()) return 'skipped_unconfigured';
+    if (busy()) return 'skipped_busy';
 
-  // 与手动入口互斥：占不到全局锁说明有同步在跑，本轮跳过
-  if (!useGlobalSyncStore.getState().beginSync('auto-sync')) {
-    return 'skipped_busy';
-  }
-  try {
-    const api = await import('@/api/dataGovernance');
-    // 双向同步含下载路径，同步断层预检必须 fail-close
-    const gap = await api.DataGovernanceApi.detectPruneGap(config);
-    if (gap.has_gap) return 'failure';
+    const api = await preflight.wait(import('@/api/dataGovernance'));
+    const gap = await preflight.wait(api.DataGovernanceApi.detectPruneGap(config));
+    if (gap?.has_gap !== false) return 'failure';
     // The scheduler can run before the settings page has ever mounted.
-    await useGlobalSyncStore.getState().hydrateSyncStrategy();
+    await preflight.wait(useGlobalSyncStore.getState().hydrateSyncStrategy());
     if (shouldSkip()) return 'skipped_unconfigured';
-    const result = await api.runSyncWithProgress(
+    if (auto.enabled && !await sameDevice()) return 'skipped_unconfigured';
+    const target = cloudApi.toSafeCloudStorageConfig(config);
+    const sameTarget = async () => cloudApi.matchesCloudDestination(
+      await cloudApi.loadStoredCloudStorageConfigWithCredentials(), target,
+    );
+    if (!await preflight.wait(sameTarget()) || shouldSkip()) return 'skipped_unconfigured';
+    if (busy()) return 'skipped_busy';
+    submitted = true;
+    const result = await preflight.submit(() => api.runSyncWithProgress(
       'bidirectional',
       config,
       useGlobalSyncStore.getState().syncStrategy,
-    );
-    // 同步结束后刷新持久化冲突计数，确保自动同步产生的冲突不会静默消失
-    let refreshedFromBackend = false;
-    try {
-      const countFn = api.DataGovernanceApi?.countRecordConflicts;
-      if (typeof countFn === 'function') {
-        const counts = await countFn();
-        useGlobalSyncStore.getState().setUnresolvedConflictCount(
-          counts?.total_groups ?? 0,
-          counts?.per_database,
-        );
-        refreshedFromBackend = true;
-      }
-    } catch {
-      // Optional in isolated unit tests that only mock detectPruneGap/runSyncWithProgress
+    ));
+    const conflicts = await refreshSyncConflictCount(result.conflicts_detected);
+    if (result.success !== true) {
+      return classifyAutoSyncSkip(result.error_message ?? '') ?? 'failure';
     }
-    if (!refreshedFromBackend && typeof result.conflicts_detected === 'number' && result.conflicts_detected > 0) {
-      useGlobalSyncStore.getState().setUnresolvedConflictCount(
-        Math.max(useGlobalSyncStore.getState().unresolvedConflictCount, result.conflicts_detected),
-      );
+    // The host can commit records and still report skipped changes or media
+    // errors. Only a verified clean receipt can clear the scheduler's backoff.
+    if (result.error_message || (result.skipped_changes ?? 0) !== 0 || conflicts !== 0) {
+      return 'failure';
     }
-    if (result.success) return 'success';
-    // 引擎在结果里报租约被占/互斥忙/半配置时同样静默跳过，不计失败
-    return classifyAutoSyncSkip(result.error_message ?? '') ?? 'failure';
+    const quarantine = await api.DataGovernanceApi.listQuarantine(1, 0).catch(() => null);
+    if (!Array.isArray(quarantine) || quarantine.length > 0) return 'failure';
+    // A different window may have paired a replacement account during transfer.
+    return await sameTarget() ? 'success' : 'skipped_unconfigured';
   } catch (err) {
+    if (preflight.signal.aborted) return shouldSkip() ? 'skipped_unconfigured' : 'skipped_busy';
     // 后端以 reject 报错（Tauri 命令层拒绝、租约被占、全局互斥忙等）：
     // 可识别的「不该跑」错误静默跳过，其余计为失败进入退避。
-    const message = err instanceof Error ? err.message : String(err);
+    const message = isRecord(err)
+      ? [err.code, err.message].filter(value => typeof value === 'string').join(' ')
+      : String(err);
     return classifyAutoSyncSkip(message) ?? 'failure';
   } finally {
-    useGlobalSyncStore.getState().endSync();
+    // Skipping a background check must not discard a manual retry.
+    useGlobalSyncStore.getState().endSync(submitted ? null : previous);
   }
 }
 
@@ -842,6 +881,8 @@ export const useAutoSyncStore = create<AutoSyncState>()(
           getAutoSyncScheduler().start();
         } else {
           getAutoSyncScheduler().stop();
+          const { source, cancelTarget } = useGlobalSyncStore.getState();
+          if (source === 'auto-sync') cancelTarget?.preflight?.abort();
         }
       },
       setIntervalPreset: (preset) => {
@@ -875,6 +916,7 @@ let schedulerSingleton: AutoSyncScheduler | null = null;
 /** Called only once the restore has succeeded and a restart is required. */
 export function pauseAutoSyncAfterRestore(): void {
   useAutoSyncStore.getState().setEnabled(false);
+  schedulerSingleton = null; // Backoff belongs to the old device as well.
   useAutoSyncStore.setState({ lastOutcome: null, lastRunAtMs: null, consecutiveFailures: 0 });
 }
 

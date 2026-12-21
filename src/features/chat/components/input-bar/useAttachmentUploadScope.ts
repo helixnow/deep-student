@@ -6,15 +6,31 @@ interface LocalUpload {
   cancel: () => void;
 }
 
+// A directory import keeps running in its owning store across composer remounts.
+// Keep its native path out of persisted drafts and unrelated sessions.
+const importsByStore = new WeakMap<object, Map<string, string>>();
+
+function pendingDirectories(store?: object | null) {
+  const active = store && importsByStore.get(store);
+  if (active) return active;
+  const paths = new Map<string, string>();
+  if (store) importsByStore.set(store, paths);
+  return paths;
+}
+
 export function useAttachmentUploadScope(
   sessionId: string | undefined,
   attachments: ReadonlyArray<{ id: string; previewUrl?: string }>,
 ) {
+  const ownerStore = sessionId ? sessionManager.peek(sessionId) : undefined;
   const scope = useMemo(() => ({
     sessionId,
+    store: ownerStore,
     disposed: false,
     localUploads: new Map<string, LocalUpload>(),
-  }), [sessionId]);
+    retries: new Map<string, { sourceId: string }>(),
+    directoryPaths: pendingDirectories(ownerStore),
+  }), [sessionId, ownerStore]);
   const currentScopeRef = useRef(scope);
   currentScopeRef.current = scope;
 
@@ -33,10 +49,14 @@ export function useAttachmentUploadScope(
   }, [attachments, scope]);
 
   const isCurrent = useCallback(() => currentScopeRef.current === scope && !scope.disposed, [scope]);
+  // A drop may still be reading the file size, or a paste converting HEIC,
+  // when the composer switches. Only the original, still-live store may accept it.
+  const isOwnerAlive = useCallback(() => scope.store
+    ? sessionManager.peek(scope.sessionId!) === scope.store
+    : isCurrent(), [isCurrent, scope]);
 
   const beginUpload = useCallback((id: string, file: File | null, customPreviewUrl?: string) => {
-    const { sessionId: ownerSessionId } = scope;
-    const store = ownerSessionId ? sessionManager.peek(ownerSessionId) : undefined;
+    const { sessionId: ownerSessionId, store } = scope;
     const getAttachment = () => store?.getState().attachments.find((attachment) => attachment.id === id);
     const reader = new FileReader();
     const controller = new AbortController();
@@ -49,14 +69,18 @@ export function useAttachmentUploadScope(
     const syncPreviewOwner = (attachment?: { previewUrl?: string }) => {
       if (ownedPreviewUrl && attachment?.previewUrl === ownedPreviewUrl) ownedPreviewUrl = undefined;
     };
+    const removeLocalTask = () => {
+      if (scope.localUploads.get(id)?.cancel === cancel) scope.localUploads.delete(id);
+    };
     const finish = () => {
       if (finished) return;
       finished = true;
+      scope.directoryPaths.delete(id);
       unsubscribeStore?.();
       unsubscribeSession?.();
       if (store || !ownedPreviewUrl) {
         if (ownedPreviewUrl) URL.revokeObjectURL(ownedPreviewUrl);
-        scope.localUploads.delete(id);
+        removeLocalTask();
       }
     };
     const cancel = () => {
@@ -65,7 +89,7 @@ export function useAttachmentUploadScope(
         ownedPreviewUrl = undefined;
       }
       finish();
-      scope.localUploads.delete(id);
+      removeLocalTask();
       controller.abort();
       if (reader.readyState === FileReader.LOADING) reader.abort();
     };
@@ -75,7 +99,7 @@ export function useAttachmentUploadScope(
         return;
       }
       syncPreviewOwner(attachment);
-      if (finished && !ownedPreviewUrl) scope.localUploads.delete(id);
+      if (finished && !ownedPreviewUrl) removeLocalTask();
     };
 
     if (store) {
@@ -96,13 +120,11 @@ export function useAttachmentUploadScope(
       previewUrl,
       signal: controller.signal,
       getAttachment,
-      isActive: () => !finished && (store
-        ? sessionManager.peek(ownerSessionId!) === store && Boolean(getAttachment())
-        : isCurrent()),
+      isActive: () => !finished && isOwnerAlive() && (!store || Boolean(getAttachment())),
       finish,
       cancel,
     };
-  }, [isCurrent, scope]);
+  }, [isOwnerAlive, scope]);
 
-  return { beginUpload, isCurrent };
+  return { beginUpload, isCurrent, isOwnerAlive, ownerStore, attachmentRetries: scope.retries, directoryPaths: scope.directoryPaths };
 }

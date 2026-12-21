@@ -970,16 +970,14 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   );
 
   const handleToggleFavorite = useCallback(
-    async (id: string) => {
+    async (id: string, favorite?: boolean, displayed?: Question) => {
       await executeMutation(
-        async () => {
-          await invoke('qbank_toggle_favorite', { questionId: id });
-        },
+        () => toggleFavoriteInSession(id, favorite, displayed),
         t('learningHub:exam.error.toggleFavoriteFailed'),
         'questions'
       );
     },
-    [executeMutation, t]
+    [executeMutation, t, toggleFavoriteInSession]
   );
 
   const refreshAfterExternalMutation = useCallback(async () => {
@@ -1073,7 +1071,10 @@ const ExamContentView: React.FC<ContentViewProps> = ({
           await invoke('qbank_update_question', {
             request: {
               question_id: snapshot.id,
-              params: buildSelectiveQuestionRevertParams(snapshot, entry.after, convertToApiQuestion(current)),
+              params: {
+                ...buildSelectiveQuestionRevertParams(snapshot, entry.after, convertToApiQuestion(current)),
+                expected_updated_at: current.updated_at,
+              },
               record_history: true,
             },
           });

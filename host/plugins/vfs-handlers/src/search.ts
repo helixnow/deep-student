@@ -6,6 +6,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import { VfsError } from '../../vfs/portable.ts';
+import { knowledgeVisibility } from '../repository/search-visibility.ts';
 import { VECTOR_UNAVAILABLE } from './index-admin.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type {
@@ -81,9 +82,20 @@ export async function ragSearch(deps: SearchDeps, input: VfsRagSearchInput): Pro
       topK: input.topK ?? 10,
     };
     // `enableCrossDimension` is compatibility-only: both values use the unified planner.
-    const results = await fullSearch.searchWithResourceInfo(
-      input.query, params, input.enableReranking ?? true,
+    if (params.folderIds?.length === 0 || params.resourceTypes?.length === 0) {
+      return { results: [], count: 0, elapsedMs: Math.trunc(performance.now() - start) };
+    }
+    const visibility = knowledgeVisibility(deps.conn(), params.folderIds);
+    const hits = await fullSearch.searchWithResourceInfo(
+      input.query, params, input.enableReranking ?? true, visibility,
     );
+    // Enrichment may read the canonical (private) title, and placements may change while reranking.
+    const allowed = visibility(hits.map(hit => hit.resourceId));
+    const results = hits.flatMap(hit => {
+      const binding = allowed.get(hit.resourceId);
+      return binding === undefined ? [] : [binding
+        ? { ...hit, sourceId: binding.sourceId, resourceTitle: binding.title } : hit];
+    });
     deps.log.info('[VFS::handlers] vfs_rag_search completed: %d results in %dms',
       results.length, Math.trunc(performance.now() - start));
     return { results, count: results.length, elapsedMs: Math.trunc(performance.now() - start) };

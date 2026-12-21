@@ -10,7 +10,7 @@ import { AsrConfigError } from './asr.ts';
 import { MediaError } from './errors.ts';
 import {
   buildTranscriptView,
-  exportTranscript, importSubtitle, isLinkItem, linkOnlyError,
+  exportTranscript, replaceSubtitle, isLinkItem, linkOnlyError,
   loadMediaFile, toTranscriptStatusView,
 } from './media-commands.ts';
 import type { MediaBlobReader } from './media-library.ts';
@@ -81,9 +81,9 @@ export function registerMediaCommands(ctx: Context, deps: MediaPluginDeps): void
         }
         const vfsIndex = deps.vfsIndex();
         const pdf = vfsIndex?.pdf;
-        if (pdf?.isRunning(info.fileId) === true) cancelMedia(pdf, info.fileId);
-        const count = importSubtitle(conn, vfsRepo().mediaTranscripts, vfsRepo().files,
-          info, fileName, bytes);
+        const count = replaceSubtitle(conn, vfsRepo(), info, fileName, bytes, () => {
+          if (pdf?.isRunning(info.fileId)) cancelMedia(pdf, info.fileId);
+        });
         deps.scheduleMediaIndex(vfsIndex, info);
         importLog.info('[media::commands] imported %d subtitle cues for %s', count, info.fileId);
         await deps.startMediaPipeline(pdf, info, true);

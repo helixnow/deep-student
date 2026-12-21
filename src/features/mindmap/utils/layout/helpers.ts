@@ -4,6 +4,7 @@
 
 import type { MindMapNode, LayoutConfig, SpacingTier, SubtreeSize } from '../../types';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
+import { resolveNodeShowCheckbox } from '../nodeDecorations';
 import {
   DEFAULT_DEPTH_GAP_SCALING,
   NODE_DECORATION_ALLOWANCE,
@@ -251,6 +252,16 @@ function resolveNodeHPadding(isRoot: boolean): number {
     + (isRoot ? ROOT_TEXT_RENDER_ALLOWANCE : NODE_DECORATION_ALLOWANCE);
 }
 
+/** NodeContent 标题行的非收缩项，每项含 gap-1。图标、触屏复选框和链接按 20px 预留。 */
+function titleDecorationWidth(node: MindMapNode, isRoot: boolean): number {
+  const checkbox = isRoot ? node.style?.showCheckbox : resolveNodeShowCheckbox(node);
+  return (node.style?.icon ? 24 : 0)
+    + (checkbox ? 24 : 0)
+    + (node.priority != null ? 19 : 0)
+    + (node.progress != null ? 18 : 0)
+    + (node.href ? 24 : 0);
+}
+
 interface IntrinsicNodeSizeEntry {
   sizeKey: string;
   width: number;
@@ -258,6 +269,7 @@ interface IntrinsicNodeSizeEntry {
   textRef: string | undefined;
   noteRef: string | undefined;
   refsLen: number;
+  decorationWidth: number;
   fontSize: number | undefined;
   fontWeight: string | undefined;
   headingLevel: string | undefined;
@@ -296,6 +308,7 @@ function matchesIntrinsicNodeState(
   entry: IntrinsicNodeSizeEntry,
   node: MindMapNode,
   refsLen: number,
+  decorationWidth: number,
   styleFontSize: number | undefined,
   styleFontWeight: string | undefined,
   headingLevel: string | undefined
@@ -304,6 +317,7 @@ function matchesIntrinsicNodeState(
     entry.textRef === node.text &&
     entry.noteRef === node.note &&
     entry.refsLen === refsLen &&
+    entry.decorationWidth === decorationWidth &&
     entry.fontSize === styleFontSize &&
     entry.fontWeight === styleFontWeight &&
     entry.headingLevel === headingLevel
@@ -317,6 +331,7 @@ function getIntrinsicNodeSize(
 ): IntrinsicNodeSizeEntry {
   const sizeKey = resolveStaticSizeKey(node, config, isRoot);
   const refsLen = node.refs ? node.refs.length : 0;
+  const decorationWidth = titleDecorationWidth(node, isRoot);
   const styleFontSize = node.style?.fontSize;
   const styleFontWeight = node.style?.fontWeight;
   const headingLevel = node.style?.headingLevel;
@@ -326,7 +341,7 @@ function getIntrinsicNodeSize(
     node === hotIntrinsicNode &&
     sizeKey === hotIntrinsicKey &&
     hotIntrinsicEntry !== null &&
-    matchesIntrinsicNodeState(hotIntrinsicEntry, node, refsLen, styleFontSize, styleFontWeight, headingLevel)
+    matchesIntrinsicNodeState(hotIntrinsicEntry, node, refsLen, decorationWidth, styleFontSize, styleFontWeight, headingLevel)
   ) {
     return hotIntrinsicEntry;
   }
@@ -335,7 +350,7 @@ function getIntrinsicNodeSize(
   if (primary) {
     if (
       primary.sizeKey === sizeKey &&
-      matchesIntrinsicNodeState(primary, node, refsLen, styleFontSize, styleFontWeight, headingLevel)
+      matchesIntrinsicNodeState(primary, node, refsLen, decorationWidth, styleFontSize, styleFontWeight, headingLevel)
     ) {
       hotIntrinsicNode = node;
       hotIntrinsicKey = sizeKey;
@@ -345,7 +360,7 @@ function getIntrinsicNodeSize(
     const alt = primary.overflow?.get(sizeKey);
     if (
       alt !== undefined &&
-      matchesIntrinsicNodeState(alt, node, refsLen, styleFontSize, styleFontWeight, headingLevel)
+      matchesIntrinsicNodeState(alt, node, refsLen, decorationWidth, styleFontSize, styleFontWeight, headingLevel)
     ) {
       hotIntrinsicNode = node;
       hotIntrinsicKey = sizeKey;
@@ -360,7 +375,7 @@ function getIntrinsicNodeSize(
   const fontWeight = resolveNodeFontWeight(node, isRoot);
   const rawText = node.text || unnamedFallback;
   const textWidth = measureMindMapTextWidth(rawText, fontSize, fontWeight);
-  const padding = resolveNodeHPadding(isRoot);
+  const padding = resolveNodeHPadding(isRoot) + decorationWidth;
   const rawWidth = textWidth + padding;
   const finalWidth = node.note ? Math.max(rawWidth, 100) : rawWidth;
   const width = Math.max(config.nodeMinWidth, Math.min(finalWidth, config.nodeMaxWidth));
@@ -377,7 +392,8 @@ function getIntrinsicNodeSize(
   let height = baseHeight + (textLines - 1) * textLineHeight;
 
   if (node.note) {
-    const noteContentWidth = Math.max(1, width - 16);
+    // 备注独占一行，扣除容器内边距、边框和自身 px-1，不扣标题图标。
+    const noteContentWidth = Math.max(1, width - defaultFontMetrics(isRoot).paddingX - 10);
     const noteLines = Math.max(
       1,
       measureMindMapWrappedLines(node.note, noteContentWidth + 0.5, NOTE_FONT_SIZE, '400').lines
@@ -397,6 +413,7 @@ function getIntrinsicNodeSize(
     textRef: node.text,
     noteRef: node.note,
     refsLen,
+    decorationWidth,
     fontSize: styleFontSize,
     fontWeight: styleFontWeight,
     headingLevel,

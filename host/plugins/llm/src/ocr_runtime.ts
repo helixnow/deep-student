@@ -91,6 +91,11 @@ function engineOf(candidate: OcrRuntimeCandidate): OcrEngineType {
   return candidate.kind === 'systemOcr' ? 'system_ocr' : candidate.engineType;
 }
 
+function isOcrVisionProfile(config: ApiConfigLike): boolean {
+  return config.enabled && config.isMultimodal && !!config.model.trim()
+    && !config.isEmbedding && !config.isReranker && !config.isImageGeneration;
+}
+
 /** 构建 OCR 运行时候选（按任务类型排序，用户优先级在同类内保持稳定）。 */
 export function buildOcrRuntimeCandidates<T extends ApiConfigLike>(
   available: OcrModelConfig[],
@@ -116,7 +121,7 @@ export function buildOcrRuntimeCandidates<T extends ApiConfigLike>(
 
     const config = configs.find((candidate) => candidate.id === ocrConfig.config_id);
     if (config === undefined) continue;
-    if (!config.enabled || !config.isMultimodal) continue;
+    if (!isOcrVisionProfile(config)) continue;
     if (isDiscontinuedOcrModel(config)) {
       logInfo(`[OCR] 跳过已停服模型: ${config.model} (${config.name ?? ''})`);
       continue;
@@ -157,9 +162,7 @@ export function inspectFreeTextOcrAvailableFromSettings(
     ? null : tryParseOcrEngine(legacyEngine);
   if (engine === null || engine === 'system_ocr') return systemOcrSupported;
 
-  return configs.some((config) => config.enabled && config.isMultimodal
-    && config.isEmbedding !== true && config.isReranker !== true
-    && config.isImageGeneration !== true
+  return configs.some((config) => isOcrVisionProfile(config)
     && (validateModelForEngine(config.model, engine)
       || inferEngineFromModel(config.model) === engine));
 }

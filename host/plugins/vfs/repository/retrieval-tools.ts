@@ -7,6 +7,7 @@ export interface NoteEntityPlacement {
   resourceId: string;
   title: string;
   folderId: string | null;
+  resourceHash: string | null;
 }
 
 export function memoryNoteResourceIdsWithConn(conn: SqlExecutor, folders: readonly string[]): Set<string> {
@@ -68,9 +69,13 @@ export function resolveNoteEntitiesForResourcesWithConn(
       resourceId: unknown;
       title: unknown;
       folderId: unknown;
+      resourceHash: unknown;
     }>(
-      `SELECT n.id AS noteId, n.resource_id AS resourceId, n.title AS title, fi.folder_id AS folderId
+      `SELECT n.id AS noteId, n.resource_id AS resourceId, n.title AS title, fi.folder_id AS folderId, r.hash AS resourceHash
        FROM notes n
+       LEFT JOIN resources r ON r.id = n.resource_id AND r.deleted_at IS NULL
+         AND COALESCE(r.index_state, 'pending') <> 'disabled'
+         AND NOT EXISTS (SELECT 1 FROM vfs_index_units u WHERE u.resource_id = r.id AND u.text_state = 'disabled')
        LEFT JOIN folder_items fi ON fi.item_type = 'note' AND fi.item_id = n.id AND fi.deleted_at IS NULL
        WHERE n.resource_id IN (${placeholders}) AND n.deleted_at IS NULL
        ORDER BY n.created_at ASC, n.id ASC`,
@@ -84,6 +89,7 @@ export function resolveNoteEntitiesForResourcesWithConn(
         resourceId: row.resourceId,
         title: typeof row.title === 'string' ? row.title : '',
         folderId: typeof row.folderId === 'string' ? row.folderId : null,
+        resourceHash: typeof row.resourceHash === 'string' ? row.resourceHash : null,
       });
       out.set(row.resourceId, list);
     }
@@ -143,4 +149,30 @@ export function expandSessionRagFolderScopeWithConn(
     }
   }
   return [...expanded].sort();
+}
+
+interface ExcerptCheck {
+  ordinal: number;
+  live: number;
+  containsText: number;
+  currentText: string | null;
+  owner: string | null;
+  hash: string | null;
+}
+
+/** Test the actual payload, not only the revision. Only materialize a short, complete fallback. */
+export function inspectNoteExcerpts(
+  conn: SqlExecutor, snippets: readonly { ordinal: number; resourceId: string; text: string }[],
+): Map<number, ExcerptCheck> {
+  if (!snippets.length) return new Map();
+  const result = conn.all<ExcerptCheck>(`
+    WITH proposed(ordinal, resource_id, excerpt) AS (VALUES ${snippets.map(() => '(?, ?, ?)').join(', ')})
+    SELECT p.ordinal, r.source_id AS owner, r.hash,
+           (r.deleted_at IS NULL AND r.type = 'note' AND r.storage_mode = 'inline') AS live,
+           instr(r.data, p.excerpt) > 0 AS containsText,
+           CASE WHEN instr(r.data, p.excerpt) = 0
+             AND length(r.data) BETWEEN 1 AND min(1500, length(p.excerpt)) THEN r.data END AS currentText
+      FROM proposed p JOIN resources r ON r.id = p.resource_id`,
+    snippets.flatMap(s => [s.ordinal, s.resourceId, s.text]));
+  return new Map(result.map(row => [row.ordinal, row]));
 }

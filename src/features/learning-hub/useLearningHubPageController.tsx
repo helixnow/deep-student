@@ -920,7 +920,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   }, [finderQuickAccessNavigate]);
 
   // ========== VFS 引用模式注入 ==========
-  const { injectToChat, canInject, isInjecting } = useVfsContextInject();
+  const { injectToChat, getReferenceTarget, canInject, isInjecting } = useVfsContextInject();
 
   // 函数引用，用于 useMobileHeader
   const handleInjectToChatRef = useRef<() => void>(() => {});
@@ -1631,6 +1631,11 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       return;
     }
     
+    const scope = getReferenceTarget();
+    if (!scope) {
+      showGlobalNotification('warning', t('notes:reference.no_active_session'));
+      return;
+    }
     let title = activeTab.title;
     if (sourceType === 'note') {
       const id = activeTab.resourceId;
@@ -1650,6 +1655,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       ? duplicateFileCues(useHostFinderStore.getState().items).get(activeTab.resourceId)
       : undefined;
     const result = await injectToChat({
+      sessionId: scope.sessionId,
       sourceId: activeTab.resourceId,
       fileCue,
       sourceType,
@@ -1657,35 +1663,32 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       metadata: { title },
     });
     if (result.success && (activeTab.type === 'note' || activeTab.type === 'mindmap')) {
-      const scope = getActiveChatScope();
-      if (scope.sessionId) {
-        const store = activeTab.type === 'mindmap' ? getMindMapStoreForResource(activeTab.resourceId) : null;
-        const storeState = store?.getState();
-        setExplicitCompanionForSession(
-          scope.sessionId,
-          {
-            kind: activeTab.type,
-            id: activeTab.resourceId,
-            ...(activeTab.type === 'mindmap'
-              ? {
-                  selectedNodeId: storeState?.focusedNodeId ?? storeState?.selection[0] ?? null,
-                  revision: storeState?.metadata?.updatedAt ?? null,
-                  dirty: Boolean(storeState?.isDirty || isTabDirty(activeTab)),
-                }
-              : {
-                  dirty: isTabDirty(activeTab),
-                }),
-          },
-          {
-            spaceId: scope.spaceId,
-            title: title || undefined,
-            surfaceId: `classic-tab:${activeTab.tabId}`,
-            allowSinglePaneDetached: isSmallScreen,
-          },
-        );
-      }
+      const store = activeTab.type === 'mindmap' ? getMindMapStoreForResource(activeTab.resourceId) : null;
+      const storeState = store?.getState();
+      setExplicitCompanionForSession(
+        scope.sessionId,
+        {
+          kind: activeTab.type,
+          id: activeTab.resourceId,
+          ...(activeTab.type === 'mindmap'
+            ? {
+                selectedNodeId: storeState?.focusedNodeId ?? storeState?.selection[0] ?? null,
+                revision: storeState?.metadata?.updatedAt ?? null,
+                dirty: Boolean(storeState?.isDirty || isTabDirty(activeTab)),
+              }
+            : {
+                dirty: isTabDirty(activeTab),
+              }),
+        },
+        {
+          spaceId: scope.spaceId,
+          title: title || undefined,
+          surfaceId: `classic-tab:${activeTab.tabId}`,
+          allowSinglePaneDetached: isSmallScreen,
+        },
+      );
     }
-  }, [activeTab, injectToChat, isSmallScreen, t, useHostFinderStore]);
+  }, [activeTab, getReferenceTarget, injectToChat, isSmallScreen, t, useHostFinderStore]);
 
   const canInjectCurrentResource = useCallback(() => {
     if (!activeTab) return false;

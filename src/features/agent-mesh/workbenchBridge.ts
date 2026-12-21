@@ -6,7 +6,8 @@
  */
 
 import { create } from 'zustand';
-import { approvalDelivered } from './types';
+import { approvalDelivered, interruptDelivered, takeoverDelivered } from './types';
+import { createSnapshotReader, isObsoleteSwarm, mergeSnapshotThreads } from './sessionSnapshot';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import type {
   MeshAdapterCapabilities,
@@ -174,11 +175,21 @@ function saveSafetyPreferencesToStorage(prefs: MeshSafetyPreferences): void {
 }
 
 let activeHostAdapter: MeshWorkbenchHostAdapter | null = null;
+let snapshotReader: ReturnType<typeof createSnapshotReader> | undefined;
 
-export function setMeshWorkbenchHostAdapter(adapter: MeshWorkbenchHostAdapter | null): () => void {
+export function setMeshWorkbenchHostAdapter(
+  adapter: MeshWorkbenchHostAdapter | null,
+  sharedReader?: ReturnType<typeof createSnapshotReader>,
+): () => void {
+  snapshotReader?.dispose();
+  snapshotReader = sharedReader ?? (adapter?.getSessionSnapshot
+    ? createSnapshotReader((chatSessionId) => adapter.getSessionSnapshot!({ chatSessionId }), prepareWorkbenchSnapshot)
+    : undefined);
   activeHostAdapter = adapter;
   return () => {
     if (activeHostAdapter === adapter) {
+      snapshotReader?.dispose();
+      snapshotReader = undefined;
       activeHostAdapter = null;
     }
   };
@@ -186,6 +197,36 @@ export function setMeshWorkbenchHostAdapter(adapter: MeshWorkbenchHostAdapter | 
 
 export function getMeshWorkbenchHostAdapter(): MeshWorkbenchHostAdapter | null {
   return activeHostAdapter;
+}
+
+export function prepareWorkbenchSnapshot(sessionId: string) {
+  const before = useAgentMeshWorkbenchStore.getState();
+  return (raw: Record<string, unknown>) => {
+    const now = useAgentMeshWorkbenchStore.getState();
+    const next = { ...raw };
+    if (before.agents !== now.agents) delete next.agents;
+    if (before.customTemplates !== now.customTemplates) delete next.customTemplates;
+    if (before.workspaceBindings[sessionId] !== now.workspaceBindings[sessionId]) {
+      delete next.workspaceBinding;
+      delete next.rootPath;
+    }
+    if (before.swarmBySession[sessionId] !== now.swarmBySession[sessionId] ||
+        before.membersBySession[sessionId] !== now.membersBySession[sessionId] ||
+        before.boardBySession[sessionId] !== now.boardBySession[sessionId]) {
+      delete next.swarm;
+      delete next.session;
+      delete next.members;
+      delete next.board;
+      delete next.messages;
+    }
+    if (before.checkpointsBySession[sessionId] !== now.checkpointsBySession[sessionId]) delete next.checkpoints;
+    if (before.leasesBySession[sessionId] !== now.leasesBySession[sessionId]) {
+      delete next.fileLeases;
+      delete next.leases;
+    }
+    now.applySessionSnapshot(sessionId, next, before.threadsBySession[sessionId] ?? []);
+    return null;
+  };
 }
 
 // ------------------------------------------------------------------ Normalizers
@@ -428,7 +469,8 @@ function normalizeThread(raw: unknown, fallbackSessionId?: string): MeshExternal
       : statusRaw === 'working'
         ? 'running'
         : 'idle';
-  const approvalRaw = asRecord(r.pendingApproval ?? r.pending_approval);
+  const approvalRaw = status === 'idle' || status === 'failed' || status === 'stopped'
+    ? null : asRecord(r.pendingApproval ?? r.pending_approval);
   const pendingApproval: MeshPendingApproval | null = approvalRaw
     ? {
         requestId: String(approvalRaw.requestId ?? approvalRaw.request_id ?? `${threadId}-req`),
@@ -659,6 +701,7 @@ export interface AgentMeshWorkbenchState {
   safetyPreferences: MeshSafetyPreferences;
   workspaceBindings: Record<string, string>;
   swarmBySession: Record<string, MeshSwarmSession>;
+  pausePendingBySession: Record<string, boolean>;
   membersBySession: Record<string, MeshSwarmMember[]>;
   boardBySession: Record<string, MeshBoardMessage[]>;
   threadsBySession: Record<string, MeshExternalThread[]>;
@@ -684,7 +727,7 @@ export interface AgentMeshWorkbenchState {
   updateSafetyPreferences: (patch: Partial<MeshSafetyPreferences>) => void;
 
   // Hydrators / Snapshot Appliers
-  applySessionSnapshot: (sessionId: string, snapshot: unknown) => void;
+  applySessionSnapshot: (sessionId: string, snapshot: unknown, previousThreads?: MeshExternalThread[]) => void;
 
   // Async Host-backed Actions (with optimistic local continuity)
   probeDetectedAgents: (forceRefresh?: boolean) => Promise<MeshAgentInfo[]>;
@@ -769,6 +812,33 @@ export interface AgentMeshWorkbenchState {
   resetStoreForTests: () => void;
 }
 
+function isActiveThread(thread: MeshExternalThread): boolean {
+  return thread.status === 'running' || thread.status === 'waiting_children' || thread.status === 'waiting_approval';
+}
+
+// A host event received while the command was in flight supersedes its receipt.
+function stoppedThread(before: AgentMeshWorkbenchState, chatSessionId: string, target: string, rosterName: string) {
+  const thread = before.threadsBySession[chatSessionId]?.find((t) => t.threadId === target);
+  const member = before.membersBySession[chatSessionId]?.find((m) => m.rosterName === rosterName);
+  return (prev: AgentMeshWorkbenchState): Partial<AgentMeshWorkbenchState> => {
+    const current = prev.threadsBySession[chatSessionId] ?? [];
+    if (current.find((t) => t.threadId === target) !== thread) return prev;
+    return {
+      threadsBySession: {
+        ...prev.threadsBySession,
+        [chatSessionId]: current.map((t) => t === thread
+          ? { ...t, status: 'stopped', pendingApproval: null, childSubagents: [], activeBgTasks: [] } : t),
+      },
+      membersBySession: {
+        ...prev.membersBySession,
+        [chatSessionId]: (prev.membersBySession[chatSessionId] ?? []).map((m) =>
+          m === member && (!m.threadId || m.threadId === target)
+            ? { ...m, status: 'stopped', activeChildCount: 0, activeBgTaskCount: 0, currentActivity: null } : m),
+      },
+    };
+  };
+}
+
 const INITIAL_WORKBENCH_STATE: MeshWorkbenchOpenState = {
   open: false,
   sessionId: null,
@@ -787,6 +857,7 @@ export const useAgentMeshWorkbenchStore = create<AgentMeshWorkbenchState>((set, 
   safetyPreferences: loadInitialSafetyPreferences(),
   workspaceBindings: {},
   swarmBySession: {},
+  pausePendingBySession: {},
   membersBySession: {},
   boardBySession: {},
   threadsBySession: {},
@@ -883,13 +954,15 @@ export const useAgentMeshWorkbenchStore = create<AgentMeshWorkbenchState>((set, 
     set({ safetyPreferences: next });
   },
 
-  applySessionSnapshot: (sessionId, rawSnapshot) => {
+  applySessionSnapshot: (sessionId, rawSnapshot, previousThreads) => {
     const snap = asRecord(rawSnapshot);
-    if (!snap || !sessionId) return;
+    if (!snap || !sessionId || (snap.chatSessionId ?? sessionId) !== sessionId) return;
     set((state) => {
       const nestedSwarm = asRecord(snap.swarm);
       const rawSwarmRecord = asRecord(nestedSwarm?.session) ?? nestedSwarm ?? (snap.session ? asRecord(snap.session) : null);
       const nextSwarm = rawSwarmRecord ? normalizeSwarmSession(rawSwarmRecord, sessionId) : undefined;
+      const skipSwarm = nextSwarm && (nextSwarm.chatSessionId !== sessionId ||
+        isObsoleteSwarm(state.swarmBySession[sessionId], nextSwarm));
       const membersSource = Array.isArray(snap.members)
         ? snap.members
         : Array.isArray(nestedSwarm?.members)
@@ -911,11 +984,14 @@ export const useAgentMeshWorkbenchStore = create<AgentMeshWorkbenchState>((set, 
             .filter((m): m is MeshBoardMessage => m !== null)
             .sort((a, b) => a.seq - b.seq)
         : undefined;
-      const nextThreads = Array.isArray(snap.threads)
+      let nextThreads = Array.isArray(snap.threads)
         ? snap.threads
             .map((t) => normalizeThread(t, sessionId))
-            .filter((t): t is MeshExternalThread => t !== null)
+            .filter((t): t is MeshExternalThread => t?.chatSessionId === sessionId)
         : undefined;
+      if (nextThreads && previousThreads) {
+        nextThreads = mergeSnapshotThreads(nextThreads, previousThreads, state.threadsBySession[sessionId] ?? []);
+      }
       const nextCheckpoints = Array.isArray(snap.checkpoints)
         ? snap.checkpoints
             .map((c) => normalizeCheckpoint(c, sessionId))
@@ -946,22 +1022,29 @@ export const useAgentMeshWorkbenchStore = create<AgentMeshWorkbenchState>((set, 
             ? String(asRecord(snap.workspaceBinding)!.rootPath)
             : undefined;
 
+      // Explicit null removes stale session data. Partial control replies omit it.
+      const cleared = <T,>(entries: Record<string, T>) => {
+        if (!(sessionId in entries)) return entries;
+        const next = { ...entries };
+        delete next[sessionId];
+        return next;
+      };
       return {
         ...(nextAgents ? { agents: nextAgents } : {}),
         ...(nextTemplates ? { customTemplates: nextTemplates } : {}),
         workspaceBindings:
           rootPath !== undefined
             ? { ...state.workspaceBindings, [sessionId]: rootPath }
-            : state.workspaceBindings,
-        swarmBySession: nextSwarm
+            : snap.workspaceBinding === null ? cleared(state.workspaceBindings) : state.workspaceBindings,
+        swarmBySession: nextSwarm && !skipSwarm
           ? { ...state.swarmBySession, [sessionId]: nextSwarm }
-          : state.swarmBySession,
-        membersBySession: nextMembers
+          : snap.swarm === null ? cleared(state.swarmBySession) : state.swarmBySession,
+        membersBySession: nextMembers && !skipSwarm
           ? { ...state.membersBySession, [sessionId]: nextMembers }
-          : state.membersBySession,
-        boardBySession: nextBoard
+          : snap.swarm === null ? cleared(state.membersBySession) : state.membersBySession,
+        boardBySession: nextBoard && !skipSwarm
           ? { ...state.boardBySession, [sessionId]: nextBoard }
-          : state.boardBySession,
+          : snap.swarm === null ? cleared(state.boardBySession) : state.boardBySession,
         threadsBySession: nextThreads
           ? { ...state.threadsBySession, [sessionId]: nextThreads }
           : state.threadsBySession,
@@ -1027,15 +1110,7 @@ export const useAgentMeshWorkbenchStore = create<AgentMeshWorkbenchState>((set, 
   },
 
   refreshSessionSnapshot: async (chatSessionId) => {
-    if (!chatSessionId || !activeHostAdapter?.getSessionSnapshot) return;
-    try {
-      const snap = await activeHostAdapter.getSessionSnapshot({ chatSessionId });
-      if (snap) {
-        get().applySessionSnapshot(chatSessionId, snap);
-      }
-    } catch {
-      // Non-fatal in disconnected / test environments.
-    }
+    if (chatSessionId) await snapshotReader?.read(chatSessionId);
   },
 
   initializeSwarm: async ({ chatSessionId, goal = '', title, initialMembers }) => {
@@ -1140,66 +1215,9 @@ export const useAgentMeshWorkbenchStore = create<AgentMeshWorkbenchState>((set, 
     }
   },
 
-  toggleSwarmPause: async (chatSessionId) => {
-    const current = get().swarmBySession[chatSessionId];
-    if (!current) return;
-    const prevSwarms = get().swarmBySession;
-    const nextAction = current.status === 'paused' ? 'resume' : 'pause';
-    const nextStatus = nextAction === 'pause' ? 'paused' : 'active';
-    set((state) => ({
-      swarmBySession: {
-        ...state.swarmBySession,
-        [chatSessionId]: {
-          ...current,
-          status: nextStatus,
-          circuitBreakerTripped: nextAction === 'resume' ? false : current.circuitBreakerTripped,
-          updatedAt: Date.now(),
-        },
-      },
-    }));
-    try {
-      const resp = await activeHostAdapter?.swarmControl?.({
-        action: nextAction,
-        chatSessionId,
-      });
-      if (resp) get().applySessionSnapshot(chatSessionId, resp);
-    } catch (err) {
-      set({ swarmBySession: prevSwarms });
-      throw err;
-    }
-  },
+  toggleSwarmPause: (chatSessionId) => changeSwarmStatus(chatSessionId),
 
-  resumeCircuitBreaker: async (chatSessionId, extraHops = 12) => {
-    const current = get().swarmBySession[chatSessionId];
-    if (!current) return;
-    const prevSwarms = get().swarmBySession;
-    const nextMax = Math.max(current.maxAutonomousHops, current.autonomousHops + extraHops);
-    set((state) => ({
-      swarmBySession: {
-        ...state.swarmBySession,
-        [chatSessionId]: {
-          ...current,
-          status: 'active',
-          autonomousHops: 0,
-          maxAutonomousHops: nextMax,
-          circuitBreakerTripped: false,
-          circuitBreakerReason: null,
-          updatedAt: Date.now(),
-        },
-      },
-    }));
-    try {
-      const resp = await activeHostAdapter?.swarmControl?.({
-        action: 'reset_circuit_breaker',
-        chatSessionId,
-        maxAutonomousHops: nextMax,
-      });
-      if (resp) get().applySessionSnapshot(chatSessionId, resp);
-    } catch (err) {
-      set({ swarmBySession: prevSwarms });
-      throw err;
-    }
-  },
+  resumeCircuitBreaker: (chatSessionId, extraHops = 12) => changeSwarmStatus(chatSessionId, extraHops),
 
   addSwarmMember: async ({ chatSessionId, agentId, rosterName, roleTitle, ownedGlobs = [] }) => {
     const cleanRoster = (rosterName?.trim() || agentId).replace(/^@/, '');
@@ -1340,74 +1358,43 @@ export const useAgentMeshWorkbenchStore = create<AgentMeshWorkbenchState>((set, 
   interruptMember: async ({ chatSessionId, rosterName, threadId, reason = 'user_interrupt' }) => {
     const cleanRoster = rosterName.replace(/^@/, '');
     const state = get();
-    const prevMembers = state.membersBySession;
-    const prevThreads = state.threadsBySession;
-    const resolvedThread = (state.threadsBySession[chatSessionId] ?? []).find(
-      (t) => (threadId && t.threadId === threadId) || t.rosterName === cleanRoster || t.agentId === cleanRoster,
-    );
-    set((prev) => ({
-      membersBySession: {
-        ...prev.membersBySession,
-        [chatSessionId]: (prev.membersBySession[chatSessionId] ?? []).map((m) =>
-          m.rosterName === cleanRoster
-            ? { ...m, status: 'stopped', activeChildCount: 0, activeBgTaskCount: 0, currentActivity: null }
-            : m,
-        ),
-      },
-      threadsBySession: {
-        ...prev.threadsBySession,
-        [chatSessionId]: (prev.threadsBySession[chatSessionId] ?? []).map((t) =>
-          t.threadId === resolvedThread?.threadId || t.rosterName === cleanRoster
-            ? { ...t, status: 'stopped', childSubagents: [], activeBgTasks: [] }
-            : t,
-        ),
-      },
-    }));
-    if (resolvedThread?.threadId) {
-      try {
-        await activeHostAdapter?.interruptTurn?.({
-          chatSessionId,
-          threadId: resolvedThread.threadId,
-          reason,
-        });
-      } catch (err) {
-        set({ membersBySession: prevMembers, threadsBySession: prevThreads });
-        throw err;
-      }
-    }
+    const member = state.membersBySession[chatSessionId]?.find((m) => m.rosterName === cleanRoster);
+    const id = threadId ?? member?.threadId;
+    const threads = state.threadsBySession[chatSessionId] ?? [];
+    const thread = id ? threads.find((t) => t.threadId === id)
+      : threads.findLast((t) => t.rosterName === cleanRoster || t.agentId === cleanRoster);
+    const target = id ?? thread?.threadId;
+    const adapter = activeHostAdapter;
+    if (!target || !adapter?.interruptTurn) throw new Error('Task is unavailable');
+    const receipt = await adapter.interruptTurn({ chatSessionId, threadId: target, reason });
+    if (!interruptDelivered(receipt, target)) throw new Error('Task stop was not acknowledged');
+    if (adapter !== activeHostAdapter) return;
+    set(stoppedThread(state, chatSessionId, target, cleanRoster));
   },
 
   toggleHumanTakeover: async ({ chatSessionId, rosterName, threadId, humanControlled }) => {
     const cleanRoster = rosterName.replace(/^@/, '');
-    const prevMembers = get().membersBySession;
-    const prevThreads = get().threadsBySession;
+    const member = get().membersBySession[chatSessionId]?.find((m) => m.rosterName === cleanRoster);
+    const target = threadId ?? member?.threadId ?? undefined;
+    const thread = get().threadsBySession[chatSessionId]?.find((t) => t.threadId === target);
+    const adapter = activeHostAdapter;
+    if (!adapter?.setHumanControlled) throw new Error('Task controller unavailable');
+    const input = { chatSessionId, rosterName: cleanRoster, threadId: target, humanControlled };
+    const receipt = await adapter.setHumanControlled(input);
+    if (adapter !== activeHostAdapter) return;
+    if (!takeoverDelivered(receipt, input)) throw new Error('Task control was not acknowledged');
     set((prev) => ({
       membersBySession: {
         ...prev.membersBySession,
         [chatSessionId]: (prev.membersBySession[chatSessionId] ?? []).map((m) =>
-          m.rosterName === cleanRoster ? { ...m, humanControlled } : m,
-        ),
+          m === member && (!m.threadId || m.threadId === target) ? { ...m, humanControlled } : m),
       },
       threadsBySession: {
         ...prev.threadsBySession,
         [chatSessionId]: (prev.threadsBySession[chatSessionId] ?? []).map((t) =>
-          (threadId && t.threadId === threadId) || t.rosterName === cleanRoster
-            ? { ...t, humanControlled }
-            : t,
-        ),
+          t === thread ? { ...t, humanControlled } : t),
       },
     }));
-    try {
-      await activeHostAdapter?.setHumanControlled?.({
-        chatSessionId,
-        rosterName: cleanRoster,
-        threadId: threadId ?? undefined,
-        humanControlled,
-      });
-    } catch (err) {
-      set({ membersBySession: prevMembers, threadsBySession: prevThreads });
-      throw err;
-    }
   },
 
   handoffMemberToCli: async ({ chatSessionId, fromRosterName, targetAgentId, summary, nextTask }) => {
@@ -1578,61 +1565,39 @@ export const useAgentMeshWorkbenchStore = create<AgentMeshWorkbenchState>((set, 
 
   emergencyStopAllExternal: async (reason = 'user_emergency_stop') => {
     const state = get();
-    const activeThreads: MeshExternalThread[] = [];
-    for (const list of Object.values(state.threadsBySession)) {
-      for (const t of list) {
-        if (t.status === 'running' || t.status === 'waiting_children' || t.status === 'waiting_approval') {
-          activeThreads.push(t);
+    const adapter = activeHostAdapter;
+    const active = Object.values(state.threadsBySession).flat().filter(isActiveThread);
+    const swarms = Object.values(state.swarmBySession).filter((swarm) =>
+      swarm.status === 'active' ||
+      (swarm.status === 'paused' && active.some((t) => t.chatSessionId === swarm.chatSessionId)));
+    const independent = active.filter((t) => !swarms.some((s) => s.chatSessionId === t.chatSessionId));
+    const results = await Promise.allSettled([
+      ...swarms.map(async ({ chatSessionId }) => {
+        if (!adapter?.swarmControl) throw new Error('Swarm controller unavailable');
+        const apply = prepareWorkbenchSnapshot(chatSessionId);
+        // The host interrupts active threads as part of this one session-wide operation.
+        const receipt = asRecord(await adapter.swarmControl({ action: 'emergency_stop_all', chatSessionId }));
+        const session = asRecord(receipt?.session);
+        if (!receipt || session?.chatSessionId !== chatSessionId || session.status !== 'paused') {
+          throw new Error('Swarm stop was not acknowledged');
         }
-      }
-    }
-
-    // Optimistically mark all active external threads & active swarms stopped/paused
-    set((prev) => {
-      const nextThreads: Record<string, MeshExternalThread[]> = {};
-      for (const [sid, list] of Object.entries(prev.threadsBySession)) {
-        nextThreads[sid] = list.map((t) =>
-          t.status === 'running' || t.status === 'waiting_children' || t.status === 'waiting_approval'
-            ? { ...t, status: 'stopped', childSubagents: [], activeBgTasks: [], pendingApproval: null }
-            : t,
-        );
-      }
-      const nextMembers: Record<string, MeshSwarmMember[]> = {};
-      for (const [sid, list] of Object.entries(prev.membersBySession)) {
-        nextMembers[sid] = list.map((m) =>
-          m.status === 'working' || m.status === 'waiting_children' || m.status === 'waiting_approval'
-            ? { ...m, status: 'stopped', activeChildCount: 0, activeBgTaskCount: 0, currentActivity: null }
-            : m,
-        );
-      }
-      const nextSwarms: Record<string, MeshSwarmSession> = {};
-      for (const [sid, sw] of Object.entries(prev.swarmBySession)) {
-        nextSwarms[sid] = sw.status === 'active' ? { ...sw, status: 'paused', updatedAt: Date.now() } : sw;
-      }
-      return {
-        threadsBySession: nextThreads,
-        membersBySession: nextMembers,
-        swarmBySession: nextSwarms,
-      };
-    });
-
-    await Promise.allSettled([
-      ...activeThreads.map((t) =>
-        activeHostAdapter?.interruptTurn?.({
-          chatSessionId: t.chatSessionId,
-          threadId: t.threadId,
-          reason,
-        }),
-      ),
-      ...Object.keys(state.swarmBySession).map((chatSessionId) =>
-        activeHostAdapter?.swarmControl?.({
-          action: 'emergency_stop_all',
-          chatSessionId,
-        }),
-      ),
+        if (adapter !== activeHostAdapter) return;
+        apply(receipt);
+        for (const t of active) {
+          if (t.chatSessionId !== chatSessionId) continue;
+          if (interruptDelivered(receipt, t.threadId)) {
+            set(stoppedThread(state, chatSessionId, t.threadId, t.rosterName ?? t.agentId));
+          } else if (get().threadsBySession[chatSessionId]?.includes(t)) {
+            throw new Error('Task stop was not acknowledged');
+          }
+        }
+      }),
+      ...independent.map((t) => state.interruptMember({
+        chatSessionId: t.chatSessionId, threadId: t.threadId, rosterName: t.rosterName ?? t.agentId, reason,
+      })),
     ]);
-
-    return activeThreads.length;
+    if (results.some((result) => result.status === 'rejected')) throw new Error('External stop incomplete');
+    return active.length;
   },
 
   saveCustomTemplate: async (template) => {
@@ -1756,6 +1721,7 @@ export const useAgentMeshWorkbenchStore = create<AgentMeshWorkbenchState>((set, 
       safetyPreferences: loadInitialSafetyPreferences(),
       workspaceBindings: {},
       swarmBySession: {},
+      pausePendingBySession: {},
       membersBySession: {},
       boardBySession: {},
       threadsBySession: {},
@@ -1774,8 +1740,14 @@ export function pushMeshWorkbenchEvent(rawEvent: unknown): void {
   const evt = asRecord(rawEvent);
   if (!evt) return;
   const kind = String(evt.type ?? evt.kind ?? evt.event ?? '');
+  const nestedThread = asRecord(evt.thread);
+  const explicitSession = evt.chatSessionId ?? evt.chat_session_id ?? evt.sessionId
+    ?? nestedThread?.chatSessionId ?? nestedThread?.chat_session_id;
+  const fallback = kind === 'session_snapshot'
+    ? asRecord(evt.snapshot)?.chatSessionId
+    : useAgentMeshWorkbenchStore.getState().activeSessionId;
   const sessionId = String(
-    evt.chatSessionId ?? evt.chat_session_id ?? evt.sessionId ?? useAgentMeshWorkbenchStore.getState().activeSessionId ?? '',
+    explicitSession ?? fallback ?? '',
   ).trim();
 
   if (kind === 'agents_probed' && Array.isArray(evt.agents)) {
@@ -1803,7 +1775,7 @@ export function pushMeshWorkbenchEvent(rawEvent: unknown): void {
     const rootPath = typeof evt.rootPath === 'string' ? evt.rootPath : '';
     useAgentMeshWorkbenchStore.setState((state) => {
       const targetSessions = new Set<string>();
-      if (sessionId) targetSessions.add(sessionId);
+      if (sessionId && (explicitSession || !rootPath)) targetSessions.add(sessionId);
       if (rootPath) {
         for (const [sid, boundRoot] of Object.entries(state.workspaceBindings)) {
           if (boundRoot === rootPath) targetSessions.add(sid);
@@ -1870,37 +1842,10 @@ export function pushMeshWorkbenchEvent(rawEvent: unknown): void {
   }
 
   if (kind === 'swarm_updated' || evt.swarm) {
-    const swarmObj = asRecord(evt.swarm);
-    const rawSession = asRecord(swarmObj?.session) ?? swarmObj ?? evt;
-    const sw = normalizeSwarmSession(rawSession, sessionId);
-    if (sw) {
-      useAgentMeshWorkbenchStore.setState((state) => ({
-        swarmBySession: { ...state.swarmBySession, [sessionId]: sw },
-      }));
-    }
-    const membersSource = Array.isArray(evt.members)
-      ? evt.members
-      : Array.isArray(swarmObj?.members)
-        ? swarmObj.members
-        : null;
-    if (membersSource) {
-      const members = membersSource
-        .map((m) => normalizeSwarmMember(m, sessionId))
-        .filter((m): m is MeshSwarmMember => m !== null);
-      useAgentMeshWorkbenchStore.setState((state) => ({
-        membersBySession: { ...state.membersBySession, [sessionId]: members },
-      }));
-    }
-    const boardSource = Array.isArray(swarmObj?.board) ? swarmObj.board : null;
-    if (boardSource) {
-      const board = boardSource
-        .map((b) => normalizeBoardMessage(b, sessionId))
-        .filter((b): b is MeshBoardMessage => b !== null)
-        .sort((a, b) => a.seq - b.seq);
-      useAgentMeshWorkbenchStore.setState((state) => ({
-        boardBySession: { ...state.boardBySession, [sessionId]: board },
-      }));
-    }
+    useAgentMeshWorkbenchStore.getState().applySessionSnapshot(sessionId, {
+      swarm: evt.swarm === undefined ? evt : evt.swarm,
+      members: evt.members,
+    });
     return;
   }
 
@@ -1966,16 +1911,30 @@ export function pushMeshWorkbenchEvent(rawEvent: unknown): void {
 
   if (kind === 'thread_updated' || kind === 'thread_upserted' || kind === 'turn_started' || evt.thread) {
     const thread = normalizeThread(evt.thread ?? evt, sessionId);
-    if (thread) {
-      useAgentMeshWorkbenchStore.setState((state) => {
-        const list = state.threadsBySession[sessionId] ?? [];
-        const idx = list.findIndex((t) => t.threadId === thread.threadId);
-        const next = idx >= 0 ? list.map((t, i) => (i === idx ? thread : t)) : [...list, thread];
-        return {
-          threadsBySession: { ...state.threadsBySession, [sessionId]: next },
-        };
-      });
-    }
+    if (!thread || thread.chatSessionId !== sessionId) return;
+    useAgentMeshWorkbenchStore.setState((state) => {
+      const list = state.threadsBySession[sessionId] ?? [];
+      const idx = list.findIndex((t) => t.threadId === thread.threadId);
+      const next = idx >= 0 ? list.map((t, i) => (i === idx ? thread : t)) : [...list, thread];
+      const members = state.membersBySession[sessionId];
+      return {
+        threadsBySession: { ...state.threadsBySession, [sessionId]: next },
+        ...(members && { membersBySession: {
+          ...state.membersBySession,
+          [sessionId]: members.map((member) => {
+            if (member.threadId !== thread.threadId) return member;
+            return {
+              ...member,
+              status: thread.status === 'running' ? 'working' : thread.status === 'idle' ? 'parked' : thread.status,
+              humanControlled: thread.humanControlled,
+              activeChildCount: thread.childSubagents.filter((child) => child.status === 'running').length,
+              activeBgTaskCount: thread.activeBgTasks.length,
+              currentActivity: thread.status === 'stopped' ? null : member.currentActivity,
+            };
+          }),
+        } }),
+      };
+    });
     return;
   }
 
@@ -1997,13 +1956,52 @@ export function pushMeshWorkbenchEvent(rawEvent: unknown): void {
   }
 }
 
+async function changeSwarmStatus(chatSessionId: string, extraHops?: number): Promise<void> {
+  const { getState: get, setState: set } = useAgentMeshWorkbenchStore;
+  const current = get().swarmBySession[chatSessionId];
+  if (!current || current.status === 'completed' || get().pausePendingBySession[chatSessionId]) return;
+  const adapter = activeHostAdapter;
+  if (!adapter?.swarmControl) throw new Error('Swarm controller unavailable');
+  const action = extraHops !== undefined ? 'reset_circuit_breaker' : current.status === 'paused' ? 'resume' : 'pause';
+  const maxAutonomousHops = Math.max(current.maxAutonomousHops, current.autonomousHops + (extraHops ?? 0));
+  const apply = prepareWorkbenchSnapshot(chatSessionId);
+  set((state) => ({ pausePendingBySession: { ...state.pausePendingBySession, [chatSessionId]: true } }));
+  try {
+    const response = asRecord(await adapter.swarmControl({
+      action, chatSessionId, ...(extraHops !== undefined ? { maxAutonomousHops } : {}),
+    }));
+    if (activeHostAdapter !== adapter || get().swarmBySession[chatSessionId] !== current) return;
+    if (response?.session || response?.swarm) {
+      apply(response);
+    } else if (response?.ok === true) {
+      // Older adapters acknowledge without returning an updated snapshot.
+      set((state) => ({
+        swarmBySession: {
+          ...state.swarmBySession,
+          [chatSessionId]: {
+            ...current, status: action === 'pause' ? 'paused' : 'active',
+            circuitBreakerTripped: action === 'pause' && current.circuitBreakerTripped,
+            ...(extraHops !== undefined ? { maxAutonomousHops, autonomousHops: 0, circuitBreakerReason: null } : {}),
+          },
+        },
+      }));
+    } else throw new Error('Swarm control was not acknowledged');
+  } finally {
+    set((state) => {
+      const pending = { ...state.pausePendingBySession };
+      delete pending[chatSessionId];
+      return { pausePendingBySession: pending };
+    });
+  }
+}
+
 // ------------------------------------------------------------------ Selectors
 
 export function selectActiveExternalThreadCount(state: AgentMeshWorkbenchState): number {
   let count = 0;
   for (const list of Object.values(state.threadsBySession)) {
     for (const t of list) {
-      if (t.status === 'running' || t.status === 'waiting_children' || t.status === 'waiting_approval') {
+      if (isActiveThread(t)) {
         count += 1;
       }
     }

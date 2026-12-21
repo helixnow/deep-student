@@ -40,3 +40,51 @@ describe('relation picker uses actual resource identities', () => {
     expect(choose).toHaveBeenCalledWith('res_exam', 'q_a', '1 积分题');
   });
 });
+
+it('detaches a previous selection when changing search and keeps Escape inside the picker', async () => {
+  const { NoteLearningRelations } = await import('../NoteLearningRelations');
+  const service = { list: vi.fn().mockResolvedValue([]), put: vi.fn(), delete: vi.fn(), referenceStatus: vi.fn() };
+  list.mockResolvedValue({ ok: true, value: [{ id: 'file_pdf', resourceId: 'res_pdf', name: '教材.pdf' }] });
+  const parent = vi.fn();
+  render(<div onKeyDown={parent}><NoteLearningRelations noteId="note_a" service={service} /></div>);
+  await waitFor(() => expect(screen.getByRole('button', { name: '添加关联' })).toBeEnabled());
+  fireEvent.click(screen.getByRole('button', { name: '添加关联' }));
+  const toggle = screen.getByRole('button', { name: '从资源库选择' });
+  fireEvent.click(toggle);
+  fireEvent.click(await screen.findByRole('button', { name: '教材.pdf' }));
+  const save = screen.getByRole('button', { name: '保存关系' });
+  expect(save).toBeEnabled();
+  fireEvent.click(toggle);
+  expect(save).toBeDisabled();
+  list.mockResolvedValue({ ok: true, value: [] });
+  const search = screen.getByLabelText('查找关联资源');
+  fireEvent.change(search, { target: { value: '没有结果' } });
+  expect(save).toBeDisabled();
+  await screen.findByText('没有匹配的资源');
+  expect(screen.getByLabelText('资源 ID（卡片填文档 ID）')).toHaveValue('');
+  fireEvent.keyDown(search, { key: 'Escape', isComposing: true });
+  expect(search).toBeInTheDocument();
+  parent.mockClear();
+  fireEvent.keyDown(search, { key: 'Escape' });
+  expect(parent).not.toHaveBeenCalled();
+  expect(toggle).toHaveFocus();
+  expect(search).not.toBeInTheDocument();
+  expect(service.put).not.toHaveBeenCalled();
+});
+
+it('retries the same resource query in place after an error', async () => {
+  invoke.mockResolvedValue({ items: [], total: 0 });
+  const choose = vi.fn();
+  render(<NoteRelationTargetPicker type="card" onChoose={choose} />);
+  fireEvent.click(screen.getByRole('button', { name: '从资源库选择' }));
+  await screen.findByText('没有匹配的资源');
+  invoke.mockRejectedValueOnce(new Error('offline'));
+  const input = screen.getByLabelText('查找关联资源');
+  fireEvent.change(input, { target: { value: 'Algebra' } });
+  expect(await screen.findByRole('alert')).toHaveTextContent('offline');
+  invoke.mockResolvedValueOnce({ items: [{ id: 'c1', documentId: 'd1', front: 'Algebra I' }], total: 1 });
+  fireEvent.click(screen.getByRole('button', { name: '重试' }));
+  expect(input).toHaveValue('Algebra');
+  fireEvent.click(await screen.findByRole('button', { name: 'Algebra I' }));
+  expect(choose).toHaveBeenCalledWith('d1', 'c1', 'Algebra I');
+});

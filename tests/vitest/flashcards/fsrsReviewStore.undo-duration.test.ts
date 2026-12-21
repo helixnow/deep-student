@@ -79,6 +79,86 @@ describe('fsrsReviewStore answer duration + multi-level undo', () => {
     vi.restoreAllMocks();
   });
 
+  it('allows a different grade after undoing the receipt recovered from a lost reply', async () => {
+    const get = useFsrsReviewStore.getState;
+    const operations: string[] = [];
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'fsrs_rate') {
+        const { clientOpId } = args as { clientOpId: string };
+        operations.push(clientOpId);
+        if (operations.length === 1) throw new Error('Reply lost after commit');
+        return farFutureRate(clientOpId);
+      }
+      if (cmd === 'fsrs_get_last_undoable_review') return {
+        reviewLogId: operations[0], cardStateId: 'state-1', ankiCardId: 'anki-1', rating: 4, reviewedAtMs: T0,
+      };
+      if (cmd === 'fsrs_undo_last_review') return {
+        changed: true, undoneLogId: operations[0], state: { id: 'state-1', lastReviewMs: null },
+      };
+      return null;
+    });
+    get().flip();
+    await get().rate(4);
+    expect(get().queue[0].unconfirmedRating?.opId).toBe(operations[0]);
+    await get().hydrateLastUndoableReview();
+    expect(await get().undoLastReview()).toBe(true);
+    get().flip();
+    await get().rate(2);
+    expect(operations).toHaveLength(2);
+    expect(operations[1]).not.toBe(operations[0]);
+    expect(get().lastReview?.rating).toBe(2);
+    expect(get().queue[0].unconfirmedRating).toBeUndefined();
+  });
+
+  it('undoes a restored rating from the queue tail without skipping the active question', async () => {
+    const get = useFsrsReviewStore.getState;
+    const cards = get().queue.map((card, index) => ({ ...card, lastReviewMs: index === 1 ? T0 : null }));
+    useFsrsReviewStore.setState({ queue: cards, sessionMode: 'batch' });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'fsrs_get_last_undoable_review') return {
+        reviewLogId: 'persisted', cardStateId: 'state-2', ankiCardId: 'anki-2', reviewedAtMs: T0, rating: 3,
+      };
+      if (command === 'fsrs_undo_last_review') return {
+        changed: true, undoneLogId: 'persisted', state: { id: 'state-2', lastReviewMs: null },
+      };
+      if (command === 'fsrs_rate') return farFutureRate('new-rating');
+      return null;
+    });
+    await get().hydrateLastUndoableReview();
+    expect(await get().undoLastReview()).toBe(true);
+    expect(get().queue.slice(get().queueIndex).map(card => card.id)).toEqual(['state-2', 'state-1']);
+    get().flip();
+    await get().rate(4);
+    expect(invokeMock).toHaveBeenCalledWith('fsrs_rate', expect.objectContaining({
+      cardStateId: 'state-2', enforceExpectedLastReview: true, expectedLastReviewMs: null,
+    }));
+    expect(get().queue[get().queueIndex].id).toBe('state-1');
+    expect(get().sessionRatedCount).toBe(1);
+  });
+
+  it('discards delayed previews after the same learning card is graded and revealed again', async () => {
+    const get = useFsrsReviewStore.getState;
+    useFsrsReviewStore.setState({ queue: [get().queue[0]], sessionMode: 'batch' });
+    let resolveOld!: (data: unknown) => void;
+    const pending = new Promise(resolve => { resolveOld = resolve; });
+    const preview = (intervalMs: number) => ({ 3: { intervalMs, dueMs: T0 + intervalMs, scheduledDays: 0 } });
+    let requests = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'fsrs_preview_intervals') return ++requests === 1 ? pending : preview(600_000);
+      if (cmd === 'fsrs_rate') return {
+        logId: 'learning', dueMs: T0 + 60_000, scheduledDays: 0, cardState: { state: 1, lastReviewMs: T0 },
+      };
+      return null;
+    });
+    get().flip();
+    await get().rate(1);
+    get().flip();
+    await vi.waitFor(() => expect(get().ratingPreviews?.[3]?.intervalMs).toBe(600_000));
+    resolveOld(preview(60_000));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(get().ratingPreviews?.[3]?.intervalMs).toBe(600_000);
+  });
+
   it('reports presentation duration including time before the flip', async () => {
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'fsrs_preview_intervals') return {};

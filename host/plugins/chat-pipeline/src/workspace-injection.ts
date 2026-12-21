@@ -2,25 +2,26 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { WorkspaceInjector } from '../../agent-workspace/portable.ts';
 import type { WorkspaceCoordinator, WorkspaceMessage } from '../../agent-workspace/api.ts';
-import type { ChatV2Emitter, ChatSessionService } from '../../chat/api.ts';
-import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { streamingRetry, type ChatV2Emitter, type ChatSessionService } from '../../chat/api.ts';
+import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import type { PersistenceBlock } from './persistence-port.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import { ChatV2StreamingAdapter } from './llm-adapter.ts';
+import { checkRetryToolTarget } from './incremental-persistence.ts';
 
 type Log = Pick<Context['logger'], 'info' | 'warn' | 'debug'>;
 type Store = Pick<ChatSessionService, 'createBlockWithConn' | 'getMessageWithConn'
-  | 'createMessageWithConn' | 'appendBlockIdToMessageWithConn'>;
+  | 'createMessageWithConn' | 'appendBlockIdToMessageWithConn' | 'listBlockPositionsWithConn'>;
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 export class WorkspaceInjectionRuntime {
   readonly injector: WorkspaceInjector;
-  private readonly connection: () => SqlExecutor;
+  private readonly connection: () => DatabaseHandle;
   private readonly store: Store;
   private readonly log: Log;
 
-  constructor(coordinator: WorkspaceCoordinator, connection: () => SqlExecutor, store: Store, log: Log) {
+  constructor(coordinator: WorkspaceCoordinator, connection: () => DatabaseHandle, store: Store, log: Log) {
     this.injector = new WorkspaceInjector(coordinator);
     this.connection = connection;
     this.store = store;
@@ -45,28 +46,25 @@ export class WorkspaceInjectionRuntime {
       status: 'success', content: formatted, toolOutput: meta, startedAt: now, endedAt: now,
       firstChunkAt: now, blockIndex: 0 };
     block.blockIndex = ctx.addInterleavedBlock(block);
-    let conn: SqlExecutor | null = null;
-    try { conn = this.connection(); }
-    catch (error) {
-      this.log.warn(`[ChatV2::pipeline] No DB connection for workspace_injection persistence (injection continues): ${messageOf(error)}`);
-    }
-    if (conn !== null) {
-      try { this.store.createBlockWithConn(conn, block); }
-      catch (error) {
-        this.log.warn(`[ChatV2::pipeline] Failed to persist workspace_injection block: id=${blockId}, err=${messageOf(error)}`);
-      }
-      try {
-        // L04 owns the tables. Keep the synchronous read/append-or-create on the same connection.
-        const message = this.store.getMessageWithConn(conn, ctx.assistantMessageId);
+    try {
+      this.connection().transaction(tx => {
+        // A partial pre-save looks like a conflicting edit at final save.
+        // Roll back both writes and let the interleaved buffer recover it.
+        checkRetryToolTarget(tx, ctx, this.store);
+        const message = this.store.getMessageWithConn(tx, ctx.assistantMessageId);
         if (message === null) {
-          this.store.createMessageWithConn(conn, { id: ctx.assistantMessageId, sessionId: ctx.sessionId,
+          // An idle injection can precede the first assistant checkpoint.
+          // Preserve its placeholder contract until final save supplies the block.
+          this.store.createMessageWithConn(tx, { id: ctx.assistantMessageId, sessionId: ctx.sessionId,
             role: 'assistant', blockIds: [blockId], timestamp: Date.now() });
         } else {
-          this.store.appendBlockIdToMessageWithConn(conn, ctx.assistantMessageId, blockId);
+          this.store.createBlockWithConn(tx, block);
+          this.store.appendBlockIdToMessageWithConn(tx, ctx.assistantMessageId, blockId);
+          streamingRetry.checkWorkspaceInjection(tx, ctx.sessionId, ctx.assistantMessageId, blockId);
         }
-      } catch (error) {
-        this.log.warn(`[ChatV2::pipeline] Failed to append workspace_injection block to message: msg=${ctx.assistantMessageId}, block=${blockId}, err=${messageOf(error)}`);
-      }
+      }, { behavior: 'immediate' });
+    } catch (error) {
+      this.log.warn(`[ChatV2::pipeline] Workspace injection pre-save failed: msg=${ctx.assistantMessageId}, block=${blockId}, err=${messageOf(error)}`);
     }
     emitter.emitStartWithMeta('workspace_injection', ctx.assistantMessageId, blockId,
       { workspaceId, messageCount: messages.length }, null, ctx.options.skillStateVersion, roundId);

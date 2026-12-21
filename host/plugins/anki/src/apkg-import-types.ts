@@ -43,6 +43,9 @@ export const UNTRUSTED_IMPORT_PROTOCOL_FIELDS = [
   '_anki_guid',
   '_anki_fields',
   '_anki_reversed',
+  '_occlusion',
+  '_occlusion_target',
+  '_occlusion_mode',
 ] as const;
 
 export const MEDIA_SKIP_REASON_IMPORT_DISABLED = 'media_import_disabled';
@@ -182,7 +185,7 @@ export function eqIgnoreAsciiCase(left: string, right: string): boolean {
 
 /** `char::is_control`（Unicode Cc）。 */
 export function hasControlChar(value: string): boolean {
-  return /[\u0000-\u001f\u007f-\u009f]/.test(value);
+  return /\p{Cc}/u.test(value);
 }
 
 /** Rust `Path::file_name()` 的最后一段（Unix 语义：`\` 不是分隔符）。 */
@@ -251,6 +254,8 @@ export interface ApkgImportRuntime extends ApkgCollectionRuntime {
   logger: AnkiLogger;
   /** 媒体落盘目录（None = 保持旧行为：不导入媒体，仅统计 skipped）。 */
   mediaDir?: string | null;
+  /** 卡片库合并导入时保留目录中同名异内容的两份媒体。 */
+  renameConflictingMedia?: boolean;
   now?: () => number;
 }
 
@@ -303,6 +308,8 @@ export interface ParsedCard {
 }
 
 export interface ParsedPackage {
+  /** 仅本次排他新建的文件。入库事务中止时不可移除复用的媒体。 */
+  createdMediaPaths?: ReadonlySet<string>;
   cards: ParsedCard[];
   deckNames: string[];
   mediaSkipped: number;

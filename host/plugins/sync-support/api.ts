@@ -197,6 +197,8 @@ export interface SyncStateStore {
   publishedMaxSeq(instanceId: string, deviceId: string): bigint;
   getCursor(instanceId: string, uploaderDeviceId: string): bigint;
   setCursor(instanceId: string, uploaderDeviceId: string, lastSeq: bigint): void;
+  /** Commit every device alias and legacy receipt from a single applied download together. */
+  commitDownloadBatch?(instanceId: string, cursors: ReadonlyMap<string, bigint>, legacyKeys: readonly string[]): void;
   cursors(instanceId: string): Map<string, bigint>;
   isLegacyProcessed(instanceId: string, objectKey: string): boolean;
   markLegacyProcessed(instanceId: string, objectKey: string): void;

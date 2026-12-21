@@ -4,7 +4,7 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { WebSocketClientTransport } from '@modelcontextprotocol/sdk/client/websocket.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { v4 as uuidv4 } from 'uuid';
-import { createPerRequestAbortFetch, formatMcpConnectionError } from './mcpConnectionUtils';
+import { createMcpHttpFetch, formatMcpConnectionError } from './mcpConnectionUtils';
 
 type FrontendTestResult = { success: boolean; tools_count?: number; tools?: Array<{ name: string; description?: string }>; error?: string; trace_id?: string };
 
@@ -16,12 +16,6 @@ function isTauriEnv(): boolean {
   }
 }
 
-function isStreamChannelCompatError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  const lowered = message.toLowerCase();
-  return lowered.includes('fetch_read_body') && lowered.includes('streamchannel');
-}
-
 let _tauriFetchPromise: Promise<typeof fetch | undefined> | null = null;
 async function getTauriFetch(): Promise<typeof fetch | undefined> {
   if (!isTauriEnv()) return undefined;
@@ -29,18 +23,7 @@ async function getTauriFetch(): Promise<typeof fetch | undefined> {
   _tauriFetchPromise = (async () => {
     try {
       const mod = await import('@tauri-apps/plugin-http');
-      const scopedTauriFetch = createPerRequestAbortFetch((mod as any).fetch as typeof fetch);
-      const fallbackFetch = fetch;
-      return (async (input: RequestInfo | URL, init?: RequestInit) => {
-        try {
-          return await scopedTauriFetch(input, init);
-        } catch (error: unknown) {
-          if (isStreamChannelCompatError(error)) {
-            return await fallbackFetch(input, init);
-          }
-          throw error;
-        }
-      }) as typeof fetch;
+      return createMcpHttpFetch(mod.fetch as typeof fetch);
     } catch {
       return undefined;
     }

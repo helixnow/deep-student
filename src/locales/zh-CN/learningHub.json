@@ -390,6 +390,8 @@
     "captureTainted": "当前视频源不允许读取画面",
     "frameTitle": "{{name}} · {{time}}",
     "resumed": "已从 {{time}} 继续播放",
+    "progressReadFailed": "上次播放位置读取失败，可手动定位（{{name}}）",
+    "progressWriteFailed": "无法确认 {{time}} 的播放进度是否已保存（{{name}}）",
     "selectMode": "选择字幕段",
     "selectDone": "退出选择",
     "selectSegment": "选择 {{time}}",
@@ -792,6 +794,7 @@
     "childCount_one": "{{count}} 项",
     "matchFromIndex": "[索引]",
     "memoryMeta": {
+      "source": "记忆库",
       "type": {
         "fact": "事实",
         "study": "学习",
@@ -812,6 +815,7 @@
       "newNote": "新建笔记",
       "importMarkdown": "导入 Markdown",
       "newExam": "新建题目集",
+      "importIndependent": "导入独立文件副本…",
       "newTextbook": "导入资料…",
       "newTranslation": "新建翻译",
       "newEssay": "新建作文",
@@ -878,6 +882,7 @@
       "noResults": "没有找到匹配的资源"
     },
     "loading": {
+      "search": "正在搜索…",
       "resources": "加载资源中..."
     },
     "empty": {
@@ -927,6 +932,7 @@
       "pdfFirstPage": "第 1 页预览"
     },
     "error": {
+      "search": "搜索失败",
       "title": "加载失败",
       "retry": "重新加载",
       "backToHome": "返回资源库首页"
@@ -940,6 +946,11 @@
       "overlayText": "拖放文件到此处导入",
       "overlayTextInFolder": "松开以导入至「{{folder}}」",
       "barHint": "拖放至",
+      "sharedImport": "已关联 {{count}} 个相同文件（含 {{name}}），以后会跟随原件更新。需要单独编辑时，请选择“导入独立文件副本”。",
+      "independentImport": "已导入 {{count}} 个独立副本，修改不会影响原件。",
+      "sharedUpdateTitle": "更新共享文件？",
+      "sharedUpdate": "此文件在多个位置使用。保存后，所有关联位置都会看到新版。若要单独编辑，请取消并在目标文件夹中选择“导入独立文件副本”。",
+      "cancelledUpdate": "已取消更新共享文件",
       "importSuccess": "已导入 {{count}} 个文件",
       "importSuccess_one": "已导入 {{count}} 个文件",
       "importSuccess_other": "已导入 {{count}} 个文件",
@@ -1027,6 +1038,7 @@
       "emptyConfirm": "确定要永久删除回收站中的所有项目吗？此操作不可撤销。",
       "emptySuccess": "已清空回收站",
       "restoreSuccess": "已恢复",
+      "restorePartial": "已恢复 {{count}} 项，剩余项目可重试。",
       "restoreSuccessWithReindex": "已恢复；内容搜索可能稍晚生效（已排队重新索引）",
       "deleteSuccess": "已永久删除",
       "confirmPermanentDelete": "确定要永久删除此项目吗？此操作不可撤销。",
@@ -1312,6 +1324,33 @@
     "batch_move_label": "批量移动到分组",
     "batch_move_placeholder": "移动到分组…",
     "change_root_with_current": "更改存储目录（当前：{{folder}}）",
+    "study": {
+      "title": "当前对话所在空间的学习记录",
+      "scope": "按当前对话的权限查看",
+      "refresh": "重新核对",
+      "error": "记录或权限已变化，请重新核对。",
+      "busy": "正在核对来源…",
+      "empty": "这里还没有学习记录。",
+      "plan": "学习计划",
+      "goal": "目标",
+      "observation": "学习观察",
+      "method": "学习方法",
+      "review": "待复核或依据已不可用，已暂停使用。",
+      "why": "查看依据",
+      "vfs": "资料",
+      "event": "作答",
+      "memory": "个人记忆",
+      "claim": "上游结论",
+      "page": "页码",
+      "byte": "字节位置",
+      "edit": "更正",
+      "confirm": "撤回后，下游计划会暂停使用。原始资料和作答保留。",
+      "withdraw": "确认撤回",
+      "save": "保存",
+      "cancel": "取消",
+      "prev": "上一页",
+      "next": "下一页"
+    },
     "kernelPanel": {
       "title": "学习偏好与目标",
       "subtitle": "新对话自动按此偏好回答，对话中途保持稳定",
@@ -1986,6 +2025,7 @@
     "canonicalOwner": "所属空间",
     "mountSuccess": "已挂载至「{{name}}」",
     "unmountSuccess": "已解除空间挂载",
+    "chooseAnotherSpace": "所选空间已不可用，请重新选择。",
     "loadSpacesFailed": "暂时无法读取学习空间",
     "noSpacesAvailable": "暂无可挂载的学习空间，请先在对话侧栏创建学习空间",
     "untitledSpace": "未命名学习空间",

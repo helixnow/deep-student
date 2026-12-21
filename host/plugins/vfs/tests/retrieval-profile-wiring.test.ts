@@ -216,10 +216,15 @@ it('multimodal_search hands the stored page image to the VL reranker from the ch
   const blob = host.ctx.vfsRepo.blobs.storeBlob(database.getConnSafe(), database.blobsDir(), page, 'image/png', 'png');
   const base = await host.ctx.retrieval.search({ queryText: '特征值', queryImageBase64: null, queryImageMediaType: null,
     queryModality: 'text', topK: 10, folderIds: null, resourceIds: null, resourceTypes: null });
-  const hit: FusedRetrievalHit = { rrfScore: 0.5, provenance: [], hit: { identity: { resourceId: 'tb_page_res', chunkIndex: 0, pageIndex: 0 },
+  const file = host.ctx.vfsRepo.files.createFileWithDocDataInFolder(database.getConnSafe(), 'book-v1',
+    '线性代数讲义.pdf', 128, 'document', 'application/pdf', null, null, null,
+    JSON.stringify({ pages: [{ pageIndex: 0, blobHash: blob.hash }] }), '第 1 页：特征值', 1);
+  const hit: FusedRetrievalHit = { rrfScore: 0.5, provenance: [], hit: { identity: { resourceId: file.resourceId!, chunkIndex: 0, pageIndex: 0 },
     embeddingId: 'emb-page-0', text: '第 1 页：特征值', title: '线性代数讲义', resourceType: 'textbook', sourceId: null,
     folderId: null, blobHash: blob.hash, imageUrl: null, rawScore: 0.8, metadata: null } };
-  vi.spyOn(host.ctx.retrieval, 'searchMultimodal').mockResolvedValue({ ...base, result: { hits: [hit], failures: [] } });
+  // A blob alone is not a readable resource. Retain the old, unbound fixture as a denied control.
+  const unbound = { ...hit, hit: { ...hit.hit, text: '不可读的旧页', identity: { ...hit.hit.identity, resourceId: 'tb_page_res' } } };
+  vi.spyOn(host.ctx.retrieval, 'searchMultimodal').mockResolvedValue({ ...base, result: { hits: [unbound, hit], failures: [] } });
   vi.spyOn(host.ctx.llmReranker, 'getVlRerankerModelConfig')
     .mockResolvedValue({ id: 'vl-reranker', enabled: true, isReranker: true, isMultimodal: true } as ApiConfig);
   const rerank = vi.spyOn(host.ctx.llmReranker, 'callMultimodalRerankerApi').mockResolvedValue([{ index: 0, relevance_score: 0.9 }]);
@@ -227,7 +232,8 @@ it('multimodal_search hands the stored page image to the VL reranker from the ch
   expect(result.success, result.error ?? '').toBe(true);
   expect(rerank.mock.calls.map(([, docs]) => docs)).toEqual([
     [{ text: '第 1 页：特征值', image: { data: page.toString('base64'), media_type: 'image/png' } }]]);
-  expect(result.output).toMatchObject({ rerank: { requested: true, applied: true }, routeFailures: [] });
+  expect(result.output).toMatchObject({ rerank: { requested: true, applied: true }, routeFailures: [],
+    sources: [{ sourceId: file.id, evidence: { resourceId: file.resourceId, revision: 'book-v1' } }] });
 });
 
 it('without the memory owner the planned tools are withheld while web_search still runs', async () => {

@@ -7,14 +7,20 @@ const templates: Record<string, { id: string; name: string }> = {
 };
 let resolveSecond: (() => void) | null = null;
 
-vi.mock('@/data/ankiTemplates', () => ({ templateManager: { subscribe: () => () => {} } }));
+const { templateManager } = vi.hoisted(() => ({
+  templateManager: {
+    isInitialLoadPending: false,
+    subscribe: vi.fn((_refresh: () => void) => () => {}),
+  },
+}));
+vi.mock('@/data/ankiTemplates', () => ({ templateManager }));
 vi.mock('@/services/templateService', () => ({
   TemplateService: {
     getInstance: () => ({
       getTemplateById: (id: string) =>
         id === 'design-marginalia'
           ? new Promise((resolve) => { resolveSecond = () => resolve(templates[id]); })
-          : Promise.resolve(templates[id]),
+          : Promise.resolve(templates[id] ?? null),
     }),
   },
 }));
@@ -22,6 +28,32 @@ vi.mock('@/services/templateService', () => ({
 import { useAnkiTemplateLoader } from '../useAnkiTemplateLoader';
 
 describe('useAnkiTemplateLoader', () => {
+  it('waits for the first template inventory before treating an empty cache as a missing template', async () => {
+    templateManager.isInitialLoadPending = true;
+    const { result } = renderHook(() => useAnkiTemplateLoader('cold'));
+    await act(async () => {});
+    const duringInitialLoad = result.current.loading;
+    templateManager.isInitialLoadPending = false;
+    templates.cold = { id: 'cold', name: 'Cold' };
+    await act(async () => { templateManager.subscribe.mock.calls.at(-1)![0](); });
+    expect(duringInitialLoad).toBe(true);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.template?.id).toBe('cold');
+  });
+
+  it('finishes loading a missing template and marks the next lookup busy until it resolves', async () => {
+    const { result, rerender } = renderHook((id: string) => useAnkiTemplateLoader(id), {
+      initialProps: 'removed-template',
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.template).toBeNull();
+    rerender('design-marginalia');
+    expect(result.current.loading).toBe(true);
+    await act(async () => { resolveSecond?.(); });
+    expect(result.current.template?.id).toBe('design-marginalia');
+    expect(result.current.loading).toBe(false);
+  });
+
   it('never returns the previous card template while the next one loads', async () => {
     const { result, rerender } = renderHook(({ id }) => useAnkiTemplateLoader(id), {
       initialProps: { id: 'design-lab' as string | null },

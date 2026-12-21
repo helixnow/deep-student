@@ -495,7 +495,7 @@ export class ChatV2TauriAdapter {
     return messageOperations.abortStream(this.asHost());
   }
 
-  private executeAbort(): Promise<void> {
+  private executeAbort(): Promise<void | false> {
     return messageOperations.executeAbort(this.asHost());
   }
 

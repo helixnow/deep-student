@@ -31,3 +31,19 @@ describe('useScreenWakeLock', () => {
     expect(() => renderHook(() => useScreenWakeLock(true)).unmount()).not.toThrow();
   });
 });
+
+it('releases a late wake lock after a video is replaced and does not duplicate a pending request', async () => {
+  let finish!: () => void;
+  const release = vi.fn(async () => undefined);
+  const request = vi.fn(() => new Promise(resolve => {
+    finish = () => resolve({ released: false, release });
+  }));
+  Object.defineProperty(navigator, 'wakeLock', { value: { request }, configurable: true });
+  const view = renderHook(() => useScreenWakeLock(true));
+  document.dispatchEvent(new Event('visibilitychange'));
+  expect.soft(request).toHaveBeenCalledTimes(1);
+  view.unmount();
+  finish();
+  await flush();
+  expect(release).toHaveBeenCalledTimes(1);
+});

@@ -276,6 +276,33 @@ it.each(['block', 'append', 'connection'] as const)('C11 %s pre-save failure pre
   expect(t.terminals()).toEqual(['stream_start', 'stream_complete']);
 });
 
+it.each(['insert', 'append'])('rolls back both parts of a silently ignored injection %s', async stage => {
+  const t = turn();
+  const db = host.ctx.chatSession.database.getConnSafe();
+  t.send('recover together');
+  const gate = 'injection_gate_' + sequence;
+  db.run(`CREATE TABLE ${gate}(active INTEGER)`);
+  db.run(`INSERT INTO ${gate} VALUES (1)`);
+  const target = stage === 'insert'
+    ? `INSERT ON chat_v2_blocks WHEN NEW.message_id = '${t.assistantId}' AND NEW.block_type = 'workspace_injection'`
+    : `UPDATE OF block_ids_json ON chat_v2_messages WHEN NEW.id = '${t.assistantId}' AND EXISTS
+      (SELECT 1 FROM chat_v2_blocks WHERE message_id = NEW.id AND block_type = 'workspace_injection')`;
+  db.run(`CREATE TRIGGER ignore_injection_${sequence} BEFORE ${target}
+    AND (SELECT active FROM ${gate}) BEGIN SELECT RAISE(IGNORE); END`);
+  const atCheckpoint: unknown[] = [];
+  responses = [tool('before_recovery'), response => {
+    atCheckpoint.push(t.blocks().map(b => b.type), host.ctx.chatSession.getMessage(t.assistantId)?.blockIds);
+    db.run(`UPDATE ${gate} SET active = 0`);
+    answer('after recovery')(response);
+  }];
+  await t.run();
+  const blocks = t.blocks();
+  expect(atCheckpoint).toEqual([['mcp_tool'], [blocks[0]!.id]]);
+  expect(blocks.map(b => b.type)).toEqual(['mcp_tool', 'workspace_injection', 'content']);
+  expect(host.ctx.chatSession.getMessage(t.assistantId)!.blockIds).toEqual(blocks.map(b => b.id));
+  expect(t.terminals()).toEqual(['stream_start', 'stream_complete']);
+});
+
 it('continuation provider error propagates after consumed messages and persists the injection', async () => {
   const t = turn(); t.send('consumed before error');
   responses = [answer('first'), response => { response.writeHead(400); response.end('continuation failed'); }];

@@ -52,8 +52,6 @@ export const decodeBase64ToArrayBuffer = (normalizedBase64: string): ArrayBuffer
   try {
     binaryString = atob(normalizedBase64);
   } catch {
-    const preview = normalizedBase64.slice(0, 80);
-    console.error('[decodeBase64ToArrayBuffer] atob failed, input preview:', preview, 'length:', normalizedBase64.length);
     throw new Error(i18n.t('pdf:preview.decode_failed', { defaultValue: '内容解码失败' }));
   }
   
@@ -236,11 +234,6 @@ export const schedulePreviewPrefsSave = (
   pendingPrefsSaves.set(type, { timer, prefs });
 };
 
-// 页面关闭前兜底写出（Tauri WebView 同样触发 beforeunload）
-if (typeof window !== 'undefined') {
-  window.addEventListener('beforeunload', flushPreviewPrefsSaves);
-}
-
 /**
  * 从 localStorage 读取预览偏好
  */
@@ -248,21 +241,16 @@ export const loadPreviewPrefs = (
   type: 'docx' | 'xlsx' | 'pptx'
 ): PreviewPreferences | null => {
   try {
-    const stored = localStorage.getItem(`${STORAGE_KEY_PREFIX}${type}`);
-    if (!stored) return null;
-    const parsed = JSON.parse(stored) as PreviewPreferences;
+    // 400ms 防抖期间，重新打开或分屏调整另一字段时必须读取最新值。
+    const parsed: PreviewPreferences | null = pendingPrefsSaves.get(type)?.prefs ??
+      JSON.parse(localStorage.getItem(`${STORAGE_KEY_PREFIX}${type}`) ?? 'null');
     // 验证数据有效性（越界值 clamp 回范围内，避免历史数据因范围调整而被整体丢弃）
-    if (typeof parsed.zoomScale === 'number' && Number.isFinite(parsed.zoomScale)) {
-      parsed.zoomScale = clampNumber(parsed.zoomScale, ZOOM_MIN, ZOOM_MAX);
-      // 🔒 审计修复: fontScale 也需要范围验证，防止 localStorage 中的极端值导致渲染崩溃
-      if (typeof parsed.fontScale === 'number' && Number.isFinite(parsed.fontScale)) {
-        parsed.fontScale = clampNumber(parsed.fontScale, FONT_MIN, FONT_MAX);
-      } else {
-        delete parsed.fontScale;
-      }
-      return parsed;
+    if (!parsed || !Number.isFinite(parsed.zoomScale)) return null;
+    const prefs: PreviewPreferences = { zoomScale: clampNumber(parsed.zoomScale, ZOOM_MIN, ZOOM_MAX) };
+    if (typeof parsed.fontScale === 'number' && Number.isFinite(parsed.fontScale)) {
+      prefs.fontScale = clampNumber(parsed.fontScale, FONT_MIN, FONT_MAX);
     }
-    return null;
+    return prefs;
   } catch {
     return null;
   }

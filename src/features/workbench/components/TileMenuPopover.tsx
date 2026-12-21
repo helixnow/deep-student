@@ -13,6 +13,7 @@
  */
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { ArrowCounterClockwise, ArrowsOutSimple } from '@phosphor-icons/react';
 import type { DisplayMode } from '../core/types';
 import { useLiquidGlassLens, WallpaperReplica } from '../core/liquidGlassLens';
@@ -143,6 +144,8 @@ export interface TileMenuPopoverProps {
   onRequestClose: (options?: { returnFocus?: boolean }) => void;
   /** 键盘打开时聚焦网格；纯 hover 打开必须保留原焦点。 */
   autoFocus?: boolean;
+  /** Option may already be held before this menu starts listening. */
+  triggerAltHeld?: boolean;
   /** 指针进出弹层（父级用于维持 hover 打开状态） */
   onHoverChange?: (hovering: boolean) => void;
 }
@@ -153,6 +156,7 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
   onSelect,
   onRequestClose,
   autoFocus = true,
+  triggerAltHeld = false,
   onHoverChange,
 }) => {
   const { t } = useTranslation('workbench');
@@ -170,7 +174,8 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
    * 在 ⌥ 视图暂时让位，松开即回）。开菜单期间监听全局
    * Alt 按放；指针带 altKey 进入弹层时也同步（Option 先于菜单打开被按下）。
    */
-  const [altHeld, setAltHeld] = useState(false);
+  const [menuAltHeld, setAltHeld] = useState(false);
+  const altHeld = triggerAltHeld || menuAltHeld;
   useEffect(() => {
     if (phase !== 'open') {
       setAltHeld(false);
@@ -242,11 +247,38 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- see above
   }, [open]);
 
+  // Measure the untransformed trigger, not the animated popover. A low
+  // landscape window may have more room above the traffic lights than below.
+  const place = React.useCallback(() => {
+    const menu = menuRef.current;
+    const anchor = menu?.parentElement?.getBoundingClientRect();
+    if (!menu || !anchor) return;
+    const gap = 4;
+    const edge = 8;
+    const layer = menu.closest('[data-wb-window-layer]')?.getBoundingClientRect();
+    const top = Math.max(0, layer?.top ?? 0);
+    const bottom = Math.min(window.innerHeight, layer?.bottom || window.innerHeight);
+    const above = anchor.top - top - edge - gap;
+    const below = bottom - anchor.bottom - edge - gap;
+    const flip = below < menu.scrollHeight && above > below;
+    const left = Math.max(edge, Math.min(anchor.left, window.innerWidth - menu.offsetWidth - edge));
+    menu.style.left = `${left - anchor.left}px`;
+    menu.style.top = flip ? 'auto' : '100%';
+    menu.style.bottom = flip ? `calc(100% + ${gap}px)` : 'auto';
+    menu.style.maxHeight = `${Math.max(0, flip ? above : below)}px`;
+  }, []);
+  useLayoutEffect(() => {
+    if (open && phase === 'open') place();
+  }, [open, phase, place]);
+  useEventRegistry(open ? [
+    { target: 'window', type: 'resize', listener: place },
+  ] : [], [open, place]);
+
   // Opening first changes the phase; focus only after the grid refs exist.
   // A pointer hover should leave the user's current text field alone.
   useLayoutEffect(() => {
     if (open && autoFocus && phase === 'open') {
-      itemRefs.current.get('1:1')?.focus({ preventScroll: true });
+      itemRefs.current.get('1:1')?.focus();
     }
   }, [open, autoFocus, phase]);
 
@@ -298,6 +330,7 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
       case ' ':
         e.preventDefault();
         e.stopPropagation();
+        if (e.repeat) return;
         onSelect(active.row === immersiveRow ? 'immersive' : grid[active.row][active.col]);
         break;
       case 'Escape':
@@ -366,7 +399,7 @@ export const TileMenuPopover: React.FC<TileMenuPopoverProps> = ({
         const label = t(ACTION_LABEL_KEYS[action]);
         return (
           <button
-            key={action}
+            key={`${r}:${c}`}
             ref={(el) => {
               if (el) itemRefs.current.set(`${r}:${c}`, el);
               else itemRefs.current.delete(`${r}:${c}`);

@@ -1866,6 +1866,42 @@ it('rating_buries_new_and_review_siblings_of_the_same_note', () => {
   expect(service.getStats().buried).toBe(2);
 });
 
+it('replays only siblings still deferred by the original rating after a lost reply', () => {
+  const { db, service } = setup();
+  insertTaskAndCard(db, 'doc-retry', 'task-retry', 'rated');
+  insertCardForTask(db, 'doc-retry', 'task-retry', 'deferred');
+  insertCardForTask(db, 'doc-retry', 'task-retry', 'manual');
+  db.run("UPDATE anki_cards SET extra_fields_json = ?1 WHERE task_id = 'task-retry'", [
+    JSON.stringify({ AnkiNoteId: '42' }),
+  ]);
+  const operation = crypto.randomUUID();
+  const noon = new Date(2026, 11, 20, 12).getTime();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(noon + 60_000);
+  try {
+    const states = service.enqueueCards(['rated', 'deferred', 'manual']).states;
+    const rated = stateOf(states, 'rated');
+    const deferred = stateOf(states, 'deferred');
+    const manual = stateOf(states, 'manual');
+    clock.mockReturnValue(noon);
+    const manualState = service.setBuried(manual, true).state;
+    clock.mockReturnValue(noon + 1000);
+    const first = service.rate(rated, 4, 100, operation);
+    expect(first.buriedSiblings).toEqual([deferred]);
+    const beforeReplay = service.getCardState(deferred)!;
+    expect(service.rate(rated, 4, 100, operation).buriedSiblings).toEqual([deferred]);
+    expect(service.getCardState(deferred)).toEqual(beforeReplay);
+    clock.mockReturnValue(beforeReplay.buriedUntilMs! + 1);
+    expect(service.rate(rated, 4, 100, operation).buriedSiblings).toEqual([]);
+    expect(service.getCardState(rated)!.reps).toBe(1);
+    clock.mockReturnValue(noon + 2000);
+    expect(service.undoLastReview(first.logId, rated).changed).toBe(true);
+    expect(service.getCardState(deferred)?.buriedUntilMs).toBeNull();
+    expect(service.getCardState(manual)).toEqual(manualState);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it('sibling_burying_can_be_disabled', () => {
   const { db, service } = setup();
   insertTaskAndCard(db, 'doc-nosib', 'task-nosib', 'card-nosib-a');

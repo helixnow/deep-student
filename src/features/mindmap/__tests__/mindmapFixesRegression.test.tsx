@@ -41,7 +41,7 @@ vi.mock('@xyflow/react', () => ({
   ViewportPortal: ({ children }: { children: React.ReactNode }) => (
     <div data-testid="mock-viewport-portal">{children}</div>
   ),
-  useStore: () => [0, 0, 1],
+  useViewportStore: () => ({ transform: [0, 0, 1], width: 1280, height: 800 }),
 }));
 
 vi.mock('@/app/navigation/androidBackCoordinator', () => ({

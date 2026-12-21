@@ -59,6 +59,9 @@ interface RawMistake {
   correct_count?: number | null;
   last_attempt_at?: string | null;
   source_ref?: string | null;
+  structured_data?: Question['structured_data'];
+  materials?: Question['materials'] | null;
+  images?: Question['images'] | null;
 }
 
 interface RawMistakePage {
@@ -89,6 +92,9 @@ function toQuestion(raw: RawMistake): Question {
     correctCount: raw.correct_count ?? 0,
     lastAttemptAt: raw.last_attempt_at ?? undefined,
     sourceRef: raw.source_ref ?? null,
+    structured_data: raw.structured_data,
+    materials: raw.materials ?? [],
+    images: raw.images ?? [],
   };
 }
 

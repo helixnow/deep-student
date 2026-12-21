@@ -4,6 +4,7 @@
  */
 
 import type {
+  CanvasExportLayout,
   MindMapDocument,
   MindMapNode,
   MindMapNodeRef,
@@ -127,6 +128,13 @@ export interface MindMapStoreState {
   editingNodeId: string | null; // 当前正在编辑的节点 ID
   editingNoteNodeId: string | null; // 当前正在编辑备注的节点 ID
   selection: string[];
+  /** 仅画布手势使用，不随文档和历史快照保存。 */
+  touchMultiSelectMode: boolean;
+  touchMoveTargetPending: boolean;
+  touchMoveTargetInvalid: boolean;
+  setTouchMultiSelectMode: (enabled: boolean) => void;
+  setTouchMoveTargetPending: (enabled: boolean) => void;
+  moveTouchSelectionTo: (targetId: string) => boolean;
   /** Shift range selection anchor, shared across outline remounts/view switches. */
   selectionAnchorId: string | null;
 
@@ -374,6 +382,8 @@ export interface MindMapStoreState {
     ): void;
   };
   addNode: (parentId: string, index?: number) => string;
+  /** 仅取消刚创建且尚未修改的空节点，保留原有撤销/重做记录。 */
+  cancelNewNode: (nodeId: string) => void;
   /**
    * 在各节点原位置之后插入其深拷贝（全部重新生成 id；style/refs/blankedRanges 深拷贝）。
    * 传入集合先做祖先/后代去重，仅复制顶层节点。
@@ -513,6 +523,7 @@ export interface MindMapStoreState {
   // 归纳总结大括号 `}`
   addSummaryBrace: (nodeIds?: readonly string[], label?: string) => string | null;
   updateSummaryBrace: (id: string, label: string) => void;
+  setSummaryBraceRange: (id: string, startChildId: string, endChildId: string) => boolean;
   removeSummaryBrace: (id: string) => void;
 
   // 跨分支关联线
@@ -582,6 +593,8 @@ export interface MindMapStoreState {
   ) => void;
 
   // 保存
+  /** 按需读取活动编辑器，恢复历史前还需结束本地编辑。注销返回是否仍是当前编辑器。 */
+  registerInlineEditor: (commit: (finish: boolean) => void) => () => boolean;
   /** 将当前脏文档刷新到后端；返回本次保存是否成功。 */
   /** source 标记保存来源：防抖自动保存传 'auto'，显式保存缺省 'manual'（后端按来源分别做版本合并窗口） */
   save: (options?: { source?: 'auto' | 'manual' }) => Promise<boolean>;
@@ -611,6 +624,9 @@ export interface MindMapStoreState {
   getRenderConfig: () => MindMapRenderConfig;
 
   // ReactFlow 实例注册（用于图片导出）
-  _reactFlowGetter: (() => { getNodes: () => unknown[] }) | null;
-  setReactFlowGetter: (getter: (() => { getNodes: () => unknown[] }) | null) => void;
+  _reactFlowGetter: (() => {
+    getNodes: () => unknown[];
+    getExportLayout?: () => CanvasExportLayout | null;
+  }) | null;
+  setReactFlowGetter: (getter: MindMapStoreState['_reactFlowGetter']) => void;
 }

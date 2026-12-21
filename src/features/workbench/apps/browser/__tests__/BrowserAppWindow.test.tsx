@@ -386,7 +386,7 @@ describe('BrowserAppWindow chrome & host modes', () => {
     const saveBtn = screen.getByRole('button', { name: 'browser.saveToLearningSpace' });
     fireEvent.click(saveBtn);
     await waitFor(() => {
-      expect(mockBrowserApi.savePageToVfs).toHaveBeenCalledWith('bs_1');
+      expect(mockBrowserApi.savePageToVfs).toHaveBeenCalledWith('bs_1', undefined, expect.any(Function));
       expect(showGlobalNotificationMock).toHaveBeenCalledWith('success', 'browser.savePageSuccess');
     });
 
@@ -411,6 +411,144 @@ describe('BrowserAppWindow chrome & host modes', () => {
         'browser.extractFailed:Clipboard unavailable',
       );
     });
+  });
+
+  it('names each close action, moves keyboard focus between tabs and restores it on close', async () => {
+    const second = { tabId: 't2', url: 'https://lesson.example/two', title: '第二章', active: false };
+    mockSession.tabs.push(second);
+    const { rerender } = render(<BrowserAppWindow {...baseProps} />);
+    const firstTab = screen.getByRole('tab', { name: 'Example' });
+    const secondTab = screen.getByRole('tab', { name: '第二章' });
+    firstTab.focus();
+    fireEvent.keyDown(firstTab, { key: 'ArrowRight' });
+    expect(secondTab).toHaveFocus();
+    expect(mockSession.switchTab).toHaveBeenCalledWith('t2');
+    const close = screen.getByRole('button', { name: /browser.closeTab.*第二章/ });
+    close.focus();
+    fireEvent.click(close);
+    mockSession.tabs = mockSession.tabs.slice(0, 1);
+    rerender(<BrowserAppWindow {...baseProps} />);
+    expect(firstTab).toHaveFocus();
+    firstTab.focus();
+    fireEvent.keyDown(firstTab, { key: 'Delete' });
+    expect(mockSession.closeTab).toHaveBeenCalledWith('t1');
+    mockSession.sessionId = null;
+    mockSession.tabs = [];
+    rerender(<BrowserAppWindow {...baseProps} />);
+    expect(screen.getByRole('textbox')).toHaveFocus();
+  });
+
+  it('focuses the address of the new blank tab and keeps the localized title', async () => {
+    const { rerender } = render(<BrowserAppWindow {...baseProps} />);
+    const add = screen.getByRole('button', { name: 'browser.newTab' });
+    add.focus();
+    fireEvent.click(add);
+    mockSession.tabs.push({ tabId: 't2', url: 'about:blank', title: '', active: true });
+    mockSession.currentUrl = 'about:blank';
+    mockSession.addressDraft = '';
+    mockSession.activeTabId = 't2';
+    rerender(<BrowserAppWindow {...baseProps} />);
+    expect(screen.getByRole('textbox')).toHaveFocus();
+    expect(screen.getByRole('tab', { name: 'browser.tabs.untitled' })).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it.each([[360, 640], [430, 860], [844, 390], [540, 600]])(
+    'keeps navigation and copy controls available at %d × %d with a long address',
+    async (width, height) => {
+      const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+        .mockReturnValue(new DOMRect(0, 0, width, height));
+      vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
+      try {
+        mockSession.addressDraft = 'https://lesson.example/' + '章节-title-'.repeat(80);
+        const { container, unmount } = render(<BrowserAppWindow {...baseProps} />);
+        await waitFor(() => expect(container.querySelector('[data-wb-browser-app]'))
+          .toHaveAttribute('data-toolbar-layout', width < 760 ? 'compact' : 'wide'));
+        expect(screen.getByRole('textbox')).toHaveValue(mockSession.addressDraft);
+        fireEvent.click(screen.getByTestId('wb-browser-more-menu'));
+        expect(await screen.findByText('browser.copyMarkdown')).toBeTruthy();
+        if (width < 760) expect(screen.getByText('browser.reload')).toBeTruthy();
+        else expect(screen.getByLabelText('browser.reload')).toBeTruthy();
+        unmount();
+      } finally {
+        rect.mockRestore();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it('does not write an empty extraction to the clipboard or report success', async () => {
+    mockBrowserApi.extractContent.mockResolvedValueOnce({
+      url: mockSession.currentUrl, title: 'Empty', markdown: '   ', totalChars: 0, truncated: false,
+    });
+    render(<BrowserAppWindow {...baseProps} />);
+    fireEvent.click(screen.getByTestId('wb-browser-more-menu'));
+    fireEvent.click(await screen.findByText('browser.copyMarkdown'));
+    await act(async () => {});
+    expect(copyTextToClipboardMock).not.toHaveBeenCalled();
+    expect(showGlobalNotificationMock).toHaveBeenCalledWith('error', expect.stringContaining('browser.extractFailed'));
+  });
+
+  it('does not copy a previous tab after switching to a second tab at the same URL', async () => {
+    let resolve!: (value: Awaited<ReturnType<typeof mockBrowserApi.extractContent>>) => void;
+    mockBrowserApi.extractContent.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    const { rerender } = render(<BrowserAppWindow {...baseProps} />);
+    fireEvent.click(screen.getByTestId('wb-browser-more-menu'));
+    fireEvent.click(await screen.findByText('browser.copyMarkdown'));
+    mockSession.activeTabId = 't2';
+    rerender(<BrowserAppWindow {...baseProps} />);
+    await act(async () => resolve({
+      url: mockSession.currentUrl, title: 'Old tab', markdown: 'stale', totalChars: 5, truncated: false,
+    }));
+    expect(copyTextToClipboardMock).not.toHaveBeenCalled();
+  });
+
+  it('leaves the second download available when the first import finishes', async () => {
+    let resolve!: (value: Awaited<ReturnType<typeof mockBrowserApi.importDownloadToVfs>>) => void;
+    mockBrowserApi.importDownloadToVfs.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    const notice = { downloadId: 'd1', filename: 'a.pdf', extension: '.pdf' };
+    useBrowserSessionStore.setState({ pendingDownloadNotice: notice });
+    render(<BrowserAppWindow {...baseProps} />);
+    fireEvent.click(screen.getByTestId('wb-browser-import-download-btn'));
+    const second = { ...notice, downloadId: 'd2', filename: 'b.pdf' };
+    act(() => useBrowserSessionStore.setState({ pendingDownloadNotice: second }));
+    await act(async () => resolve({ ok: true, resourceId: 'res_1', path: '/a.pdf' }));
+    expect(useBrowserSessionStore.getState().pendingDownloadNotice).toEqual(second);
+  });
+
+  it('does not close the new single-instance window when its predecessor finishes unmounting', async () => {
+    const { unmount } = render(<BrowserAppWindow {...baseProps} />);
+    mockWindowStoreState.windows = { w2: { minimized: false, typeId: 'browser' } };
+    unmount();
+    await act(async () => {});
+    expect(mockSession.closeSession).not.toHaveBeenCalled();
+  });
+
+  it('only auto-imports the requested paper, leaving unrelated PDFs for manual import', async () => {
+    const pdfUrl = 'https://papers.example/requested.pdf';
+    mockBrowserApi.savePageToVfs.mockResolvedValueOnce({
+      ok: true, resourceId: 'paper', fileId: 'file', vectorIndexQueued: true, pdfUrl,
+    });
+    render(<BrowserAppWindow {...baseProps} />);
+    fireEvent.click(screen.getByRole('button', { name: 'browser.saveToLearningSpace' }));
+    await act(async () => {});
+    const action = showGlobalNotificationMock.mock.calls.find((call) =>
+      call[3]?.action?.label === 'browser.fetchPaperPdf')?.[3].action;
+    expect(action).toBeTruthy();
+    await act(async () => action.onClick());
+    const first = { downloadId: 'unrelated', url: 'https://other.example/x.pdf', filename: 'x.pdf', extension: '.pdf' };
+    await act(async () => useBrowserSessionStore.setState({ pendingDownloadNotice: first }));
+    expect(mockBrowserApi.importDownloadToVfs).not.toHaveBeenCalled();
+    await act(async () => useBrowserSessionStore.setState({
+      pendingDownloadNotice: { ...first, downloadId: 'requested', url: pdfUrl, filename: 'requested.pdf' },
+    }));
+    expect(mockBrowserApi.importDownloadToVfs).toHaveBeenCalledWith('requested');
+  });
+
+  it('does not steal focus when a background browser receives a focus payload', () => {
+    const { getByRole } = render(
+      <BrowserAppWindow {...baseProps} isActive={false} launchPayload={{ focusAddress: true }} />,
+    );
+    expect(getByRole('textbox')).not.toHaveFocus();
   });
 
   it('shows inline agent control pill and takeOver button in agent mode', () => {

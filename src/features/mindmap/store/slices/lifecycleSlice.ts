@@ -16,7 +16,6 @@ import {
   readConflictSnapshot,
   readDraft,
   removeConflictSnapshot,
-  removeDraftFromStorage,
   writeConflictSnapshot,
 } from '../mindmapDraftStorage';
 import { normalizeSpacingTier } from './renderConfigSlice';
@@ -46,37 +45,24 @@ function applySmartInitialAutoFoldIfNeeded(
   outFoldedIds: Set<string>,
 ): number | null {
   let totalCount = 0;
-  let visibleCount = 0;
-  let hasAnyCollapsed = false;
   const deepBranches: MindMapNode[] = [];
 
-  const stack: Array<{ node: MindMapNode; depth: number; ancestorCollapsed: boolean }> = [
-    { node: root, depth: 0, ancestorCollapsed: false },
-  ];
+  const stack = [{ node: root, depth: 0 }];
 
   while (stack.length > 0) {
-    const { node, depth, ancestorCollapsed } = stack.pop()!;
+    const { node, depth } = stack.pop()!;
+    // 已有手动折叠时保留原图，其余情况下总数即展开数。
+    if (node.collapsed === true) return null;
     totalCount += 1;
-    if (!ancestorCollapsed) {
-      visibleCount += 1;
-    }
-    if (node.collapsed === true) {
-      hasAnyCollapsed = true;
-    }
     if (depth >= AUTO_FOLD_MIN_DEPTH && node.children.length > 0) {
       deepBranches.push(node);
     }
-    const nextAncestorCollapsed = ancestorCollapsed || node.collapsed === true;
     for (let i = node.children.length - 1; i >= 0; i -= 1) {
-      stack.push({
-        node: node.children[i],
-        depth: depth + 1,
-        ancestorCollapsed: nextAncestorCollapsed,
-      });
+      stack.push({ node: node.children[i], depth: depth + 1 });
     }
   }
 
-  if (hasAnyCollapsed || visibleCount <= AUTO_FOLD_VISIBLE_THRESHOLD) {
+  if (deepBranches.length === 0 || totalCount <= AUTO_FOLD_VISIBLE_THRESHOLD) {
     return null;
   }
 
@@ -95,7 +81,13 @@ export const createLifecycleSlice: MindMapSliceCreator<
   | 'clearDraft'
   | 'reset'
 > = (set, get, rt) => {
-  const { lastDraftVersionByMindmap, clearPendingTimers, debounceSave } = rt;
+  const { lastDraftByMindmap, clearPendingTimers, debounceSave } = rt;
+
+  const preserveCurrentDraft = () => {
+    rt.commitInlineEditor();
+    const current = get();
+    return !current.mindmapId || !current.isDirty || rt.persistDraftNow();
+  };
 
   return {
     // 加载知识导图（修复: 完整重置所有状态字段）
@@ -112,14 +104,6 @@ export const createLifecycleSlice: MindMapSliceCreator<
           current._documentVersion !== (opts.conflictReloadVersion ?? initialState._documentVersion);
       };
       if (shouldPreserveEdits()) return;
-
-      // 清除 pending timer，防止跨文档保存/重试
-      clearPendingTimers();
-      if (initialState.mindmapId && initialState.mindmapId !== mindmapId) {
-        cancelPendingMindMapInteropSync(initialState.mindmapId);
-      }
-      cancelPendingMindMapInteropSync(mindmapId);
-      rt.pendingSaveRequested = false;
 
       // 递增加载序列号，防止快速切换时旧请求覆盖新数据
       let seq: number;
@@ -155,9 +139,18 @@ export const createLifecycleSlice: MindMapSliceCreator<
           document = createDefaultDocument(metadata.title);
         }
 
+        // 请求失败或过期时仍要让旧图正常保存。确认可以替换后，先保全等待期间的最后输入。
+        if (opts?.conflictReloadVersion === undefined && !opts?.preserveLocalChanges && !preserveCurrentDraft()) {
+          // 本地配额用尽时，先尝试写回原图。两条通道都失败则保留原编辑器和重试定时器。
+          await get().save({ source: 'auto' });
+          if (get()._loadSeq !== seq!) return;
+          if (!preserveCurrentDraft()) throw new Error(i18next.t('store.draftSaveFailed', { ns: 'mindmap' }));
+          // 刚写回的内容比本次请求得到的同图快照新。
+          if (get().mindmapId === mindmapId) return;
+        }
         let recoveredDraft = false;
         const localDraft = readDraft(mindmapId);
-        if (localDraft && opts?.conflictReloadVersion === undefined) {
+        if (localDraft && !localDraft.compact && opts?.conflictReloadVersion === undefined) {
           if (localDraft.baseUpdatedAt !== undefined && localDraft.baseUpdatedAt === metadata.updatedAt) {
             document = localDraft.document;
             recoveredDraft = true;
@@ -169,6 +162,12 @@ export const createLifecycleSlice: MindMapSliceCreator<
         normalizeDocumentStagingExcerpts(document);
         reconcileSummariesWithTree(document);
 
+        clearPendingTimers();
+        if (initialState.mindmapId && initialState.mindmapId !== mindmapId) {
+          cancelPendingMindMapInteropSync(initialState.mindmapId);
+        }
+        cancelPendingMindMapInteropSync(mindmapId);
+        rt.pendingSaveRequested = false;
         rt.documentGeneration += 1;
         rt.autoFoldedNodeIds.clear();
         // 重载后的新编辑草稿与尚未处理的旧冲突属于两个版本，可以同时存在。
@@ -248,11 +247,9 @@ export const createLifecycleSlice: MindMapSliceCreator<
           state.layoutDirection = (rc?.layoutDirection || persistedRenderConfig?.direction || 'right') as LayoutDirection;
           state.styleId = normalizeStyleId(rc?.styleId || persistedRenderConfig?.styleId || 'default');
           state.edgeType = (rc?.edgeType || persistedRenderConfig?.edgeType || 'bezier') as EdgeType;
-          state.spacingTier = normalizeSpacingTier(persistedRenderConfig?.spacingTier);
-          state.taperedEdges =
-            typeof persistedRenderConfig?.taperedEdges === 'boolean'
-              ? persistedRenderConfig.taperedEdges
-              : true;
+          state.spacingTier = normalizeSpacingTier(rc?.spacingTier ?? persistedRenderConfig?.spacingTier);
+          const taperedEdges = rc?.taperedEdges ?? persistedRenderConfig?.taperedEdges;
+          state.taperedEdges = typeof taperedEdges === 'boolean' ? taperedEdges : true;
           state.spotlightMode = false;
           state.autoFoldedInitialCount = autoFoldedInitialCount;
           // 修复: 重置搜索状态
@@ -285,11 +282,12 @@ export const createLifecycleSlice: MindMapSliceCreator<
         });
 
         if (recoveredDraft) {
-          lastDraftVersionByMindmap.set(mindmapId, 1);
+          lastDraftByMindmap.set(mindmapId, { version: 1, draftId: localDraft?.draftId });
           showGlobalNotification('info', i18next.t('store.draftRecovered', { ns: 'mindmap' }));
           debounceSave();
         } else {
-          lastDraftVersionByMindmap.delete(mindmapId);
+          // 冲突刷新由 save 在确认落地后，按原写入 ID 清理匹配的草稿。
+          if (opts?.conflictReloadVersion === undefined) lastDraftByMindmap.delete(mindmapId);
           if (get().conflictSnapshot) {
             showGlobalNotification('warning', i18next.t('store.conflictSnapshotKept', { ns: 'mindmap' }));
           }
@@ -315,13 +313,18 @@ export const createLifecycleSlice: MindMapSliceCreator<
       });
 
       if (get()._loadSeq !== seq) return result.id;
+      if (!preserveCurrentDraft()) {
+        await get().save({ source: 'auto' });
+        // 文件已创建。旧图仍无法保存时，和过期请求一样返回新 ID，保留当前编辑现场。
+        if (get()._loadSeq !== seq || !preserveCurrentDraft()) return result.id;
+      }
       rt.documentGeneration += 1;
       rt.autoFoldedNodeIds.clear();
 
       // 与 loadMindMap 一致：切文档前清 pending 定时器，防止旧文档的 debounce 保存串扰
       clearPendingTimers();
       rt.pendingSaveRequested = false;
-      lastDraftVersionByMindmap.delete(result.id);
+      lastDraftByMindmap.delete(result.id);
       rt.lastCoalesce = null;
       set((state) => {
         state.mindmapId = result.id;
@@ -394,8 +397,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
     clearDraft: () => {
       const currentId = get().mindmapId;
       if (!currentId) return;
-      removeDraftFromStorage(currentId);
-      lastDraftVersionByMindmap.delete(currentId);
+      rt.clearOwnDraft(currentId);
     },
 
     // 重置状态（修复: 补全所有遗漏字段）
@@ -409,9 +411,8 @@ export const createLifecycleSlice: MindMapSliceCreator<
       const currentId = get().mindmapId;
       if (currentId) {
         cancelPendingMindMapInteropSync(currentId);
-        removeDraftFromStorage(currentId);
+        rt.clearOwnDraft(currentId);
         removeConflictSnapshot(currentId);
-        lastDraftVersionByMindmap.delete(currentId);
       }
       set((state) => {
         state.mindmapId = null;

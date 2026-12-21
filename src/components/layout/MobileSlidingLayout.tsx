@@ -26,7 +26,8 @@ import { DeepStudentMark } from '@/components/ui/DeepStudentLogo';
 import { MobileUnifiedDrawerProvider } from './MobileDrawerContext';
 import { MobileSidebarNavigation } from './MobileSidebarNavigation';
 import { isMacOS, isMobilePlatform, isWebUiShell } from '@/utils/platform';
-import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import { registerBackHandler, BACK_PRIORITY, hasOpenRadixOverlayBesides } from '@/platform/navigation/backHandlers';
+import { isBackHostActive, isInteractiveViewShell } from '@/platform/navigation/backTarget';
 import { Z_INDEX } from '@/config/zIndex';
 import { addTypedEventListener } from '@/events';
 import type { CurrentView } from '@/types/navigation';
@@ -336,15 +337,7 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
     }
 
     const updateActiveState = () => {
-      // ViewLayerRenderer 在退出、背景和保活层上都标记 pointer-events-none。
-      // 直接读壳层标记，避免同步重算样式。入场首帧即使透明也要接管返回键。
-      const { classList, style } = viewLayer;
-      setIsActiveViewLayer(
-        !classList.contains('pointer-events-none') &&
-        style.display !== 'none' &&
-        style.visibility !== 'hidden' &&
-        style.pointerEvents !== 'none'
-      );
+      setIsActiveViewLayer(isInteractiveViewShell(viewLayer));
     };
 
     updateActiveState();
@@ -689,17 +682,24 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
   // 状态把位置锁在 left/right（如"工作台打开时强制右屏"），返回键会被消费
   // 但界面不动，形成死循环。此类场景调用方需在回调里同步重置锁定状态
   // （参考 ChatV2Page 沙箱工作台的处理）。
-  const backStateRef = useRef({ screenPosition, isActiveViewLayer, close: closeSidebarAfterAppNavigation });
-  backStateRef.current = { screenPosition, isActiveViewLayer, close: closeSidebarAfterAppNavigation };
+  const backStateRef = useRef({ screenPosition, close: closeSidebarAfterAppNavigation });
+  useLayoutEffect(() => {
+    backStateRef.current = { screenPosition, close: closeSidebarAfterAppNavigation };
+  }, [screenPosition, closeSidebarAfterAppNavigation]);
   useEffect(() => {
     if (!isMobileLayout) return;
     return registerBackHandler(() => {
-      const { screenPosition: pos, isActiveViewLayer: active, close } = backStateRef.current;
-      if (!active || pos === 'center') return false;
+      const { screenPosition: pos, close } = backStateRef.current;
+      // 切页提交后，MutationObserver 可能尚未刷新 isActiveViewLayer。
+      const container = containerRef.current;
+      if (pos === 'center' || !isBackHostActive(container)) return false;
+      // 右屏的 Select / Sheet 尚在 portal 中时，先让协调器关闭它。
+      const host = container.closest('[role="dialog"][data-state="open"]');
+      if (hasOpenRadixOverlayBesides(host)) return false;
       close();
       return true;
-    }, BACK_PRIORITY.overlay);
-  }, [isMobileLayout]);
+    }, BACK_PRIORITY.overlay, handleDragCancel);
+  }, [handleDragCancel, isMobileLayout]);
 
   // 绑定原生事件（支持 passive: false）
   useEffect(() => {

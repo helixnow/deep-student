@@ -344,7 +344,7 @@ export function startStudyTracking(options: { reporter?: Reporter } = {}): () =>
   if (explicitFocusActive) markActive();
   studyTrackingCleanups = [
     registerStudyTimeCheckpoint(async reason => {
-      if (reason !== 'snapshot' && !document.querySelector('[data-testid="unified-daily-sprint-player"]')) return false;
+      if ((reason === 'sprint' || reason === 'sprint-open') && !document.querySelector('[data-testid="unified-daily-sprint-player"]')) return false;
       if (reason === 'sprint-open') {
         if (isVisible() && isStudySurfaceActive()) {
           lastTick = Date.now();
@@ -353,9 +353,14 @@ export function startStudyTracking(options: { reporter?: Reporter } = {}): () =>
         return true;
       }
       const local = await checkpointLocalTime();
-      if (reason === 'snapshot') {
+      if (reason === 'snapshot' || reason === 'report') {
         const other = await owner?.flushPeer();
         const seconds = local + (other ?? 0);
+        // Reports show incomplete sources inline and must never emit backup warnings.
+        if (reason === 'report') {
+          if (seconds || other === null) throw new Error('Study time is still pending');
+          return true;
+        }
         if (seconds) showGlobalNotification('warning', i18n.t('common:studyTimeSnapshotPending', { seconds }));
         if (other === null) showGlobalNotification('warning', i18n.t('common:studyTimePeerPending'));
       }

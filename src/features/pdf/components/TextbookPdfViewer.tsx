@@ -98,7 +98,6 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
   }, [isActive, activatedDocIdentity, docIdentity]);
   const isViewerActivated = isActive || activatedDocIdentity === docIdentity;
 
-  const [loadedDocument, setLoadedDocument] = useState<{ url: string; pages: number } | null>(null);
   const [pageNumber, setPageNumber] = useState<number>(1);
 
   const viewerCommandsRef = useRef<{ jumpToPage: (pageIndex: number) => void } | null>(null);
@@ -153,7 +152,15 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
   }, [file, fileBlob, filePath]);
 
   // 同一预览窗口会复用；新 PDF 加载期间不能拿上一本的页数提前确认引用跳转。
-  const numPages = loadedDocument?.url === viewerUrl ? loadedDocument.pages : null;
+  const source = useMemo(() => ({ viewerUrl, docIdentity }), [viewerUrl, docIdentity]);
+  const [loadedDocument, setLoadedDocument] = useState<{ source: typeof source; pages: number } | null>(null);
+  const numPages = loadedDocument?.source === source ? loadedDocument.pages : null;
+  const quoteControllerRef = useRef<AbortController | null>(null);
+  React.useLayoutEffect(() => () => {
+    quoteControllerRef.current?.abort();
+    quoteControllerRef.current = null;
+    viewerCommandsRef.current = null;
+  }, [source]);
 
   // 渲染追踪
   usePdfRenderTracker('TextbookPdfViewer', {
@@ -198,13 +205,18 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
     }
     const targetPage = Math.min(Math.max(request.pageNumber, 1), numPages);
     try {
+      quoteControllerRef.current?.abort();
       viewerCommandsRef.current.jumpToPage(targetPage - 1);
       setPageNumber(targetPage);
       clearPendingFocus(request.requestId);
       if (request.quote && rootRef.current) {
         const root = rootRef.current;
         const quote = request.quote;
-        void import('../quoteFlash').then(({ flashQuoteOnPage }) => flashQuoteOnPage(root, targetPage, quote));
+        const controller = new AbortController();
+        quoteControllerRef.current = controller;
+        void import('../quoteFlash').then(({ flashQuoteOnPage }) =>
+          flashQuoteOnPage(root, targetPage, quote, 3000, controller.signal),
+        );
       }
     } catch (err: unknown) {
       console.error('[TextbookPdfViewer] jumpToPage 失败:', err);
@@ -256,8 +268,8 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
   }, [onProgressChange]);
 
   const handleViewerDocumentLoad = useCallback((pages: number) => {
-    setLoadedDocument({ url: viewerUrl, pages });
-  }, [viewerUrl]);
+    setLoadedDocument({ source, pages });
+  }, [source]);
 
   const handleRegisterViewerCommands = useCallback((commands: { jumpToPage: (pageIndex: number) => void }) => {
     viewerCommandsRef.current = commands;

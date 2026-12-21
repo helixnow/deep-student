@@ -45,6 +45,9 @@ describe('Sprint writeback with real QBank and VFS repositories', () => {
         readinessBefore: plan.readinessBefore, totalElapsedSeconds: 32, completedItems: [record, record] };
       const settled = sprint.settleSprintSession(request);
       expect(settled.totalCompleted).toBe(1);
+      expect(settled.firstRatingPassedCount).toBe(1);
+      expect(settled.aiHelpOpenedCount).toBeUndefined();
+      expect(settled.firstRatingWithoutAiCount).toBeUndefined();
       expect(qbank.getQuestion(question.id)?.attempt_count).toBe(1);
       expect(qbank.getQuestion(question.id)?.correct_count).toBe(1);
       expect(repos.reviewPlans.getPlan(db, reviewPlan.id)?.total_reviews).toBe(1);
@@ -62,8 +65,10 @@ describe('Sprint writeback with real QBank and VFS repositories', () => {
       const missing = { ...inline, sprintItemId: 'missing-receipt' };
       const noCard = { ...record, sprintItemId: 'no-card', kind: 'fsrs_card' as const, cardStateId: null };
       const mixed = sprint.settleSprintSession({ ...request, planSessionId: inlineSession,
+        aiHelpItemIds: [missing.sprintItemId, inline.sprintItemId, noCard.sprintItemId],
         completedItems: [inline, inline, missing, noCard] });
       expect(mixed).toMatchObject({ totalCompleted: 1, passedCount: 0, unconfirmedCount: 2,
+        aiHelpOpenedCount: 1, firstRatingPassedCount: 0, firstRatingWithoutAiCount: 0,
         byKind: { mistakes: 1, fsrsCards: 0 } });
       expect(qbank.getQuestion(question.id)?.attempt_count).toBe(2);
 
@@ -79,6 +84,15 @@ describe('Sprint writeback with real QBank and VFS repositories', () => {
       expect(result).toMatchObject({ totalCompleted: 1, totalElapsedSeconds: 3720, studyTimeRecordedSeconds: 0 });
       expect(new DailySprintService(host.ctx).settleSprintSession(tracked)).toEqual(result);
       expect(db.all('SELECT * FROM study_time_daily')).toEqual(before);
+
+      const retryId = 'again-then-pass';
+      qbank.submitAnswer(question.id, '', true, `sprint:${retryId}:${inline.sprintItemId}`);
+      const retry = sprint.settleSprintSession({
+        ...tracked, planSessionId: retryId, aiHelpItemIds: [],
+        completedItems: [{ ...inline, rating: 1, passed: false }, inline],
+      });
+      expect(retry).toMatchObject({ totalCompleted: 1, passedCount: 1, againCount: 1,
+        firstRatingPassedCount: 0, firstRatingWithoutAiCount: 0, aiHelpOpenedCount: 0 });
 
       const unconfirmed = sprint.settleSprintSession({ ...request, planSessionId: 'different-session',
         completedItems: [inline, noCard] });

@@ -4,7 +4,7 @@
  * execute entry (not yet on main) and the VFS owners are provider doubles; the
  * chat plugin, its database and stream state are real.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import plugin from '../index.ts';
 import pipeline from '../../chat-pipeline/index.ts';
@@ -407,6 +407,58 @@ describe('send_message.rs retry / edit_and_resend production commands', () => {
   }
   const retryVariant = (args: Record<string, unknown> = {}) => host.invoke('chat_v2_retry_variant',
     { sessionId: SESSION, messageId: 'msg_a1', variantId: 'var_1', ...args });
+
+  const retryBoth = () => host.invoke('chat_v2_retry_variants', { sessionId: SESSION,
+    messageId: 'msg_a1', variantIds: ['var_1', 'var_2'] });
+
+  for (const [kind, run] of [['single', retryVariant], ['batch', retryBoth]] as const) {
+    it(`${kind} variant retry cancelled during preparation leaves a replacement stream and history intact`, async () => {
+      variantMessage('cancelled');
+      const before = getMessage(f.db, 'msg_a1');
+      const state = host.ctx.chatState;
+      const lookup = vi.spyOn(host.ctx.llm, 'getApiConfigs').mockImplementationOnce(async () => {
+        state.cancelStream(SESSION);
+        state.registerStream(SESSION);
+        return [];
+      });
+      try {
+        await expect(run()).rejects.toBe(cmdError('Cancelled'));
+        expect(state.hasActiveStream(SESSION)).toBe(true);
+        expect(getMessage(f.db, 'msg_a1')).toEqual(before);
+        expect(getBlock(f.db, 'blk_v1')?.content).toBe('x');
+        expect(variantCalls).toEqual([]);
+        expect(batchCalls).toEqual([]);
+      } finally {
+        lookup.mockRestore();
+        state.cancelStream(SESSION);
+      }
+    });
+
+    it(`${kind} variant retry keeps the old reply when the original question is missing`, async () => {
+      variantMessage('cancelled');
+      const before = getMessage(f.db, 'msg_a1');
+      f.db.run("DELETE FROM chat_v2_messages WHERE id = 'msg_u1'");
+      await expect(run()).rejects.toBe(cmdError('Validation', 'Cannot find original user message for retry'));
+      expect(getMessage(f.db, 'msg_a1')).toEqual(before);
+      expect(getBlock(f.db, 'blk_v1')?.content).toBe('x');
+      expect(getBlock(f.db, 'blk_keep')?.content).toBe('y');
+      expect(host.ctx.chatState.hasActiveStream(SESSION)).toBe(false);
+    });
+
+    it(`${kind} variant retry rolls back block removal when the message cannot be updated`, async () => {
+      variantMessage('error');
+      const before = getMessage(f.db, 'msg_a1');
+      f.db.run(`CREATE TRIGGER reject_variant_reset BEFORE UPDATE OF variants_json ON chat_v2_messages
+        BEGIN SELECT RAISE(ABORT, 'variant update failed'); END`);
+      await expect(run()).rejects.toBeDefined();
+      expect(getMessage(f.db, 'msg_a1')).toEqual(before);
+      expect(getBlock(f.db, 'blk_v1')?.content).toBe('x');
+      expect(getBlock(f.db, 'blk_keep')?.content).toBe('y');
+      expect(variantCalls).toEqual([]);
+      expect(batchCalls).toEqual([]);
+      expect(host.ctx.chatState.hasActiveStream(SESSION)).toBe(false);
+    });
+  }
 
   it('retry_variant resets the variant, awaits L03 with the session and cancel-key registrations, then releases both', async () => {
     variantMessage('error', { _meta: { chatParams: { temperature: 0.3, maxTokens: 512, enableThinking: true } },

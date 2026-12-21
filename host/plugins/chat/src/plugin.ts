@@ -17,6 +17,7 @@ import type { SendPipelinePort } from './send-message.ts';
 import type { GoalRuntime } from './goal-runtime.ts';
 import type { VariantRetryPipelinePort, VariantsRetryBatchPipelinePort } from './variant-retry.ts';
 import type { DispatchedWorkerCanceller } from './retry-actions.ts';
+import type { RetryAttachmentDeps } from './retry-attachments.ts';
 import type { CompactionPipelinePort } from './compaction-actions.ts';
 import { chatSessionService, chatStateService, chatWorkerRuntimeService } from '../api.ts';
 import type { AutomationSchedulerLike } from './kill-switch.ts';
@@ -136,7 +137,7 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
   },
   // `vfs` is published by dstu.vfs and backs topic-folder provisioning.
   inject: ['storage', 'vfs'],
-  apply(ctx) {
+  async apply(ctx) {
     if (options.platforms?.includes('mobile') === true && ctx.get('agentApproval') === undefined) {
       ctx.provide('agentApproval', new MobileApprovalManager());
     }
@@ -145,7 +146,16 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
     setChatWorkspaceRuntime(options.workspaceRuntime?.() ?? null);
     ctx.effect(() => () => setChatWorkspaceRuntime(null));
     const log = chatLogger(ctx);
-    reconcileChatStartup(ctx.storage, log);
+    // Use the same device identity as record sync. Resolve before registering
+    // commands so startup cannot race a newly admitted stream.
+    let deviceId: string | undefined;
+    try {
+      const id = await ctx.get('paths')?.deviceId?.();
+      if (id?.trim()) deviceId = id;
+    } catch {
+      log.warn('[ChatV2] Device identity unavailable. Skipping recovery of device-owned streams.');
+    }
+    reconcileChatStartup(ctx.storage, log, deviceId);
     const eventOwner = ctx.backendEvents;
     const state = new ChatV2State(log);
     // Streams run detached through spawnTracked: abort them on unload and give the tracked
@@ -175,7 +185,7 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
     });
     let goalRuntime: GoalRuntime | undefined;
     const sessions = createChatSessionService(ctx.storage, log, emergencyHooks, () => tools?.toolExecutors() ?? [],
-      staleAnkiReaper, () => goalRuntime);
+      staleAnkiReaper, () => goalRuntime, deviceId);
     ctx.provide(chatSessionService.name, sessions);
     // grants.rs: ChatV2Database::new restores persisted revocation epochs (max semantics).
     restoreRevocationEpochsFromDb(sessions.database, log);
@@ -255,6 +265,7 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
       stageAttachments = repo;
       registerStageContextAttachmentsCommand(linked, {
         dataDir: ctx.app.dataDir,
+        resources: linked.vfsRepo.resources,
         vfsDatabase: () => ctx.vfs.database,
         attachments: () => repo,
       });
@@ -357,6 +368,15 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
     /** L05 resolver when a workspace provider is loaded (desktop); VFS-only fallback on mobile. */
     const contextResolver = (): AgentVfsResolver =>
       ctx.get('agentVfsResolver') ?? createMobileVfsResolver(ctx);
+    const retryAttachments = (linked: Context): RetryAttachmentDeps => ({
+      getConnection: () => ctx.vfs.database.getConnSafe(),
+      resources: linked.vfsRepo.resources,
+      attachments: linked.vfsRepo.attachments,
+      get storedTextOnly() { return !ctx.get('agentVfsResolver'); },
+      extractDocument: (name, data) => ctx.get('docs')?.extractTextFromBase64(name, data),
+      get resolveContextRefDataToMembers() { return contextResolver().resolveContextRefDataToMembers; },
+      resolveContextRefDataToBlocks: (data, multimodal) => contextResolver().resolveContextRefDataToBlocks(data, multimodal),
+    });
     // send_message.rs retry/edit: only when the real L03 execute entry and every
     // owner they read through (L02 models, L11 resources, L05 resolver) are present.
     ctx.inject(['chatPipeline', 'llm', 'vfsRepo'], linked => {
@@ -365,27 +385,19 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
       const execute = pipeline.execute.bind(pipeline);
       const llm = linked.llm;
       registerChatRetryCommands(linked, {
-        database: sessions.database, state, log, vfsRefs,
+        database: sessions.database, state, log, vfsRefs, deviceId,
         superSession: () => {
           const service = subagent as Partial<DispatchedWorkerCanceller> | undefined;
           return typeof service?.cancelWorkersDispatchedIn === 'function' ? service as DispatchedWorkerCanceller : undefined;
         },
         pipeline: { execute },
         llm: { getApiConfigs: () => llm.getApiConfigs(), selectModelFor: (...args) => llm.selectModelFor(...args) },
-        contextRefs: {
-          getConnection: () => ctx.vfs.database.getConnSafe(),
-          resources: linked.vfsRepo.resources,
-          resolveContextRefDataToBlocks: (data, multimodal) => contextResolver().resolveContextRefDataToBlocks(data, multimodal),
-        },
+        contextRefs: retryAttachments(linked),
       });
       registerChatContinueCommand(linked, {
         database: sessions.database, state, log, pipeline: { execute },
         llm: { getApiConfigs: () => llm.getApiConfigs(), selectModelFor: (...args) => llm.selectModelFor(...args) },
-        contextRefs: {
-          getConnection: () => ctx.vfs.database.getConnSafe(),
-          resources: linked.vfsRepo.resources,
-          resolveContextRefDataToBlocks: (data, multimodal) => contextResolver().resolveContextRefDataToBlocks(data, multimodal),
-        },
+        contextRefs: retryAttachments(linked),
       });
     });
     // send_message.rs chat_v2_send_message / chat_v2_wake_session: only with the real L03 execute entry.
@@ -416,9 +428,9 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
       const executeVariantRetry = pipeline.executeVariantRetry.bind(pipeline);
       const llm = linked.llm;
       registerChatVariantRetryCommand(linked, {
-        database: sessions.database, state, log, pipeline: { executeVariantRetry },
+        database: sessions.database, state, log, deviceId, pipeline: { executeVariantRetry },
         llm: { getApiConfigs: () => llm.getApiConfigs(), selectModelFor: (...args) => llm.selectModelFor(...args) },
-        resources: { getConnection: () => ctx.vfs.database.getConnSafe(), resources: linked.vfsRepo.resources },
+        resources: retryAttachments(linked),
         resolveContextRefDataToContent: (data, multimodal) => contextResolver().resolveContextRefDataToContent(data, multimodal),
       });
     });
@@ -428,14 +440,14 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
       const executeVariantsRetryBatch = pipeline.executeVariantsRetryBatch.bind(pipeline);
       const llm = linked.llm;
       registerChatVariantsRetryCommand(linked, {
-        database: sessions.database, state, log, pipeline: { executeVariantsRetryBatch },
+        database: sessions.database, state, log, deviceId, pipeline: { executeVariantsRetryBatch },
         llm: { getApiConfigs: () => llm.getApiConfigs(), selectModelFor: (...args) => llm.selectModelFor(...args) },
-        resources: { getConnection: () => ctx.vfs.database.getConnSafe(), resources: linked.vfsRepo.resources },
+        resources: retryAttachments(linked),
         resolveContextRefDataToContent: (data, multimodal) => contextResolver().resolveContextRefDataToContent(data, multimodal),
       });
     });
     registerChatCommands({
-      ctx, state, log, settings, approvalManager, automation, vfs, runtimeRoots,
+      ctx, state, log, deviceId, settings, approvalManager, automation, vfs, runtimeRoots,
       planGateManager, superSession, workspaceCoordinator, ocrManager: () => ocr, goals: () => goalRuntime,
       appVersion: ctx.app.version,
       vfsRefs, cleanupRuntimeRoots: sessionId => chatWorkspaceRuntime().cleanupSessionRuntimeRoots(ctx.app.dataDir, sessionId),

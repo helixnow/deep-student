@@ -7,11 +7,11 @@ import type { ChatMessage, ChatSession, Variant } from '../api.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { SessionExportOptions, SessionExportSummary } from '../api.ts';
 import { ChatV2Error } from './error.ts';
-import { rustTrim, rustTrimEnd, utf8ByteLength } from '../../../platform/util/index.ts';
+import { rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
 import { nowEpochNanos, toRfc3339, toRfc3339SecsZ } from '../../../platform/time/index.ts';
 import type { ChatLogger } from './logger.ts';
 import { getSession } from '../repository/sessions.ts';
-import { getSessionMessages } from '../repository/messages.ts';
+import { getSessionMessages, loadSessionMessagesWindow } from '../repository/messages.ts';
 import { getMessageBlocks, toWireBlock } from '../repository/blocks.ts';
 import { loadSessionState } from '../repository/session-state.ts';
 import { listCompactions, type CompactionRecord } from '../repository/compactions.ts';
@@ -131,7 +131,7 @@ function stripVariant(variant: Variant): Variant {
 }
 
 /** `strip_attachment_previews` (session_export.rs:291-301). */
-function stripAttachmentPreviews(message: Record<string, unknown>): void {
+function stripAttachmentPreviews(message: { attachments?: unknown }): void {
   const attachments = message.attachments;
   if (!Array.isArray(attachments)) return;
   for (const attachment of attachments) {
@@ -272,6 +272,52 @@ function exportValue(value: unknown, redact: boolean): unknown {
   return redact ? redactSecrets(json) : json;
 }
 
+/** Only call on fresh repository results. Runtime prompts must not travel with a conversation. */
+export function redactExportSession(session: ChatSession): void {
+  const metadata = session.metadata;
+  if (metadata && typeof metadata === 'object') {
+    for (const key of ['groupSystemPromptSnapshot', 'system_prompt', 'systemPrompt',
+      'availableSkillsSnapshot', 'memoryKernelSnapshot']) {
+      delete (metadata as Record<string, unknown>)[key];
+    }
+    redactSecrets(metadata);
+  }
+}
+
+/** Use the same ordered window for the file and the paged snapshot. The history
+ * reader tolerates malformed rows, but a successful export must not drop them. */
+export function loadExportPage(
+  db: DatabaseHandle, sessionId: string, offset: number, limit: number,
+  format: 'markdown' | 'json' | 'snapshot', log?: ChatLogger,
+) {
+  const page = loadSessionMessagesWindow(db, sessionId, offset, limit, null, log);
+  if (page.messages.length !== Math.min(limit, Math.max(0, page.total - offset))) {
+    throw new ChatV2Error('Validation', 'Could not read all messages for export');
+  }
+  const blocks = page.blocks.map(toWireBlock);
+  if (format !== 'markdown') {
+    const owners = new Map(blocks.map(block => [block.id, block.messageId]));
+    for (const message of page.messages) {
+      for (const id of referencedBlockIds(message, true)) {
+        if (owners.get(id) !== message.id) throw new ChatV2Error('Validation', 'Missing or mismatched message block');
+      }
+      // Ordinary JSON contains references. A migration snapshot keeps embedded attachments.
+      if (format === 'json') stripAttachmentPreviews(message);
+      if (message._meta) delete message._meta.responseReasoningItems;
+      redactSecrets(message);
+    }
+    redactSecrets(blocks);
+  }
+  return { messages: page.messages, blocks, total: page.total };
+}
+
+/** An attachment label is plain text, even if a filename contains Markdown syntax. */
+function attachmentLabel(name: string): string {
+  const text = name.replace(/[\r\n]+/g, ' ').trim();
+  const fence = '`'.repeat((text.match(/`+/g) ?? []).reduce((n, run) => Math.max(n, run.length + 1), 1));
+  return `- Attachment: ${fence} ${text} ${fence}\n`;
+}
+
 /** `render_markdown` (export_handlers.rs:176-257). */
 export function renderSessionMarkdown(
   session: ChatSession,
@@ -292,24 +338,26 @@ export function renderSessionMarkdown(
 
   for (const message of messages) {
     out += `\n## ${message.role === 'user' ? 'User' : 'Assistant'}\n\n`;
+    for (const attachment of message.attachments ?? []) out += attachmentLabel(attachment.name || attachment.id);
+    for (const ref of message._meta?.contextSnapshot?.userRefs ?? []) {
+      out += attachmentLabel(ref.displayName || ref.resourceId);
+    }
+    if (message.attachments?.length || message._meta?.contextSnapshot?.userRefs?.length) out += '\n';
     for (const blockId of activeBlockIds(message)) {
       const block = blockMap.get(blockId);
-      if (!block) continue;
+      if (block?.messageId !== message.id) throw new ChatV2Error('Validation', 'Missing or mismatched message block');
       if (block.type === 'content') {
         if (block.content !== null && block.content !== undefined && rustTrim(block.content) !== '') {
-          out += `${rustTrimEnd(block.content)}\n\n`;
+          out += `${block.content}\n\n`;
         }
       } else if (block.type === 'thinking') {
         if (includeThinking && block.content !== null && block.content !== undefined && rustTrim(block.content) !== '') {
-          out += `<details><summary>Thinking</summary>\n\n${rustTrimEnd(block.content)}\n\n</details>\n\n`;
+          out += `<details><summary>Thinking</summary>\n\n${block.content}\n\n</details>\n\n`;
         }
       } else {
         const toolLabel = block.toolName !== null && block.toolName !== undefined
           ? `${block.type} (${block.toolName})` : block.type;
         out += `*[${toolLabel}: ${block.status}]*\n\n`;
-        if (block.error !== null && block.error !== undefined && rustTrim(block.error) !== '') {
-          out += `> Error: ${rustTrim(block.error)}\n\n`;
-        }
       }
     }
   }
@@ -333,8 +381,8 @@ export function exportSessionResponse(
   }
   const session = getSession(db, sessionId);
   if (!session) throw new ChatV2Error('SessionNotFound', sessionId);
-  const messages = getSessionMessages(db, sessionId, log);
-  const blocks = getSessionSessionBlocks(db, sessionId, log);
+  const { messages, blocks } = loadExportPage(db, sessionId, 0, Number.MAX_SAFE_INTEGER, format, log);
+  if (format === 'json') redactExportSession(session);
   const messageCount = messages.length;
   const content = format === 'json'
     ? JSON.stringify({
@@ -344,12 +392,6 @@ export function exportSessionResponse(
     }, null, 2)
     : renderSessionMarkdown(session, messages, blocks, includeThinking ?? false);
   return { sessionId, format, content, messageCount };
-}
-
-/** All blocks of a session, wire shape (Rust `get_session_blocks_v2`). */
-function getSessionSessionBlocks(db: DatabaseHandle, sessionId: string, log?: ChatLogger): ReturnType<typeof toWireBlock>[] {
-  return getSessionMessages(db, sessionId, log)
-    .flatMap(message => getMessageBlocks(db, message.id, log).map(toWireBlock));
 }
 
 export type { CompactionRecord };

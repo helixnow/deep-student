@@ -4,6 +4,7 @@
  */
 
 import type { StateCreator } from 'zustand/vanilla';
+import { nanoid } from 'nanoid';
 import type { MindMapDocument } from '../types';
 import { mergeRanges, validateRanges } from '../utils/node/blankRanges';
 import { buildCompletedVisibilityIndex, resolveVisibleIdFromIndex } from '../utils/hideCompleted';
@@ -15,6 +16,8 @@ import type {
 } from './mindmapStoreTypes';
 import { getCachedNodeIndex } from './mindmapStoreHelpers';
 import {
+  readDraft,
+  removeDraftFromStorage,
   stripTransientAutoFoldsFromDocument,
   writeDraft,
   type MindMapDraftPayload,
@@ -43,6 +46,7 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
   let retrySaveTimer: ReturnType<typeof setTimeout> | null = null;
   /** 保存中再次请求或冲突刷新遇到正在编辑的节点时置位，等待保存完成或编辑器关闭后补存。 */
   let pendingSaveRequested = false;
+  let inlineEditor: ((finish: boolean) => void) | null = null;
   let documentGeneration = 0;
   // 仅由实际编辑根节点产生。替换文档、读入文件和保存子节点都不申请改名。
   let editedRootText: string | undefined;
@@ -55,7 +59,15 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
   let measuredFlushTimer: ReturnType<typeof setTimeout> | null = null;
   let measuredFirstQueuedAt: number | null = null;
   const measuredHeightsQueue = new Map<string, number>();
-  const lastDraftVersionByMindmap = new Map<string, number>();
+  const lastDraftByMindmap = new Map<string, { version: number; draftId?: string }>();
+  // 保存回包或丢弃时，另一分栏可能已写入同一资源的草稿。只清自己的或本次恢复的那份。
+  const clearOwnDraft = (mindmapId: string) => {
+    const last = lastDraftByMindmap.get(mindmapId);
+    if (!last) return;
+    const draft = readDraft(mindmapId);
+    if (draft && draft.draftId === last.draftId) removeDraftFromStorage(mindmapId);
+    lastDraftByMindmap.delete(mindmapId);
+  };
   /** 大导图首开智能自动折叠记录的瞬态节点 ID（用户未显式改动前在持久化落盘时自动剥离） */
   const autoFoldedNodeIds = new Set<string>();
   /**
@@ -150,16 +162,20 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     const s = get();
     if (!s.isDirty || !s.mindmapId) return false;
 
-    const lastVersion = lastDraftVersionByMindmap.get(s.mindmapId);
+    const lastVersion = lastDraftByMindmap.get(s.mindmapId)?.version;
     if (!force && lastVersion === s._documentVersion) return true;
 
     const draft = buildDraftPayload();
-    if (!draft || !writeDraft(draft)) {
-      lastDraftVersionByMindmap.delete(s.mindmapId);
-      return false;
+    if (!draft) return false;
+    const complete = writeDraft(draft);
+    if (complete || readDraft(s.mindmapId)?.draftId === draft.draftId) {
+      // 精简版仍属于本次写入，但不能命中版本缓存，后续须重试完整草稿。
+      lastDraftByMindmap.set(s.mindmapId, {
+        version: complete ? s._documentVersion : -1,
+        draftId: draft.draftId,
+      });
     }
-    lastDraftVersionByMindmap.set(s.mindmapId, s._documentVersion);
-    return true;
+    return complete;
   };
 
   const scheduleDraftPersist = () => {
@@ -258,6 +274,7 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     const rawDoc = overrides?.document ?? s.document;
     return {
       mindmapId: s.mindmapId,
+      draftId: nanoid(),
       // frozen 树剥离未触碰的首开瞬态自动折叠后直接由 JSON.stringify 写入草稿
       document: stripTransientAutoFolds(rawDoc),
       currentView: overrides?.currentView ?? s.currentView,
@@ -465,8 +482,10 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
         state.viewRootId = null;
       }
     }
-    // 焦点兜底链：快照 → 文档 meta.lastFocusId → 根
-    if (!state.focusedNodeId || !nodeById.has(state.focusedNodeId)) {
+    // 多选时明确清空单点焦点，撤销后不能用根节点抢走选区的视口。
+    if (entry.ui?.focusedNodeId === null && state.selection.length > 1) {
+      state.focusedNodeId = null;
+    } else if (!state.focusedNodeId || !nodeById.has(state.focusedNodeId)) {
       const metaFocusId = state.document.meta?.lastFocusId;
       state.focusedNodeId =
         metaFocusId && nodeById.has(metaFocusId) ? metaFocusId : state.document.root.id;
@@ -477,6 +496,15 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
   }
 
   return {
+    registerInlineEditor(commit: (finish: boolean) => void) {
+      inlineEditor = commit;
+      return () => {
+        if (inlineEditor !== commit) return false;
+        inlineEditor = null;
+        return true;
+      };
+    },
+    commitInlineEditor: (finish = false) => inlineEditor?.(finish),
     get pendingSaveRequested(): boolean {
       return pendingSaveRequested;
     },
@@ -488,6 +516,7 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     },
     set documentGeneration(value: number) {
       documentGeneration = value;
+      inlineEditor = null;
       editedRootText = undefined;
       searchPreview = null;
     },
@@ -536,7 +565,8 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     MAX_SAVE_AUTO_RETRIES,
     SAVE_RETRY_BASE_DELAY_MS,
     measuredHeightsQueue,
-    lastDraftVersionByMindmap,
+    lastDraftByMindmap,
+    clearOwnDraft,
     autoFoldedNodeIds,
     searchFrame,
     searchOrigin,

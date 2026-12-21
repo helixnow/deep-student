@@ -102,6 +102,125 @@ describe('mobile chat attachment staging', () => {
     ]);
   });
 
+  it('does not inject cached file text when the linked resource is in the trash', async () => {
+    db.db.exec(`CREATE TEMP TABLE resources (id TEXT, deleted_at TEXT);
+      CREATE TEMP TABLE files (id TEXT, resource_id TEXT, extracted_text TEXT, deleted_at TEXT);
+      INSERT INTO resources VALUES ('res_lecture', 'now');
+      INSERT INTO files VALUES ('lecture', 'res_lecture', 'lecture text', NULL);`);
+    const cached = { name: '讲义.pdf', mimeType: 'application/pdf', extractedText: 'lecture text' };
+    sources.set('lecture', cached);
+    const resolver = createMobileVfsResolver(host.ctx);
+    const ref = { type: 'file' as const, name: cached.name, sourceId: 'lecture', resourceHash: 'hash' };
+    const content = async () => (await resolver.resolveVfsRefToContent(ref, false)).textContents.join('');
+    expect(await content()).toContain('[文件文本在移动端不可注入]');
+    db.db.exec('UPDATE resources SET deleted_at=NULL');
+    expect(await content()).toContain('lecture text');
+  });
+
+  it('hydrates once before reading earlier notes in a mixed image batch', async () => {
+    db.db.exec(`CREATE TEMP TABLE notes (id TEXT, resource_id TEXT, title TEXT, deleted_at TEXT);
+      CREATE TEMP TABLE resources (id TEXT, data TEXT, deleted_at TEXT);
+      INSERT INTO notes VALUES ('note_a', 'res_a', '笔记', NULL);
+      INSERT INTO resources VALUES ('res_a', '撤回的正文', NULL)`);
+    const resolver = createMobileVfsResolver(host.ctx);
+    const note = { type: 'note' as const, name: '笔记', sourceId: 'note_a', resourceHash: '' };
+    const image = { type: 'image' as const, name: '照片.png', sourceId: 'image', resourceHash: '' };
+    const excerpt = { ...note, type: 'retrieval' as const, snippet: '原有摘录' };
+    const fs = mobileLocalRuntime(host.ctx).chat;
+    const ready = fs.readyForAttachments!;
+    const hydrate = vi.fn(async () => {
+      await ready();
+      db.db.exec("UPDATE notes SET deleted_at='now'");
+    });
+    fs.readyForAttachments = hydrate;
+    try {
+      const groups = await resolver.resolveContextRefDataToMembers({ refs: [note, image, excerpt, image] }, true);
+      expect(hydrate).toHaveBeenCalledOnce();
+      expect(groups).toMatchObject([[], [{ type: 'image' }], [{ text: expect.stringContaining('原有摘录') }], [{ type: 'image' }]]);
+      db.db.exec('UPDATE notes SET deleted_at=NULL');
+      expect((await resolver.resolveVfsRefToContent(note, false)).textContents.join('')).toContain('撤回的正文');
+    } finally { fs.readyForAttachments = ready; }
+  });
+
+  it('rechecks earlier files after the last OPFS write and keeps independent failures in order', async () => {
+    db.db.exec(`CREATE TEMP TABLE files (id TEXT, status TEXT);
+      INSERT INTO files VALUES ('image', 'ready'), ('lecture', 'ready')`);
+    const fs = mobileLocalRuntime(host.ctx).chat;
+    const wait = fs.waitForWrite!;
+    fs.waitForWrite = async path => {
+      await wait(path);
+      if (path.endsWith('讲义.pdf')) db.db.exec("UPDATE files SET status='deleted' WHERE id='image'");
+    };
+    try {
+      const result = await stage('race', 'image', 'missing', 'lecture');
+      expect(result.attachments).toMatchObject([{ sourceId: 'lecture' }]);
+      expect(result.failures).toMatchObject([
+        { sourceId: 'image', error: 'Attachment source not found in VFS: image' },
+        { sourceId: 'missing', error: 'Attachment source not found in VFS: missing' },
+      ]);
+      expect(result.observedItems).toBe(3);
+      expect(JSON.stringify(result)).not.toContain('照片.png');
+    } finally { fs.waitForWrite = wait; }
+    db.db.exec("UPDATE files SET status='ready'");
+    expect((await stage('race', 'image', 'lecture')).attachments).toMatchObject([{ sourceId: 'image' }, { sourceId: 'lecture' }]);
+  });
+
+  it('keeps the original missing-source feedback if revalidation throws a private path', async () => {
+    const fs = mobileLocalRuntime(host.ctx).chat;
+    const wait = fs.waitForWrite!;
+    const repo = host.ctx.vfsRepo.attachments;
+    const lookup = repo.getById.bind(repo);
+    let rechecking = false;
+    const read = vi.spyOn(repo, 'getById').mockImplementation((conn, id, options) => {
+      if (rechecking && id === 'image') throw new Error('/private/synthetic/db.sqlite');
+      return lookup(conn, id, options);
+    });
+    fs.waitForWrite = async path => { await wait(path); rechecking = true; };
+    try {
+      const result = await stage('error', 'image', 'lecture');
+      expect(result.failures).toMatchObject([{ sourceId: 'image', error: 'Attachment source not found in VFS: image' }]);
+      expect(result.attachments).toMatchObject([{ sourceId: 'lecture' }]);
+      expect(JSON.stringify(result)).not.toContain('/private/');
+    } finally {
+      fs.waitForWrite = wait;
+      read.mockRestore();
+    }
+    expect((await stage('error', 'image')).failures).toEqual([]);
+  });
+
+  it('keeps cold-start errors private and permits a fresh attempt', async () => {
+    const fs = mobileLocalRuntime(host.ctx).chat;
+    const ready = fs.readyForAttachments;
+    fs.readyForAttachments = async () => { throw new Error('/private/synthetic/index'); };
+    try {
+      await expect(stage('startup', 'image')).rejects.toBe('Could not prepare the attachment. Please retry.');
+    } finally { fs.readyForAttachments = ready; }
+    expect((await stage('startup', 'image')).failures).toEqual([]);
+  });
+
+  it('rebuilds the persisted manifest if an item disappears during its OPFS write', async () => {
+    const ids = Array.from({ length: 64 }, (_, i) => `document_${i}`);
+    ids.forEach((id, i) => sources.set(id, { name: id + '.txt', mimeType: 'text/plain', data: btoa(String(i)) }));
+    const fs = mobileLocalRuntime(host.ctx).chat;
+    const write = fs.writeText;
+    const paths = new Set<string>();
+    fs.writeText = async (path, text) => {
+      paths.add(path);
+      await write(path, text);
+      sources.delete('image');
+    };
+    try {
+      const result = await stage('manifest', 'image', ...ids);
+      expect(result.failures).toMatchObject([{ sourceId: 'image', error: 'Attachment source not found in VFS: image' }]);
+      expect(result.attachments.map(item => item.sourceId)).toEqual(ids);
+      expect(result.corpusManifest?.manifest.totalCount).toBe(ids.length);
+      expect(paths.size).toBe(1);
+      const stored = await files.readText([...paths][0]!);
+      expect(stored).not.toContain('照片.png');
+      expect(JSON.parse(stored)).toEqual(result.corpusManifest?.manifest);
+    } finally { fs.writeText = write; }
+  });
+
   it('keeps import and cleanup scoped to one session, including read-only lookups', async () => {
     const runtime = mobileLocalRuntime(host.ctx);
     const roots = createMobileSessionRoots(runtime.chat);

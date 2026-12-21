@@ -417,6 +417,13 @@ describe('Rust vfs/unified_retriever.rs tests', () => {
     expect(mixed.length).toBeLessThanOrEqual(16);
   });
 
+  it('keeps bigrams for a contiguous title before the bounded SQL scan', () => {
+    const terms = extractLexicalTerms('星桥口译期末归档定稿，材料交到哪里、封面什么颜色？');
+    expect(terms).toEqual(expect.arrayContaining(['星桥', '口译', '期末', '归档', '定稿']));
+    expect(terms.filter(t => t === '星桥口译期末归档定稿')).toHaveLength(1);
+    expect(terms.length).toBeLessThanOrEqual(16);
+  });
+
   it('bm25_query_terms_drop_question_words', () => {
     const terms = bm25QueryTerms('傅里叶变换有哪些性质');
     expect(terms).toContain('变换');
@@ -679,6 +686,18 @@ describe('Rust vfs/unified_retriever.rs SQLite route tests', () => {
     }
   });
 
+  it('matches calendar month spellings without modifying the stored excerpt', async () => {
+    const { db, blobsDir } = freshDb();
+    const text = '2031-03-12 水彩工作坊展览通知';
+    const current = insertLexicalUnit(db, 'note_current', text);
+    insertLexicalUnit(db, 'note_previous', '2030年3月12日 水彩工作坊展览通知');
+    const query = '2031年三月的水彩工作坊展览通知';
+    expect(extractLexicalTerms(query)).not.toContain('31');
+    const hits = await executeFtsRoute(db, query, textRequest(query, 10), 10, blobsDir);
+    expect(hits[0]!.identity.resourceId).toBe(current.resourceId);
+    expect(hits[0]!.text).toBe(text);
+  });
+
   it('lexical_route_uses_keywords_from_long_multimodal_observation', async () => {
     const { db, blobsDir } = freshDb();
     const target = insertLexicalUnit(
@@ -844,6 +863,28 @@ describe('Rust vfs/unified_retriever.rs SQLite route tests', () => {
     ], route, request, blobsDir);
     expect(hits).toHaveLength(2);
     expect(hits[0]!.embeddingId).toBe('active-row');
+    expect(hits[1]!.text).toBe('second active ledger text');
+    const base = row('active-row', 'unit-active', 1, 0);
+    const hostile = await lanceRowsToHits(db, [
+      { ...base, unit_id: 'unit-active-generation-four' },
+      { ...base, generation: 2 },
+      { ...base, index_profile_id: 'another-profile' },
+      { ...base, chunk_index: 5 },
+      { ...base, resource_id: 'another-resource' },
+      { ...base, score: NaN },
+      { ...base, text: 'wrong payload', source_id: 'note_wrong', metadata_json: '{"blob_hash":"wrong","page_index":9}' },
+    ], route, request, blobsDir);
+    expect(hostile).toHaveLength(1);
+    expect(hostile[0]).toMatchObject({
+      text: 'active ledger text', sourceId, blobHash: null, metadata: null, identity: { pageIndex: 0 },
+    });
+    expect(await lanceRowsToHits(db, [base], route, { ...request, resourceIds: ['elsewhere'] }, blobsDir)).toEqual([]);
+    db.run("UPDATE resources SET index_hash = 'previous-hash' WHERE id = ?1", [resourceId]);
+    expect(await lanceRowsToHits(db, [base], route, request, blobsDir)).toEqual([]);
+    expect(await executeFtsRoute(db, 'active', request, 10, blobsDir)).toEqual([]);
+    db.run("UPDATE resources SET index_hash = hash WHERE id = ?1", [resourceId]);
+    db.run("UPDATE vfs_index_units SET text_state = 'pending', text_content = 'revised' WHERE id = 'unit-active'");
+    expect(await lanceRowsToHits(db, [base], route, request, blobsDir)).toEqual([]);
     expect(hits.every((hit) => hit.folderId === 'fld_canonical')).toBe(true);
   });
 });
@@ -953,6 +994,7 @@ describe('RF-W04-blob-relative-path-escape: synced blobs.relative_path cannot po
         profileId,
         dimension: 128,
       });
+      harness.db.run('UPDATE vfs_index_units SET image_blob_hash = ?2 WHERE id = ?1', [unitId, hash]);
       rows.push({
         embedding_id: `row_${hash}`,
         resource_id: resourceId,
@@ -971,6 +1013,19 @@ describe('RF-W04-blob-relative-path-escape: synced blobs.relative_path cannot po
     }
     return rows;
   }
+
+  it('rechecks active segment bindings when a withdrawal overlaps asynchronous image lookup', async () => {
+    const harness = freshDb();
+    blobFixture(harness);
+    const profileId = registerWithModel(harness.db, 128, 'text', 'model-text', 'Text embedding').active_profile_id!;
+    const rows = vectorRows(harness, profileId);
+    const hits = await lanceRowsToHits(harness.db, rows, { routeId: 'text', profileId, dimension: 128 },
+      textRequest('vector', 10), harness.blobsDir, async () => {
+        harness.db.run("UPDATE resources SET index_state='disabled'");
+        return true;
+      });
+    expect(hits).toEqual([]);
+  });
 
   it('RF-W04-blob-relative-path-escape: vector route drops escaping image paths and keeps the hit', async () => {
     const harness = freshDb();
@@ -1119,4 +1174,27 @@ describe('BUG-02 / BUG-07 regression tests', () => {
     const substringHeadPlusLateToken = `${'scatter '.repeat(15_000)}cat`;
     expect(bm25Scores(['cat'], [substringHeadPlusLateToken, 'unrelated'])[0]).toBeGreaterThan(0);
   });
+});
+
+it('follows a visible notice number within the original resource scope, without partial or recursive matches', async () => {
+  const { db, blobsDir } = freshDb();
+  const start = insertLexicalUnit(db, 'start', 'campus notice AC-72');
+  const next = insertLexicalUnit(db, 'next', 'AC-72 relocated');
+  insertLexicalUnit(db, 'near', 'AC-720 another notice');
+  insertLexicalUnit(db, 'list', 'AC-72 and BC-53');
+  insertLexicalUnit(db, 'other', 'BC-53 closure');
+  const query = textRequest('campus', 10);
+  const search = async (ids: string[] | null) => (await executeFtsRoute(db, 'campus',
+    { ...query, resourceIds: ids }, 10, blobsDir)).map(hit => hit.identity.resourceId);
+  expect(await search(null)).toEqual([start.resourceId, next.resourceId]);
+  expect(await search([start.resourceId])).toEqual([start.resourceId]);
+  expect(await search([next.resourceId])).toEqual([]);
+});
+
+it('does not expand a room code into unrelated material', async () => {
+  const { db, blobsDir } = freshDb();
+  const a = insertLexicalUnit(db, 'first', 'chemistry lab A-101');
+  insertLexicalUnit(db, 'second', 'A-101 relocated');
+  const hits = await executeFtsRoute(db, 'chemistry', textRequest('chemistry', 10), 10, blobsDir);
+  expect(hits.map(hit => hit.identity.resourceId)).toEqual([a.resourceId]);
 });

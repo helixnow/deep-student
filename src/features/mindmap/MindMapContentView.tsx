@@ -1,4 +1,4 @@
-import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import './init';
 import { useShallow } from 'zustand/react/shallow';
 import { useTranslation } from 'react-i18next';
@@ -47,6 +47,7 @@ import { OutlineView, type OutlineViewHandle } from './views/OutlineView';
 import { MindMapView, type MindMapViewHandle } from './views/MindMapView';
 import { MindMapStagingTray } from './components/mindmap/MindMapStagingTray';
 import { MindMapToolbar, type MindMapToolbarPanel } from './components/shell/MindMapToolbar';
+import { LargePngDialog, type LargePngDialogHandle } from './components/shell/LargePngDialog';
 import {
   MindMapFormatDock,
   MindMapSearchBanner,
@@ -224,6 +225,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       autoExcerptEnabled: s.autoExcerptEnabled,
       stagingTrayOpen: s.stagingTrayOpen,
       viewRootId: s.viewRootId,
+      touchMultiSelectMode: s.touchMultiSelectMode,
       styleId: s.styleId,
       docRootTitle: s.document.root.text,
       fileTitle: s.metadata?.title,
@@ -266,7 +268,8 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   const [showSearch, setShowSearch] = useState(false);
   const [searchInput, setSearchInput] = useState('');
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [isLoadingDoc, setIsLoadingDoc] = useState(false);
+  // 已有资源首帧就等待文档，避免先为默认根节点挂载并布局一次画布。
+  const [isLoadingDoc, setIsLoadingDoc] = useState(Boolean(resourceId));
   const importAsNewRef = useRef(true);
   const [showImportConfirm, setShowImportConfirm] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
@@ -284,7 +287,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   const outlineViewRef = useRef<OutlineViewHandle>(null);
   const mindMapViewRef = useRef<MindMapViewHandle>(null);
   const outlineResumeRef = useRef<OutlineResumePoint | null>(null);
-  const outlineEntryVersion = useRef<number | null>(null);
+  const outlineEntry = useRef<{ version: number; focus: string | null } | null>(null);
   const isCoarsePointer = useCoarsePointer();
   const isMobileScreen = useMobileScreen();
   const normalizedView: 'outline' | 'mindmap' = currentView === 'outline' ? 'outline' : 'mindmap';
@@ -368,7 +371,8 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       const prev = state.currentView;
       if (prev === next) return;
 
-      const active = window.document.activeElement;
+      const focused = window.document.activeElement;
+      const active = containerRef.current?.contains(focused) ? focused : null;
       if (prev === 'outline') outlineResumeRef.current = captureOutlineResumePoint(active);
       if (
         active instanceof HTMLElement &&
@@ -376,22 +380,20 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       ) {
         active.blur();
       }
-      if (state.editingNodeId) state.setEditingNodeId(null);
-      if (state.editingNoteNodeId) state.setEditingNoteNodeId(null);
-
       if (prev === 'outline') {
         state.setViewViewport('outline', { scrollTop: outlineViewRef.current?.getScrollTop() ?? 0 });
-        // Blur may have committed the last outline title. A changed tree no longer fits
-        // the touch viewport saved before editing. Keep a user's pan on plain switches.
+        // 未改内容、未换焦点时保留手势调整后的视口。改过树或另选了主题时按新焦点定位。
         const current = storeApi.getState();
         if (
           isCoarsePointer && current.viewports.mindmap &&
-          outlineEntryVersion.current !== null && outlineEntryVersion.current !== current._documentVersion
+          outlineEntry.current && (outlineEntry.current.version !== current._documentVersion ||
+            outlineEntry.current.focus !== current.focusedNodeId)
         ) {
           storeApi.setState({ viewports: { ...current.viewports, mindmap: undefined } });
         }
       } else if (prev === 'mindmap') {
-        outlineEntryVersion.current = storeApi.getState()._documentVersion;
+        const current = storeApi.getState();
+        outlineEntry.current = { version: current._documentVersion, focus: current.focusedNodeId };
         try {
           const vp = mindMapViewRef.current?.getViewport();
           if (vp) state.setViewViewport('mindmap', vp);
@@ -410,7 +412,9 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
         if (targetId) {
           window.requestAnimationFrame(() => {
             const current = storeApi.getState();
-            if (current.document !== state.document || current.currentView !== 'outline') return;
+            // 引用回链可能在切视图后立即定位，即使祖先已展开、文档引用未变。
+            if (current.document !== state.document || current.currentView !== 'outline' ||
+                current.nodeLocateRequest !== state.nodeLocateRequest) return;
             current.setFocusedNodeId(targetId);
             outlineViewRef.current?.scrollFocusedIntoView();
           });
@@ -518,6 +522,25 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
 
   const handleToggleMasteryOverlay = useCallback(() => setShowMasteryOverlay((p) => !p), []);
 
+  const handleFitView = useCallback(() => {
+    window.requestAnimationFrame(() => mindMapViewRef.current?.fitView());
+  }, []);
+
+  const showTouchPreview = overlayPanel === 'structure' || overlayPanel === 'style';
+  useEffect(() => {
+    if (showTouchPreview) handleFitView();
+  }, [showTouchPreview, handleFitView]);
+
+  const handleToolbarPanelChange = useCallback((panel: MindMapToolbarPanel) => {
+    if (isCoarsePointer && (panel === 'structure' || panel === 'style')) {
+      setActivePanel(null);
+      setOverlayPanel(current => current === panel ? null : panel);
+      return;
+    }
+    if (panel) setOverlayPanel(null);
+    setActivePanel(panel);
+  }, [isCoarsePointer]);
+
   const handleToggleMobileFormat = useCallback(() => {
     setMobileFormatOpen((prev) => {
       const next = !prev;
@@ -533,8 +556,8 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
 
   const handleStagePointerDownCapture = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      // 仅在移动端窄屏（顶栏 Aa 开关可见）允许点击空白画布收起格式条，防止平板触屏误收后无入口恢复
-      if (!isMobileScreen || !mobileFormatOpen) return;
+      // 手机横屏也可用 Aa 开关。宽屏常驻格式条不依赖这个开关。
+      if (!mobileFormatOpen) return;
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
       if (
@@ -546,7 +569,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       }
       setMobileFormatOpen(false);
     },
-    [isMobileScreen, mobileFormatOpen],
+    [mobileFormatOpen],
   );
 
   useEffect(() => {
@@ -653,7 +676,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     }, BACK_PRIORITY.overlay);
   }, [handleCloseSearch, handleExitPresentation, isActive, storeApi, topOverlayBackKey]);
 
-  const topViewBackKey = reciteMode ? 'recite' : viewRootId ? `focus:${viewRootId}` : null;
+  const topViewBackKey = reciteMode ? 'recite' : slice.touchMultiSelectMode ? 'multi' : viewRootId ? `focus:${viewRootId}` : null;
 
   useEffect(() => {
     if (isActive === false || !topViewBackKey) return;
@@ -661,6 +684,11 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       const state = storeApi.getState();
       if (state.reciteMode) {
         state.setReciteMode(false);
+        return true;
+      }
+      if (state.touchMultiSelectMode) {
+        if (state.touchMoveTargetPending) state.setTouchMoveTargetPending(false);
+        else state.setTouchMultiSelectMode(false);
         return true;
       }
       if (!state.viewRootId) return false;
@@ -687,6 +715,9 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   }, [isActive, resourceId, storeApi]);
 
   const documentLoadRequestRef = useRef(0);
+  // 宿主重渲染或语言变化只更新回调，不能重新加载同一导图并清空编辑/撤销历史。
+  const loadCallbacks = useRef({ onReady, onLoadError, t });
+  loadCallbacks.current = { onReady, onLoadError, t };
   const tryLoadMindMap = useCallback(async () => {
     const request = ++documentLoadRequestRef.current;
     if (!resourceId) return;
@@ -699,9 +730,10 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       if (!loadedState.focusedNodeId && loadedState.document?.root?.id) {
         loadedState.setFocusedNodeId(loadedState.document.root.id);
       }
-      onReady?.();
+      loadCallbacks.current.onReady?.();
     } catch (err: unknown) {
       if (request !== documentLoadRequestRef.current) return;
+      const { t, onLoadError } = loadCallbacks.current;
       const message = err instanceof Error ? err.message : t('mindmap:loadError');
       setLoadError(message);
       onLoadError?.(message);
@@ -710,7 +742,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     } finally {
       if (request === documentLoadRequestRef.current) setIsLoadingDoc(false);
     }
-  }, [resourceId, onReady, onLoadError, storeApi, t]);
+  }, [resourceId, storeApi]);
 
   useEffect(() => {
     void tryLoadMindMap();
@@ -749,6 +781,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
 
   // 命令式导出：按需通过 storeApi.getState().document 读取，使用同步互斥锁防止连击重入弹多个保存框
   const exportingFileLockRef = useRef(false);
+  const pngDialog = useRef<LargePngDialogHandle>(null);
   const [isExportingFile, setIsExportingFile] = useState(false);
 
   const handleExport = useCallback(
@@ -760,10 +793,13 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       exportingFileLockRef.current = true;
       setIsExportingFile(true);
       const loadRequest = documentLoadRequestRef.current;
+      const job = pngDialog.current;
+      const isCancelled = () => loadRequest !== documentLoadRequestRef.current || !!job?.isCancelled();
       const filename = doc.root.text || 'mindmap';
+      const imageName = () => storeApi.getState()._reactFlowGetter?.().getExportLayout?.()?.root.text || filename;
 
       try {
-        if (format === 'png' || format === 'svg' || format === 'pdf') {
+        if (format === 'png' || format === 'png-options' || format === 'svg' || format === 'pdf') {
           if (currentState.currentView !== 'mindmap') {
             switchView('mindmap');
             const rendered = await waitForCanvasNodes(
@@ -783,18 +819,43 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
                   .getPropertyValue('--mm-bg')
                   .trim() || getComputedStyle(document.documentElement).backgroundColor
               : themeBg || getComputedStyle(document.documentElement).backgroundColor;
+            let pngSettings;
+            if (format === 'png-options') {
+              const state = storeApi.getState();
+              const layout = state._reactFlowGetter?.().getExportLayout?.();
+              if (!layout || !job) {
+                showGlobalNotification('warning', t('mindmap:export.switchToMindMapView'));
+                return;
+              }
+              const settings = await job.configure({
+                doc: state.document, layout, layoutId: state.layoutId, backgroundColor,
+              });
+              if (!settings || loadRequest !== documentLoadRequestRef.current) return;
+              pngSettings = settings;
+            } else {
+              job?.begin();
+            }
             if (format === 'pdf') showGlobalNotification('info', t('mindmap:export.pdfPrintDegradeHint'));
             const result = await exportToImage({
-              format: format as 'png' | 'svg' | 'pdf',
-              filename,
+              format: format === 'png-options' ? 'png' : format,
+              pngSettings,
+              filename: imageName(),
               backgroundColor,
               container: containerRef.current,
               store: storeApi,
+              isCancelled,
+              chooseLargePng: info => !isCancelled() && job ? job.choose(info) : Promise.resolve('cancel'),
+              onPngProgress: (done, total, phase) => !isCancelled() && !!job?.progress(done, total, phase),
             });
-            if (result.saved && format !== 'pdf') showGlobalNotification('success', t('mindmap:export.success'));
+            if (result.saved && format !== 'pdf') {
+              showGlobalNotification('success', t(result.overview ? 'mindmap:export.pngOverview' : 'mindmap:export.success'));
+            }
           } catch (error: unknown) {
             console.error('Image export failed:', error);
-            showGlobalNotification('error', t('mindmap:export.failed'));
+            showGlobalNotification('error', t(error instanceof RangeError
+              ? 'mindmap:export.trySvg' : 'mindmap:export.failed'));
+          } finally {
+            job?.close();
           }
           return;
         }
@@ -834,15 +895,20 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
 
         if (format === 'pure-svg') {
           try {
-            const result = await exportToPureVectorSvgFile(doc, filename, {
+            job?.begin();
+            const result = await exportToPureVectorSvgFile(doc, imageName(), {
+              layout: currentState._reactFlowGetter?.().getExportLayout?.() ?? undefined,
               layoutId: currentState.layoutId,
               direction: currentState.layoutDirection,
               styleId: currentState.styleId,
-            });
+            }, isCancelled);
             if (result.saved) showGlobalNotification('success', t('mindmap:export.success'));
           } catch (error: unknown) {
+            if (isCancelled()) return;
             console.error('Pure vector SVG export failed:', error);
             showGlobalNotification('error', t('mindmap:export.failed'));
+          } finally {
+            job?.close();
           }
           return;
         }
@@ -1180,10 +1246,10 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       const isTextInputContext = isEditableElement(e.target instanceof Element ? e.target : null);
 
       if (ui.currentView !== 'mindmap' && isMod && e.key.toLowerCase() === 's') {
+        if (e.target instanceof Element && e.target !== document.body && !containerRef.current?.contains(e.target)) return;
         e.preventDefault();
         e.stopPropagation();
-        const state = storeApi.getState();
-        if (state.isDirty && !state.isSaving) void state.save();
+        void storeApi.getState().save();
         return;
       }
 
@@ -1230,21 +1296,21 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [handleCloseSearch, handleExitPresentation, isActive, storeApi]);
 
-  // 卸载及页面隐藏/关闭时同步写入草稿并刷盘
-  useEffect(() => () => {
+  // 父级 layout 清理仍可读到子编辑器。等 passive 清理时，输入框已卸载，可能没有触发 blur。
+  useLayoutEffect(() => () => {
     if (!discardedRef.current) storeApi.getState().saveDraftSync();
   }, [storeApi, discardedRef]);
 
   useEffect(() => {
     const flushPendingChanges = () => {
       if (discardedRef.current) return;
+      storeApi.getState().saveDraftSync();
       const state = storeApi.getState();
-      state.saveDraftSync();
-      if (state.isDirty && !state.isSaving) void state.save();
+      if (state.isDirty) void state.save({ source: 'auto' });
     };
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (storeApi.getState().isDirty) {
-        flushPendingChanges();
+      flushPendingChanges();
+      if (!discardedRef.current && storeApi.getState().isDirty) {
         event.preventDefault();
         event.returnValue = '';
       }
@@ -1376,6 +1442,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
         ref={containerRef}
         tabIndex={-1}
         data-view={currentView}
+        data-mm-touch={isCoarsePointer ? 'true' : undefined}
         data-mobile-shell-header={useShellMobileHeader ? 'true' : undefined}
         style={mindmapThemeVars}
         className={cn(
@@ -1399,7 +1466,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
           <MindMapToolbar
             currentView={normalizedView}
             activePanel={activePanel}
-            onActivePanelChange={setActivePanel}
+            onActivePanelChange={handleToolbarPanelChange}
             showSearch={showSearch}
             onToggleSearch={handleToggleSearch}
             showMasteryOverlay={showMasteryOverlay}
@@ -1414,10 +1481,12 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
             onOpenShortcutHelp={() => setOverlayPanel('shortcuts')}
             onOpenMobileMore={() => setOverlayPanel('more')}
             hideMobileMore={useShellMobileHeader}
+            onFitView={isCoarsePointer ? handleFitView : undefined}
             mobileFormatOpen={mobileFormatOpen}
             onToggleMobileFormat={handleToggleMobileFormat}
           />
 
+          <LargePngDialog key={resourceId} ref={pngDialog} />
           <MindMapStatusBanners
             resourceId={resourceId}
             currentView={normalizedView}
@@ -1514,6 +1583,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
           </div>
 
           <MindMapMobileSubviews
+            onFitView={handleFitView}
             resourceId={resourceId}
             currentView={normalizedView}
             keymap={mindMapPreferences.keymap}
@@ -1545,9 +1615,11 @@ export const MindMapContentView = forwardRef<MindMapContentViewHandle, MindMapCo
   (props, ref) => {
     const { t } = useTranslation(['mindmap']);
     const [errorNonce, setErrorNonce] = useState(0);
-    const holderRef = useRef<{ resourceId: string | undefined; errorNonce: number; store: MindMapStoreApi } | null>(null);
+    const holderRef = useRef<{
+      resourceId: string | undefined; errorNonce: number; store: MindMapStoreApi;
+      discardedRef: React.MutableRefObject<boolean>;
+    } | null>(null);
     const pendingDestroyRef = useRef<MindMapStoreApi[]>([]);
-    const discardedRef = useRef(false);
 
     if (
       !holderRef.current ||
@@ -1555,11 +1627,12 @@ export const MindMapContentView = forwardRef<MindMapContentViewHandle, MindMapCo
       holderRef.current.errorNonce !== errorNonce
     ) {
       if (holderRef.current) pendingDestroyRef.current.push(holderRef.current.store);
-      holderRef.current = { resourceId: props.resourceId, errorNonce, store: createMindMapStore() };
-      discardedRef.current = false;
+      holderRef.current = {
+        resourceId: props.resourceId, errorNonce, store: createMindMapStore(), discardedRef: { current: false },
+      };
     }
 
-    const store = holderRef.current.store;
+    const { store, discardedRef } = holderRef.current;
 
     useEffect(() => {
       if (pendingDestroyRef.current.length === 0) return;
@@ -1581,9 +1654,10 @@ export const MindMapContentView = forwardRef<MindMapContentViewHandle, MindMapCo
       ref,
       () => ({
         discardDraft: () => {
-          discardedRef.current = true;
-          const currentStore = holderRef.current?.store;
-          if (!currentStore) return;
+          const holder = holderRef.current;
+          if (!holder) return;
+          holder.discardedRef.current = true;
+          const currentStore = holder.store;
           try {
             currentStore.getState().clearDraft();
             currentStore.getState().destroy();

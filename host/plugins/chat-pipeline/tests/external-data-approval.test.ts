@@ -304,3 +304,11 @@ describe('browser_batch approval summary and confidentiality egress gate', () =>
     expect(storeB.getActiveSource('sess_child')).toBeNull();
   });
 });
+
+it.each(['builtin-study_evidence', 'builtin-study_publish'])('rejects %s before dispatch when memory is disabled', async tool => {
+  const register = vi.fn();
+  const gate = new ApprovalGateHook(ports('low', register), log);
+  const decision = await gate.beforeTool({ ...context('memory_disabled', tool), memoryEnabled: false }, new ToolAdmission());
+  expect(decision.kind).toBe('block');
+  expect(register).not.toHaveBeenCalled();
+});

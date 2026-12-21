@@ -158,6 +158,74 @@ function draftHistory(db: DatabaseHandle, questionId: string): {
 }
 
 describe('qbank_grading/pipeline.rs', () => {
+  it.each(['grade', 'analyze'] as const)('does not start %s for a submission whose question has already been replaced', async mode => {
+    const f = await fixture();
+    try {
+      const { question, submissionId } = seedQuestionWithSubmission(f, null);
+      await f.host.invoke('qbank_update_question', { request: {
+        question_id: question.id, params: { content: 'Replacement question', answer: 'New answer' },
+      } });
+      let started = false;
+      await expect(runQbankGrading(f.gradingHost, {
+        question_id: question.id, submission_id: submissionId, stream_session_id: 'replaced', mode, model_config_id: null,
+      }, {
+        async run(input) {
+          started = true;
+          input.onChunk('Old answer <verdict>incorrect</verdict>');
+          return { error: null };
+        },
+      }, {
+        emitData() {}, emitComplete() {}, emitError() {}, emitFailure() {}, emitCancelled() {},
+      })).rejects.toMatchObject({ appError: { error_type: 'Validation' } });
+      expect(started).toBe(false);
+      expect(submissionState(f.db, submissionId).is_correct).toBeNull();
+      expect(f.questions.getQuestion(f.db, question.id)).toMatchObject({ ai_feedback: null, status: 'new' });
+    } finally { await f.dispose(); }
+  });
+
+  it.each(['replace', 'regrade', 'metadata'] as const)('checks for a concurrent %s before committing streamed feedback', async change => {
+    const f = await fixture();
+    try {
+      const { question, submissionId } = seedQuestionWithSubmission(f, null);
+      const completion: GradingCompletion = {
+        async run(input) {
+          input.onChunk('Old feedback <verdict>correct</verdict>');
+          if (change === 'regrade') {
+            await f.host.invoke('qbank_submit_answer', { request: {
+              question_id: question.id, user_answer: '学生答案', regrade_submission_id: submissionId, is_correct_override: false,
+            } });
+          } else {
+            await f.host.invoke('qbank_update_question', { request: {
+              question_id: question.id, params: change === 'replace'
+                ? { answer: 'Replacement answer' } : { tags: ['受力', '错因:计算失误'], is_favorite: true },
+            } });
+          }
+          return { error: null };
+        },
+      };
+      const work = runQbankGrading(f.gradingHost, {
+        question_id: question.id, submission_id: submissionId, stream_session_id: 'late-grade', mode: 'grade',
+        model_config_id: null,
+      }, completion, {
+        emitData() {}, emitComplete() {}, emitError() {}, emitFailure() {}, emitCancelled() {},
+      });
+      if (change === 'metadata') {
+        await expect(work).resolves.toMatchObject({ verdict: 'correct' });
+        expect(f.questions.getQuestion(f.db, question.id)).toMatchObject({
+          tags: ['受力', '错因:计算失误'], is_favorite: true, is_correct: true,
+        });
+      } else {
+        await expect(work).rejects.toMatchObject({ appError: { error_type: 'Validation' } });
+        expect(draftHistory(f.db, question.id).feedback).toContain('Old feedback');
+        expect(f.questions.getQuestion(f.db, question.id)).toMatchObject({
+          ai_feedback: null, correct_count: 0, ...(change === 'replace' ? { answer: 'Replacement answer' } : { status: 'review' }),
+        });
+        expect(submissionState(f.db, submissionId)).toEqual(change === 'regrade'
+          ? { is_correct: 0, grading_method: 'manual' } : { is_correct: null, grading_method: 'auto' });
+      }
+    } finally { await f.dispose(); }
+  });
+
   it('explicit config resolution failures keep their LLM error type and message', async () => {
     const f = await fixture();
     try {

@@ -52,6 +52,7 @@ export class ChatExecutionContext implements ExecutionContext {
   skill_package_roots: Record<string, string> | null = null;
   execution_allowed_tools: string[] | null = null;
   cancellation_token: AbortSignal | null = null;
+  check_tool_block?: ExecutionContext['check_tool_block'];
   shell_guard_approved = false;
   shell_authority_admission: [AuthorityMode, PermissionPreset] | null = null;
   admitted_tool_dispatcher: AdmittedToolDispatcher | null = null;
@@ -145,7 +146,7 @@ export class ChatExecutionContext implements ExecutionContext {
     copy.cancellation_token = token;
     return copy;
   }
-  saveToolBlock(result: ToolResultInfo): void {
+  saveToolBlock(result: ToolResultInfo, phase?: 'running'): void {
     if (this.chat_v2_db === null) {
       this.log.warn('[ExecutionContext] chat_v2_db not set, skipping tool block save'); return;
     }
@@ -155,10 +156,10 @@ export class ChatExecutionContext implements ExecutionContext {
     const millis = now().millis;
     const started = millis - (result.durationMs ?? 0);
     const block = { id: result.blockId, messageId: this.message_id, type: this.blockTypeForTool(result.toolName),
-      status: result.success ? 'success' : 'error', toolName: result.toolName,
+      status: phase ?? (result.success ? 'success' : 'error'), toolName: result.toolName,
       toolInput: result.input, toolOutput: result.output, error: result.error,
-      startedAt: started, endedAt: millis, firstChunkAt: started, blockIndex: 0 };
-    saveToolBlockRaw(this.chat_v2_db.getConnSafe(), this.session_id, block);
+      startedAt: started, ...(phase ? {} : { endedAt: millis }), firstChunkAt: started, blockIndex: 0 };
+    saveToolBlockRaw(this.chat_v2_db.getConnSafe(), this.session_id, block, this.check_tool_block);
     this.log.debug(`[ExecutionContext] Tool block saved: block_id=${result.blockId}, tool=${this.block_id}`);
   }
   emitToolCallStart(toolName: string, input: unknown, toolCallId: string | null): void {

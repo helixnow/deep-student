@@ -17,7 +17,7 @@ function loadMcpClientSdk(): Promise<McpClientSdkModule> {
 import { v4 as uuidv4 } from 'uuid';
 import i18next from 'i18next';
 import { getErrorMessage } from '../utils/errorUtils';
-import { createPerRequestAbortFetch, formatMcpConnectionError } from './mcpConnectionUtils';
+import { createMcpHttpFetch, formatMcpConnectionError } from './mcpConnectionUtils';
 import { debugLog } from '../debug-panel/debugMasterSwitch';
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 
@@ -400,10 +400,7 @@ const isConnectionError = (error: unknown): boolean => {
          msg.includes('aborted');
 };
 
-export const isTauriStreamChannelCompatError = (error: unknown): boolean => {
-  const msg = getErrorMessage(error).toLowerCase();
-  return msg.includes('fetch_read_body') && msg.includes('streamchannel');
-};
+export { isTauriStreamChannelCompatError } from './mcpConnectionUtils';
 
 class McpServiceImpl {
   private cfg: McpConfig = { servers: [], cacheTtlMs: 300_000 };
@@ -757,15 +754,7 @@ class McpServiceImpl {
       } else if (shouldUseTauriFetch) {
         try {
           const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
-          const scopedTauriFetch = createPerRequestAbortFetch(tauriFetch as typeof fetch);
-          customFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-            try {
-              return await scopedTauriFetch(input, init);
-            } catch (error: unknown) {
-              debugLog.warn('[MCP] Tauri HTTP fetch failed, falling back to browser fetch:', getErrorMessage(error));
-              return await fetch(input, init);
-            }
-          }) as typeof fetch;
+          customFetch = createMcpHttpFetch(tauriFetch as typeof fetch);
         } catch {
           // Tauri HTTP 插件不可用，静默回退到浏览器 fetch
         }
@@ -2351,16 +2340,16 @@ function toServerConfigs(list: any[]): McpConfig['servers'] {
 async function loadServersFromSettings(): Promise<McpConfig['servers']> {
   let listStr: string | null = null;
 
-  if (isTauriEnvironment) {
+  // An absent or unreadable secure list must not revive servers from an
+  // earlier browser session. Only a browser without a host owns this cache.
+  if (isTauriEnvironment || (typeof window !== 'undefined' && Boolean((window as any).__TAURI_IPC__))) {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
-      listStr = await invoke<string | null>('get_setting', { key: 'mcp.tools.list' }).catch(() => null);
-    } catch (err: unknown) {
-      debugLog.warn('[MCP] Failed to load MCP servers via Tauri invoke:', err);
+      listStr = await invoke<string | null>('get_setting', { key: 'mcp.tools.list' });
+    } catch {
+      debugLog.warn('[MCP] Failed to load the secure MCP server list');
     }
-  }
-
-  if (!listStr && typeof window !== 'undefined') {
+  } else if (typeof window !== 'undefined') {
     try {
       listStr = window.localStorage.getItem('mcp.tools.list');
     } catch (err: unknown) {
@@ -2369,7 +2358,7 @@ async function loadServersFromSettings(): Promise<McpConfig['servers']> {
   }
 
   const arr = (() => {
-    try { return listStr ? JSON.parse(listStr) : []; } catch (e: unknown) { console.warn('[MCP] Failed to parse mcp.tools.list JSON:', e); return []; }
+    try { return listStr ? JSON.parse(listStr) : []; } catch { console.warn('[MCP] Failed to parse mcp.tools.list JSON'); return []; }
   })();
 
   return toServerConfigs(Array.isArray(arr) ? arr : []);

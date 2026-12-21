@@ -649,3 +649,225 @@ it('ocr.available_models is decoded like serde_json::from_str::<Vec<OcrModelConf
   }).store, null, 'linux');
   expect(models.map(m => [m.configId, m.isFree, m.enabled, m.priority])).toEqual([['a', false, true, 0], ['b', true, true, 0]]);
 });
+
+it('adds to the latest engine list after resolving model capabilities', async () => {
+  const { values, store } = settings({
+    'ocr.available_models': JSON.stringify([model({ configId: 'a' }), model({ configId: 'b', priority: 1 })]),
+  });
+  const pending = addOcrEngine(store, {
+    getApiConfigs: async () => [{ id: 'c', baseUrl: '', model: 'vision', enabled: true, isMultimodal: true }],
+  }, 'c', 'vision', 'C', null, 'linux');
+  removeOcrEngine(store, 'a');
+  updateOcrEnginePriority(store, [{ configId: 'b', enabled: false }]);
+  await addOcrEngine(store, null, 'd', 'vision', 'D', null, 'linux');
+  await pending;
+  expect(storedModels(values.get('ocr.available_models')!).map(m => [m.configId, m.enabled, m.priority]))
+    .toEqual([['b', false, 0], ['d', true, 1], ['c', true, 2]]);
+});
+
+it('does not save a stale migration over edits made during catalogue lookup', async () => {
+  const { values, store } = settings({
+    'ocr.available_models': JSON.stringify([model({ configId: 'keep' }), model({ configId: 'missing', priority: 1 })]),
+  });
+  const pending = getAvailableOcrModels(store, {
+    getApiConfigs: async () => [{ id: 'keep', baseUrl: '', model: 'm' }],
+  }, 'linux');
+  updateOcrEnginePriority(store, [{ configId: 'keep', enabled: false }]);
+  await addOcrEngine(store, null, 'new', 'vision', 'New', null, 'linux');
+  const loaded = await pending;
+  expect(loaded.map(m => [m.configId, m.enabled])).toEqual([['keep', false], ['new', true]]);
+  expect(storedModels(values.get('ocr.available_models')!).map(m => m.configId)).toEqual(['keep', 'new']);
+});
+
+it('checks for duplicates again after the async catalogue lookup', async () => {
+  const { values, store } = settings();
+  const llm = { getApiConfigs: async () => [{ id: 'a', baseUrl: '', model: 'm' }] };
+  const pending = addOcrEngine(store, llm, 'a', 'm', 'Second', null, 'linux');
+  await addOcrEngine(store, null, 'a', 'm', 'First', null, 'linux');
+  await expect(pending).rejects.toMatchObject({ kind: 'validation' });
+  expect(storedModels(values.get('ocr.available_models')!).map(m => m.name)).toEqual(['First']);
+});
+
+it.each([
+  ['missing', 'm', []],
+  ['disabled', 'm', [{ id: 'disabled', model: 'm', baseUrl: '', enabled: false }]],
+  ['text', 'm', [{ id: 'text', model: 'm', baseUrl: '', isMultimodal: false }]],
+  ['changed', 'm', [{ id: 'changed', model: 'other', baseUrl: '' }]],
+  [' ', 'm', [{ id: ' ', model: 'm', baseUrl: '' }]],
+  ['blank', ' ', [{ id: 'blank', model: ' ', baseUrl: '' }]],
+] as const)('rejects a stale or unusable OCR selection (%s)', async (id, name, catalogue) => {
+  const { values, store } = settings();
+  await expect(addOcrEngine(store, { getApiConfigs: async () => [...catalogue] }, id, name, 'M', null, 'linux'))
+    .rejects.toMatchObject({ kind: 'validation' });
+  expect(values.has('ocr.available_models')).toBe(false);
+});
+
+it('falls back to the model id when adding an engine with an empty label', async () => {
+  const { values, store } = settings();
+  await addOcrEngine(store, null, 'vision', 'image-model', '  ', null, 'linux');
+  expect(storedModels(values.get('ocr.available_models')!)[0]?.name).toBe('image-model');
+});
+
+it('uses the live model and effective adapter for tests after editing a profile in place', async () => {
+  const old = model({ model: 'PaddlePaddle/PaddleOCR-VL-1.5', name: 'Paddle', engineType: 'paddle_ocr_vl' });
+  const { values, store } = settings({ 'ocr.available_models': JSON.stringify([old]) });
+  const rows = await getAvailableOcrModels(store, {
+    getApiConfigs: async () => [{
+      id: old.configId, baseUrl: '', model: 'new-vision', name: 'New vision',
+      enabled: true, isMultimodal: true,
+    }],
+  }, 'linux');
+  expect(rows[0]).toMatchObject({ model: 'new-vision', name: 'New vision', engineType: 'generic_vlm' });
+  expect(storedModels(values.get('ocr.available_models')!)).toEqual([old]);
+});
+
+it('keeps the displayed order when deleting or pruning from a legacy unsorted list', async () => {
+  const rows = [model({ configId: 'last', priority: 8 }), model({ configId: 'drop', priority: 4 }),
+    model({ configId: 'first', priority: 1 })];
+  const initial = { 'ocr.available_models': JSON.stringify(rows) };
+  const manual = settings(initial);
+  removeOcrEngine(manual.store, 'drop');
+  const pruned = await getAvailableOcrModels(settings(initial).store, {
+    getApiConfigs: async () => ['first', 'last'].map(id => ({ id, model: 'm', baseUrl: '' })),
+  }, 'linux');
+  for (const remaining of [storedModels(manual.values.get('ocr.available_models')!), pruned]) {
+    expect(remaining.map(row => [row.configId, row.priority])).toEqual([['first', 0], ['last', 1]]);
+  }
+});
+
+it('applies the legacy engine preference to an all-zero priority list before showing or editing it', async () => {
+  const first = model({ configId: 'one' });
+  const preferred = model({ configId: 'two', model: 'glm-4.6v', engineType: 'glm4v_ocr' });
+  const other = model({ configId: 'three' });
+  const { store, values } = settings({
+    'ocr.available_models': JSON.stringify([first, preferred, other]),
+    'ocr.engine_type': 'glm4v_ocr',
+  });
+  const base = await getAvailableOcrModels(store, null, 'linux');
+  expect(base.map(row => [row.configId, row.priority])).toEqual([['two', 0], ['one', 1], ['three', 2]]);
+  expect(storedModels(values.get('ocr.available_models')!)).toEqual([
+    preferred, { ...first, priority: 1 }, { ...other, priority: 2 },
+  ]);
+  updateOcrEnginePriority(store, [first, preferred, other], base);
+  expect((await getAvailableOcrModels(store, null, 'linux')).map(row => row.configId)).toEqual(['one', 'two', 'three']);
+});
+
+it.each(['add', 'system'])('keeps maximum u32 priority readable after %s insertion', async action => {
+  const { store } = settings({ 'ocr.available_models': JSON.stringify([model({ priority: 0xffff_ffff })]) });
+  if (action === 'add') await addOcrEngine(store, null, 'next', 'image-model', 'Image', null, 'linux');
+  else await getAvailableOcrModels(store, null, 'darwin');
+  const rows = await getAvailableOcrModels(store, null, 'linux');
+  expect(rows.map(row => [row.configId, row.priority])).toEqual([
+    ['cfg', 0], [action === 'add' ? 'next' : SYSTEM_OCR_CONFIG_ID, 1],
+  ]);
+});
+
+it.each(['isEmbedding', 'isReranker', 'isImageGeneration', 'isAudioTranscription'])(
+  'rejects a profile changed to %s after the picker opened', async capability => {
+    const { store, values } = settings();
+    await expect(addOcrEngine(store, {
+      getApiConfigs: async () => [{
+        id: 'a', model: 'vision', baseUrl: '', enabled: true, isMultimodal: true, [capability]: true,
+      }],
+    }, 'a', 'vision', 'Image', null, 'linux')).rejects.toMatchObject({ kind: 'validation' });
+    expect(values.has('ocr.available_models')).toBe(false);
+  },
+);
+
+it('merges OCR switches and moves from two windows, rejecting a conflicting order and a replaced target', async () => {
+  const rows = ['one', 'two', 'three'].map((configId, priority) => model({ configId, priority }));
+  const { values, store } = settings({ 'ocr.available_models': JSON.stringify(rows) });
+  const host = await createTestHost({
+    plugins: [media], app: { platform: 'linux' },
+    provide: { storage: unusedStorage(), settings: store, paths: { appDataDir: process.cwd() } },
+  });
+  const read = () => storedModels(values.get('ocr.available_models')!);
+  const write = (ids: string[], base: unknown, off = '') => host.invoke('update_ocr_engine_priority', {
+    engineList: ids.map(configId => ({ configId, enabled: configId !== off })), base,
+  });
+  try {
+    const base = await host.invoke('get_available_ocr_models');
+    await write(['one', 'two', 'three'], base, 'three');
+    await write(['two', 'one', 'three'], base);
+    expect(read().map(row => [row.configId, row.enabled])).toEqual([['two', true], ['one', true], ['three', false]]);
+    await write(['one', 'two', 'three'], base, 'one');
+    expect(read().map(row => [row.configId, row.enabled])).toEqual([['two', true], ['one', false], ['three', false]]);
+    const latest = read();
+    await expect(write(['one', 'three', 'two'], base)).rejects.toMatchObject({ error_type: 'Conflict' });
+    await expect(write(['one', 'one', 'two'], base)).rejects.toMatchObject({ error_type: 'Conflict' });
+    expect(read()).toEqual(latest);
+    const beforeDelete = await host.invoke('get_available_ocr_models') as OcrModelConfig[];
+    await host.invoke('remove_ocr_engine', { configId: 'two' });
+    await host.invoke('add_ocr_engine', { configId: 'two', model: 'other', name: 'Rebuilt' });
+    await expect(host.invoke('remove_ocr_engine', { configId: 'two', base: beforeDelete[0] }))
+      .rejects.toMatchObject({ error_type: 'Conflict' });
+    await expect(write(['two', 'one', 'three'], beforeDelete, 'two')).rejects.toMatchObject({ error_type: 'Conflict' });
+    expect(read().at(-1)).toMatchObject({ configId: 'two', name: 'Rebuilt', enabled: true });
+  } finally {
+    await host.dispose();
+  }
+});
+
+it('checks the live OCR model on confirmation while preserving a legitimate rebound profile', async () => {
+  const { store, values } = settings({ 'ocr.available_models': JSON.stringify([model()]) });
+  const profile = { id: 'cfg', baseUrl: '', enabled: true, isMultimodal: true, model: 'first' };
+  const host = await createTestHost({
+    plugins: [media], app: { platform: 'linux' },
+    provide: { storage: unusedStorage(), settings: store, paths: { appDataDir: process.cwd() },
+      llm: { getApiConfigs: async () => [{ ...profile }] } },
+  });
+  try {
+    const snapshot = async () => (await host.invoke('get_available_ocr_models') as OcrModelConfig[])[0]!;
+    const original = await snapshot();
+    expect(original.model).toBe('first');
+    profile.model = 'second';
+    const remove = (base: OcrModelConfig) => host.invoke('remove_ocr_engine', { configId: 'cfg', base });
+    await expect(remove(original)).rejects.toMatchObject({ error_type: 'Conflict' });
+    expect(storedModels(values.get('ocr.available_models')!)).toEqual([model()]);
+    await expect(remove(await snapshot())).resolves.toBe(true);
+    expect(storedModels(values.get('ocr.available_models')!)).toEqual([]);
+  } finally {
+    await host.dispose();
+  }
+});
+
+it('allows disabling local OCR while the API catalogue is unavailable', async () => {
+  const { values, store } = settings();
+  const host = await createTestHost({
+    plugins: [media], app: { platform: 'darwin' },
+    provide: { storage: unusedStorage(), settings: store, paths: { appDataDir: process.cwd() },
+      llm: { getApiConfigs: async () => { throw new Error('catalogue offline'); } } },
+  });
+  try {
+    const base = await host.invoke('get_available_ocr_models');
+    await expect(host.invoke('update_ocr_engine_priority', {
+      base, engineList: [{ configId: SYSTEM_OCR_CONFIG_ID, enabled: false }],
+    })).resolves.toBe(true);
+    expect(storedModels(values.get('ocr.available_models')!)[0]).toMatchObject({
+      configId: SYSTEM_OCR_CONFIG_ID, enabled: false,
+    });
+  } finally {
+    await host.dispose();
+  }
+});
+
+it('reports a newly unavailable profile and prevents stale re-enabling without changing its saved preference', async () => {
+  const { values, store } = settings({ 'ocr.available_models': JSON.stringify([model({ enabled: false })]) });
+  const profile = { id: 'cfg', model: 'm', baseUrl: '', enabled: true, isMultimodal: true };
+  const host = await createTestHost({
+    plugins: [media], app: { platform: 'linux' },
+    provide: { storage: unusedStorage(), settings: store, paths: { appDataDir: process.cwd() },
+      llm: { getApiConfigs: async () => [{ ...profile }] } },
+  });
+  try {
+    const base = await host.invoke('get_available_ocr_models');
+    profile.enabled = false;
+    const current = await host.invoke('get_available_ocr_models');
+    expect(current).toMatchObject([{ configId: 'cfg', enabled: false, unavailable: true }]);
+    await expect(host.invoke('update_ocr_engine_priority', { base, engineList: [{ configId: 'cfg', enabled: true }] }))
+      .rejects.toMatchObject({ error_type: 'Conflict' });
+    expect(storedModels(values.get('ocr.available_models')!)).toEqual([model({ enabled: false })]);
+  } finally {
+    await host.dispose();
+  }
+});

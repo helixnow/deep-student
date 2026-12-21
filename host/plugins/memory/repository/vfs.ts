@@ -385,12 +385,62 @@ export function getNoteByResourceId(db: SqlExecutor, resourceId: string): VfsNot
  * ambiguity when two distinct notes (e.g. a KB note and a memory note, or two
  * space notes) reference the same SHA-256 deduplicated content resource.
  */
-export function listNotesByResourceId(db: SqlExecutor, resourceId: string): VfsNote[] {
+export function listNotesByResourceId(db: SqlExecutor, resourceId: string, strict = false): VfsNote[] {
   try {
     return db.all(listNotesByResourceIdQuery, [resourceId]).map(toNote);
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return [];
   }
+}
+
+// Newly restored notes may have no text units yet. Only search explicitly
+// authorized note IDs, and never send their full bodies to the renderer.
+const literalMatchesQuery = defineQuery<[string, string, number], NoteRow & { snippet: string }>(
+  `SELECT ${noteColumns},
+          substr(COALESCE(r.data, ''), max(1, instr(lower(r.data), lower(?1)) - 80), 360) AS snippet
+   FROM notes n JOIN resources r ON r.id = n.resource_id
+   WHERE n.id IN (SELECT value FROM json_each(?2))
+     AND n.deleted_at IS NULL AND r.deleted_at IS NULL
+     AND COALESCE(r.index_state, 'pending') <> 'disabled'
+     AND (instr(lower(n.title), lower(?1)) > 0 OR instr(lower(r.data), lower(?1)) > 0)
+   ORDER BY n.updated_at DESC, n.id ASC LIMIT ?3`, { name: 'vfs.note.literalMemoryMatches' });
+
+export function literalMemoryMatches(db: SqlExecutor, query: string, noteIds: string[], limit: number) {
+  if (query === '' || noteIds.length === 0 || limit <= 0) return [];
+  return db.all(literalMatchesQuery, [query, JSON.stringify(noteIds), limit])
+    .map(row => ({ note: toNote(row), snippet: row.snippet }));
+}
+
+/** An absent or old unit cannot describe an in-flight revision. Never expand the caller's scope. */
+export function pendingMemoryResources(db: SqlExecutor, ids: readonly string[]): Set<string> {
+  if (!ids.length) return new Set();
+  // A newly synced native text unit can already serve FTS while it awaits
+  // embedding. Keep its projection (including aliases) in the normal ranking.
+  const rows = db.all<{ id: string }>(
+    `SELECT r.id FROM resources r WHERE r.id IN (SELECT value FROM json_each(?1))
+       AND r.deleted_at IS NULL AND r.type = 'note'
+       AND COALESCE(r.index_state, 'pending') IN ('pending', 'indexing')
+       AND NOT (r.index_state = 'pending' AND r.index_hash IS NULL AND EXISTS (
+         SELECT 1 FROM vfs_index_units u WHERE u.resource_id = r.id
+           AND u.text_source = 'native' AND u.text_state = 'pending' AND u.text_profile_id IS NULL
+           AND u.updated_at >= r.updated_at AND length(trim(u.text_content)) > 0
+       ))`,
+    [JSON.stringify(ids)]);
+  return new Set(rows.map(row => row.id));
+}
+
+/** Local text for already scoped, visible facts. Fetch the set once instead
+ * of resolving every old note individually during extraction. */
+export function factTexts(db: SqlExecutor, ids: string[]): Map<string, string> {
+  if (!ids.length) return new Map();
+  const rows = db.all<{ id: string; body: string }>(
+    `SELECT n.id, r.data AS body FROM notes n JOIN resources r ON r.id = n.resource_id
+     WHERE n.id IN (SELECT value FROM json_each(?1))
+       AND n.deleted_at IS NULL AND r.deleted_at IS NULL
+       AND COALESCE(r.index_state, 'pending') <> 'disabled' AND typeof(r.data) = 'text'`,
+    [JSON.stringify(ids)]);
+  return new Map(rows.map(({ id, body }) => [id, body]));
 }
 
 export interface SpaceMemoryBindingRow {

@@ -36,6 +36,7 @@ function initialFileTitle(current: string | undefined, rootText: string): string
 }
 
 export const createPersistenceSlice: MindMapSliceCreator<
+  | 'registerInlineEditor'
   | 'save'
   | 'restoreConflictSnapshot'
   | 'saveConflictAsCopy'
@@ -46,7 +47,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
   const {
     MAX_SAVE_AUTO_RETRIES,
     SAVE_RETRY_BASE_DELAY_MS,
-    lastDraftVersionByMindmap,
+    lastDraftByMindmap,
     stripTransientAutoFolds,
     persistDraftNow,
     scheduleDraftPersist,
@@ -64,15 +65,17 @@ export const createPersistenceSlice: MindMapSliceCreator<
       const draft = readDraft(snap.mindmapId);
       if (draft && areMindMapDocumentsEquivalent(draft.document, snap.document)) {
         removeDraftFromStorage(snap.mindmapId);
-        lastDraftVersionByMindmap.delete(snap.mindmapId);
+        lastDraftByMindmap.delete(snap.mindmapId);
       }
     }
   };
 
   return {
+    registerInlineEditor: rt.registerInlineEditor,
     // 保存（防竞态 + 冲突检测 + 自动重试）
     save: async (options) => {
       const saveSource = options?.source ?? 'manual';
+      if (saveSource === 'manual') rt.commitInlineEditor();
       const { mindmapId, metadata, document, currentView, focusedNodeId, isDirty, isSaving, _documentVersion } = get();
       if (!mindmapId) return false;
       if (!isDirty) return true;
@@ -181,13 +184,12 @@ export const createPersistenceSlice: MindMapSliceCreator<
         if (nextState.mindmapId === savingMindmapId) {
           if (!nextState.isDirty) {
             rt.pendingSaveRequested = false;
-            removeDraftFromStorage(savingMindmapId);
-            lastDraftVersionByMindmap.delete(savingMindmapId);
+            rt.clearOwnDraft(savingMindmapId);
           } else if (rt.pendingSaveRequested) {
             // 保存期间有显式 save() 请求（如可见性 flush）：立即补存而非等 debounce
             rt.pendingSaveRequested = false;
             persistDraftNow(true);
-            void get().save();
+            void get().save({ source: 'auto' });
           } else {
             persistDraftNow(true);
             // 保存期间若继续编辑，重排一次自动保存，避免漏存
@@ -257,8 +259,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
               return false;
             }
             if (!get().isDirty) {
-              removeDraftFromStorage(savingMindmapId);
-              lastDraftVersionByMindmap.delete(savingMindmapId);
+              rt.clearOwnDraft(savingMindmapId);
             }
           } catch (reloadError) {
             if (get()._loadSeq !== reloadSeq) return false;
@@ -269,6 +270,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
           return false;
         }
 
+        // 失败可能早于草稿防抖或空闲回调。返回失败前同步保全最新版本，供后台退出后恢复。
+        persistDraftNow();
         const isStructuralError =
           errorMessage.includes('depth exceeds') ||
           errorMessage.includes('node count exceeds') ||
@@ -302,7 +305,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
             const delayMs = SAVE_RETRY_BASE_DELAY_MS * nextRetry; // 5s / 10s / 15s
             rt.retrySaveTimer = setTimeout(() => {
               rt.retrySaveTimer = null;
-              void get().save();
+              void get().save({ source: 'auto' });
             }, delayMs);
           }
         } else {
@@ -329,11 +332,14 @@ export const createPersistenceSlice: MindMapSliceCreator<
         });
         return;
       }
+      rt.commitInlineEditor(true);
       pushHistory(get().document, captureUiSnapshot(get()));
       rt.lastCoalesce = null;
       rt.autoFoldedNodeIds.clear();
       set((state) => {
         state.document = snap.document;
+        state.editingNodeId = null;
+        state.editingNoteNodeId = null;
         state.currentView = snap.currentView;
         state.focusedNodeId = snap.focusedNodeId;
         state.layoutId = snap.layoutId;
@@ -457,6 +463,7 @@ export const createPersistenceSlice: MindMapSliceCreator<
 
     // 同步写入 localStorage 草稿（组件卸载 / beforeunload / pagehide 时调用）
     saveDraftSync: () => {
+      rt.commitInlineEditor();
       persistDraftNow();
     },
   };

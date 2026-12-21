@@ -197,6 +197,13 @@ export interface SharedContext {
 
   /** 多模态知识库结果 */
   multimodalSources?: SourceInfo[];
+
+  /** 旧会话和分支可同时保存检索块引用，独立于各个回答的 blockIds。 */
+  ragBlockId?: string;
+  memoryBlockId?: string;
+  graphBlockId?: string;
+  webSearchBlockId?: string;
+  multimodalBlockId?: string;
 }
 
 // ============================================================================

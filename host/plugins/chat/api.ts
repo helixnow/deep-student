@@ -115,6 +115,10 @@ export { createMessage as createMessageWithConn, getMessage as getMessageWithCon
   updateMessage as updateMessageWithConn,
   loadSessionMessagesPage as loadSessionMessagesPageWithConn,
   loadSessionMessagesWindow as loadSessionMessagesWindowWithConn } from './repository/messages.ts';
+export { withHistorySnapshot } from './repository/load-session.ts';
+export { historyDeletionSnapshot } from './repository/history-replay.ts';
+export * as variantRetryResult from './repository/variant-retry-result.ts';
+export * as streamingRetry from './repository/streaming-retry.ts';
 export { createBlock as createBlockWithConn, createBlocksBatch as createBlocksBatchWithConn,
   getCompactionSummaryMessageIds as getCompactionSummaryMessageIdsWithConn } from './repository/blocks.ts';
 export { getGoal as goalGetWithConn, insertGoal as goalInsertWithConn,
@@ -218,6 +222,8 @@ export interface ExecutionContext {
   skill_package_roots: Record<string, string> | null;
   execution_allowed_tools: string[] | null;
   cancellation_token: AbortSignal | null;
+  /** Recheck this run's reservation inside the tool receipt transaction. */
+  check_tool_block?: (db: import('../../platform/storage/api.ts').TransactionScope, sessionId: string, block: MessageBlock) => void;
   shell_guard_approved: boolean;
   shell_authority_admission: [AuthorityMode, PermissionPreset] | null;
   admitted_tool_dispatcher: AdmittedToolDispatcher | null;
@@ -237,7 +243,7 @@ export interface ExecutionContext {
   isCancelled(): boolean;
   /** executor.rs:294 `question_authoring_route`. */
   questionAuthoringRoute(): Record<string, unknown> | null;
-  saveToolBlock(result: ToolResultInfo): void;
+  saveToolBlock(result: ToolResultInfo, phase?: 'running'): void;
   emitToolCallStart(toolName: string, input: unknown, toolCallId: string | null): void;
   emitToolCallEnd(result: unknown | null): void;
   emitToolCallError(error: string): void;
@@ -375,6 +381,7 @@ export interface ChatSessionService {
   loadSessionState(sessionId: string): SessionState | null;
   createStudySpaceGroup?(request: import('../../../contracts/ipc/generated/L04-chat-session.ts').CreateGroupRequest): import('../../../contracts/ipc/generated/L04-chat-session.ts').SessionGroup;
   updateStudySpaceGroup?(request: import('../../../contracts/ipc/generated/L04-chat-session.ts').UpdateGroupRequest): import('../../../contracts/ipc/generated/L04-chat-session.ts').SessionGroup;
+  setStudySpaceGroupStatus?(groupId: string, status: 'archived' | 'active' | 'deleted'): void;
 }
 
 export const chatSessionService = { name: 'chatSession', version: '1.0.0' } as const;

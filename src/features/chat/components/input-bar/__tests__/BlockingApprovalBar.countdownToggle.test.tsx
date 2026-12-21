@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 
 import { BlockingApprovalBar } from '../BlockingApprovalBar';
 import type { ToolApprovalBlockingInteraction } from '../../../core/types/store';
@@ -72,5 +73,16 @@ describe('BlockingApprovalBar host deadline', () => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
     expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+  });
+
+  it('checks the absolute deadline even when timers and visibility events have not fired yet', () => {
+    const interaction = { ...createInteraction(), expiresAt: Date.now() + 500 };
+    render(<BlockingApprovalBar interaction={interaction} sessionId="sess-1" />);
+    const approve = screen.getByRole('button', { name: '本次允许' });
+    vi.setSystemTime(Date.now() + 501);
+    fireEvent.click(approve);
+    expect(invoke).not.toHaveBeenCalled();
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(approve).toBeDisabled();
   });
 });

@@ -161,13 +161,14 @@ function trimMasteryPoints(profile: LearnerProfile): void {
 }
 
 /** The event log owns one cumulative projection per concept. A replay is a no-op. */
-export function projectMasteryPoint(profile: LearnerProfile, concept: string, incoming: WeakPoint | null): boolean {
+export function projectMasteryPoint(profile: LearnerProfile, concept: string, incoming: WeakPoint | null,
+  existingOnly = false): boolean {
   const key = asciiLower(concept.trim());
   const matches = (point: WeakPoint) => (point.binding?.kind ?? 'global') === 'global'
     && asciiLower(point.knowledge_point.trim()) === key;
   const before = profile.weak_points;
   const previous = before.find(point => matches(point) && isMasteryPoint(point));
-  if (!previous && !incoming) return false;
+  if (!previous && (!incoming || existingOnly)) return false;
   let next = incoming;
   if (next) {
     if (next.subject === MASTERY_WEAK_POINT_SUBJECT && previous?.subject) {
@@ -647,7 +648,7 @@ export function learnerProfileFromJson(raw: string): LearnerProfile | null {
     return null;
   }
   const weakPointsRaw = value['weak_points'];
-  let weakPoints: WeakPoint[] = [];
+  const weakPoints: WeakPoint[] = [];
   if (weakPointsRaw !== undefined) {
     if (!Array.isArray(weakPointsRaw)) return null;
     for (const item of weakPointsRaw) {

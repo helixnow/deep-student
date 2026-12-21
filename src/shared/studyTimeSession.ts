@@ -2,7 +2,7 @@
  * The primary window owns the presence clock. Backup, recovery and sprint
  * clients may also run in windows where no tracker was installed.
  */
-type StudyCheckpointReason = 'snapshot' | 'sprint' | 'sprint-open';
+type StudyCheckpointReason = 'snapshot' | 'report' | 'sprint' | 'sprint-open';
 type StudyCheckpoint = (reason: StudyCheckpointReason) => Promise<boolean>;
 let checkpoint: StudyCheckpoint | undefined;
 

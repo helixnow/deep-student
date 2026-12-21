@@ -206,3 +206,29 @@ describe('translation v2 正文持久化', () => {
     });
   });
 });
+
+it('keeps current settings separate from the reviewed translation across update and reopen', async () => {
+  let body = '';
+  const metadata = { sourceText: 'A revised', translatedText: '已精修', srcLang: 'en', tgtLang: 'fr' };
+  const reviewed = {
+    sourceText: 'A', sourceHash: 'v1:fixture', srcLang: 'en', tgtLang: 'zh-CN',
+    formality: 'formal' as const, domain: 'technical', glossary: [['Recall', '查全率'] as [string, string]],
+    manuallyEdited: true, translatedAt: 1000,
+  };
+  dstuMocks.setMetadata.mockResolvedValue({ ok: true, value: node(metadata) });
+  dstuMocks.update.mockImplementation(async (_path, raw) => {
+    body = raw;
+    return { ok: true, value: node(metadata) };
+  });
+  dstuMocks.get.mockResolvedValue({ ok: true, value: node(metadata) });
+  dstuMocks.getContent.mockImplementation(async () => ({ ok: true, value: body }));
+  const result = await translationDstuAdapter.updateTranslation({
+    ...metadata, id: 'tr_test', createdAt: 1, updatedAt: 2000,
+    glossary: [['Recall', 'rappel']], lastTranslatedMeta: reviewed,
+  });
+  expect(result.ok).toBe(true);
+  const read = await translationDstuAdapter.getTranslationSession('tr_test');
+  expect(read).toMatchObject({ ok: true, value: {
+    ...metadata, glossary: [['Recall', 'rappel']], lastTranslatedMeta: reviewed,
+  } });
+});

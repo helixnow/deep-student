@@ -16,7 +16,7 @@ import { invoke } from '@tauri-apps/api/core';
  */
 export interface PdfProcessingStatusResponse {
   /** 当前处理阶段 */
-  stage: 'pending' | 'text_extraction' | 'page_rendering' | 'page_compression' | 'image_compression' | 'ocr_processing' | 'vector_indexing' | 'completed' | 'completed_with_issues' | 'error';
+  stage: 'pending' | 'text_extraction' | 'page_rendering' | 'page_compression' | 'image_compression' | 'ocr_processing' | 'vector_indexing' | 'completed' | 'completed_with_issues' | 'cancelled' | 'error';
   /** 当前处理的页码 */
   currentPage?: number;
   /** 总页数 */
@@ -27,7 +27,7 @@ export interface PdfProcessingStatusResponse {
   readyModes: string[];
   /** 媒体类型 */
   mediaType?: string;
-  /** 错误信息（error 状态时存在） */
+  /** 处理失败或部分完成时的详情 */
   error?: string;
 }
 
@@ -38,6 +38,8 @@ export interface BatchPdfProcessingStatusResponse {
   /** 文件 ID 到状态的映射 */
   statuses: Record<string, PdfProcessingStatusResponse>;
 }
+
+type ProcessingIssue = { stage: string; message: string };
 
 type BackendProgressShape = {
   stage?: string;
@@ -50,19 +52,11 @@ type BackendProgressShape = {
   ready_modes?: string[];
   mediaType?: string;
   media_type?: string;
+  failedStages?: ProcessingIssue[];
+  failed_stages?: ProcessingIssue[];
 };
 
-type BackendStatusShape = {
-  stage?: string;
-  percent?: number;
-  currentPage?: number;
-  current_page?: number;
-  totalPages?: number;
-  total_pages?: number;
-  readyModes?: string[];
-  ready_modes?: string[];
-  mediaType?: string;
-  media_type?: string;
+type BackendStatusShape = BackendProgressShape & {
   error?: string | null;
   progress?: BackendProgressShape;
 };
@@ -82,15 +76,20 @@ function normalizeStatus(raw: BackendStatusShape | null | undefined): PdfProcess
   // A freshly updated row can still have a default 'pending' progress payload.
   // In particular it must not hide a terminal stage or its failure message.
   const stage = (raw.stage || progress.stage || 'pending') as PdfProcessingStatusResponse['stage'];
+  // A retry can leave the previous processing_error in the row until it finishes.
+  const issues = progress.failedStages ?? progress.failed_stages ?? raw.failedStages ?? raw.failed_stages;
+  const summary = stage === 'completed_with_issues' && Array.isArray(issues)
+    ? issues.map(issue => `${issue.stage}: ${issue.message}`).join('; ')
+    : undefined;
 
   return {
     stage,
     currentPage: progress.currentPage ?? progress.current_page ?? raw.currentPage ?? raw.current_page,
     totalPages: progress.totalPages ?? progress.total_pages ?? raw.totalPages ?? raw.total_pages,
-    percent: progress.percent ?? raw.percent ?? 0,
+    percent: stage === 'completed' || stage === 'completed_with_issues' ? 100 : progress.percent ?? raw.percent ?? 0,
     readyModes: progress.readyModes ?? progress.ready_modes ?? raw.readyModes ?? raw.ready_modes ?? [],
     mediaType: progress.mediaType ?? progress.media_type ?? raw.mediaType ?? raw.media_type,
-    error: raw.error ?? undefined,
+    error: stage === 'error' || stage === 'completed_with_issues' ? summary || raw.error || undefined : undefined,
   };
 }
 

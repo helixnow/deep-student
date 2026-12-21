@@ -124,11 +124,17 @@ export function movePathPreserving(source: string, destination: string): void {
   try { renameSyncWithRetry(source, destination); renamed = true; }
   catch (error) { storageLog(LOG_TARGET, 'warn', `恢复移动 rename 失败，改为持久复制: ${errorText(error)}`); }
   if (renamed) { syncDirectory(parent); syncDirectory(path.dirname(source)); return; }
-  const temporary = path.join(parent, `.moving-${path.basename(destination)}`);
-  if (fs.existsSync(temporary)) removePath(temporary);
-  copyPathDurable(source, temporary);
-  if (!pathsEqual(source, temporary)) { removePath(temporary); throw new Error(`恢复移动复制校验失败: ${source}`); }
-  renameSyncWithRetry(temporary, destination); syncDirectory(parent); removePath(source); syncDirectory(path.dirname(source));
+  // Never remove a pre-existing entry just because its name resembles a staging file.
+  const temporary = path.join(parent, `.moving-${randomUUID()}.tmp`);
+  try {
+    copyPathDurable(source, temporary);
+    if (!pathsEqual(source, temporary)) throw new Error(`恢复移动复制校验失败: ${source}`);
+    renameSyncWithRetry(temporary, destination);
+  } catch (error) {
+    if (fs.existsSync(temporary)) removePath(temporary);
+    throw error;
+  }
+  syncDirectory(parent); removePath(source); syncDirectory(path.dirname(source));
 }
 
 /**

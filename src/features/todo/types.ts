@@ -2,6 +2,8 @@
  * 待办管理系统前端类型定义
  */
 
+import { formatLocalDateKey } from '@/shared/utils/localDate';
+
 // ============================================================================
 // 核心数据类型
 // ============================================================================
@@ -324,8 +326,12 @@ export function parseRepeatRule(repeatJson?: string | null): TodoRepeatRule | nu
       )].sort((a, b) => a - b);
       if (days.length > 0) rule.byMonthDay = days;
     }
-    if (typeof raw.until === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.until)) {
-      rule.until = raw.until;
+    if (typeof raw.until === 'string') {
+      const parts = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(raw.until);
+      if (parts) {
+        const until = `${parts[1]}-${parts[2].padStart(2, '0')}-${parts[3].padStart(2, '0')}`;
+        if (parseLocalDate(until)) rule.until = until;
+      }
     }
     return rule;
   } catch {
@@ -442,24 +448,14 @@ export interface TodoDueGroup {
   items: TodoItem[];
 }
 
-/** 本地日期 + N 天 → YYYY-MM-DD */
-function localDatePlus(days: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() + days);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
 /**
  * 按到期时间段分组（逾期/今天/明天/7 天内/以后），空组剔除。
  * 输入应已按需要排序；组内保持原有顺序。无到期日归入 later。
  */
-export function groupItemsByDueBucket(items: TodoItem[]): TodoDueGroup[] {
-  const today = localToday();
-  const tomorrow = localDatePlus(1);
-  const weekEnd = localDatePlus(6);
+export function groupItemsByDueBucket(items: TodoItem[], today = localToday()): TodoDueGroup[] {
+  const base = parseLocalDate(today) ?? new Date();
+  const tomorrow = formatLocalDate(addDays(base, 1));
+  const weekEnd = formatLocalDate(addDays(base, 6));
 
   const buckets: Record<TodoDueBucket, TodoItem[]> = {
     overdue: [],
@@ -492,11 +488,7 @@ export function groupItemsByDueBucket(items: TodoItem[]): TodoDueGroup[] {
 
 /** 本地时区的今天（YYYY-MM-DD）。注意不能用 toISOString()——那是 UTC 日期 */
 export function localToday(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return formatLocalDateKey();
 }
 
 export function isOverdue(item: TodoItem): boolean {
@@ -539,14 +531,11 @@ function parseLocalDate(s: string): Date | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
   if (!m) return null;
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  return Number.isNaN(d.getTime()) ? null : d;
+  return Number.isNaN(d.getTime()) || formatLocalDate(d) !== s ? null : d;
 }
 
 export function formatLocalDate(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return formatLocalDateKey(d);
 }
 
 export function addDays(d: Date, n: number): Date {
@@ -621,19 +610,30 @@ export function nextRepeatOccurrence(
   fromDate: string,
   today: string = localToday(),
 ): string | null {
-  const from = parseLocalDate(fromDate);
-  if (!from) return null;
+  let from = parseLocalDate(fromDate);
+  const current = parseLocalDate(today);
+  if (!from || !current) return null;
   // 过期补齐跨过二月时保留原月内日，和宿主的滚动逻辑一致。
   if (rule.freq === 'monthly' && !rule.byMonthDay?.length && from.getDate() > 28) {
     rule = { ...rule, byMonthDay: [from.getDate()] };
   }
-  let next = stepRepeatDate(from, rule);
-  let guard = 0;
-  while (next && formatLocalDate(next) < today) {
-    next = stepRepeatDate(next, rule);
-    guard += 1;
-    if (guard > 5000) return null;
+  // 跳过今天之前的整周期，保留锚定星期与月内日。日期差按自然日算，不受夏令时影响。
+  const interval = Math.max(1, rule.interval || 1);
+  if (from < current && rule.freq === 'monthly') {
+    const months = (current.getFullYear() - from.getFullYear()) * 12 + current.getMonth() - from.getMonth();
+    if (months > interval) from = addMonthsClamped(from, Math.floor((months - 1) / interval) * interval);
+  } else if (from < current && rule.freq !== 'yearly') {
+    const stride = rule.freq === 'weekdays' ? 1 : rule.freq === 'weekly' ? interval * 7 : interval;
+    const days = (Date.parse(today) - Date.parse(fromDate)) / 86_400_000;
+    from = addDays(from, Math.floor((days - 1) / stride) * stride);
   }
+  let next = stepRepeatDate(from, rule);
+  while (next && next < current) {
+    if (next <= from) return null;
+    from = next;
+    next = stepRepeatDate(from, rule);
+  }
+  if (next && next.getFullYear() > 9999) return null;
   if (next && rule.until && formatLocalDate(next) > rule.until) return null;
   return next ? formatLocalDate(next) : null;
 }

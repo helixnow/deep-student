@@ -23,7 +23,7 @@ interface ActionItemProps {
   /** 测试/自动化定位（不参与展示） */
   testId?: string;
   onClick?: () => void;
-  onPointerEnter?: () => void;
+  onPointerEnter?: React.PointerEventHandler<HTMLButtonElement>;
 }
 
 /** 桌面玻璃菜单动作行（StatusBarBrandMenu 同款复用） */
@@ -85,7 +85,7 @@ interface RadioItemProps {
   disabled?: boolean;
   testId?: string;
   onSelect?: () => void;
-  onPointerEnter?: () => void;
+  onPointerEnter?: React.PointerEventHandler<HTMLButtonElement>;
 }
 
 export const RadioItem: React.FC<RadioItemProps> = ({ label, value, checked, disabled, testId, onSelect, onPointerEnter }) => (
@@ -112,7 +112,7 @@ export const RadioItem: React.FC<RadioItemProps> = ({ label, value, checked, dis
 export function DeskMenuRow({ row, onDone, onPointerEnter }: {
   row: ResolvedAppMenuRow;
   onDone: () => void;
-  onPointerEnter?: () => void;
+  onPointerEnter?: React.PointerEventHandler<HTMLButtonElement>;
 }) {
   if (row.kind === 'separator') return <div className="wb-desk-menu-sep" role="separator" />;
   const run = row.run;

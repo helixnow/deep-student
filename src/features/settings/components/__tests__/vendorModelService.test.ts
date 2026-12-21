@@ -210,6 +210,18 @@ describe('vendorModelService request headers', () => {
     expect(formatVendorModelFetchError(null, t)).toBe('common:error.unknown_error');
   });
 
+  it('explains denied connections without mislabeling HTTP errors or losing the address', () => {
+    const t = (key: string) => key;
+    const detail = 'fetch failed: connect EACCES 10.8.0.1:8080';
+    const expected = `settings:vendor_model_fetcher.connection_denied ${detail}`;
+    expect(formatVendorModelFetchError({ error_type: 'Network', message: detail }, t)).toBe(expected);
+    expect(formatVendorModelFetchError(new TypeError('fetch failed', {
+      cause: new Error('connect EACCES 10.8.0.1:8080'),
+    }), t)).toBe(expected);
+    const http = '403 Forbidden - connect EACCES';
+    expect(formatVendorModelFetchError({ error_type: 'Network', message: http }, t)).toBe(http);
+  });
+
   it('logs unreachable provider errors via debugLog.warn and notifies UI without console.error (G22)', async () => {
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     tauriFetchMock.mockRejectedValueOnce({

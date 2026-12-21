@@ -1,8 +1,11 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { copyTextToClipboard } from '@/utils/clipboardUtils';
 
 const saveAsNoteStart = vi.fn();
+
+vi.mock('@/utils/clipboardUtils', () => ({ copyTextToClipboard: vi.fn() }));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -21,6 +24,10 @@ vi.mock('react-i18next', () => ({
         'pdf:annotations.note_placeholder': '记录批注想法…',
         'pdf:annotations.save_note': '保存',
         'pdf:annotations.cancel_note': '取消',
+        'pdf:annotations.removed_draft': '这条高亮已被删除。请在关闭文档前复制未保存的笔记。',
+        'pdf:selection.copy': '复制',
+        'pdf:selection.copied': '已复制',
+        'pdf:selection.copy_failed': '复制失败',
         'pdf:annotations.comment_prefix': '批注：',
         'pdf:annotations.semantic_yellow': '核心结论',
         'pdf:annotations.semantic_purple': '公式数据',
@@ -79,11 +86,56 @@ const SAMPLE_HIGHLIGHTS: AnnotationHighlight[] = [
 beforeEach(() => {
   cleanup();
   saveAsNoteStart.mockReset();
+  vi.mocked(copyTextToClipboard).mockReset();
 });
 
 describe('PdfAnnotationsPanel academic comments and semantic color tags', () => {
   const props = { fileName: 'Attention.pdf', resourcePath: '/论文/tb_attn',
     onSelectHighlight: vi.fn(), onRemoveHighlight: vi.fn(), onUpdateHighlightComment: vi.fn() };
+
+  it('keeps typed text accessible when another window deletes the last highlight', async () => {
+    const onUpdateHighlightComment = vi.fn();
+    const reader = { ...props, onUpdateHighlightComment };
+    const note = '还在输入 📝\n' + 'LongUnbrokenLine'.repeat(32);
+    const { rerender } = render(<PdfAnnotationsPanel {...reader} highlights={[SAMPLE_HIGHLIGHTS[0]!]} />);
+    fireEvent.click(screen.getByRole('button', { name: '编辑批注笔记' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: note } });
+    rerender(<PdfAnnotationsPanel {...reader} highlights={[]} />);
+
+    const draft = screen.getByRole('textbox', { name: /高亮已被删除/ });
+    expect(draft).toHaveAttribute('readonly');
+    expect(draft).toHaveValue(note);
+    expect(screen.queryByText('暂无批注')).toBeNull();
+    const copy = screen.getByRole('button', { name: '复制' });
+    vi.mocked(copyTextToClipboard).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(true);
+    fireEvent.click(copy);
+    expect(await screen.findByText('复制失败')).toBeInTheDocument();
+    expect(draft).toHaveValue(note);
+    fireEvent.click(copy);
+    expect(await screen.findByText('已复制')).toBeInTheDocument();
+    expect(copyTextToClipboard).toHaveBeenCalledWith(note);
+    expect(onUpdateHighlightComment).not.toHaveBeenCalled();
+
+    rerender(<PdfAnnotationsPanel {...reader} resourcePath="/论文/tb_other" highlights={[]} />);
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.getByText('暂无批注')).toBeInTheDocument();
+  });
+
+  it('keeps deleted drafts out of filtering and export, preferring the newest typed text', () => {
+    const failed = new Map([['hl-1', '保存未完成'], ['hl-2', '仍有原文'], ['hl-3', '已清空']]);
+    const drafts = new Map([['hl-1', '继续输入'], ['hl-3', '']]);
+    const { container } = render(<PdfAnnotationsPanel {...props} highlights={[SAMPLE_HIGHLIGHTS[1]!]}
+      commentDrafts={drafts} failedComments={failed} />);
+    expect(screen.getAllByRole('textbox')).toHaveLength(1);
+    expect(screen.getByRole('textbox')).toHaveValue('继续输入');
+    expect(screen.queryByDisplayValue('已清空')).toBeNull();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'no match' } });
+    expect(screen.getByRole('textbox')).toHaveValue('继续输入');
+    fireEvent.click(within(container).getByRole('button', { name: 'pdf:annotations.clear_filters' }));
+    fireEvent.click(screen.getByRole('button', { name: '导出为笔记（1）' }));
+    expect(saveAsNoteStart.mock.calls[0]![0].content).not.toContain('继续输入');
+    expect(saveAsNoteStart.mock.calls[0]![0].content).not.toContain('保存未完成');
+  });
 
   it('preserves each unsaved comment across switches and reopens a failed draft beside the previous comment', () => {
     render(<PdfAnnotationsPanel {...props} highlights={SAMPLE_HIGHLIGHTS} failedComments={new Map([['hl-1', '失败的修改']])} />);
@@ -120,6 +172,16 @@ describe('PdfAnnotationsPanel academic comments and semantic color tags', () => 
     expect(screen.queryByText(SAMPLE_HIGHLIGHTS[1]!.text)).toBeNull();
     rerender(<PdfAnnotationsPanel {...props} highlights={[SAMPLE_HIGHLIGHTS[1]!]} />);
     expect(screen.getByText(SAMPLE_HIGHLIGHTS[1]!.text)).toBeTruthy();
+  });
+
+  it('provides a keyboard-focusable page target separate from edit and delete', () => {
+    const onSelectHighlight = vi.fn();
+    render(<PdfAnnotationsPanel {...props} highlights={SAMPLE_HIGHLIGHTS} onSelectHighlight={onSelectHighlight} />);
+    const locate = screen.getByRole('button', { name: /定位到第 2 页 · Transformer/ });
+    locate.focus();
+    expect(locate).toHaveFocus();
+    fireEvent.click(locate);
+    expect(onSelectHighlight).toHaveBeenCalledExactlyOnceWith(SAMPLE_HIGHLIGHTS[0]);
   });
 
   it('renders semantic color chips, displays comments, and filters by comment text', () => {

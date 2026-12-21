@@ -1,0 +1,346 @@
+{
+  "crepe": {
+    "featureConfigs": {
+      "block-edit": {
+        "advancedGroup": {
+          "codeBlock": {
+            "label": "代码块"
+          },
+          "image": {
+            "label": "图片"
+          },
+          "label": "高级",
+          "math": {
+            "label": "数学公式"
+          },
+          "table": {
+            "label": "表格"
+          }
+        },
+        "blockHandle": {
+          "getOffset": "ƒ"
+        },
+        "buildMenu": "ƒ",
+        "listGroup": {
+          "bulletList": {
+            "label": "无序列表"
+          },
+          "label": "列表",
+          "orderedList": {
+            "label": "有序列表"
+          },
+          "taskList": {
+            "label": "任务列表"
+          }
+        },
+        "renderMenu": "ƒ",
+        "textGroup": {
+          "divider": {
+            "label": "分隔线"
+          },
+          "h1": {
+            "label": "一级标题"
+          },
+          "h2": {
+            "label": "二级标题"
+          },
+          "h3": {
+            "label": "三级标题"
+          },
+          "h4": {
+            "label": "四级标题"
+          },
+          "h5": {
+            "label": "五级标题"
+          },
+          "h6": {
+            "label": "六级标题"
+          },
+          "label": "文本",
+          "quote": {
+            "label": "引用"
+          },
+          "text": {
+            "label": "普通文本"
+          }
+        }
+      },
+      "code-mirror": {
+        "copyText": "复制",
+        "extensions": [
+          "[FacetProvider]"
+        ],
+        "noResultText": "没有匹配的语言",
+        "previewLabel": "预览",
+        "previewOnlyByDefault": true,
+        "previewToggleText": "ƒ",
+        "searchPlaceholder": "搜索语言",
+        "theme": [
+          "[CompartmentInstance]",
+          "[ViewPlugin]"
+        ]
+      },
+      "cursor": {
+        "virtual": true
+      },
+      "image-block": {
+        "blockCaptionPlaceholderText": "添加图片说明...",
+        "blockOnUpload": "ƒ",
+        "blockUploadButton": "上传图片",
+        "blockUploadPlaceholderText": "点击或拖拽上传图片",
+        "inlineOnUpload": "ƒ",
+        "inlineUploadButton": "上传",
+        "inlineUploadPlaceholderText": "粘贴图片链接或上传",
+        "onImageLoadError": "ƒ",
+        "proxyDomURL": "ƒ"
+      },
+      "latex": {
+        "katexOptions": {
+          "throwOnError": false
+        }
+      },
+      "link-tooltip": {
+        "inputPlaceholder": "输入或粘贴链接地址…"
+      },
+      "placeholder": {
+        "mode": "block",
+        "text": "输入 '/' 唤起命令菜单..."
+      },
+      "toolbar": {
+        "buildToolbar": "ƒ"
+      }
+    },
+    "features": {
+      "block-edit": true,
+      "code-mirror": true,
+      "cursor": true,
+      "image-block": true,
+      "latex": true,
+      "link-tooltip": true,
+      "list-item": true,
+      "placeholder": true,
+      "table": true,
+      "toolbar": true
+    }
+  },
+  "uses": [
+    "131× @milkdown/preset-commonmark:NodeSchema<doc> @milkdown/preset-commonmark:Attr<paragraph> @milkdown/preset-commonmark:NodeSchemaCtx<paragraph> @milkdown/preset-commonmark:NodeSchema<paragraph> @milkdown/preset-commonmark:Ctx<HeadingIdGenerator> @milkdown/preset-commonmark:Attr<heading> @milkdown/preset-commonmark:NodeSchemaCtx<heading> @milkdown/preset-commonmark:NodeSchema<heading> @milkdown/preset-commonmark:Attr<hardbreak> @milkdown/preset-commonmark:NodeSchemaCtx<hardbreak> @milkdown/preset-commonmark:NodeSchema<hardbreak> @milkdown/preset-commonmark:Attr<blockquote> @milkdown/preset-commonmark:NodeSchemaCtx<blockquote> @milkdown/preset-commonmark:NodeSchema<blockquote> @milkdown/preset-commonmark:Attr<codeBlock> @milkdown/preset-commonmark:NodeSchemaCtx<codeBlock> @milkdown/preset-commonmark:NodeSchema<codeBlock> @milkdown/preset-commonmark:Attr<hr> @milkdown/preset-commonmark:NodeSchemaCtx<hr> @milkdown/preset-commonmark:NodeSchema<hr> @milkdown/preset-commonmark:Attr<image> @milkdown/preset-commonmark:NodeSchemaCtx<image> @milkdown/preset-commonmark:NodeSchema<image> @milkdown/preset-commonmark:Attr<bulletList> @milkdown/preset-commonmark:NodeSchemaCtx<bulletList> @milkdown/preset-commonmark:NodeSchema<bulletList> @milkdown/preset-commonmark:Attr<orderedList> @milkdown/preset-commonmark:NodeSchemaCtx<orderedList> @milkdown/preset-commonmark:NodeSchema<orderedList> @milkdown/preset-commonmark:Attr<listItem> @milkdown/preset-commonmark:NodeSchemaCtx<listItem> @milkdown/preset-commonmark:NodeSchema<listItem> @milkdown/preset-commonmark:Attr<emphasis> @milkdown/preset-commonmark:MarkSchemaCtx<emphasis> @milkdown/preset-commonmark:MarkSchema<emphasis> @milkdown/preset-commonmark:Attr<strong> @milkdown/preset-commonmark:MarkSchemaCtx<strong> @milkdown/preset-commonmark:MarkSchema<strong> @milkdown/preset-commonmark:Attr<inlineCode> @milkdown/preset-commonmark:MarkSchemaCtx<inlineCode> @milkdown/preset-commonmark:MarkSchema<inlineCode> @milkdown/preset-commonmark:Attr<link> @milkdown/preset-commonmark:MarkSchemaCtx<link> @milkdown/preset-commonmark:MarkSchema<link> @milkdown/preset-commonmark:Attr<html> @milkdown/preset-commonmark:NodeSchemaCtx<html> @milkdown/preset-commonmark:NodeSchema<html> @milkdown/preset-commonmark:NodeSchema<text> @milkdown/preset-commonmark:InputRule<wrapInBlockquoteInputRule> @milkdown/preset-commonmark:InputRule<wrapInBulletListInputRule> @milkdown/preset-commonmark:InputRule<wrapInOrderedListInputRule> @milkdown/preset-commonmark:InputRule<createCodeBlockInputRule> @milkdown/preset-commonmark:InputRule<insertHrInputRule> @milkdown/preset-commonmark:InputRule<wrapInHeadingInputRule> @milkdown/preset-commonmark:InputRule<emphasis>|Star @milkdown/preset-commonmark:InputRule<emphasis>|Underscore @milkdown/preset-commonmark:InputRule<inlineCodeInputRule> @milkdown/preset-commonmark:InputRule<strong> @milkdown/preset-commonmark:Command<turnIntoTextCommand> @milkdown/preset-commonmark:Command<wrapInBlockquoteCommand> @milkdown/preset-commonmark:Command<wrapInHeadingCommand> @milkdown/preset-commonmark:Command<downgradeHeadingCommand> @milkdown/preset-commonmark:Command<createCodeBlockCommand> @milkdown/preset-commonmark:Command<insertHardbreakCommand> @milkdown/preset-commonmark:Command<insertHrCommand> @milkdown/preset-commonmark:Command<insertImageCommand> @milkdown/preset-commonmark:Command<updateImageCommand> @milkdown/preset-commonmark:Command<wrapInOrderedListCommand> @milkdown/preset-commonmark:Command<wrapInBulletListCommand> @milkdown/preset-commonmark:Command<sinkListItemCommand> @milkdown/preset-commonmark:Command<splitListItemCommand> @milkdown/preset-commonmark:Command<liftListItemCommand> @milkdown/preset-commonmark:Command<liftFirstListItemCommand> @milkdown/preset-commonmark:Command<toggleEmphasisCommand> @milkdown/preset-commonmark:Command<toggleInlineCodeCommand> @milkdown/preset-commonmark:Command<toggleStrongCommand> @milkdown/preset-commonmark:Command<toggleLinkCommand> @milkdown/preset-commonmark:Command<updateLinkCommand> @milkdown/preset-commonmark:Command<setLinkCommand> @milkdown/preset-commonmark:Command<removeLinkCommand> @milkdown/preset-commonmark:Command<toggleBlockquoteCommand> @milkdown/preset-commonmark:Command<toggleBulletListCommand> @milkdown/preset-commonmark:Command<toggleOrderedListCommand> @milkdown/preset-commonmark:Command<isMarkSelectedCommand> @milkdown/preset-commonmark:Command<isNodeSelectedCommand> @milkdown/preset-commonmark:Command<clearTextInCurrentBlockCommand> @milkdown/preset-commonmark:Command<setBlockTypeCommand> @milkdown/preset-commonmark:Command<wrapInBlockTypeCommand> @milkdown/preset-commonmark:Command<addBlockTypeCommand> @milkdown/preset-commonmark:Command<selectTextNearPosCommand> @milkdown/preset-commonmark:KeymapCtx<blockquote> @milkdown/preset-commonmark:Keymap<blockquote> @milkdown/preset-commonmark:KeymapCtx<codeBlock> @milkdown/preset-commonmark:Keymap<codeBlock> @milkdown/preset-commonmark:KeymapCtx<hardbreak> @milkdown/preset-commonmark:Keymap<hardbreak> @milkdown/preset-commonmark:KeymapCtx<heading> @milkdown/preset-commonmark:Keymap<heading> @milkdown/preset-commonmark:KeymapCtx<listItem> @milkdown/preset-commonmark:Keymap<listItem> @milkdown/preset-commonmark:KeymapCtx<orderedList> @milkdown/preset-commonmark:Keymap<orderedList> @milkdown/preset-commonmark:KeymapCtx<bulletListKeymap> @milkdown/preset-commonmark:Keymap<bulletListKeymap> @milkdown/preset-commonmark:KeymapCtx<paragraph> @milkdown/preset-commonmark:Keymap<paragraph> @milkdown/preset-commonmark:KeymapCtx<emphasis> @milkdown/preset-commonmark:Keymap<emphasis> @milkdown/preset-commonmark:KeymapCtx<inlineCode> @milkdown/preset-commonmark:Keymap<inlineCode> @milkdown/preset-commonmark:KeymapCtx<strong> @milkdown/preset-commonmark:Keymap<strong> @milkdown/preset-commonmark:Prose<hardbreakClearMarkPlugin> @milkdown/preset-commonmark:Ctx<hardbreakFilterNodes> @milkdown/preset-commonmark:Prose<hardbreakFilterPlugin> @milkdown/preset-commonmark:Prose<inlineNodesCursorPlugin> @milkdown/preset-commonmark:Prose<syncHeadingIdPlugin> @milkdown/preset-commonmark:Prose<syncListOrderPlugin> @milkdown/preset-commonmark:Ctx<blockContainerTypes> @milkdown/preset-commonmark:RemarkConfig<remarkAddOrderInListPlugin> @milkdown/preset-commonmark:Remark<remarkAddOrderInListPlugin> @milkdown/preset-commonmark:RemarkConfig<remarkInlineLinkPlugin> @milkdown/preset-commonmark:Remark<remarkInlineLinkPlugin> @milkdown/preset-commonmark:RemarkConfig<remarkLineBreak> @milkdown/preset-commonmark:Remark<remarkLineBreak> @milkdown/preset-commonmark:RemarkConfig<remarkHtmlTransformer> @milkdown/preset-commonmark:Remark<remarkHtmlTransformer> @milkdown/preset-commonmark:RemarkConfig<remarkMarker> @milkdown/preset-commonmark:Remark<remarkMarker> @milkdown/preset-commonmark:RemarkConfig<remarkPreserveEmptyLine> @milkdown/preset-commonmark:Remark<remarkPreserveEmptyLine>",
+    "1× @milkdown/plugin-listener:Listener",
+    "1× @milkdown/crepe:TrackCreation",
+    "6× @milkdown/plugin-history:Ctx<historyProviderConfig> @milkdown/plugin-history:Ctx<historyProviderPlugin> @milkdown/plugin-history:KeymapCtx<history> @milkdown/plugin-history:Keymap<history> @milkdown/plugin-history:Command<undo> @milkdown/plugin-history:Command<redo>",
+    "2× @milkdown/plugin-indent:Ctx<indentConfig> @milkdown/plugin-indent:Shortcut<indent>",
+    "2× @milkdown/plugin-trailing:Ctx<trailingConfig> @milkdown/plugin-trailing:Prose<trailing>",
+    "1× @milkdown/plugin-clipboard:Prose<clipboard>",
+    "2× @milkdown/plugin-upload:Ctx<uploadConfig> @milkdown/plugin-upload:Prose<upload>",
+    "50× @milkdown/preset-gfm:NodeSchemaCtx<taskListItem> @milkdown/preset-gfm:NodeSchema<taskListItem> @milkdown/preset-gfm:NodeSchemaCtx<table> @milkdown/preset-gfm:NodeSchema<table> @milkdown/preset-gfm:NodeSchemaCtx<tableHeaderRow> @milkdown/preset-gfm:NodeSchema<tableHeaderRow> @milkdown/preset-gfm:NodeSchemaCtx<tableRow> @milkdown/preset-gfm:NodeSchema<tableRow> @milkdown/preset-gfm:NodeSchemaCtx<tableHeader> @milkdown/preset-gfm:NodeSchema<tableHeader> @milkdown/preset-gfm:NodeSchemaCtx<tableCell> @milkdown/preset-gfm:NodeSchema<tableCell> @milkdown/preset-gfm:NodeSchemaCtx<footnodeDef> @milkdown/preset-gfm:NodeSchema<footnodeDef> @milkdown/preset-gfm:NodeSchemaCtx<footnodeRef> @milkdown/preset-gfm:NodeSchema<footnodeRef> @milkdown/preset-gfm:Attr<strikethrough> @milkdown/preset-gfm:MarkSchemaCtx<strikethrough> @milkdown/preset-gfm:MarkSchema<strikethrough> @milkdown/preset-gfm:InputRule<insertTableInputRule> @milkdown/preset-gfm:InputRule<wrapInTaskListInputRule> @milkdown/preset-gfm:PasteRule<table> @milkdown/preset-gfm:InputRule<strikethrough> @milkdown/preset-gfm:KeymapCtx<strikethrough> @milkdown/preset-gfm:Keymap<strikethrough> @milkdown/preset-gfm:KeymapCtx<table> @milkdown/preset-gfm:Keymap<table> @milkdown/preset-gfm:Command<goToNextTableCellCommand> @milkdown/preset-gfm:Command<goToPrevTableCellCommand> @milkdown/preset-gfm:Command<breakTableCommand> @milkdown/preset-gfm:Command<insertTableCommand> @milkdown/preset-gfm:Command<moveRowCommand> @milkdown/preset-gfm:Command<moveColCommand> @milkdown/preset-gfm:Command<selectRowCommand> @milkdown/preset-gfm:Command<selectColCommand> @milkdown/preset-gfm:Command<selectTableCommand> @milkdown/preset-gfm:Command<deleteSelectedCellsCommand> @milkdown/preset-gfm:Command<addRowBeforeCommand> @milkdown/preset-gfm:Command<addRowAfterCommand> @milkdown/preset-gfm:Command<addColBeforeCommand> @milkdown/preset-gfm:Command<addColAfterCommand> @milkdown/preset-gfm:Command<setAlignCommand> @milkdown/preset-gfm:Command<ToggleStrikethrough> @milkdown/preset-gfm:Command<toggleTaskListCommand> @milkdown/preset-gfm:Command<toggleTaskCheckedCommand> @milkdown/preset-gfm:Prose<keepTableAlignPlugin> @milkdown/preset-gfm:Prose<autoInsertSpanPlugin> @milkdown/preset-gfm:Prose<tableEditingPlugin> @milkdown/preset-gfm:RemarkConfig<remarkGFMPlugin> @milkdown/preset-gfm:Remark<remarkGFMPlugin>",
+    "1× @milkdown/crepe:Prose<focusSelection>",
+    "5× @milkdown/plugin-cursor:Prose<gapCursor> @milkdown/plugin-cursor:Ctx<dropIndicatorConfig> @milkdown/plugin-cursor:Ctx<dropIndicatorState> @milkdown/plugin-cursor:Prose<dropIndicatorDOM> @milkdown/plugin-cursor:Prose<dropIndicator>",
+    "1× @milkdown/crepe:Prose<virtualCursor>",
+    "2× @milkdown/components:Config<list-item-block> @milkdown/components:NodeView<list-item-block>",
+    "8× @milkdown/components:State<link-tooltip> @milkdown/components:API<link-tooltip> @milkdown/components:Config<link-tooltip> @milkdown/components:PreviewTooltipSpec<link-tooltip> @milkdown/components:PreviewTooltipPlugin<link-tooltip> @milkdown/components:EditTooltipSpec<link-tooltip> @milkdown/components:EditTooltipPlugin<link-tooltip> @milkdown/components:Command<toggleLinkCommand>",
+    "6× @milkdown/components:RemarkConfig<remarkImageBlock> @milkdown/components:Remark<remarkImageBlock> @milkdown/components:NodeSchemaCtx<image-block> @milkdown/components:NodeSchema<image-block> @milkdown/components:NodeView<image-block> @milkdown/components:Config<image-block>",
+    "2× @milkdown/components:Config<image-inline> @milkdown/components:NodeView<image-inline>",
+    "1× @milkdown/crepe:Ctx<menuAPI>",
+    "5× @milkdown/plugin-block:Ctx<blockSpec> @milkdown/plugin-block:Ctx<blockConfig> @milkdown/plugin-block:Ctx<blockService> @milkdown/plugin-block:Ctx<blockServiceInstance> @milkdown/plugin-block:Prose<block>",
+    "2× @milkdown/crepe:Ctx<menuSpec> @milkdown/crepe:Prose<menu>",
+    "1× @milkdown/crepe:Prose<placeholder>",
+    "1× @milkdown/crepe:Ctx<placeholderConfig>",
+    "2× @milkdown/crepe:Ctx<toolbarTooltipSpec> @milkdown/crepe:Prose<toolbarTooltip>",
+    "3× @milkdown/components:NodeView<code-block> @milkdown/components:Config<code-block> @milkdown/components:Prose<codeBlockArrowKeys>",
+    "5× @milkdown/components:Config<table-block> @milkdown/components:Ctx<tableBlockTools> @milkdown/components:NodeView<table-block> @milkdown/components:KeymapCtx<table-block> @milkdown/components:Keymap<table-block>",
+    "2× @milkdown/crepe:RemarkConfig<remarkMath> @milkdown/crepe:Remark<remarkMath>",
+    "2× @milkdown/crepe:RemarkConfig<remarkMathBlock> @milkdown/crepe:Remark<remarkMathBlock>",
+    "2× @milkdown/crepe:RemarkConfig<remarkInlineMathGuard> @milkdown/crepe:Remark<remarkInlineMathGuard>",
+    "2× @milkdown/crepe:NodeSchemaCtx<mathInline> @milkdown/crepe:NodeSchema<mathInline>",
+    "2× @milkdown/crepe:Ctx<inlineLatexTooltipSpec> @milkdown/crepe:Prose<inlineLatexTooltip>",
+    "1× @milkdown/crepe:InputRule<mathInlineInputRule>",
+    "1× @milkdown/crepe:InputRule<mathBlockInputRule>",
+    "2× @milkdown/crepe:NodeSchemaCtx<blockLatex> @milkdown/crepe:NodeSchema<blockLatex>",
+    "1× @milkdown/crepe:Command<toggleLatexCommand>",
+    "2× @milkdown/plugin-automd:Ctx<inlineSyncConfig> @milkdown/plugin-automd:Prose<inlineSyncPlugin>",
+    "1× plugin",
+    "1× plugin",
+    "1× plugin",
+    "7× plugin plugin plugin plugin plugin plugin plugin",
+    "13× plugin plugin plugin plugin plugin plugin plugin plugin plugin plugin plugin plugin toggleKeymap",
+    "8× plugin plugin plugin plugin plugin plugin plugin plugin",
+    "1× plugin",
+    "1× plugin",
+    "1× plugin",
+    "2× plugin plugin",
+    "1× plugin",
+    "1× plugin",
+    "7× plugin plugin plugin plugin plugin plugin plugin",
+    "2× · behavior",
+    "1× ·",
+    "1× plugin",
+    "1× canonicalDocumentPlugin",
+    "1× plugin",
+    "1× plugin",
+    "1× plugin"
+  ],
+  "schema": {
+    "nodes": [
+      "doc",
+      "paragraph",
+      "heading",
+      "hardbreak",
+      "blockquote",
+      "code_block",
+      "hr",
+      "image",
+      "bullet_list",
+      "ordered_list",
+      "list_item",
+      "html",
+      "text",
+      "table",
+      "table_header_row",
+      "table_row",
+      "table_header",
+      "table_cell",
+      "footnote_definition",
+      "footnote_reference",
+      "image-block",
+      "math_inline",
+      "callout",
+      "toggle",
+      "toggleTitle",
+      "toggleBody",
+      "wikilink",
+      "ds_columns",
+      "ds_column"
+    ],
+    "marks": [
+      "emphasis",
+      "strong",
+      "inlineCode",
+      "link",
+      "strike_through"
+    ]
+  },
+  "prosePlugins": [
+    "ds-block-selection$ props[attributes,decorations,handleDOMEvents,handleKeyDown] hooks[state,view,appendTransaction,filterTransaction]",
+    "ds-block-preedit$ props[decorations,handleDOMEvents] hooks[state]",
+    "ds-drag-source$ props[decorations] hooks[state]",
+    "ds-locate-block$ props[decorations] hooks[state,view]",
+    "dsBlockIdentity$ props[handleDOMEvents,handlePaste,transformPasted] hooks[state,appendTransaction]",
+    "milkdown-toggle-keymap$ props[handleKeyDown,handlePaste,handleTextInput] hooks[]",
+    "crepePasteLink$ props[handlePaste] hooks[]",
+    "MILKDOWN_VIEW_CLEAR$ props[] hooks[view]",
+    "MILKDOWN_HARDBREAK_MARKS$ props[] hooks[appendTransaction]",
+    "MILKDOWN_HARDBREAK_FILTER$ props[] hooks[filterTransaction]",
+    "MILKDOWN_INLINE_NODES_CURSOR$ props[decorations,handleDOMEvents] hooks[state]",
+    "MILKDOWN_HEADING_ID$ props[] hooks[view]",
+    "MILKDOWN_KEEP_LIST_ORDER$ props[] hooks[appendTransaction]",
+    "history$ props[handleDOMEvents] hooks[state]",
+    "MILKDOWN_TRAILING$ props[] hooks[state,appendTransaction]",
+    "DS_TABLE_ENHANCEMENTS$ props[handleDOMEvents,handleKeyDown,handlePaste,transformPastedHTML] hooks[state,view,appendTransaction]",
+    "MILKDOWN_CLIPBOARD$ props[clipboardTextSerializer,handlePaste] hooks[]",
+    "MILKDOWN_UPLOAD$ props[decorations,handleDrop,handlePaste] hooks[state]",
+    "MILKDOWN_KEEP_TABLE_ALIGN_PLUGIN$ props[] hooks[appendTransaction]",
+    "safari-ime-span$ props[decorations,handleDOMEvents] hooks[view]",
+    "selectingCells$ props[createSelectionBetween,decorations,handleDOMEvents,handleKeyDown,handlePaste,handleTripleClick] hooks[state,appendTransaction]",
+    "CREPE_FOCUS_SELECTION$ props[handleDOMEvents] hooks[view]",
+    "plugin$ props[createSelectionBetween,decorations,handleClick,handleDOMEvents,handleKeyDown] hooks[]",
+    "MILKDOWN_DROP_INDICATOR_DOM$ props[] hooks[view]",
+    "prosemirror-drop-indicator$ props[handleDrop] hooks[view]",
+    "prosemirror-virtual-cursor$ props[attributes,decorations,handleKeyDown] hooks[view]",
+    "LINK_PREVIEW_TOOLTIP$ props[handleDOMEvents] hooks[view]",
+    "LINK_EDIT_TOOLTIP$ props[] hooks[view]",
+    "MILKDOWN_BLOCK$ props[handleDOMEvents] hooks[view]",
+    "CREPE_MENU_SLASH$ props[] hooks[view]",
+    "CREPE_PLACEHOLDER$ props[decorations] hooks[]",
+    "CREPE_TOOLBAR_TOOLTIP$ props[] hooks[view]",
+    "MILKDOWN_CODE_BLOCK_ARROW_KEYS$ props[handleKeyDown] hooks[]",
+    "INLINE_LATEX_TOOLTIP$ props[] hooks[view]",
+    "MILKDOWN_INLINE_SYNC$ props[] hooks[state]",
+    "notesSearchHighlight$ props[decorations] hooks[state,view]",
+    "acrAgentHighlight$ props[decorations] hooks[state]",
+    "plugin$ props[] hooks[view]",
+    "crepeWikilinkNormalize$ props[handleDOMEvents] hooks[view,appendTransaction]",
+    "crepeWikilinkAutocomplete$ props[handleKeyDown] hooks[view]",
+    "crepeMentionAutocomplete$ props[handleDOMEvents,handleKeyDown] hooks[view]",
+    "crepeImageLightbox$ props[handleDOMEvents] hooks[view]",
+    "plugin$ props[handleKeyDown] hooks[]",
+    "crepePdfRefLink$ props[handleDOMEvents] hooks[]",
+    "crepeMediaRef$ props[decorations,handleDOMEvents] hooks[state]",
+    "ds-columns$ props[handleDOMEvents,handleKeyDown,transformPasted] hooks[state,filterTransaction]",
+    "ds-typed-placeholder$ props[decorations] hooks[]",
+    "plugin$ props[] hooks[view]",
+    "ds-list-item-has-checked$ props[decorations] hooks[state]",
+    "MILKDOWN_LISTENER$ props[handleDOMEvents] hooks[state,view]",
+    "crepeTransclusion$ props[decorations,handleDOMEvents] hooks[state,view]",
+    "DS_MATH_LIVE_PREVIEW$ props[] hooks[view]",
+    "MILKDOWN_STATE_TRACKER$ props[] hooks[state]",
+    "MILKDOWN_CUSTOM_INPUTRULES$ props[handleDOMEvents,handleKeyDown,handleTextInput] hooks[state]",
+    "plugin$ props[handleKeyDown] hooks[]",
+    "plugin$ props[attributes] hooks[]"
+  ],
+  "remark": [
+    "·",
+    "·",
+    "·",
+    "·",
+    "·",
+    "·",
+    "·",
+    "·",
+    "remarkMath",
+    "·",
+    "·",
+    "·",
+    "transformToggleBlockquotes",
+    "remarkWikilinkTransform",
+    "remarkColumns",
+    "remarkBlockIdentity"
+  ],
+  "inputRules": 22,
+  "nodeViews": [
+    "list_item",
+    "image-block",
+    "image",
+    "code_block",
+    "table",
+    "callout",
+    "toggle",
+    "toggleBody",
+    "wikilink"
+  ],
+  "markViews": [],
+  "keys": {
+    "Enter": "#54 plugin$",
+    "Shift-Enter": "#54 plugin$",
+    "Mod-Enter": "unhandled",
+    "Backspace": "unhandled",
+    "Delete": "unhandled",
+    "Tab": "#54 plugin$",
+    "Shift-Tab": "unhandled",
+    "Escape": "#0 ds-block-selection$",
+    "ArrowUp": "unhandled",
+    "ArrowDown": "unhandled",
+    "Shift-ArrowUp": "unhandled",
+    "Shift-ArrowDown": "unhandled",
+    "Mod-a": "#54 plugin$",
+    "Mod-b": "#54 plugin$",
+    "Mod-i": "#54 plugin$",
+    "Mod-e": "#54 plugin$",
+    "Mod-k": "#42 plugin$",
+    "Mod-d": "unhandled",
+    "Mod-z": "unhandled",
+    "Mod-Shift-z": "unhandled",
+    "Mod-y": "unhandled",
+    "Mod-Shift-x": "unhandled",
+    "Mod-Alt-0": "unhandled",
+    "Mod-Alt-1": "#54 plugin$",
+    "Mod-Alt-2": "#54 plugin$",
+    "Mod-Alt-3": "#54 plugin$",
+    "Mod-Alt-c": "#54 plugin$",
+    "Mod-Shift-7": "unhandled",
+    "Mod-Shift-8": "unhandled",
+    "Mod-[": "unhandled",
+    "Mod-]": "unhandled",
+    "Mod-/": "#0 ds-block-selection$"
+  },
+  "ipcOnMount": []
+}

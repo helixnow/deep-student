@@ -43,6 +43,27 @@ function createPickerCheckSvg(): SVGSVGElement {
 /** Ensures at most one callout type picker is open across all callout instances. */
 let activePickerClose: (() => void) | null = null;
 
+const calloutViews = new WeakMap<Node, CalloutNodeView>();
+
+/** Open a heading's parent in this view without changing the saved fold. */
+export function openCalloutView(view: EditorView, pos: number): void {
+  const dom = view.nodeDOM(pos);
+  if (dom) calloutViews.get(dom)?.openForNavigation();
+}
+
+/** Search temporarily reveals containing callouts and leaves user fold choices intact. */
+export function revealCalloutsAtPosition(view: EditorView, pos: number): () => void {
+  const $pos = view.state.doc.resolve(pos);
+  const releases: Array<() => void> = [];
+  for (let depth = 1; depth <= $pos.depth; depth++) {
+    if ($pos.node(depth).type.name !== CALLOUT_DATA_TYPE) continue;
+    const dom = view.nodeDOM($pos.before(depth));
+    const callout = dom && calloutViews.get(dom);
+    if (callout) releases.push(callout.revealForSearch());
+  }
+  return () => releases.forEach(release => release());
+}
+
 class CalloutNodeView implements NodeView {
   dom: HTMLDivElement;
   contentDOM: HTMLDivElement;
@@ -60,6 +81,7 @@ class CalloutNodeView implements NodeView {
   private readonly editableObserver: MutationObserver | null;
   private lastEditable: boolean;
   private localCollapsed: boolean | undefined;
+  private readonly searchReveals = new Set<object>();
 
   // Type picker popover state
   private pickerEl: HTMLDivElement | null = null;
@@ -83,6 +105,7 @@ class CalloutNodeView implements NodeView {
 
     this.dom = document.createElement('div');
     this.dom.dataset.type = CALLOUT_DATA_TYPE;
+    calloutViews.set(this.dom, this);
 
     this.headerEl = document.createElement('div');
     this.headerEl.className = 'crepe-callout__header';
@@ -126,7 +149,6 @@ class CalloutNodeView implements NodeView {
         if (this.view.isDestroyed) return;
         const nextEditable = this.view.editable;
         if (nextEditable !== this.lastEditable) {
-          this.lastEditable = nextEditable;
           this.bindAttrs(this.node);
         }
       });
@@ -165,7 +187,30 @@ class CalloutNodeView implements NodeView {
     }
   };
 
-  private applyCollapsedState(collapsed: boolean) {
+  openForNavigation() {
+    if (this.localCollapsed ?? this.node.attrs.collapsed) {
+      this.localCollapsed = false;
+      this.syncFold();
+    }
+  }
+
+  revealForSearch() {
+    const owner = {};
+    this.searchReveals.add(owner);
+    this.syncFold();
+    return () => {
+      if (this.searchReveals.delete(owner)) this.syncFold();
+    };
+  }
+
+  private get collapsed() {
+    return this.searchReveals.size === 0 && (this.localCollapsed ?? Boolean(this.node.attrs.collapsed));
+  }
+
+  private syncFold() {
+    const collapsed = this.collapsed;
+    this.bodyEl.toggleAttribute('inert', collapsed);
+    this.bodyEl.setAttribute('aria-hidden', String(collapsed));
     this.dom.dataset.calloutCollapsed = collapsed ? 'true' : 'false';
     this.foldButton.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   }
@@ -173,11 +218,12 @@ class CalloutNodeView implements NodeView {
   private onFoldClick = (event: MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
-    if (!this.view.editable) {
-      // Read-only mode: toggle locally in DOM without dispatching a ProseMirror transaction
-      const currentCollapsed = this.localCollapsed ?? Boolean(this.node.attrs.collapsed);
-      this.localCollapsed = !currentCollapsed;
-      this.applyCollapsedState(this.localCollapsed);
+    // Closing a locally revealed fold that was saved closed needs no edit.
+    const collapsed = !this.collapsed;
+    this.searchReveals.clear();
+    this.localCollapsed = collapsed === Boolean(this.node.attrs.collapsed) ? undefined : collapsed;
+    if (!this.view.editable || this.localCollapsed === undefined) {
+      this.syncFold();
       return;
     }
 
@@ -188,7 +234,7 @@ class CalloutNodeView implements NodeView {
     this.view.dispatch(
       this.view.state.tr.setNodeMarkup(pos, undefined, {
         ...this.node.attrs,
-        collapsed: !this.node.attrs.collapsed,
+        collapsed,
       }),
     );
   };
@@ -626,25 +672,20 @@ class CalloutNodeView implements NodeView {
     const type = normalizeCalloutType(String(node.attrs.type ?? 'note'));
     const title = String(node.attrs.title ?? '').trim();
     const editable = this.view.editable;
+    if (editable !== this.lastEditable) this.localCollapsed = undefined;
     this.lastEditable = editable;
 
-    if (editable) {
-      this.localCollapsed = undefined;
-    } else {
+    if (!editable) {
       this.closePicker(false);
       if (this.isEditingTitle) {
         this.detachTitleInput();
       }
     }
 
-    const collapsed = editable
-      ? Boolean(node.attrs.collapsed)
-      : (this.localCollapsed ?? Boolean(node.attrs.collapsed));
-
     this.dom.className = `crepe-callout crepe-callout--${type}`;
     this.dom.dataset.calloutType = type;
     this.dom.dataset.calloutTitle = title;
-    this.applyCollapsedState(collapsed);
+    this.syncFold();
 
     this.iconButton.replaceChildren(createCalloutIconSvg(type));
     this.iconButton.disabled = !editable;
@@ -695,6 +736,7 @@ class CalloutNodeView implements NodeView {
 
   update(node: ProseNode): boolean {
     if (node.type !== this.node.type) return false;
+    if (node.attrs.collapsed !== this.node.attrs.collapsed) this.localCollapsed = undefined;
     this.node = node;
     this.bindAttrs(node);
     return true;
@@ -727,6 +769,8 @@ class CalloutNodeView implements NodeView {
   }
 
   destroy() {
+    calloutViews.delete(this.dom);
+    this.searchReveals.clear();
     this.editableObserver?.disconnect();
     this.closePicker(false);
     this.cancelPendingBlurCommit();

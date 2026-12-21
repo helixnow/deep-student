@@ -336,7 +336,7 @@ export class FileRepo implements FileRepository {
               created_at, updated_at, preview_json, extracted_text, ocr_pages_json,
               compressed_blob_hash, processing_status, processing_progress)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '[]', 0, 'active', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)`,
-          [fileId, resourceId, src.blobHash ?? null, newSha256, newFileName, src.originalPath ?? null,
+          [fileId, resourceId, src.blobHash ?? null, newSha256, newFileName, null,
             src.size, src.pageCount ?? null, src.fileType, src.mimeType ?? null, now, now,
             src.previewJson ?? null, src.extractedText ?? null, src.ocrPagesJson ?? null,
             src.compressedBlobHash ?? null, processingStatus, processingProgress]);
@@ -502,7 +502,7 @@ export class FileRepo implements FileRepository {
   }
 
   deleteFile(conn: SqlExecutor, fileId: string): void {
-    databaseResult(() => {
+    databaseResult(() => withSavepoint(conn, 'delete_file', () => {
       const now = utcTimestamp();
       const updated = conn.run(
         "UPDATE files SET status = 'deleted', deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND status = 'active'",
@@ -519,11 +519,11 @@ export class FileRepo implements FileRepository {
       conn.run(
         "UPDATE folder_items SET deleted_at = ?1, updated_at = ?2 WHERE item_type = 'file' AND item_id = ?3 AND deleted_at IS NULL",
         [nowStr, nowMs, fileId]);
-    });
+    }));
   }
 
   restoreFile(conn: SqlExecutor, fileId: string): void {
-    databaseResult(() => {
+    databaseResult(() => withSavepoint(conn, 'restore_file', () => {
       const now = utcTimestamp();
       const updated = conn.run(
         "UPDATE files SET status = 'active', deleted_at = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'deleted'",
@@ -532,9 +532,9 @@ export class FileRepo implements FileRepository {
 
       const nowMs = Date.now();
       conn.run(
-        'UPDATE folder_items SET deleted_at = NULL, updated_at = ?1 WHERE item_type = \'file\' AND item_id = ?2 AND deleted_at IS NOT NULL',
+        'UPDATE folder_items SET deleted_at = NULL, updated_at = ?1, cached_path = NULL WHERE item_type = \'file\' AND item_id = ?2 AND deleted_at IS NOT NULL',
         [nowMs, fileId]);
-    });
+    }));
   }
 
   purgeFile(conn: SqlExecutor, blobsDir: string, fileId: string): void {
@@ -846,8 +846,14 @@ export class FileRepo implements FileRepository {
             'UPDATE files SET processing_status = ?1, processing_progress = ?2 WHERE id = ?3',
             [stage, progressJson, fileId]);
         } else {
+          // A new PDF run or its cancellation supersedes the previous result.
+          // File details and processing-status queries share these columns.
           conn.run(
             `UPDATE files SET processing_status = ?1, processing_progress = ?2,
+                    processing_error = CASE WHEN mime_type = 'application/pdf' OR file_name LIKE '%.pdf'
+                      THEN NULL ELSE processing_error END,
+                    processing_completed_at = CASE WHEN mime_type = 'application/pdf' OR file_name LIKE '%.pdf'
+                      THEN NULL ELSE processing_completed_at END,
                     processing_started_at = COALESCE(processing_started_at, ?3)
              WHERE id = ?4`,
             [stage, progressJson, now, fileId]);
@@ -967,7 +973,10 @@ export class FileRepo implements FileRepository {
 
       const shaTaken = conn.get('SELECT 1 FROM files WHERE sha256 = ?1 AND id != ?2',
         [params.sha256, fileId]) !== undefined;
-      const effectiveSha256 = shaTaken ? `${params.sha256}_edit_${nanoid(8)}` : params.sha256;
+      // Files copied for independent editing must remain outside hash-based
+      // automatic reuse, including after the first edit to unique bytes.
+      const independent = current.sha256.includes('_copy_');
+      const effectiveSha256 = independent ? `${params.sha256}_copy_${nanoid(16)}` : shaTaken ? `${params.sha256}_edit_${nanoid(8)}` : params.sha256;
 
       const existingContentHash = conn.pluck<string | null>(
         'SELECT content_hash FROM files WHERE id = ?1', [fileId]) ?? null;
@@ -985,7 +994,7 @@ export class FileRepo implements FileRepository {
       if (current.resourceId !== undefined) {
         const resHashTaken = conn.get('SELECT 1 FROM resources WHERE hash = ?1 AND id != ?2',
           [params.sha256, current.resourceId]) !== undefined;
-        const effectiveResHash = resHashTaken
+        const effectiveResHash = independent ? effectiveSha256 : resHashTaken
           ? `${params.sha256}_res_${nanoid(8)}`
           : params.sha256;
         conn.run(`UPDATE resources SET data = ?1, hash = ?2, updated_at = ?3,

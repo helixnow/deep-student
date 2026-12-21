@@ -18,6 +18,7 @@ import { cn } from '@/utils/cn';
 import { springSnap, motionSafe } from '@/styles/motion-springs';
 import { useTagSuggestions } from '../hooks/useTagSuggestions';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import {
   NOTE_TAG_MAX_CHARS,
@@ -71,6 +72,8 @@ export interface NotesEditorHeaderProps {
      * 未提供时回退到 charCount：仅展示字数并按 300 字/分估算阅读时间。
      */
     stats?: NoteContentStats;
+    /** This editor's title only. Other panes can show the same note. */
+    titleSaveRef?: React.Ref<NoteTitleSaveHandle>;
     /** 初始标题 */
     initialTitle?: string;
     /** 标题提交回调（仅在失焦、回车/Tab 提交、显式保存或切换/卸载 flush 时触发） */
@@ -95,6 +98,11 @@ export interface NotesEditorHeaderProps {
     onBreadcrumbClick?: (item: NoteBreadcrumbItem) => void;
 }
 
+export interface NoteTitleSaveHandle {
+    flush(): Promise<void>;
+    pending(): boolean;
+}
+
 interface PendingNoteTitleSnapshot {
     isEditing: boolean;
     titleInput: string;
@@ -114,6 +122,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     charCount: _charCount,
     stats: _stats,
     initialTitle,
+    titleSaveRef,
     onTitleChange,
     onTitleDraftChange,
     noteId,
@@ -130,11 +139,21 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     
     // Local state for input value to allow typing before commit
     const [titleInput, setTitleInput] = useState(initialTitle ?? '');
+    const [titleSaveFailed, setTitleSaveFailed] = useState(false);
+    const titleErrorId = useId();
     const titleRef = useRef<HTMLTextAreaElement>(null);
+    const touchLayout = useMediaQuery('(pointer: coarse), (max-width: 767.98px)');
+    const [narrowColumn, setNarrowColumn] = useState(false);
+    const compactHeader = touchLayout || narrowColumn;
+    const [expandedTags, setExpandedTags] = useState(false);
+    const tagsRowId = useId();
     useLayoutEffect(() => {
         const title = titleRef.current;
         if (!title) return;
         const resize = () => {
+            // A split editor can be narrower than the window. Ignore hidden tabs
+            // until ResizeObserver reports a measurable inline size.
+            if (title.clientWidth > 0) setNarrowColumn(title.clientWidth <= 560);
             title.style.height = 'auto';
             title.style.height = `${title.scrollHeight}px`;
         };
@@ -185,6 +204,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     useEffect(() => {
         setAppearanceOpen(false);
         setCollapsedBreadcrumbsOpen(false);
+        setExpandedTags(false);
     }, [noteId]);
     useEffect(() => {
         if (!autoFocusTitle || !noteId || readOnly || autoFocusedNoteRef.current === noteId) return;
@@ -263,6 +283,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             return titleCommitChainRef.current;
         }
         queuedTargetTitleRef.current = trimmedTitle;
+        setTitleSaveFailed(false);
         const capturedCallback = onTitleChangeRef.current;
         const next = titleCommitChainRef.current.then(async () => {
             if (!trimmedTitle) return;
@@ -278,9 +299,16 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                     titleDirtyRef.current = false;
                 }
             } catch (error) {
-                lastCommittedTitleRef.current = null;
-                queuedTargetTitleRef.current = null;
-                pendingTitleRef.current = null;
+                if (activeNoteIdRef.current === noteId) {
+                    lastCommittedTitleRef.current = null;
+                    if (queuedTargetTitleRef.current === trimmedTitle) queuedTargetTitleRef.current = null;
+                    if (titleInputValueRef.current.trim() === trimmedTitle) {
+                        pendingTitleRef.current = trimmedTitle;
+                        titleCommittedRef.current = false;
+                        titleDirtyRef.current = true;
+                        setTitleSaveFailed(true);
+                    }
+                }
                 throw error;
             }
         });
@@ -290,6 +318,27 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         });
         return next;
     };
+
+    // Unlike blur, a keyboard save leaves the caret and the live draft alone.
+    // The queue catches errors to keep later edits writable. Await the original
+    // request so a rejected rename cannot be reported as a successful save.
+    React.useImperativeHandle(titleSaveRef, () => ({
+        async flush() {
+            if (!noteId || readOnly) return;
+            const trimmed = titleInputValueRef.current.trim();
+            if (isTitleComposingRef.current || (isEditingRef.current && !trimmed)) {
+                throw new Error(t('notes:actions.save_failed'));
+            }
+            const pending = inFlightTitleRef.current;
+            if (pending) await pending;
+            if (activeNoteIdRef.current !== noteId || titleInputValueRef.current.trim() !== trimmed) return;
+            if (!titleDirtyRef.current) return;
+            if (!onTitleChangeRef.current) throw new Error(t('notes:actions.save_failed'));
+            await enqueueTitleCommit(trimmed);
+        },
+        pending: () => Boolean(inFlightTitleRef.current || titleDirtyRef.current || isTitleComposingRef.current ||
+            (isEditingRef.current && !titleInputValueRef.current.trim())),
+    }));
 
     useEffect(() => {
         if (!noteId || readOnly) return;
@@ -321,6 +370,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             const existingSnap = noteSnapshotsRef.current.get(noteId);
             if (existingSnap) existingSnap.committed = true;
             await enqueueTitleCommit(trimmed);
+            if (activeNoteIdRef.current !== noteId || titleInputValueRef.current.trim() !== trimmed) return;
             titleCommittedRef.current = true;
             pendingTitleRef.current = null;
             isEditingRef.current = false;
@@ -333,8 +383,13 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     // First-class DSTU Breadcrumbs
     const breadcrumbs = breadcrumbsProp ?? [];
     const showBreadcrumbs = breadcrumbs.length > 1 || breadcrumbs[0]?.type === 'folder';
-    const shouldCollapseBreadcrumbs = breadcrumbs.length > 4;
-    const collapsedBreadcrumbs = shouldCollapseBreadcrumbs ? breadcrumbs.slice(1, -2) : [];
+    const visibleTail = compactHeader && breadcrumbs.at(-1)?.type !== 'note' ? 1 : 2;
+    const shouldCollapseBreadcrumbs = compactHeader
+        ? breadcrumbs.length > visibleTail
+        : breadcrumbs.length > 4;
+    const collapsedBreadcrumbs = shouldCollapseBreadcrumbs
+        ? breadcrumbs.slice(compactHeader ? 0 : 1, -visibleTail)
+        : [];
     const collapsedPathLabel = collapsedBreadcrumbs.map((item) => item.title).join(' / ');
     const canNavigateBreadcrumbs = Boolean(onBreadcrumbClick);
 
@@ -350,6 +405,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     // 随后重置新笔记本地状态。
     useEffect(() => {
         activeNoteIdRef.current = noteId;
+        setTitleSaveFailed(false);
         isEditingRef.current = false;
         setIsEditing(false);
         pendingTitleRef.current = null;
@@ -370,12 +426,25 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             const baseline = snap.lastCommitted ?? (snap.displayTitle || '').trim();
             if (!trimmed || trimmed === baseline) return;
             if (snap.onTitleChange) {
-                snap.onTitleChange(trimmed).catch((err) => {
+                const commit = snap.onTitleChange;
+                const pending = inFlightTitleRef.current
+                    ? titleCommitChainRef.current.then(() => commit(trimmed))
+                    : commit(trimmed);
+                pending.catch((err) => {
                     console.warn('[NotesEditorHeader] Unmount/switch title flush failed:', err);
                 });
             }
         };
     }, [noteId]);
+
+    // A restore or rename in another window changes the authoritative title.
+    // The previous local target must not suppress a later rename back to it.
+    useEffect(() => {
+        if (queuedTargetTitleRef.current === displayTitle || !inFlightTitleRef.current) {
+            lastCommittedTitleRef.current = null;
+            queuedTargetTitleRef.current = null;
+        }
+    }, [displayTitle]);
 
     useEffect(() => {
         if (!isEditing) {
@@ -420,6 +489,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
 
     const handleTitleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
         if (readOnly) return;
+        setTitleSaveFailed(false);
         // 标题输入期间仅更新本地显示与草稿通知，不在 120ms 停顿时触发 onTitleChange，
         // 根治边敲字边触发全库双链扫描与重写风暴（P1-6）。
         titleCommittedRef.current = false;
@@ -464,7 +534,9 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             lastCommittedTitleRef.current ??
             (displayTitle || '').trim();
         if (trimmedTitle === baseline) {
-            pendingTitleRef.current = trimmedTitle;
+            // Focusing and leaving an unchanged title is not an optimistic rename.
+            // Keeping it pending here would mask the next rename from another tab.
+            pendingTitleRef.current = trimmedTitle === displayTitle.trim() ? null : trimmedTitle;
             titleInputValueRef.current = trimmedTitle;
             setTitleInput(trimmedTitle);
             syncActiveSnapshot({ isEditing: false, committed: true });
@@ -484,15 +556,8 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             try {
                 await enqueueTitleCommit(trimmedTitle);
             } catch {
-                pendingTitleRef.current = null;
-                titleInputValueRef.current = displayTitle;
-                setTitleInput(displayTitle);
-                syncActiveSnapshot({
-                    isEditing: false,
-                    titleInput: displayTitle,
-                    committed: false,
-                });
-                showGlobalNotification('error', t('notes:errors.title_save_failed'));
+                // The queue keeps the failed input editable. A newer draft
+                // may already be in the field, so never reset it here.
             }
         }
     };
@@ -511,6 +576,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         } else if (e.key === 'Escape') {
             // Esc 还原为已保存标题并退出编辑（blur 提交由 escapeRevertRef 短路）
             e.preventDefault();
+            setTitleSaveFailed(false);
             if (noteId) pendingTitle(noteId, displayTitle, '');
             escapeRevertRef.current = true;
             pendingTitleRef.current = null;
@@ -733,6 +799,13 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         [tagInputOpen],
     );
 
+    const openTagEditor = () => {
+        // Adding a first tag on mobile or a fourth on desktop enables the disclosure.
+        // Keep the edited row and its focus return target visible until dismissed.
+        setExpandedTags(true);
+        setTagInputOpen(true);
+    };
+
     const handleRemoveTag = (tag: string) => {
         void applyTags([...systemTags, ...userTags.filter((item) => item !== tag)]);
     };
@@ -741,6 +814,9 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
 
     const hasIcon = Boolean(appearance.value.icon);
     const showAddTagInline = canEditTags && userTags.length === 0 && !tagInputOpen;
+    const foldTags = userTags.length > 0 && (compactHeader || userTags.length > 3);
+    const showTagRow = !foldTags || expandedTags || tagInputOpen || Boolean(tagError);
+    const tagSummary = t(canEditTags ? 'notes:header.manage_tags' : 'notes:header.tags');
 
     const renderBreadcrumbNode = (item: NoteBreadcrumbItem, isCurrent: boolean) => {
         const icon = item.type === 'folder' ? (
@@ -813,11 +889,12 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                     >
                         {shouldCollapseBreadcrumbs ? (
                             <>
-                                {renderBreadcrumbNode(breadcrumbs[0], false)}
-                                <CaretRight
-                                    className="notes-breadcrumb-sep h-3 w-3 shrink-0"
-                                    aria-hidden="true"
-                                />
+                                {!compactHeader && (
+                                    <>
+                                        {renderBreadcrumbNode(breadcrumbs[0], false)}
+                                        <CaretRight className="notes-breadcrumb-sep h-3 w-3 shrink-0" aria-hidden="true" />
+                                    </>
+                                )}
                                 {canNavigateBreadcrumbs ? (
                                     <Popover open={collapsedBreadcrumbsOpen} onOpenChange={setCollapsedBreadcrumbsOpen}>
                                         <PopoverTrigger asChild>
@@ -882,7 +959,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                         …
                                     </span>
                                 )}
-                                {breadcrumbs.slice(-2).map((item, tailIndex, tail) => {
+                                {breadcrumbs.slice(-visibleTail).map((item, tailIndex, tail) => {
                                     const isCurrent = tailIndex === tail.length - 1 && item.type === 'note';
                                     return (
                                         <React.Fragment key={`${item.type}:${item.id}`}>
@@ -941,10 +1018,24 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                     </DsButton>
                 )
             )}
-            {/* Notion 式页面操作行：仅在可编辑模式下挂载，只读阅读态隐藏「添加/更换图标」交互 */}
-            {!readOnly && (
+            {(!readOnly || foldTags) && (
                 <div className="notes-document-affordances" data-has-icon={hasIcon || undefined}>
-                    <Popover open={appearanceOpen} onOpenChange={setAppearanceOpen}>
+                    {foldTags && (
+                        <DsButton
+                            size="sm"
+                            variant="ghost"
+                            className="notes-document-affordance notes-tag-summary"
+                            aria-label={`${tagSummary} (${userTags.length})`}
+                            title={tagSummary}
+                            aria-expanded={showTagRow}
+                            aria-controls={tagsRowId}
+                            onClick={() => setExpandedTags(!showTagRow)}
+                        >
+                            <TagIcon size={15} aria-hidden="true" />
+                            {userTags.length}
+                        </DsButton>
+                    )}
+                    {!readOnly && <Popover open={appearanceOpen} onOpenChange={setAppearanceOpen}>
                         <PopoverTrigger asChild>
                             <DsButton
                                 ref={appearanceTriggerRef}
@@ -1054,14 +1145,14 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                 {appearance.error === 'load' && <DsButton variant="ghost" size="sm" onClick={() => void appearance.reload()}>{t('notes:editor.save_status.retry')}</DsButton>}
                             </div>}
                         </PopoverContent>
-                    </Popover>
+                    </Popover>}
                     {showAddTagInline && (
                         <DsButton
                             ref={tagTriggerRef}
                             variant="ghost"
                             size="sm"
                             className="notes-document-affordance"
-                            onClick={() => setTagInputOpen(true)}
+                            onClick={openTagEditor}
                             aria-label={t('notes:header.add_tags')}
                         >
                             <TagIcon size={14} aria-hidden="true" />
@@ -1076,6 +1167,8 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                 rows={1}
                 className="notes-document-title w-full min-w-0 border-none bg-transparent p-0 font-semibold text-foreground shadow-none outline-none placeholder:text-muted-foreground/40 focus-visible:ring-0"
                 aria-label={t('notes:header.documentTitle')}
+                aria-invalid={titleSaveFailed || undefined}
+                aria-describedby={titleSaveFailed ? titleErrorId : undefined}
                 title={titleInput || undefined}
                 value={titleInput}
                 onChange={readOnly ? undefined : handleTitleChange}
@@ -1104,10 +1197,22 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                 placeholder={t('notes:common.untitled')}
                 readOnly={readOnly}
             />
+            {titleSaveFailed && (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-destructive">
+                    <span id={titleErrorId} role="alert">{t('notes:errors.title_save_failed')}</span>
+                    {!readOnly && (
+                        <DsButton variant="ghost" size="sm" onClick={() => void handleTitleSubmit()}>
+                            {t('notes:editor.save_status.retry')}
+                        </DsButton>
+                    )}
+                </div>
+            )}
 
             {(userTags.length > 0 || tagInputOpen) && (
                 <div
                     className="notes-document-tags mt-2 flex flex-wrap items-center gap-1.5"
+                    id={tagsRowId}
+                    hidden={!showTagRow}
                     data-testid="notes-editor-tags"
                 >
                     <TagIcon className="h-3 w-3 shrink-0 text-muted-foreground/60" aria-hidden="true" />
@@ -1115,10 +1220,10 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                         {userTags.map((tag) => (
                             <motion.span
                                 key={tag}
-                                layout
-                                initial={{ opacity: 0, scale: 0.85 }}
-                                animate={{ opacity: 1, scale: 1 }}
-                                exit={{ opacity: 0, scale: 0.85 }}
+                                layout="position"
+                                initial={{ opacity: 0 }}
+                                animate={{ opacity: 1 }}
+                                exit={{ opacity: 0 }}
                                 transition={motionSafe(springSnap)}
                                 className="inline-flex items-center gap-0.5 rounded-[5px] border-0 bg-[var(--notes-surface-subtle,hsl(var(--foreground)/0.045))] py-0.5 pl-2 pr-1 text-2xs leading-none text-muted-foreground"
                             >
@@ -1135,6 +1240,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                         onClick={() => handleRemoveTag(tag)}
                                         disabled={isSavingTags}
                                         aria-label={t('notes:header.remove_tag')}
+                                        aria-description={tag}
                                         title={t('notes:header.remove_tag')}
                                     >
                                         <X className="h-2.5 w-2.5" aria-hidden="true" />
@@ -1253,7 +1359,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                             variant="ghost"
                             size="sm"
                             className="gap-0.5 rounded-[5px] border-0 px-2 text-xs text-muted-foreground/70 hover:text-foreground"
-                            onClick={() => setTagInputOpen(true)}
+                            onClick={openTagEditor}
                             aria-label={t('notes:header.add_tags')}
                         >
                             <Plus className="h-3 w-3" aria-hidden="true" />

@@ -364,6 +364,8 @@ export interface BrowserSessionState extends BrowserSessionSnapshot {
   contentVisible: boolean;
   /** 地址栏草稿（仅 UI；提交后走 navigate） */
   addressDraft: string;
+  /** Only unsubmitted edits in other open tabs of this session, never persisted. */
+  inactiveAddressDrafts: ReadonlyMap<string, { url: string; draft: string }>;
   /** 最近一次 API/导航错误（友好文案） */
   lastError: string | null;
   /** 当前会话打开的标签页列表 */

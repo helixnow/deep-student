@@ -54,6 +54,7 @@ export interface PartitionedUploadCandidates {
 }
 
 const coordinatedDatabases: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
+const logKey = (change: EngineChange) => `${change.database_name ?? 'vfs'}\u001f${change.change_log_id}`;
 
 function expandDeferredChangeKeys(
   deferredConflictKeys: ReadonlySet<string>,
@@ -123,7 +124,6 @@ export function partitionUploadCandidatesAfterDownload(
   }
   const appliedLogicalKeys = new Set([...appliedKeys].map(normalizeSyncKey));
   const deferredChangeLogIds = new Set<string>();
-  const logKey = (change: EngineChange) => `${change.database_name ?? 'vfs'}\u001f${change.change_log_id}`;
   const toUpload: EngineChange[] = [];
   const rawSuperseded: EngineChange[] = [];
   for (const change of enriched) {
@@ -231,14 +231,42 @@ export function markApplyFailuresVisible(result: SyncExecutionResult, applied: A
 function skippedWarning(result: SyncExecutionResult, count: number): void {
   if (count > 0) append(result, `同步已完成，但有 ${count} 条变更因数据不完整被跳过。建议在源设备重新执行完整同步以补全数据。`);
 }
-export async function commitDownloadProgressIfNeeded(storage: CloudStorage, downloaded: DownloadChangesResult, options: SyncPassOptions): Promise<void> {
-  if (downloaded.cursor_advancements.size === 0 && downloaded.legacy_processed_keys.length === 0) return;
+export async function commitDownloadProgressIfNeeded(
+  storage: CloudStorage, downloaded: DownloadChangesResult, options: SyncPassOptions, markedSuperseded?: MarkedChanges,
+): Promise<void> {
+  if (!downloaded.needs_manifest_refresh && downloaded.cursor_advancements.size === 0 && downloaded.legacy_processed_keys.length === 0) return;
   try { await commitDownloadProgress(storage, downloaded, options, options.openState); }
-  catch (error) { throw new Error(`提交下载游标失败: ${message(error)}`); }
+  catch (error) {
+    if (markedSuperseded) rollbackMarkedChanges(options.localStorage, markedSuperseded, options.logger);
+    throw new Error(`提交下载游标失败: ${message(error)}`);
+  }
+  // The local rows and cursors are durable now. A failed manifest PUT must
+  // retry publication without reopening edits that cannot be downloaded again.
   const manifest = collectLocalManifest(options.localStorage, options.deviceId, false).manifest;
-  try { await uploadManifest(storage, manifest, options, options.openState); }
+  try { await uploadManifest(storage, manifest, options, options.openState, downloaded.instance_id); }
   catch (error) { throw new Error(`上传当前设备清单失败: ${message(error)}`); }
 }
+
+/** An interruption after the download cursor commits must not leave an
+ * overwritten edit queued for upload. A note and its dependencies can share
+ * a log id, so wait until the upload if any part of that id is still outgoing. */
+export async function commitBidirectionalDownload(
+  storage: CloudStorage, downloaded: DownloadChangesResult, options: SyncPassOptions,
+  enriched: readonly EngineChange[], appliedKeys: ReadonlySet<string>,
+) {
+  const deferred = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
+  const partition = partitionUploadCandidatesAfterDownload(enriched, appliedKeys, deferred, downloaded.changes, options.localStorage);
+  if (partition.supersededByDownload.length === 0) {
+    await commitDownloadProgressIfNeeded(storage, downloaded, options);
+    return { ...partition, markedSuperseded: new Map() as MarkedChanges };
+  }
+  const outgoing = new Set(partition.toUpload.map(logKey));
+  const superseded = partition.supersededByDownload.filter(change => !outgoing.has(logKey(change)));
+  const markedSuperseded = markUploadedChanges(options.localStorage, superseded, false, options.logger);
+  await commitDownloadProgressIfNeeded(storage, downloaded, options, markedSuperseded);
+  return { ...partition, markedSuperseded, toMark: partition.toMark.filter(change => outgoing.has(logKey(change))) };
+}
+
 export async function executeDownloadWithProgress(
   storage: CloudStorage, local: SyncManifest, strategy: MergeStrategy, options: SyncPassOptions,
   coordinator: Maintenance | null, emitter: OptionalEmitter,
@@ -262,8 +290,7 @@ export async function executeDownloadWithProgress(
   }
   const deferredConflictKeys = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
   const markedSuperseded = markDownloadSupersededKeys(options.localStorage, watermarks, appliedKeys, deferredConflictKeys, downloaded.changes, options.logger);
-  try { await commitDownloadProgressIfNeeded(storage, downloaded, options); }
-  catch (error) { rollbackMarkedChanges(options.localStorage, markedSuperseded, options.logger); throw error; }
+  await commitDownloadProgressIfNeeded(storage, downloaded, options, markedSuperseded);
   if (!result.success) return [result, skipped];
   const report = await runFileLevelSync(storage, options.localStorage.locations.activeDir, 'Download', options, coordinator, new FileLevelProgress(emitter, 85, 100));
   if (report.failed) { result.success = false; if (report.warning !== null) append(result, report.warning); }
@@ -287,10 +314,9 @@ export async function executeBidirectionalWithProgress(
     markApplyFailuresVisible(result, applied); ensureDownloadApplyIsDurable(applied); appliedKeys = applied.applied_keys; skippedWarning(result, skipped);
     await emitter.emitApplying(total, total, null);
   }
-  await commitDownloadProgressIfNeeded(storage, downloaded, options);
-  const deferredConflictKeys = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
+  const { toUpload: filtered, supersededByDownload, toMark, markedSuperseded } =
+    await commitBidirectionalDownload(storage, downloaded, options, enriched, appliedKeys);
   if (!result.success) return [result, skipped];
-  const { toUpload: filtered, supersededByDownload, toMark } = partitionUploadCandidatesAfterDownload(enriched, appliedKeys, deferredConflictKeys, downloaded.changes, options.localStorage);
   if (filtered.length < enriched.length) options.logger.info(`[data_governance] 双向同步: 已从上传列表中剔除 ${enriched.length - filtered.length} 条被下载覆盖或存在未决冲突的记录`);
   result.changes_uploaded = 0;
   const active = options.localStorage.locations.activeDir;
@@ -320,7 +346,11 @@ export async function executeBidirectionalWithProgress(
     const refreshed = collectLocalManifest(options.localStorage, options.deviceId, false).manifest;
     await uploadManifest(storage, refreshed, options, options.openState);
   }
-  catch (error) { rollbackMarkedChanges(options.localStorage, marked, options.logger); throw new Error(`上传刷新清单失败: ${message(error)}`); }
+  catch (error) {
+    rollbackMarkedChanges(options.localStorage, marked, options.logger);
+    rollbackMarkedChanges(options.localStorage, markedSuperseded, options.logger);
+    throw new Error(`上传刷新清单失败: ${message(error)}`);
+  }
   // mod.rs:3510,3893: authoritative replacement is disabled in the Rust build.
   options.logger.info('[sync] 跳过 v1 UPSERT-only 快照发布：权威 replace/delete-set 协议尚未启用');
   const deletionWarning = await publishFileDeletions(storage, options, coordinator, 'Bidirectional', skipped);

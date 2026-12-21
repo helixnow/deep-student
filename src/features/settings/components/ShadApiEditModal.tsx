@@ -11,6 +11,7 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Badge } from '@/components/ui/shad/Badge';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/shad/Tabs';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/shad/Card';
+import { useModelSettingsSession } from './modelSettingsSession';
 import { ApiKeyField } from './ApiKeyField';
 import { 
   Info, 
@@ -131,7 +132,56 @@ type EditApiConfig = BaseApiConfig & {
   verbosity?: string;
 };
 
+// Compare edits against the values shown by the form. Display defaults must
+// not turn into overrides when an existing profile is saved.
+export function initialModelForm(api: EditApiConfig): EditApiConfig {
+  const normalizedAdapter = normalizeAdapter(api.modelAdapter);
+  return {
+    ...api,
+    isReasoning: api.isReasoning ?? false,
+    isEmbedding: api.isEmbedding ?? false,
+    isReranker: api.isReranker ?? false,
+    isImageGeneration: api.isImageGeneration ?? false,
+    modelAdapter: normalizedAdapter,
+    apiProtocol: api.apiProtocol == null ? undefined : normalizeApiProtocolForModelAdapter(api.apiProtocol, normalizedAdapter, api.providerType, {
+      model: api.model,
+      baseUrl: api.baseUrl,
+      supportsOpenAIResponses: api.supportsOpenAIResponses,
+    }),
+    temperature: api.temperature ?? 0.7,
+    maxOutputTokens: api.maxOutputTokens ?? 8192,
+    maxTokensLimit: api.maxTokensLimit,
+    supportsTools: api.supportsTools ?? (!api.isEmbedding && !api.isReranker),
+    reasoningEffort: api.reasoningEffort ?? undefined,
+    thinkingEnabled: api.thinkingEnabled ?? false,
+    thinkingBudget: api.thinkingBudget ?? undefined,
+    includeThoughts: api.includeThoughts ?? false,
+    enableThinking: api.enableThinking ?? api.thinkingEnabled ?? false,
+    minP: api.minP ?? (normalizedAdapter === 'general' ? GENERAL_DEFAULT_MIN_P : undefined),
+    topK: api.topK ?? (normalizedAdapter === 'general' ? GENERAL_DEFAULT_TOP_K : undefined),
+    supportsReasoning: api.supportsReasoning ?? false,
+    repetitionPenalty: api.repetitionPenalty ?? undefined,
+    reasoningSplit: api.reasoningSplit ?? undefined,
+    effort: api.effort ?? undefined,
+    verbosity: api.verbosity ?? undefined,
+  };
+}
+
+export interface ModelEditorDraft {
+  formData: EditApiConfig;
+  tab: string;
+  tempInput: string;
+  maxTokensInput: string;
+  maxTokensLimitInput: string;
+  contextWindowInput: string;
+  defaults: { temperature: boolean; output: boolean };
+  inferredModel: string | null;
+}
+
 type CapabilityKey = 'isMultimodal' | 'isReasoning' | 'isEmbedding' | 'isReranker' | 'isImageGeneration' | 'supportsTools';
+
+// Input already supplies the scaled text-lg token on touch devices.
+const modelInputClassName = 'bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11';
 
 interface ApiEditModalProps {
   api: EditApiConfig;
@@ -160,15 +210,35 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
   mobilePanelMode = false,
 }) => {
   const { t } = useTranslation(['common', 'settings']);
+  const testRequest = useRef({ sequence: 0 });
   const [connectionTest, setConnectionTest] = useState<
     | { state: 'idle' }
     | { state: 'testing' }
     | { state: 'success'; latencyMs: number }
     | { state: 'failed' }
   >({ state: 'idle' });
-  const normalizedAdapter = normalizeAdapter(api.modelAdapter);
-  const initialMinP = normalizedAdapter === 'general' ? (api as any).minP ?? GENERAL_DEFAULT_MIN_P : (api as any).minP ?? undefined;
-  const initialTopK = normalizedAdapter === 'general' ? (api as any).topK ?? GENERAL_DEFAULT_TOP_K : (api as any).topK ?? undefined;
+  const session = useModelSettingsSession();
+  const saveStatus = session?.modelSave?.api === api ? session.modelSave.status : undefined;
+  const saving = saveStatus === 'saving';
+  const saveDisabled = Boolean(session?.vendorBusy);
+  const drafts = hideConnectionFields ? session?.editorDrafts : undefined;
+  const vendor = hideConnectionFields ? session?.vendors.find(item => item.id === api.vendorId) : undefined;
+  const [draft] = useState(() => drafts?.get(api));
+  const [tab, setTab] = useState(draft?.tab ?? 'general');
+  const localFormRef = useRef<HTMLFormElement>(null);
+  const formRef = mobilePanelMode && session ? session.mobileFormRef : localFormRef;
+  const [invalidField, setInvalidField] = useState<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (!invalidField || tab !== 'general') return;
+    const input = formRef.current?.elements.namedItem(invalidField);
+    if (input instanceof HTMLInputElement) input.focus();
+    setInvalidField(null);
+  }, [formRef, invalidField, tab]);
+  const revealRequiredField = (id: string, message: string) => {
+    setTab('general');
+    setInvalidField(id);
+    showGlobalNotification('warning', message);
+  };
   const fieldIds = useMemo(
     () => ({
       name: `api-name-${api.id}`,
@@ -179,49 +249,60 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
       protocol: `api-protocol-${api.id}`,
       temperature: `api-temperature-${api.id}`,
       maxTokens: `api-maxTokens-${api.id}`,
+      maxTokensLimit: `api-maxTokensLimit-${api.id}`,
+      contextWindow: `api-contextWindow-${api.id}`,
+      minP: `api-minP-${api.id}`,
+      topK: `api-topK-${api.id}`,
+      supportsReasoning: `api-supportsReasoning-${api.id}`,
+      reasoningEffort: `api-reasoningEffort-${api.id}`,
+      verbosity: `api-verbosity-${api.id}`,
+      thinkingBudget: `api-thinkingBudget-${api.id}`,
+      enableThinking: `api-enableThinking-${api.id}`,
+      includeThoughts: `api-includeThoughts-${api.id}`,
+      repetitionPenalty: `api-repetitionPenalty-${api.id}`,
+      reasoningSplit: `api-reasoningSplit-${api.id}`,
     }),
     [api.id]
   );
   const [showApiKey, setShowApiKey] = useState(false);
+  // 旧配置的 0 表示由适配器决定。供应商也可能返回超过手填上限的合法值。
+  const minOutput = api.maxOutputTokens === 0 ? 0 : 1;
+  const maxOutput = Math.max(128000, api.maxOutputTokens ?? 0);
+  const minContext = Math.min(1024, api.contextWindow ?? 1024);
+  const maxContext = Math.max(2000000, api.contextWindow ?? 0);
+  const maxLimit = Math.max(1000000, api.maxTokensLimit ?? 0);
+  const newDraftDefaults = useRef(draft?.defaults ?? {
+    temperature: !api.model.trim() && (api.temperature == null || api.temperature === 0.7),
+    output: !api.model.trim() && (api.maxOutputTokens == null || api.maxOutputTokens === 8192),
+  });
   // 数字输入的本地字符串状态，避免直接写入 NaN 造成受控组件异常
-  const [tempInput, setTempInput] = useState<string>(() => String(api.temperature ?? 0.7));
-  const [maxTokensInput, setMaxTokensInput] = useState<string>(() => String(api.maxOutputTokens ?? 8192));
+  const [tempInput, setTempInput] = useState<string>(() => draft?.tempInput ?? String(api.temperature ?? 0.7));
+  const [maxTokensInput, setMaxTokensInput] = useState<string>(() => draft?.maxTokensInput ?? String(api.maxOutputTokens ?? 8192));
   const [maxTokensLimitInput, setMaxTokensLimitInput] = useState<string>(() =>
-    api.maxTokensLimit != null ? String(api.maxTokensLimit) : ''
+    draft?.maxTokensLimitInput ?? (api.maxTokensLimit != null ? String(api.maxTokensLimit) : '')
   );
   const [contextWindowInput, setContextWindowInput] = useState<string>(() =>
-    api.contextWindow != null ? String(api.contextWindow) : ''
+    draft?.contextWindowInput ?? (api.contextWindow != null ? String(api.contextWindow) : '')
   );
 
-  const [formData, setFormData] = useState<EditApiConfig>({
-    ...api,
-    isReasoning: api.isReasoning ?? false,
-    isEmbedding: api.isEmbedding ?? false,
-    isReranker: api.isReranker ?? false,
-    isImageGeneration: api.isImageGeneration ?? false,
-    modelAdapter: normalizedAdapter,
-    apiProtocol: api.apiProtocol == null ? undefined : normalizeApiProtocolForModelAdapter(api.apiProtocol, normalizedAdapter, api.providerType, {
-      model: api.model,
-      baseUrl: api.baseUrl,
-      supportsOpenAIResponses: api.supportsOpenAIResponses,
-    }),
-    temperature: api.temperature ?? 0.7,
-    maxOutputTokens: api.maxOutputTokens ?? 8192,
-    maxTokensLimit: api.maxTokensLimit,
-    supportsTools: api.supportsTools ?? (!api.isEmbedding && !api.isReranker),
-    reasoningEffort: api.reasoningEffort ?? undefined,
-    thinkingEnabled: api.thinkingEnabled ?? false,
-    thinkingBudget: api.thinkingBudget ?? undefined,
-    includeThoughts: api.includeThoughts ?? false,
-    enableThinking: (api as any).enableThinking ?? api.thinkingEnabled ?? false,
-    minP: initialMinP,
-    topK: initialTopK,
-    supportsReasoning: api.supportsReasoning ?? false,
-    repetitionPenalty: (api as any).repetitionPenalty ?? undefined,
-    reasoningSplit: (api as any).reasoningSplit ?? undefined,
-    effort: (api as any).effort ?? undefined,
-    verbosity: (api as any).verbosity ?? undefined,
-  });
+  const [formData, setFormData] = useState<EditApiConfig>(() => draft?.formData ?? initialModelForm(api));
+
+  // A restored model draft owns its tuning, while connection settings belong
+  // to the latest saved account. Replace the entire connection together.
+  React.useLayoutEffect(() => {
+    if (!vendor) return;
+    setFormData(prev => ({
+      ...prev,
+      vendorName: vendor.name,
+      providerType: vendor.providerType,
+      authMode: vendor.authMode,
+      baseUrl: vendor.baseUrl,
+      apiKey: vendor.apiKey ?? '',
+      headers: vendor.headers,
+      supportsOpenAIResponses: vendor.supportsOpenAIResponses,
+      enablePromptCacheKey: vendor.enablePromptCacheKey,
+    }));
+  }, [vendor]);
 
   const inferredCaps = useMemo(
     () => inferApiCapabilities({ id: formData.model, name: formData.name, providerScope: formData.providerScope ?? formData.providerType }),
@@ -331,7 +412,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
 
   const effectiveBaseUrl = formData.baseUrl || lockedVendorInfo?.baseUrl;
   const inheritedProtocol = normalizeApiProtocolForModelAdapter(
-    lockedVendorInfo?.apiProtocol, formData.modelAdapter, formData.providerType, {
+    vendor ? vendor.apiProtocol : lockedVendorInfo?.apiProtocol, formData.modelAdapter, formData.providerType, {
       model: formData.model,
       baseUrl: effectiveBaseUrl,
       supportsOpenAIResponses: formData.supportsOpenAIResponses,
@@ -372,8 +453,18 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
   }, [formData.modelAdapter, formData.providerType, effectiveBaseUrl, formData.supportsOpenAIResponses, formData.model, lockedVendorInfo, inheritedProtocol, t]);
 
   const inferenceTimeoutRef = useRef<number | null>(null);
-  const lastInferredModelRef = useRef<string | null>(api.model ?? null);
-  const initialThinkingSetupDone = useRef(false);
+  const lastInferredModelRef = useRef<string | null>(draft ? draft.inferredModel : api.model ?? null);
+  // Opening a saved profile must respect previously disabled thinking.
+  const initialThinkingSetupDone = useRef(Boolean(draft || (drafts && api.model)));
+
+  // A lazy tab can unmount before blur. Keep raw numbers (including cleared
+  // fields), manual defaults and capability inference tied to this edit only.
+  React.useLayoutEffect(() => {
+    drafts?.set(api, {
+      formData, tab, tempInput, maxTokensInput, maxTokensLimitInput, contextWindowInput,
+      defaults: { ...newDraftDefaults.current }, inferredModel: lastInferredModelRef.current,
+    });
+  }, [drafts, api, formData, tab, tempInput, maxTokensInput, maxTokensLimitInput, contextWindowInput]);
 
   // 🔧 2026-01-11 修复：组件初始化时检测 Gemini 推理模型，自动设置 include_thoughts
   // 解决编辑现有配置时 include_thoughts 不自动开启的问题
@@ -670,17 +761,17 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
       deepseek: { temperature: 0.6, maxOutputTokens: 32768 },
       mimo: { temperature: 1.0, maxOutputTokens: 32768 },
     };
-    if (formData.modelAdapter && recommended[formData.modelAdapter]) {
-      setFormData(prev => ({
-        ...prev,
-        temperature: prev.temperature === 0.7 ? recommended[formData.modelAdapter].temperature : prev.temperature,
-        maxOutputTokens:
-          prev.maxOutputTokens === 8192 ? recommended[formData.modelAdapter].maxOutputTokens : prev.maxOutputTokens,
-      }));
-      // 同步字符串输入的初值（仅在仍为默认值时）
-      setTempInput(prev => (prev === '0.7' ? String(recommended[formData.modelAdapter].temperature) : prev));
-      setMaxTokensInput(prev => (prev === '8192' ? String(recommended[formData.modelAdapter].maxOutputTokens) : prev));
-    }
+    // 只有未编辑的新建草稿跟随适配器推荐值。原有配置中 0.7、8192 也可能是用户的选择。
+    const defaults = recommended[formData.modelAdapter] ?? recommended.general;
+    const { temperature, output } = newDraftDefaults.current;
+    if (!temperature && !output) return;
+    setFormData(prev => ({
+      ...prev,
+      ...(temperature && { temperature: defaults.temperature }),
+      ...(output && { maxOutputTokens: defaults.maxOutputTokens }),
+    }));
+    if (temperature) setTempInput(String(defaults.temperature));
+    if (output) setMaxTokensInput(String(defaults.maxOutputTokens));
   }, [formData.modelAdapter]);
 
   const capabilityOptions = useMemo<
@@ -730,16 +821,17 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
 
   const handleSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (saveDisabled) return;
     if (!formData.name.trim()) {
-      showGlobalNotification('warning', t('forms.placeholders.enter_name'));
+      revealRequiredField(fieldIds.name, t('common:forms.placeholders.enter_name'));
       return;
     }
     if (!hideConnectionFields && !formData.baseUrl.trim()) {
-      showGlobalNotification('warning', t('forms.placeholders.enter_url'));
+      revealRequiredField(fieldIds.baseUrl, t('common:forms.placeholders.enter_url'));
       return;
     }
     if (!formData.model.trim()) {
-      showGlobalNotification('warning', t('api_config_modal.model_name'));
+      revealRequiredField(fieldIds.model, t('common:model_name_required'));
       return;
     }
     // 提交前先同步解析 4 个数字输入框的本地草稿（防止按 Enter 或点移动顶栏保存未先 blur 导致保存旧值）
@@ -753,19 +845,20 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
       const raw = maxTokensInput.trim();
       if (!raw) return formData.maxOutputTokens;
       const num = Number(raw);
-      return Number.isFinite(num) ? Math.max(1, Math.min(128000, Math.round(num))) : formData.maxOutputTokens;
+      return Number.isFinite(num) ? Math.max(minOutput, Math.min(maxOutput, Math.round(num))) : formData.maxOutputTokens;
     })();
     const parsedMaxTokensLimit = (() => {
       const raw = maxTokensLimitInput.trim();
       if (!raw) return undefined;
       const num = Number(raw);
-      return Number.isFinite(num) && num > 0 ? Math.max(1, Math.min(1000000, Math.round(num))) : undefined;
+      return Number.isFinite(num) && num > 0 ? Math.max(1, Math.min(maxLimit, Math.round(num))) : undefined;
     })();
     const parsedContextWindow = (() => {
       const raw = contextWindowInput.trim();
       if (!raw) return undefined;
       const num = Number(raw);
-      return Number.isFinite(num) && num > 0 ? Math.max(1024, Math.min(2000000, Math.round(num))) : undefined;
+      if (!Number.isFinite(num) || num < 0 || (num === 0 && minContext !== 0)) return undefined;
+      return Math.max(minContext, Math.min(maxContext, Math.round(num)));
     })();
 
     const sanitized: EditApiConfig = {
@@ -815,6 +908,17 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
       effort: formData.effort,
       verbosity: formData.verbosity,
     };
+    // Sanitizing untouched reasoning options would discard values from older
+    // adapters on unrelated edits, including a simple rename.
+    if (drafts && api.model) {
+      const initial = initialModelForm(api);
+      const reasoning = ['model', 'modelAdapter', 'isReasoning', 'supportsReasoning',
+        'enableThinking', 'thinkingEnabled', 'thinkingBudget', 'includeThoughts', 'reasoningEffort'] as const;
+      if (reasoning.every(key => formData[key] === initial[key])) {
+        onSave({ ...sanitized, thinkingBudget: initial.thinkingBudget, reasoningEffort: initial.reasoningEffort });
+        return;
+      }
+    }
     const hasThinkingDefaults =
       !!sanitized.includeThoughts ||
       !!sanitized.enableThinking ||
@@ -884,6 +988,14 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
     onSave(sanitized);
   };
 
+  // A result describes a specific target. Invalidate it on target changes
+  // and ignore replies that arrive after the editor has been dismissed.
+  React.useLayoutEffect(() => {
+    const request = testRequest.current;
+    setConnectionTest(current => current.state === 'idle' ? current : { state: 'idle' });
+    return () => { request.sequence++; };
+  }, [vendor, formData.model, formData.modelAdapter, formData.apiKey, effectiveBaseUrl, effectiveProtocol]);
+
   // 测试连接：用当前表单数据实测（保存前即可验证，借鉴 Cherry 供应商连接检查）
   const handleTestConnection = async () => {
     if (!invoke) {
@@ -891,13 +1003,15 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
       return;
     }
     if (!formData.model.trim()) {
-      showGlobalNotification('warning', t('common:model_name_required'));
+      revealRequiredField(fieldIds.model, t('common:model_name_required'));
       return;
     }
+    const sequence = ++testRequest.current.sequence;
+    // The inline editor remains mounted (and inert) during its exit transition.
+    const isCurrent = () => sequence === testRequest.current.sequence && !formRef.current?.closest('[inert]');
     setConnectionTest({ state: 'testing' });
     const startedAt = performance.now();
     try {
-      const vendorId = (formData as any).vendorId;
       // 键名以 contracts/ipc test_api_connection 为准（Rust 参数 supports_openai_responses → supportsOpenaiResponses）。
       const outcome = await invoke<ConnectionTestOutcome>('test_api_connection', {
         apiKey: formData.apiKey,
@@ -909,7 +1023,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
         authMode: formData.authMode,
         modelAdapter: formData.modelAdapter,
         model: formData.model,
-        vendorId,
+        vendorId: formData.vendorId,
         headers: formData.headers,
         // 能力字段透传：后端据此构造与生产一致的探测请求（推理方言/思考开关/模型类型）
         isEmbedding: formData.isEmbedding,
@@ -925,6 +1039,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
         maxTokensLimit: formData.maxTokensLimit,
         geminiApiVersion: formData.geminiApiVersion,
       });
+      if (!isCurrent()) return;
       const latencyMs = outcome?.latencyMs ?? Math.round(performance.now() - startedAt);
       if (outcome?.ok) {
         setConnectionTest({ state: 'success', latencyMs });
@@ -941,10 +1056,10 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
           outcome?.message
         );
       }
-    } catch (error: unknown) {
+    } catch {
+      if (!isCurrent()) return;
       setConnectionTest({ state: 'failed' });
-      const message = error instanceof Error ? error.message : String(error);
-      showGlobalNotification('error', t('settings:api.modal.test_connection_failed'), message);
+      showGlobalNotification('error', t('settings:api.modal.test_connection_failed'));
     }
   };
 
@@ -959,9 +1074,14 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
   }, [isDeepseekV31, formData.supportsTools]);
 
   // 嵌入模式的内容渲染
+  const editorLabel = api.model.trim()
+    ? t('settings:api.edit_model_title', { name: api.name || api.model })
+    : t('settings:vendor_panel.add_model_button');
   const formContent = (
     <form
-      id={mobilePanelMode ? 'settings-model-editor-form' : undefined}
+      ref={formRef}
+      aria-label={embeddedMode ? editorLabel : undefined}
+      aria-busy={saving}
       onSubmit={handleSubmit}
       className={cn(
       "flex flex-col flex-1 min-h-0 overflow-hidden",
@@ -969,10 +1089,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
     )}>
 
           {/* Tabs & Content - Flex Body */}
-          <Tabs defaultValue="general" className="flex-1 flex flex-col min-h-0">
+          <fieldset disabled={saving} className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <Tabs value={tab} onValueChange={setTab} className="flex-1 flex flex-col min-h-0">
             {/* 移动端两侧边距对齐详情页 16px 约定（原 px-2 仅 8px 过窄） */}
             <div className="flex-none px-4 border-b border-border/40">
-              <TabsList className="w-full justify-between sm:justify-start h-auto p-0 bg-transparent gap-0 sm:gap-4">
+              <TabsList className="w-full justify-between sm:justify-start h-auto overflow-x-auto p-0 bg-transparent gap-0 sm:gap-4">
                 <TabsTrigger 
                   value="general" 
                   variant="bare"
@@ -1006,7 +1127,8 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
 
             <CustomScrollArea className="flex-1 min-h-0" viewportClassName="pr-1">
               {/* 移动端两侧边距对齐详情页 16px 约定（原 p-2 仅 8px 过窄） */}
-              <div className="p-4">
+              {/* The iOS input size floor uses the parent em. Match Input's coarse-pointer token. */}
+              <div className="p-4 [@media(pointer:coarse)]:text-lg">
                 {/* General Tab */}
                 <TabsContent value="general" className="mt-0 space-y-3 focus-visible:outline-none">
                   <div className="grid gap-3">
@@ -1019,7 +1141,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         value={formData.name}
                         onChange={e => setFormData(prev => ({ ...prev, name: (e.target as HTMLInputElement).value }))}
                         placeholder={t('common:api_config_modal.config_name_placeholder')}
-                        className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                        className={modelInputClassName}
                       />
                     </div>
                     <div className="space-y-2">
@@ -1032,7 +1154,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         value={formData.model}
                         onChange={e => setFormData(prev => ({ ...prev, model: (e.target as HTMLInputElement).value }))}
                         placeholder={t('common:api_config_modal.model_name_placeholder')}
-                        className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                        className={modelInputClassName}
                       />
                       <p className="text-2xs text-muted-foreground/60 flex items-center gap-1 ml-1">
                         {t('settings:api.modal.model_name_hint')}
@@ -1040,16 +1162,17 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                     </div>
                     
                     <div className="space-y-2">
-                      <Label className="text-xs font-medium text-muted-foreground/80 ml-1">
+                      <div id={fieldIds.adapter} className="text-xs font-medium text-muted-foreground/80 ml-1">
                         {t('settings:api.modal.adapter.field_label')}
-                      </Label>
+                      </div>
                       {/* 模型适配器 - 展开式列表 */}
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      <div role="group" aria-labelledby={fieldIds.adapter} className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                         {modelAdapterOptions.map(option => {
                           const isSelected = formData.modelAdapter === option.value;
                           return (
                             <DsButton
                               key={option.value}
+                              aria-pressed={isSelected}
                               variant="ghost"
                               size="sm"
                               onClick={() => {
@@ -1075,7 +1198,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                                 });
                               }}
                               className={cn(
-                                '!h-auto flex-col items-center justify-center gap-1 !p-3 !rounded-lg border text-center [@media(pointer:coarse)]:!min-h-11',
+                                '!h-auto min-w-0 !whitespace-normal [overflow-wrap:anywhere] flex-col items-center justify-center gap-1 !p-3 !rounded-lg border text-center',
                                 isSelected
                                   ? 'border-primary bg-primary/10 text-foreground'
                                   : 'border-border/40 bg-muted/20 text-muted-foreground hover:border-border hover:bg-[var(--interactive-hover)] hover:text-foreground'
@@ -1102,6 +1225,8 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           {t('settings:api.modal.protocol_label')}
                         </Label>
                         <AppSelect
+                          id={fieldIds.protocol}
+                          ariaLabel={t('settings:api.modal.protocol_label')}
                           value={formData.apiProtocol ?? (lockedVendorInfo ? 'inherit' : effectiveProtocol)}
                           onValueChange={value =>
                             setFormData(prev => ({
@@ -1115,7 +1240,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           }
                           options={protocolOptions}
                           variant="outline"
-                          className="font-mono text-sm bg-muted/30 border-transparent hover:border-border/50 transition-colors h-10 w-full"
+                          className="font-mono text-sm bg-muted/30 border-transparent hover:border-border/50 transition-colors !h-auto min-h-10 w-full py-2 text-left [&_span]:!whitespace-normal [&_span]:[overflow-wrap:anywhere]"
                         />
                         <p className="text-2xs text-muted-foreground/70 ml-1">
                           {t('settings:api.modal.protocol_hint')}
@@ -1144,7 +1269,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                             value={formData.baseUrl}
                             onChange={e => setFormData(prev => ({ ...prev, baseUrl: (e.target as HTMLInputElement).value }))}
                             placeholder={ADAPTER_DEFAULT_BASE_URL[formData.modelAdapter] ?? t('common:api_config_modal.base_url_placeholder')}
-                            className="font-mono text-sm bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                            className={cn('font-mono', modelInputClassName)}
                           />
                         </div>
                         <div className="space-y-2 md:col-span-2">
@@ -1157,7 +1282,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                             onChange={e => setFormData(prev => ({ ...prev, apiKey: (e.target as HTMLInputElement).value }))}
                             placeholder={t('common:api_config_modal.api_key_placeholder')}
                             className="[@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!min-h-11"
-                            inputClassName="font-mono [@media(pointer:coarse)]:!text-[16px]"
+                            inputClassName="font-mono [@media(pointer:coarse)]:text-lg"
                             revealed={showApiKey}
                             canReveal={formData.apiKey.trim().length > 0}
                             onToggle={() => setShowApiKey(!showApiKey)}
@@ -1176,8 +1301,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                     {capabilityOptions.map(option => {
                       const checked = !!(formData as any)[option.key];
                       return (
-                        <div
+                        <DsButton
+                          type="button"
+                          variant="ghost"
                           key={option.key}
+                          aria-label={option.title}
+                          aria-pressed={checked}
                           onClick={() => {
                             const nextChecked = !checked;
                             setFormData(prev => {
@@ -1201,17 +1330,17 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                             });
                           }}
                           className={cn(
-                            'relative flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 transition-colors duration-200 select-none group',
+                            'relative flex !h-auto w-full min-w-0 cursor-pointer items-center justify-start gap-3 !whitespace-normal text-left rounded-lg border px-3 py-2.5 transition-colors duration-200 select-none group',
                             checked
                               ? 'border-primary/50 bg-primary/5'
                               : 'border-border/40 bg-card hover:border-primary/20 hover:bg-[var(--interactive-hover)]'
                           )}
                         >
-                          <div className={cn("p-2 rounded-md shrink-0 transition-colors duration-200", checked ? "bg-primary text-primary-foreground" : "bg-muted/50 text-muted-foreground group-hover:text-foreground")}>
+                          <span className={cn("p-2 rounded-md shrink-0 transition-colors duration-200", checked ? "bg-primary text-primary-foreground" : "bg-muted/50 text-muted-foreground group-hover:text-foreground")}>
                             {option.icon}
-                          </div>
-                          <div className="flex-1 min-w-0">
-                            <span className="font-medium text-sm flex items-center gap-2">
+                          </span>
+                          <span className="flex-1 min-w-0">
+                            <span className="font-medium text-sm flex flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
                               {option.title}
                               {option.highlight && (
                                 <Badge variant="secondary" className="text-2xs h-4 px-1.5 font-normal bg-primary/10 text-primary border-none">
@@ -1219,14 +1348,14 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                                 </Badge>
                               )}
                             </span>
-                            <p className="text-xs text-muted-foreground leading-snug mt-0.5 line-clamp-1">
+                            <span className="mt-0.5 block text-xs font-normal leading-snug text-muted-foreground">
                               {option.description}
-                            </p>
-                          </div>
-                          <div className={cn("w-4 h-4 rounded-full border transition-colors flex items-center justify-center shrink-0", checked ? "bg-primary border-primary" : "border-muted-foreground/30")}>
-                            {checked && <div className="w-1.5 h-1.5 bg-background rounded-full" />}
-                          </div>
-                        </div>
+                            </span>
+                          </span>
+                          <span className={cn("w-4 h-4 rounded-full border transition-colors flex items-center justify-center shrink-0", checked ? "bg-primary border-primary" : "border-muted-foreground/30")}>
+                            {checked && <span className="w-1.5 h-1.5 bg-background rounded-full" />}
+                          </span>
+                        </DsButton>
                       );
                     })}
                   </div>
@@ -1243,7 +1372,10 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         id={fieldIds.temperature}
                         type="number"
                         value={tempInput}
-                        onChange={e => setTempInput((e.target as HTMLInputElement).value)}
+                        onChange={e => {
+                          newDraftDefaults.current.temperature = false;
+                          setTempInput(e.currentTarget.value);
+                        }}
                         onBlur={() => {
                           const raw = tempInput.trim();
                           let next = Number(raw);
@@ -1255,8 +1387,8 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         }}
                         min={0}
                         max={2}
-                        step={0.1}
-                        className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                        step="any"
+                        className={modelInputClassName}
                       />
                       <p className="text-2xs text-muted-foreground/60 ml-1">
                         {t('settings:api.modal.fields.temperature_hint')}
@@ -1270,20 +1402,23 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         id={fieldIds.maxTokens}
                         type="number"
                         value={maxTokensInput}
-                        onChange={e => setMaxTokensInput((e.target as HTMLInputElement).value)}
+                        onChange={e => {
+                          newDraftDefaults.current.output = false;
+                          setMaxTokensInput(e.currentTarget.value);
+                        }}
                         onBlur={() => {
                           const raw = maxTokensInput.trim();
                           let next = Number(raw);
                           if (!raw) next = formData.maxOutputTokens ?? 8192;
                           if (!Number.isFinite(next)) next = formData.maxOutputTokens ?? 8192;
-                          next = Math.max(1, Math.min(128000, Math.round(next)));
+                          next = Math.max(minOutput, Math.min(maxOutput, Math.round(next)));
                           setFormData(prev => ({ ...prev, maxOutputTokens: next }));
                           setMaxTokensInput(String(next));
                         }}
-                        min={1}
-                        max={128000}
+                        min={minOutput}
+                        max={maxOutput}
                         step={1}
-                        className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                        className={modelInputClassName}
                       />
                       <p className="text-2xs text-muted-foreground/60 ml-1">
                         {t('settings:api.modal.fields.max_tokens_hint')}
@@ -1296,10 +1431,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
 
                   {/* API max_tokens 限制（可选） */}
                   <div className="space-y-2 pt-4 border-t border-border/40">
-                    <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                    <Label htmlFor={fieldIds.maxTokensLimit} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                       {t('settings:api.modal.fields.max_tokens_limit')}
                     </Label>
                     <Input
+                      id={fieldIds.maxTokensLimit}
                       type="number"
                       value={maxTokensLimitInput}
                       onChange={e => setMaxTokensLimitInput((e.target as HTMLInputElement).value)}
@@ -1315,15 +1451,15 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           setMaxTokensLimitInput('');
                           return;
                         }
-                        next = Math.max(1, Math.min(1000000, Math.round(next)));
+                        next = Math.max(1, Math.min(maxLimit, Math.round(next)));
                         setFormData(prev => ({ ...prev, maxTokensLimit: next }));
                         setMaxTokensLimitInput(String(next));
                       }}
                       min={1}
-                      max={1000000}
+                      max={maxLimit}
                       step={1}
                       placeholder={t('settings:api.modal.fields.max_tokens_limit_placeholder')}
-                      className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                      className={modelInputClassName}
                     />
                     <p className="text-2xs text-muted-foreground/60 ml-1">
                       {t('settings:api.modal.fields.max_tokens_limit_hint')}
@@ -1332,10 +1468,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
 
                   {/* 上下文窗口大小（可选） */}
                   <div className="space-y-2 pt-4 border-t border-border/40">
-                    <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                    <Label htmlFor={fieldIds.contextWindow} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                       {t('settings:api.modal.fields.context_window')}
                     </Label>
                     <Input
+                      id={fieldIds.contextWindow}
                       type="number"
                       value={contextWindowInput}
                       onChange={e => setContextWindowInput((e.target as HTMLInputElement).value)}
@@ -1346,20 +1483,20 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           return;
                         }
                         let next = Number(raw);
-                        if (!Number.isFinite(next) || next <= 0) {
+                        if (!Number.isFinite(next) || next < 0 || (next === 0 && minContext !== 0)) {
                           setFormData(prev => ({ ...prev, contextWindow: undefined }));
                           setContextWindowInput('');
                           return;
                         }
-                        next = Math.max(1024, Math.min(2000000, Math.round(next)));
+                        next = Math.max(minContext, Math.min(maxContext, Math.round(next)));
                         setFormData(prev => ({ ...prev, contextWindow: next }));
                         setContextWindowInput(String(next));
                       }}
-                      min={1024}
-                      max={2000000}
-                      step={1024}
+                      min={minContext}
+                      max={maxContext}
+                      step={1}
                       placeholder={t('settings:api.modal.fields.context_window_placeholder', { defaultValue: `${t('settings:api.modal.fields.context_window_auto_inferred')}: ${inferredCaps.contextWindow.toLocaleString()}` })}
-                      className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                      className={modelInputClassName}
                     />
                     <p className="text-2xs text-muted-foreground/60 ml-1">
                       {t('settings:api.modal.fields.context_window_hint')}
@@ -1370,10 +1507,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                   {formData.modelAdapter === 'general' && (
                     <div className="grid gap-6 md:grid-cols-2 pt-6 mt-2 border-t border-border/40">
                       <div className="space-y-2">
-                        <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.fields.min_p')}</Label>
+                        <Label htmlFor={fieldIds.minP} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.fields.min_p')}</Label>
                         <Input
+                          id={fieldIds.minP}
                           type="number"
-                          step={0.01}
+                          step="any"
                           value={formData.minP ?? ''}
                           onChange={e => {
                             const raw = (e.target as HTMLInputElement).value;
@@ -1384,12 +1522,13 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               return { ...prev, minP: Math.max(0, Math.min(num, 1)) };
                             });
                           }}
-                          className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                          className={modelInputClassName}
                         />
                       </div>
                       <div className="space-y-2">
-                        <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.fields.top_k')}</Label>
+                        <Label htmlFor={fieldIds.topK} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.fields.top_k')}</Label>
                         <Input
+                          id={fieldIds.topK}
                           type="number"
                           min={0}
                           value={formData.topK ?? ''}
@@ -1402,7 +1541,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               return { ...prev, topK: Math.max(0, Math.min(Math.round(num), 10000)) };
                             });
                           }}
-                          className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                          className={modelInputClassName}
                         />
                       </div>
                     </div>
@@ -1417,10 +1556,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           自定义思考强度；关闭时仅保留 thinking_budget 兜底输入。 */}
                       <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", formData.supportsReasoning ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                         <div className="space-y-1">
-                          <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setFormData(prev => ({ ...prev, supportsReasoning: !prev.supportsReasoning }))}>{t('settings:api.modal.reasoning.generic_effort_toggle', '思考强度支持')}</Label>
+                          <Label htmlFor={fieldIds.supportsReasoning} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">{t('settings:api.modal.reasoning.generic_effort_toggle', '思考强度支持')}</Label>
                           <p className="text-xs text-muted-foreground/70">{t('settings:api.modal.reasoning.generic_effort_toggle_hint', '开启后可为该模型选择思考强度档位（low/medium/high/xhigh，以 reasoning_effort 发送）；关闭时仅支持 thinking_budget 兜底。')}</p>
                         </div>
                         <Switch
+                          id={fieldIds.supportsReasoning}
                           checked={!!formData.supportsReasoning}
                           onCheckedChange={checked => setFormData(prev => ({
                             ...prev,
@@ -1431,10 +1571,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                       </div>
                       <div className="grid gap-3 md:grid-cols-2">
                         {profileUsesDiscreteEffort && <div className="space-y-2">
-                          <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                          <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                             {t('settings:api.modal.reasoning.openai_label')}
                           </Label>
                           <AppSelect
+                            id={fieldIds.reasoningEffort}
+                            ariaLabel={t('settings:api.modal.reasoning.openai_label')}
                             value={formData.reasoningEffort === 'none' && profileReasoningControl.canDisable
                               ? 'none'
                               : profileReasoningSelectValue ?? 'unset'}
@@ -1452,10 +1594,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           />
                         </div>}
                         <div className="space-y-2">
-                          <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                          <Label htmlFor={fieldIds.verbosity} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                             {t('settings:api.modal.reasoning.verbosity_label', 'Verbosity')}
                           </Label>
                           <AppSelect
+                            id={fieldIds.verbosity}
+                            ariaLabel={t('settings:api.modal.reasoning.verbosity_label', 'Verbosity')}
                             value={formData.verbosity ?? 'unset'}
                             onValueChange={v => setFormData(prev => ({ ...prev, verbosity: v === 'unset' ? undefined : v }))}
                             placeholder={t('settings:api.modal.reasoning.default_option')}
@@ -1470,8 +1614,9 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           />
                         </div>
                         {!profileUsesDiscreteEffort && <div className="space-y-2">
-                          <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.fields.thinking_budget')}</Label>
+                          <Label htmlFor={fieldIds.thinkingBudget} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.fields.thinking_budget')}</Label>
                           <Input
+                            id={fieldIds.thinkingBudget}
                             type="number"
                             min={0}
                             value={formData.thinkingBudget ?? ''}
@@ -1485,7 +1630,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                                 return { ...prev, thinkingBudget: Math.max(0, Math.min(Math.round(num), 2_147_483_647)) };
                               });
                             }}
-                            className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                            className={modelInputClassName}
                           />
                         </div>}
                       </div>
@@ -1493,10 +1638,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                       <div className="grid gap-3 md:grid-cols-2">
                         <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", formData.enableThinking ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                           <div className="space-y-1">
-                            <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => effectiveSupportsReasoning && setProfileThinkingEnabled(!profileThinkingEnabled)}>{t('settings:api.modal.reasoning.enable_thinking')}</Label>
+                            <Label htmlFor={fieldIds.enableThinking} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">{t('settings:api.modal.reasoning.enable_thinking')}</Label>
                             <p className="text-xs text-muted-foreground/70">{t('settings:api.modal.reasoning.enable_thinking_hint')}</p>
                           </div>
                           <Switch
+                            id={fieldIds.enableThinking}
                             checked={profileThinkingEnabled}
                             disabled={!effectiveSupportsReasoning || !profileReasoningControl.canDisable}
                             onCheckedChange={v => setProfileThinkingEnabled(!!v)}
@@ -1504,10 +1650,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         </div>
                         <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", formData.includeThoughts ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                           <div className="space-y-1">
-                            <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => formData.supportsReasoning && setFormData(prev => ({ ...prev, includeThoughts: !prev.includeThoughts }))}>{t('settings:api.modal.reasoning.include_thoughts')}</Label>
+                            <Label htmlFor={fieldIds.includeThoughts} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">{t('settings:api.modal.reasoning.include_thoughts')}</Label>
                             <p className="text-xs text-muted-foreground/70">{t('settings:api.modal.reasoning.include_thoughts_hint')}</p>
                           </div>
                           <Switch
+                            id={fieldIds.includeThoughts}
                             checked={!!formData.includeThoughts}
                             disabled={!formData.supportsReasoning}
                             onCheckedChange={v => setFormData(prev => ({ ...prev, includeThoughts: !!v }))}
@@ -1533,7 +1680,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         <CardContent className="space-y-4">
                           <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", formData.enableThinking ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                             <div className="space-y-1">
-                              <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => formData.supportsReasoning && setFormData(prev => ({ ...prev, enableThinking: !prev.enableThinking, thinkingEnabled: !prev.enableThinking }))}>
+                              <Label htmlFor={fieldIds.enableThinking} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                                 {t('settings:api.modal.mimo.enable_thinking', 'Thinking Mode')}
                               </Label>
                               <p className="text-xs text-muted-foreground/70">
@@ -1541,6 +1688,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               </p>
                             </div>
                             <Switch
+                              id={fieldIds.enableThinking}
                               checked={!!formData.enableThinking}
                               disabled={!formData.supportsReasoning}
                               onCheckedChange={v => setFormData(prev => ({ ...prev, enableThinking: !!v, thinkingEnabled: !!v }))}
@@ -1548,7 +1696,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           </div>
                           <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", formData.includeThoughts ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                             <div className="space-y-1">
-                              <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => formData.supportsReasoning && setFormData(prev => ({ ...prev, includeThoughts: !prev.includeThoughts }))}>
+                              <Label htmlFor={fieldIds.includeThoughts} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                                 {t('settings:api.modal.mimo.preserve_reasoning', 'Preserve Reasoning')}
                               </Label>
                               <p className="text-xs text-muted-foreground/70">
@@ -1556,6 +1704,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               </p>
                             </div>
                             <Switch
+                              id={fieldIds.includeThoughts}
                               checked={!!formData.includeThoughts}
                               disabled={!formData.supportsReasoning}
                               onCheckedChange={v => setFormData(prev => ({ ...prev, includeThoughts: !!v }))}
@@ -1569,10 +1718,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                   {/* Repetition Penalty - for Qwen/Doubao models */}
                   {formData.modelAdapter === 'general' && (
                     <div className="space-y-2 pt-4 border-t border-border/40">
-                      <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                      <Label htmlFor={fieldIds.repetitionPenalty} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                         {t('settings:api.modal.fields.repetition_penalty', 'Repetition Penalty')}
                       </Label>
                       <Input
+                        id={fieldIds.repetitionPenalty}
                         type="number"
                         step={0.1}
                         min={0}
@@ -1587,7 +1737,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           });
                         }}
                         placeholder={t('settings:api.modal.fields.repetition_penalty_placeholder', 'Qwen: >1.0, Doubao: >0')}
-                        className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                        className={modelInputClassName}
                       />
                       <p className="text-2xs text-muted-foreground/60 ml-1">
                         {t('settings:api.modal.fields.repetition_penalty_hint', 'Qwen/Doubao models: penalize repeated tokens')}
@@ -1600,7 +1750,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                     <div className="pt-4 border-t border-border/40">
                       <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", formData.reasoningSplit ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                         <div className="space-y-1">
-                          <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setFormData(prev => ({ ...prev, reasoningSplit: !prev.reasoningSplit }))}>
+                          <Label htmlFor={fieldIds.reasoningSplit} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                             {t('settings:api.modal.fields.reasoning_split', 'MiniMax Reasoning Split')}
                           </Label>
                           <p className="text-xs text-muted-foreground/70">
@@ -1608,6 +1758,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           </p>
                         </div>
                         <Switch
+                          id={fieldIds.reasoningSplit}
                           checked={!!formData.reasoningSplit}
                           onCheckedChange={v => setFormData(prev => ({ ...prev, reasoningSplit: !!v }))}
                         />
@@ -1619,10 +1770,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                     <div className="space-y-6">
                       <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", profileThinkingEnabled ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                         <div className="space-y-1">
-                          <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setProfileThinkingEnabled(!profileThinkingEnabled)}>{t('settings:api.modal.anthropic.title')}</Label>
+                          <Label htmlFor={fieldIds.enableThinking} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">{t('settings:api.modal.anthropic.title')}</Label>
                           <p className="text-xs text-muted-foreground/70">{t('settings:api.modal.anthropic.description')}</p>
                         </div>
                         <Switch
+                          id={fieldIds.enableThinking}
                           checked={profileThinkingEnabled}
                           disabled={!profileReasoningControl.canDisable}
                           onCheckedChange={v => setProfileThinkingEnabled(!!v)}
@@ -1630,10 +1782,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                       </div>
                       {profileUsesDiscreteEffort && (
                         <div className="space-y-2">
-                          <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                          <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                             {t('settings:api.modal.reasoning.openai_label')}
                           </Label>
                           <AppSelect
+                            id={fieldIds.reasoningEffort}
+                            ariaLabel={t('settings:api.modal.reasoning.openai_label')}
                             value={profileReasoningSelectValue}
                             onValueChange={setProfileReasoningDepth}
                             options={profileReasoningOptions}
@@ -1643,8 +1797,9 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         </div>
                       )}
                       {!profileUsesDiscreteEffort && <div className="space-y-2">
-                        <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.anthropic.budget_label')}</Label>
+                        <Label htmlFor={fieldIds.thinkingBudget} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.anthropic.budget_label')}</Label>
                         <Input
+                          id={fieldIds.thinkingBudget}
                           type="number"
                           min={0}
                           value={formData.thinkingBudget ?? ''}
@@ -1657,7 +1812,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               return { ...prev, thinkingBudget: Math.max(0, Math.min(Math.round(num), 2_147_483_647)) };
                             });
                           }}
-                          className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                          className={modelInputClassName}
                         />
                         <p className="text-2xs text-muted-foreground/60 ml-1">{t('settings:api.modal.anthropic.budget_hint')}</p>
                       </div>}
@@ -1669,7 +1824,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                       {profileReasoningControl.kind === 'toggle-only' && (
                         <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", profileThinkingEnabled ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                           <div className="space-y-1">
-                            <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setProfileThinkingEnabled(!profileThinkingEnabled)}>
+                            <Label htmlFor={fieldIds.enableThinking} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                               {t('settings:api.modal.reasoning.enable_thinking')}
                             </Label>
                             <p className="text-xs text-muted-foreground/70">
@@ -1677,6 +1832,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                             </p>
                           </div>
                           <Switch
+                            id={fieldIds.enableThinking}
                             checked={profileThinkingEnabled}
                             disabled={!profileReasoningControl.canDisable}
                             onCheckedChange={v => setProfileThinkingEnabled(!!v)}
@@ -1685,8 +1841,10 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                       )}
                       <div className="grid gap-3 md:grid-cols-2">
                         {profileUsesDiscreteEffort && <div className="space-y-2">
-                          <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.google.effort_label')}</Label>
+                          <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.google.effort_label')}</Label>
                           <AppSelect
+                            id={fieldIds.reasoningEffort}
+                            ariaLabel={t('settings:api.modal.google.effort_label')}
                             value={profileReasoningSelectValue}
                             onValueChange={setProfileReasoningDepth}
                             placeholder={t('settings:api.modal.reasoning.default_option')}
@@ -1696,8 +1854,9 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           />
                         </div>}
                         {!profileUsesDiscreteEffort && <div className="space-y-2">
-                          <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.google.thinking_budget_label')}</Label>
+                          <Label htmlFor={fieldIds.thinkingBudget} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">{t('settings:api.modal.google.thinking_budget_label')}</Label>
                           <Input
+                            id={fieldIds.thinkingBudget}
                             type="number"
                             value={formData.thinkingBudget ?? ''}
                             onChange={e => {
@@ -1712,18 +1871,19 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                                 };
                               });
                             }}
-                            className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                            className={modelInputClassName}
                           />
                         </div>}
                       </div>
                       <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", formData.includeThoughts ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                         <div className="space-y-1">
-                          <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setFormData(prev => ({ ...prev, includeThoughts: !prev.includeThoughts }))}>{t('settings:api.modal.google.include_thoughts_label')}</Label>
+                          <Label htmlFor={fieldIds.includeThoughts} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">{t('settings:api.modal.google.include_thoughts_label')}</Label>
                           {isGeminiReasoningWithThoughts && (
                             <p className="text-xs text-muted-foreground">{t('settings:api.modal.google.auto_thinking_hint')}</p>
                           )}
                         </div>
                         <Switch
+                          id={fieldIds.includeThoughts}
                           checked={!!formData.includeThoughts}
                           onCheckedChange={v =>
                             setFormData(prev => {
@@ -1762,7 +1922,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         <CardContent className="space-y-4">
                           <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", profileThinkingEnabled ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                             <div className="space-y-1">
-                              <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => effectiveSupportsReasoning && setProfileThinkingEnabled(!profileThinkingEnabled)}>
+                              <Label htmlFor={fieldIds.enableThinking} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                                 {t('settings:api.modal.deepseek.enable_thinking')}
                               </Label>
                               <p className="text-xs text-muted-foreground/70">
@@ -1770,6 +1930,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               </p>
                             </div>
                             <Switch
+                              id={fieldIds.enableThinking}
                               checked={profileThinkingEnabled}
                               disabled={!effectiveSupportsReasoning || !profileReasoningControl.canDisable}
                               onCheckedChange={v => setProfileThinkingEnabled(!!v)}
@@ -1777,10 +1938,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           </div>
                           {profileThinkingEnabled && profileUsesDiscreteEffort && (
                             <div className="space-y-2">
-                              <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                              <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                                 {t('settings:api.modal.reasoning.openai_label')}
                               </Label>
                               <AppSelect
+                                id={fieldIds.reasoningEffort}
+                                ariaLabel={t('settings:api.modal.reasoning.openai_label')}
                                 value={profileReasoningSelectValue ?? undefined}
                                 onValueChange={v =>
                                   setFormData(prev => ({
@@ -1830,7 +1993,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         <CardContent className="space-y-4">
                           <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", profileThinkingEnabled ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                             <div className="space-y-1">
-                              <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setProfileThinkingEnabled(!profileThinkingEnabled)}>
+                              <Label htmlFor={fieldIds.enableThinking} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                                 {t('settings:api.modal.qwen.enable_thinking')}
                               </Label>
                               <p className="text-xs text-muted-foreground/70">
@@ -1838,6 +2001,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               </p>
                             </div>
                             <Switch
+                              id={fieldIds.enableThinking}
                               checked={profileThinkingEnabled}
                               disabled={!profileReasoningControl.canDisable}
                               onCheckedChange={v => setProfileThinkingEnabled(!!v)}
@@ -1845,10 +2009,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           </div>
                           {profileUsesDiscreteEffort && (
                             <div className="space-y-2">
-                              <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                              <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                                 {t('settings:api.modal.reasoning.openai_label')}
                               </Label>
                               <AppSelect
+                                id={fieldIds.reasoningEffort}
+                                ariaLabel={t('settings:api.modal.reasoning.openai_label')}
                                 value={profileReasoningSelectValue ?? undefined}
                                 onValueChange={setProfileReasoningDepth}
                                 options={profileReasoningOptions}
@@ -1858,10 +2024,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                             </div>
                           )}
                           {!profileUsesDiscreteEffort && <div className="space-y-2">
-                            <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                            <Label htmlFor={fieldIds.thinkingBudget} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                               {t('settings:api.modal.qwen.thinking_budget', 'Thinking Budget')}
                             </Label>
                             <Input
+                              id={fieldIds.thinkingBudget}
                               type="number"
                               min={0}
                               value={formData.thinkingBudget ?? ''}
@@ -1876,7 +2043,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                                 });
                               }}
                               placeholder={t('settings:api.modal.qwen.thinking_budget_placeholder')}
-                              className="bg-muted/30 border-transparent hover:border-border/50 focus:border-primary/30 focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors h-10 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                              className={modelInputClassName}
                             />
                           </div>}
                         </CardContent>
@@ -1899,10 +2066,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         </CardHeader>
                         <CardContent className="space-y-4">
                           <div className="space-y-2">
-                            <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                            <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                               {t('settings:api.modal.grok.reasoning_effort')}
                             </Label>
                             <AppSelect
+                              id={fieldIds.reasoningEffort}
+                              ariaLabel={t('settings:api.modal.grok.reasoning_effort')}
                               value={!profileThinkingEnabled && profileReasoningControl.canDisable
                                 ? 'none'
                                 : profileReasoningSelectValue ?? 'unset'}
@@ -1948,10 +2117,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         </CardHeader>
                         <CardContent className="space-y-4">
                           <div className="space-y-2">
-                            <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                            <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                               {t('settings:api.modal.doubao.thinking_mode')}
                             </Label>
                             <AppSelect
+                              id={fieldIds.reasoningEffort}
+                              ariaLabel={t('settings:api.modal.doubao.thinking_mode')}
                               value={formData.reasoningEffort ?? (profileThinkingEnabled ? 'enabled' : 'disabled')}
                               onValueChange={v => setFormData(prev => ({ 
                                 ...prev, 
@@ -1994,7 +2165,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         <CardContent className="space-y-4">
                           <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", profileThinkingEnabled ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                             <div className="space-y-1">
-                              <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setProfileThinkingEnabled(!profileThinkingEnabled)}>
+                              <Label htmlFor={fieldIds.enableThinking} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                                 {t('settings:api.modal.zhipu.enable_thinking')}
                               </Label>
                               <p className="text-xs text-muted-foreground/70">
@@ -2002,6 +2173,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               </p>
                             </div>
                             <Switch
+                              id={fieldIds.enableThinking}
                               checked={profileThinkingEnabled}
                               disabled={!profileReasoningControl.canDisable}
                               onCheckedChange={v => setProfileThinkingEnabled(!!v)}
@@ -2009,10 +2181,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           </div>
                           {profileUsesDiscreteEffort && (
                             <div className="space-y-2">
-                              <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                              <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                                 {t('settings:api.modal.reasoning.openai_label')}
                               </Label>
                               <AppSelect
+                                id={fieldIds.reasoningEffort}
+                                ariaLabel={t('settings:api.modal.reasoning.openai_label')}
                                 value={profileReasoningSelectValue}
                                 onValueChange={setProfileReasoningDepth}
                                 options={profileReasoningOptions}
@@ -2023,7 +2197,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           )}
                           <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", formData.includeThoughts ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                             <div className="space-y-1">
-                              <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setFormData(prev => ({ ...prev, includeThoughts: !prev.includeThoughts }))}>
+                              <Label htmlFor={fieldIds.includeThoughts} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                                 {t('settings:api.modal.zhipu.preserve_thinking')}
                               </Label>
                               <p className="text-xs text-muted-foreground/70">
@@ -2031,6 +2205,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               </p>
                             </div>
                             <Switch
+                              id={fieldIds.includeThoughts}
                               checked={!!formData.includeThoughts}
                               onCheckedChange={v => setFormData(prev => ({ ...prev, includeThoughts: !!v }))}
                             />
@@ -2054,7 +2229,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                         <CardContent className="space-y-4">
                           <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", profileThinkingEnabled ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                             <div className="space-y-1">
-                              <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setProfileThinkingEnabled(!profileThinkingEnabled)}>
+                              <Label htmlFor={fieldIds.enableThinking} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                                 {t('settings:api.modal.reasoning.enable_thinking')}
                               </Label>
                               <p className="text-xs text-muted-foreground/70">
@@ -2062,6 +2237,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               </p>
                             </div>
                             <Switch
+                              id={fieldIds.enableThinking}
                               checked={profileThinkingEnabled}
                               disabled={!profileReasoningControl.canDisable}
                               onCheckedChange={v => setProfileThinkingEnabled(!!v)}
@@ -2069,10 +2245,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           </div>
                           {profileUsesDiscreteEffort && (
                             <div className="space-y-2">
-                              <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                              <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                                 {t('settings:api.modal.reasoning.openai_label')}
                               </Label>
                               <AppSelect
+                                id={fieldIds.reasoningEffort}
+                                ariaLabel={t('settings:api.modal.reasoning.openai_label')}
                                 value={profileReasoningSelectValue}
                                 onValueChange={setProfileReasoningDepth}
                                 options={profileReasoningOptions}
@@ -2103,7 +2281,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           {isModernKimiThinkingModel && (
                             <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", profileThinkingEnabled ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                               <div className="space-y-1">
-                                <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setProfileThinkingEnabled(!profileThinkingEnabled)}>
+                                <Label htmlFor={fieldIds.enableThinking} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                                   {t('settings:api.modal.reasoning.enable_thinking')}
                                 </Label>
                                 <p className="text-xs text-muted-foreground/70">
@@ -2111,6 +2289,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                                 </p>
                               </div>
                               <Switch
+                                id={fieldIds.enableThinking}
                                 checked={profileThinkingEnabled}
                                 disabled={!profileReasoningControl.canDisable}
                                 onCheckedChange={v => setProfileThinkingEnabled(!!v)}
@@ -2119,10 +2298,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           )}
                           {profileUsesDiscreteEffort && (
                             <div className="space-y-2">
-                              <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                              <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                                 {t('settings:api.modal.reasoning.openai_label')}
                               </Label>
                               <AppSelect
+                                id={fieldIds.reasoningEffort}
+                                ariaLabel={t('settings:api.modal.reasoning.openai_label')}
                                 value={profileReasoningSelectValue}
                                 onValueChange={setProfileReasoningDepth}
                                 options={profileReasoningOptions}
@@ -2160,7 +2341,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           {miniMaxModelMajor !== undefined && (
                             <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", profileThinkingEnabled ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                               <div className="space-y-1">
-                                <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setProfileThinkingEnabled(!profileThinkingEnabled)}>
+                                <Label htmlFor={fieldIds.enableThinking} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                                   {t('settings:api.modal.reasoning.enable_thinking')}
                                 </Label>
                                 <p className="text-xs text-muted-foreground/70">
@@ -2168,6 +2349,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                                 </p>
                               </div>
                               <Switch
+                                id={fieldIds.enableThinking}
                                 checked={profileThinkingEnabled}
                                 disabled={!profileReasoningControl.canDisable}
                                 onCheckedChange={v => setProfileThinkingEnabled(!!v)}
@@ -2176,10 +2358,12 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           )}
                           {profileUsesDiscreteEffort && (
                             <div className="space-y-2">
-                              <Label className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
+                              <Label htmlFor={fieldIds.reasoningEffort} className="text-xs font-medium text-muted-foreground/80 uppercase tracking-wider ml-1">
                                 {t('settings:api.modal.reasoning.openai_label')}
                               </Label>
                               <AppSelect
+                                id={fieldIds.reasoningEffort}
+                                ariaLabel={t('settings:api.modal.reasoning.openai_label')}
                                 value={profileReasoningSelectValue}
                                 onValueChange={setProfileReasoningDepth}
                                 options={profileReasoningOptions}
@@ -2190,7 +2374,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                           )}
                           <div className={cn("flex items-center justify-between p-4 rounded-xl border transition-colors duration-200", formData.reasoningSplit ? "bg-primary/5 border-primary/30" : "bg-card border-border/40 hover:border-border/60")}>
                             <div className="space-y-1">
-                              <Label className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11" onClick={() => setFormData(prev => ({ ...prev, reasoningSplit: !prev.reasoningSplit }))}>
+                              <Label htmlFor={fieldIds.reasoningSplit} className="flex items-center text-sm font-medium cursor-pointer [@media(pointer:coarse)]:min-h-11">
                                 {t('settings:api.modal.minimax.reasoning_split', 'Reasoning Split')}
                               </Label>
                               <p className="text-xs text-muted-foreground/70">
@@ -2198,6 +2382,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               </p>
                             </div>
                             <Switch
+                              id={fieldIds.reasoningSplit}
                               checked={!!formData.reasoningSplit}
                               onCheckedChange={v => setFormData(prev => ({ ...prev, reasoningSplit: !!v }))}
                             />
@@ -2216,19 +2401,26 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
               </div>
             </CustomScrollArea>
           </Tabs>
+          </fieldset>
+          {(saveStatus === 'failed' || saveStatus === 'conflict') && (
+            <p role="alert" className="px-4 py-2 text-sm text-destructive [overflow-wrap:anywhere]">
+              {t(saveStatus === 'conflict' ? 'settings:api.model_save_conflict' : 'settings:api.model_save_failed')}
+            </p>
+          )}
+          {saving && mobilePanelMode && <p role="status" className="px-4 py-2 text-sm">{t('common:actions.saving')}</p>}
 
           {/* Footer - Fixed & Minimal
               移动端（右滑面板）：底栏整体移除——保存唯一出口在统一顶栏 Check（P1-7），
               测试连接入口上移到模型卡片（与收藏/删除/编辑平级），底栏不再承担任何动作 */}
           {!mobilePanelMode && (
           <div
-            className="flex-none px-3 pt-2 pb-8 sm:pb-2 border-t border-border/40 flex items-center gap-2"
+            className="flex-none px-3 pt-2 pb-8 sm:pb-2 border-t border-border/40 flex flex-wrap items-center gap-2"
           >
             <DsButton
               type="button"
               variant="outline"
               onClick={() => void handleTestConnection()}
-              disabled={connectionTest.state === 'testing'}
+              disabled={saveDisabled || connectionTest.state === 'testing' || Boolean(session && hideConnectionFields && !vendor)}
               className="text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
             >
               {connectionTest.state === 'testing' ? (
@@ -2249,11 +2441,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
               )}
             </DsButton>
             <div className="flex-1" />
-            <DsButton type="button" variant="ghost" onClick={onCancel} className="hover:bg-[var(--interactive-hover)] text-muted-foreground hover:text-foreground">
+            <DsButton type="button" variant="ghost" disabled={saving} onClick={onCancel} className="hover:bg-[var(--interactive-hover)] text-muted-foreground hover:text-foreground">
               {t('common:actions.cancel')}
             </DsButton>
-            <DsButton type="submit" variant="primary" className="min-w-[100px]">
-              {t('common:actions.save')}
+            <DsButton type="submit" disabled={saveDisabled} variant="primary" className="min-w-[100px]">
+              {saving ? t('common:actions.saving') : t('common:actions.save')}
             </DsButton>
           </div>
           )}
@@ -2281,6 +2473,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
   // containerSelector 限制遮罩和居中区域在主内容区域（不包含左侧边栏）
   return (
     <DsDialog
+      aria-label={editorLabel}
       open={true}
       onOpenChange={(open) => {
         if (!open) onCancel();

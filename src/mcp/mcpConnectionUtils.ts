@@ -174,3 +174,23 @@ export function createPerRequestAbortFetch(baseFetch: typeof fetch): typeof fetc
     return wrappedResponse;
   }) as typeof fetch;
 }
+
+export const isTauriStreamChannelCompatError = (error: unknown): boolean => {
+  const msg = getErrorMessage(error).toLowerCase();
+  return msg.includes('fetch_read_body') && msg.includes('streamchannel');
+};
+
+/** Probe and live traffic must not replay an MCP POST in the browser after a proxy or connection error. */
+export function createMcpHttpFetch(transport: typeof fetch): typeof fetch {
+  const send = createPerRequestAbortFetch(transport);
+  return async (input, init) => {
+    try {
+      // plugin-http passes the proxy options through to the shell, which resolves each redirect separately.
+      const options = { proxy: { bypassLoopback: true }, ...init };
+      return await send(input, options);
+    } catch (error) {
+      if (!isTauriStreamChannelCompatError(error)) throw error;
+      return fetch(input, init);
+    }
+  };
+}

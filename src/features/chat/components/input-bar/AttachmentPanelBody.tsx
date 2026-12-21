@@ -31,6 +31,8 @@ import {
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import type { PdfProcessingStatus as StorePdfProcessingStatus } from '@/features/pdf/stores/pdfProcessingStore';
+import { pdfProcessingIssueHint } from '@/utils/pdfProcessingIssue';
+import { formatFileSize } from '../../core/constants';
 import type { AttachmentMeta } from '../../core/types/common';
 import type { AttachmentInjectModes } from '../../core/types/common';
 import { AttachmentInjectModeSelector } from './AttachmentInjectModeSelector';
@@ -42,7 +44,9 @@ import {
   getSelectedModes,
   getEffectiveReadyModes,
   getMissingModes,
-  getDisplayPercent,
+  getAttachmentDisplayNames,
+  getAttachmentProgress,
+  getDirectoryStage,
   getStageLabel,
 } from './attachmentModeHelpers';
 
@@ -94,7 +98,25 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
   onRemoveAttachment,
   onClearAttachments,
 }) => {
-  const { t } = useTranslation(['analysis', 'common', 'chatV2']);
+  const { t } = useTranslation(['analysis', 'common', 'chatV2', 'pdf', 'drag_drop', 'learningHub']);
+  const displayNames = React.useMemo(() => getAttachmentDisplayNames(attachments, t), [attachments, t]);
+  const titleRef = React.useRef<HTMLHeadingElement>(null);
+  const statusPrefix = React.useId();
+
+  // A retry replaces its button, and a removal takes the whole row with it.
+  // Keep focus on a non-actionable label so another Enter cannot remove a neighbour.
+  const moveFocus = (event: React.MouseEvent<HTMLButtonElement>, removeRow = false) => {
+    const button = event.currentTarget;
+    if (button.ownerDocument.activeElement !== button) return;
+    const row = button.closest<HTMLElement>('.attachment-row');
+    const next = removeRow ? row?.nextElementSibling ?? row?.previousElementSibling : row;
+    (next instanceof HTMLElement ? next : titleRef.current)?.focus();
+  };
+  const title = (
+    <h3 ref={titleRef} tabIndex={-1} className="truncate text-sm">
+      {t('chatV2:inputBar.plusMenu.attachmentsCount', { count: attachments.length })}
+    </h3>
+  );
 
   // remove/clear 语义已收敛进 store（sessionActions）：取消 PDF 处理、
   // 释放 Blob URL、清理 pdfProcessingStore 均由 store 单点执行，面板只传 id。
@@ -106,9 +128,7 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
         <div className="mb-2 flex items-center justify-between gap-1">
           <div className="flex min-w-0 items-center gap-2 text-sm text-foreground">
             <Paperclip size={16} weight="bold" className="shrink-0" />
-            <span className="truncate">
-              {t('chatV2:inputBar.plusMenu.attachmentsCount', { count: attachments.length })}
-            </span>
+            {title}
           </div>
           <div className="flex shrink-0 items-center">
             <DsButton
@@ -153,6 +173,7 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
                   <AppMenuItem
                     className={coarseRowClass}
                     icon={<Trash className="w-4 h-4" weight="bold" />}
+                    onClickCapture={event => moveFocus(event)}
                     destructive
                     onClick={onClearAttachments}
                   >
@@ -177,7 +198,7 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
         <div className="mb-2 flex min-w-0 flex-wrap items-center justify-between gap-1.5">
           <div className="flex min-w-0 items-center gap-2 text-sm text-foreground">
             <Paperclip size={16} weight="bold" className="shrink-0" />
-            <span className="truncate">{t('chatV2:inputBar.plusMenu.attachmentsCount', { count: attachments.length })}</span>
+            {title}
           </div>
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <DsButton variant="outline" size="sm" className="shrink-0 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={onPickFiles}>
@@ -200,7 +221,7 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
               </DsButton>
             )}
             {attachments.length > 0 && (
-              <DsButton variant="danger" size="sm" className="shrink-0 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={onClearAttachments}>
+              <DsButton variant="danger" size="sm" className="shrink-0 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClickCapture={event => moveFocus(event)} onClick={onClearAttachments}>
                 {t('analysis:input_bar.attachments.clear_all')}
               </DsButton>
             )}
@@ -222,9 +243,11 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
             {t('analysis:input_bar.attachments.empty')}
           </div>
         ) : (
-          attachments.map((attachment) => {
+          attachments.map((attachment, index) => {
+            const displayName = displayNames[index];
             const isVfsRef = attachment.id.startsWith('vfs-');
-            const sizeLabel = isVfsRef ? t('analysis:input_bar.attachments.reference') : `${(attachment.size / 1024).toFixed(1)} KB`;
+            const sizeLabel = isVfsRef ? t('analysis:input_bar.attachments.reference')
+              : Number.isFinite(attachment.size) ? formatFileSize(attachment.size) : '';
 
             // 判断媒体类型（SSOT：MIME OR 扩展名；type === 'image' 作为兜底）
             const rowMediaType = getMediaTypeForAttachment(attachment)
@@ -233,30 +256,23 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
             const isImage = rowMediaType === 'image';
 
             // 🆕 媒体处理中状态显示（PDF + 图片）
-            const isPdfProcessing = isPdf && attachment.status === 'processing';
-            const isImageProcessing = isImage && attachment.status === 'processing';
-            const isMediaProcessing = isPdfProcessing || isImageProcessing;
+            const isMediaProcessing = (isImage || isPdf) && attachment.status === 'processing';
             // 🔧 优化：优先使用 Store 中的最新状态
             // ★ P0 修复：使用 sourceId (file_id) 作为 key，与后端事件保持一致
-            const storeStatus = isMediaProcessing && attachment.sourceId
+            const storeStatus = rowMediaType && attachment.sourceId
               ? pdfStatusMap.get(attachment.sourceId)
               : undefined;
-            // 类型兼容处理：Store 的 stage 包含 'pending'，需要转换为 common.ts 的类型
-            const mediaProgress = storeStatus
-              ? {
-                ...storeStatus,
-                stage: storeStatus.stage === 'pending' ? undefined : storeStatus.stage,
-              } as typeof attachment.processingStatus
-              : (isMediaProcessing ? attachment.processingStatus : undefined);
+            const mediaProgress = storeStatus ?? attachment.processingStatus;
+            const cancelled = isPdf && mediaProgress?.stage === 'cancelled';
+            const issue = isPdf && (attachment.status === 'ready' || attachment.status === 'error')
+              ? pdfProcessingIssueHint(t, mediaProgress)
+              : undefined;
             const selectedModes = getSelectedModes(attachment, isPdf, isImage);
             const mediaType = isPdf ? 'pdf' : 'image';
-            const statusForModes = attachment.status === 'ready'
-              ? attachment.processingStatus
-              : mediaProgress;
-            const readyModes = getEffectiveReadyModes(statusForModes, mediaType, attachment);
+            const readyModes = getEffectiveReadyModes(mediaProgress, mediaType, attachment);
             const missingModes = getMissingModes(selectedModes, readyModes);
             const missingModesLabel = missingModes.length > 0 ? formatModeList(missingModes) : '';
-            const displayPercent = getDisplayPercent(mediaProgress, isPdf);
+            const percent = getAttachmentProgress(attachment, mediaProgress, isPdf);
             let stageLabel = getStageLabel(t, mediaProgress, isPdf, isImage);
             if ((mediaProgress?.stage === 'completed' || mediaProgress?.stage === 'completed_with_issues') && missingModesLabel) {
               stageLabel = t('chatV2:inputBar.completedMissingModes', {
@@ -264,10 +280,17 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
               });
             }
             const isUploading = attachment.status === 'uploading' || attachment.status === 'pending';
+            const progressLabel = isUploading
+              ? getDirectoryStage(t, attachment) || (attachment.uploadStage
+                ? t(`chatV2:inputBar.uploadStage.${attachment.uploadStage}`)
+                : t('analysis:input_bar.attachments.pending'))
+              : isMediaProcessing ? stageLabel || t('chatV2:inputBar.processingIndicator') : '';
+            const canRetry = attachment.status === 'error' || issue
+              || (isImage && attachment.status === 'ready' && missingModes.length > 0);
             // ★ 视觉统一：状态色改走语义 token（success/warning/destructive/info），
             // 亮暗色由 token 自适应，不再散落 Tailwind 调色板 + dark: 补丁
             const statusIcon =
-              attachment.status === 'ready' && missingModes.length > 0
+              attachment.status === 'ready' && (missingModes.length > 0 || issue)
                 ? <Warning size={12} weight="bold" className="text-warning" />
                 : attachment.status === 'ready' ? <CheckCircle size={12} weight="fill" className="text-success" />
                   : attachment.status === 'error' ? <XCircle size={12} weight="fill" className="text-destructive" />
@@ -276,7 +299,7 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
             const toneClass = isVfsRef
               ? 'border-info/25 bg-info/10'
               : attachment.status === 'error' ? 'border-destructive/25 bg-destructive/10'
-                : attachment.status === 'ready' && missingModes.length > 0
+                : attachment.status === 'ready' && (missingModes.length > 0 || issue)
                   ? 'border-warning/25 bg-warning/10'
                   : attachment.status === 'ready' ? 'border-success/25 bg-success/10'
                     : (isMediaProcessing || isUploading) ? 'border-info/25 bg-info/10'
@@ -285,73 +308,96 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
             // 判断是否为图片或 PDF（需要显示注入模式选择器）
             const showInjectModeSelector = isImage || isPdf;
 
+            const statusId = `${statusPrefix}-status-${index}`;
+            const ready = attachment.status === 'ready' && !issue && !missingModesLabel;
             return (
-              <div key={attachment.id} data-wb-blur-surface className={cn('attachment-row flex flex-col gap-1.5 rounded-lg border backdrop-blur p-2 transition-colors duration-200 ease-out hover:bg-[color:var(--composer-panel-control-hover)] focus-within:border-[color:var(--composer-panel-focus-border)] motion-reduce:transition-none', coarseRowClass, toneClass)}>
-                {/* 第一行：文件名、大小、状态、移除按钮 */}
-                <div className="flex items-center gap-3">
-                  <div className="flex-1 min-w-0">
-                    <span className="text-ui text-foreground truncate block">{attachment.name}</span>
-                    {attachment.status === 'error' && attachment.error && <span className="text-[11px] text-destructive truncate block">{attachment.error}</span>}
-                    {/* 🆕 统一进度条：上传(0-50%) + 处理(50-100%) */}
-                    {(() => {
-                      // 计算统一进度百分比和阶段标签
-                      let unifiedPercent: number | null = null;
-                      let unifiedLabel = '';
-
-                      if (isUploading && attachment.uploadProgress != null) {
-                        // 上传阶段：直接使用 uploadProgress (0-50%)
-                        unifiedPercent = attachment.uploadProgress;
-                        unifiedLabel = t(`chatV2:inputBar.uploadStage.${attachment.uploadStage || 'reading'}`);
-                      } else if (isMediaProcessing && mediaProgress) {
-                        // 处理阶段：后端 0-100% 映射到 50-100%
-                        unifiedPercent = 50 + Math.round(displayPercent * 0.5);
-                        unifiedLabel = stageLabel || '';
-                      }
-
-                      if (unifiedPercent == null) return null;
-
-                      return (
-                        <div className="flex items-center gap-2 mt-0.5">
-                          <div className="flex-1 h-1 rounded-full bg-[color:var(--composer-panel-muted-surface)] overflow-hidden">
-                            <div
-                              className="h-full bg-info transition-[width] duration-300 motion-reduce:transition-none"
-                              style={{ width: `${unifiedPercent}%` }}
-                            />
-                          </div>
-                          <span className="text-2xs text-info whitespace-nowrap">
-                            {unifiedLabel}{unifiedPercent > 0 ? ` · ${unifiedPercent}%` : ''}
-                          </span>
-                        </div>
-                      );
-                    })()}
-                    {missingModesLabel && !isUploading && (
-                      <div className="mt-0.5 text-2xs text-warning">
-                        {t('chatV2:inputBar.modesNotReady', { modes: missingModesLabel })}
-                      </div>
-                    )}
+              <div
+                key={attachment.id}
+                role="group"
+                aria-label={displayName}
+                aria-describedby={statusId}
+                tabIndex={-1}
+                data-wb-blur-surface
+                className={cn('attachment-row flex min-w-0 shrink-0 flex-col gap-1.5 rounded-lg border backdrop-blur p-2 transition-colors duration-200 ease-out hover:bg-[color:var(--composer-panel-control-hover)] focus-within:border-[color:var(--composer-panel-focus-border)] motion-reduce:transition-none', coarseRowClass, toneClass)}
+              >
+                {/* Narrow rows wrap the actions so both ends of the name remain readable. */}
+                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                  <div className="min-w-0 flex-[1_1_10rem] [overflow-wrap:anywhere]">
+                    <span className="block text-ui text-foreground">{displayName}</span>
+                    <div className="flex flex-wrap items-center gap-x-2 text-xs">
+                      <span aria-hidden="true">{statusIcon}</span>
+                      <span className={cn('tabular-nums', isVfsRef ? 'text-info font-medium' : 'text-muted-foreground')}>
+                        {sizeLabel}
+                      </span>
+                    </div>
                   </div>
-                  <span className={cn("text-[12px]", isVfsRef ? "text-info font-medium" : "text-muted-foreground")}>{sizeLabel}</span>
-                  <span className="flex items-center gap-1">{statusIcon}</span>
-                  {/* ★ P0 修复：错误状态时显示重试按钮（使用正确的 sourceId） */}
-                  {attachment.status === 'error' && attachment.sourceId && (
+                  <div className="ml-auto flex min-w-0 flex-wrap justify-end gap-2">
+                    {canRetry && attachment.sourceId && (
+                      <DsButton
+                        variant="outline"
+                        size="sm"
+                        onClick={event => {
+                          moveFocus(event);
+                          onRetryAttachment(attachment);
+                        }}
+                        aria-label={cancelled
+                          ? `${t('pdf:toolbar.resume_processing')} · ${displayName}`
+                          : t('chatV2:common.retryNamed', { name: displayName })}
+                        aria-describedby={statusId}
+                        className="text-info [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+                      >
+                        {cancelled ? t('common:actions.resume') : t('common:retry')}
+                      </DsButton>
+                    )}
                     <DsButton
-                      variant="outline"
+                      variant="danger"
                       size="sm"
-                      onClick={() => { onRetryAttachment(attachment); }}
-                      className="text-info [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+                      className="[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+                      aria-label={t('chatV2:common.removeNamed', { name: displayName })}
+                      aria-describedby={statusId}
+                      onClickCapture={event => moveFocus(event, true)}
+                      onClick={() => onRemoveAttachment(attachment.id)}
                     >
-                      {t('common:retry')}
+                      {t('analysis:input_bar.attachments.remove')}
                     </DsButton>
+                  </div>
+                </div>
+                <div id={statusId} className={ready ? 'sr-only' : 'min-w-0 text-xs [overflow-wrap:anywhere]'}>
+                  {progressLabel && (
+                    <div
+                      role="progressbar"
+                      aria-label={`${displayName} · ${progressLabel}`}
+                      aria-valuenow={percent ?? undefined}
+                      className="flex flex-wrap items-center gap-x-2 gap-y-1 text-info"
+                    >
+                      {percent != null && (
+                        <div className="h-1 flex-[1_1_3rem] overflow-hidden rounded-full bg-[color:var(--composer-panel-muted-surface)]">
+                          <div
+                            className="h-full bg-info transition-[width] duration-300 motion-reduce:transition-none"
+                            style={{ width: `${percent}%` }}
+                          />
+                        </div>
+                      )}
+                      <span className="min-w-0 tabular-nums">
+                        {progressLabel}{percent != null ? ` · ${percent}%` : ''}
+                      </span>
+                    </div>
                   )}
-                  <DsButton variant="danger" size="sm" className="[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={() => onRemoveAttachment(attachment.id)}>
-                    {t('analysis:input_bar.attachments.remove')}
-                  </DsButton>
+                  {!issue && attachment.status === 'error' && (
+                    <p role="status" className="text-destructive">{attachment.error || t('chatV2:inputBar.chip.error')}</p>
+                  )}
+                  {missingModesLabel && !isUploading && (
+                    <p className="text-warning">{t('chatV2:inputBar.modesNotReady', { modes: missingModesLabel })}</p>
+                  )}
+                  {issue && <p role="status" className="text-warning">{issue}</p>}
+                  {ready && t('chatV2:inputBar.chip.ready')}
                 </div>
                 {/* 第二行：注入模式选择器（仅图片和 PDF 显示，PDF 在处理中也显示） */}
                 {showInjectModeSelector && (attachment.status === 'ready' || isMediaProcessing) && (
-                  <div className="flex items-center gap-2 pl-1">
-                    <span className="text-[11px] text-muted-foreground">{t('chatV2:injectMode.label')}:</span>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 pl-1">
+                    <span className="text-2xs text-muted-foreground">{t('chatV2:injectMode.label')}:</span>
                     <AttachmentInjectModeSelector
+                      className="min-w-0"
                       attachment={attachment}
                       onInjectModesChange={onInjectModesChange}
                       disabled={attachment.status !== 'ready' && !isMediaProcessing}

@@ -58,6 +58,42 @@ function edit(note: VfsNote, content: string): VfsNote {
 }
 
 describe('note_history_integration_tests', () => {
+  it('does not spend a metadata retention slot on the transient properties of a restore', () => {
+    revisions.setRetention(db(), { edit_bucket_seconds: 0, max_edit_versions: 1 });
+    const note = create('before');
+    const source = head(note.id);
+    const renamed = noteRepository.updateNoteMetadata(note.id, {
+      title: 'Renamed', props: { subject: 'physics' },
+    }, db());
+    const metadata = head(note.id);
+    const current = edit(renamed, 'after');
+    revisions.restoreCurrent(db(), note.id, source.version_id, current.updatedAt, null);
+    expect(revisions.list(db(), note.id, null, 10).items.map(item => item.source))
+      .toEqual(['restore_current', 'edit', 'metadata', 'created']);
+    expect(revisions.get(db(), note.id, metadata.version_id).props).toEqual({ subject: 'physics' });
+  });
+
+  it('restores complete CRLF paragraphs without a dangling carriage return', () => {
+    const note = create('one\r\n\r\ntwo\r\nline 2\r\n\r\nthree');
+    const revision = head(note.id);
+    const copy = revisions.restoreSelectionCopy(db(), note.id, revision.version_id, { start_line: 3, end_line: 4 });
+    expect(revisions.current(db(), copy.id).content_md).toBe('two\r\nline 2');
+    expect(revisions.get(db(), note.id, revision.version_id).content_md).toBe(revision.content_md);
+  });
+
+  it('can restore a version made when a maximal title was disambiguated on trash restore', () => {
+    const title = '📚'.repeat(500);
+    const note = noteRepository.createNote({ title, content: 'mine' }, db());
+    noteRepository.deleteNote(note.id, db());
+    noteRepository.createNote({ title, content: 'another note' }, db());
+    noteRepository.restoreNote(note.id, db());
+    const restored = head(note.id);
+    expect(restored.title).toBe('📚'.repeat(496) + ' (1)');
+    const current = edit(noteRepository.getNote(note.id, db())!, 'later');
+    revisions.restoreCurrent(db(), note.id, restored.version_id, current.updatedAt, null);
+    expect(revisions.current(db(), note.id).content_md).toBe('mine');
+  });
+
   it('current_restore_cas_preserves_live_and_source_and_restores_full_envelope', () => {
     const original = create('# Before\n\nOriginal\n');
     const source = head(original.id);

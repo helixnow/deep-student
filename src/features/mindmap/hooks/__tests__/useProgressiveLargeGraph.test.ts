@@ -71,6 +71,100 @@ describe('useProgressiveLargeGraph', () => {
     expect(result.current.nodes).toBe(nodes);
   });
 
+  it('never hands the full Worker result to the canvas before the first batch', () => {
+    const graph = makeGraph(2995);
+    graph.nodes.forEach((node, i) => { node.data.level = i < 95 ? 1 : 5; });
+    const sizes: number[] = [];
+    const { rerender, result } = renderHook(({ nodes, edges }) => {
+      const visible = useProgressiveLargeGraph(nodes, edges, { resetKey: 'root' });
+      // Record every render, including the one before effects run.
+      if (sizes.at(-1) !== visible.nodes.length) sizes.push(visible.nodes.length);
+      return visible;
+    }, { initialProps: makeGraph(0) });
+
+    rerender(graph);
+    expect(sizes).toEqual([0, 95]);
+    for (let step = 0; step < LARGE_GRAPH_MAX_BATCHES; step += 1) {
+      act(() => { vi.advanceTimersByTime(LARGE_GRAPH_BATCH_DELAY_MS + 20); });
+    }
+    expect(sizes).toEqual([0, 95, 675, 1255, 1835, 2415, 2995]);
+    expect(result.current.edges).toBe(graph.edges);
+    expect(result.current.isComplete).toBe(true);
+  });
+
+  it('retains completion when shallow graphs change focus or gain deeper nodes', () => {
+    const graph = makeGraph(250);
+    for (const node of graph.nodes) node.data.level = 2;
+    const readLevel = vi.fn(() => 2);
+    Object.defineProperty(graph.nodes[0]!.data, 'level', { get: readLevel });
+    const { result, rerender } = renderHook(({ nodes, edges, focus }) =>
+      useProgressiveLargeGraph(nodes, edges, { resetKey: 'wide', pinnedNodeIds: [focus] }),
+    { initialProps: { ...graph, focus: 'n_1' } });
+
+    expect(result.current.isComplete).toBe(true);
+    expect(readLevel).toHaveBeenCalled();
+    readLevel.mockClear();
+    rerender({ ...graph, focus: 'n_2' });
+    expect(readLevel).not.toHaveBeenCalled();
+    const larger = makeGraph(500);
+    rerender({ ...larger, focus: 'n_3' });
+    expect(result.current.nodes).toBe(larger.nodes);
+  });
+
+  it('registers the offscreen remainder in one batch when the initial viewport is known', () => {
+    const graph = makeGraph(3000);
+    const { result } = renderHook(() => useProgressiveLargeGraph(graph.nodes, graph.edges, {
+      resetKey: 'root',
+      priorityBounds: { x: 16000, y: 0, width: 800, height: 600 },
+      pinnedNodeIds: ['n_0'],
+    }));
+    const ids = new Set(result.current.nodes.map(node => node.id));
+    expect(result.current.isComplete).toBe(false);
+    expect(ids.has('n_0')).toBe(true);
+    expect(ids.has('n_1620')).toBe(true);
+    expect(ids.has('n_2999')).toBe(false);
+    expect(result.current.edges.every(edge => ids.has(edge.source) && ids.has(edge.target))).toBe(true);
+    act(() => { vi.advanceTimersByTime(LARGE_GRAPH_BATCH_DELAY_MS + 20); });
+    expect(result.current.isComplete).toBe(true);
+    expect(result.current.nodes).toBe(graph.nodes);
+    expect(result.current.edges).toBe(graph.edges);
+  });
+
+  it('skips edge visibility scans when the entire tree is already in the first batch', () => {
+    const graph = makeGraph(1201);
+    graph.nodes[0]!.type = 'rootNode';
+    for (const node of graph.nodes.slice(1)) node.data.level = 1;
+    const readSource = vi.fn(() => 'n_0');
+    Object.defineProperty(graph.edges[0]!, 'source', { get: readSource });
+    const { result } = renderHook(() => useProgressiveLargeGraph(graph.nodes, graph.edges, {
+      resetKey: 'star', priorityBounds: { x: 0, y: 0, width: 800, height: 600 },
+    }));
+    expect(result.current.nodes).toBe(graph.nodes);
+    expect(result.current.edges).toBe(graph.edges);
+    expect(readSource).not.toHaveBeenCalled();
+  });
+
+  it('starts a fresh batch on root or size transitions, but keeps the full graph after export', () => {
+    const graph = makeGraph(250);
+    const props = { ...graph, resetKey: 'root', enabled: true };
+    const { rerender, result } = renderHook(({ nodes, edges, resetKey, enabled }) =>
+      useProgressiveLargeGraph(nodes, edges, { resetKey, enabled }),
+    { initialProps: { ...props, ...makeGraph(10) } });
+    rerender(props);
+    expect(result.current.nodes).toHaveLength(LARGE_GRAPH_INITIAL_BATCH);
+    rerender({ ...props, enabled: false });
+    expect(result.current.nodes).toBe(graph.nodes);
+    rerender(props);
+    expect(result.current.nodes).toBe(graph.nodes);
+    rerender({ ...props, resetKey: 'branch' });
+    expect(result.current.nodes).toHaveLength(LARGE_GRAPH_INITIAL_BATCH);
+    act(() => { vi.advanceTimersByTime(LARGE_GRAPH_BATCH_DELAY_MS + 20); });
+    expect(result.current.nodes.length).toBeGreaterThan(LARGE_GRAPH_INITIAL_BATCH);
+    rerender({ ...props, resetKey: 'branch', ...makeGraph(1) });
+    rerender({ ...props, resetKey: 'branch' });
+    expect(result.current.nodes).toHaveLength(LARGE_GRAPH_INITIAL_BATCH);
+  });
+
   it('computes full layout bounding box for immediate large-graph fitBounds', () => {
     const bounds = computeLayoutNodesBounds([
       { id: 'a', position: { x: -100, y: 20 }, width: 120, height: 40, data: {} },

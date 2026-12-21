@@ -73,6 +73,10 @@ function validationError(message: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_INVALID_ARGUMENT', `VALIDATION_ERROR: ${message}`);
 }
 
+function inactiveSpaceError(): VfsRepositoryError {
+  return validationError('学习空间已归档或删除，请刷新列表并恢复空间后再试');
+}
+
 function folderNotFound(folderId: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_NOT_FOUND', `FOLDER_NOT_FOUND: ${folderId}`, { id: folderId });
 }
@@ -479,6 +483,31 @@ function expandFolderTreeIds(conn: SqlExecutor, seedFolderIds: readonly string[]
   return [...expanded];
 }
 
+// A root reassignment moves all direct mounts at once. Check the same
+// canonical and overlay edges as an individual add before changing any ID.
+function validateFolderMounts(conn: SqlExecutor, targetFolderId: string, folderIds: string[]): void {
+  if (folderIds.length === 0) return;
+  if (folderIds.includes(targetFolderId)) throw validationError('不能将文件夹挂载到自身');
+  const canonical = new Set(expandFolderTreeIds(conn, [targetFolderId]));
+  if (folderIds.some(id => canonical.has(id))) {
+    throw validationError('文件夹与当前空间已有目录或挂载重叠');
+  }
+  const cycle = conn.get(
+    `WITH RECURSIVE links(parent_id, id) AS (
+       SELECT parent_id, id FROM folders WHERE deleted_at IS NULL
+       UNION
+       SELECT target_folder_id, item_id FROM vfs_space_mounts
+       WHERE item_type = 'folder' AND deleted_at IS NULL
+     ), descendants(id) AS (
+       SELECT value FROM json_each(?1)
+       UNION
+       SELECT l.id FROM links l JOIN descendants d ON l.parent_id = d.id
+     ) SELECT 1 FROM descendants WHERE id = ?2 LIMIT 1`,
+    [JSON.stringify(folderIds), targetFolderId],
+  );
+  if (cycle) throw validationError('不能将父文件夹挂载到其子文件夹中');
+}
+
 function resolveEntityResourceIds(conn: SqlExecutor, itemType: string, itemId: string): string[] {
   const out = new Set<string>();
   const table = ({ note: 'notes', file: 'files', image: 'files', exam: 'exam_sheets',
@@ -609,106 +638,160 @@ export class StudySpaceRepo implements StudySpaceRepository {
     );
   }
 
+  // A missing profile is valid for legacy spaces and standalone folder mounts.
+  // A tombstone is different: only the chat group lifecycle may reactivate it.
+  private profileForWrite(conn: SqlExecutor, spaceId: string, restore = false): StudySpaceProfile | null {
+    const row = conn.get<Row>(
+      `SELECT ${PROFILE_COLUMNS}, deleted_at FROM vfs_study_space_profiles WHERE space_id = ?1`,
+      [spaceId],
+    );
+    if (!row) return null;
+    if (!restore && row['deleted_at'] != null) throw inactiveSpaceError();
+    return rowToProfile(row);
+  }
+
   upsertProfile(conn: SqlExecutor, input: UpsertStudySpaceProfileInput): StudySpaceProfile {
-    const previous = this.getProfile(conn, input.spaceId, true);
-    input = { ...previous, ...input };
+    return databaseResult(() => withSavepoint(conn, 'vfs_study_space_upsert_tx', () =>
+      this.writeProfile(conn, input, this.profileForWrite(conn, input.spaceId.trim())),
+    ));
+  }
+
+  syncActiveGroup(conn: SqlExecutor, spaceId: string, rootFolderId: string): void {
+    if (this.getProfile(conn, spaceId)?.rootFolderId === rootFolderId) return;
+    databaseResult(() => withSavepoint(conn, 'vfs_study_space_sync_tx', () =>
+      this.writeProfile(conn, { spaceId, rootFolderId }, this.profileForWrite(conn, spaceId, true)),
+    ));
+  }
+
+  isFolderBoundElsewhere(conn: SqlExecutor, spaceId: string, folderId: string): boolean {
+    // Archived groups keep their roots and memory bindings for restoration.
+    return databaseResult(() => !!conn.get(
+      `SELECT 1 FROM vfs_study_space_profiles WHERE space_id <> ?1
+         AND (root_folder_id = ?2 OR memory_folder_id = ?2) LIMIT 1`,
+      [spaceId, folderId],
+    ));
+  }
+
+  private writeProfile(
+    conn: SqlExecutor, input: UpsertStudySpaceProfileInput, previous: StudySpaceProfile | null,
+  ): StudySpaceProfile {
+    // An omitted field (including undefined from a desktop caller) keeps its
+    // prior value. A deliberate null still clears the field or resets its default.
+    const {
+      dailyBudgetMinutes = previous?.dailyBudgetMinutes,
+      targetRetention = previous?.targetRetention,
+      workbenchLayoutPreset = previous?.workbenchLayoutPreset,
+      memoryScope: scope = previous?.memoryScope,
+      examDate: date = previous?.examDate,
+      defaultDeckId: deck = previous?.defaultDeckId,
+      memoryFolderId: memory = previous?.memoryFolderId,
+    } = input;
     const spaceId = input.spaceId.trim();
     const rootFolderId = input.rootFolderId.trim();
     if (spaceId === '' || rootFolderId === '') {
       throw validationError('spaceId 与 rootFolderId 不能为空');
     }
-    const budget = input.dailyBudgetMinutes ?? 45;
+    const budget = dailyBudgetMinutes ?? 45;
     if (!Number.isInteger(budget) || budget < 5 || budget > 480) {
       throw validationError('dailyBudgetMinutes 必须在 5..480 之间');
     }
-    const retention = input.targetRetention ?? 0.9;
+    const retention = targetRetention ?? 0.9;
     if (!Number.isFinite(retention) || retention < 0.7 || retention > 0.97) {
       throw validationError('targetRetention 必须在 0.70..0.97 之间');
     }
-    const preset = input.workbenchLayoutPreset ?? 'split_reader_chat';
+    const preset = workbenchLayoutPreset ?? 'split_reader_chat';
     if (!ALLOWED_LAYOUT_PRESETS.has(preset)) {
       throw validationError(`非法 workbenchLayoutPreset: ${preset}`);
     }
-    const memoryScope = input.memoryScope ?? 'space_and_global';
+    const memoryScope = scope ?? 'space_and_global';
     if (!ALLOWED_MEMORY_SCOPES.has(memoryScope)) {
       throw validationError(`非法 memoryScope: ${memoryScope}`);
     }
-    const examDate = input.examDate !== null && input.examDate !== undefined && input.examDate.trim() !== ''
-      ? input.examDate.trim()
-      : null;
-    const defaultDeckId = input.defaultDeckId !== null && input.defaultDeckId !== undefined && input.defaultDeckId.trim() !== ''
-      ? input.defaultDeckId.trim()
-      : null;
-    const memoryFolderId = input.memoryFolderId !== undefined
-      ? (input.memoryFolderId !== null && input.memoryFolderId.trim() !== '' ? input.memoryFolderId.trim() : null)
-      : (previous?.memoryFolderId ?? null);
+    const examDate = date?.trim() || null;
+    const defaultDeckId = deck?.trim() || null;
+    const memoryFolderId = memory?.trim() || null;
 
-    return databaseResult(() => withSavepoint(conn, 'vfs_study_space_upsert_tx', () => {
-      if (rootFolderId === 'fld_inbox') throw validationError('收件箱不能用作学习空间根目录');
-      if (!conn.get('SELECT id FROM folders WHERE id = ?1 AND deleted_at IS NULL', [rootFolderId])) {
-        throw folderNotFound(rootFolderId);
+    if (rootFolderId === 'fld_inbox') throw validationError('收件箱不能用作学习空间根目录');
+    if (!conn.get('SELECT id FROM folders WHERE id = ?1 AND deleted_at IS NULL', [rootFolderId])) {
+      throw folderNotFound(rootFolderId);
+    }
+    if (memoryFolderId !== null) {
+      if (memoryFolderId === 'fld_inbox' || memoryFolderId === rootFolderId) {
+        throw validationError('记忆目录必须独立于收件箱和学习空间资料根目录');
       }
-      if (memoryFolderId !== null) {
-        if (memoryFolderId === 'fld_inbox' || memoryFolderId === rootFolderId) {
-          throw validationError('记忆目录必须独立于收件箱和学习空间资料根目录');
-        }
-        if (!conn.get('SELECT id FROM folders WHERE id = ?1 AND deleted_at IS NULL', [memoryFolderId])) {
-          throw folderNotFound(memoryFolderId);
-        }
-        const conflicting = conn.get<Row>(
-          `SELECT space_id FROM vfs_study_space_profiles
-           WHERE memory_folder_id = ?1 AND space_id <> ?2 AND deleted_at IS NULL`,
-          [memoryFolderId, spaceId],
-        );
-        if (conflicting !== undefined) {
-          throw validationError(`memoryFolderId 已绑定到其他学习空间: ${asString(conflicting['space_id'])}`);
-        }
+      // A trashed binding can be repaired by bindMemoryFolder. Keep its ID
+      // across restores and unrelated edits without reviving the folder.
+      if (memoryFolderId !== previous?.memoryFolderId
+        && !conn.get('SELECT id FROM folders WHERE id = ?1 AND deleted_at IS NULL', [memoryFolderId])) {
+        throw folderNotFound(memoryFolderId);
       }
-      if (previous && previous.rootFolderId !== rootFolderId) {
-        conn.run(`UPDATE vfs_space_mounts SET target_folder_id = ?3,
-          updated_at = datetime('now'), local_version = local_version + 1
-          WHERE space_id = ?1 AND target_folder_id = ?2 AND deleted_at IS NULL`,
-        [spaceId, previous.rootFolderId, rootFolderId]);
-      }
-      conn.run(
-        `INSERT INTO vfs_study_space_profiles (
-           space_id, root_folder_id, memory_folder_id, exam_date, daily_budget_minutes, target_retention,
-           workbench_layout_preset, default_deck_id, memory_scope,
-           local_version, created_at, updated_at, deleted_at
-         ) VALUES (
-           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-           1, datetime('now'), datetime('now'), NULL
-         )
-         ON CONFLICT(space_id) DO UPDATE SET
-           root_folder_id = excluded.root_folder_id,
-           memory_folder_id = excluded.memory_folder_id,
-           exam_date = excluded.exam_date,
-           daily_budget_minutes = excluded.daily_budget_minutes,
-           target_retention = excluded.target_retention,
-           workbench_layout_preset = excluded.workbench_layout_preset,
-           default_deck_id = excluded.default_deck_id,
-           memory_scope = excluded.memory_scope,
-           local_version = vfs_study_space_profiles.local_version + 1,
-           updated_at = datetime('now'),
-           deleted_at = NULL`,
-        [
-          spaceId,
-          rootFolderId,
-          memoryFolderId,
-          examDate,
-          budget,
-          retention,
-          preset,
-          defaultDeckId,
-          memoryScope,
-        ],
+      const conflicting = conn.get<Row>(
+        `SELECT space_id FROM vfs_study_space_profiles
+         WHERE memory_folder_id = ?1 AND space_id <> ?2 AND deleted_at IS NULL`,
+        [memoryFolderId, spaceId],
       );
-      const profile = this.getProfile(conn, spaceId);
-      if (profile === null) {
-        throw new VfsRepositoryError('VFS_STORAGE', 'INTERNAL_ERROR: upserted profile not found');
+      if (conflicting !== undefined) {
+        throw validationError(`memoryFolderId 已绑定到其他学习空间: ${asString(conflicting['space_id'])}`);
       }
-      return profile;
-    }));
+    }
+    if (previous && previous.rootFolderId !== rootFolderId) {
+      const from = previous.rootFolderId;
+      const folders = this.listMounts(conn, { spaceId, targetFolderId: from, itemType: 'folder' });
+      validateFolderMounts(conn, rootFolderId, folders.map(m => m.itemId));
+      const duplicate = conn.get(
+        `SELECT 1 FROM vfs_space_mounts m
+         WHERE m.space_id = ?1 AND m.target_folder_id = ?2 AND m.deleted_at IS NULL AND (
+           EXISTS (SELECT 1 FROM folder_items f WHERE f.folder_id = ?3 AND f.item_type = m.item_type
+                   AND f.item_id = m.item_id AND f.deleted_at IS NULL)
+           OR EXISTS (SELECT 1 FROM vfs_space_mounts t WHERE t.target_folder_id = ?3 AND t.item_type = m.item_type
+                      AND t.item_id = m.item_id AND t.deleted_at IS NULL)
+         ) LIMIT 1`,
+        [spaceId, from, rootFolderId],
+      );
+      if (duplicate) throw validationError('新根目录已有相同资料，请先检查挂载或选择其他文件夹');
+      conn.run(`UPDATE vfs_space_mounts SET target_folder_id = ?3,
+        updated_at = datetime('now'), local_version = local_version + 1
+        WHERE space_id = ?1 AND target_folder_id = ?2 AND deleted_at IS NULL`,
+      [spaceId, from, rootFolderId]);
+    }
+    conn.run(
+      `INSERT INTO vfs_study_space_profiles (
+         space_id, root_folder_id, memory_folder_id, exam_date, daily_budget_minutes, target_retention,
+         workbench_layout_preset, default_deck_id, memory_scope,
+         local_version, created_at, updated_at, deleted_at
+       ) VALUES (
+         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+         1, datetime('now'), datetime('now'), NULL
+       )
+       ON CONFLICT(space_id) DO UPDATE SET
+         root_folder_id = excluded.root_folder_id,
+         memory_folder_id = excluded.memory_folder_id,
+         exam_date = excluded.exam_date,
+         daily_budget_minutes = excluded.daily_budget_minutes,
+         target_retention = excluded.target_retention,
+         workbench_layout_preset = excluded.workbench_layout_preset,
+         default_deck_id = excluded.default_deck_id,
+         memory_scope = excluded.memory_scope,
+         local_version = vfs_study_space_profiles.local_version + 1,
+         updated_at = datetime('now'),
+         deleted_at = NULL`,
+      [
+        spaceId,
+        rootFolderId,
+        memoryFolderId,
+        examDate,
+        budget,
+        retention,
+        preset,
+        defaultDeckId,
+        memoryScope,
+      ],
+    );
+    const profile = this.getProfile(conn, spaceId);
+    if (profile === null) {
+      throw new VfsRepositoryError('VFS_STORAGE', 'INTERNAL_ERROR: upserted profile not found');
+    }
+    return profile;
   }
 
   bindMemoryFolder(conn: SqlExecutor, input: BindStudySpaceMemoryFolderInput): StudySpaceProfile {
@@ -718,7 +801,7 @@ export class StudySpaceRepo implements StudySpaceRepository {
       throw validationError('spaceId 与 memoryFolderId 不能为空');
     }
     return databaseResult(() => withSavepoint(conn, 'vfs_study_space_bind_memory_tx', () => {
-      const existing = this.getProfile(conn, spaceId, false);
+      const existing = this.profileForWrite(conn, spaceId);
       if (existing?.memoryFolderId) {
         const liveBound = conn.get('SELECT id FROM folders WHERE id = ?1 AND deleted_at IS NULL', [existing.memoryFolderId]);
         if (liveBound !== undefined) {
@@ -729,16 +812,16 @@ export class StudySpaceRepo implements StudySpaceRepository {
       if (rootFolderId === '') {
         throw validationError(`学习空间 ${spaceId} 缺少有效 rootFolderId，无法绑定记忆目录`);
       }
-      return this.upsertProfile(conn, {
+      return this.writeProfile(conn, {
         spaceId,
         rootFolderId,
         memoryFolderId: candidateFolderId,
         memoryScope: existing?.memoryScope ?? input.memoryScope ?? 'space_and_global',
-      });
+      }, existing);
     }));
   }
 
-  deleteProfile(conn: SqlExecutor, spaceId: string): boolean {
+  deleteProfile(conn: SqlExecutor, spaceId: string, includeArchived = false): boolean {
     const trimmed = spaceId.trim();
     if (trimmed === '') return false;
     return databaseResult(() =>
@@ -751,6 +834,8 @@ export class StudySpaceRepo implements StudySpaceRepository {
            WHERE space_id = ?1 AND deleted_at IS NULL`,
           [trimmed],
         ).changes;
+        // A stale profile-delete IPC must not purge mounts retained on archive.
+        if (!profileChanges && !includeArchived) return false;
         conn.run(
           `UPDATE vfs_space_mounts
            SET deleted_at = datetime('now'),
@@ -764,10 +849,19 @@ export class StudySpaceRepo implements StudySpaceRepository {
     );
   }
 
-  archiveProfile(conn: SqlExecutor, spaceId: string): void {
-    databaseResult(() => conn.run(`UPDATE vfs_study_space_profiles
-      SET deleted_at = datetime('now'), updated_at = datetime('now'), local_version = local_version + 1
-      WHERE space_id = ?1 AND deleted_at IS NULL`, [spaceId]));
+  archiveProfile(conn: SqlExecutor, spaceId: string, rootFolderId?: string | null): void {
+    // A legacy group may be archived before its first profile read. Record
+    // its known root so stale clients cannot mistake it for a new space.
+    const root = rootFolderId?.trim() || this.getProfile(conn, spaceId)?.rootFolderId;
+    if (!root) return;
+    databaseResult(() => conn.run(
+      `INSERT INTO vfs_study_space_profiles (space_id, root_folder_id, deleted_at)
+         VALUES (?1, ?2, datetime('now'))
+       ON CONFLICT(space_id) DO UPDATE SET
+         deleted_at = datetime('now'), updated_at = datetime('now'), local_version = local_version + 1
+       WHERE vfs_study_space_profiles.deleted_at IS NULL`,
+      [spaceId.trim(), root],
+    ));
   }
 
   listMounts(conn: SqlExecutor, filter: ListSpaceMountsFilter = {}): StudySpaceMount[] {
@@ -813,6 +907,7 @@ export class StudySpaceRepo implements StudySpaceRepository {
     }
 
     return databaseResult(() => withSavepoint(conn, 'vfs_space_mount_add_tx', () => {
+      const profile = this.profileForWrite(conn, spaceId);
       const targetExists = (conn.pluck<number>(
         'SELECT COUNT(*) FROM folders WHERE id = ?1 AND deleted_at IS NULL',
         [targetFolderId],
@@ -823,9 +918,6 @@ export class StudySpaceRepo implements StudySpaceRepository {
 
       if (itemType === 'folder') {
         if (itemId === 'fld_inbox') throw validationError('收件箱不能跨空间挂载');
-        if (itemId === targetFolderId) {
-          throw validationError('不能将文件夹挂载到自身');
-        }
         const mountedFolder = conn.get<Row>(
           'SELECT id, parent_id FROM folders WHERE id = ?1 AND deleted_at IS NULL',
           [itemId],
@@ -836,22 +928,7 @@ export class StudySpaceRepo implements StudySpaceRepository {
         if (asNullableString(mountedFolder['parent_id']) === targetFolderId) {
           throw validationError('资源已位于目标文件夹中，无需重复挂载');
         }
-        const descendantRows = conn.all<Row>(
-          `WITH RECURSIVE links(parent_id, id) AS (
-             SELECT parent_id, id FROM folders WHERE deleted_at IS NULL
-             UNION
-             SELECT target_folder_id, item_id FROM vfs_space_mounts
-             WHERE item_type = 'folder' AND deleted_at IS NULL
-           ), descendants(id) AS (
-             SELECT ?1
-             UNION
-             SELECT l.id FROM links l JOIN descendants d ON l.parent_id = d.id
-           ) SELECT id FROM descendants`,
-          [itemId],
-        );
-        if (descendantRows.some((row) => asString(row['id']) === targetFolderId)) {
-          throw validationError('不能将父文件夹挂载到其子文件夹中');
-        }
+        validateFolderMounts(conn, targetFolderId, [itemId]);
       } else {
         const canonicalRow = conn.get<Row>(
           `SELECT folder_id FROM folder_items
@@ -875,14 +952,12 @@ export class StudySpaceRepo implements StudySpaceRepository {
         return rowToMount(existing);
       }
 
-      const profile = this.getProfile(conn, spaceId);
       if (profile && !expandFolderTreeIds(conn, [profile.rootFolderId]).includes(targetFolderId)) {
         throw validationError('挂载目标必须位于学习空间根目录中');
       }
       if (itemType === 'folder') {
-        const canonical = expandFolderTreeIds(conn, [targetFolderId]);
         const mountedFolders = this.listMounts(conn, { spaceId, itemType: 'folder' });
-        if (canonical.includes(itemId) || mountedFolders.some(mount =>
+        if (mountedFolders.some(mount =>
           expandFolderTreeIds(conn, [mount.itemId]).includes(itemId)
           || expandFolderTreeIds(conn, [itemId]).includes(mount.itemId))) {
           throw validationError('文件夹与当前空间已有目录或挂载重叠');
@@ -891,21 +966,20 @@ export class StudySpaceRepo implements StudySpaceRepository {
 
       const softRow = conn.get<Row>(
         `SELECT id FROM vfs_space_mounts
-         WHERE target_folder_id = ?1 AND item_type = ?2 AND item_id = ?3 AND deleted_at IS NOT NULL
+         WHERE target_folder_id = ?1 AND item_type = ?2 AND item_id = ?3 AND space_id = ?4 AND deleted_at IS NOT NULL
          ORDER BY updated_at DESC
          LIMIT 1`,
-        [targetFolderId, itemType, itemId],
+        [targetFolderId, itemType, itemId, spaceId],
       );
       if (softRow !== undefined) {
         const softId = asString(softRow['id']);
         conn.run(
           `UPDATE vfs_space_mounts
-           SET space_id = ?2,
-               deleted_at = NULL,
+           SET deleted_at = NULL,
                updated_at = datetime('now'),
                local_version = local_version + 1
            WHERE id = ?1`,
-          [softId, spaceId],
+          [softId],
         );
         const revived = conn.get<Row>(
           `SELECT ${MOUNT_COLUMNS} FROM vfs_space_mounts WHERE id = ?1`,
@@ -945,33 +1019,24 @@ export class StudySpaceRepo implements StudySpaceRepository {
     const itemType = (input.itemType ?? '').trim();
     const itemId = (input.itemId ?? '').trim();
 
-    if (mountId !== '') {
-      return databaseResult(() =>
-        conn.run(
-          `UPDATE vfs_space_mounts
-           SET deleted_at = datetime('now'),
-               updated_at = datetime('now'),
-               local_version = local_version + 1
-           WHERE id = ?1 AND deleted_at IS NULL`,
-          [mountId],
-        ).changes > 0,
-      );
+    if (!mountId && (!targetFolderId || !itemType || !itemId)) {
+      throw validationError('必须提供 mountId 或 (targetFolderId, itemType, itemId)');
     }
 
-    if (targetFolderId !== '' && itemType !== '' && itemId !== '') {
-      return databaseResult(() =>
-        conn.run(
-          `UPDATE vfs_space_mounts
-           SET deleted_at = datetime('now'),
-               updated_at = datetime('now'),
-               local_version = local_version + 1
-           WHERE target_folder_id = ?1 AND item_type = ?2 AND item_id = ?3 AND deleted_at IS NULL`,
-          [targetFolderId, itemType, itemId],
-        ).changes > 0,
+    return databaseResult(() => withSavepoint(conn, 'vfs_space_mount_remove_tx', () => {
+      const mount = conn.get<{ id: string; space_id: string }>(
+        `SELECT id, space_id FROM vfs_space_mounts WHERE deleted_at IS NULL AND ${mountId
+          ? 'id = ?1' : 'target_folder_id = ?1 AND item_type = ?2 AND item_id = ?3'}`,
+        mountId ? [mountId] : [targetFolderId, itemType, itemId],
       );
-    }
-
-    throw validationError('必须提供 mountId 或 (targetFolderId, itemType, itemId)');
+      if (!mount) return false;
+      this.profileForWrite(conn, mount.space_id);
+      return conn.run(
+        `UPDATE vfs_space_mounts SET deleted_at = datetime('now'), updated_at = datetime('now'),
+           local_version = local_version + 1 WHERE id = ?1 AND deleted_at IS NULL`,
+        [mount.id],
+      ).changes > 0;
+    }));
   }
 
   resolveMountScopeForFolders(conn: SqlExecutor, folderIds: readonly string[]): ResolvedMountScope {

@@ -296,6 +296,26 @@ describe('loadSnapshot — 坏数据恢复', () => {
 });
 
 describe('saveSnapshot — 防抖与采集', () => {
+  it('退场动画中退出时按已确认的动作恢复，重新激活过的窗口保留', async () => {
+    const closed = store().openWindow({ typeId: 'snap-app' });
+    const minimized = store().openWindow({ typeId: 'snap-app' });
+    const reopened = store().openWindow({ typeId: 'snap-app' });
+    store().setWindowTransient!(closed, 'closing');
+    store().setWindowTransient!(minimized, 'minimizing');
+    store().setWindowTransient!(reopened, 'closing');
+    store().focusWindow(reopened);
+    await flushSnapshot();
+    expect(store().windows[closed]).toBeDefined();
+    expect(store().windows[minimized].minimized).toBe(false);
+
+    resetWindowStoreForTests();
+    const snapshot = await loadSnapshot();
+    store().hydrate(snapshot!.windows, snapshot!.tilingRatios);
+    expect(store().windows[closed]).toBeUndefined();
+    expect(store().windows[minimized].minimized).toBe(true);
+    expect(store().focusStack).toEqual([reopened]);
+  });
+
   it('2s 防抖合并：多次调用只落盘一次', async () => {
     vi.useFakeTimers();
     const setItem = vi.spyOn(localStorage, 'setItem');

@@ -73,6 +73,8 @@ export interface PomodoroState {
   currentTaskId: string | null;
   currentTaskTitle: string | null;
   sessionStartTime: string | null;
+  /** 同一阶段暂停、重开和重放共用。旧版运行状态可能缺省。 */
+  phaseId?: string | null;
   /**
    * 当前工作会话锁定的计时模式（会话开始时的 settings.countUp 快照，持久化）。
    * 会话进行中切换 countUp 设置只影响下一个会话；UI 派生「正计时/倒计时」

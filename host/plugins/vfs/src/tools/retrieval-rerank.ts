@@ -19,12 +19,14 @@ export interface RetrievalRerankerPort {
   callRerankerApi(query: string, chunks: RerankChunk[], configId: string): Promise<RerankChunk[]>;
   callMultimodalRerankerApi(query: RerankMultimodalInput, docs: RerankMultimodalInput[]): Promise<Array<{ index: number; relevance_score: number }>>;
 }
+type ValidateCandidates = (rows: SourceInfo[]) => SourceInfo[];
 export interface RerankOutcome { sources: SourceInfo[]; applied: boolean; failure: string | null }
 export const skippedRerank = (sources: SourceInfo[], topK: number): RerankOutcome => ({ sources: sources.slice(0, topK), applied: false, failure: null });
 const fallback = (sources: SourceInfo[], topK: number, failure: string): RerankOutcome => ({ ...skippedRerank(sources, topK), failure });
 const detail = (e: unknown) => e instanceof Error ? e.message : String(e);
 
-export async function textRerankSources(query: string, candidates: SourceInfo[], topK: number, llm: RetrievalRerankerPort, log: Context['logger']): Promise<RerankOutcome> {
+export async function textRerankSources(query: string, candidates: SourceInfo[], topK: number, llm: RetrievalRerankerPort, log: Context['logger'],
+  validate?: ValidateCandidates): Promise<RerankOutcome> {
   if (candidates.length === 0) return skippedRerank(candidates, topK);
   let config;
   try { config = await llm.getRerankerModelConfig(); }
@@ -33,6 +35,9 @@ export async function textRerankSources(query: string, candidates: SourceInfo[],
     log.warn('[hybrid-rag] Text reranker assignment has incompatible capabilities');
     return fallback(candidates, topK, 'text reranker assignment has incompatible capabilities');
   }
+  // The model configuration lookup may yield while a note is edited or revoked.
+  if (validate) candidates = validate(candidates);
+  if (!candidates.length) return skippedRerank([], topK);
   const chunks: RerankChunk[] = candidates.map((source, index) => {
     const meta = objectOf(source.metadata), chunkIndex = meta.chunkIndex;
     return { chunk: { id: `rerank-source-${index}`, document_id: stringOf(meta.resourceId) ?? '',
@@ -97,7 +102,7 @@ async function runBounded<T>(items: readonly T[], limit: number, signal: AbortSi
 
 export async function vlRerankSources(queryText: string | null, queryImage: string | null, queryMime: string | null,
   candidates: SourceInfo[], topK: number, llm: RetrievalRerankerPort, ctx: Context,
-  signal?: AbortSignal | null): Promise<RerankOutcome> {
+  signal?: AbortSignal | null, validate?: ValidateCandidates): Promise<RerankOutcome> {
   if (signal?.aborted) throw new Error('VL rerank cancelled');
   if (candidates.length === 0) return skippedRerank(candidates, topK);
   let config;
@@ -111,6 +116,8 @@ export async function vlRerankSources(queryText: string | null, queryImage: stri
   const image = queryImage !== null && rustTrim(queryImage) !== '' ? queryImage : null;
   if (text === null && image === null) return skippedRerank(candidates, topK);
   const query: RerankMultimodalInput = { ...(text === null ? {} : { text }), ...(image === null ? {} : { image: { data: image, media_type: queryMime ?? 'image/png' } }) };
+  if (validate) candidates = validate(candidates);
+  if (!candidates.length) return skippedRerank([], topK);
   const docs: RerankMultimodalInput[] = new Array(candidates.length);
   await runBounded(candidates, VL_BLOB_READ_CONCURRENCY, signal, async (source, index) => {
     const hash = stringOf(objectOf(source.metadata).blobHash), snippet = source.snippet ?? '';
@@ -139,6 +146,14 @@ export async function vlRerankSources(queryText: string | null, queryImage: stri
     docs[index] = { ...(snippet === '' ? {} : { text: snippet }), image: loaded };
   });
   if (signal?.aborted) throw new Error('VL rerank cancelled');
+  if (validate) {
+    // Blob loading is asynchronous. Never associate the already prepared
+    // request with a modified or filtered list of source indices.
+    const live = validate(candidates);
+    if (live.length !== candidates.length || live.some((row, i) => row !== candidates[i])) {
+      return skippedRerank(live, topK);
+    }
+  }
   let results;
   try { results = await llm.callMultimodalRerankerApi(query, docs); }
   catch (error) {

@@ -16,6 +16,23 @@ export const VISIBLE_SESSION_FILTER = ` AND (metadata_json IS NULL OR NOT json_v
   AND COALESCE(json_extract(metadata_json, '$.super_agent.hidden'), 0) != 1
 ))`;
 
+const historyTables = { s: 'chat_v2_sessions', m: 'chat_v2_messages', b: 'chat_v2_blocks' } as const;
+
+// Pre-sync databases can lack deleted_at on any one of these tables. Probe the
+// current connection so a restore or migration cannot leave a stale schema cache.
+function hasDeletedAt(db: SqlExecutor, alias: keyof typeof historyTables): boolean {
+  return Boolean(db.pluck("SELECT 1 FROM pragma_table_info(?1) WHERE name = 'deleted_at'", [historyTables[alias]]));
+}
+
+export function liveRowSql(db: SqlExecutor, alias: keyof typeof historyTables): string {
+  return hasDeletedAt(db, alias) ? `${alias}.deleted_at IS NULL` : '1';
+}
+
+/** By-id history may include archived sessions, drafts and workspace agents. */
+export function readableSessionSql(db: SqlExecutor): string {
+  return `${liveRowSql(db, 's')} AND COALESCE(s.persist_status, 'active') != 'deleted'`;
+}
+
 export interface SessionRow {
   id: string;
   mode: string | null;
@@ -155,9 +172,14 @@ export function createSession(db: SqlExecutor, s: ChatSession): void {
   });
 }
 
-export function getSession(db: SqlExecutor, id: string): ChatSession | null {
+/** Maintenance callers need the stored status. Only an explicit restore may revive a sync tombstone. */
+export function getSession(db: SqlExecutor, id: string, scope: 'stored' | 'history' | 'restore' = 'stored'): ChatSession | null {
   return databaseOperation(() => {
-    const row = db.get<SessionRow>(`SELECT ${SESSION_COLUMNS} FROM chat_v2_sessions WHERE id = ?1`, [id]);
+    const filter = scope === 'history' ? ` AND ${readableSessionSql(db)}` : '';
+    const marker = scope === 'restore' && hasDeletedAt(db, 's') ? ', deleted_at' : '';
+    const row = db.get<SessionRow & { deleted_at?: string | null }>(
+      `SELECT ${SESSION_COLUMNS}${marker} FROM chat_v2_sessions s WHERE id = ?1${filter}`, [id]);
+    if (row?.deleted_at != null) row.persist_status = 'deleted';
     return row ? rowToSession(row) : null;
   });
 }
@@ -167,12 +189,14 @@ export function updateSession(db: SqlExecutor, s: ChatSession, log?: ChatLogger,
   databaseOperation(() => {
     // Keep the exact user action on this UPDATE, even across a restart or
     // another title edit. Legacy databases may not have a field journal.
-    const before = restoredFromTrash && s.persistStatus === 'active' && hasChangeLogTable(db)
+    const restoring = restoredFromTrash && s.persistStatus === 'active';
+    const before = restoring && hasChangeLogTable(db)
       && db.all<{ name: string }>('PRAGMA table_info(__change_log)').some(row => row.name === 'field_deltas_json')
       ? db.pluck<string>('SELECT CAST(COALESCE(MAX(id),0) AS TEXT) FROM __change_log') : undefined;
+    const revive = restoring && hasDeletedAt(db, 's') ? ', deleted_at = NULL' : '';
     const result = db.run(`UPDATE chat_v2_sessions SET mode = ?2, title = ?3, description = ?4,
       summary_hash = ?5, persist_status = ?6, updated_at = ?7, metadata_json = ?8,
-      group_id = ?9, tags_hash = ?10, title_locked = ?11 WHERE id = ?1`,
+      group_id = ?9, tags_hash = ?10, title_locked = ?11${revive} WHERE id = ?1`,
     [s.id, s.mode, s.title ?? null, s.description ?? null, s.summaryHash ?? null, s.persistStatus,
       databaseTimestamp(s.updatedAt), s.metadata === undefined ? null : JSON.stringify(s.metadata), s.groupId ?? null, s.tagsHash ?? null, s.titleLocked]);
     if (!result.changes) throw new ChatV2Error('SessionNotFound', s.id);
@@ -192,12 +216,16 @@ export function deleteSession(db: SqlExecutor, id: string): void {
   });
 }
 
-function filters(status: string | null, groupId: string | null): { sql: string; params: SqlParam[] } {
+function filters(db: SqlExecutor, status: string | null, groupId: string | null): { sql: string; params: SqlParam[] } {
   let sql = VISIBLE_SESSION_FILTER;
   const params: SqlParam[] = [];
+  // Keep the explicit local Trash query aligned with listDeletedSessionIds.
+  if (status !== 'deleted') sql += ` AND ${liveRowSql(db, 's')}`;
   if (status === 'active') {
     sql += ` AND ${ACTIVE_PERSIST_STATUS_SQL}`;
-  } else if (status !== null) {
+  } else if (status === null) {
+    sql += " AND COALESCE(persist_status, 'active') != 'deleted'";
+  } else {
     sql += ' AND persist_status = ?';
     params.push(status);
   }
@@ -210,14 +238,19 @@ function filters(status: string | null, groupId: string | null): { sql: string; 
 }
 
 export function listSessions(db: SqlExecutor, status: string | null, groupId: string | null, limit: number, offset: number, log?: ChatLogger): ChatSession[] {
-  const { sql, params } = filters(status, groupId);
-  return databaseOperation(() => sessionRows(db.all<SessionRow>(`SELECT ${SESSION_COLUMNS}
-    FROM chat_v2_sessions WHERE COALESCE(mode, 'chat') != 'agent' ${sql} ORDER BY updated_at DESC LIMIT ? OFFSET ?`, [...params, limit, offset]), log));
+  return databaseOperation(() => {
+    const { sql, params } = filters(db, status, groupId);
+    return sessionRows(db.all<SessionRow>(`SELECT ${SESSION_COLUMNS}
+      FROM chat_v2_sessions s WHERE COALESCE(mode, 'chat') != 'agent' ${sql}
+      ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`, [...params, limit, offset]), log);
+  });
 }
 
 export function countSessions(db: SqlExecutor, status: string | null, groupId: string | null): number {
-  const { sql, params } = filters(status, groupId);
-  return databaseOperation(() => db.pluck<number>(`SELECT COUNT(*) FROM chat_v2_sessions WHERE COALESCE(mode, 'chat') != 'agent' ${sql}`, params)!);
+  return databaseOperation(() => {
+    const { sql, params } = filters(db, status, groupId);
+    return db.pluck<number>(`SELECT COUNT(*) FROM chat_v2_sessions s WHERE COALESCE(mode, 'chat') != 'agent' ${sql}`, params)!;
+  });
 }
 
 export function setTitleLocked(db: SqlExecutor, id: string, locked: boolean): void {
@@ -227,15 +260,14 @@ export function setTitleLocked(db: SqlExecutor, id: string, locked: boolean): vo
 /** `list_agent_sessions_with_conn` (repo.rs:1206-1252): active agent sessions only. */
 export function listAgentSessions(db: SqlExecutor, workspaceId: string | null, limit: number, log?: ChatLogger): ChatSession[] {
   return databaseOperation(() => {
+    const query = `SELECT ${SESSION_COLUMNS} FROM chat_v2_sessions s
+      WHERE mode = 'agent' AND ${ACTIVE_PERSIST_STATUS_SQL} AND ${liveRowSql(db, 's')}`;
     const rows = workspaceId === null
-      ? db.all<SessionRow>(`SELECT ${SESSION_COLUMNS} FROM chat_v2_sessions
-          WHERE mode = 'agent' AND ${ACTIVE_PERSIST_STATUS_SQL}
-          ORDER BY updated_at DESC LIMIT ?1`, [limit])
-      : db.all<SessionRow>(`SELECT ${SESSION_COLUMNS} FROM chat_v2_sessions
-          WHERE mode = 'agent' AND ${ACTIVE_PERSIST_STATUS_SQL}
+      ? db.all<SessionRow>(`${query} ORDER BY updated_at DESC, rowid DESC LIMIT ?1`, [limit])
+      : db.all<SessionRow>(`${query}
             AND metadata_json IS NOT NULL AND json_valid(metadata_json)
             AND json_extract(metadata_json, '$.workspace_id') = ?1
-          ORDER BY updated_at DESC LIMIT ?2`, [workspaceId, limit]);
+          ORDER BY updated_at DESC, rowid DESC LIMIT ?2`, [workspaceId, limit]);
     return sessionRows(rows, log);
   });
 }
@@ -243,8 +275,8 @@ export function listAgentSessions(db: SqlExecutor, workspaceId: string | null, l
 /** Active Super-agent sessions excluding one id (`other_active_super_session_exists`). */
 export function otherActiveSuperSessionExists(db: SqlExecutor, sessionId: string): boolean {
   return databaseOperation(() => Number(db.pluck<number>(`SELECT EXISTS(
-    SELECT 1 FROM chat_v2_sessions
-    WHERE id != ?1 AND ${ACTIVE_PERSIST_STATUS_SQL}
+    SELECT 1 FROM chat_v2_sessions s
+    WHERE id != ?1 AND ${ACTIVE_PERSIST_STATUS_SQL} AND ${liveRowSql(db, 's')}
       AND metadata_json IS NOT NULL AND json_valid(metadata_json)
       AND COALESCE(json_extract(metadata_json, '$.super_agent.active'), 0) = 1
   )`, [sessionId])) === 1);
@@ -290,6 +322,9 @@ export function listSessionsReferencing(
 ): SessionReferencingResource[] {
   return databaseOperation(() => {
     const bySession = new Map<string, SessionReferencingResource>();
+    const session = liveRowSql(db, 's');
+    const message = liveRowSql(db, 'm');
+    const block = liveRowSql(db, 'b');
     for (const rawId of sourceIds.map(rustTrim).filter(id => id !== '')) {
       const quoted = likeContains(`"${rawId}"`);
       const pdfMarker = likeContains(`[PDF@${rawId}:`);
@@ -297,14 +332,15 @@ export function listSessionsReferencing(
         SELECT h.sid, s.title, h.mid, h.ts FROM (
           SELECT m.session_id AS sid, m.id AS mid, m.timestamp AS ts
             FROM chat_v2_messages m
-           WHERE m.meta_json LIKE ?1 ESCAPE '\\' OR m.attachments_json LIKE ?1 ESCAPE '\\'
+           WHERE ${message} AND (m.meta_json LIKE ?1 ESCAPE '\\' OR m.attachments_json LIKE ?1 ESCAPE '\\')
           UNION ALL
           SELECT m.session_id, m.id, m.timestamp
             FROM chat_v2_blocks b JOIN chat_v2_messages m ON m.id = b.message_id
-           WHERE b.citations_json LIKE ?1 ESCAPE '\\' OR b.content LIKE ?2 ESCAPE '\\'
+           WHERE ${message} AND ${block} AND (b.citations_json LIKE ?1 ESCAPE '\\' OR b.content LIKE ?2 ESCAPE '\\')
         ) h
         JOIN chat_v2_sessions s ON s.id = h.sid
-        WHERE COALESCE(s.persist_status, 'active') NOT IN ('archived', 'deleted')`, [quoted, pdfMarker]);
+        WHERE ${session} AND ${ACTIVE_PERSIST_STATUS_SQL}
+          AND COALESCE(s.mode, 'chat') != 'agent' ${VISIBLE_SESSION_FILTER}`, [quoted, pdfMarker]);
       for (const hit of hits) {
         const existing = bySession.get(hit.sid);
         if (existing && existing.lastReferencedAt >= hit.ts) continue;

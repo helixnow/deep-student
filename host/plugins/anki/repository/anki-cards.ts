@@ -3,7 +3,7 @@
  * （`dstu-storage/src/database/mod.rs:4547-4558,4754-4788,4874-4993,5196-5235,
  * 6053-6129,7389-7543,7546-7598`）。SQL 只出现在本目录。
  */
-import { defineQuery, type DatabaseHandle, type SqlExecutor } from '../../../platform/storage/api.ts';
+import { defineQuery, type DatabaseHandle, type SqlExecutor, type SyncTransaction } from '../../../platform/storage/api.ts';
 import type { AnkiCard, DocumentTask } from '../../../../contracts/ipc/generated/_shared.ts';
 import { decodeTaskStatus, type AnkiCardRow, type DocumentTaskRow } from '../src/anki-cards.ts';
 import type { FsrsTransactionOwner } from '../src/fsrs-owner.ts';
@@ -116,19 +116,34 @@ export function pageCardsForDocumentForSession(
   });
 }
 
+/** A retry must reuse the complete note key even for cards saved before
+ * stable keys were introduced. Do not borrow an id from another document. */
+export function storedClozeNoteKeys(db: SqlExecutor, documentId: string, ids: readonly string[]) {
+  if (ids.length === 0) return [];
+  return db.all<{ id: string; noteKey: string | null }>(
+    `SELECT ac.id, CASE WHEN json_valid(ac.extra_fields_json)
+      THEN json_extract(ac.extra_fields_json, '$._note_key') END AS noteKey
+     FROM anki_cards ac JOIN document_tasks dt ON dt.id = ac.task_id
+     WHERE ac.id IN (SELECT value FROM json_each(?1))
+       AND ac.source_type = 'document' AND ac.source_id = ?2 AND dt.document_id = ?2
+       AND ac.deleted_at IS NULL AND dt.deleted_at IS NULL AND ac.is_error_card = 0`,
+    [JSON.stringify(ids), documentId],
+  );
+}
+
 /** `get_cards_by_ids`（`database/mod.rs:5045-5110`）：按 ID 取活卡，按 `created_at` 排序。 */
 export function getCardsByIds(db: SqlExecutor, cardIds: readonly string[]): AnkiCardRow[] {
   if (cardIds.length === 0) return [];
-  const placeholders = cardIds.map(() => '?').join(',');
+  // One bound list also supports a selection larger than SQLite’s variable limit.
   return db.all<AnkiCardRow>(
     `SELECT ${CARD_COLUMNS}
      FROM anki_cards ac
      INNER JOIN document_tasks dt ON dt.id = ac.task_id
-     WHERE ac.id IN (${placeholders})
+     WHERE ac.id IN (SELECT value FROM json_each(?1))
        AND ac.deleted_at IS NULL
        AND dt.deleted_at IS NULL
      ORDER BY ac.created_at`,
-    [...cardIds],
+    [JSON.stringify(cardIds)],
   );
 }
 
@@ -355,11 +370,11 @@ export function recoverStuckDocumentTasks(db: SqlExecutor, minutes: number): num
  * 任务与卡片同一事务；`INSERT OR IGNORE` 命中的卡片不进 `saved_ids`。
  */
 export function saveDocumentTaskWithCardsAtomic(
-  db: DatabaseHandle,
+  db: DatabaseHandle | SyncTransaction,
   task: DocumentTask,
   cards: readonly AnkiCard[],
 ): string[] {
-  return db.transaction((tx) => {
+  const insert = (tx: SqlExecutor): string[] => {
     const hasSubjectName =
       (tx.pluck<number>("SELECT COUNT(*) FROM pragma_table_info('document_tasks') WHERE name='subject_name'", []) ?? 0) > 0;
     if (hasSubjectName) {
@@ -437,7 +452,9 @@ export function saveDocumentTaskWithCardsAtomic(
       throw new Error('no_cards_saved_in_atomic_insert: all cards were ignored');
     }
     return savedIds;
-  });
+  };
+  // Roll back the provisional task alone when all inserts were ignored.
+  return 'savepoint' in db ? db.savepoint(insert) : db.transaction(insert);
 }
 
 /**

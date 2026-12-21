@@ -93,7 +93,7 @@ export interface GradingStreamState {
  * SSE 事件负载类型
  */
 interface GradingStreamEvent {
-  type: 'data' | 'complete' | 'error' | 'cancelled';
+  type: 'data' | 'progress' | 'complete' | 'error' | 'cancelled';
   chunk?: string;
   char_count?: number;
   round_id?: string;
@@ -126,25 +126,27 @@ interface ActiveRun {
   fail: (error: unknown) => void;
 }
 
+const EMPTY_STATE: GradingStreamState = {
+  isGrading: false,
+  gradingResult: '',
+  error: null,
+  streamSessionId: null,
+  charCount: 0,
+  currentRoundId: null,
+  canRetry: false,
+  isPartialResult: false,
+  finalScore: null,
+  finalParsedScore: null,
+  errorKind: null,
+  errorRetryable: null,
+};
+
 /**
  * 作文批改流式管理 Hook
  */
 export function useEssayGradingStream() {
   const { t } = useTranslation(['essay_grading']);
-  const [state, setState] = useState<GradingStreamState>({
-    isGrading: false,
-    gradingResult: '',
-    error: null,
-    streamSessionId: null,
-    charCount: 0,
-    currentRoundId: null,
-    canRetry: false,
-    isPartialResult: false,
-    finalScore: null,
-    finalParsedScore: null,
-    errorKind: null,
-    errorRetryable: null,
-  });
+  const [state, setState] = useState<GradingStreamState>(EMPTY_STATE);
 
   // 卸载后 setState 防护：所有异步路径统一走 safeSetState
   const isMountedRef = useRef<boolean>(true);
@@ -216,18 +218,9 @@ export function useEssayGradingStream() {
 
       // 重置状态
       safeSetState({
+        ...EMPTY_STATE,
         isGrading: true,
-        gradingResult: '',
-        error: null,
         streamSessionId: request.stream_session_id,
-        charCount: 0,
-        currentRoundId: null,
-        canRetry: false,
-        isPartialResult: false,
-        finalScore: null,
-        finalParsedScore: null,
-        errorKind: null,
-        errorRetryable: null,
       });
 
       // ── 结算原语：settle/fail 共享同一道"恰好一次"屏障 ──
@@ -300,6 +293,10 @@ export function useEssayGradingStream() {
             // 否则迟到的 complete/error 还会卸掉新一轮的监听器与超时计时器。
             if (settled || settledRef.current || !isActiveRef.current) return;
             const payload = event.payload;
+            if (payload.type === 'progress') {
+              resetTimeout();
+              return;
+            }
 
             if (payload.type === 'data') {
               // 收到数据重置滑动超时
@@ -498,19 +495,7 @@ export function useEssayGradingStream() {
   const setGradingResult = useCallback((text: string) => {
     if (isActiveRef.current) return;
     lastRequestRef.current = null;
-    safeSetState((prev) => ({
-      ...prev,
-      gradingResult: text,
-      error: null,
-      errorKind: null,
-      errorRetryable: null,
-      canRetry: false,
-      isPartialResult: false,
-      currentRoundId: null,
-      finalScore: null,
-      finalParsedScore: null,
-      charCount: Array.from(text).length,
-    }));
+    safeSetState({ ...EMPTY_STATE, gradingResult: text, charCount: Array.from(text).length });
   }, [safeSetState]);
 
   /**
@@ -548,20 +533,7 @@ export function useEssayGradingStream() {
     currentStreamSessionIdRef.current = null;
     cleanup();
     lastRequestRef.current = null;
-    safeSetState({
-      isGrading: false,
-      gradingResult: '',
-      error: null,
-      streamSessionId: null,
-      charCount: 0,
-      currentRoundId: null,
-      canRetry: false,
-      isPartialResult: false,
-      finalScore: null,
-      finalParsedScore: null,
-      errorKind: null,
-      errorRetryable: null,
-    });
+    safeSetState(EMPTY_STATE);
   }, [cleanup, safeSetState]);
 
   // 组件卸载时清理

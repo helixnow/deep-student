@@ -13,6 +13,7 @@ interface SetupOptions {
   secrets?: Record<string, string>;
   debug?: boolean;
   acl?: CapabilityAcl;
+  http?: { fetch: typeof fetch };
   networkProbeLookup?: (hostname: string) => Promise<ReadonlyArray<{ readonly address: string } | string>>;
 }
 async function setup(options: SetupOptions = {}) {
@@ -48,6 +49,7 @@ async function setup(options: SetupOptions = {}) {
         load: () => { throw new Error('feature flags are not read by search commands'); },
         save: () => undefined,
       },
+      ...(options.http ? { http: options.http } : {}),
       networkProbeLookup: options.networkProbeLookup ?? (async () => [{ address: '93.184.216.34' }]),
     },
     app: { ...APP, debug: options.debug ?? true },
@@ -258,6 +260,15 @@ describe('src/cmd/web_search.rs connectivity commands', () => {
     expect(result.summary).toEqual({ total: 9, configured: 1, success: 1, failed: 0 });
     expect(result.timestamp).toMatch(/\+00:00$/);
   });
+});
+
+it('uses the search HTTP service for a network probe and still checks each redirect', async () => {
+  const send = vi.fn(async () => new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/' } }));
+  const { host } = await setup({ http: { fetch: send } });
+  const result = await host.invoke('network_probe', { url: 'https://probe.invalid/health' });
+  expect(send).toHaveBeenCalledWith('https://probe.invalid/health', expect.objectContaining({ redirect: 'manual' }));
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(result).toMatchObject({ ok: false });
 });
 
 describe('src/cmd/network.rs network_probe', () => {

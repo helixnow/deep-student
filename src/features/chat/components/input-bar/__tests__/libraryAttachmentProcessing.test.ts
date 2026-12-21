@@ -27,6 +27,19 @@ describe('resolveLibraryAttachmentProcessing (#449)', () => {
     }).status).toBe('ready');
   });
 
+  it('retains available pages after cancellation, but never fabricates a usable mode', () => {
+    const stopped = { stage: 'cancelled' as const, percent: 40, currentPage: 1, totalPages: 3, readyModes: [] };
+    expect(resolveLibraryAttachmentProcessing('pdf', stopped)).toMatchObject({
+      status: 'error', processingStatus: stopped,
+    });
+    expect(resolveLibraryAttachmentProcessing('pdf', { ...stopped, readyModes: ['image'] })).toMatchObject({
+      status: 'ready', processingStatus: { ...stopped, readyModes: ['image'] },
+    });
+    expect(resolveLibraryAttachmentProcessing('image', stopped)).toMatchObject({
+      status: 'ready', processingStatus: { stage: 'cancelled', readyModes: ['image'] },
+    });
+  });
+
   it('images keep the original image mode available whatever the backend says', () => {
     expect(resolveLibraryAttachmentProcessing('image', undefined).status).toBe('ready');
     const pending = resolveLibraryAttachmentProcessing('image', { stage: 'pending', percent: 0, readyModes: [] });
@@ -55,4 +68,12 @@ describe('needsProcessingStatusHydration', () => {
     expect(isProcessingTrackedSourceId('tb_1')).toBe(true);
     expect(isProcessingTrackedSourceId(undefined)).toBe(false);
   });
+});
+
+it('offers retry for a partially completed PDF with no usable pages', () => {
+  const patch = resolveLibraryAttachmentProcessing('pdf', {
+    stage: 'completed_with_issues', percent: 100, readyModes: [], error: 'ocr_processing: no page images',
+  });
+  expect(patch.status).toBe('error');
+  expect(patch.processingStatus?.stage).toBe('completed_with_issues');
 });

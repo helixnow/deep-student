@@ -187,6 +187,11 @@ export interface BatchReviewRequest {
   cards?: ReviewCard[];
 }
 
+interface QueuedReviewCard extends ReviewCard {
+  /** 评分回包丢失时随本轮卡片保留，跳过并评完其他卡后仍能幂等重试。 */
+  unconfirmedRating?: NonNullable<FsrsReviewState['pendingRateOp']>;
+}
+
 interface FsrsReviewState {
   screen: FlashcardsScreen;
   /** 当前会话入口：今日到期 / Chat 批次；null=无活动会话 */
@@ -203,10 +208,11 @@ interface FsrsReviewState {
   dueDateKey: string | null;
   /** 最近一次成功加载到期队列时的 FSRS 逻辑学习日（YYYY-MM-DD） */
   dueLogicalDayKey: string | null;
+  dueTimezoneOffset: number | null;
   learnAheadMinutes: number;
   /** 单次作答用时上限（毫秒，来自调度设置 maxAnswerSeconds） */
   maxAnswerMs: number;
-  queue: ReviewCard[];
+  queue: QueuedReviewCard[];
   queueIndex: number;
   flipped: boolean;
   /** 翻到背面的时刻（ms）；收面/评分后清空 */
@@ -532,8 +538,10 @@ function reviewContentAnkiId(card: ReviewCard): string {
   return typeof row.id === 'string' ? row.id.trim() : '';
 }
 
+export const DUE_BATCH_LIMIT = 50;
+
 async function fetchDueFromBackend(): Promise<ReviewCard[]> {
-  const result = await invoke<unknown>('fsrs_get_due', { limit: 50 });
+  const result = await invoke<unknown>('fsrs_get_due', { limit: DUE_BATCH_LIMIT });
   if (!Array.isArray(result)) {
     throw new Error(i18n.t('flashcards:today.errors.invalidResponse'));
   }
@@ -912,12 +920,15 @@ async function hideCurrentCard(
   }
 }
 
+let latestPreviewRequest = 0;
+
 export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
   screen: 'today',
   sessionMode: null,
   dayRolloverHour: DEFAULT_FSRS_DAY_ROLLOVER_HOUR,
   dueDateKey: null,
   dueLogicalDayKey: null,
+  dueTimezoneOffset: null,
   learnAheadMinutes: LEARNING_STEP_REQUEUE_WINDOW_MS / 60_000,
   maxAnswerMs: MAX_ANSWER_DURATION_MS,
   dueCards: [],
@@ -993,6 +1004,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
 
   loadDue: async (options) => {
     const fetchStartedAt = new Date();
+    const timezoneOffset = fetchStartedAt.getTimezoneOffset();
     const {
       dueTotal: previousDueTotal,
       dueDateKey: previousDueDateKey,
@@ -1014,15 +1026,24 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       // 跨午夜或跨日切边界后绝不把昨日计数带入新的一天。
       if (!isCurrent()) return false;
       const rolloverHour = sanitizeRolloverHour(sessionConfig.dayRolloverHour);
+      // A foreground launch owns its loading state. Re-read a batch that
+      // straddled a day boundary instead of launching yesterday's questions.
+      const now = new Date();
+      if (timezoneOffset !== now.getTimezoneOffset()
+        || formatLocalDateKey(fetchStartedAt) !== formatLocalDateKey(now)
+        || formatLogicalDateKey(fetchStartedAt, rolloverHour) !== formatLogicalDateKey(now, rolloverHour)) {
+        return get().loadDue(options);
+      }
       const loadedDateKey = formatLocalDateKey(fetchStartedAt);
       const loadedLogicalDayKey = formatLogicalDateKey(fetchStartedAt, rolloverHour);
       const sameDay = previousDueDateKey === loadedDateKey
+        && get().dueTimezoneOffset === timezoneOffset
         && previousDueLogicalDayKey === loadedLogicalDayKey;
       let resolvedTotal = dueTotal ?? fromBackend.length;
       if (
         sameDay
         && dueTotal == null
-        && fromBackend.length >= 50
+        && fromBackend.length >= DUE_BATCH_LIMIT
         && previousDueTotal > fromBackend.length
       ) {
         resolvedTotal = previousDueTotal;
@@ -1034,6 +1055,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         dayRolloverHour: rolloverHour,
         dueDateKey: loadedDateKey,
         dueLogicalDayKey: loadedLogicalDayKey,
+        dueTimezoneOffset: timezoneOffset,
         dueTotal: resolvedTotal,
         dueStats: parseFsrsStats(rawStats),
         dailyNewLimit: sessionConfig.dailyNewLimit,
@@ -1063,7 +1085,11 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     const calendarChanged = state.dueDateKey !== null && state.dueDateKey !== currentDateKey;
     const logicalChanged =
       state.dueLogicalDayKey !== null && state.dueLogicalDayKey !== currentLogicalDayKey;
-    if (!calendarChanged && !logicalChanged) return false;
+    const timezoneChanged = state.dueTimezoneOffset !== null && state.dueTimezoneOffset !== now.getTimezoneOffset();
+    if (!calendarChanged && !logicalChanged && !timezoneChanged) return false;
+    // Do not invalidate Continue or an explicit due launch while its caller is
+    // awaiting loadDue(). Batch preparation has a separate request lifecycle.
+    if (state.loading && !state.retryBatchRequest) return false;
     if (inFlightDayRolloverRefresh) return inFlightDayRolloverRefresh;
 
     const task = (async (): Promise<boolean> => {
@@ -1095,6 +1121,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           dayRolloverHour: nextRolloverHour,
           dueDateKey: refreshedDateKey,
           dueLogicalDayKey: refreshedLogicalDayKey,
+          dueTimezoneOffset: now.getTimezoneOffset(),
           ...(inSession
             ? (sessionDone ? { remainingDueAfterSession: resolvedTotal } : {})
             : { loading: false, error: null, errorKind: null }),
@@ -1323,6 +1350,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     const nextQueue = againCards.map((card) => ({
       ...card,
       learningDueMs: null,
+      unconfirmedRating: undefined,
     }));
     set((state) => ({
       sessionGeneration: state.sessionGeneration + 1,
@@ -1533,6 +1561,9 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     const localLogIds = new Set(get().recentLocalLogIds);
     const pendingOp = get().pendingRateOp;
     if (pendingOp?.opId) localLogIds.add(pendingOp.opId);
+    for (const card of get().queue) {
+      if (card.unconfirmedRating) localLogIds.add(card.unconfirmedRating.opId);
+    }
     const pairByCard = new Map<string, string>();
     // 本窗 log 回声：按 logId↔card 配对忽略（含 in-flight rate 与 lastReview 已切换后的延迟回声）。
     for (const pair of options?.cardLogPairs ?? []) {
@@ -1632,9 +1663,8 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         queueIndex,
         flipped,
         ...(removedCurrent ? { flippedAtMs: null } : {}),
-        ...(removedCurrent && state.errorKind === 'rate'
-          ? { pendingRateOp: null, error: null, errorKind: null }
-          : {}),
+        ...(state.pendingRateOp && idSet.has(state.pendingRateOp.cardStateId) ? { pendingRateOp: null } : {}),
+        ...(removedCurrent && state.errorKind === 'rate' ? { error: null, errorKind: null } : {}),
         lastRated,
         lastReview: reviewHistory[reviewHistory.length - 1] ?? null,
         reviewHistory,
@@ -1675,32 +1705,42 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       return;
     }
     // 翻面状态独立于从题面开始的作答计时。
-    set({ flipped: true, flippedAtMs: Date.now() });
+    const { queue, queueIndex, error } = get();
+    const unconfirmed = queue[queueIndex]?.unconfirmedRating;
+    set({
+      flipped: true,
+      flippedAtMs: Date.now(),
+      ...(unconfirmed && !error ? {
+        error: i18n.t('flashcards:session.errors.retryOriginalRating'),
+        errorKind: 'rate' as const,
+        lastRated: unconfirmed.rating,
+      } : {}),
+    });
     void get().loadRatingPreviews();
   },
 
   loadRatingPreviews: async () => {
-    const sessionGeneration = get().sessionGeneration;
-    const { queue, queueIndex } = get();
+    const request = ++latestPreviewRequest;
+    const { queue, queueIndex, sessionGeneration } = get();
     const current = queue[queueIndex];
     if (!current) {
       set({ ratingPreviews: null });
       return;
     }
+    let previews: RatingPreviews | null = null;
     try {
       const result = await invoke<unknown>('fsrs_preview_intervals', {
         cardStateId: current.id,
       });
-      const previews = parseRatingPreviews(result);
-      // 若已翻回正面或切到其他卡，丢弃过期结果
-      const latest = get();
-      if (latest.sessionGeneration !== sessionGeneration || !latest.flipped || latest.queue[latest.queueIndex]?.id !== current.id) return;
-      set({ ratingPreviews: previews });
+      previews = parseRatingPreviews(result);
     } catch {
-      const latest = get();
-      if (latest.sessionGeneration !== sessionGeneration || !latest.flipped || latest.queue[latest.queueIndex]?.id !== current.id) return;
-      set({ ratingPreviews: null });
+      // Missing predictions must not block rating.
     }
+    // The same card can be revealed again after a learning step or undo.
+    const latest = get();
+    if (latestPreviewRequest !== request || latest.sessionGeneration !== sessionGeneration
+      || !latest.flipped || latest.queue[latest.queueIndex]?.id !== current.id) return;
+    set({ ratingPreviews: previews });
   },
 
   rate: async (rating, answerDurationMs, onStateChanged) => {
@@ -1717,9 +1757,9 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
 
     // 同一次用户作答的失败重试复用同一 clientOpId：后端按 log id 幂等去重，
     // 即使主事务已提交而返回值异常，重试也不会写入第二条评分。
-    const pendingOp = get().pendingRateOp;
+    const pendingOp = current.unconfirmedRating ?? get().pendingRateOp;
     if (pendingOp?.cardStateId === current.id && pendingOp.rating !== rating) {
-      set({ error: i18n.t('flashcards:session.errors.retryOriginalRating'), errorKind: 'rate' });
+      set({ error: i18n.t('flashcards:session.errors.retryOriginalRating'), errorKind: 'rate', lastRated: pendingOp.rating });
       return;
     }
     const operation = pendingOp?.cardStateId === current.id ? pendingOp : {
@@ -1829,6 +1869,8 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         // submitted question first so newly reopened cards remain pending.
         const alreadyAdvanced = liveIndex < baseIndex;
         const queueSnapshot = state.queue.map(card => ({ ...card }));
+        // A successful retry must not resurrect its old op when undone.
+        if (liveIndex >= 0) delete queueSnapshot[liveIndex].unconfirmedRating;
         if (liveIndex > baseIndex) {
           const [submitted] = queueSnapshot.splice(liveIndex, 1);
           queueSnapshot.splice(baseIndex, 0, submitted);
@@ -2030,7 +2072,8 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
             pendingExternalRateIds: state.pendingExternalRateIds.filter(id => id !== current.id),
             pendingExternalRatePairs: state.pendingExternalRatePairs.filter(pair => pair.cardStateId !== current.id),
             ...(restored ? {
-              queue: state.queue.map(card => card.id === current.id ? { ...card, lastReviewMs: latest } : card),
+              queue: state.queue.map(card => card.id === current.id
+                ? { ...card, lastReviewMs: latest, unconfirmedRating: undefined } : card),
             } : {}),
           };
         });
@@ -2040,11 +2083,15 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         onStateChanged?.(restored ? 'restored' : 'rated');
         return;
       }
-      set({
+      set((state) => ({
         ratingBusy: false,
-        error: errorMessage(err, i18n.t('flashcards:session.errors.rateFailed')),
-        errorKind: 'rate',
-      });
+        queue: state.queue.map(card => card.id === current.id ? { ...card, unconfirmedRating: operation } : card),
+        ...(state.queue[state.queueIndex]?.id === current.id ? {
+          error: errorMessage(err, i18n.t('flashcards:session.errors.rateFailed')),
+          errorKind: 'rate' as const,
+          lastRated: operation.rating,
+        } : {}),
+      }));
       const pending = get().pendingExternalRateIds;
       const pendingPairs = get().pendingExternalRatePairs;
       if (pending.length > 0 || pendingPairs.length > 0) {
@@ -2203,9 +2250,12 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
             const live = liveCards.get(card.id);
             if (card.id === lastReview.cardStateId) {
               // Always restore the undone card even if an external reconcile/echo removed it from live queue.
-              const base = live ?? card;
+              const base: QueuedReviewCard = live ?? card;
               return [{
                 ...base,
+                // Foreground hydration can recover a committed rating whose reply was lost.
+                // Undoing that receipt also resolves its local retry.
+                ...(base.unconfirmedRating?.opId === lastReview.logId ? { unconfirmedRating: undefined } : {}),
                 suspended: restoredSuspended !== undefined ? restoredSuspended : card.suspended,
                 buried: card.buried,
                 learningDueMs: card.learningDueMs,
@@ -2230,10 +2280,17 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
             lastReviewMs: restoredLastReviewMs !== undefined ? restoredLastReviewMs : recoveredCard.lastReviewMs,
           });
         }
-        const restoredIndex = snapshot.findIndex((card) => card.id === lastReview.cardStateId);
+        let restoredIndex = snapshot.findIndex((card) => card.id === lastReview.cardStateId);
+        // A restored receipt has no queue snapshot. Bring just that card to
+        // the cursor, leaving every other pending question in its live order.
+        if (lastReview.persisted && restoredIndex >= 0 && restoredIndex !== s.queueIndex) {
+          const [restored] = snapshot.splice(restoredIndex, 1);
+          restoredIndex = s.queueIndex - (restoredIndex < s.queueIndex ? 1 : 0);
+          snapshot.splice(restoredIndex, 0, restored);
+        }
         const queueIndex = restoredIndex >= 0
           ? restoredIndex
-          : nextReviewableIndex(snapshot, Math.min(lastReview.queueIndex, snapshot.length));
+          : nextReviewableIndex(snapshot, Math.min(s.queueIndex, snapshot.length));
         const sessionRatingCounts = { ...s.sessionRatingCounts };
         if (!lastReview.persisted && lastReview.rating != null) {
           sessionRatingCounts[lastReview.rating] =
@@ -2479,13 +2536,13 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
   },
 
   skipCurrent: () => {
-    const { queue, queueIndex, ratingBusy } = get();
+    const { queue, queueIndex, ratingBusy, errorKind } = get();
     if (ratingBusy) return;
     const current = queue[queueIndex];
     if (!current) return;
     // 已是最后一张：无处可挪，仅收起背面
     if (queueIndex >= queue.length - 1) {
-      set({ flipped: false, flippedAtMs: null, ratingPreviews: null, lastRated: null });
+      set({ flipped: false, flippedAtMs: null, ratingPreviews: null });
       return;
     }
     const next = [...queue];
@@ -2494,6 +2551,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     set({
       queue: next,
       queueIndex: nextReviewableIndex(next, queueIndex),
+      ...(errorKind === 'rate' ? { error: null, errorKind: null } : {}),
       flipped: false,
       flippedAtMs: null,
       ratingPreviews: null,

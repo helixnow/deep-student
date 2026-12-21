@@ -242,6 +242,8 @@
 .wb-browser-error-text {
   flex: 1 1 auto;
   min-width: 0;
+  max-height: 5.4em;
+  overflow-y: auto;
   overflow-wrap: anywhere;
 }
 
@@ -274,6 +276,9 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  justify-content: safe center;
+  overflow: auto;
+  overflow-wrap: anywhere;
   color: var(--text-muted, hsl(var(--muted-foreground)));
   background: hsl(var(--background));
   font-size: var(--font-size-ui);
@@ -347,12 +352,30 @@
   }
 }
 
+/* Leave room for the address and stop control even with 44px touch targets. */
+@container wb-browser (max-width: 540px) {
+  .wb-browser-toolbar {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .wb-browser-address {
+    flex: 1 1 45%;
+  }
+
+  .wb-browser-toolbar-actions {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}
+
 .wb-browser-root[data-wb-sys-size='compact'] .wb-browser-detached {
   align-items: flex-start;
   flex-direction: column;
 }
 
-/* ==== 多标签栏（仅 tabs.length > 1 时渲染；优先融入窗口标题栏节省垂直视口） ==== */
+/* ==== 多标签栏（优先融入窗口标题栏节省垂直视口） ==== */
 
 .wb-browser-tab-strip {
   display: flex;
@@ -398,7 +421,7 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  min-width: 0;
+  min-width: 112px;
   max-width: 180px;
   flex: 0 1 160px;
   padding: 2px 4px;
@@ -409,9 +432,11 @@
   transition: background-color 120ms var(--wb-ease, ease), border-color 120ms var(--wb-ease, ease);
 }
 
-.wb-browser-tab:hover {
-  background: hsl(var(--muted) / 45%);
-  color: hsl(var(--foreground));
+@media (hover: hover) {
+  .wb-browser-tab:hover {
+    background: hsl(var(--muted) / 45%);
+    color: hsl(var(--foreground));
+  }
 }
 
 .wb-browser-tab.is-active {
@@ -420,7 +445,7 @@
   color: hsl(var(--foreground));
 }
 
-.wb-browser-tab-trigger {
+.wb-browser-tab .wb-browser-tab-trigger {
   flex: 1 1 auto;
   min-width: 0;
   justify-content: flex-start;
@@ -470,7 +495,6 @@
 @media (pointer: coarse) {
   .wb-browser-tab {
     flex-shrink: 0;
-    min-width: 112px;
   }
 }
 

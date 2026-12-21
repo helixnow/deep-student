@@ -44,10 +44,12 @@ import {
   formatClock,
   formatPomodoroPhase,
   listPomodorosByTodo,
+  POMODORO_RECORD_SAVED_EVENT,
   usePomodoroStore,
-  usePomodoroTaskSwitch,
   type PomodoroRecord,
 } from '@/features/pomodoro';
+import { useLocalDateKey } from '@/hooks/useLocalDateKey';
+import { useTodoFocus } from './useTodoFocus';
 import { listAllTags } from '../../api';
 import { useTodoStore } from '../../stores/useTodoStore';
 import type {
@@ -88,6 +90,7 @@ import { LinkedResourcesSection } from './detail/LinkedResourcesSection';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { addTypedEventListener } from '@/events';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 
 interface DetailDraft {
@@ -171,8 +174,10 @@ export const TodoItemDetail: React.FC<{
   const deleteItem = useTodoStore((s) => s.deleteItem);
   const ensureSubtasksLoaded = useTodoStore((s) => s.ensureSubtasksLoaded);
 
-  const [title, setTitle] = useState(item.title);
-  const [description, setDescription] = useState(item.description || '');
+  const failedText = useTodoStore((s) => s.failedTextEdits?.[item.id]);
+  const discardTextEdit = useTodoStore((s) => s.discardTextEdit);
+  const [title, setTitle] = useState(failedText?.title ?? item.title);
+  const [description, setDescription] = useState(failedText?.description ?? item.description ?? '');
   const [priority, setPriority] = useState<TodoPriority>(item.priority as TodoPriority);
   const [dueDate, setDueDate] = useState(item.dueDate || '');
   const [dueTime, setDueTime] = useState(item.dueTime || '');
@@ -182,24 +187,35 @@ export const TodoItemDetail: React.FC<{
   const [estimatedPomodoros, setEstimatedPomodoros] = useState(item.estimatedPomodoros || 0);
   const [intervalDraft, setIntervalDraft] = useState('');
   const [pomodoroHistory, setPomodoroHistory] = useState<PomodoroRecord[]>([]);
+  const [historyFailed, setHistoryFailed] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyRevision, setHistoryRevision] = useState(0);
+  const historySection = useRef<HTMLDivElement>(null);
+  const historyRetry = useRef<HTMLButtonElement>(null);
+  const historyStartPending = useRef(false);
+  const focusButton = useRef<HTMLButtonElement>(null);
   const [calendarOpen, setCalendarOpen] = useState(false);
+  const calendarTrigger = useRef<HTMLButtonElement>(null);
+  const calendarPanel = useRef<HTMLDivElement>(null);
+  const closeCalendar = useCallback(() => {
+    if (calendarPanel.current?.contains(document.activeElement)) calendarTrigger.current?.focus();
+    setCalendarOpen(false);
+  }, []);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   // 同步草稿快照与已提交基准：onChange 同步写入 draftRef，保证未触发重渲染或未触发 blur
   // 即发生任务切换 / 面板卸载 / 页面刷新时，handleSave 也能立即读取最新文本并落库，且不会重复提交。
   const draftRef = useRef<DetailDraft>({
-    title: item.title,
-    description: item.description || '',
+    title,
+    description,
     priority: item.priority as TodoPriority,
     dueDate: item.dueDate || '',
     dueTime: item.dueTime || '',
     reminder: normalizeReminderValue(item.reminder),
     estimatedPomodoros: item.estimatedPomodoros || 0,
   });
-  const committedRef = useRef<DetailDraft>({ ...draftRef.current });
-  const [committedSnapshot, setCommittedSnapshot] = useState<DetailDraft>(() => ({
-    ...draftRef.current,
-  }));
+  const committedRef = useRef<DetailDraft>({ ...draftRef.current, title: item.title, description: item.description || '' });
+  const [committedSnapshot, setCommittedSnapshot] = useState<DetailDraft>(() => committedRef.current);
   const syncCommitted = useCallback((patch: Partial<DetailDraft>) => {
     committedRef.current = { ...committedRef.current, ...patch };
     setCommittedSnapshot((prev) => ({ ...prev, ...patch }));
@@ -221,10 +237,10 @@ export const TodoItemDetail: React.FC<{
       const el = panelRef.current;
       if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
       if (window.getComputedStyle(el).visibility === 'hidden') return false;
-      setCalendarOpen(false);
+      closeCalendar();
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [calendarOpen]);
+  }, [calendarOpen, closeCalendar]);
   const titleRef = useRef<HTMLTextAreaElement>(null);
   const descriptionRef = useRef<HTMLTextAreaElement>(null);
   const dueTimeRef = useRef<HTMLInputElement>(null);
@@ -233,7 +249,7 @@ export const TodoItemDetail: React.FC<{
   const [fieldSyncVersion, setFieldSyncVersion] = useState(0);
 
   const trackFieldWrite = useCallback(
-    (fields: Array<keyof DetailDraft>, promise: Promise<void>): Promise<void> => {
+    (fields: Array<keyof DetailDraft>, promise: Promise<boolean>): Promise<boolean> => {
       for (const field of fields) {
         inFlightFieldCountsRef.current[field] = (inFlightFieldCountsRef.current[field] ?? 0) + 1;
       }
@@ -263,20 +279,20 @@ export const TodoItemDetail: React.FC<{
   useEffect(() => {
     const prevCommitted = committedRef.current.title;
     syncCommitted({ title: item.title });
-    if (document.activeElement === titleRef.current) return;
+    if (failedText?.title !== undefined || document.activeElement === titleRef.current) return;
     if (draftRef.current.title !== prevCommitted && draftRef.current.title !== item.title) return;
     draftRef.current.title = item.title;
     setTitle(item.title);
-  }, [item.title, syncCommitted]);
+  }, [item.title, failedText, syncCommitted]);
   useEffect(() => {
     const nextDesc = item.description || '';
     const prevCommitted = committedRef.current.description;
     syncCommitted({ description: nextDesc });
-    if (document.activeElement === descriptionRef.current) return;
+    if (failedText?.description !== undefined || document.activeElement === descriptionRef.current) return;
     if (draftRef.current.description !== prevCommitted && draftRef.current.description !== nextDesc) return;
     draftRef.current.description = nextDesc;
     setDescription(nextDesc);
-  }, [item.description, syncCommitted]);
+  }, [item.description, failedText, syncCommitted]);
   useEffect(() => {
     const nextPriority = item.priority as TodoPriority;
     if ((inFlightFieldCountsRef.current.priority ?? 0) > 0 && nextPriority !== draftRef.current.priority) {
@@ -362,26 +378,50 @@ export const TodoItemDetail: React.FC<{
     }
   }, [description]);
 
-  // 任务的专注历史（completedPomodoros 变化时刷新——新完成番茄后同步）
+  // 中断记录不改变完成数。按保存事件补读，批量重试后事件不携带单一任务 id。
+  const refreshHistory = useCallback(() => setHistoryRevision((revision) => revision + 1), []);
+  // 其他窗口写入或删除的中断记录不会触发本窗口的保存事件。
+  const refreshOnWake = useCallback(() => {
+    if (!document.hidden) refreshHistory();
+  }, [refreshHistory]);
+  useEventRegistry([
+    {
+      target: 'window', type: POMODORO_RECORD_SAVED_EVENT, listener: (event) => {
+        const id = (event as CustomEvent<{ todoItemId?: string | null }>).detail?.todoItemId;
+        if (id === undefined || id === item.id) refreshHistory();
+      },
+    },
+    { target: 'window', type: 'focus', listener: refreshOnWake },
+    { target: 'window', type: 'pageshow', listener: refreshOnWake },
+    { target: 'document', type: 'visibilitychange', listener: refreshOnWake },
+  ], [item.id, refreshHistory, refreshOnWake]);
   useEffect(() => {
     let cancelled = false;
+    setHistoryLoading(true);
     listPomodorosByTodo(item.id)
       .then((records) => {
-        if (!cancelled) {
-          setPomodoroHistory(records.filter((r) => r.type === 'work'));
+        if (cancelled) return;
+        const work = records.filter((r) => r.type === 'work');
+        if (historyRetry.current && document.activeElement === historyRetry.current) {
+          (work.length ? historySection : panelRef).current?.focus({ preventScroll: true });
         }
+        setPomodoroHistory(work);
+        setHistoryFailed(false);
       })
       .catch(() => {
-        if (!cancelled) setPomodoroHistory([]);
+        if (!cancelled) setHistoryFailed(true);
+      })
+      .finally(() => {
+        if (!cancelled) setHistoryLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [item.id, item.completedPomodoros]);
+    return () => { cancelled = true; };
+  }, [item.id, item.completedPomodoros, historyRevision]);
 
   // ===== 保存反馈：字段保存成功后顶栏对勾闪现 =====
   const [savePulse, setSavePulse] = useState(0);
-  const markSaved = useCallback(() => setSavePulse((n) => n + 1), []);
+  const markSaved = useCallback((saved = true) => {
+    setSavePulse((n) => saved ? n + 1 : 0);
+  }, []);
 
   // 标签直接从 item 派生（updateItem 后 store 刷新，prop 同步更新）
   const tags = useMemo(() => parseTags(item.tagsJson), [item.tagsJson]);
@@ -459,10 +499,8 @@ export const TodoItemDetail: React.FC<{
     void toggleItem(item.id);
   }, [isCompleted, item.id, toggleItem]);
 
-  const { chooseTask, taskDialog, nextFocusDuration } = usePomodoroTaskSwitch();
-  const focusStatus = usePomodoroStore((s) =>
-    s.mode === 'work' && s.currentTaskId === item.id ? s.status : null,
-  );
+  const { focusStatus, startFocus, taskDialog, nextFocusDuration, focusButtonEvents } =
+    useTodoFocus(item, 'detail');
   const strictMode = usePomodoroStore((s) => s.settings.strictMode);
   const pauseLocked = focusStatus === 'running' && strictMode;
   const focusAction = pauseLocked
@@ -472,12 +510,18 @@ export const TodoItemDetail: React.FC<{
       : focusStatus === 'paused'
         ? t('todo:pomodoro.controls.resume')
         : t('todo:actions.startFocusSession');
-  const handleStartFocus = () => chooseTask(item.id, item.title, 'start');
-  const handleToggleFocus = () => {
-    if (focusStatus === 'running') usePomodoroStore.getState().pause();
-    else if (focusStatus === 'paused') usePomodoroStore.getState().resume();
-    else handleStartFocus();
+  const startFromHistory = () => {
+    historyStartPending.current = true;
+    startFocus();
   };
+  useEffect(() => {
+    if (!historyStartPending.current || taskDialog) return;
+    historyStartPending.current = false;
+    // 成功后历史入口卸载，继续从计时按钮操作。取消时由弹窗还焦原入口。
+    if (focusStatus && document.activeElement === document.body) {
+      (pauseLocked ? historySection : focusButton).current?.focus({ preventScroll: true });
+    }
+  }, [focusStatus, pauseLocked, taskDialog]);
 
   // 重复规则直接从 item 派生（updateItem 后 store 刷新，prop 同步更新）
   const repeatRule = useMemo(() => parseRepeatRule(item.repeatJson), [item.repeatJson]);
@@ -487,11 +531,12 @@ export const TodoItemDetail: React.FC<{
     setIntervalDraft(repeatRule ? String(repeatRule.interval) : '');
   }, [repeatRule]);
 
+  const todayKey = useLocalDateKey();
   // 下次出现预览（基于当前到期日推进一步，逾期则跳到 >= 今天）
   const nextOccurrence = useMemo(() => {
-    if (!repeatRule || !item.dueDate) return null;
-    return nextRepeatOccurrence(repeatRule, item.dueDate);
-  }, [repeatRule, item.dueDate]);
+    if (!repeatRule || !item.dueDate || item.status !== 'pending') return null;
+    return nextRepeatOccurrence(repeatRule, item.dueDate, todayKey);
+  }, [repeatRule, item.dueDate, item.status, todayKey]);
 
   // ===== 重复锚定日期提示（重复任务清空到期日 → 回填今天 + 内联提示） =====
   const [repeatAnchorHint, setRepeatAnchorHint] = useState(false);
@@ -518,7 +563,9 @@ export const TodoItemDetail: React.FC<{
       } else {
         // 同频率保留 quickAdd 解析出的自定义间隔与多选星期
         const sameFreq = repeatRule && repeatRule.freq === freq;
-        changes.repeatJson = serializeRepeatRule(sameFreq ? repeatRule : { freq, interval: 1 });
+        changes.repeatJson = serializeRepeatRule(sameFreq ? repeatRule : {
+          freq, interval: 1, until: repeatRule?.until,
+        });
         // 重复任务必须有到期日（后端生成下一次依赖 dueDate）
         const start = dueDate || localToday();
         const anchor = freq === 'weekdays' ? firstWorkday(start) : start;
@@ -571,7 +618,6 @@ export const TodoItemDetail: React.FC<{
 
   // ===== 日期/提醒快捷 chip =====
   // 以本地日期为 key：面板跨午夜常驻时预设自动滚动到新的一天
-  const todayKey = localToday();
   // Tomorrow and next Monday can be the same date. Keep one selected shortcut.
   const quickDates = useMemo(() => getQuickDateOptions().filter(
     (option, i, all) => all.findIndex(other => other.date === option.date) === i,
@@ -641,6 +687,19 @@ export const TodoItemDetail: React.FC<{
   const handleSave = useCallback(async (): Promise<boolean> => {
     const draft = draftRef.current;
     const base = committedRef.current;
+    // 用户把失败的字段改回原值时无需再次写入，也不可在重开时复活旧草稿。
+    if (failedText) {
+      const pending = inFlightFieldCountsRef.current;
+      const titleRestored = failedText.title !== undefined && draft.title === base.title && !pending.title;
+      const descriptionRestored = failedText.description !== undefined &&
+        draft.description === base.description && !pending.description;
+      if (titleRestored || descriptionRestored) {
+        discardTextEdit(item.id, {
+          title: titleRestored ? draft.title : undefined,
+          description: descriptionRestored ? draft.description : undefined,
+        });
+      }
+    }
     const changes: UpdateTodoItemInput = { id: item.id };
     let hasChanges = false;
     if (draft.title !== base.title) {
@@ -706,14 +765,21 @@ export const TodoItemDetail: React.FC<{
       const nextCommitted = { ...draft };
       committedRef.current = nextCommitted;
       setCommittedSnapshot(nextCommitted);
-      await trackFieldWrite(changedFields, updateItem(changes));
+      const saved = await trackFieldWrite(changedFields, updateItem(changes));
+      if (saved === false) {
+        markSaved(false);
+        return false;
+      }
     }
     return hasChanges;
   }, [
     item.id,
     item.dueDate,
+    failedText,
+    discardTextEdit,
     repeatRule,
     triggerRepeatAnchorHint,
+    markSaved,
     trackFieldWrite,
     updateItem,
   ]);
@@ -751,6 +817,7 @@ export const TodoItemDetail: React.FC<{
     onDiscard: () => {
       confirmingUnsavedRef.current = false;
       clearPendingSaveTimers();
+      if (failedText) discardTextEdit(item.id);
       const base = { ...committedRef.current };
       draftRef.current = base;
       setTitle(base.title);
@@ -801,17 +868,18 @@ export const TodoItemDetail: React.FC<{
     };
   }, [requestCloseRef, handleRequestCloseWith]);
 
+  const { isConfirming, continueEditing } = unsavedGuard;
   useEffect(() => {
-    if (!unsavedGuard.isConfirming) return;
+    if (!isConfirming) return;
     continueEditingBtnRef.current?.focus({ preventScroll: true });
     return registerBackHandler(() => {
       const el = panelRef.current;
       if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
       if (window.getComputedStyle(el).visibility === 'hidden') return false;
-      unsavedGuard.continueEditing();
+      continueEditing();
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [unsavedGuard.isConfirming, unsavedGuard.continueEditing]);
+  }, [isConfirming, continueEditing]);
 
   const handleBlur = useCallback(
     (e?: React.FocusEvent<HTMLElement>) => {
@@ -892,7 +960,7 @@ export const TodoItemDetail: React.FC<{
   // 字段级 Esc（标题/备注、标签/子任务草稿）在各自 handler 内 stopPropagation
   const handlePanelKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (!e.currentTarget.contains(e.target as Node)) return;
+      if (!e.currentTarget.contains(e.target as Node) || isComposingKeyEvent(e)) return;
       if (e.key === 'Escape') {
         // 面板消费 Esc 后阻断冒泡：TodoMainPanel 的 document 级 Esc
         // （清多选/关面板）不再与本层级（确认条→日历→面板）双重触发
@@ -903,7 +971,7 @@ export const TodoItemDetail: React.FC<{
           return;
         }
         if (calendarOpen) {
-          setCalendarOpen(false);
+          closeCalendar();
           return;
         }
         handleRequestClose();
@@ -926,7 +994,7 @@ export const TodoItemDetail: React.FC<{
         e.stopPropagation();
       }
     },
-    [calendarOpen, handleRequestClose, flushSaveNow, unsavedGuard],
+    [calendarOpen, closeCalendar, handleRequestClose, flushSaveNow, unsavedGuard],
   );
 
   const completedPomodoros = item.completedPomodoros || 0;
@@ -975,7 +1043,7 @@ export const TodoItemDetail: React.FC<{
             <span className="text-sm font-medium leading-none text-muted-foreground">
               {t('todo:detail.title')}
             </span>
-            <SaveTick pulse={savePulse} />
+            {!failedText && savePulse > 0 && <SaveTick pulse={savePulse} />}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -994,10 +1062,11 @@ export const TodoItemDetail: React.FC<{
           </div>
           {(!isCompleted || focusStatus) && (
             <DsButton
+              ref={focusButton}
               variant="utility"
               size="icon"
               iconOnly
-              onClick={handleToggleFocus}
+              {...focusButtonEvents}
               disabled={pauseLocked}
               title={focusAction}
               aria-label={focusAction}
@@ -1028,6 +1097,21 @@ export const TodoItemDetail: React.FC<{
         </div>
       </div>
 
+      {failedText && !unsavedGuard.isConfirming && (
+        <div role="status" className="flex shrink-0 items-center gap-2 px-5 py-1 text-xs">
+          <span className="min-w-0 flex-1 text-destructive">{t('todo:detail.textSaveFailed')}</span>
+          <DsButton variant="ghost" size="sm" className="shrink-0"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              const field = failedText.title !== undefined ? titleRef : descriptionRef;
+              field.current?.focus();
+              flushSaveNow();
+            }}
+          >
+            {t('common:retry')}
+          </DsButton>
+        </div>
+      )}
       {unsavedGuard.isConfirming && (
         <div
           data-testid="unsaved-changes-guard-bar"
@@ -1108,6 +1192,7 @@ export const TodoItemDetail: React.FC<{
             isCompleted && 'text-muted-foreground line-through',
           )}
           rows={2}
+          aria-label={t('todo:placeholders.title')}
           placeholder={t('todo:placeholders.title')}
         />
 
@@ -1119,6 +1204,7 @@ export const TodoItemDetail: React.FC<{
           <Textarea
             ref={descriptionRef}
             data-testid="todo-detail-description"
+            aria-label={t('todo:fields.description')}
             value={description}
             onChange={(e) => {
               const next = e.target.value;
@@ -1180,7 +1266,7 @@ export const TodoItemDetail: React.FC<{
               }}
               size="compact"
               className="flex-wrap max-md:w-full [@media(pointer:coarse)]:w-full"
-              itemClassName="!h-auto !px-1.5 !py-0.5 text-xs font-medium max-md:!min-h-11 max-md:!min-w-11 max-md:grow [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11 [@media(pointer:coarse)]:grow"
+              itemClassName="!h-auto !px-1.5 !py-0.5 text-xs font-medium max-md:!min-h-11 max-md:!min-w-11 max-md:grow [@media(pointer:coarse)]:!min-w-[var(--touch-target-size)] [@media(pointer:coarse)]:grow"
               options={(['none', 'low', 'medium', 'high', 'urgent'] as TodoPriority[]).map((p) => {
                 const isActive = priority === p;
                 return {
@@ -1207,11 +1293,12 @@ export const TodoItemDetail: React.FC<{
                 variant="ghost"
                 size="sm"
                 data-testid="todo-detail-due-date"
+                ref={calendarTrigger}
                 onClick={() => setCalendarOpen((v) => !v)}
                 aria-expanded={calendarOpen}
                 title={dueDate || undefined}
                 className={cn(
-                  '!h-auto min-w-0 flex-1 !justify-between gap-1.5 rounded-[var(--radius-shell-control)] !px-2 !py-1 text-left text-sm font-normal [@media(pointer:coarse)]:!min-h-11',
+                  '!h-auto min-w-0 flex-1 !justify-between gap-1.5 rounded-[var(--radius-shell-control)] !px-2 !py-1 text-left text-sm font-normal',
                   dueDate ? 'text-foreground' : 'text-muted-foreground/70',
                 )}
               >
@@ -1264,14 +1351,16 @@ export const TodoItemDetail: React.FC<{
 
           {/* 内联月历（单列无外层套盒边框，选中即收起；Esc 也可收起） */}
           <InlineReveal open={calendarOpen}>
-            <div className="border-y border-border/25 py-2">
-              <MiniCalendar
-                value={dueDate}
-                onSelect={(date) => {
-                  applyDueDate(date);
-                  setCalendarOpen(false);
-                }}
-              />
+            <div ref={calendarPanel} className="border-y border-border/25 py-2">
+              {calendarOpen && (
+                <MiniCalendar
+                  value={dueDate}
+                  onSelect={(date) => {
+                    applyDueDate(date);
+                    closeCalendar();
+                  }}
+                />
+              )}
             </div>
           </InlineReveal>
 
@@ -1392,7 +1481,7 @@ export const TodoItemDetail: React.FC<{
               onValueChange={handleRepeatChange}
               size="compact"
               className="flex-wrap"
-              itemClassName="!h-auto !px-1.5 @[320px]/todo-detail:!px-2 !py-0.5 text-xs font-medium [@media(pointer:coarse)]:!min-h-11"
+              itemClassName="!h-auto !px-1.5 @[320px]/todo-detail:!px-2 !py-0.5 text-xs font-medium"
               options={REPEAT_OPTIONS.map((opt) => ({
                 value: opt.value,
                 title: t(opt.labelKey),
@@ -1423,6 +1512,7 @@ export const TodoItemDetail: React.FC<{
                   type="number"
                   min={1}
                   max={999}
+                  aria-label={t('todo:fields.repeatInterval')}
                   value={intervalDraft}
                   onChange={(e) => setIntervalDraft(e.target.value)}
                   onBlur={handleIntervalCommit}
@@ -1554,11 +1644,34 @@ export const TodoItemDetail: React.FC<{
 
         {taskDialog}
         {/* 专注历史（有记录才显示） */}
-        {pomodoroHistory.length > 0 && (
-          <div className={SECTION_CLASS}>
+        {(pomodoroHistory.length > 0 || historyFailed) && (
+          <div
+            ref={historySection}
+            role="group"
+            aria-label={t('todo:focusHistory.title')}
+            tabIndex={-1}
+            className={SECTION_CLASS}
+            aria-busy={historyLoading}
+          >
+            {historyFailed && (
+              <div role="status" className="flex items-center gap-2 text-xs">
+                <span className="min-w-0 flex-1 text-destructive">{t('todo:focusHistory.loadFailed')}</span>
+                <DsButton
+                  ref={historyRetry}
+                  variant="ghost"
+                  size="sm"
+                  aria-disabled={historyLoading}
+                  onClick={historyLoading ? undefined : refreshHistory}
+                  className="shrink-0"
+                >
+                  {t('common:retry')}
+                </DsButton>
+              </div>
+            )}
             <FocusHistorySection
               records={pomodoroHistory}
-              onStartFocus={isCompleted || focusStatus ? undefined : handleStartFocus}
+              todayKey={todayKey}
+              onStartFocus={isCompleted || focusStatus ? undefined : startFromHistory}
             />
           </div>
         )}

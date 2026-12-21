@@ -256,6 +256,7 @@ export type ProcessingStageType =
   | 'vector_indexing'     // 共享
   | 'completed'
   | 'completed_with_issues'
+  | 'cancelled'
   | 'error';
 
 /**

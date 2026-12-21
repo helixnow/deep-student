@@ -134,6 +134,18 @@ function extractSearchableAtomText(child: ProseNode): string | null {
 }
 
 /**
+ * A partial label is searchable but its PM range covers the entire link.
+ * Replacing it would also delete the destination and every unmatched character.
+ */
+export function isCompleteSearchMatch(doc: ProseNode, match: SearchMatch, query: string): boolean {
+  const node = doc.nodeAt(match.from);
+  if (!node || node.isText) return true;
+  const display = extractSearchableAtomText(node);
+  const matched = match.captures?.[0] ?? query;
+  return display !== null && display.toLowerCase() === matched.toLowerCase();
+}
+
+/**
  * 编译用户输入的正则查询。优先带 `u` flag（正确处理码点），
  * 部分传统写法（如 `[\w-]` 之外的裸转义）在 `u` 下非法时退回非 unicode 模式；
  * 两者都失败返回 null（面板据此显示"无效正则"态）。
@@ -189,6 +201,12 @@ function projectTextblock(node: ProseNode, blockPos: number): TextblockProjectio
   const docStartByUnit: number[] = [];
   const docEndByUnit: number[] = [];
   const barriers: number[] = [];
+  const addBarrier = () => {
+    text += INLINE_BARRIER;
+    docStartByUnit.push(-1);
+    docEndByUnit.push(-1);
+    barriers.push(1);
+  };
 
   node.forEach((child, childOffset) => {
     const nodePos = blockPos + 1 + childOffset;
@@ -204,6 +222,8 @@ function projectTextblock(node: ProseNode, blockPos: number): TextblockProjectio
 
     const atomText = extractSearchableAtomText(child);
     if (atomText !== null) {
+      // The label itself is searchable, but a match must never cross an atom.
+      if (childOffset > 0) addBarrier();
       const nodeEnd = nodePos + child.nodeSize;
       text += atomText;
       for (let i = 0; i < atomText.length; i += 1) {
@@ -211,13 +231,9 @@ function projectTextblock(node: ProseNode, blockPos: number): TextblockProjectio
         docEndByUnit.push(nodeEnd);
         barriers.push(0);
       }
-      return;
+      if (childOffset + child.nodeSize === node.content.size) return;
     }
-
-    text += INLINE_BARRIER;
-    docStartByUnit.push(-1);
-    docEndByUnit.push(-1);
-    barriers.push(1);
+    addBarrier();
   });
 
   const barrierPrefix = new Array<number>(barriers.length + 1).fill(0);
@@ -429,7 +445,9 @@ export function replaceAllSearchMatches(
     next.doc.nodesBetween(match.from, match.to, (node, pos) => {
       if (!node.isText) return;
       const length = Math.min(match.to, pos + node.nodeSize) - Math.max(match.from, pos);
-      const end = pos + node.nodeSize >= match.to ? text.length : Math.min(text.length, consumed + length);
+      let end = pos + node.nodeSize >= match.to ? text.length : Math.min(text.length, consumed + length);
+      // A mark boundary must not split a surrogate pair in serialized Markdown.
+      if (end > 0 && end < text.length && (text.codePointAt(end - 1) ?? 0) > 0xFFFF) end++;
       if (end > consumed) nodes.push(next.doc.type.schema.text(text.slice(consumed, end), node.marks));
       consumed = end;
     });
@@ -490,6 +508,28 @@ const emptyState = (): SearchHighlightState => ({
   decorations: DecorationSet.empty,
 });
 
+const headingFlashes = new WeakMap<EditorState, Decoration>();
+
+/** Direct class changes on a heading can make PM reparse and replace its DOM. */
+export function flashLocatedHeading(view: EditorView, pos: number): void {
+  const heading = view.state.doc.nodeAt(pos);
+  if (!heading || heading.type.name !== 'heading') return;
+  if (headingFlashes.delete(view.state)) {
+    view.updateState(view.state);
+    // Restart the existing CSS animation on repeated jumps to this heading.
+    const dom = view.nodeDOM(pos);
+    if (dom instanceof HTMLElement) void dom.offsetWidth;
+  }
+  const flash = Decoration.node(pos, pos + heading.nodeSize, { class: 'crepe-heading-locate-flash' });
+  headingFlashes.set(view.state, flash);
+  view.updateState(view.state);
+  window.setTimeout(() => {
+    if (view.isDestroyed || headingFlashes.get(view.state) !== flash) return;
+    headingFlashes.delete(view.state);
+    view.updateState(view.state);
+  }, 1300);
+}
+
 const viewHighlights = new WeakMap<EditorState, SearchHighlightState>();
 /** Pure view update: metadata dispatch would run appendTransaction plugins such
  * as trailing-paragraph and can dirty an otherwise untouched read-only note. */
@@ -529,6 +569,8 @@ export const searchHighlightPlugin = $prose(() =>
     state: {
       init: emptyState,
       apply(tr, value, oldState, newState) {
+        const flash = headingFlashes.get(oldState);
+        if (flash && !tr.docChanged) headingFlashes.set(newState, flash);
         const local = viewHighlights.get(oldState);
         if (local) viewHighlights.set(newState, tr.docChanged ? mapHighlightState(local, tr) : local);
         const meta = tr.getMeta(searchHighlightKey) as SearchHighlightMeta | undefined;
@@ -552,7 +594,9 @@ export const searchHighlightPlugin = $prose(() =>
     },
     props: {
       decorations(state) {
-        return viewHighlights.get(state)?.decorations ?? searchHighlightKey.getState(state)?.decorations ?? DecorationSet.empty;
+        const hits = viewHighlights.get(state)?.decorations ?? searchHighlightKey.getState(state)?.decorations ?? DecorationSet.empty;
+        const flash = headingFlashes.get(state);
+        return flash ? hits.add(state.doc, [flash]) : hits;
       },
     },
     view: () => {

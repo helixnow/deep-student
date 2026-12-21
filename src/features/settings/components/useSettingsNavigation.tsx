@@ -72,6 +72,12 @@ export type SettingsSearchIndexItem = {
   subTab?: string;
 };
 
+/** 扩展允许独立注册不属于任何分类的入口。「关于」由底部按钮承载。 */
+export function settingsDirectoryEntries(categories: SettingsSidebarCategory[], items: SettingsSidebarNavItem[]) {
+  const grouped = new Set(categories.flatMap((category) => category.items.map((item) => item.value)));
+  return [...categories, ...items.filter((item) => item.value !== 'about' && !grouped.has(item.value))];
+}
+
 /**
  * Enrich slot-driven settings search index with complete Data Governance / Sync / WebDAV /
  * Pairing / Backup / Restore entries so searching in either desktop or mobile Settings

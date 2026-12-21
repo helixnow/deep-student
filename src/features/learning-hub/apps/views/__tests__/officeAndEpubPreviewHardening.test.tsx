@@ -1,12 +1,13 @@
 import React from 'react';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import enLearningHub from '@/locales/en-US/learningHub.json';
 
 const mocks = vi.hoisted(() => ({
   pptxPreviewFn: vi.fn(),
+  pptxModel: vi.fn(),
   pptxDestroyFn: vi.fn(),
   docxRenderAsyncFn: vi.fn(),
   debugWarn: vi.fn(),
@@ -47,6 +48,7 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('pptx-preview', () => ({
   init: (container: HTMLElement) => ({
+    pptx: mocks.pptxModel(),
     preview: (buffer: ArrayBuffer) => mocks.pptxPreviewFn(container, buffer),
     destroy: () => mocks.pptxDestroyFn(),
   }),
@@ -92,6 +94,7 @@ vi.mock('@/components/custom-scroll-area', () => ({
 
 vi.mock('@/hooks/useBreakpoint', () => ({
   useIsMobile: () => false,
+  useBreakpoint: () => ({ isMobile: false }),
 }));
 
 vi.mock('@/app/navigation/androidBackCoordinator', () => ({
@@ -109,6 +112,9 @@ vi.mock('@/features/pdf/components/PdfSelectionActions', () => ({
 
 import { DocxPreview } from '../DocxPreview';
 import { PptxPreview } from '../PptxPreview';
+import { PreviewProvider, usePreviewContext } from '../PreviewContext';
+import { loadPreviewPrefs } from '../previewUtils';
+import { RichDocumentPreview } from '../RichDocumentPreview';
 import { XlsxPreview } from '../XlsxPreview';
 import { XmindPreview } from '../XmindPreview';
 import { buildZipManifestFromBytes } from '../archiveManifest';
@@ -203,7 +209,120 @@ describe('G24 PPTX theme background, XLSX truncated guard, and EPUB blob URL lif
     vi.restoreAllMocks();
   });
 
+  describe('Office preview controls', () => {
+    it('merges split-pane edits and restores pending preferences across a quick type switch', () => {
+      const left = renderHook(usePreviewContext, { wrapper: PreviewProvider });
+      const right = renderHook(usePreviewContext, { wrapper: PreviewProvider });
+      try {
+        localStorage.setItem('preview-prefs-xlsx', '{"zoomScale":1.25}');
+        act(() => left.result.current.setPreviewType('docx'));
+        act(() => right.result.current.setPreviewType('docx'));
+        act(() => left.result.current.setZoomScale(1.75));
+        act(() => right.result.current.setFontScale(1.4));
+        act(() => right.result.current.setPreviewType('xlsx'));
+        expect(right.result.current).toMatchObject({ zoomScale: 1.25, fontScale: 1 });
+        act(() => right.result.current.setPreviewType('docx'));
+        expect(right.result.current).toMatchObject({ zoomScale: 1.75, fontScale: 1.4 });
+        left.unmount();
+        expect(loadPreviewPrefs('docx')).toEqual({ zoomScale: 1.75, fontScale: 1.4 });
+      } finally {
+        cleanup();
+        localStorage.removeItem('preview-prefs-docx');
+        localStorage.removeItem('preview-prefs-xlsx');
+      }
+    });
+
+    it('discards queued wheel and pinch gestures when the active resource changes', async () => {
+      const props = {
+        kind: 'docx', previewType: 'docx', showToolbar: false, zoomScale: 1, fontScale: 1,
+        onZoomChange: vi.fn(), onZoomReset: vi.fn(), onFontChange: vi.fn(), onFontReset: vi.fn(),
+        base64Content: await createValidZipBase64({ '[Content_Types].xml': '<Types/>' }),
+      } as const;
+      const { rerender } = render(<RichDocumentPreview {...props} resourceId="a" fileName="a.docx" />);
+      const region = await screen.findByRole('region', { name: /a\.docx/ });
+      const fingers = [{ clientX: 0, clientY: 0 }, { clientX: 20, clientY: 0 }];
+      fireEvent.wheel(region, { ctrlKey: true, deltaY: -200 });
+      fireEvent.touchStart(region, { touches: fingers });
+      rerender(<RichDocumentPreview {...props} resourceId="b" fileName="b.docx" />);
+      fireEvent.touchMove(screen.getByRole('region', { name: /b\.docx/ }), {
+        touches: [fingers[0], { clientX: 50, clientY: 0 }],
+      });
+      await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+      expect(props.onZoomChange).not.toHaveBeenCalled();
+    });
+  });
+
   describe('PptxPreview', () => {
+    it('orders primary slides by presentation and draws the final chart before taking a static snapshot', async () => {
+      const zip = new JSZip();
+      zip.file('ppt/presentation.xml', `<presentation xmlns:r="urn:rels">
+        <sldIdLst><sldId r:id="b"/><sldId r:id="a"/></sldIdLst></presentation>`);
+      zip.file('ppt/_rels/presentation.xml.rels', `<Relationships>
+        <Relationship Id="a" Target="slides/slide1.xml"/>
+        <Relationship Id="b" Target="slides/slide2.xml"/></Relationships>`);
+      const options = { series: [{ data: [1, 3] }], animation: true };
+      mocks.pptxModel.mockReturnValueOnce({
+        _zipContents: zip,
+        slides: [{ name: 'ppt/slides/slide1.xml', nodes: [{ options }] }, { name: 'ppt/slides/slide2.xml' }],
+      });
+      mocks.pptxPreviewFn.mockImplementationOnce(async (container: HTMLElement) => {
+        container.innerHTML = `<div class="pptx-preview-wrapper">
+          <div class="pptx-preview-slide-wrapper">Chart<div class="chart-node"></div></div>
+          <div class="pptx-preview-slide-wrapper">Title</div></div>`;
+        const chart = container.querySelector('.chart-node')!;
+        window.setTimeout(() => {
+          chart.innerHTML = `<svg><rect height="${options.animation ? 0 : 71}"/></svg>`;
+        }, 0);
+      });
+      const data = await zip.generateAsync({ type: 'base64' });
+      const { container } = render(<PptxPreview base64Content={data} fileName="chart.pptx" />);
+      await screen.findByText('Chart');
+      expect(container.querySelector('.pptx-preview-slide-wrapper')?.textContent).toBe('Title');
+      expect(container.querySelector('.chart-node rect')?.getAttribute('height')).toBe('71');
+    });
+
+    it('recovers from zero slides and preserves the main list order, blank pages and section metadata', async () => {
+      const empty = await createValidZipBase64({ '[Content_Types].xml': '<Types/>' });
+      const deck = await createValidZipBase64({
+        'ppt/presentation.xml': `<presentation xmlns:r="urn:rels" xmlns:p14="urn:section">
+          <sldIdLst><sldId r:id="c"/><sldId r:id="b"/><sldId r:id="a"/></sldIdLst>
+          <extLst><p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst></extLst>
+        </presentation>`,
+        'ppt/_rels/presentation.xml.rels': `<Relationships>
+          <Relationship Id="a" Target="slides/slide1.xml"/><Relationship Id="b" Target="slides/slide2.xml"/>
+          <Relationship Id="c" Target="/ppt/slides/slide3.xml"/></Relationships>`,
+        'ppt/slides/slide1.xml': '<sld><p><t>Last</t></p></sld>',
+        'ppt/slides/slide2.xml': '<sld/>',
+        'ppt/slides/slide3.xml': '<sld><p><t>First</t></p></sld>',
+      });
+      const { container, rerender } = render(<PptxPreview base64Content={empty} fileName="deck.pptx" />);
+      await screen.findByRole('alert');
+      rerender(<PptxPreview base64Content={deck} fileName="deck.pptx" />);
+      await screen.findByText('First');
+      const slides = container.querySelectorAll('.pptx-preview-slide-wrapper');
+      expect(Array.from(slides, (slide) => slide.textContent)).toEqual(['First', '', 'Last']);
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    it('never commits a previous deck when its fallback XML arrives late', async () => {
+      const zip = new JSZip();
+      let finish!: (xml: string) => void;
+      const path = 'ppt/slides/slide1.xml';
+      zip.file(path, new Promise<string>((resolve) => { finish = resolve; }));
+      const reading = vi.spyOn(zip.file(path)!, 'async');
+      vi.spyOn(JSZip, 'loadAsync').mockResolvedValueOnce(zip);
+      const old = await createValidZipBase64({ [path]: '<sld/>' });
+      const next = await createValidZipBase64({ [path]: '<sld><p><t>Current</t></p></sld>' });
+      const { rerender } = render(<PptxPreview base64Content={old} fileName="old.pptx" />);
+      await waitFor(() => expect(reading).toHaveBeenCalled());
+      rerender(<PptxPreview base64Content={next} fileName="new.pptx" />);
+      await screen.findByText('Current');
+      finish('<sld><p><t>Stale</t></p></sld>');
+      await waitFor(() => expect(mocks.pptxDestroyFn).toHaveBeenCalledTimes(2));
+      expect(screen.queryByText('Stale')).toBeNull();
+      expect(screen.getByText('Current')).toBeTruthy();
+    });
+
     it('preserves dark-blue slide theme background on main canvas without !important white overrides', async () => {
       const validPptxBase64 = await createValidZipBase64({
         '[Content_Types].xml': '<Types/>',
@@ -314,6 +433,35 @@ describe('G24 PPTX theme background, XLSX truncated guard, and EPUB blob URL lif
   });
 
   describe('XlsxPreview', () => {
+    it('navigates merged cells and tabs, then drops stale controls on failure and reopens cleanly', async () => {
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('Merged');
+      sheet.getCell('A1').value = 'Start';
+      sheet.mergeCells('A1:C2');
+      sheet.getCell('D1').value = 'Next';
+      sheet.getCell(1, 257).value = 'Beyond preview';
+      workbook.addWorksheet('Second').addRow(['Other sheet']);
+      const data = bytesToBase64(new Uint8Array(await workbook.xlsx.writeBuffer()));
+      const preview = <XlsxPreview base64Content={data} fileName="book.xlsx" />;
+      const { container, rerender } = render(preview);
+      fireEvent.mouseDown(await screen.findByText('Start'));
+      fireEvent.mouseUp(window);
+      fireEvent.keyDown(screen.getByRole('region'), { key: 'ArrowRight' });
+      expect(container.querySelector('.xlsx-cell-active')?.textContent).toBe('Next');
+      fireEvent.keyDown(screen.getByRole('tab', { name: 'Merged' }), { key: 'ArrowRight' });
+      expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'Second' }));
+      expect(screen.getByText('Other sheet')).toBeTruthy();
+      fireEvent.keyDown(document.activeElement!, { key: 'Home' });
+      expect(screen.getByTestId('xlsx-truncated-download-btn')).toBeTruthy();
+      rerender(<XlsxPreview base64Content={btoa('invalid')} fileName="bad.xlsx" />);
+      await screen.findByRole('alert');
+      expect(container.querySelector('table')).toBeNull();
+      expect(screen.queryByTestId('xlsx-truncated-download-btn')).toBeNull();
+      rerender(preview);
+      await screen.findByText('Start');
+      expect(container.querySelector('.xlsx-cell-active')).toBeNull();
+    });
+
     it('catches truncated .xlsx before ExcelJS load with friendly error and zero console.error', async () => {
       const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const validBase64 = await createValidXlsxBase64();

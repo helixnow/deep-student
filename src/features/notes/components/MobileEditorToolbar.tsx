@@ -2,20 +2,23 @@
  * 移动端笔记编辑器底部工具条（自包含，由宿主注入 commands）。
  * 固定于 visualViewport 底部，键盘弹出时贴键盘上沿。
  *
- * 信息架构（对标 Bear 2 / Craft / Obsidian Mobile）：
- * - 上下文优先：划词选区浮现 5 大学习动作（高亮 / 挖空 / 问 AI / 引用到聊天 / 摘录到导图）；
- *   光标位于表格内时浮现表格行列增删快捷按钮
- * - 一级主行：「+」块插入 | 撤销重做 | B/I/S/行内代码/双链 `[[]]` | 标题/列表 | 缩进/块上下移动 | 工具 | 右端展开与收起键盘
- * - 「+」展开内联块插入条：插图/拍照/待办/表格/行内公式/公式块/引用/代码块/有序列表/链接/块菜单 | 分栏与康奈尔布局（末尾独立图标）
+ * 插入、撤销、重做和加粗固定，选区/列表/表格只改变中间的快捷操作。
+ * 格式与插入面板提供完整命令，表格删除仅在明确打开行列操作后提供。
  *
  * 键盘遮挡高度通过 :root CSS 变量共享给编辑器（正文 padding、浮层 max-height）：
  * - --mobile-toolbar-keyboard-offset：键盘占用高度（px）
  * - --mobile-toolbar-height：工具条自身高度（px，含展开的插入条）
  */
 
+import type { touchBlockState, TouchBlockAction } from '@/components/crepe/plugins/blockSelection';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import {
+  BACK_PRIORITY,
+  hasOpenRadixOverlayBesides,
+  registerVisibilityGuardedBackHandler,
+} from '@/app/navigation/androidBackCoordinator';
 import { DsButton } from '@/components/ui/DsButton';
 import { useIsKeyboardShown, useKeyboardInset } from '@/hooks/useKeyboardHeight';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -81,6 +84,8 @@ export type MobileEditorToolbarSelectionActions = {
   onExcerptToMindmap?: () => void;
 };
 
+export type TableUndo = { isCurrent: () => boolean; undo: () => void };
+
 /** 全部命令由宿主回调注入，不直接依赖编辑器实例 */
 export type MobileEditorToolbarCommands = {
   subscribeState?: (listener: () => void) => () => void;
@@ -113,6 +118,8 @@ export type MobileEditorToolbarCommands = {
   indent: () => void;
   outdent: () => void;
   /** 可选：上移当前块 */
+  blockSelection?: () => ReturnType<typeof touchBlockState>;
+  selectBlocks?: (action: TouchBlockAction) => void;
   moveBlockUp?: () => void;
   /** 可选：下移当前块 */
   moveBlockDown?: () => void;
@@ -136,8 +143,8 @@ export type MobileEditorToolbarCommands = {
   /** 可选：表格内上下文快捷操作 */
   addTableRow?: () => void;
   addTableColumn?: () => void;
-  deleteTableRow?: () => void;
-  deleteTableColumn?: () => void;
+  deleteTableRow?: () => TableUndo | void;
+  deleteTableColumn?: () => TableUndo | void;
   /**
    * 可选：打开编辑器内查找替换面板。宿主（NotesCrepeEditor）用
    * setIsFindReplaceOpen(true) 等现有开面板机制接线；未注入时按钮不渲染。
@@ -199,7 +206,7 @@ type ToolbarItem = {
   labelKey: string;
   defaultLabel: string;
   icon: React.ReactNode;
-  onAction: () => void;
+  onAction: () => void | TableUndo;
   isSelectionAction?: boolean;
 };
 
@@ -275,8 +282,12 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   const keyboardInset = useKeyboardInset();
   const isKeyboardShown = useIsKeyboardShown();
   const effectiveBottomOffset = isKeyboardShown ? keyboardInset : bottomOffset;
-  const [insertOpen, setInsertOpen] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [panel, setPanel] = useState<'insert' | 'format' | 'table' | null>(null);
+  const blocks = visible && commands.selectBlocks ? commands.blockSelection?.() : null;
+  const selecting = !!blocks?.count;
+  const insertOpen = panel === 'insert';
+  const expanded = panel !== null;
+  const [deletion, setDeletion] = useState<{ action: TableUndo; row: boolean } | null>(null);
   const [, refreshCommands] = useState(0);
   const subscribeState = commands.subscribeState;
   useEffect(
@@ -296,11 +307,49 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   );
 
   useEffect(() => {
-    if (!visible) { setInsertOpen(false); setExpanded(false); }
+    if (!visible) {
+      setPanel(null);
+      setDeletion(null);
+    }
   }, [visible]);
 
+  useEffect(() => {
+    if (!deletion) return;
+    const timeout = window.setTimeout(() => setDeletion(null), 4500);
+    return () => window.clearTimeout(timeout);
+  }, [deletion]);
+
+  const closePanel = useCallback(() => {
+    if (hasOpenRadixOverlayBesides(null)) return false;
+    if (selecting) {
+      commands.selectBlocks?.('finish');
+      return true;
+    }
+    const root = rootRef.current;
+    const layouts = root?.querySelector<HTMLDetailsElement>('.mobile-editor-toolbar__layouts[open]');
+    if (layouts) {
+      if (layouts.contains(document.activeElement)) {
+        layouts.querySelector('summary')?.focus({ preventScroll: true });
+      }
+      layouts.open = false;
+      return true;
+    }
+    if (root?.querySelector('.mobile-editor-toolbar__insert-row')?.contains(document.activeElement)) {
+      root.querySelector<HTMLButtonElement>(panel === 'table' ? '[data-action="table-actions"]' : '[data-action="insert-toggle"]')?.focus({ preventScroll: true });
+    } else if (root?.querySelector('.mobile-editor-toolbar__scroller')?.contains(document.activeElement)) {
+      root.querySelector<HTMLButtonElement>('.mobile-editor-toolbar__expand')?.focus({ preventScroll: true });
+    }
+    setPanel(null);
+    return true;
+  }, [panel, selecting, commands]);
+
+  useLayoutEffect(() => {
+    if (visible && selecting && expanded) setPanel(null);
+    if (visible && (expanded || selecting)) return registerVisibilityGuardedBackHandler(rootRef, closePanel, BACK_PRIORITY.overlay);
+  }, [visible, expanded, selecting, closePanel]);
+
   useEventRegistry(
-    expanded
+    visible && expanded
       ? [
           {
             target: 'document',
@@ -308,18 +357,12 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
             listener: (rawEvent) => {
               const event = rawEvent as KeyboardEvent;
               if (event.key !== 'Escape' || event.defaultPrevented || isComposingKeyEvent(event)) return;
-              event.preventDefault();
-              setInsertOpen(false);
-              setExpanded(false);
-              const root = rootRef.current;
-              if (root?.querySelector('.mobile-editor-toolbar__insert-row')?.contains(document.activeElement)) {
-                root.querySelector<HTMLButtonElement>('[data-action="insert-toggle"]')?.focus();
-              }
+              if (closePanel()) event.preventDefault();
             },
           },
         ]
       : [],
-    [expanded],
+    [visible, expanded, closePanel],
   );
 
   const readStabilizedBottomOffset = useCallback((): number => {
@@ -369,14 +412,14 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       rootStyle.setProperty('--mobile-toolbar-height', `${toolbar?.offsetHeight ?? 52}px`);
     updateHeight();
     // Expanded rows reflow on rotation/window resize even if keyboard offset is unchanged.
-    const observer = new ResizeObserver(updateHeight);
-    if (toolbar) observer.observe(toolbar);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updateHeight);
+    if (toolbar) observer?.observe(toolbar);
     return () => {
-      observer.disconnect();
+      observer?.disconnect();
       rootStyle.removeProperty('--mobile-toolbar-keyboard-offset');
       rootStyle.removeProperty('--mobile-toolbar-height');
     };
-  }, [visible, effectiveBottomOffset, insertOpen, expanded]);
+  }, [visible, effectiveBottomOffset, panel, deletion]);
 
   const resolvedSelectionActions = selectionActionsProp ?? commands.selectionActions;
   const effectiveHasSelection = visible && (hasSelectionProp ?? commands.hasSelection?.() ?? false);
@@ -384,12 +427,16 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   const inList = activeStates?.bullet || activeStates?.task || activeStates?.ordered;
   const context = effectiveHasSelection ? 'selection' : effectiveInTable ? 'table' : inList ? 'list' : 'text';
 
+  useLayoutEffect(() => {
+    if (panel === 'table' && !effectiveInTable) setPanel(null);
+  }, [panel, effectiveInTable]);
+
   // 横滚过的旧工具条不能遮住新上下文的首组操作；同一列表中连续编辑则保持原位置。
   useLayoutEffect(() => {
     if (!visible || !scrollerRef.current) return;
     scrollerRef.current.scrollLeft = 0;
     scrollerRef.current.scrollTop = 0;
-  }, [visible, context, expanded, insertOpen]);
+  }, [visible, context, panel]);
 
   if (!visible) return null;
 
@@ -552,39 +599,33 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       }] : []),
     ],
   };
+  const pinned: ToolbarItem[] = [
+    { id: 'undo', labelKey: 'notes:mobileToolbar.undo', defaultLabel: '撤销',
+      icon: <ArrowCounterClockwise size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />, onAction: commands.undo },
+    { id: 'redo', labelKey: 'notes:mobileToolbar.redo', defaultLabel: '重做',
+      icon: <ArrowClockwise size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />, onAction: commands.redo },
+    { id: 'bold', labelKey: 'notes:mobileToolbar.bold', defaultLabel: '粗体',
+      icon: <TextB size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />, onAction: commands.toggleBold },
+  ];
+  const tableLabel = tr('notes:mobileToolbar.tableActions', '行列操作');
   const groups: ToolbarGroup[] = [
-    ...(selectionItems.length > 0 ? [{ id: 'selection', items: selectionItems }] : []),
-    ...(tableContextItems.length > 0 ? [{ id: 'table-context', items: tableContextItems }] : []),
-    {
-      id: 'history',
-      items: [
-        {
-          id: 'undo',
-          labelKey: 'notes:mobileToolbar.undo',
-          defaultLabel: '撤销',
-          icon: <ArrowCounterClockwise size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.undo,
-        },
-        {
-          id: 'redo',
-          labelKey: 'notes:mobileToolbar.redo',
-          defaultLabel: '重做',
-          icon: <ArrowClockwise size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.redo,
-        },
-      ],
-    },
+    ...(blocks?.count === 0 && !effectiveInTable && commands.selectBlocks ? [{
+      id: 'blocks', items: [{
+        id: 'select-blocks', labelKey: 'notes:mobileToolbar.selectBlocks', defaultLabel: '选择块',
+        icon: <SquaresFour size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+        onAction: () => { setPanel(null); commands.selectBlocks?.('start'); },
+      }],
+    }] : []),
+    ...(selectionItems.length ? [{ id: 'selection', items: selectionItems }] : []),
+    ...(tableContextItems.length ? [{ id: 'table-context', items: [{
+      id: 'table-actions', labelKey: 'notes:mobileToolbar.tableActions', defaultLabel: '行列操作',
+      icon: <Table size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
+      onAction: () => setPanel(panel === 'table' ? null : 'table'),
+    }] }] : []),
     ...(inList ? [indentGroup] : []),
     {
       id: 'inline',
       items: [
-        {
-          id: 'bold',
-          labelKey: 'notes:mobileToolbar.bold',
-          defaultLabel: '粗体',
-          icon: <TextB size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
-          onAction: commands.toggleBold,
-        },
         {
           id: 'italic',
           labelKey: 'notes:mobileToolbar.italic',
@@ -707,6 +748,14 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
         ]
       : []),
   ];
+
+  // Only mount a short contextual rail during typing: command availability may
+  // resolve ProseMirror block selections on every dispatch.
+  const compactGroup = panel === 'table' ? 'table-context'
+    : selectionItems.length ? 'selection'
+      : tableContextItems.length ? 'table-context'
+        : inList ? 'indent' : 'inline';
+  const displayed = panel === 'format' ? groups : groups.filter(group => group.id === compactGroup);
 
   // 高频优先插入条：插图 → 拍照 → 待办 → 表格 → 行内公式 → 公式块 → 引用 → 代码块 → 有序列表 → 链接 → 块菜单 → 6 项分栏/康奈尔布局（末尾独立图标）
   const layoutInsertSpecs: Array<{
@@ -901,7 +950,9 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       isToggleable && (activeFromProps ?? commands.isActionActive?.(item.id)),
     );
     const destructive = item.id === 'table-del-row' || item.id === 'table-del-col';
-    const showLabel = expanded || Boolean(item.isSelectionAction) || destructive;
+    const isPinned = pinned.includes(item);
+    const tableToggle = item.id === 'table-actions';
+    const showLabel = !isPinned && (expanded || Boolean(item.isSelectionAction) || destructive || tableToggle);
     return (
       <DsButton
         key={item.id}
@@ -909,12 +960,13 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
         className="mobile-editor-toolbar__btn"
         aria-label={label}
         aria-pressed={isToggleable ? isActive : undefined}
+        aria-expanded={tableToggle ? panel === 'table' : undefined}
         data-action={item.id}
         data-destructive={destructive || undefined}
         data-active={isActive ? 'true' : undefined}
         data-selection-action={item.isSelectionAction ? 'true' : undefined}
         disabled={(item.id === 'strikethrough' && !commands.toggleStrikethrough)
-          || (commands.canExecute && !commands.canExecute(item.id))}
+          || (!tableToggle && commands.canExecute && !commands.canExecute(item.id))}
         // 避免点按钮抢走编辑器焦点（触屏走 pointer/touch，不触发 mousedown）
         onMouseDown={preventFocusSteal}
         onPointerDown={preventFocusSteal}
@@ -930,18 +982,19 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   const renderInsertButton = (item: ToolbarItem) => renderButton(item, {
     onClick: () => {
       item.onAction();
-      setInsertOpen(false);
-      setExpanded(false);
+      setPanel(null);
     },
   });
 
   if (typeof document === 'undefined') return null;
 
   const isKeyboardOpen = isKeyboardShown || effectiveBottomOffset > 0;
-  const isCollapsed = collapsed && !isKeyboardOpen && !expanded && !effectiveHasSelection;
+  const showDeletion = deletion?.action.isCurrent() && !expanded;
+  const isCollapsed = !selecting && collapsed && !isKeyboardOpen && !expanded && !effectiveHasSelection && !showDeletion;
   const showDismissKeyboard = Boolean(commands.dismissKeyboard) || isKeyboardOpen;
 
   const handleDismissKeyboard = () => {
+    setPanel(null);
     if (commands.dismissKeyboard) {
       commands.dismissKeyboard();
       return;
@@ -959,12 +1012,13 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       role="toolbar"
       aria-label={toolbarLabel}
       data-testid="mobile-editor-toolbar"
-      data-context={context}
+      data-context={selecting ? 'blocks' : context}
       data-collapsed={isCollapsed ? 'true' : undefined}
       data-keyboard-open={isKeyboardOpen ? 'true' : undefined}
       aria-hidden={isCollapsed || undefined}
       {...(isCollapsed ? ({ inert: '' } as unknown as React.HTMLAttributes<HTMLDivElement>) : {})}
       data-expanded={expanded ? 'true' : undefined}
+      data-panel={panel ?? undefined}
       data-inserting={insertOpen ? 'true' : undefined}
       data-has-selection={effectiveHasSelection ? 'true' : undefined}
       style={
@@ -973,6 +1027,48 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
         } as React.CSSProperties
       }
     >
+      {selecting && blocks ? (
+        <div className="mobile-editor-toolbar__blocks">
+          {([
+            ['previous', tr('notes:mobileToolbar.selectPrevious', '向上选'), <CaretUp key="previous" size={18} />],
+            ['next', tr('notes:mobileToolbar.selectNext', '向下选'), <CaretDown key="next" size={18} />],
+            ['up', tr('notes:mobileToolbar.moveBlockUp', '上移块'), <ArrowUp key="up" size={18} />],
+            ['down', tr('notes:mobileToolbar.moveBlockDown', '下移块'), <ArrowDown key="down" size={18} />],
+          ] as const).map(([action, label, icon]) => (
+            <DsButton key={action} variant="ghost" className="mobile-editor-toolbar__btn"
+              data-action={'block-' + action} aria-label={label} disabled={!blocks[action]}
+              onPointerDown={preventFocusSteal} onMouseDown={preventFocusSteal}
+              onClick={() => commands.selectBlocks?.(action)}>
+              {icon}<span>{label}</span>
+            </DsButton>
+          ))}
+          <DsButton variant="ghost" className="mobile-editor-toolbar__btn" data-action="block-finish"
+            onPointerDown={preventFocusSteal} onMouseDown={preventFocusSteal} onClick={closePanel}>
+            <span aria-live="polite">{t('notes:mobileToolbar.selectedCount', { count: blocks.count, defaultValue: '{{count}} 块' })}</span>
+            <span>{tr('notes:mobileToolbar.finishSelection', '完成')}</span>
+          </DsButton>
+        </div>
+      ) : <>
+      {showDeletion && deletion && (
+        <div className="mobile-editor-toolbar__notice" role="status">
+          {deletion.row ? tr('notes:mobileToolbar.tableRowDeleted', '已删除行') : tr('notes:mobileToolbar.tableColumnDeleted', '已删除列')}
+          <DsButton variant="ghost" data-action="undo-table-delete" onPointerDown={preventFocusSteal}
+            onMouseDown={preventFocusSteal} onClick={() => { deletion.action.undo(); setDeletion(null); }}>
+            {tr('notes:mobileToolbar.undo', '撤销')}
+          </DsButton>
+        </div>
+      )}
+      {panel === 'table' && (
+        <div className="mobile-editor-toolbar__insert-row scrollbar-none" role="group" aria-label={tableLabel}>
+          {tableContextItems.map(item => renderButton(item, {
+            onClick: () => {
+              const action = item.onAction();
+              if (action) setDeletion({ action, row: item.id === 'table-del-row' });
+              setPanel(null);
+            },
+          }))}
+        </div>
+      )}
       {insertOpen && (
         <div
           className="mobile-editor-toolbar__insert-row scrollbar-none"
@@ -1001,28 +1097,21 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           data-active={insertOpen ? 'true' : undefined}
           onMouseDown={preventFocusSteal}
           onPointerDown={preventFocusSteal}
-          onClick={() => {
-            const next = !insertOpen;
-            setInsertOpen(next);
-            setExpanded(next);
-          }}
+          onClick={() => setPanel(insertOpen ? null : 'insert')}
         >
           <Plus size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />
           <span>{insertLabel}</span>
         </DsButton>
+        <div className="mobile-editor-toolbar__pinned">
+          {pinned.map(item => renderButton(item))}
+        </div>
         <div
           ref={scrollerRef}
           className="mobile-editor-toolbar__scroller scrollbar-none min-w-0 flex-1 overflow-x-auto"
           data-testid="mobile-editor-toolbar-scroller"
         >
-          {groups.map((group) => (
+          {displayed.map((group) => (
             <React.Fragment key={group.id}>
-              <span
-                className="mobile-editor-toolbar__sep"
-                role="separator"
-                aria-hidden="true"
-                data-testid="mobile-editor-toolbar-sep"
-              />
               {group.items.map((item) => renderButton(item))}
             </React.Fragment>
           ))}
@@ -1039,10 +1128,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
             aria-expanded={expanded}
             onMouseDown={preventFocusSteal}
             onPointerDown={preventFocusSteal}
-            onClick={() => {
-              setExpanded((value) => !value);
-              setInsertOpen(false);
-            }}
+            onClick={() => setPanel(expanded ? null : 'format')}
           >
             {expanded ? <CaretDown size={ICON_SIZE} aria-hidden /> : <CaretUp size={ICON_SIZE} aria-hidden />}
             <span>{expanded ? tr('notes:mobileToolbar.fold', '收起') : tr('notes:mobileToolbar.format', '格式')}</span>
@@ -1062,6 +1148,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           )}
         </div>
       </div>
+      </>}
     </div>,
     document.body,
   );

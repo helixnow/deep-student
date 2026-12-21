@@ -53,12 +53,15 @@ describe('fuzzyMatchNotes / buildAutocompleteItems', () => {
 
   it('adds create item when query has no exact title match', () => {
     const items = buildAutocompleteItems(notes, '新笔记', 8);
-    expect(items.some((i) => i.kind === 'create' && i.title === '新笔记')).toBe(true);
+    expect(items.map(item => item.kind)).toEqual(['create', 'pending']);
+    expect(items.every(item => item.insert.target === '新笔记')).toBe(true);
   });
 
   it('omits create when exact title exists', () => {
     const items = buildAutocompleteItems(notes, '高等数学', 8);
     expect(items.every((i) => i.kind === 'note')).toBe(true);
+    const same = buildAutocompleteItems([{ id: '4', title: 'Physics' }], 'PHYSICS', 8);
+    expect(same.map(item => item.kind)).toEqual(['note']);
   });
 
   it('splits query into target / heading / label parts', () => {

@@ -44,7 +44,7 @@ export const RecoveryShell: React.FC<RecoveryShellProps> = ({
   return (
     <div
       data-recovery-shell="true"
-      className="flex h-screen min-h-0 flex-col overflow-hidden bg-background text-foreground"
+      className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background text-foreground"
       // 恢复壳挂载在 App shell 之外，--mobile-safe-area-* 需在本树根部自行定义
       style={getMobileShellCssVars() as React.CSSProperties}
     >
@@ -61,13 +61,13 @@ export const RecoveryShell: React.FC<RecoveryShellProps> = ({
             {t('data:recovery.shell_title')}
           </div>
           {debugPreview && (
-            <span className="rounded-full bg-warning/10 px-2 py-0.5 text-[11px] font-medium text-warning">
+            <span className="rounded-full bg-warning/10 px-2 py-0.5 text-2xs font-medium text-warning">
               {t('data:recovery.debug_preview_badge')}
             </span>
           )}
         </div>
         {debugPreview && (
-          <DsButton className="mr-2 [@media(pointer:coarse)]:!min-h-11" size="sm" variant="ghost" onClick={onDebugExit}>
+          <DsButton className="mr-2" size="sm" variant="ghost" onClick={onDebugExit}>
             {t('data:recovery.debug_exit_preview')}
           </DsButton>
         )}
@@ -76,26 +76,17 @@ export const RecoveryShell: React.FC<RecoveryShellProps> = ({
 
       <CustomScrollArea className="min-h-0 flex-1">
         <main className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-6 sm:py-10 lg:px-8">
-          {mobileIncident ? <MobileRestoreRecovery incident={mobileIncident} /> : <>
-          <div className="mb-7 max-w-3xl">
-            <p className="text-xs font-medium uppercase tracking-[0.16em] text-primary">
-              {t('data:recovery.eyebrow')}
-            </p>
-            <h1 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">
-              {t('data:recovery.startup_title')}
-            </h1>
-            <p className="mt-3 text-sm leading-6 text-muted-foreground sm:text-base">
-              {t('data:recovery.startup_description')}
-            </p>
-          </div>
-
-          <RecoveryCenter
-            mode="startup"
-            initialStatus={status}
-            debugPreview={debugPreview}
-            onDebugExit={onDebugExit}
-          />
-          </>}
+          {mobileIncident ? (
+            <MobileRestoreRecovery key={mobileIncident.id} incident={mobileIncident} />
+          ) : (
+            <RecoveryCenter
+              key={status.incident?.id}
+              mode="startup"
+              initialStatus={status}
+              debugPreview={debugPreview}
+              onDebugExit={onDebugExit}
+            />
+          )}
         </main>
       </CustomScrollArea>
     </div>

@@ -12,13 +12,12 @@ function findScrollRoot(element: HTMLElement | null): HTMLElement | null {
   let current = element?.parentElement ?? null;
 
   while (current && current !== document.body) {
-    const style = window.getComputedStyle(current);
-    const overflowY = style.overflowY;
-    const overflowX = style.overflowX;
-    const scrollsY = /(auto|scroll|overlay)/.test(overflowY) && current.scrollHeight > current.clientHeight;
-    const scrollsX = /(auto|scroll|overlay)/.test(overflowX) && current.scrollWidth > current.clientWidth;
-
-    if (scrollsY || scrollsX || current.dataset.slot === 'scroll-area') {
+    // A new message may not overflow until later chunks arrive. Bind to the same
+    // vertical scrolling viewport as sticky positioning, never a horizontal code pane.
+    const { overflowY } = window.getComputedStyle(current);
+    if (/^(auto|scroll|overlay)$/.test(overflowY) ||
+        current.hasAttribute('data-overlayscrollbars-viewport') ||
+        current.classList.contains('scroll-area--native')) {
       return current;
     }
 

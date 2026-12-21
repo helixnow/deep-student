@@ -7,7 +7,8 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { cancelPdfProcessing } from '@/api/vfsPdfProcessingApi';
 import { logAttachment } from '../../debug/chatV2Logger';
 import { modeRegistry } from '../../registry';
-import { usePdfProcessingStore } from '@/features/pdf/stores/pdfProcessingStore';
+import { TERMINAL_STAGES, usePdfProcessingStore } from '@/features/pdf/stores/pdfProcessingStore';
+import { refreshPdfProcessingStatus } from '@/hooks/usePdfProcessingProgress';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { revokeAttachmentBlobUrls } from './attachmentBlobUtils';
 import { resetTransientRuntimes } from './transientRuntimeRegistry';
@@ -24,14 +25,28 @@ const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'in
  * remove/clear 语义收敛（SSOT）：取消后端 PDF 处理属于"移除附件"动作本身，
  * 由 store 统一 fire-and-forget，UI 只负责传 id，不再各自补偿取消/释放逻辑。
  */
-function cancelAttachmentProcessing(attachmentId: string, sourceId: string): void {
-  void cancelPdfProcessing(sourceId).catch((error) => {
+function cancelAttachmentProcessing(attachmentId: string, sourceId: string): boolean {
+  const store = usePdfProcessingStore.getState();
+  const previous = store.get(sourceId);
+  // A PDF reader can still be using the page status after the chat removes its chip.
+  const canClear = !previous || previous.mediaType === 'image';
+  const reportError = (error: unknown) => {
     logAttachment('store', 'cancel_processing_failed', {
       attachmentId,
       sourceId,
       error: getErrorMessage(error),
     }, 'warning');
-  });
+  };
+  void cancelPdfProcessing(sourceId).catch(reportError).then((cancelled) => {
+    if (cancelled === undefined || canClear || TERMINAL_STAGES.has(previous.stage)) return;
+    if (store.get(sourceId) !== previous) return;
+    return refreshPdfProcessingStatus(
+      sourceId,
+      () => store.get(sourceId) === previous,
+      cancelled ? { stage: 'cancelled' } : undefined,
+    );
+  }).catch(reportError);
+  return canClear;
 }
 
 export function createSessionActions(
@@ -210,13 +225,9 @@ export function createSessionActions(
         !remainingAttachments.some((a) => a.sourceId === attachment.sourceId) &&
         !isAttachmentSourceShared(attachment.sourceId)
       ) {
-        cancelAttachmentProcessing(attachmentId, attachment.sourceId);
-        usePdfProcessingStore.getState().remove(attachment.sourceId);
-        logAttachment('store', 'processing_store_cleanup', {
-          sourceId: attachment.sourceId,
-          attachmentId,
-        });
-        console.log('[ChatStore] removeAttachment: Removed pdfProcessingStore status for sourceId', attachment.sourceId);
+        if (cancelAttachmentProcessing(attachmentId, attachment.sourceId)) {
+          usePdfProcessingStore.getState().remove(attachment.sourceId);
+        }
       }
 
       set((s) => ({
@@ -249,11 +260,13 @@ export function createSessionActions(
         attachments: attachmentInfo,
       });
 
-      const sourceIds: string[] = [];
+      const sourceIds = new Set<string>();
       for (const att of state.attachments) {
-        if (att.sourceId && !sourceIds.includes(att.sourceId) && !isAttachmentSourceShared(att.sourceId)) {
-          sourceIds.push(att.sourceId);
-          cancelAttachmentProcessing(att.id, att.sourceId);
+        if (att.sourceId && !sourceIds.has(att.sourceId) && !isAttachmentSourceShared(att.sourceId)) {
+          sourceIds.add(att.sourceId);
+          if (cancelAttachmentProcessing(att.id, att.sourceId)) {
+            usePdfProcessingStore.getState().remove(att.sourceId);
+          }
         }
       }
 
@@ -278,17 +291,6 @@ export function createSessionActions(
       }
       if (resourceIds.length > 0) {
         console.log('[ChatStore] clearAttachments: Removed', resourceIds.length, 'ContextRefs');
-      }
-
-      for (const sourceId of sourceIds) {
-        usePdfProcessingStore.getState().remove(sourceId);
-      }
-      if (sourceIds.length > 0) {
-        logAttachment('store', 'processing_store_batch_cleanup', {
-          sourceIds,
-          count: sourceIds.length,
-        });
-        console.log('[ChatStore] clearAttachments: Cleared', sourceIds.length, 'pdfProcessingStore entries (sourceIds)');
       }
     },
 

@@ -64,18 +64,35 @@ describe('useViewportFollowContainerResize', () => {
     const setViewport = vi.fn((next: FollowViewport) => { viewport = next; });
     const refit = vi.fn(() => true);
     const autoFitViewportRef = { current: autoFit };
-    renderHook(() => useViewportFollowContainerResize({
-      containerRef: { current: element },
+    const containerRef = { current: element };
+    let touchBranchRootId: string | undefined;
+    let touchLocationReady = false;
+    const { rerender } = renderHook((touchEditing: boolean) => useViewportFollowContainerResize({
+      containerRef,
       autoFitViewportRef,
-      enabled: true,
+      enabled: !touchEditing,
+      touchEditing,
+      touchBranchRootId,
+      touchLocationReady,
       adapter: { getViewport: () => viewport, setViewport, refit },
-    }));
+    }), { initialProps: false });
     const resize = (width: number, height: number) => {
       size = { width, height };
       roCallback?.();
     };
     return {
       resize,
+      enterBranch: (id: string, width: number, height: number) => {
+        size = { width, height };
+        touchBranchRootId = id;
+        rerender(false);
+      },
+      mountLocationBar() {
+        size = { ...size, height: size.height - 44 };
+        touchLocationReady = true;
+        rerender(false);
+      },
+      setEditing: rerender,
       setViewport,
       refit,
       autoFitViewportRef,
@@ -83,6 +100,42 @@ describe('useViewportFollowContainerResize', () => {
       pan: (next: FollowViewport) => { viewport = next; },
     };
   }
+
+  it('leaves the focus camera in control when entering a branch removes the touch path', () => {
+    const fitted = { x: 409, y: 370, zoom: 1 };
+    const h = setup(fitted, fitted);
+    h.resize(390, 752);
+    h.enterBranch('chapter', 390, 796);
+    h.resize(390, 796);
+    vi.advanceTimersByTime(RESIZE_REFIT_DEBOUNCE_MS);
+    expect(h.refit).not.toHaveBeenCalled();
+    expect(h.setViewport).toHaveBeenCalledTimes(1);
+    h.pan({ x: 10, y: 50, zoom: 1 });
+    h.resize(844, 342);
+    expect(h.getViewport()).toEqual({ x: 237, y: -177, zoom: 1 });
+  });
+
+  it('does not offset a restored viewport again when the touch location bar becomes ready', () => {
+    const restored = { x: 52, y: -474, zoom: 1.489 };
+    const h = setup(restored, null);
+    h.mountLocationBar();
+    h.resize(818, 696);
+    expect(h.getViewport()).toEqual(restored);
+    h.resize(840, 720);
+    expect(h.getViewport()).toEqual({ x: 63, y: -462, zoom: 1.489 });
+  });
+
+  it('keeps the same content under the finger when the software keyboard closes', () => {
+    const initial = { x: 14, y: 1091.5, zoom: 1 };
+    const h = setup(initial, null);
+    h.setEditing(true);
+    h.resize(818, 428);
+    h.setEditing(false);
+    h.resize(818, 740);
+    expect(h.getViewport()).toEqual(initial);
+    h.resize(740, 818);
+    expect(h.getViewport()).toEqual({ x: -25, y: 1130.5, zoom: 1 });
+  });
 
   it('re-fits after the window is tiled when the viewport is still the auto-fit one', () => {
     const fitted = { x: 409, y: 370, zoom: 0.245 };

@@ -462,6 +462,13 @@ input {
   box-shadow: var(--qa-row-active-shadow);
 }
 
+@media (forced-colors: active) {
+  .qa-row[aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
 .qa-row-icon {
   color: var(--qa-muted);
   transition: color var(--wb-hover-duration, 120ms) var(--wb-ease, ease);
@@ -730,21 +737,32 @@ input {
   }
 }
 
+/* 同名记录靠摘要区分。给命中片段留出空间，长标题时另起一行。 */
+.qa-result {
+  flex-shrink: 0;
+}
+
+.qa-result .qa-row-main {
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  padding-block: 5px;
+}
+
+.qa-result .qa-row-label {
+  max-width: 100%;
+}
+
+.qa-result .qa-row-hint {
+  flex-basis: min(100%, 24em);
+}
+
 @media (width <= 440px) {
   .qa-row:not(.qa-result) .qa-row-hint {
     display: none;
   }
 
-  /* 同名命中靠摘要区分。在窄窗先换行，再截断每行。 */
-  .qa-result .qa-row-main {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 2px;
-    padding-block: 5px;
-  }
-
-  .qa-result .qa-row-label {
-    max-width: 100%;
+  .qa-result .qa-row-hint {
+    flex-basis: 100%;
   }
 }
 

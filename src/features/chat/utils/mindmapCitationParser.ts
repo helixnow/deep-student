@@ -51,7 +51,7 @@ export interface ParsedMindmapCitation {
  * ★ 2026-02-12 扩展：支持 `mv_` 历史版本引用
  * ★ 2026-01-31 修复：ID 支持 `-` 字符（nanoid 生成的 ID 可能包含 `-`）
  */
-const MINDMAP_CITATION_PATTERN = /\[(思维导图|导图|脑图|MindMap|mindmap):((?:mm_|mv_)[a-zA-Z0-9_-]+)(?:#([^:\]\n]+))?(?::([^\]]+))?\]/gi;
+const MINDMAP_CITATION_PATTERN = /\[(思维导图|导图|脑图|MindMap|mindmap):((?:mm_|mv_)[a-zA-Z0-9_-]+)(?:#([^:[\]\r\n]+))?(?::([^[\]\r\n]+))?\]/gi;
 
 /**
  * 思维导图 ID 验证正则
@@ -140,11 +140,12 @@ export function generateMindmapCitation(mindmapId: string, title?: string, nodeH
   // 提示段不允许 `:` / `]` / 换行（会截断语法），替换为全角/空格
   const hint = nodeHint
     ?.replace(/:/g, '：')
-    .replace(/[\]\n]/g, ' ')
+    .replace(/[[\]\r\n]/g, ' ')
     .trim();
   const idPart = hint ? `${mindmapId}#${hint}` : mindmapId;
   if (title) {
-    return `[思维导图:${idPart}:${title}]`;
+    const label = title.replace(/\[/g, '［').replace(/\]/g, '］').replace(/[\r\n]+/g, ' ');
+    return `[思维导图:${idPart}:${label}]`;
   }
   return `[思维导图:${idPart}]`;
 }

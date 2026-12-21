@@ -536,118 +536,28 @@ export function getResourceCount(sourceIds: string[]): number {
 // ============================================================================
 
 /**
- * 批量获取资源（带超时和缓存）
- *
- * 优化：
- * - 使用缓存减少重复查询（基于 sourceId:hash 键）
- * - 批量调用后端减少 N+1 查询
- * - 添加超时保护
- *
- * @param refs 资源引用列表（包含 sourceId 和 resourceHash）
- * @returns sourceId -> ResolvedResource 映射
+ * 发送前一次性读取当前可见的资源。旧引用的 hash 在原地编辑和移入回收站后
+ * 都可能保持不变。保持 IPC 返回的顺序，同一来源的多个选段可以有不同内容。
  */
 export async function batchGetResources(
   refs: VfsResourceRef[]
-): Promise<Result<Map<string, ResolvedResource>, VfsError>> {
-  debugLog(LOG_PREFIX, 'batchGetResources:', refs.length, 'resources');
-
-  if (refs.length === 0) {
-    return ok(new Map());
-  }
-
-  // 检查容量
-  const capacityCheck = checkResourceCapacity(refs.length);
-  if (!capacityCheck.ok) {
-    // 🔧 P3修复：使用非空断言确保 TypeScript 正确推断错误类型
-    return err(capacityCheck.error!);
-  }
-
-  // 1. 检查缓存（使用 sourceId:hash:injectModes 作为键）
-  // ★ 2026-02 修复：缓存键需要包含 injectModes，否则不同注入模式会返回相同的缓存结果
-  const result = new Map<string, ResolvedResource>();
-  const uncachedRefs: VfsResourceRef[] = [];
-  const cacheHits: string[] = [];
-  const cacheMisses: string[] = [];
-
-  for (const ref of refs) {
-    const cacheKey = makeCacheKey(ref.sourceId, ref.resourceHash, ref.injectModes);
-    const cached = resolveCache.get(cacheKey);
-    // P2-006修复：直接获取 ResolvedResource，无需访问数组
-    if (cached) {
-      result.set(ref.sourceId, cached);
-      cacheHits.push(cacheKey);
-      debugLog(LOG_PREFIX, '✅ 缓存命中:', cacheKey);
-    } else {
-      uncachedRefs.push(ref);
-      cacheMisses.push(cacheKey);
-      debugLog(LOG_PREFIX, '❌ 缓存未命中:', cacheKey);
-    }
-  }
-
-  // 2. 输出缓存统计
-  const hitRate = refs.length > 0 ? ((cacheHits.length / refs.length) * 100).toFixed(1) : '0.0';
-  debugLog(
-    LOG_PREFIX,
-    `缓存统计: 总数=${refs.length}, 命中=${cacheHits.length}, 未命中=${cacheMisses.length}, 命中率=${hitRate}%`
-  );
-
-  // 3. 如果全部命中缓存，直接返回
-  if (uncachedRefs.length === 0) {
-    debugLog(LOG_PREFIX, '🎉 全部从缓存加载:', result.size, '个资源');
-    return ok(result);
-  }
-
-  // 4. 批量查询未缓存的资源
-  debugLog(LOG_PREFIX, '🔄 开始从后端获取:', uncachedRefs.length, '个资源');
+): Promise<Result<ResolvedResource[], VfsError>> {
+  if (refs.length === 0) return ok([]);
+  const capacity = checkResourceCapacity(refs.length);
+  if (!capacity.ok) return err(capacity.error!);
 
   try {
-    const startTime = performance.now();
-
-    // 带超时的批量查询
-    const timeoutResult = await withTimeout(
-      invoke<ResolvedResource[]>('vfs_resolve_resource_refs', { refs: uncachedRefs }),
+    return await withTimeout(
+      invoke<ResolvedResource[]>('vfs_resolve_resource_refs', { refs }),
       BATCH_QUERY_TIMEOUT_MS,
       '批量查询资源'
     );
-
-    if (!timeoutResult.ok) {
-      // 🔧 P3修复：使用非空断言确保 TypeScript 正确推断错误类型
-      return err(timeoutResult.error!);
-    }
-
-    const resolved = timeoutResult.value;
-    const duration = performance.now() - startTime;
-
-    // 5. 更新缓存和结果（使用 sourceId||hash||injectModes 作为键）
-    // ★ 2026-02 修复：缓存键需要包含 injectModes
-    // 创建 sourceId -> ref 的映射，用于获取原始 ref 的 injectModes
-    const refsBySourceId = new Map(uncachedRefs.map(r => [r.sourceId, r]));
-    
-    let cachedCount = 0;
-    for (const resource of resolved) {
-      if (resource.found) {
-        // P2-006修复：直接缓存 resource，不包装成数组
-        // 从原始 ref 获取 injectModes（后端返回的 resource 不包含 injectModes）
-        const originalRef = refsBySourceId.get(resource.sourceId);
-        const cacheKey = makeCacheKey(resource.sourceId, resource.resourceHash, originalRef?.injectModes);
-        resolveCache.set(cacheKey, resource);
-        result.set(resource.sourceId, resource);
-        debugLog(LOG_PREFIX, '💾 已缓存:', cacheKey, 'injectModes:', originalRef?.injectModes);
-        cachedCount++;
-      }
-    }
-
-    debugLog(
-      LOG_PREFIX,
-      `✅ 后端查询完成: 返回=${resolved.length}, 找到=${result.size}, 新缓存=${cachedCount}, 耗时=${duration.toFixed(0)}ms`
-    );
-    return ok(result);
   } catch (caughtError: unknown) {
-    debugError(LOG_PREFIX, '❌ 批量查询失败:', caughtError);
+    debugError(LOG_PREFIX, '批量查询失败', caughtError);
     return err(toVfsError(
       caughtError,
       i18n.t('chat_module:vfs_inject.batch_query_failed', { defaultValue: '批量查询资源失败' }),
-      { refs: uncachedRefs }
+      { sourceIds: refs.map(ref => ref.sourceId) }
     ));
   }
 }

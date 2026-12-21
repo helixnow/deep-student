@@ -35,7 +35,7 @@ export function useUnifiedNavigation(currentView: CurrentView, setCurrentView: S
 
   // 📁 Learning Hub 内部导航（使用全局订阅，因为 App.tsx 在 Provider 外部）
   const [learningHubNav, setLearningHubNav] = useState(() => getGlobalLearningHubNavigation());
-  const isInLearningHub = currentView === 'learning-hub';
+  const isInLearningHub = !workbenchActive && currentView === 'learning-hub';
 
   // 订阅 Learning Hub 导航状态变化
   useEffect(() => {
@@ -67,7 +67,7 @@ export function useUnifiedNavigation(currentView: CurrentView, setCurrentView: S
 
   const unifiedCanGoBack =
     ((isInLearningHub || isWorkbenchFilesFocused) && finderCanBack)
-    || (!isWorkbenchFilesFocused && navigationHistory.canGoBack);
+    || (!workbenchActive && navigationHistory.canGoBack);
   const unifiedCanGoForward = (() => {
     if (isInLearningHub) {
       // 通过页面级导航抵达 LH 且页面级有前进 → 页面级前进优先
@@ -79,8 +79,8 @@ export function useUnifiedNavigation(currentView: CurrentView, setCurrentView: S
         return true;
       }
     }
-    if (isWorkbenchFilesFocused) {
-      return finderCanForward;
+    if (workbenchActive) {
+      return isWorkbenchFilesFocused && finderCanForward;
     }
     return navigationHistory.canGoForward;
   })();
@@ -99,14 +99,14 @@ export function useUnifiedNavigation(currentView: CurrentView, setCurrentView: S
       }
       return;
     }
-    // files 聚焦且 finder 已见底：勿用页面级 history 偷换视图
-    if (isWorkbenchFilesFocused) {
+    // 工作台窗口有自己的历史，不能回退隐藏的经典壳或其他窗口。
+    if (workbenchActive) {
       return;
     }
     pageNavInProgressRef.current = true;
     navigationHistory.goBack();
     pageNavInProgressRef.current = false;
-  }, [isInLearningHub, isWorkbenchFilesFocused, learningHubNav, navigationHistory]);
+  }, [isInLearningHub, isWorkbenchFilesFocused, learningHubNav, navigationHistory, workbenchActive]);
   const unifiedGoForward = useCallback(() => {
     if (isInLearningHub) {
       // 🐛 BUG-1: 通过页面级导航抵达 LH 且页面级有前进 → 页面级前进优先
@@ -122,14 +122,14 @@ export function useUnifiedNavigation(currentView: CurrentView, setCurrentView: S
         return;
       }
     }
-    if (isWorkbenchFilesFocused) {
-      if (learningHubNav?.canGoForward) {
+    if (workbenchActive) {
+      if (isWorkbenchFilesFocused && learningHubNav?.canGoForward) {
         learningHubNav.goForward();
       }
       return;
     }
     navigationHistory.goForward();
-  }, [isInLearningHub, isWorkbenchFilesFocused, learningHubNav, navigationHistory]);
+  }, [isInLearningHub, isWorkbenchFilesFocused, learningHubNav, navigationHistory, workbenchActive]);
   
   // ⌨️ 键盘和鼠标快捷键支持
   useNavigationShortcuts({

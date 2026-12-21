@@ -92,6 +92,24 @@ afterEach(() => {
 });
 
 describe('highlight scanner & decorations', () => {
+  it('reanchors reused blocks after insert, duplicate, mark change and undo', () => {
+    const paragraph = (text: string) => testSchema.node('paragraph', null, testSchema.text(text));
+    const item = paragraph('==核心==');
+    const prefix = paragraph('new');
+    const make = (...nodes: typeof item[]) => testSchema.node('doc', null, nodes);
+    const old = make(item);
+    const [first] = findHighlightMatches(old);
+    expect(first.matchStart).toBe(1);
+    first.matchStart = 500;
+    const moved = make(prefix, item, item);
+    expect(findHighlightMatches(moved).map(m => m.matchStart)).toEqual([
+      prefix.nodeSize + 1, prefix.nodeSize + item.nodeSize + 1,
+    ]);
+    const code = item.copy(item.content.replaceChild(0, item.firstChild!.mark([testSchema.marks.code.create()])));
+    expect(findHighlightMatches(make(code))).toEqual([]);
+    expect(findHighlightMatches(old)[0].matchStart).toBe(1);
+  });
+
   it('decorates a single ==foo== span with mark and delimiter spans', () => {
     const doc = testSchema.node('doc', null, [
       testSchema.node('paragraph', null, [testSchema.text('Hello ==foo== world')]),

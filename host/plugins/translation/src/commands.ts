@@ -9,7 +9,7 @@ import { AppError } from '../../../platform/errors/api.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import type { LLMManager } from '../../llm/api.ts';
 import type {
-  ChatTranslationEvent, ChatTranslationRequest, StreamStatus, TranslationCandidate,
+  ChatTranslationEvent, ChatTranslationRequest, SegmentRequest, StreamStatus, TranslationCandidate,
   TranslationCandidatesEvent, TranslationCandidatesResponse, TranslationEvent, TranslationHost,
   TranslationRequest, TranslationResponse, StreamFailure,
 } from '../api.ts';
@@ -128,13 +128,14 @@ class LazyTranslationHost implements TranslationHost {
   }
 
   async stream(
-    request: { system_prompt: string; user_prompt: string; timeout_ms: number },
+    request: SegmentRequest,
     onChunk: (chunk: string) => void,
   ): Promise<StreamStatus> {
     const { config, apiKey } = await this.model();
     const options: StreamOptions = {
       ...defaultStreamOptions(),
       totalTimeoutMs: request.timeout_ms,
+      segmented: request.segmented,
     };
     try {
       return await streamTranslate({
@@ -143,9 +144,7 @@ class LazyTranslationHost implements TranslationHost {
         runtime: this.runtime,
       });
     } catch (error) {
-      if (error instanceof StreamError) {
-        throw new StreamError(error.message, error.code, error.retriable);
-      }
+      if (error instanceof StreamError) throw error;
       throw new StreamError(messageOf(error), 'internal', false);
     }
   }

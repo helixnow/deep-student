@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { VfsErrorCode } from '@/shared/result';
+import { VfsErrorCode, toVfsError } from '@/shared/result';
 import { AdaptiveConcurrencyLimiter, withTimeout } from '@/utils/concurrency';
 import {
   LRUCache,
@@ -170,6 +170,15 @@ describe('容量检查', () => {
       expect(result.error.context?.count).toBe(100);
       expect(result.error.context?.maxCount).toBe(MAX_CONTEXT_RESOURCES);
     }
+  });
+
+  it('distinguishes limits on selected items from disk exhaustion', () => {
+    const result = checkResourceCapacity(30, 20);
+    if (result.ok) throw new Error('selection was expected to exceed the limit');
+    expect(result.error.toUserMessage()).toBe(result.error.message);
+    const batch = toVfsError('批量操作数量超出限制：最多允许 100 个，实际 103 个');
+    expect(batch.code).toBe(VfsErrorCode.VALIDATION);
+    expect(toVfsError('No space left on device').code).toBe(VfsErrorCode.CAPACITY_EXCEEDED);
   });
 
   it('应该支持自定义最大数量', () => {

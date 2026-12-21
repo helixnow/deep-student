@@ -1,5 +1,5 @@
 import { preferredScrollBehavior } from '@/styles/motion-springs';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useIframeTextSelection } from '@/shared/selection';
 import { PdfSelectionActions } from '@/features/pdf/components/PdfSelectionActions';
 import { useTranslation } from 'react-i18next';
@@ -26,6 +26,7 @@ import { isImeComposing } from '@/utils/keyboard';
 import {
   EPUB_SEARCH_RESULT_LIMIT,
   loadEpubBook,
+  markEpubSearchHits,
   renderEpubChapter,
   resolveEpubNavigation,
   searchEpubBook,
@@ -85,14 +86,42 @@ export interface EpubPreviewProps {
   hideTitle?: boolean;
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function handleOptionKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || isImeComposing(event)) return;
+  const options = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="radio"]'));
+  const index = options.indexOf(event.target as HTMLButtonElement);
+  if (index < 0) return;
+  let next: number;
+  switch (event.key) {
+    case 'Home': next = 0; break;
+    case 'End': next = options.length - 1; break;
+    case 'ArrowRight':
+    case 'ArrowDown': next = (index + 1) % options.length; break;
+    case 'ArrowLeft':
+    case 'ArrowUp': next = (index + options.length - 1) % options.length; break;
+    default: return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  options[next].focus({ preventScroll: true });
+  options[next].click();
+}
+
+function scrollToFragment(document: Document, fragment: string, behavior: ScrollBehavior = 'auto') {
+  const target = document.getElementById(fragment) ?? document.getElementsByName(fragment)[0];
+  target?.scrollIntoView({ block: 'start', behavior });
 }
 
 /** 阅读器容器窄于此宽度时目录默认收起（正文至少留出舒适的阅读宽度） */
 const EPUB_COMPACT_WIDTH_PX = 1040;
 
-const EpubPreview: React.FC<EpubPreviewProps> = ({
+// Each resource owns its iframe, pending navigation, selection and debounced writes.
+// A new resource must never see the previous reader, even for a single render.
+const EpubPreview: React.FC<EpubPreviewProps> = (props) => (
+  <EpubReader key={props.resourceId} {...props} />
+);
+
+const EpubReader: React.FC<EpubPreviewProps> = ({
   base64Content,
   fileName,
   resourceId,
@@ -108,10 +137,8 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   // 700-767px 区间会与 EpubPreview.css 的移动样式及全局移动壳分叉
   const isNarrow = useIsMobile();
   const storageKey = `epub-reader:${resourceId}`;
-  // 初始位置 = 本机 localStorage 状态 × metadata 章节级进度（时间戳合并）。
-  // 依赖刻意只留 storageKey：metadataProgress 在每次进度落盘后都会变化，
-  // 若进依赖会让下方按 initialState 身份重置的加载 effect 反复重载整本书。
-  const initialState = useMemo(() => {
+  // 只在打开资源时合并位置。父层回写的 metadata 不应重载正文。
+  const [initialState] = useState(() => {
     let raw: string | null = null;
     try {
       raw = localStorage.getItem(storageKey);
@@ -121,10 +148,12 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     const local = parseEpubReaderState(raw);
     const location = resolveInitialEpubLocation(local, metadataProgress);
     return { ...local, ...location };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storageKey]);
+  });
   const rootRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const focusFrameOnLoadRef = useRef(false);
   const tocRef = useRef<HTMLDivElement>(null);
   const iframeCleanupRef = useRef<(() => void) | null>(null);
   const loadedChapterRef = useRef<number | null>(null);
@@ -133,16 +162,22 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   const pendingRevokeBatchesRef = useRef<Array<{ retireOnGeneration: number; urls: string[] }>>([]);
   const pendingFragmentRef = useRef<string | null>(null);
   const pendingSearchRef = useRef<{ query: string; matchIndex: number } | null>(null);
-  const restoreProgressRef = useRef(initialState.chapterProgress);
   const chapterProgressRef = useRef(initialState.chapterProgress);
-  const renderedChapterRef = useRef<number | null>(null);
-  const frameMarksRef = useRef<HTMLElement[]>([]);
+  const frameMarksRef = useRef<Element[][]>([]);
   const persistStateRef = useRef<PersistedReaderState>({ ...initialState });
+  const persistPendingRef = useRef(false);
+  const lastReportedChapterRef = useRef(initialState.chapterIndex);
+  const reportRef = useRef(onProgressChange);
+  reportRef.current = onProgressChange;
   const persistTimerRef = useRef(0);
   const [book, setBook] = useState<EpubBookModel | null>(null);
-  const [srcDoc, setSrcDoc] = useState('');
-  const [frameGeneration, setFrameGeneration] = useState(0);
+  const [preparedFrame, setPreparedFrame] = useState<{
+    chapterIndex: number;
+    generation: number;
+    srcDoc: string;
+  } | null>(null);
   const [chapterIndex, setChapterIndex] = useState(initialState.chapterIndex);
+  const [activeFragment, setActiveFragment] = useState<string>();
   const [chapterProgress, setChapterProgress] = useState(initialState.chapterProgress);
   const [theme, setTheme] = useState<ReaderTheme>(initialState.theme);
   const [fontScale, setFontScale] = useState(initialState.fontScale);
@@ -150,6 +185,8 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   const [lineHeight, setLineHeight] = useState(initialState.lineHeight);
   const [pageMargin, setPageMargin] = useState(initialState.pageMargin);
   const [appDark, setAppDark] = useState(() => document.documentElement.classList.contains('dark'));
+  const [narrowColumn, setNarrowColumn] = useState(false);
+  const compactToolbar = isNarrow || narrowColumn;
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarMode, setSidebarMode] = useState<'toc' | 'search'>('toc');
   const [searchQuery, setSearchQuery] = useState('');
@@ -157,11 +194,34 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   const [activeResultIndex, setActiveResultIndex] = useState(-1);
   const [frameMatch, setFrameMatch] = useState<{ current: number; total: number } | null>(null);
   const [searching, setSearching] = useState(false);
+  const [searchFailed, setSearchFailed] = useState(false);
+  const [searchAttempt, setSearchAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadGeneration, setReloadGeneration] = useState(0);
 
   const resolvedTheme: 'light' | 'sepia' | 'dark' = theme === 'app' ? (appDark ? 'dark' : 'light') : theme;
+
+  const closeSidebar = useCallback(() => {
+    setSidebarOpen(false);
+    sidebarToggleRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const openSearch = useCallback(() => {
+    setSidebarOpen(true);
+    setSidebarMode('search');
+    searchInputRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    if (sidebarOpen && sidebarMode === 'search') searchInputRef.current?.focus({ preventScroll: true });
+  }, [sidebarOpen, sidebarMode]);
+
+  const focusSettings = useCallback((node: HTMLDivElement | null) => {
+    node?.querySelector<HTMLButtonElement>(compactToolbar
+      ? '[role="radio"][aria-checked="true"]'
+      : '.epub-preview-settings-stepper button:not(:disabled)')?.focus({ preventScroll: true });
+  }, [compactToolbar]);
 
   useEffect(() => {
     if (isNarrow) setSidebarOpen(false);
@@ -187,17 +247,21 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   useEffect(() => {
     const root = rootRef.current;
     if (!root || typeof ResizeObserver === 'undefined') return;
-    let wasCompact = false;
     const observer = new ResizeObserver(([entry]) => {
-      const compact = entry.contentRect.width > 0 && entry.contentRect.width < EPUB_COMPACT_WIDTH_PX;
-      if (compact && !wasCompact) setSidebarOpen(false);
-      wasCompact = compact;
+      const width = entry.contentRect.width;
+      if (width <= 0) return;
+      setNarrowColumn(width < 540);
+      const compact = width < EPUB_COMPACT_WIDTH_PX;
+      if (compact && !compactRef.current) {
+        if (root.querySelector('.epub-preview-sidebar')?.contains(document.activeElement)) closeSidebar();
+        else setSidebarOpen(false);
+      }
       compactRef.current = compact;
     });
     observer.observe(root);
     return () => observer.disconnect();
     // bookLoaded：加载中 / 出错时组件提前返回占位，rootRef 尚未挂载，需在书加载后再挂观察
-  }, [resourceId, bookLoaded]);
+  }, [resourceId, bookLoaded, closeSidebar]);
 
   // 打开侧栏抽屉时清除正文/iframe 内的残余划词选区，避免气泡浮在抽屉上方
   useEffect(() => {
@@ -213,12 +277,12 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   // isActive 守卫：保活隐藏的 tab 不注册，避免消费当前活跃视图的返回键；
   // 失活仅注销 handler，不动 sidebarOpen（隐藏 tab 不关侧栏）
   useEffect(() => {
-    if (!isActive || !isNarrow || !sidebarOpen) return;
+    if (!isActive || !compactToolbar || !sidebarOpen) return;
     return registerBackHandler(() => {
-      setSidebarOpen(false);
+      closeSidebar();
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [isActive, isNarrow, sidebarOpen]);
+  }, [isActive, compactToolbar, sidebarOpen, closeSidebar]);
 
   // Follow app theme (html.dark) for the "auto" reading theme.
   useEffect(() => {
@@ -227,6 +291,17 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     });
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
     return () => observer.disconnect();
+  }, []);
+
+  const readerError = useCallback((reason: unknown) => {
+    const raw = getErrorMessage(reason);
+    if (/^EPUB .*?(too large|too many files|compression ratio)/i.test(raw)) {
+      return tRef.current('learningHub:file.previewTooLarge');
+    }
+    if (/end of central directory|corrupt|invalid epub|invalid signature|bad compressed|unexpected eof|EPUB .*?(is missing|unavailable|no readable chapters)/i.test(raw)) {
+      return tRef.current('learningHub:officePreview.corruptedOrTruncated');
+    }
+    return raw;
   }, []);
 
   const revokeUrls = useCallback((urls: string[]) => {
@@ -257,57 +332,35 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     setLoading(true);
     setError(null);
     setBook(null);
+    iframeCleanupRef.current?.();
+    iframeCleanupRef.current = null;
     loadedChapterRef.current = null;
-    setSrcDoc('');
-    if (activeObjectUrlsRef.current.urls.length > 0) {
-      pendingRevokeBatchesRef.current.push({
-        retireOnGeneration: frameGenerationRef.current + 1,
-        urls: activeObjectUrlsRef.current.urls,
-      });
-      activeObjectUrlsRef.current = { generation: frameGenerationRef.current, urls: [] };
-    }
-    setChapterIndex(initialState.chapterIndex);
-    setChapterProgress(initialState.chapterProgress);
-    setTheme(initialState.theme);
-    setFontScale(initialState.fontScale);
-    setFontFamily(initialState.fontFamily);
-    setLineHeight(initialState.lineHeight);
-    setPageMargin(initialState.pageMargin);
+    setPreparedFrame(null);
+    pendingSearchRef.current = null;
+    pendingFragmentRef.current = null;
     setFrameMatch(null);
     frameMarksRef.current = [];
-    restoreProgressRef.current = initialState.chapterProgress;
-    chapterProgressRef.current = initialState.chapterProgress;
-    renderedChapterRef.current = null;
     void loadEpubBook(base64Content)
       .then((loadedBook) => {
         if (cancelled) return;
+        const index = Math.min(chapterIndexRef.current, loadedBook.chapters.length - 1);
+        lastReportedChapterRef.current = index;
+        setChapterIndex(index);
         setBook(loadedBook);
-        setChapterIndex(Math.min(initialState.chapterIndex, loadedBook.chapters.length - 1));
       })
       .catch((reason: unknown) => {
         if (!cancelled) {
+          setLoading(false);
           revokeAllObjectUrls();
-          const raw = getErrorMessage(reason);
-          const isCorrupt =
-            /end of central directory|corrupted|corrupt|invalid epub|invalid signature|bad compressed|unexpected eof/i.test(raw);
-          setError(isCorrupt ? tRef.current('learningHub:officePreview.corruptedOrTruncated') : raw);
+          setError(readerError(reason));
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
     return () => { cancelled = true; };
-  }, [base64Content, initialState, reloadGeneration, revokeAllObjectUrls]);
+  }, [base64Content, readerError, reloadGeneration, revokeAllObjectUrls]);
 
   useEffect(() => {
     if (!book || error) return;
     let cancelled = false;
-    // Re-render of the same chapter (theme/typography change): remember the
-    // current scroll progress so it can be restored after the iframe reloads.
-    if (renderedChapterRef.current === chapterIndex) {
-      restoreProgressRef.current = chapterProgressRef.current;
-    }
-    renderedChapterRef.current = chapterIndex;
     setLoading(true);
     void renderEpubChapter(book, chapterIndex, {
       theme: resolvedTheme,
@@ -337,27 +390,25 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
           urls: rendered.objectUrls,
         };
         loadedChapterRef.current = null;
-        setSrcDoc(rendered.srcDoc);
-        setFrameGeneration(nextGeneration);
+        focusFrameOnLoadRef.current = document.activeElement === iframeRef.current;
+        setPreparedFrame({ chapterIndex, generation: nextGeneration, srcDoc: rendered.srcDoc });
       })
       .catch((reason: unknown) => {
         if (!cancelled) {
           iframeCleanupRef.current?.();
           iframeCleanupRef.current = null;
           loadedChapterRef.current = null;
-          setSrcDoc('');
+          setPreparedFrame(null);
+          persistPendingRef.current = false;
           revokeAllObjectUrls();
-          const raw = getErrorMessage(reason);
-          const isCorrupt =
-            /end of central directory|corrupted|corrupt|invalid epub|invalid signature|bad compressed|unexpected eof/i.test(raw);
-          setError(isCorrupt ? tRef.current('learningHub:officePreview.corruptedOrTruncated') : raw);
+          setError(readerError(reason));
         }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
     return () => { cancelled = true; };
-  }, [book, error, chapterIndex, resolvedTheme, fontScale, fontFamily, lineHeight, pageMargin, revokeAllObjectUrls, revokeUrls]);
+  }, [book, error, chapterIndex, resolvedTheme, fontScale, fontFamily, lineHeight, pageMargin, readerError, revokeAllObjectUrls, revokeUrls]);
 
   useEffect(() => () => {
     iframeCleanupRef.current?.();
@@ -367,23 +418,27 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   // Debounced persistence: scroll progress updates at rAF frequency, so the
   // localStorage write is delayed and flushed on unmount / window unload.
   const flushPersist = useCallback(() => {
-    if (!persistTimerRef.current) return;
     window.clearTimeout(persistTimerRef.current);
     persistTimerRef.current = 0;
+    if (!persistPendingRef.current) return;
+    persistPendingRef.current = false;
+    const pending = persistStateRef.current;
     try {
       // 另一窗口可能已翻页，旧窗口的防抖回调和卸载都不能覆盖更新的阅读位置。
       const saved = parseEpubReaderState(localStorage.getItem(storageKey));
-      if (saved.updatedAt > persistStateRef.current.updatedAt) return;
-      localStorage.setItem(storageKey, JSON.stringify(persistStateRef.current));
+      if (saved.updatedAt > pending.updatedAt) return;
+      localStorage.setItem(storageKey, JSON.stringify(pending));
     } catch {
       // Storage restrictions and quota errors are non-fatal for reading.
     }
   }, [storageKey]);
 
   useEffect(() => {
+    if (!book || error) return;
+    persistPendingRef.current = true;
     persistStateRef.current = {
       chapterIndex,
-      chapterProgress,
+      chapterProgress: chapterProgressRef.current,
       theme,
       fontScale,
       fontFamily,
@@ -393,189 +448,148 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       updatedAt: Date.now(),
     };
     if (persistTimerRef.current) window.clearTimeout(persistTimerRef.current);
-    persistTimerRef.current = window.setTimeout(flushPersist, 500);
-  }, [chapterIndex, chapterProgress, theme, fontScale, fontFamily, lineHeight, pageMargin, flushPersist]);
-
-  // 章节级进度写入资源 metadata（page = 章节序号）。章内滚动仍只进
-  // localStorage；lastReadAt 随载荷发送供未来后端使用，当前后端只回读 page。
-  const lastReportedLocationRef = useRef<{
-    resourceId: string;
-    chapterIndex: number;
-  } | null>(null);
-  useEffect(() => {
-    const previous = lastReportedLocationRef.current;
-    // 首次挂载或同组件切换资源时，以该资源解析出的初始章节记基线。
-    // 不能沿用旧 resourceId 的章节，否则新 EPUB 恢复初始位置时会被误报为
-    // 一次用户导航，并写进刚切换好的 previewPersistence 控制器。
-    if (!previous || previous.resourceId !== resourceId) {
-      lastReportedLocationRef.current = {
-        resourceId,
-        chapterIndex: initialState.chapterIndex,
-      };
-      return;
+    // An immediate close still saves an explicit jump. While rendering, keep
+    // it pending so a failed chapter cannot replace the last readable one.
+    if (preparedFrame?.chapterIndex === chapterIndex) {
+      persistTimerRef.current = window.setTimeout(flushPersist, 500);
     }
-    if (previous.chapterIndex === chapterIndex) return;
-    lastReportedLocationRef.current = { resourceId, chapterIndex };
-    onProgressChange?.(buildEpubReadingProgress(chapterIndex));
-  }, [chapterIndex, initialState.chapterIndex, onProgressChange, resourceId]);
+  }, [book, error, preparedFrame?.chapterIndex, chapterIndex, chapterProgress, theme, fontScale, fontFamily, lineHeight, pageMargin, flushPersist]);
+
+  const reportChapter = useCallback((index: number) => {
+    if (lastReportedChapterRef.current === index) return;
+    lastReportedChapterRef.current = index;
+    reportRef.current?.(buildEpubReadingProgress(index));
+  }, []);
+
+  useEffect(() => {
+    if (book && preparedFrame?.chapterIndex === chapterIndex) reportChapter(chapterIndex);
+  }, [book, chapterIndex, preparedFrame?.chapterIndex, reportChapter]);
+
+  // If the user switches tabs immediately after a jump, send the same chapter
+  // saved locally before the parent disposes its controller in passive cleanup.
+  useLayoutEffect(() => () => {
+    if (persistPendingRef.current) reportChapter(persistStateRef.current.chapterIndex);
+  }, [reportChapter]);
 
   useEffect(() => {
     // Flushing pending reading progress on window close cannot go through the
     // app-level event registry (it must run during unload).
     // eslint-disable-next-line no-restricted-syntax
     window.addEventListener('beforeunload', flushPersist);
+    // eslint-disable-next-line no-restricted-syntax
+    window.addEventListener('pagehide', flushPersist);
     return () => {
       window.removeEventListener('beforeunload', flushPersist);
+      window.removeEventListener('pagehide', flushPersist);
       flushPersist();
     };
   }, [flushPersist]);
 
   useEffect(() => {
     const root = rootRef.current;
-    const openSearch = () => {
-      setSidebarOpen(true);
-      setSidebarMode('search');
-    };
     root?.addEventListener('epub-preview-open-search', openSearch);
     return () => root?.removeEventListener('epub-preview-open-search', openSearch);
-  }, [bookLoaded]);
+  }, [bookLoaded, openSearch]);
 
   const clearFrameHighlights = useCallback(() => {
     frameMarksRef.current = [];
     setFrameMatch(null);
     const document = iframeRef.current?.contentDocument;
     if (!document) return;
+    const parents = new Set<Node>();
     document.querySelectorAll('mark[data-epub-search]').forEach((mark) => {
-      const parent = mark.parentNode;
+      if (mark.parentNode) parents.add(mark.parentNode);
       mark.replaceWith(...Array.from(mark.childNodes));
-      parent?.normalize();
     });
+    parents.forEach(parent => parent.normalize());
   }, []);
 
-  const setCurrentFrameMatch = useCallback((index: number, smooth = true) => {
+  const setCurrentFrameMatch = useCallback((index: number, behavior: ScrollBehavior | null) => {
     const marks = frameMarksRef.current;
     if (!marks.length) return;
     const bounded = ((index % marks.length) + marks.length) % marks.length;
-    marks.forEach((mark, markIndex) => {
-      if (markIndex === bounded) mark.setAttribute('data-current', '');
-      else mark.removeAttribute('data-current');
+    marks.forEach((parts, markIndex) => {
+      for (const part of parts) {
+        if (part.hasAttribute('data-epub-search')) part.toggleAttribute('data-current', markIndex === bounded);
+      }
     });
-    marks[bounded].scrollIntoView({ behavior: smooth ? preferredScrollBehavior() : 'auto', block: 'center' });
+    if (behavior) marks[bounded][0]?.scrollIntoView({ behavior, block: 'center' });
     setFrameMatch({ current: bounded, total: marks.length });
   }, []);
 
-  const highlightFrameText = useCallback((query: string, targetIndex = 0) => {
+  const highlightFrameText = useCallback((query: string, targetIndex = 0, reveal = true) => {
     clearFrameHighlights();
     const document = iframeRef.current?.contentDocument;
-    const trimmed = query.trim();
-    if (!document?.body || !trimmed) return;
-    let pattern: RegExp;
-    try {
-      pattern = new RegExp(escapeRegExp(trimmed), 'gi');
-    } catch {
-      return;
-    }
-    // SVG subtrees stay searchable at the chapter level, but wrapping their
-    // text nodes in an HTML <mark> would drop them from SVG rendering.
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-      acceptNode: (node) =>
-        node.parentElement?.closest('style, script, title, svg, mark[data-epub-search]')
-          ? NodeFilter.FILTER_REJECT
-          : NodeFilter.FILTER_ACCEPT,
-    });
-    const textNodes: Text[] = [];
-    let node = walker.nextNode();
-    while (node) {
-      textNodes.push(node as Text);
-      node = walker.nextNode();
-    }
-    const marks: HTMLElement[] = [];
-    for (const textNode of textNodes) {
-      if (marks.length >= MAX_FRAME_MARKS) break;
-      const text = textNode.textContent ?? '';
-      pattern.lastIndex = 0;
-      const ranges: Array<[number, number]> = [];
-      let match = pattern.exec(text);
-      while (match) {
-        if (!match[0]) break;
-        ranges.push([match.index, match[0].length]);
-        match = pattern.exec(text);
-      }
-      // Wrap from the last range to the first so earlier offsets stay valid
-      // while the text node is being split.
-      const nodeMarks: HTMLElement[] = [];
-      for (const [start, length] of ranges.reverse()) {
-        try {
-          const target = textNode.splitText(start);
-          target.splitText(Math.min(length, target.length));
-          const mark = document.createElement('mark');
-          mark.setAttribute('data-epub-search', '');
-          target.replaceWith(mark);
-          mark.append(target);
-          nodeMarks.unshift(mark);
-        } catch {
-          // Skip a hit that cannot be wrapped instead of failing the search.
-        }
-      }
-      marks.push(...nodeMarks);
-    }
-    frameMarksRef.current = marks;
-    if (marks.length) setCurrentFrameMatch(targetIndex, false);
+    if (!document) return;
+    frameMarksRef.current = markEpubSearchHits(document, query, MAX_FRAME_MARKS);
+    setCurrentFrameMatch(targetIndex, reveal ? 'auto' : null);
   }, [clearFrameHighlights, setCurrentFrameMatch]);
 
   useEffect(() => {
     setActiveResultIndex(-1);
+    setSearchResults([]);
+    setSearchFailed(false);
+    pendingSearchRef.current = null;
+    clearFrameHighlights();
     if (!book || !searchQuery.trim()) {
-      setSearchResults([]);
       setSearching(false);
-      clearFrameHighlights();
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     setSearching(true);
     const timer = window.setTimeout(() => {
-      void searchEpubBook(book, searchQuery).then((results) => {
-        if (!cancelled) setSearchResults(results);
+      void searchEpubBook(book, searchQuery, controller.signal).then((results) => {
+        if (!controller.signal.aborted) setSearchResults(results);
+      }).catch(() => {
+        if (!controller.signal.aborted) setSearchFailed(true);
       }).finally(() => {
-        if (!cancelled) setSearching(false);
+        if (!controller.signal.aborted) setSearching(false);
       });
     }, 180);
     return () => {
-      cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
-  }, [book, searchQuery, clearFrameHighlights]);
+  }, [book, searchQuery, searchAttempt, clearFrameHighlights]);
 
   const navigateToChapter = useCallback((
     nextIndex: number,
     fragment?: string,
-    search?: { query: string; matchIndex: number }
+    search?: { query: string; matchIndex: number },
+    startProgress = 0,
   ) => {
     if (!book) return;
     // Any explicit navigation replaces a not-yet-applied search focus so a
     // stale highlight cannot fire on the next frame load.
     pendingSearchRef.current = search ?? null;
     const bounded = Math.max(0, Math.min(book.chapters.length - 1, nextIndex));
+    setActiveFragment(fragment);
+    if (!search) setActiveResultIndex(-1);
+    pendingFragmentRef.current = fragment ?? null;
     if (bounded === chapterIndex) {
+      if (loadedChapterRef.current !== chapterIndex) return;
+      pendingFragmentRef.current = null;
       pendingSearchRef.current = null;
       if (search) {
         highlightFrameText(search.query, search.matchIndex);
         return;
       }
       const document = iframeRef.current?.contentDocument;
-      if (fragment) document?.getElementById(fragment)?.scrollIntoView({ block: 'start', behavior: preferredScrollBehavior() });
+      if (fragment && document) scrollToFragment(document, fragment, preferredScrollBehavior());
       else iframeRef.current?.contentWindow?.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
       return;
     }
+    if (preparedFrame?.chapterIndex === chapterIndex) flushPersist();
     iframeCleanupRef.current?.();
     iframeCleanupRef.current = null;
     loadedChapterRef.current = null;
-    pendingFragmentRef.current = fragment ?? null;
-    restoreProgressRef.current = 0;
-    chapterProgressRef.current = 0;
-    setChapterProgress(0);
+    setError(null);
+    setFrameMatch(null);
+    frameMarksRef.current = [];
+    chapterProgressRef.current = startProgress;
+    setChapterProgress(startProgress);
     setChapterIndex(bounded);
-  }, [book, chapterIndex, highlightFrameText]);
+  }, [book, chapterIndex, flushPersist, highlightFrameText, preparedFrame?.chapterIndex]);
 
   const navigateToSearchResult = useCallback((result: EpubSearchResult, resultIndex: number) => {
     setActiveResultIndex(resultIndex);
@@ -583,32 +597,41 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       query: searchQuery,
       matchIndex: result.matchIndex,
     });
-  }, [navigateToChapter, searchQuery]);
+    if (isNarrow || compactRef.current) closeSidebar();
+  }, [closeSidebar, isNarrow, navigateToChapter, searchQuery]);
+
+  const stepFrameMatch = (delta: number) => {
+    if (!frameMatch) return;
+    const index = (frameMatch.current + delta + frameMatch.total) % frameMatch.total;
+    setCurrentFrameMatch(index, preferredScrollBehavior());
+    setActiveResultIndex(searchResults.findIndex(result =>
+      result.chapterIndex === chapterIndex && result.matchIndex === index));
+    if (isNarrow || compactRef.current) closeSidebar();
+  };
 
   const pageBy = useCallback((direction: 1 | -1) => {
     const lastChapter = (book?.chapters.length ?? 1) - 1;
     const frameWindow = iframeRef.current?.contentWindow;
     const document = iframeRef.current?.contentDocument;
-    if (!frameWindow || !document) {
-      navigateToChapter(chapterIndex + direction);
-      return;
-    }
+    if (!frameWindow || !document || loadedChapterRef.current !== chapterIndex) return;
     const maxScroll = Math.max(0, document.documentElement.scrollHeight - frameWindow.innerHeight);
     if (direction > 0 && frameWindow.scrollY >= maxScroll - 2) {
       // At the very end/start of the book there is nowhere to go; do not fall
       // into the same-chapter branch, which would scroll back to the top.
       if (chapterIndex < lastChapter) navigateToChapter(chapterIndex + 1);
     } else if (direction < 0 && frameWindow.scrollY <= 2) {
-      if (chapterIndex > 0) navigateToChapter(chapterIndex - 1);
+      if (chapterIndex > 0) navigateToChapter(chapterIndex - 1, undefined, undefined, 1);
     } else {
       frameWindow.scrollBy({ top: direction * frameWindow.innerHeight * 0.88, behavior: preferredScrollBehavior() });
     }
   }, [book, chapterIndex, navigateToChapter]);
 
-  const handleFrameLoad = useCallback(() => {
+  const handleFrameLoad = useCallback((event: React.SyntheticEvent<HTMLIFrameElement>) => {
+    const frame = event.currentTarget;
+    if (frame !== iframeRef.current || preparedFrame?.chapterIndex !== chapterIndex ||
+        preparedFrame.generation !== frameGenerationRef.current) return;
     iframeCleanupRef.current?.();
-    const frame = iframeRef.current;
-    const loadedGeneration = Number(frame?.dataset.frameGeneration ?? frameGeneration);
+    const loadedGeneration = preparedFrame.generation;
     if (pendingRevokeBatchesRef.current.length > 0 && Number.isFinite(loadedGeneration)) {
       const remaining: Array<{ retireOnGeneration: number; urls: string[] }> = [];
       for (const batch of pendingRevokeBatchesRef.current) {
@@ -623,51 +646,69 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     const frameWindow = frame?.contentWindow;
     const document = frame?.contentDocument;
     if (!frameWindow || !document) return;
-    loadedChapterRef.current = chapterIndex;
-    frameMarksRef.current = [];
-    setFrameMatch(null);
+    if (isActive && focusFrameOnLoadRef.current && frame.ownerDocument.activeElement === frame.ownerDocument.body) {
+      frame.focus({ preventScroll: true });
+    }
+    focusFrameOnLoadRef.current = false;
+    // Reapply existing search marks after a typography/theme reload without
+    // pulling a reader who scrolled on back to the selected result.
+    if (frameMatch && searchQuery.trim() && !pendingSearchRef.current) {
+      highlightFrameText(searchQuery, frameMatch.current, false);
+    } else {
+      frameMarksRef.current = [];
+      setFrameMatch(null);
+    }
 
-    const fragment = pendingFragmentRef.current;
-    pendingFragmentRef.current = null;
-    let restoreFrame = 0;
-    let restoreTimer = 0;
-    if (fragment) {
-      document.getElementById(fragment)?.scrollIntoView({ block: 'start' });
-    } else if (restoreProgressRef.current > 0) {
-      const targetProgress = restoreProgressRef.current;
-      const restorePosition = () => {
+    // A background tab can finish loading at 0×0. Wait for the first real
+    // layout before consuming its fragment, search or saved position.
+    let positioned = false;
+    const positionFrame = () => {
+      if (positioned || !frameWindow.innerHeight || frame !== iframeRef.current) return;
+      positioned = true;
+      loadedChapterRef.current = chapterIndex;
+      const fragment = pendingFragmentRef.current;
+      pendingFragmentRef.current = null;
+      const pendingSearch = pendingSearchRef.current;
+      pendingSearchRef.current = null;
+      if (fragment) {
+        scrollToFragment(document, fragment);
+      } else if (pendingSearch) {
+        highlightFrameText(pendingSearch.query, pendingSearch.matchIndex);
+      } else if (chapterProgressRef.current > 0) {
+        // A delayed unconditional scroll would undo the user's next jump.
         const maxScroll = Math.max(0, document.documentElement.scrollHeight - frameWindow.innerHeight);
-        frameWindow.scrollTo({ top: maxScroll * targetProgress });
-      };
-      restorePosition();
-      restoreFrame = frameWindow.requestAnimationFrame(() => {
-        restoreFrame = frameWindow.requestAnimationFrame(restorePosition);
-      });
-      restoreTimer = frameWindow.setTimeout(restorePosition, 500);
-      restoreProgressRef.current = 0;
-    }
-    const pendingSearch = pendingSearchRef.current;
-    pendingSearchRef.current = null;
-    if (pendingSearch) {
-      highlightFrameText(pendingSearch.query, pendingSearch.matchIndex);
-    }
+        frameWindow.scrollTo({ top: maxScroll * chapterProgressRef.current });
+      }
+    };
 
     let frameRequest = 0;
     const updateProgress = () => {
+      if (!frameWindow.innerHeight || frame !== iframeRef.current) return;
+      positionFrame();
+      if (loadedChapterRef.current !== chapterIndex) return;
+      const maxScroll = Math.max(0, document.documentElement.scrollHeight - frameWindow.innerHeight);
+      const progress = maxScroll > 0 ? Math.min(1, Math.max(0, frameWindow.scrollY / maxScroll)) : 1;
+      // Save the actual event position synchronously: closing a tab can cancel
+      // the next animation frame, which is only needed to repaint the footer.
+      if (progress !== chapterProgressRef.current && persistStateRef.current.chapterIndex === chapterIndex) {
+        persistStateRef.current.chapterProgress = progress;
+        persistStateRef.current.updatedAt = Date.now();
+        persistPendingRef.current = true;
+      }
+      chapterProgressRef.current = progress;
       if (frameRequest) return;
       frameRequest = frameWindow.requestAnimationFrame(() => {
         frameRequest = 0;
         if (loadedChapterRef.current !== chapterIndex || frame !== iframeRef.current) return;
-        const maxScroll = Math.max(0, document.documentElement.scrollHeight - frameWindow.innerHeight);
-        const progress = maxScroll > 0 ? Math.min(1, frameWindow.scrollY / maxScroll) : 1;
-        chapterProgressRef.current = progress;
-        setChapterProgress(progress);
+        setChapterProgress(chapterProgressRef.current);
       });
     };
     updateProgress();
+    let hasSelection = false;
     const updateSelection = () => {
       const selection = frameWindow.getSelection();
       const selectedText = selection?.toString().trim().slice(0, 4_000) ?? '';
+      hasSelection = Boolean(selectedText);
       rootRef.current?.dispatchEvent(new CustomEvent('file-preview-selection', {
         bubbles: true,
         detail: selectedText
@@ -690,11 +731,12 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
         event.preventDefault();
-        setSidebarOpen(true);
-        setSidebarMode('search');
+        openSearch();
         return;
       }
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || isImeComposing(event)) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.isContentEditable || target?.closest?.('input, textarea, select, audio, video')) return;
       const maxScroll = Math.max(0, document.documentElement.scrollHeight - frameWindow.innerHeight);
       switch (event.key) {
         case 'ArrowRight':
@@ -727,7 +769,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       }
       // 起点在可横向滚动的表格/代码块内：手势归它们自己，不参与翻页
       const target = event.target as Element | null;
-      if (target?.closest?.('table, pre')) {
+      if (target?.closest?.('table, pre, audio, video, input, textarea, select, [contenteditable]')) {
         swipeStart = null;
         return;
       }
@@ -747,6 +789,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       pageBy(dx < 0 ? 1 : -1);
     };
     frameWindow.addEventListener('scroll', updateProgress, { passive: true });
+    frameWindow.addEventListener('resize', updateProgress);
     // The EPUB document lives in an iframe and cannot use the app-level event registry.
     // eslint-disable-next-line no-restricted-syntax
     document.addEventListener('selectionchange', updateSelection);
@@ -760,21 +803,38 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     document.addEventListener('touchend', handleTouchEnd, { passive: true });
     iframeCleanupRef.current = () => {
       frameWindow.removeEventListener('scroll', updateProgress);
+      frameWindow.removeEventListener('resize', updateProgress);
       document.removeEventListener('selectionchange', updateSelection);
       document.removeEventListener('click', handleClick);
       document.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('touchstart', handleTouchStart);
       document.removeEventListener('touchend', handleTouchEnd);
       if (frameRequest) frameWindow.cancelAnimationFrame(frameRequest);
-      if (restoreFrame) frameWindow.cancelAnimationFrame(restoreFrame);
-      if (restoreTimer) frameWindow.clearTimeout(restoreTimer);
+      if (hasSelection) {
+        rootRef.current?.dispatchEvent(new CustomEvent('file-preview-selection', { bubbles: true, detail: {} }));
+      }
     };
-  }, [book, chapterIndex, frameGeneration, highlightFrameText, navigateToChapter, pageBy, revokeUrls]);
+  }, [book, chapterIndex, frameMatch, preparedFrame, highlightFrameText, isActive, navigateToChapter, openSearch, pageBy, revokeUrls, searchQuery]);
 
   const handleRootKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (!isActive || event.defaultPrevented || isImeComposing(event)) return;
     const target = event.target as HTMLElement;
-    if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable) return;
+    // Portalled settings and embedded shell actions own their keyboard events.
+    if (!event.currentTarget.contains(target)) return;
+    if (event.key === 'Escape' && sidebarOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeSidebar();
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+      event.preventDefault();
+      event.stopPropagation();
+      openSearch();
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    if (target.closest('button, a, input, textarea, select, [contenteditable], [role="dialog"]')) return;
     if (event.key === 'ArrowRight') {
       event.preventDefault();
       pageBy(1);
@@ -789,23 +849,32 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       const maxScroll = Math.max(0, document.documentElement.scrollHeight - frameWindow.innerHeight);
       frameWindow.scrollTo({ top: event.key === 'Home' ? 0 : maxScroll, behavior: preferredScrollBehavior() });
     }
-  }, [pageBy]);
+  }, [closeSidebar, isActive, openSearch, pageBy, sidebarOpen]);
 
   const handleSearchInputKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== 'Enter' || isImeComposing(event) || !searchResults.length) return;
+    if (event.key !== 'Enter' || isImeComposing(event) || searching || !searchResults.length) return;
     event.preventDefault();
     const step = event.shiftKey ? -1 : 1;
     const next = activeResultIndex < 0
       ? (step > 0 ? 0 : searchResults.length - 1)
       : ((activeResultIndex + step) % searchResults.length + searchResults.length) % searchResults.length;
     navigateToSearchResult(searchResults[next], next);
-  }, [activeResultIndex, navigateToSearchResult, searchResults]);
+  }, [activeResultIndex, navigateToSearchResult, searching, searchResults]);
 
-  // Keep the active TOC entry visible while reading.
+  const activeTocIndex = useMemo(() => {
+    if (!book) return -1;
+    const exact = book.toc.findIndex(entry => entry.chapterIndex === chapterIndex && entry.fragment === activeFragment);
+    return exact >= 0 ? exact : book.toc.findIndex(entry => entry.chapterIndex === chapterIndex);
+  }, [activeFragment, book, chapterIndex]);
+
+  // Keyboard navigation can move the active entry outside the sidebar viewport.
   useEffect(() => {
-    if (!sidebarOpen || sidebarMode !== 'toc') return;
-    tocRef.current?.querySelector('.is-active')?.scrollIntoView({ block: 'nearest' });
-  }, [chapterIndex, sidebarMode, sidebarOpen, book]);
+    if (!sidebarOpen) return;
+    const current = sidebarMode === 'toc'
+      ? tocRef.current?.querySelector('.is-active')
+      : rootRef.current?.querySelector('.epub-preview-search-results .is-active');
+    current?.scrollIntoView({ block: 'nearest' });
+  }, [activeTocIndex, activeResultIndex, sidebarMode, sidebarOpen, book]);
 
   const resetTypography = useCallback(() => {
     setFontScale(1);
@@ -814,21 +883,13 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
     setPageMargin(DEFAULT_PAGE_MARGIN);
   }, []);
 
-  const renderExcerpt = useCallback((excerpt: string) => {
-    const query = searchQuery.trim();
-    if (!query) return excerpt;
-    const lower = excerpt.toLocaleLowerCase();
-    if (lower.length !== excerpt.length) return excerpt;
-    const index = lower.indexOf(query.toLocaleLowerCase());
-    if (index < 0) return excerpt;
-    return (
-      <>
-        {excerpt.slice(0, index)}
-        <mark>{excerpt.slice(index, index + query.length)}</mark>
-        {excerpt.slice(index + query.length)}
-      </>
-    );
-  }, [searchQuery]);
+  const renderExcerpt = ({ excerpt, matchStart, matchLength }: EpubSearchResult) => (
+    <>
+      {excerpt.slice(0, matchStart)}
+      <mark>{excerpt.slice(matchStart, matchStart + matchLength)}</mark>
+      {excerpt.slice(matchStart + matchLength)}
+    </>
+  );
 
   const overallProgress = book
     ? Math.round(((chapterIndex + chapterProgress) / book.chapters.length) * 100)
@@ -852,7 +913,11 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
         tone="error"
         title={t('learningHub:epubPreview.loadFailed')}
         description={error}
-        actions={[{
+        actions={[...(book && chapterIndex > 0 ? [{
+          id: 'previous',
+          label: t('learningHub:epubPreview.previousChapter'),
+          onClick: () => navigateToChapter(chapterIndex - 1),
+        }] : []), {
           id: 'retry',
           label: t('common:retry'),
           onClick: () => {
@@ -861,7 +926,11 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
             else setReloadGeneration((generation) => generation + 1);
           },
           loading,
-        }]}
+        }, ...(book && chapterIndex + 1 < book.chapters.length ? [{
+          id: 'next',
+          label: t('learningHub:epubPreview.nextChapter'),
+          onClick: () => navigateToChapter(chapterIndex + 1),
+        }] : [])]}
         className="epub-preview-state"
       />
     );
@@ -882,10 +951,11 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       ref={rootRef}
       className={`epub-preview epub-preview-${resolvedTheme}`}
       data-epub-preview
+      data-compact={compactToolbar}
       onKeyDown={handleRootKeyDown}
     >
       <div className="epub-preview-toolbar" role="toolbar" aria-label={t('learningHub:epubPreview.readerToolbar')}>
-        <DsButton variant="ghost" size="icon" iconOnly onClick={() => setSidebarOpen((value) => !value)} title={t('learningHub:epubPreview.toggleSidebar')} aria-label={t('learningHub:epubPreview.toggleSidebar')} aria-expanded={sidebarOpen}>
+        <DsButton ref={sidebarToggleRef} variant="ghost" size="icon" iconOnly onClick={() => setSidebarOpen((value) => !value)} title={t('learningHub:epubPreview.toggleSidebar')} aria-label={t('learningHub:epubPreview.toggleSidebar')} aria-expanded={sidebarOpen}>
           <SidebarSimple size={16} />
         </DsButton>
         {(!hideTitle || Boolean(book.author)) && (
@@ -895,7 +965,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
           </div>
         )}
         <div className="epub-preview-toolbar-spacer" />
-        <div className="epub-preview-theme-seg" role="radiogroup" aria-label={t('learningHub:epubPreview.theme')}>
+        <div className="epub-preview-theme-seg" role="radiogroup" onKeyDown={handleOptionKeyDown} aria-label={t('learningHub:epubPreview.theme')}>
           {THEME_OPTIONS.map((option) => (
             <DsButton
               key={option}
@@ -903,6 +973,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
               size="icon"
               iconOnly
               role="radio"
+              tabIndex={theme === option ? 0 : -1}
               aria-checked={theme === option}
               className="epub-preview-theme-btn"
               onClick={() => setTheme(option)}
@@ -919,10 +990,10 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
               <TextAa size={16} />
             </DsButton>
           </PopoverTrigger>
-          <PopoverContent align="end" sideOffset={6} className="epub-preview-settings" aria-label={t('learningHub:epubPreview.displaySettings')}>
+          <PopoverContent ref={focusSettings} data-compact={compactToolbar} align="end" sideOffset={6} className="epub-preview-settings" aria-label={t('learningHub:epubPreview.displaySettings')}>
             <div className="epub-preview-settings-row epub-preview-settings-theme-row">
               <span className="epub-preview-settings-label">{t('learningHub:epubPreview.theme')}</span>
-              <div className="epub-preview-settings-seg" role="radiogroup" aria-label={t('learningHub:epubPreview.theme')}>
+              <div className="epub-preview-settings-seg" role="radiogroup" onKeyDown={handleOptionKeyDown} aria-label={t('learningHub:epubPreview.theme')}>
                 {THEME_OPTIONS.map((option) => (
                   <DsButton
                     key={option}
@@ -930,6 +1001,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
                     size="icon"
                     iconOnly
                     role="radio"
+                    tabIndex={theme === option ? 0 : -1}
                     aria-checked={theme === option}
                     className="epub-preview-theme-btn"
                     onClick={() => setTheme(option)}
@@ -955,13 +1027,14 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
             </div>
             <div className="epub-preview-settings-row">
               <span className="epub-preview-settings-label">{t('learningHub:epubPreview.fontFamily')}</span>
-              <div className="epub-preview-settings-seg" role="radiogroup" aria-label={t('learningHub:epubPreview.fontFamily')}>
+              <div className="epub-preview-settings-seg" role="radiogroup" onKeyDown={handleOptionKeyDown} aria-label={t('learningHub:epubPreview.fontFamily')}>
                 {FONT_FAMILY_OPTIONS.map((option) => (
                   <DsButton
                     key={option}
                     variant={fontFamily === option ? 'default' : 'ghost'}
                     size="sm"
                     role="radio"
+                    tabIndex={fontFamily === option ? 0 : -1}
                     aria-checked={fontFamily === option}
                     className={`epub-preview-font-option epub-preview-font-option-${option}`}
                     onClick={() => setFontFamily(option)}
@@ -1009,26 +1082,27 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       </div>
 
       <div className="epub-preview-body">
-        {isNarrow && sidebarOpen && (
-          <button
-            type="button"
+        {compactToolbar && sidebarOpen && (
+          <DsButton
+            variant="ghost"
             className="epub-preview-sidebar-scrim"
             aria-label={t('common:close')}
-            onClick={() => setSidebarOpen(false)}
+            onClick={closeSidebar}
           />
         )}
         <aside
           className="epub-preview-sidebar"
           data-open={sidebarOpen}
+          {...(!sidebarOpen ? { inert: '' } : {})}
           aria-hidden={!sidebarOpen}
           aria-label={t('learningHub:epubPreview.navigation')}
         >
           <div className="epub-preview-sidebar-inner">
             <div className="epub-preview-sidebar-tabs">
-              <DsButton variant={sidebarMode === 'toc' ? 'default' : 'ghost'} size="sm" className="ui-state-colors" onClick={() => setSidebarMode('toc')}>
+              <DsButton variant={sidebarMode === 'toc' ? 'default' : 'ghost'} size="sm" className="ui-state-colors" aria-pressed={sidebarMode === 'toc'} onClick={() => setSidebarMode('toc')}>
                 <List size={16} />{t('learningHub:epubPreview.contents')}
               </DsButton>
-              <DsButton variant={sidebarMode === 'search' ? 'default' : 'ghost'} size="sm" className="ui-state-colors" onClick={() => setSidebarMode('search')}>
+              <DsButton variant={sidebarMode === 'search' ? 'default' : 'ghost'} size="sm" className="ui-state-colors" aria-pressed={sidebarMode === 'search'} onClick={() => setSidebarMode('search')}>
                 <MagnifyingGlass size={16} />{t('common:search')}
               </DsButton>
             </div>
@@ -1040,11 +1114,12 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
                       key={`${entry.chapterIndex}:${entry.fragment ?? ''}:${index}`}
                       variant="ghost"
                       size="sm"
-                      className={entry.chapterIndex === chapterIndex ? 'is-active' : ''}
+                      className={index === activeTocIndex ? 'is-active' : ''}
+                      aria-current={index === activeTocIndex ? 'location' : undefined}
                       style={{ paddingInlineStart: `${12 + Math.min(entry.depth, 4) * 14}px` }}
                       onClick={() => {
                         navigateToChapter(entry.chapterIndex, entry.fragment);
-                        if (isNarrow || compactRef.current) setSidebarOpen(false);
+                        if (isNarrow || compactRef.current) closeSidebar();
                       }}
                     >
                       {entry.title}
@@ -1057,16 +1132,24 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
                 <label className="epub-preview-search-input">
                   <MagnifyingGlass size={16} aria-hidden="true" />
                   <input
+                    ref={searchInputRef}
                     type="search"
+                    aria-label={t('learningHub:epubPreview.searchPlaceholder')}
                     value={searchQuery}
                     onChange={(event) => setSearchQuery(event.target.value)}
                     onKeyDown={handleSearchInputKeyDown}
                     placeholder={t('learningHub:epubPreview.searchPlaceholder')}
-                    autoFocus
                   />
                 </label>
-                <div className="epub-preview-search-summary">
-                  {searching
+                <div className="epub-preview-search-summary" role="status">
+                  {searchFailed ? (
+                    <>
+                      <span>{t('learningHub:finder.error.search')}</span>
+                      <DsButton variant="ghost" size="sm" onClick={() => setSearchAttempt(value => value + 1)}>
+                        {t('common:retry')}
+                      </DsButton>
+                    </>
+                  ) : searching
                     ? t('learningHub:epubPreview.searching')
                     : searchQuery.trim()
                       ? searchResults.length
@@ -1078,11 +1161,11 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
                 </div>
                 {frameMatch && frameMatch.total > 0 && (
                   <div className="epub-preview-match-nav ui-rise-in">
-                    <span>{t('learningHub:epubPreview.matchPosition', { current: frameMatch.current + 1, total: frameMatch.total })}</span>
-                    <DsButton variant="ghost" size="icon" iconOnly onClick={() => setCurrentFrameMatch(frameMatch.current - 1)} title={t('learningHub:epubPreview.previousMatch')} aria-label={t('learningHub:epubPreview.previousMatch')}>
+                    <span role="status">{t('learningHub:epubPreview.matchPosition', { current: frameMatch.current + 1, total: frameMatch.total })}</span>
+                    <DsButton variant="ghost" size="icon" iconOnly onClick={() => stepFrameMatch(-1)} title={t('learningHub:epubPreview.previousMatch')} aria-label={t('learningHub:epubPreview.previousMatch')}>
                       <CaretUp size={16} />
                     </DsButton>
-                    <DsButton variant="ghost" size="icon" iconOnly onClick={() => setCurrentFrameMatch(frameMatch.current + 1)} title={t('learningHub:epubPreview.nextMatch')} aria-label={t('learningHub:epubPreview.nextMatch')}>
+                    <DsButton variant="ghost" size="icon" iconOnly onClick={() => stepFrameMatch(1)} title={t('learningHub:epubPreview.nextMatch')} aria-label={t('learningHub:epubPreview.nextMatch')}>
                       <CaretDown size={16} />
                     </DsButton>
                   </div>
@@ -1093,14 +1176,12 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
                       key={`${result.chapterIndex}:${result.matchIndex}:${index}`}
                       variant="ghost"
                       size="sm"
+                      aria-current={index === activeResultIndex ? 'location' : undefined}
                       className={index === activeResultIndex ? 'is-active' : ''}
-                      onClick={() => {
-                        navigateToSearchResult(result, index);
-                        if (isNarrow || compactRef.current) setSidebarOpen(false);
-                      }}
+                      onClick={() => navigateToSearchResult(result, index)}
                     >
                       <strong>{result.title}</strong>
-                      <span>{renderExcerpt(result.excerpt)}</span>
+                      <span>{renderExcerpt(result)}</span>
                     </DsButton>
                   ))}
                 </CustomScrollArea>
@@ -1109,27 +1190,37 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
           </div>
         </aside>
 
-        <div className="epub-preview-reader">
-          {loading && <div className="epub-preview-loading"><CircleNotch className="animate-spin motion-reduce:animate-none" size={28} /></div>}
-          <iframe
-            key={frameGeneration}
+        <div className="epub-preview-reader" {...(compactToolbar && sidebarOpen ? { inert: '' } : {})}>
+          {loading && (
+            <div className="epub-preview-loading" role="status" aria-label={t('learningHub:epubPreview.loading')}>
+              <CircleNotch aria-hidden="true" className="animate-spin motion-reduce:animate-none" size={28} />
+            </div>
+          )}
+          {preparedFrame && <iframe
+            key={preparedFrame.generation}
             ref={setIframeElement}
-            data-frame-generation={frameGeneration}
+            data-frame-generation={preparedFrame.generation}
             className="epub-preview-frame ui-fade-in"
-            title={`${fileName}: ${book.chapters[chapterIndex]?.title ?? ''}`}
+            title={`${fileName}: ${book.chapters[preparedFrame.chapterIndex]?.title ?? ''}`}
             // allow-scripts：WebKit 在不含 allow-scripts 的沙箱 iframe 里不调用任何事件监听器——
             // 宿主挂的划词 / 阅读进度 / 书内链接 / 键盘翻页 / 滑动翻章全部失效。书本身的脚本
             // 仍无法执行：构建 srcdoc 时已移除 script / iframe / object 与所有 on* 属性，
             // 且 srcdoc 自带 CSP script-src 'none'（同时拦截 javascript: 链接）
             sandbox="allow-same-origin allow-scripts"
-            srcDoc={srcDoc}
+            srcDoc={preparedFrame.srcDoc}
             onLoad={handleFrameLoad}
-          />
+          />}
           <footer className="epub-preview-footer">
             <DsButton variant="ghost" size="icon" iconOnly disabled={chapterIndex === 0} onClick={() => navigateToChapter(chapterIndex - 1)} title={t('learningHub:epubPreview.previousChapter')} aria-label={t('learningHub:epubPreview.previousChapter')}>
               <CaretLeft size={16} />
             </DsButton>
-            <div className="epub-preview-progress" aria-label={t('learningHub:epubPreview.progress', { progress: overallProgress })}>
+            <div
+              className="epub-preview-progress"
+              role="progressbar"
+              aria-valuenow={overallProgress}
+              aria-valuetext={`${chapterIndex + 1} / ${book.chapters.length} · ${overallProgress}%`}
+              aria-label={t('learningHub:epubPreview.progress', { progress: overallProgress })}
+            >
               <div><span style={{ width: `${overallProgress}%` }} /></div>
               <span>{chapterIndex + 1} / {book.chapters.length} · {overallProgress}%</span>
             </div>
@@ -1141,7 +1232,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
       </div>
       <PdfSelectionActions
         containerRef={rootRef}
-        enabled
+        enabled={isActive && !loading && preparedFrame?.chapterIndex === chapterIndex}
         isMobileLike={isNarrow}
         documentTitle={fileName}
         selectionSourceId={resourceId}

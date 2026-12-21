@@ -25,6 +25,7 @@ describe('post-write side effects', () => {
       expect(host.db.get<{ index_state: string }>(
         'SELECT index_state FROM resources WHERE id = ?1', [written.resourceId])?.index_state)
         .toBe('indexed');
+      expect(host.db.pluck('SELECT index_hash = hash FROM resources WHERE id = ?1', [written.resourceId])).toBe(1);
     });
 
     await vi.waitFor(() => {

@@ -10,13 +10,16 @@
  * 本元素保留仅用于点空白关闭与居中布局。
  */
 .command-palette-backdrop {
+  --cp-height: var(--cp-viewport-height, 100dvh);
+  --cp-top-gap: min(15vh, max(8px, calc(var(--cp-height) - 320px)));
+
   position: fixed;
-  inset: 0;
+  inset: var(--cp-viewport-top, 0) 0 0;
   z-index: calc(max(var(--wb-z-modal, 9700), var(--z-modal, 3000)) + 20);
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding-top: 15vh;
+  padding-top: var(--cp-top-gap);
   background: transparent;
 }
 
@@ -144,6 +147,17 @@
   outline: none;
   box-shadow: none;
   transition: color 150ms ease;
+}
+
+/* Reserve the clear button's hit area, including when a phone uses a fine pointer. */
+.command-palette-input[data-has-query] {
+  padding-right: calc(var(--touch-target-size, 44px) + 8px);
+}
+
+@media (width >= 1024px) and (pointer: fine) {
+  .command-palette-input[data-has-query] {
+    padding-right: calc(var(--button-height, 32px) + 0.625rem);
+  }
 }
 
 .command-palette-input:focus {
@@ -310,7 +324,7 @@
   .command-palette-container {
     display: flex;
     flex-direction: column;
-    max-height: calc(85dvh - 16px);
+    max-height: calc(var(--cp-height) - var(--cp-top-gap) - 16px);
   }
 
   .command-palette-container > :not(.command-palette-scroll-area) {
@@ -398,7 +412,12 @@
   font-size: 14px;
   font-weight: 500;
   color: hsl(var(--foreground));
-  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: calc(100% - 8px);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -409,6 +428,23 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 长文件名和会话标题也要给路径或命中片段留出完整一行。 */
+.command-palette-item-text[data-file-result],
+.command-palette-item-text[data-chat-result] {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.command-palette-item-text[data-file-result] .command-palette-item-name,
+.command-palette-item-text[data-chat-result] .command-palette-item-name {
+  max-width: 100%;
+}
+
+.command-palette-item-text[data-file-result] .command-palette-item-name[title] {
+  display: flex;
 }
 
 .command-palette-item-description[data-chat-snippet] {
@@ -568,7 +604,7 @@
     flex-direction: column;
     max-width: none;
     margin: 0;
-    height: var(--cp-viewport-height, 100dvh);
+    height: var(--cp-height);
     border: none;
     border-radius: 0;
     box-shadow: none;
@@ -671,8 +707,8 @@
   /* 窄屏没有 hover 可依赖：收藏按钮常显并放大触控区 */
   .command-palette-item-favorite {
     opacity: 1;
-    width: 40px;
-    height: 40px;
+    width: 44px;
+    height: 44px;
   }
 }
 
@@ -688,7 +724,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .command-palette-container {
+  .command-palette-container,
+  .command-palette-container[data-state="closed"] {
     animation: none;
   }
 }
@@ -754,7 +791,7 @@
   }
 
   .command-palette-scope-chip {
-    min-height: 36px;
+    min-height: 44px;
     padding: 0 11px;
   }
 }
@@ -770,8 +807,8 @@
   /* 收藏按钮默认依赖 hover 显现,触屏上永远不可见 → 常显 */
   .command-palette-item-favorite {
     opacity: 1;
-    width: 40px;
-    height: 40px;
+    width: 44px;
+    height: 44px;
   }
 
   /* 顶栏操作触控目标 ≥44px */
@@ -792,5 +829,20 @@
   /* 键盘快捷键提示(↑↓/Enter/Esc)对触屏无意义,隐藏以释放纵向空间 */
   .command-palette-footer {
     display: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .command-palette-item[aria-selected="true"],
+  .command-palette-scope-chip[aria-pressed="true"],
+  .command-palette-mode-btn[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -3px;
+  }
+
+  .command-palette-input:focus-visible,
+  .command-palette-container button:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: -2px;
   }
 }

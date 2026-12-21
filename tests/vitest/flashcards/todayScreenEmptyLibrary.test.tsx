@@ -35,6 +35,7 @@ vi.mock('react-i18next', () => {
 });
 
 import { getFsrsStats } from '@/utils/chatApi';
+import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
 import { TodayScreen } from '@/features/flashcards/screens/TodayScreen';
 import { useFsrsReviewStore } from '@/features/flashcards/store/fsrsReviewStore';
 
@@ -79,7 +80,7 @@ function mockBackend(statsPayload: ReturnType<typeof stats>) {
 }
 
 function renderToday() {
-  render(<TodayScreen />);
+  render(<ContainerSizeProvider width={1024}><TodayScreen /></ContainerSizeProvider>);
   // 首帧 stats 还是 null；等 fsrs_get_stats 落盘后再断言，避免读到加载中的中间态。
   return waitFor(() => expect(invokeMock).toHaveBeenCalledWith('fsrs_get_stats'));
 }
@@ -109,7 +110,7 @@ describe('TodayScreen progress and empty states', () => {
     await renderToday();
 
     // 回归点：旧实现在 stats 存在时把进度回落到 1，空卡库显示「100%」伪完成。
-    const ring = await screen.findByRole('img', { name: '今日已复习 0 张，还剩 0 张到期' });
+    const ring = await screen.findByRole('img', { name: '当前进度 0%' });
     expect(ring).toBeInTheDocument();
     await waitFor(() => expect(screen.getByText('0%')).toBeInTheDocument());
     expect(screen.queryByText('100%')).not.toBeInTheDocument();
@@ -125,6 +126,22 @@ describe('TodayScreen progress and empty states', () => {
     expect(setScreen).toHaveBeenCalledWith('library');
   });
 
+  it('keeps the desktop ratio alongside the rating and queue counts', async () => {
+    mockBackend(stats({ total: 2, due: 2, reviewsToday: 2 }));
+    useFsrsReviewStore.setState({
+      dueTotal: 2,
+      dueCards: [
+        { id: 'a', front: 'A', back: '1' },
+        { id: 'b', front: 'B', back: '2' },
+      ],
+    });
+    await renderToday();
+
+    expect(await screen.findByRole('img', { name: '当前进度 50%' })).toBeVisible();
+    expect(screen.getByText('今天已评 2 次，当前待学 2 张')).toBeVisible();
+    expect(screen.getByRole('button', { name: '继续学习 2 张' })).toBeEnabled();
+  });
+
   it('still reports 100% and all-done once a non-empty library is fully reviewed', async () => {
     mockBackend(stats({ total: 12, reviewsToday: 7 }));
 
@@ -132,9 +149,9 @@ describe('TodayScreen progress and empty states', () => {
 
     await waitFor(() => expect(screen.getByText('100%')).toBeInTheDocument());
     expect(screen.getByText(zhFlashcards.today.allDone)).toBeInTheDocument();
-    expect(
-      screen.getByText(zhFlashcards.today.allDoneHint.replace('{{count}}', '7')),
-    ).toBeInTheDocument();
+    expect(screen.getByText('今天已评 7 次，当前待学 0 张')).toBeVisible();
+    expect(screen.getByText(zhFlashcards.today.allDoneHint)).toBeInTheDocument();
+    expect(screen.queryByTestId('fc-today-start-review')).toBeNull();
     expect(screen.queryByText(zhFlashcards.today.libraryEmpty)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: zhFlashcards.today.goLibrary })).toBeInTheDocument();
   });
@@ -144,10 +161,8 @@ describe('TodayScreen progress and empty states', () => {
 
     await renderToday();
 
-    // 「新卡 5」只能来自已落盘的 stats，用它作为聚合到位的信号。
-    await waitFor(() => {
-      expect(document.querySelector('.wb-fcx-count[data-tone="new"]')).toHaveTextContent('5');
-    });
+    await screen.findByText('今天已评 0 次，当前待学 0 张');
+    expect(document.querySelector('.wb-fcx-count[data-tone="new"]')).toHaveTextContent('0');
     expect(screen.getByText(zhFlashcards.today.empty)).toBeInTheDocument();
     expect(screen.getByText('0%')).toBeInTheDocument();
     expect(screen.queryByText(zhFlashcards.today.allDone)).not.toBeInTheDocument();

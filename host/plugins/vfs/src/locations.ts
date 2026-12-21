@@ -4,15 +4,12 @@ import type { VfsDatabase } from '../api.ts';
 import { dstuNodeTypeFromString, inferDstuResourceType, movedEvent, type DstuNode, type DstuWatchEvent } from './dstu-types.ts';
 import { canonicalFolderItemType } from './folder-types.ts';
 import { vfsRepositories } from '../repository/services.ts';
+import { getFolderWithConn, moveFolderWithConn, moveItemToFolderWithConn } from '../repository/folders.ts';
 import {
   buildFolderPathWithConn,
-  getActiveFolderItemIdWithConn,
   getActiveFolderItemLocationWithConn,
   getResourcePathWithConn,
-  insertFolderItemLocationWithConn,
   listFolderItemsForRefreshWithConn,
-  moveFolderItemByIdWithConn,
-  moveSingleFolderItemWithConn,
   setFolderItemCachedPathWithConn,
 } from '../repository/locations.ts';
 
@@ -105,7 +102,9 @@ export function getResourceLocationCommand(deps: LocationDeps, resourceId: strin
   return command(() => {
     const resourceType = inferDstuResourceType(resourceId) ?? 'unknown';
     const conn = deps.database.getConnSafe();
-    const row = getActiveFolderItemLocationWithConn(conn, resourceType, resourceId);
+    const row = resourceType === 'folder'
+      ? { folderId: getFolderWithConn(conn, resourceId)?.parentId, cachedPath: null }
+      : getActiveFolderItemLocationWithConn(conn, resourceType, resourceId);
     const folderId = row?.folderId ?? null;
     const cachedPath = row?.cachedPath ?? null;
     const path = folderId === null ? '' : folderPath(deps, conn, folderId);
@@ -121,39 +120,6 @@ export function getResourceLocationCommand(deps: LocationDeps, resourceId: strin
   });
 }
 
-function moveResources(
-  deps: LocationDeps,
-  resourceId: string,
-  targetFolderId: string | null | undefined,
-  path: string,
-): { location: ResourceLocation; oldPath: string } {
-  const conn = deps.database.getConnSafe();
-  const resourceType = inferDstuResourceType(resourceId) ?? 'unknown';
-  const canonical = canonicalFolderItemType(resourceType);
-  const target = targetFolderId ?? null;
-  const oldPath = getActiveFolderItemLocationWithConn(conn, canonical, resourceId)?.cachedPath
-    ?? `/${resourceId}`;
-  const fullPath = path === '' ? `/${resourceId}` : `${path}/${resourceId}`;
-  const now = Date.now();
-  const existing = getActiveFolderItemIdWithConn(conn, canonical, resourceId);
-  if (existing !== undefined) {
-    moveFolderItemByIdWithConn(conn, resourceId, target, fullPath, now);
-  } else {
-    insertFolderItemLocationWithConn(conn, canonical, resourceId, target, fullPath, now);
-  }
-  return {
-    location: {
-      id: resourceId,
-      resourceType,
-      folderId: target,
-      folderPath: path,
-      fullPath,
-      hash: null,
-    },
-    oldPath,
-  };
-}
-
 /** `dstu_move_to_folder` (handlers.rs:6146-6247). */
 export function moveToFolderCommand(
   deps: LocationDeps,
@@ -161,66 +127,33 @@ export function moveToFolderCommand(
   targetFolderId?: string | null,
 ): ResourceLocation {
   return command(() => {
-    const conn = deps.database.getConnSafe();
-    const target = targetFolderId ?? null;
-    const path = target === null ? '' : folderPath(deps, conn, target);
-    const { location, oldPath } = moveResources(deps, resourceId, target, path);
-    movedLocationEvent(deps, oldPath, location);
-    return location;
+    return moveSingleItem(deps, resourceId, targetFolderId ?? null);
   });
 }
 
-function moveSingleItem(
-  conn: ReturnType<VfsDatabase['getConnSafe']>,
-  resourceId: string,
-  targetFolderId: string | null,
-  path: string,
-): { location: ResourceLocation; oldPath: string; resourceType: string } {
-  const resourceType = inferDstuResourceType(resourceId) ?? 'unknown';
-  const canonical = canonicalFolderItemType(resourceType);
-  let oldPath: string;
-  try {
-    oldPath = getActiveFolderItemLocationWithConn(conn, canonical, resourceId)?.cachedPath
-      ?? `/${resourceId}`;
-  } catch (error) {
-    throw new Error(`查询旧路径失败 (${resourceId}): ${error instanceof Error ? error.message : String(error)}`);
-  }
-
-  const fullPath = path === '' ? `/${resourceId}` : `${path}/${resourceId}`;
-  const now = Date.now();
-  let existing: string | undefined;
-  try {
-    existing = getActiveFolderItemIdWithConn(conn, canonical, resourceId);
-  } catch (error) {
-    throw new Error(`查询现有记录失败 (${resourceId}): ${error instanceof Error ? error.message : String(error)}`);
-  }
-
-  if (existing !== undefined) {
+function moveSingleItem(deps: LocationDeps, resourceId: string, target: string | null): ResourceLocation {
+  const { location, oldPath } = deps.database.getConnSafe().transaction(tx => {
+    const resourceType = inferDstuResourceType(resourceId) ?? 'unknown';
+    let oldPath: string;
     try {
-      moveSingleFolderItemWithConn(conn, canonical, resourceId, targetFolderId, fullPath, now);
+      oldPath = getResourceLocationCommand(deps, resourceId).fullPath;
     } catch (error) {
-      throw new Error(`更新 folder_items 失败 (${resourceId}): ${error instanceof Error ? error.message : String(error)}`);
+      throw new Error(`查询旧路径失败 (${resourceId}): ${error instanceof Error ? error.message : String(error)}`);
     }
-  } else {
-    try {
-      insertFolderItemLocationWithConn(conn, canonical, resourceId, targetFolderId, fullPath, now);
-    } catch (error) {
-      throw new Error(`插入 folder_items 失败 (${resourceId}): ${error instanceof Error ? error.message : String(error)}`);
+    const path = target === null ? '' : buildFolderPathWithConn(tx, target);
+    const fullPath = path === '' ? `/${resourceId}` : `${path}/${resourceId}`;
+    if (resourceType === 'folder') {
+      moveFolderWithConn(tx, resourceId, target ?? undefined, deps.log);
+    } else {
+      moveItemToFolderWithConn(tx, resourceType, resourceId, target ?? undefined, fullPath);
     }
-  }
-
-  return {
-    location: {
-      id: resourceId,
-      resourceType,
-      folderId: targetFolderId,
-      folderPath: path,
-      fullPath,
-      hash: null,
-    },
-    oldPath,
-    resourceType,
-  };
+    return {
+      oldPath,
+      location: { id: resourceId, resourceType, folderId: target, folderPath: path, fullPath, hash: null },
+    };
+  }, { behavior: 'immediate' });
+  movedLocationEvent(deps, oldPath, location);
+  return location;
 }
 
 /** `dstu_batch_move` (handlers.rs:6268-6387). */
@@ -229,17 +162,13 @@ export function batchMoveCommand(deps: LocationDeps, request: BatchMoveRequest):
     const totalCount = request.itemIds.length;
     if (totalCount === 0) return { successes: [], failedItems: [], totalCount: 0 };
 
-    const conn = deps.database.getConnSafe();
     const target = request.targetFolderId ?? null;
-    const path = target === null ? '' : folderPath(deps, conn, target);
     const successes: ResourceLocation[] = [];
     const failedItems: Array<{ itemId: string; error: string }> = [];
 
     for (const resourceId of request.itemIds) {
       try {
-        const { location, oldPath } = moveSingleItem(conn, resourceId, target, path);
-        successes.push(location);
-        movedLocationEvent(deps, oldPath, location);
+        successes.push(moveSingleItem(deps, resourceId, target));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         warn(deps, '[DSTU::handlers] dstu_batch_move: 移动失败 item_id=%s, error=%s', resourceId, message);

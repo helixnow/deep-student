@@ -13,9 +13,12 @@ export function SectionContent({ entry, getProps, isMobile, t }: {
 }) {
   const section = entry.value;
   if (!(section.contentVisible?.({ isMobile }) ?? true)) {
-    return section.mobileFallbackKey
-      ? <div className="py-10 text-sm text-muted-foreground">{t(section.mobileFallbackKey)}</div>
-      : null;
+    if (section.mobileFallbackKey) {
+      return <div className="py-10 text-sm text-muted-foreground">{t(section.mobileFallbackKey)}</div>;
+    }
+    return section.redirect ? null : (
+      <p role="status" className="py-10 text-sm text-muted-foreground">{t('common:utils.warnings.feature_unavailable')}</p>
+    );
   }
   const Component = section.component;
   const content = <Component getProps={getProps} />;

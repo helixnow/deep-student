@@ -1,4 +1,4 @@
-import React, { useCallback } from 'react';
+import React, { useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { sessionManager } from '../core/session/sessionManager';
@@ -12,7 +12,9 @@ import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { showArchiveSessionToast } from '../utils/archiveSessionToast';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { useSessionListStore } from '../stores/sessionListStore';
-import { clearLastActiveSessionIdIfMatches } from './lastActiveSession';
+import { commitSessionRemoval } from '../utils/sessionRemoval';
+import { replaceRemovedSession } from './replaceRemovedSession';
+import { hasPendingSidebarMove, moveSidebarSession } from '@/api/moveSidebarSession';
 import i18n, { type TFunction } from 'i18next';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
@@ -24,6 +26,7 @@ const emitSessionListUpdated = () => {
 export interface UseSessionEditDeps {
   resetDeleteConfirmation: () => void;
   currentSessionId: string | null;
+  selectionEpochRef?: React.RefObject<number>;
   setCurrentSessionId: (id: string | null | ((prev: string | null) => string | null)) => void;
   setEditingSessionId: React.Dispatch<React.SetStateAction<string | null>>;
   setEditingTitle: React.Dispatch<React.SetStateAction<string>>;
@@ -50,6 +53,7 @@ export interface UseSessionEditDeps {
   reorderGroups: (ids: string[]) => void;
   loadUngroupedCount: () => Promise<void>;
   getOrCreateHiddenDraftSession: (groupId?: string | null) => Promise<ChatSession>;
+  beginSessionReplacement?: () => () => boolean;
   setTotalSessionCount?: React.Dispatch<React.SetStateAction<number | null>>;
   groupDragDisabled: boolean;
   visibleGroups: SessionGroup[];
@@ -57,7 +61,7 @@ export interface UseSessionEditDeps {
 
 export function useSessionEdit(deps: UseSessionEditDeps) {
   const {
-    resetDeleteConfirmation, currentSessionId, setCurrentSessionId, setEditingSessionId, setEditingTitle,
+    resetDeleteConfirmation, currentSessionId, selectionEpochRef, setCurrentSessionId, setEditingSessionId, setEditingTitle,
     setRenamingSessionId, setRenameError, setSessions,
     setGroupEditorOpen, setEditingGroup, setGroupEditorAutoFocusField,
     setViewMode, setSessionSheetOpen, setPendingArchiveGroup,
@@ -65,16 +69,25 @@ export function useSessionEdit(deps: UseSessionEditDeps) {
     editingTitle, editingGroup, pendingArchiveGroup, sessionsRef,
     groupPickerAddRef, t,
     updateGroup, createGroup, archiveGroup, reorderGroups,
-    loadUngroupedCount, getOrCreateHiddenDraftSession, setTotalSessionCount, groupDragDisabled, visibleGroups,
+    loadUngroupedCount, getOrCreateHiddenDraftSession, beginSessionReplacement, setTotalSessionCount, groupDragDisabled, visibleGroups,
   } = deps;
   // 分组拖拽排序已收敛到桌面 ModernSidebar 的 HTML5 DnD（dnd-kit 路径随 SortableGroupItem 移除）
   void reorderGroups;
   void groupDragDisabled;
   void visibleGroups;
 
+  const activeId = useRef(currentSessionId);
+  React.useLayoutEffect(() => {
+    activeId.current = currentSessionId;
+    return () => { activeId.current = null; };
+  }, [currentSessionId]);
+  const archiving = useRef(new Set<string>());
+  const renameRevision = useRef(0);
+
   // 开始编辑会话名称
   const startEditSession = useCallback((session: ChatSession, e: React.MouseEvent) => {
     e.stopPropagation();
+    renameRevision.current += 1;
     setRenamingSessionId(null);
     setRenameError(null);
     setEditingSessionId(session.id);
@@ -99,6 +112,7 @@ export function useSessionEdit(deps: UseSessionEditDeps) {
       return;
     }
 
+    const revision = ++renameRevision.current;
     try {
       setRenameError(null);
       setRenamingSessionId(sessionId);
@@ -110,23 +124,26 @@ export function useSessionEdit(deps: UseSessionEditDeps) {
       // 更新本地状态
       setSessions((prev) =>
         prev.map((s) =>
-          s.id === sessionId ? { ...s, title: trimmedTitle } : s
+          s.id === sessionId ? { ...s, title: trimmedTitle, titleLocked: true } : s
         )
       );
+      sessionManager.get(sessionId)?.setState({ title: trimmedTitle });
       emitSessionListUpdated();
+      if (revision !== renameRevision.current) return;
       setEditingSessionId(null);
       setEditingTitle('');
     } catch (error) {
       const message = getErrorMessage(error);
       console.error('[ChatV2Page] Failed to rename session:', message);
-      setRenameError(t('page.renameFailed'));
+      if (revision === renameRevision.current) setRenameError(t('page.renameFailed'));
     } finally {
-      setRenamingSessionId(null);
+      if (revision === renameRevision.current) setRenamingSessionId(null);
     }
   }, [editingTitle, sessionsRef, setEditingSessionId, setEditingTitle, setRenameError, setRenamingSessionId, setSessions, t]);
 
   // 取消编辑
   const cancelEditSession = useCallback(() => {
+    renameRevision.current += 1;
     setRenamingSessionId(null);
     setRenameError(null);
     setEditingSessionId(null);
@@ -156,44 +173,35 @@ export function useSessionEdit(deps: UseSessionEditDeps) {
   }, [setSessions]);
 
   const archiveSession = useCallback(async (sessionId: string) => {
+    if (archiving.current.has(sessionId)) return;
+    archiving.current.add(sessionId);
+    const epoch = selectionEpochRef?.current;
     try {
       await invoke('chat_v2_archive_session', { sessionId });
 
-      const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
-
-      setSessions((prev) => prev.filter((session) => session.id !== sessionId));
-      useSessionListStore.getState().setSessions((prev) => prev.filter((session) => session.id !== sessionId));
+      commitSessionRemoval(sessionId, 'archive', setSessions);
       setTotalSessionCount?.((prev) => (prev !== null ? Math.max(0, prev - 1) : null));
-      clearLastActiveSessionIdIfMatches(sessionId);
       emitSessionListUpdated();
+      void loadUngroupedCount();
 
-      if (currentSessionId === sessionId) {
-        if (remaining.length === 0) {
-          try {
-            const draftSession = await getOrCreateHiddenDraftSession();
-            setSessions([]);
-            emitSessionListUpdated();
-            void loadUngroupedCount();
-            setCurrentSessionId(draftSession.id);
-          } catch (e) {
-            console.warn('[ChatV2Page] Failed to create replacement draft session:', e);
-            setCurrentSessionId(null);
-          }
-        } else {
-          void loadUngroupedCount();
-          setCurrentSessionId(remaining[0].id);
-        }
-      } else {
-        void loadUngroupedCount();
-      }
+      await replaceRemovedSession({
+        isCurrent: () => activeId.current === sessionId && selectionEpochRef?.current === epoch,
+        beginWaiting: beginSessionReplacement,
+        sessions: () => useSessionListStore.getState().sessions,
+        pendingRemoval: archiving.current,
+        getDraft: getOrCreateHiddenDraftSession,
+        select: setCurrentSessionId,
+      });
 
       showArchiveSessionToast(t);
     } catch (error) {
       console.error('[ChatV2Page] Failed to archive session:', getErrorMessage(error));
       showGlobalNotification('error', t('page.archiveSessionFailed'), getErrorMessage(error));
       emitSessionListUpdated();
+    } finally {
+      archiving.current.delete(sessionId);
     }
-  }, [currentSessionId, setCurrentSessionId, setSessions, sessionsRef, t, getOrCreateHiddenDraftSession, loadUngroupedCount, setTotalSessionCount]);
+  }, [selectionEpochRef, setCurrentSessionId, setSessions, t, getOrCreateHiddenDraftSession, beginSessionReplacement, loadUngroupedCount, setTotalSessionCount]);
 
   // ===== 分组管理 =====
   const openCreateGroup = useCallback(() => {
@@ -327,10 +335,7 @@ export function useSessionEdit(deps: UseSessionEditDeps) {
 
   const moveSessionToGroup = useCallback(async (sessionId: string, groupId?: string) => {
     try {
-      await invoke('chat_v2_move_session_to_group', {
-        sessionId,
-        groupId: groupId ?? null,
-      });
+      await moveSidebarSession(sessionId, groupId ?? null);
       applySessionGroupUpdate(sessionId, groupId ?? null);
       emitSessionListUpdated();
       void loadUngroupedCount();
@@ -350,8 +355,8 @@ export function useSessionEdit(deps: UseSessionEditDeps) {
     const destDroppableId = String(over.id);
     const sourceDroppableId = (active.data.current as { sourceDroppableId?: string } | undefined)
       ?.sourceDroppableId;
-    if (destDroppableId === sourceDroppableId) return;
     const sessionId = String(active.id).replace(/^session:/, '');
+    if (destDroppableId === sourceDroppableId && !hasPendingSidebarMove(sessionId)) return;
     if (destDroppableId === 'session-ungrouped') {
       moveSessionToGroup(sessionId, undefined);
       return;

@@ -81,7 +81,7 @@ const createTestContextRef = (
 describe('contextHelper', () => {
     beforeEach(() => {
       vi.clearAllMocks();
-      mockBatchGetResources.mockResolvedValue({ ok: true, value: new Map() });
+      mockBatchGetResources.mockResolvedValue({ ok: true, value: [] });
       // 确保注册表有预定义类型
     if (contextTypeRegistry.size === 0) {
       // 注册测试用的类型定义
@@ -307,7 +307,7 @@ describe('contextHelper', () => {
       }));
       mockBatchGetResources.mockResolvedValue({
         ok: true,
-        value: new Map([['note_abc123', {
+        value: [{
           sourceId: 'note_abc123',
           resourceHash: 'abc123',
           type: 'note',
@@ -316,7 +316,7 @@ describe('contextHelper', () => {
           content: 'Test note content',
           found: true,
           multimodalBlocks: null,
-        }]]),
+        }],
       });
       mockGet.mockResolvedValue(testResource);
 
@@ -344,7 +344,7 @@ describe('contextHelper', () => {
       }));
       mockBatchGetResources.mockResolvedValue({
         ok: true,
-        value: new Map([['note_def456', {
+        value: [{
           sourceId: 'note_def456',
           resourceHash: 'def456',
           type: 'note',
@@ -353,7 +353,7 @@ describe('contextHelper', () => {
           content: null,
           found: false,
           multimodalBlocks: null,
-        }]]),
+        }],
       });
       mockGet.mockResolvedValue(testResource);
 

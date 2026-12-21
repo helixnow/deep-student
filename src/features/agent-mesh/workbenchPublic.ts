@@ -1,14 +1,18 @@
 import type { Context } from '@deepseek-ai/cordis';
 import {
   applyAgentMeshBackendEvent,
+  interruptTurn,
+  prepareInlineSnapshot,
   registerAgentMeshHostBridge,
   type GenericAgentMeshHostCaller,
 } from './hostBridge';
 import { useAgentMeshStore } from './store/useAgentMeshStore';
+import { createSnapshotReader, observeSessionSnapshots } from './sessionSnapshot';
 import type { AgentMeshBackendEvent } from './types';
 import {
   DEFAULT_HETEROGENEOUS_AGENTS,
   getMeshWorkbenchHostAdapter,
+  prepareWorkbenchSnapshot,
   pushMeshWorkbenchEvent,
   selectActiveExternalThreadCount,
   selectPendingApprovalCount,
@@ -98,6 +102,38 @@ export const AGENT_MESH_UI_EVENT_CHANNEL = 'dstu/agent-mesh:event';
 
 let storeOpenSyncInstalled = false;
 let syncingOpenFlag = false;
+let projectingBoth = false;
+
+// Full host data (including workbench-only fields) already goes to both stores.
+// The thread mirror is only needed for changes made on the inline side alone.
+function projectBoth<T>(project: () => T): T {
+  const previous = projectingBoth;
+  projectingBoth = true;
+  try {
+    return project();
+  } finally {
+    projectingBoth = previous;
+  }
+}
+
+const visiblePanels = new Set<{ sessionId: string }>();
+
+/** The workbench's fallback target must be a mounted, non-suspended chat. */
+export function observeMeshSession(sessionId: string, suspended: boolean) {
+  const release = observeSessionSnapshots(sessionId);
+  if (suspended) return release;
+  const panel = { sessionId };
+  visiblePanels.add(panel);
+  useAgentMeshWorkbenchStore.getState().setActiveSessionId(sessionId);
+  return () => {
+    release();
+    visiblePanels.delete(panel);
+    const state = useAgentMeshWorkbenchStore.getState();
+    if (state.activeSessionId === sessionId) {
+      state.setActiveSessionId(Array.from(visiblePanels).at(-1)?.sessionId ?? null);
+    }
+  };
+}
 
 /**
  * Installs bidirectional `workbenchOpen` & external-thread synchronization between
@@ -109,11 +145,10 @@ export function ensureAgentMeshStoresSynced(): void {
   storeOpenSyncInstalled = true;
 
   let prevInlineOpen = useAgentMeshStore.getState().workbenchOpen;
-  let prevInlineThreads = useAgentMeshStore.getState().threads;
-  useAgentMeshStore.subscribe((state) => {
-    if (state.threads !== prevInlineThreads) {
-      prevInlineThreads = state.threads;
+  useAgentMeshStore.subscribe((state, previous) => {
+    if (!projectingBoth && state.threads !== previous.threads) {
       for (const thread of Object.values(state.threads)) {
+        if (thread === previous.threads[thread.threadId]) continue;
         pushMeshWorkbenchEvent({
           type: 'thread_updated',
           chatSessionId: thread.chatSessionId,
@@ -162,7 +197,20 @@ export function ensureAgentMeshStoresSynced(): void {
  * Dispatches a single Host push event to BOTH `useAgentMeshStore` and `useAgentMeshWorkbenchStore`.
  */
 export function dispatchAgentMeshBackendEvent(payload: unknown): void {
-  applyAgentMeshBackendEvent(payload as AgentMeshBackendEvent);
+  const event = payload as AgentMeshBackendEvent;
+  if (event?.type === 'thread_delta') {
+    const threads = useAgentMeshWorkbenchStore.getState().threadsBySession[event.chatSessionId];
+    if (!threads?.some((thread) => thread.threadId === event.threadId)) {
+      // The first delta can create a thread. Mirror that initial text just once.
+      applyAgentMeshBackendEvent(event);
+      return;
+    }
+  }
+  if (event?.type === 'session_snapshot' || event?.type === 'thread_delta') {
+    projectBoth(() => applyAgentMeshBackendEvent(event));
+  } else {
+    applyAgentMeshBackendEvent(event);
+  }
   pushMeshWorkbenchEvent(payload);
 }
 
@@ -191,7 +239,7 @@ export function connectMeshWorkbenchPlugin(ctx: Context): () => void {
     setWorkspaceBinding: (input) => callRemote('setWorkspaceBinding', input),
     startTurn: (input) => callRemote('startTurn', input),
     steerTurn: (input) => callRemote('steerTurn', input),
-    interruptTurn: (input) => callRemote('interruptTurn', input),
+    interruptTurn: async (input) => ({ ok: await interruptTurn(input) }),
     respondApproval: (input) => callRemote('respondApproval', input),
     setHumanControlled: (input) => callRemote('setHumanControlled', input),
     getSessionSnapshot: (input) => callRemote('getSessionSnapshot', input),
@@ -207,8 +255,20 @@ export function connectMeshWorkbenchPlugin(ctx: Context): () => void {
   const genericCaller: GenericAgentMeshHostCaller = (method, ...args) =>
     callRemote(method, ...args);
 
-  const detachWorkbenchAdapter = setMeshWorkbenchHostAdapter(workbenchAdapter);
-  const detachHostBridge = registerAgentMeshHostBridge(genericCaller);
+  const reader = createSnapshotReader(
+    (chatSessionId) => callRemote('getSessionSnapshot', chatSessionId),
+    (sessionId) => {
+      const inline = prepareInlineSnapshot(sessionId);
+      const workbench = prepareWorkbenchSnapshot(sessionId);
+      return (raw) => projectBoth(() => {
+        const snapshot = inline(raw);
+        workbench(raw);
+        return snapshot;
+      });
+    },
+  );
+  const detachWorkbenchAdapter = setMeshWorkbenchHostAdapter(workbenchAdapter, reader);
+  const detachHostBridge = registerAgentMeshHostBridge(genericCaller, reader);
 
   let detachEvents: (() => void) | undefined;
   try {

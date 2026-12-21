@@ -51,8 +51,17 @@ export const TRANSCRIPT_TEXT_SOURCE = 'transcript';
 export const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 export function hasValidText(content: string | null | undefined, threshold: number | bigint): boolean {
-  return content !== null && content !== undefined
-    && Array.from(rustTrim(content)).length >= threshold;
+  // Only a lower bound is needed. Avoid materializing an entire textbook as an array.
+  if (threshold <= 0) return true;
+  const text = rustTrim(content ?? '');
+  if (text.length < threshold) return false;
+  let count = 0;
+  for (const char of text) {
+    // PDFium inserts a form feed between pages, including empty scans.
+    if (char === '\f') continue;
+    if (++count >= threshold) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------- config

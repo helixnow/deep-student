@@ -39,7 +39,10 @@ vi.mock('../../ui/app-menu', () => ({
   AppSelect: () => <div data-testid="app-select" />,
 }));
 
-import { InputPanel } from '../InputPanel';
+vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
+
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { ESSAY_MAX_CHARS, InputPanel } from '../InputPanel';
 
 const emptyStats: EssayTextStats = {
   hanChars: 0,
@@ -98,6 +101,33 @@ function makeProps(overrides: Partial<React.ComponentProps<typeof InputPanel>> =
 }
 
 describe('InputPanel idle lock banner & cancel guard', () => {
+  it.each([
+    { free: 0, accepted: '' },
+    { free: 2, accepted: '𠮷🎓' },
+  ])('preserves the existing suffix and caret when pasting with $free characters free', ({ free, accepted }) => {
+    const prefix = '开篇';
+    const suffix = 'a'.repeat(ESSAY_MAX_CHARS - 4 - free) + '结尾';
+    const paste = '𠮷🎓Extra';
+    function Editor() {
+      const [text, setText] = React.useState(prefix + suffix);
+      return <InputPanel {...makeProps({ inputText: text, setInputText: setText })} />;
+    }
+    render(<Editor />);
+    const body = screen.getByRole('textbox', { name: 'essay_grading:input_section.title' }) as HTMLTextAreaElement;
+    body.focus();
+    const caret = prefix.length + paste.length;
+    fireEvent.input(body, {
+      inputType: 'insertFromPaste',
+      target: { value: prefix + paste + suffix, selectionStart: caret, selectionEnd: caret },
+    });
+    expect(body.value.slice(-2)).toBe('结尾');
+    expect(body.value).toBe(prefix + accepted + suffix);
+    expect(body.selectionStart).toBe(prefix.length + accepted.length);
+    expect(showGlobalNotification).toHaveBeenLastCalledWith(
+      'warning', free ? 'essay_grading:char_limit.truncated' : 'essay_grading:char_limit.reached',
+    );
+  });
+
   it('fills the sample and returns focus to the essay body', () => {
     const ref = React.createRef<HTMLTextAreaElement>();
     const props = makeProps({ setTopicText: vi.fn() });

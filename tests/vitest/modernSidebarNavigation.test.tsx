@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import React from 'react';
-import { fireEvent, render as renderRoot, screen, waitFor, within, cleanup } from '@testing-library/react';
+import { act, fireEvent, render as renderRoot, screen, waitFor, within, cleanup } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeAll, afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createOfficialUiTestKernel } from '@/ui-plugins/testing/render';
@@ -9,6 +9,12 @@ import { UiKernelProvider } from '@/ui-kernel/react';
 import type { UiKernel } from '@/ui-kernel/kernel';
 import { ModernSidebar, reorderSidebarSessionGroups } from '@/components/ModernSidebar';
 import { __resetSessionListStoreForTests } from '@/features/chat/stores/sessionListStore';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
+import {
+  markChatPageReady,
+  peekPendingChatNavigation,
+  resetChatNavigationHandshakeForTest,
+} from '@/shared/pendingChatNavigation';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import { rememberCardsHubView, resetCardsHubMemoryForTests } from '@/app/navigation/cardsHub';
 
@@ -136,6 +142,8 @@ describe('ModernSidebar shell navigation', () => {
     // The sidebar reads the shared module-level session list, which survives unmount
     // and throttles reloads for 30s. Each case needs a cold store to see its own IPC.
     __resetSessionListStoreForTests();
+    useStudySpaceStore.getState().resetForTests();
+    resetChatNavigationHandshakeForTest();
     getCurrentSessionIdMock.mockReturnValue(null);
     getAllSessionIdsMock.mockReturnValue([]);
     getSessionStoreMock.mockReturnValue(undefined);
@@ -1222,6 +1230,61 @@ describe('ModernSidebar shell navigation', () => {
     );
   });
 
+  it('does not navigate away from a later choice or archive twice while the host is pending', async () => {
+    const dispatchEventSpy = vi.spyOn(window, 'dispatchEvent').mockClear();
+    invokeMock.mockClear();
+    getCurrentSessionIdMock.mockReturnValue('a');
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'chat_v2_list_sessions') return ['a', 'b', 'c'].map((id) => ({
+        id, title: '对话-' + id, mode: 'chat', updatedAt: '2026-11-01', createdAt: '2026-11-01',
+      }));
+      if (command === 'chat_v2_archive_session') return pending;
+      return [];
+    });
+    render(<ModernSidebar currentView="chat-v2" onViewChange={() => undefined} />);
+    const row = (await screen.findByRole('button', { name: '对话-a' })).parentElement!;
+    fireEvent.click(within(row).getByRole('button', { name: '归档会话' }));
+    const confirm = within(row).getByRole('button', { name: '确认归档会话' });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    fireEvent.click(screen.getByRole('button', { name: '对话-c' }));
+    getCurrentSessionIdMock.mockReturnValue('c');
+    await act(async () => { finish(); await pending; });
+    const nav = dispatchEventSpy.mock.calls.filter(([event]) => event.type === 'navigate-to-session');
+    expect(nav.map(([event]) => (event as CustomEvent).detail.sessionId)).toEqual(['c']);
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'chat_v2_archive_session')).toHaveLength(1);
+    expect(dispatchEventSpy.mock.calls.some(([event]) => event instanceof CustomEvent
+      && event.type === 'modern-sidebar:session-action' && event.detail?.action === 'session-archived'
+      && event.detail.sessionId === 'a')).toBe(true);
+  });
+
+  it('keeps the second title draft when an earlier rename finishes', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'chat_v2_list_sessions') return ['a', 'b'].map((id) => ({
+        id, title: '编辑-' + id, mode: 'chat', updatedAt: '2026-11-01', createdAt: '2026-11-01',
+      }));
+      if (command === 'chat_v2_update_session_settings') return pending;
+      return [];
+    });
+    render(<ModernSidebar currentView="chat-v2" onViewChange={() => undefined} />);
+    const edit = async (id: string) => {
+      fireEvent.contextMenu(await screen.findByRole('button', { name: '编辑-' + id }));
+      fireEvent.click(screen.getByText('重命名会话'));
+      const input = screen.getByRole('textbox', { name: '对话名称' });
+      fireEvent.change(input, { target: { value: 'new-' + id } });
+      return input;
+    };
+    fireEvent.keyDown(await edit('a'), { key: 'Enter' });
+    const second = await edit('b');
+    await act(async () => { finish(); await pending; });
+    expect(second).toHaveFocus();
+    expect(second).toHaveValue('new-b');
+  });
+
   it('navigates to the next visible session after archiving the active recent session', async () => {
     const user = userEvent.setup();
     const dispatchEventSpy = vi.spyOn(window, 'dispatchEvent');
@@ -1264,6 +1327,53 @@ describe('ModernSidebar shell navigation', () => {
       && event.type === 'navigate-to-session'
       && event.detail?.sessionId === 'session-1'
     ))).toBe(true);
+  });
+
+  it.each([true, false])('keeps the selected space after archive with a same-space replacement available = %s', async (hasNext) => {
+    const dispatch = vi.spyOn(window, 'dispatchEvent');
+    const user = userEvent.setup();
+    getCurrentSessionIdMock.mockReturnValue('math-now');
+    useStudySpaceStore.getState().setActiveSpace('math');
+    const updatedAt = '2026-04-06T08:00:00Z';
+    const item = { updatedAt, createdAt: updatedAt, persistStatus: 'active', mode: 'chat' };
+    let archived = false;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'chat_v2_list_groups') {
+        return [{ ...item, id: 'math', name: '数学', sortOrder: 0, defaultSkillIds: [], pinnedResourceIds: [] }];
+      }
+      if (command === 'chat_v2_list_sessions') {
+        return [
+          { ...item, id: 'inbox', title: '收件箱话题', updatedAt: '2026-04-07T09:00:00Z' },
+          ...(!archived ? [{ ...item, id: 'math-now', groupId: 'math', title: '微积分' }] : []),
+          ...(hasNext ? [{ ...item, id: 'math-next', groupId: 'math', title: '几何证明' }] : []),
+        ];
+      }
+      if (command === 'chat_v2_archive_session') archived = true;
+      return [];
+    });
+    render(<ModernSidebar currentView="chat-v2" onViewChange={() => undefined} />);
+    const active = await screen.findByRole('button', { name: '微积分' });
+    await user.hover(active);
+    fireEvent.click(within(active.parentElement!).getByRole('button', { name: '归档会话' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认归档会话' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '微积分' })).toBeNull());
+    expect(useStudySpaceStore.getState().activeSpaceId).toBe('math');
+    const reveal = () => dispatch.mock.calls
+      .map(([event]) => event)
+      .filter((event): event is CustomEvent => event instanceof CustomEvent && event.type === 'navigate-to-session')
+      .map((event) => event.detail.sessionId);
+    if (hasNext) {
+      expect(reveal()).toEqual(['math-next']);
+      expect(peekPendingChatNavigation()).toEqual({ kind: 'session', sessionId: 'math-next' });
+      const release = markChatPageReady();
+      expect(reveal()).toEqual(['math-next', 'math-next']);
+      release();
+    } else {
+      expect(reveal()).toEqual([]);
+      expect(dispatch.mock.calls.some(([event]) => event instanceof CustomEvent
+        && event.type === 'modern-sidebar:group-action'
+        && event.detail.action === 'create-session' && event.detail.groupId === 'math')).toBe(true);
+    }
   });
 
   it('creates a blank session after archiving the last visible recent session', async () => {
@@ -1665,6 +1775,28 @@ describe('ModernSidebar shell navigation', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('sidebar-sessions-load-error')).not.toBeInTheDocument();
     });
+  });
+
+  it('shows a retry after group failure even with an accessible inbox, and reloads topics', async () => {
+    const user = userEvent.setup();
+    let offline = true;
+    invokeMock.mockImplementation(async (command: string, args?: { groupId?: string }) => {
+      if (command === 'chat_v2_list_groups') {
+        if (offline) throw new Error('busy');
+        return [{ id: 'topic-a', name: '词汇复习', sortOrder: 0, updatedAt: '2026-11-25T10:00:00Z' }];
+      }
+      if (command === 'chat_v2_list_sessions' && args?.groupId === '') {
+        return [{ id: 'inbox-a', mode: 'chat', title: '会话仍可访问', updatedAt: '2026-11-25T10:00:00Z' }];
+      }
+      return [];
+    });
+    render(<ModernSidebar currentView="chat-v2" onViewChange={() => undefined} />);
+    expect(await screen.findByRole('button', { name: '会话仍可访问' })).toBeInTheDocument();
+    const retry = within(screen.getByRole('alert')).getByRole('button');
+    offline = false;
+    await user.click(retry);
+    expect(await screen.findByText('词汇复习')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('G30: renders paginated rows for 205 seeded sessions and allows expanding & loading more', async () => {

@@ -58,6 +58,10 @@ import {
 import { resolveLatestSyncTimestamp } from './data-governance/SyncTab';
 import { hasCompleteSyncStatus, hasKnownSyncCounts } from '@/types/dataGovernance';
 import { probeStoredCloudConfigured } from './QuickSyncNowButton';
+import { readSyncDestination } from './cloud-sync/syncRetry';
+import { isSyncCancellation, readQuarantineCount } from './cloud-sync/syncOutcome';
+import { getErrorMessage } from '@/utils/errorUtils';
+import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import {
   useGlobalSyncStore,
   useAutoSyncStore,
@@ -115,9 +119,11 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
     Boolean(loadStoredCloudStorageConfigSafe()),
   );
 
+  const configRequest = React.useRef(0);
   const refreshCloudConfigured = useCallback(async () => {
+    const request = ++configRequest.current;
     const found = await probeStoredCloudConfigured();
-    setCloudConfigured(found);
+    if (request === configRequest.current) setCloudConfigured(found);
   }, []);
 
   useEffect(() => {
@@ -129,6 +135,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
 
   // 同步进度 / 取消 / 正在同步 / 持久化未解决冲突数：全部来自全局 store（#447）。
   const syncProgress = useGlobalSyncStore((s) => s.progress);
+  const cloudBackupRunning = useGlobalSyncStore((s) => s.source === 'cloud-backup');
   const cancelRequested = useGlobalSyncStore((s) => s.cancelRequested);
   const isSyncing = useGlobalSyncStore((s) => s.isSyncing);
   const unresolvedConflictCount = useGlobalSyncStore((s) => s.unresolvedConflictCount ?? 0);
@@ -226,21 +233,12 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
       direction: 'upload' | 'download' | 'bidirectional' | 'initialize_empty',
       confirmedTarget?: SafeCloudStorageConfig
     ): Promise<boolean> => {
-      const cloudConfig = await loadStoredCloudStorageConfigWithCredentials();
-      if (!cloudConfig) {
-        setCloudConfigured(false);
-        showGlobalNotification(
-          'warning',
-          t('data:governance.cloud_sync_not_configured')
-        );
+      if (useGlobalSyncStore.getState().hasUnsavedCloudDraft) {
+        showGlobalNotification('warning', t('data:governance.unsaved_cloud_draft_sync_warning'));
         return false;
       }
-      setCloudConfigured(true);
-      if ((direction === 'initialize_empty' || confirmedTarget) && (
-        !confirmedTarget || useGlobalSyncStore.getState().hasUnsavedCloudDraft ||
-        !matchesCloudDestination(cloudConfig, confirmedTarget)
-      )) {
-        showGlobalNotification('warning', t('data:governance.initialize_target_changed'));
+      if (useSystemStatusStore.getState().maintenanceMode) {
+        showGlobalNotification('warning', t('common:maintenance.banner_description'));
         return false;
       }
 
@@ -256,6 +254,23 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
       // beginSync 已把全局进度置为「准备中」并复位取消标记；后续进度由
       // 应用级监听写入，不在本组件注册（避免绑定到会被卸载的实例）
       try {
+        const target = confirmedTarget ?? readSyncDestination();
+        const request = ++configRequest.current;
+        const cloudConfig = await loadStoredCloudStorageConfigWithCredentials();
+        if (request !== configRequest.current) {
+          showGlobalNotification('warning', t('data:governance.initialize_target_changed'));
+          return false;
+        }
+        setCloudConfigured(Boolean(cloudConfig));
+        if (!cloudConfig) {
+          showGlobalNotification('warning', t('data:governance.cloud_sync_not_configured'));
+          return false;
+        }
+        if ((direction === 'initialize_empty' && !confirmedTarget) ||
+          (target && !matchesCloudDestination(cloudConfig, target))) {
+          showGlobalNotification('warning', t('data:governance.initialize_target_changed'));
+          return false;
+        }
         if (direction === 'download' || direction === 'bidirectional') {
           const gap = await DataGovernanceApi.detectPruneGap(cloudConfig);
           if (gap.has_gap) {
@@ -266,17 +281,21 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
           }
         }
 
-        const result = await runSyncWithProgress(direction, cloudConfig, syncStrategy);
-
-        let quarantineCount = 0;
-        if (direction === 'download' || direction === 'bidirectional') {
-          try {
-            const q = await DataGovernanceApi.listQuarantine(500, 0);
-            quarantineCount = Array.isArray(q) ? q.length : 0;
-          } catch {
-            // Quarantine query failure must not mask the sync outcome.
-          }
+        if (request !== configRequest.current || useGlobalSyncStore.getState().hasUnsavedCloudDraft) {
+          showGlobalNotification('warning', t('data:governance.initialize_target_changed'));
+          return false;
         }
+        if (useSystemStatusStore.getState().maintenanceMode) {
+          showGlobalNotification('warning', t('common:maintenance.banner_description'));
+          return false;
+        }
+        const result = await runSyncWithProgress(direction, cloudConfig, syncStrategy);
+        if (!result.success && isSyncCancellation(result.error_message)) {
+          showGlobalNotification('info', t('data:governance.sync_cancelled'));
+          return false;
+        }
+        const quarantineCount = direction === 'download' || direction === 'bidirectional'
+          ? await readQuarantineCount() : 0;
 
         let liveConflictCount = 0;
         try {
@@ -312,7 +331,9 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
         }
 
         const message = result.error_message ?? (
-          quarantineCount > 0
+          !result.success ? t('data:sync_settings.sync_failed')
+          : quarantineCount === null ? t('data:governance.quarantine_read_error')
+          : quarantineCount > 0
             ? t('data:governance.sync_partial_with_quarantine', {
                 count: quarantineCount,
               })
@@ -327,7 +348,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
             localizeCloudStorageError(message, t, i18n?.language),
           );
           await getSyncStatus().catch(console.error);
-          return true;
+          return false;
         } else {
           notifyErrorDeduped(
             'error',
@@ -341,6 +362,10 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
           return false;
         }
       } catch (err: unknown) {
+        if (isSyncCancellation(getErrorMessage(err))) {
+          showGlobalNotification('info', t('data:governance.sync_cancelled'));
+          return false;
+        }
         notifyErrorDeduped(
           'error',
           `${t('data:sync_settings.sync_failed')}: ${localizeCloudStorageError(err, t, i18n?.language)}`
@@ -546,11 +571,12 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
             </div>
 
             {/* 定时档位（15min / 1h / 6h），关闭时禁用但保留所选值 */}
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs text-muted-foreground">
                 {t('sync:autoSync.intervalLabel')}
               </span>
               <AppSelect
+                ariaLabel={t('sync:autoSync.intervalLabel')}
                 value={autoSyncIntervalPreset}
                 onValueChange={(v) =>
                   setAutoSyncIntervalPreset(v as AutoSyncIntervalPreset)
@@ -592,11 +618,13 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
           </div>
 
           {/* 合并策略选择 */}
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm text-muted-foreground">
               {t('data:governance.merge_strategy')}
             </span>
             <AppSelect
+              ariaLabel={t('data:governance.merge_strategy')}
+              disabled={isSyncing}
               value={syncStrategy}
               onValueChange={(v) => setSyncStrategy(v as MergeStrategy)}
               options={[
@@ -651,12 +679,12 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
           </div>
 
           {/* 同步进度显示 */}
-          {syncProgress && (
+          {syncProgress && !cloudBackupRunning && (
             <Card className="border-border/40 bg-transparent shadow-none">
               <CardContent className="pt-4">
                 <div className="space-y-3">
                   {/* 阶段指示器 */}
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {syncProgress.phase === 'completed' ? (
                       <CheckCircle className="h-4 w-4 text-success" />
                     ) : syncProgress.phase === 'failed' ? (
@@ -713,7 +741,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
 
                   {/* 当前处理项 */}
                   {syncProgress.current_item && (
-                    <div className="text-xs text-muted-foreground truncate bg-muted/50 px-2 py-1 rounded">
+                    <div className="text-xs text-muted-foreground [overflow-wrap:anywhere] bg-muted/50 px-2 py-1 rounded">
                       {syncProgress.current_item.startsWith('sync:')
                         ? t(syncProgress.current_item, {
                             defaultValue: localizeBackendErrorText(

@@ -7,6 +7,7 @@
 .wb-at-root {
   --at-surface: var(--shell-workspace-surface, hsl(var(--background)));
 
+  container-type: inline-size;
   height: 100%;
   width: 100%;
   min-width: 0;
@@ -160,8 +161,18 @@
   border-bottom: none;
 }
 
-.wb-at-row-main {
+.wb-at-row-summary {
   display: flex;
+  align-items: center;
+  padding-inline-end: 12px;
+}
+
+.wb-at-row-summary .wb-at-row-main {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: start;
+  white-space: normal;
   align-items: center;
   gap: 12px;
   padding: 8px 12px;
@@ -169,8 +180,27 @@
   transition: background-color 100ms var(--wb-ease, cubic-bezier(0.32, 0.72, 0.28, 1));
 }
 
-.wb-at-row-main:hover {
-  background: var(--interactive-hover, hsl(var(--muted) / 0.4));
+@media (hover: hover) {
+  .wb-at-row-main:hover {
+    background: var(--interactive-hover, hsl(var(--muted) / 0.4));
+  }
+}
+
+.wb-at-row-main:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+.wb-at-row-actions {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+@media (pointer: coarse) {
+  .wb-at-row-actions button {
+    min-width: var(--touch-target-size, 44px);
+    min-height: var(--touch-target-size, 44px);
+  }
 }
 
 .wb-at-row-detail {
@@ -187,9 +217,38 @@
   color: hsl(var(--muted-foreground) / 0.6);
 }
 
-@media (max-width: 639px) {
+.wb-at-col-cards {
+  width: max(48px, calc(4.5 * var(--font-size-xs)));
+}
+
+/* 横屏平板的多个 44px 操作会占满任务名。操作独立成行，详情仍提供完整进度。 */
+@container (max-width: 920px) {
+  .wb-at-panel {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wb-at-row-summary {
+    flex-wrap: wrap;
+    padding-inline-end: 0;
+  }
+
+  .wb-at-row-actions {
+    width: 100%;
+    padding: 0 8px 6px;
+  }
+
+  .wb-at-actions-placeholder {
+    display: none;
+  }
+}
+
+@container (max-width: 639px) {
+  .wb-at-row-detail {
+    padding-inline: 8px;
+  }
+
   .wb-at-list-head,
-  .wb-at-row-main {
+  .wb-at-row-summary .wb-at-row-main {
     gap: 6px;
     padding-inline: 8px;
   }
@@ -206,7 +265,7 @@
   display: none;
 }
 
-@media (min-width: 768px) {
+@container (min-width: 921px) {
   .wb-at-col-progress {
     display: block;
   }
@@ -295,6 +354,15 @@ svg:hover .wb-at-donut-seg:not(:hover) {
   line-height: 1.4;
 }
 
+.wb-at-failed-info {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
 .wb-at-failed-seg {
   flex-shrink: 0;
   color: hsl(var(--muted-foreground));
@@ -313,11 +381,10 @@ svg:hover .wb-at-donut-seg:not(:hover) {
 }
 
 .wb-at-failed-msg {
-  flex: 1;
+  flex: 1 1 12rem;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
   color: hsl(var(--foreground) / 0.75);
 }
 

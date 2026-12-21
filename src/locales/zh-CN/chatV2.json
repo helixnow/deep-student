@@ -138,7 +138,7 @@
     "listenerRetryFailed": "监听器恢复失败",
     "listenerRegistrationFailedMessage": "事件监听器注册失败",
     "listenerRegistrationFailed": "监听器注册失败",
-    "sessionLoadFailedMessage": "已自动创建新会话，如有需要请检查网络或重启应用",
+    "sessionLoadFailedMessage": "暂时无法读取这段对话。请重试，或从历史记录打开其他对话。",
     "sessionLoadFailed": "会话加载失败",
     "streamInterrupted": "流式响应中断",
     "streamTimeout": "等待模型回复超时。已收到的内容会保留，请在原消息处继续生成或重试。",
@@ -591,6 +591,8 @@
     },
     "camera": "拍照",
     "resourceLibrary": "资料库",
+    "resourceAlreadyAdded": "已添加到当前对话",
+    "resourceChanged": "资料已更改，请重新选择。",
     "plusMenu": {
       "trigger": "添加与会话选项",
       "attachmentsCount": "附件（{{count}}）",
@@ -1593,7 +1595,11 @@
     "switchingSession": "切换会话中...",
     "deleteSessionFailed": "删除会话失败",
     "createSessionFailed": "创建会话失败，请稍后重试",
+    "analysisPrompt": "请先识别图片中的题目，列出已知条件和问题，再分步说明解题思路。看不清的地方请标出来。",
+    "analysisImagesInvalid": "请重新选择最多 {{count}} 张支持的图片。每张图片不能为空，且不能超过 {{size}}。",
     "createAnalysisSessionFailed": "创建分析会话失败，请稍后重试",
+    "openSessionFailed": "暂时无法打开这段对话，请重试。",
+    "sessionAlreadyArchived": "这段对话已归档，可在设置中恢复。",
     "loadSessionsFailed": "加载会话失败，请刷新后重试",
     "loadMoreSessionsFailed": "加载更多会话失败，请重试",
     "exportSession": "导出会话",
@@ -1622,6 +1628,8 @@
     "hideRightSidebar": "收起右侧栏",
     "expandSandboxWorkbench": "展开沙箱工作台",
     "emptyPage": {
+      "unavailable": "暂时无法打开新对话",
+      "retryDescription": "请重试，或从历史记录选择已有对话。",
       "subtitle": "开始新对话，探索学习资料、整理笔记、随时提问",
       "hint": "提示：随时按 Ctrl / ⌘ + N 新建对话"
     }
@@ -2085,6 +2093,7 @@
     "cancelFailed": "取消失败",
     "switchFailed": "切换变体失败",
     "retryAll": "全部重试",
+    "unconfirmed": "无法确认生成状态，请同步后重新打开会话",
     "deleteMessage": "删除整个消息",
     "unknownModel": "未知模型",
     "switchToVariant": "切换到变体 {{index}}",
@@ -2122,6 +2131,7 @@
     "openTaskDashboard": "打开任务台",
     "saveAsNote": "保存为笔记",
     "saveAsNotePickFolder": "选择保存目录",
+    "saveAsNoteTitle": "笔记标题",
     "saveAsNoteConfirm": "保存到此处",
     "saveAsNoteDefaultTitle": "未命名笔记",
     "appendToNote": "追加到已有笔记",
@@ -2169,6 +2179,10 @@
     "openBrowser": "打开浏览视图",
     "exportSession": "导出会话",
     "exportSuccess": "已导出 {{messageCount}} 条消息到 {{path}}",
+    "exportDownload": "已请求下载 {{path}}，请在下载列表中确认。",
+    "exportIncomplete": "会话已变化或未读取完整，请等待保存完成后重试。",
+    "exportNoPath": "未能确认文件保存位置。",
+    "snapshotTooLarge": "会话快照最多可包含 10 万条消息，文件大小不能超过 50 MiB。",
     "importSuccess": "已导入 {{messageCount}} 条消息",
     "exportFailed": "导出失败：{{error}}",
     "allSessions": "所有对话",
@@ -3219,6 +3233,7 @@
   "studySpace": {
     "title": "学习空间",
     "createSpace": "新建学习空间",
+    "planSaveFailed": "空间已保存，学习计划保存失败。请重试，或稍后编辑此空间。",
     "editSpace": "编辑学习空间",
     "inbox": "收件箱",
     "inboxHint": "未归入学习空间的临时对话与速记",
@@ -3566,7 +3581,9 @@
     },
     "quiz": {
       "label": "生成测验",
-      "description": "结合当前资料与活跃薄弱点当场出题自测或写入题目集",
+      "description": "结合资料和薄弱点出题。用 /quiz --wait 先让我答，再看解析。",
+      "answerFirstLabel": "自测 · 先让我答",
+      "answerFirstPrompt": "请结合当前对话和所附资料考考我。这次自测一次只出一道题，优先用题库中能隐藏答案的练习界面。若在聊天中出题，只发题干和必要选项，然后停下来等我作答。不要提前提示或透露答案，等我作答后再判对错、给出答案和简短解析。",
       "argHint": "[考点或题量]"
     },
     "mindmap": {

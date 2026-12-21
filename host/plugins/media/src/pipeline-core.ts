@@ -135,8 +135,9 @@ class DbSink implements AsrSink {
 
   onDone(job: AsrJob, text: string, bounds: [number, number] | null): void {
     const conn = this.database.getConnSafe();
-    this.repo.mediaTranscripts.markDoneWithBounds(
+    const saved = this.repo.mediaTranscripts.markDoneWithBounds(
       conn, this.fileId, job.idx, this.planVersion, text, bounds);
+    if (!saved) throw new MediaError('Cancelled', '');
     this.done += 1;
     this.sinceRefresh += 1;
     if (this.sinceRefresh >= PARTIAL_REFRESH_EVERY) {
@@ -151,7 +152,9 @@ class DbSink implements AsrSink {
     this.log?.warn(
       `[media::pipeline] segment ${job.idx} of ${this.fileId} failed: ${message}`);
     const conn = this.database.getConnSafe();
-    this.repo.mediaTranscripts.markFailed(conn, this.fileId, job.idx, this.planVersion);
+    if (!this.repo.mediaTranscripts.markFailed(conn, this.fileId, job.idx, this.planVersion)) {
+      throw new MediaError('Cancelled', '');
+    }
   }
 }
 
@@ -178,6 +181,7 @@ export async function transcribeResource(
   const { database, repos, fileId, backend, signal } = deps;
   const refreshIndex = deps.refreshIndex ?? (() => undefined);
   const gate = deps.gate ?? mediaTranscriptionLock;
+  if (signal?.aborted) throw new MediaError('Cancelled', '');
   deps.onProgress({ stage: 'queued', percent: 0 });
 
   const conn = database.getConnSafe();
@@ -201,12 +205,13 @@ export async function transcribeResource(
   try {
     const cancellation = new Cancellation();
     const abort = (): void => { cancellation.cancel(); };
-    if (signal?.aborted === true) cancellation.cancel();
-    else signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) throw new MediaError('Cancelled', '');
+    signal?.addEventListener('abort', abort, { once: true });
     try {
       deps.onProgress({ stage: 'decode', percent: 1 });
       let lastPercent = -1;
       const decoded = await deps.decode(info, fraction => {
+        if (cancellation.isCancelled) return;
         const percent = Math.trunc(fraction * 30);
         if (percent === lastPercent) return;
         lastPercent = percent;
@@ -219,12 +224,18 @@ export async function transcribeResource(
       }
 
       try {
+        // A decoder can finish after cancellation. Do not rebuild the previous
+        // plan, reset failed segments or change the duration in that case.
+        if (cancellation.isCancelled) throw new MediaError('Cancelled', '');
         deps.onProgress({
           stage: 'vad', percent: 32, completedSegments: null,
           totalSegments: decoded.spans.length,
         });
 
         const transcripts = repos.mediaTranscripts;
+        if (cancellation.isCancelled || transcripts.planInfo(conn, info.fileId)?.[1] === 'import') {
+          throw new MediaError('Cancelled', '');
+        }
         transcripts.recordDuration(conn, info.fileId, decoded.durationMs);
         const outcome = transcripts.applyPlan(conn, info.fileId, decoded.spans);
         transcripts.resetFailed(conn, info.fileId);
@@ -243,7 +254,6 @@ export async function transcribeResource(
         sink.report();
 
         let asrError: unknown = null;
-        let chars = 0;
         try {
           if (jobs.length > 0) {
             await runAsrJobsWith(
@@ -252,11 +262,17 @@ export async function transcribeResource(
           }
         } catch (error) {
           asrError = error;
-        } finally {
-          chars = writeTranscriptText(database, repos, info.fileId);
-          refreshIndex(info.fileId);
         }
+        // Keep completed work on failure/cancel, but leave a newer plan's
+        // projection and indexing to the task that replaced it.
+        const activePlan = transcripts.planInfo(conn, info.fileId);
+        if (activePlan?.[1] === 'import' || (counts.total > 0 && activePlan?.[0] !== outcome.planVersion)) {
+          throw new MediaError('Cancelled', '');
+        }
+        const chars = writeTranscriptText(database, repos, info.fileId);
+        refreshIndex(info.fileId);
         if (asrError !== null) throw asrError;
+        if (cancellation.isCancelled) throw new MediaError('Cancelled', '');
 
         const finalCounts = transcripts.counts(conn, info.fileId);
         return {

@@ -216,7 +216,14 @@ export function formatVendorModelFetchError(
     });
   }
   // Sanitize once the complete diagnostic (including the transport cause) is available.
-  return getErrorMessage(cleaned);
+  const diagnostic = getErrorMessage(cleaned);
+  if (/^(?:fetch failed: )?connect EACCES\b/u.test(cleaned)) {
+    const hint = tr('settings:vendor_model_fetcher.connection_denied', {
+      defaultValue: 'Network access was denied. Check the app’s network permissions and proxy or VPN settings.',
+    });
+    return `${hint} ${diagnostic}`;
+  }
+  return diagnostic;
 }
 
 async function readHttpErrorDetail(response: Response): Promise<string> {

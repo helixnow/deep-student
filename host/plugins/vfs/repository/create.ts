@@ -553,12 +553,10 @@ const CREATED_FILE_SELECT = `SELECT id, resource_id, blob_hash, sha256, file_nam
               "type" AS file_type, mime_type, created_at, updated_at
        FROM files`;
 
-export function fileReferencesBlob(conn: SqlExecutor, hash: string): boolean {
-  return conn.get('SELECT 1 FROM files WHERE sha256 = ?1 AND blob_hash = ?1', [hash]) !== undefined;
-}
+type FileCreation = { file: VfsFile; created: boolean };
 
 /** `VfsFileRepo::create_file_with_conn` (file_repo.rs:69-180). */
-export function createFileWithConn(conn: SqlExecutor, params: CreateFileParams): VfsFile {
+function createFileWithConn(conn: SqlExecutor, params: CreateFileParams): FileCreation {
   const existing = database(() => conn.get<{ id: string; status: string }>(
     'SELECT id, status FROM files WHERE sha256 = ?1 LIMIT 1',
     [params.sha256],
@@ -578,10 +576,10 @@ export function createFileWithConn(conn: SqlExecutor, params: CreateFileParams):
     if (row === undefined) {
       throw new VfsError('Database', `File ${existing.id} not found after restore`);
     }
-    return fileFromRow(row);
+    return { file: fileFromRow(row), created: false };
   }
 
-  return withSavepoint(conn, 'create_file', () => {
+  const file = withSavepoint<VfsFile>(conn, 'create_file', () => {
     const fileId = `file_${nanoid(10)}`;
     const now = nowIso();
     const nowMs = Date.now();
@@ -620,6 +618,7 @@ export function createFileWithConn(conn: SqlExecutor, params: CreateFileParams):
       updatedAt: now,
     };
   });
+  return { file, created: true };
 }
 
 /** `VfsFileRepo::create_file_in_folder_with_conn` (file_repo.rs:236-300). */
@@ -627,15 +626,16 @@ export function createFileInFolderWithConn(
   conn: SqlExecutor,
   params: CreateFileParams,
   folderId: string | undefined,
-): VfsFile {
+): FileCreation {
   return withSavepoint(conn, 'create_file_in_folder', () => {
     if (folderId !== undefined && !folderExistsWithConn(conn, folderId)) {
       throw new VfsError('NotFound', { resource_type: 'Folder', id: folderId });
     }
-    const file = createFileWithConn(conn, params);
+    const result = createFileWithConn(conn, params);
+    const { file } = result;
     if (!conn.get("SELECT 1 FROM folder_items WHERE item_type='file' AND item_id=?1 AND folder_id IS ?2 AND deleted_at IS NULL", [file.id, folderId ?? null])) {
       addItemToFolderWithConn(conn, createFolderItemRecord(folderId, 'file', file.id));
     }
-    return file;
+    return result;
   });
 }

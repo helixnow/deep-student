@@ -248,7 +248,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   const [isMutating, setIsMutating] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchMode, setIsSearchMode] = useState(false);
+  const [configError, setConfigError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadMoreFailed, setLoadMoreFailed] = useState(false);
+  const [locateId, setLocateId] = useState<string | null>(null);
 
   // 内联表单状态
   const [isCreatingInline, setIsCreatingInline] = useState(false);
@@ -320,10 +323,16 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
 
   // ========== 请求序号（防止慢响应覆盖新状态） ==========
   const configReqIdRef = useRef(0);
+  const rootEpochRef = useRef(0);
   const listReqIdRef = useRef(0);
+  const loadedPages = useRef(1);
   const treeReqIdRef = useRef(0);
   const searchReqIdRef = useRef(0);
   const expandReqIdRef = useRef(0);
+  const expandedIdRef = useRef(expandedMemoryId);
+  expandedIdRef.current = expandedMemoryId;
+  const activeQuery = useRef('');
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const auditReqIdRef = useRef(0);
   const profileReqIdRef = useRef(0);
   const scrollHostRef = useRef<HTMLDivElement | null>(null);
@@ -348,16 +357,16 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       }
       if (reqId !== configReqIdRef.current) return;
       setConfig(cfg);
-      setLoadError(null);
+      setConfigError(null);
     } catch (error: unknown) {
       if (reqId !== configReqIdRef.current) return;
       console.error('[MemoryView] Failed to load config:', error);
       const errorMsg = t('memory.config_load_error');
-      setLoadError(errorMsg);
+      setConfigError(errorMsg);
     }
   }, [t]);
 
-  // memory_list 在过滤内部路径前分页。整页隐藏时继续读取，偏移量只按宿主返回条数推进。
+  // 兼容先分页再过滤的旧宿主。整页隐藏时继续读取，偏移量只按宿主返回条数推进。
   const readMemoryPage = useCallback(async (offset: number, reqId: number) => {
     while (reqId === listReqIdRef.current) {
       const items = await listMemory(undefined, LIST_PAGE_SIZE, offset);
@@ -378,12 +387,24 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
 
     const reqId = ++listReqIdRef.current;
     setIsLoadingMore(false);
+    setLoadMoreFailed(false);
     setIsListLoading(true);
     try {
-      const page = await readMemoryPage(0, reqId);
-      if (!page || reqId !== listReqIdRef.current) return;
-      setMemories(page.visible);
-      setNextMemoryOffset(page.nextOffset);
+      // Rebuild the loaded prefix after a mutation. Removing an earlier row
+      // shifts later offsets, and a first-page-only refresh loses the current row.
+      let offset: number | null = 0;
+      const rows = new Map<string, MemoryListItem>();
+      let count = 0;
+      while (offset !== null && count < loadedPages.current) {
+        const page = await readMemoryPage(offset, reqId);
+        if (!page || reqId !== listReqIdRef.current) return;
+        for (const item of page.visible) rows.set(item.id, item);
+        offset = page.nextOffset;
+        count++;
+      }
+      loadedPages.current = count;
+      setMemories([...rows.values()]);
+      setNextMemoryOffset(offset);
       setLoadError(null);
     } catch (error: unknown) {
       if (reqId !== listReqIdRef.current) return;
@@ -402,9 +423,11 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     if (!config?.memoryRootFolderId || isListLoading || isLoadingMore || nextMemoryOffset === null) return;
     const reqId = listReqIdRef.current;
     setIsLoadingMore(true);
+    setLoadMoreFailed(false);
     try {
       const page = await readMemoryPage(nextMemoryOffset, reqId);
       if (!page || reqId !== listReqIdRef.current) return;
+      loadedPages.current++;
       setMemories(prev => {
         const seen = new Set(prev.map(m => m.id));
         return [...prev, ...page.visible.filter(item => !seen.has(item.id))];
@@ -413,6 +436,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     } catch (error: unknown) {
       if (reqId !== listReqIdRef.current) return;
       console.error('[MemoryView] Failed to load more memories:', error);
+      setLoadMoreFailed(true);
       showGlobalNotification('error', t('memory.load_error'));
     } finally {
       if (reqId === listReqIdRef.current) setIsLoadingMore(false);
@@ -470,11 +494,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     return Promise.resolve();
   }, [loadTree]);
 
-  useEffect(
-    () => registerMemoryDomainRefresh(loadMemories, refreshTreeIfVisible),
-    [loadMemories, refreshTreeIfVisible],
-  );
-
   useEffect(() => {
     if (newMemoryType !== 'fact' && newMemoryPurpose === 'systemic') {
       setNewMemoryPurpose('memorized');
@@ -488,6 +507,12 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   }, [batchImportType, batchImportPurpose]);
 
   useEffect(() => () => {
+    rootEpochRef.current++;
+    configReqIdRef.current++;
+    listReqIdRef.current++;
+    treeReqIdRef.current++;
+    searchReqIdRef.current++;
+    expandReqIdRef.current++;
     if (deleteConfirmTimerRef.current) {
       clearTimeout(deleteConfirmTimerRef.current);
     }
@@ -500,6 +525,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
 
   const handleClearSearch = useCallback(() => {
     searchReqIdRef.current++;
+    activeQuery.current = '';
     setSearchQuery('');
     setSubmittedQuery('');
     setSearchFailed(false);
@@ -507,9 +533,15 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     setIsSearchMode(false);
     setSearchResults([]);
     setSelectedIds(new Set());
+    setConfirmingDeleteId(null);
     setConfirmingBatchDelete(false);
     if (isSearchMode) setViewMode(viewModeBeforeSearch.current);
   }, [isSearchMode]);
+
+  const clearAndFocusSearch = useCallback(() => {
+    handleClearSearch();
+    searchInputRef.current?.focus();
+  }, [handleClearSearch]);
 
   // 同目录的配置更新保留用户的检索。只有根目录切换才让旧请求和选区失效，
   // 在绘制新目录前撤下旧结果，避免从新目录操作先前的条目。
@@ -518,10 +550,18 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     const nextRootId = config?.memoryRootFolderId;
     if (previousRootId.current === nextRootId) return;
     previousRootId.current = nextRootId;
+    rootEpochRef.current++;
     handleClearSearch();
     listReqIdRef.current++;
     treeReqIdRef.current++;
     expandReqIdRef.current++;
+    loadedPages.current = 1;
+    setLoadError(null);
+    setLoadMoreFailed(false);
+    setIsListLoading(Boolean(nextRootId));
+    setIsLoadingMore(false);
+    setIsMutating(false);
+    setLocateId(null);
     setMemories([]);
     setNextMemoryOffset(null);
     setTreeData(null);
@@ -533,18 +573,17 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     setBatchMode(false);
     setConfirmingDeleteId(null);
     setEditingMemoryId(null);
+    setEditContent('');
     setExtraFolderPaths([]);
   }, [config?.memoryRootFolderId, handleClearSearch]);
 
-  const handleSearch = useCallback(async (query = searchQuery.trim()) => {
-    if (!query) {
-      handleClearSearch();
-      return;
-    }
-    if (!isSearchMode) viewModeBeforeSearch.current = viewMode;
+  const runSearch = useCallback(async (query: string) => {
+    activeQuery.current = query;
     setSelectedIds(new Set());
+    setConfirmingDeleteId(null);
     setConfirmingBatchDelete(false);
     const reqId = ++searchReqIdRef.current;
+    setSearchResults([]);
     setSearchFailed(false);
     setIsSearching(true);
     setIsSearchMode(true);
@@ -565,7 +604,18 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     } finally {
       if (reqId === searchReqIdRef.current) setIsSearching(false);
     }
-  }, [searchQuery, handleClearSearch, isSearchMode, viewMode]);
+  }, []);
+
+  const handleSearch = useCallback((query = searchQuery.trim()) => {
+    setLocateId(null);
+    if (!query) return handleClearSearch();
+    if (!isSearchMode) viewModeBeforeSearch.current = viewMode;
+    void runSearch(query);
+  }, [searchQuery, handleClearSearch, isSearchMode, viewMode, runSearch]);
+
+  const refreshSearch = useCallback(() => {
+    if (activeQuery.current) void runSearch(activeQuery.current);
+  }, [runSearch]);
 
   // ========== 创建记忆 ==========
   const handleCreateMemory = useCallback(async () => {
@@ -574,11 +624,13 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       return;
     }
 
+    const epoch = rootEpochRef.current;
     setIsMutating(true);
     try {
       const purposeArg = newMemoryPurpose !== 'memorized' ? newMemoryPurpose : undefined;
       const folderArg = newMemoryFolderPath.trim() || undefined;
       const result = await writeMemorySmart(newMemoryTitle, newMemoryContent, folderArg, newMemoryType, purposeArg);
+      if (epoch !== rootEpochRef.current) return;
       let msg: string;
       let level: 'success' | 'warning' = 'success';
       const writeSucceeded = result.event === 'ADD' || result.event === 'UPDATE' || result.event === 'APPEND' || result.event === 'DELETE';
@@ -605,17 +657,19 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
         setNewMemoryType('study');
         setNewMemoryPurpose('memorized');
         loadMemories();
+        refreshSearch();
         if (viewModeRef.current === 'tree') {
           loadTree();
         }
       }
     } catch (error: unknown) {
+      if (epoch !== rootEpochRef.current) return;
       console.error('[MemoryView] Create failed:', error);
       showGlobalNotification('error', t('memory.create_error'));
     } finally {
-      setIsMutating(false);
+      if (epoch === rootEpochRef.current) setIsMutating(false);
     }
-  }, [newMemoryTitle, newMemoryContent, newMemoryFolderPath, newMemoryType, newMemoryPurpose, t, loadMemories, loadTree]);
+  }, [newMemoryTitle, newMemoryContent, newMemoryFolderPath, newMemoryType, newMemoryPurpose, t, loadMemories, loadTree, refreshSearch]);
 
   // ========== 页内新建子目录 / 分组 ==========
   const handleCreateSubfolder = useCallback(async () => {
@@ -641,39 +695,99 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     }
   }, [newSubfolderTitle, config?.memoryRootFolderId, t, loadTree]);
 
+  // ========== 内联展开预览 ==========
+  const closeDetails = useCallback(() => {
+    expandReqIdRef.current++;
+    setExpandedMemoryId(null);
+    setExpandedContent(null);
+    setIsLoadingContent(false);
+  }, []);
+
+  const loadDetails = useCallback(async (noteId: string) => {
+    const reqId = ++expandReqIdRef.current;
+    setExpandedMemoryId(noteId);
+    setExpandedContent(null);
+    setIsLoadingContent(true);
+    try {
+      const memory = await readMemory(noteId);
+      if (reqId !== expandReqIdRef.current) return;
+      if (memory && memory.noteId !== noteId) throw new Error('Unexpected memory ID');
+      if (memory?.noteId === noteId && !isInternalMemoryVfsNode({ name: memory.title, path: memory.folderPath })) {
+        setExpandedContent(memory);
+      } else {
+        // The note may have been removed or moved since listing. Drop its
+        // cached title and snippet, but keep the row retryable on read errors.
+        setMemories(rows => rows.filter(row => row.id !== noteId));
+        setSearchResults(hits => hits.filter(hit => hit.noteId !== noteId));
+        showGlobalNotification(
+          'warning',
+          t('memory.read_not_found')
+        );
+        setExpandedMemoryId(null);
+      }
+    } catch (error: unknown) {
+      if (reqId !== expandReqIdRef.current) return;
+      console.error('[MemoryView] Read failed:', error);
+      showGlobalNotification('error', t('memory.read_error'));
+      setExpandedMemoryId(null);
+    } finally {
+      if (reqId === expandReqIdRef.current) {
+        setIsLoadingContent(false);
+      }
+    }
+  }, [t]);
+
+  useEffect(() => registerMemoryDomainRefresh(() => {
+    void loadMemories();
+    if (isMutating) return;
+    refreshSearch();
+    const id = expandedIdRef.current;
+    if (id && id !== editingMemoryId) void loadDetails(id);
+  }, refreshTreeIfVisible), [loadMemories, refreshTreeIfVisible, refreshSearch, isMutating, editingMemoryId, loadDetails]);
+
+  const handleToggleExpand = useCallback((noteId: string) => {
+    setLocateId(null);
+    setConfirmingDeleteId(null);
+    if (expandedMemoryId === noteId) closeDetails();
+    else void loadDetails(noteId);
+  }, [closeDetails, expandedMemoryId, loadDetails]);
+
   // ========== 移动记忆到指定分组 ==========
   const handleMoveMemory = useCallback(async (noteId: string, targetFolderPath: string) => {
     const target = targetFolderPath.trim();
     if (!target) return;
+    const epoch = rootEpochRef.current;
     setIsMutating(true);
     try {
       await moveMemoryToFolder(noteId, target);
+      if (epoch !== rootEpochRef.current) return;
       setExtraFolderPaths((prev) => (prev.includes(target) ? prev : [...prev, target]));
       showGlobalNotification('success', t('learningHub:memory.move_success', { defaultValue: `已移动到「${target}」`, folder: target }));
       loadMemories();
       if (viewModeRef.current === 'tree') {
         loadTree();
       }
-      if (expandedMemoryId === noteId) {
-        const updated = await readMemory(noteId);
-        if (updated) setExpandedContent(updated);
-      }
+      refreshSearch();
+      if (expandedIdRef.current === noteId) void loadDetails(noteId);
     } catch (error: unknown) {
+      if (epoch !== rootEpochRef.current) return;
       console.error('[MemoryView] Move failed:', error);
       showGlobalNotification('error', t('learningHub:memory.move_error', { defaultValue: '移动记忆失败' }));
     } finally {
-      setIsMutating(false);
+      if (epoch === rootEpochRef.current) setIsMutating(false);
     }
-  }, [t, loadMemories, loadTree, expandedMemoryId]);
+  }, [t, loadMemories, loadTree, loadDetails, refreshSearch]);
 
   const handleBatchMove = useCallback(async (targetFolderPath: string) => {
     const target = targetFolderPath.trim();
     if (!target || selectedIds.size === 0) return;
+    const epoch = rootEpochRef.current;
     setIsMutating(true);
     try {
       let succeeded = 0;
       let failed = 0;
       for (const id of selectedIds) {
+        if (epoch !== rootEpochRef.current) return;
         try {
           await moveMemoryToFolder(id, target);
           succeeded++;
@@ -681,6 +795,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
           failed++;
         }
       }
+      if (epoch !== rootEpochRef.current) return;
       setExtraFolderPaths((prev) => (prev.includes(target) ? prev : [...prev, target]));
       showGlobalNotification(
         failed > 0 ? 'warning' : 'success',
@@ -694,13 +809,14 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       setSelectedIds(new Set());
       setBatchMode(false);
       loadMemories();
+      if (succeeded > 0) refreshSearch();
       if (viewModeRef.current === 'tree') {
         loadTree();
       }
     } finally {
-      setIsMutating(false);
+      if (epoch === rootEpochRef.current) setIsMutating(false);
     }
-  }, [selectedIds, t, loadMemories, loadTree]);
+  }, [selectedIds, t, loadMemories, loadTree, refreshSearch]);
 
   const handleCancelCreate = useCallback(() => {
     setIsCreatingInline(false);
@@ -762,6 +878,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       return;
     }
 
+    const epoch = rootEpochRef.current;
     setIsMutating(true);
     try {
       const purposeArg = batchImportPurpose !== 'memorized' ? batchImportPurpose : undefined;
@@ -776,6 +893,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
         batchImportType,
         purposeArg,
       );
+      if (epoch !== rootEpochRef.current) return;
 
       const summary = t(
         'memory.batch_import_summary', {
@@ -790,55 +908,19 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       if (result.added + result.updated > 0) {
         handleCancelBatchImport();
         loadMemories();
+        refreshSearch();
         if (viewModeRef.current === 'tree') {
           void loadTree();
         }
       }
     } catch (error: unknown) {
+      if (epoch !== rootEpochRef.current) return;
       console.error('[MemoryView] Batch import failed:', error);
       showGlobalNotification('error', t('memory.batch_import_error'));
     } finally {
-      setIsMutating(false);
+      if (epoch === rootEpochRef.current) setIsMutating(false);
     }
-  }, [batchImportPurpose, batchImportText, batchImportType, handleCancelBatchImport, loadMemories, loadTree, newMemoryFolderPath, parseBatchImportItems, t]);
-
-  // ========== 内联展开预览 ==========
-  const handleToggleExpand = useCallback(async (noteId: string) => {
-    // 如果已经展开，则收起
-    if (expandedMemoryId === noteId) {
-      expandReqIdRef.current++;
-      setExpandedMemoryId(null);
-      setExpandedContent(null);
-      return;
-    }
-
-    const reqId = ++expandReqIdRef.current;
-    setExpandedMemoryId(noteId);
-    setExpandedContent(null);
-    setIsLoadingContent(true);
-    try {
-      const memory = await readMemory(noteId);
-      if (reqId !== expandReqIdRef.current) return;
-      if (memory) {
-        setExpandedContent(memory);
-      } else {
-        showGlobalNotification(
-          'warning',
-          t('memory.read_not_found')
-        );
-        setExpandedMemoryId(null);
-      }
-    } catch (error: unknown) {
-      if (reqId !== expandReqIdRef.current) return;
-      console.error('[MemoryView] Read failed:', error);
-      showGlobalNotification('error', t('memory.read_error'));
-      setExpandedMemoryId(null);
-    } finally {
-      if (reqId === expandReqIdRef.current) {
-        setIsLoadingContent(false);
-      }
-    }
-  }, [expandedMemoryId, t]);
+  }, [batchImportPurpose, batchImportText, batchImportType, handleCancelBatchImport, loadMemories, loadTree, newMemoryFolderPath, parseBatchImportItems, refreshSearch, t]);
 
   // ========== 跳转到笔记编辑器 ==========
   const handleOpenInEditor = useCallback((noteId: string, title: string) => {
@@ -862,23 +944,31 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   }, [onOpenApp]);
 
   // ========== 定位链路（聊天来源面板 → 展开对应记忆并滚动到可见区） ==========
-  const locateMemory = useCallback((memoryId: string) => {
-    // 已展开时不再 toggle（否则定位反而会把目标收起）
-    if (expandedMemoryId !== memoryId) {
-      handleToggleExpand(memoryId);
+  useEffect(() => {
+    if (isListLoading || isLoadingMore || loadError || loadMoreFailed || isSearchMode) return;
+    // The tree has IDs but no note titles. Fetch missing metadata before exposing
+    // rows, including when a chat link targets a later page of the list.
+    if (viewMode === 'tree' && nextMemoryOffset !== null) {
+      void handleLoadMoreMemories();
+      return;
     }
-    // 展开后滚动到目标行（等待渲染完成）
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const host = scrollHostRef.current;
-        const row = host?.querySelector<HTMLElement>(`[data-memory-row="${CSS.escape(memoryId)}"]`);
-        row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      });
-    });
-  }, [handleToggleExpand, expandedMemoryId]);
-
-  const locateMemoryRef = useRef(locateMemory);
-  locateMemoryRef.current = locateMemory;
+    if (!locateId || viewMode !== 'list') return;
+    if (!memories.some(item => item.id === locateId)) {
+      if (nextMemoryOffset !== null) void handleLoadMoreMemories();
+      else {
+        setLocateId(null);
+        showGlobalNotification('warning', t('memory.read_not_found'));
+      }
+      return;
+    }
+    setLocateId(null);
+    if (expandedMemoryId !== locateId) void loadDetails(locateId);
+    const rows = scrollHostRef.current?.querySelectorAll<HTMLElement>('[data-memory-row]');
+    const row = Array.from(rows ?? []).find(element => element.dataset.memoryRow === locateId);
+    row?.querySelector<HTMLElement>('[aria-expanded]')?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: 'center' });
+  }, [expandedMemoryId, handleLoadMoreMemories, isListLoading, isLoadingMore, isSearchMode,
+    loadDetails, loadError, loadMoreFailed, locateId, memories, nextMemoryOffset, t, viewMode]);
 
   // ★ 修复：先 peek 确认 config 就绪后再 consume，避免未就绪时把定位 ID 丢弃；
   //   同时监听 setPendingMemoryLocate 派发的事件，支持视图已挂载时的再次定位。
@@ -894,14 +984,17 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       }
       const locateId = consumePendingMemoryLocate();
       if (locateId) {
-        locateMemoryRef.current(locateId);
+        handleClearSearch();
+        setViewMode('list');
+        setBatchMode(false);
+        setLocateId(locateId);
       }
     };
 
     tryConsume();
     window.addEventListener(PENDING_MEMORY_LOCATE_EVENT, tryConsume);
     return () => window.removeEventListener(PENDING_MEMORY_LOCATE_EVENT, tryConsume);
-  }, [config, t]);
+  }, [config, handleClearSearch, t]);
 
   // ========== 删除记忆（行内二次确认，替代阻塞式 confirm） ==========
   const armDeleteConfirm = useCallback((noteId: string) => {
@@ -915,15 +1008,26 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   const executeDeleteMemory = useCallback(async (noteId: string) => {
     if (deleteConfirmTimerRef.current) clearTimeout(deleteConfirmTimerRef.current);
     setConfirmingDeleteId(null);
+    const epoch = rootEpochRef.current;
+    const focusedRow = document.activeElement?.closest<HTMLElement>('[data-memory-row]');
     setIsMutating(true);
     try {
       await deleteMemory(noteId);
+      if (epoch !== rootEpochRef.current) return;
       showGlobalNotification('success', t('memory.delete_success'));
-      // 如果正在展开的记忆被删除，收起展开
-      if (expandedMemoryId === noteId) {
-        setExpandedMemoryId(null);
-        setExpandedContent(null);
+      if (focusedRow?.dataset.memoryRow === noteId
+        && (focusedRow.contains(document.activeElement) || document.activeElement === document.body)) {
+        // Search and tree results unmount during refresh. In the list, keep
+        // the keyboard at the next row, or its predecessor at the end.
+        const neighbor = !activeQuery.current && viewModeRef.current === 'list'
+          ? focusedRow.nextElementSibling?.querySelector<HTMLElement>('[aria-expanded]')
+            ?? focusedRow.previousElementSibling?.querySelector<HTMLElement>('[aria-expanded]')
+          : null;
+        (neighbor ?? searchInputRef.current)?.focus();
       }
+      // 如果正在展开的记忆被删除，收起展开
+      if (expandedIdRef.current === noteId) closeDetails();
+      setMemories(prev => prev.filter(item => item.id !== noteId));
       setSelectedIds(prev => {
         if (!prev.has(noteId)) return prev;
         const next = new Set(prev);
@@ -935,66 +1039,55 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       if (viewModeRef.current === 'tree') {
         void loadTree();
       }
-      if (isSearchMode) {
-        setSearchResults(prev => prev.filter(r => r.noteId !== noteId));
-      }
+      refreshSearch();
     } catch (error: unknown) {
+      if (epoch !== rootEpochRef.current) return;
       console.error('[MemoryView] Delete failed:', error);
       showGlobalNotification('error', t('memory.delete_error'));
     } finally {
-      setIsMutating(false);
+      if (epoch === rootEpochRef.current) setIsMutating(false);
     }
-  }, [t, loadMemories, loadTree, expandedMemoryId, isSearchMode]);
+  }, [t, loadMemories, loadTree, closeDetails, refreshSearch]);
 
   /** 第一次点击进入确认态，确认态内再次点击执行删除 */
   const handleDeleteMemory = useCallback((noteId: string) => {
+    if (isMutating) return;
     if (confirmingDeleteId === noteId) {
       executeDeleteMemory(noteId);
     } else {
       armDeleteConfirm(noteId);
     }
-  }, [confirmingDeleteId, executeDeleteMemory, armDeleteConfirm]);
+  }, [isMutating, confirmingDeleteId, executeDeleteMemory, armDeleteConfirm]);
 
-  // ========== 恢复过时记忆（摘除 _stale 标记） ==========
-  const handleRestoreStale = useCallback(async (noteId: string) => {
+  const handleRestore = useCallback(async (noteId: string, archived: boolean) => {
+    if (isMutating) return;
+    const epoch = rootEpochRef.current;
     setIsMutating(true);
     try {
-      const restored = await restoreStaleMemory(noteId);
+      const restored = await (archived ? restoreArchivedMemory(noteId) : restoreStaleMemory(noteId));
+      if (epoch !== rootEpochRef.current) return;
       showGlobalNotification('success', t(restored ? 'memory.restore_success' : 'memory.restore_not_needed'));
-      // 乐观更新：立即摘除本地列表的 stale 标记，避免等整页刷新
-      setMemories(prev => prev.map(m => (m.id === noteId ? { ...m, isStale: false } : m)));
+      void loadMemories();
+      refreshSearch();
     } catch (error: unknown) {
-      console.error('[MemoryView] Restore stale failed:', error);
+      if (epoch !== rootEpochRef.current) return;
+      console.error('[MemoryView] Restore failed:', error);
       showGlobalNotification('error', t('memory.restore_error'));
     } finally {
-      setIsMutating(false);
+      if (epoch === rootEpochRef.current) setIsMutating(false);
     }
-  }, [t]);
-
-  // ========== 恢复已归档记忆（摘除 _archived 并重建索引） ==========
-  const handleRestoreArchived = useCallback(async (noteId: string) => {
-    setIsMutating(true);
-    try {
-      const restored = await restoreArchivedMemory(noteId);
-      showGlobalNotification('success', t(restored ? 'memory.restore_success' : 'memory.restore_not_needed'));
-      // 乐观更新：归档恢复连带摘除过时标记（与后端 restore_archived 一致）
-      setMemories(prev => prev.map(m => (m.id === noteId ? { ...m, isArchived: false, isStale: false } : m)));
-    } catch (error: unknown) {
-      console.error('[MemoryView] Restore archived failed:', error);
-      showGlobalNotification('error', t('memory.restore_error'));
-    } finally {
-      setIsMutating(false);
-    }
-  }, [t]);
+  }, [isMutating, loadMemories, refreshSearch, t]);
 
   // ========== 批量删除（行内二次确认） ==========
   const executeBatchDelete = useCallback(async () => {
     if (selectedIds.size === 0) return;
     const deletedIds = new Set(selectedIds);
     setConfirmingBatchDelete(false);
+    const epoch = rootEpochRef.current;
     setIsMutating(true);
     try {
       const result = await batchDeleteMemories(Array.from(deletedIds));
+      if (epoch !== rootEpochRef.current) return;
       if (result.failed > 0) {
         showGlobalNotification('warning', t('memory.batch_delete_partial', { succeeded: result.succeeded, failed: result.failed }));
       } else {
@@ -1002,24 +1095,23 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       }
       setSelectedIds(new Set());
       setBatchMode(false);
-      if (expandedMemoryId && deletedIds.has(expandedMemoryId)) {
-        setExpandedMemoryId(null);
-        setExpandedContent(null);
-      }
-      if (isSearchMode) {
-        setSearchResults(prev => prev.filter(r => !deletedIds.has(r.noteId)));
-      }
+      if (expandedIdRef.current && deletedIds.has(expandedIdRef.current)) closeDetails();
+      // The wire result has counts, not the complete set of successful IDs.
+      // Re-query instead of treating a partial deletion as a complete one.
+      if (result.failed === 0) setMemories(prev => prev.filter(item => !deletedIds.has(item.id)));
+      refreshSearch();
       loadMemories();
       if (viewModeRef.current === 'tree') {
         void loadTree();
       }
     } catch (error: unknown) {
+      if (epoch !== rootEpochRef.current) return;
       console.error('[MemoryView] Batch delete failed:', error);
       showGlobalNotification('error', t('memory.batch_delete_error'));
     } finally {
-      setIsMutating(false);
+      if (epoch === rootEpochRef.current) setIsMutating(false);
     }
-  }, [selectedIds, t, loadMemories, loadTree, expandedMemoryId, isSearchMode]);
+  }, [selectedIds, t, loadMemories, loadTree, closeDetails, refreshSearch]);
 
   const handleBatchDelete = useCallback(() => {
     if (selectedIds.size === 0) return;
@@ -1035,6 +1127,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   }, [selectedIds.size, confirmingBatchDelete, executeBatchDelete]);
 
   const toggleSelect = useCallback((id: string) => {
+    setConfirmingBatchDelete(false);
     setSelectedIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id); else next.add(id);
@@ -1075,6 +1168,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   );
 
   const handleToggleSelectAll = useCallback(() => {
+    setConfirmingBatchDelete(false);
     setSelectedIds(prev => {
       if (visibleIds.length > 0 && visibleIds.every((id) => prev.has(id))) {
         return new Set();
@@ -1119,24 +1213,25 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
 
   const handleSaveEdit = useCallback(async () => {
     if (!editingMemoryId) return;
+    const epoch = rootEpochRef.current;
     setIsMutating(true);
     try {
       await updateMemoryById(editingMemoryId, undefined, editContent);
+      if (epoch !== rootEpochRef.current) return;
       showGlobalNotification('success', t('memory.edit_success'));
       setEditingMemoryId(null);
       setEditContent('');
-      if (expandedMemoryId === editingMemoryId) {
-        const updated = await readMemory(editingMemoryId);
-        if (updated) setExpandedContent(updated);
-      }
-      loadMemories();
+      if (expandedIdRef.current === editingMemoryId) void loadDetails(editingMemoryId);
+      refreshSearch();
+      void loadMemories();
     } catch (error: unknown) {
+      if (epoch !== rootEpochRef.current) return;
       console.error('[MemoryView] Edit failed:', error);
       showGlobalNotification('error', t('memory.edit_error'));
     } finally {
-      setIsMutating(false);
+      if (epoch === rootEpochRef.current) setIsMutating(false);
     }
-  }, [editingMemoryId, editContent, t, expandedMemoryId, loadMemories]);
+  }, [editingMemoryId, editContent, t, loadDetails, refreshSearch, loadMemories]);
 
   const handleCancelEdit = useCallback(() => {
     setEditingMemoryId(null);
@@ -1421,7 +1516,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   }, [treeData, memories, extraFolderPaths]);
 
   // ========== 渲染：配置加载失败 - 内嵌错误态 ==========
-  if (loadError && !config) {
+  if (configError) {
     return (
       <div className={cn('flex flex-col items-center justify-center h-full p-8', className)}>
         <WarningCircle size={48} className="text-destructive/60 mb-4" />
@@ -1429,7 +1524,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
           {t('memory.load_error_title')}
         </h2>
         <p className="text-sm text-muted-foreground text-center mb-6 max-w-sm">
-          {loadError}
+          {configError}
         </p>
         <DsButton
           variant="primary"
@@ -1441,6 +1536,12 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
         </DsButton>
       </div>
     );
+  }
+
+  if (!config) {
+    return <div role="status" className="flex h-full items-center justify-center text-sm text-muted-foreground">
+      {t('common:loading_config')}
+    </div>;
   }
 
   // ========== 渲染：未配置根文件夹 - 简洁风格 ==========
@@ -1558,15 +1659,25 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       <div className="border-b border-border/50 bg-background">
       <div
         data-testid="memory-toolbar"
-        className="mx-auto flex min-h-[42px] w-full max-w-[54rem] flex-nowrap items-center gap-1.5 px-3 py-1.5"
+        className="@container/memory-toolbar mx-auto flex min-h-[42px] w-full max-w-[54rem] flex-nowrap items-center gap-1.5 px-3 py-1.5"
       >
         <div className="relative min-w-0 flex-1">
-          <MagnifyingGlass className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" size={14} />
+          {isSearching ? (
+            <CircleNotch size={14} aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 motion-safe:animate-spin text-muted-foreground/60" />
+          ) : (
+            <MagnifyingGlass className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" size={14} />
+          )}
           <Input
+            ref={searchInputRef}
             type="search"
+            aria-label={t('memory.search_placeholder')}
+            aria-busy={isSearching}
             placeholder={t('memory.search_placeholder')}
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              if (!e.target.value && isSearchMode) handleClearSearch();
+            }}
             onKeyDown={(e) => {
               if (isComposingKeyEvent(e)) return;
               if (e.key === 'Enter') handleSearch();
@@ -1578,14 +1689,12 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
             }}
             className="h-8 w-full rounded-md border-border/35 bg-foreground/[0.035] pl-8 pr-7 text-xs sm:text-sm [@media(pointer:coarse)]:text-base focus-visible:border-border focus-visible:bg-background"
           />
-          {isSearching ? (
-            <CircleNotch size={13} className="absolute right-2.5 top-1/2 -translate-y-1/2 animate-spin motion-reduce:animate-none text-muted-foreground/60" />
-          ) : searchQuery || isSearchMode ? (
+          {searchQuery || isSearchMode ? (
             <DsButton
               variant="ghost"
               size="icon"
               iconOnly
-              onClick={handleClearSearch}
+              onClick={clearAndFocusSearch}
               className={cn(
                 coarseHitClassFor24,
                 'absolute right-2 top-1/2 -translate-y-1/2 h-5 w-5 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-transparent p-0 text-muted-foreground/60 hover:text-foreground',
@@ -1756,12 +1865,17 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
               variant="ghost"
               size="sm"
               onClick={handleToggleSelectAll}
+              disabled={isMutating || visibleIds.length === 0}
+              aria-label={t(allVisibleSelected ? 'memory.deselect_all' : 'memory.select_all')}
               className={cn(
                 coarseHitClassFor32,
                 'h-8 [@media(pointer:coarse)]:!min-h-0 px-2 text-xs text-muted-foreground hover:bg-[var(--interactive-hover)]',
               )}
             >
-              {allVisibleSelected ? t('memory.deselect_all') : t('memory.select_all')}
+              {allVisibleSelected ? <CheckSquare size={16} /> : <Square size={16} />}
+              <span className="hidden @[540px]/memory-toolbar:inline">
+                {t(allVisibleSelected ? 'memory.deselect_all' : 'memory.select_all')}
+              </span>
             </DsButton>
             {selectedIds.size > 0 && (
               <>
@@ -1779,7 +1893,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                         )}
                       >
                         <Folder size={14} />
-                        <span className="hidden sm:inline">{t('learningHub:memory.batch_move_placeholder')}</span>
+                        <span className="hidden @[540px]/memory-toolbar:inline">{t('learningHub:memory.batch_move_placeholder')}</span>
                       </DsButton>
                     </AppMenuTrigger>
                     <AppMenuContent align="end">
@@ -1797,6 +1911,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                   size="sm"
                   onClick={handleBatchDelete}
                   disabled={isMutating}
+                  aria-label={t(confirmingBatchDelete ? 'memory.confirm_delete' : 'memory.batch_delete', { count: selectedIds.size })}
                   className={cn(
                     coarseHitClassFor32,
                     'h-8 [@media(pointer:coarse)]:!min-h-0 px-2 font-mono text-xs tabular-nums text-danger transition-colors hover:bg-danger/10',
@@ -1804,11 +1919,17 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                   )}
                 >
                   {isMutating ? <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" /> : <Trash size={14} />}
-                  <span>
-                    {confirmingBatchDelete
-                      ? t('memory.confirm_delete')
-                      : t('memory.batch_delete', { count: selectedIds.size })}
-                  </span>
+                  {confirmingBatchDelete ? (
+                    <>
+                      <span className="@[400px]/memory-toolbar:hidden">{t('common:confirm')}</span>
+                      <span className="hidden @[400px]/memory-toolbar:inline">{t('memory.confirm_delete')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="@[540px]/memory-toolbar:hidden">{selectedIds.size}</span>
+                      <span className="hidden @[540px]/memory-toolbar:inline">{t('memory.batch_delete', { count: selectedIds.size })}</span>
+                    </>
+                  )}
                 </DsButton>
               </>
             )}
@@ -2302,15 +2423,15 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
 
           {/* 树状视图 */}
           {viewMode === 'tree' && !isSearchMode && (
-            isLoadingTree ? (
-              <div className="flex items-center justify-center h-32">
+            isLoadingTree || isListLoading || isLoadingMore ? (
+              <div role="status" aria-label={t('common:loading')} className="flex items-center justify-center h-32">
                 <CircleNotch size={20} className="animate-spin text-muted-foreground" />
               </div>
-            ) : treeError ? (
+            ) : treeError || loadError || loadMoreFailed ? (
               <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                 <WarningCircle size={32} className="mb-2 text-destructive/60" />
-                <span className="text-sm mb-3">{treeError}</span>
-                <DsButton variant="primary" size="sm" onClick={loadTree}>
+                <span role="alert" className="text-sm mb-3">{treeError || loadError || t('memory.load_error')}</span>
+                <DsButton variant="primary" size="sm" onClick={treeError ? loadTree : loadMoreFailed ? handleLoadMoreMemories : loadMemories}>
                   <ArrowClockwise className="w-3.5 h-3.5" />
                   {t('common:retry')}
                 </DsButton>
@@ -2351,7 +2472,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
 
           {/* 列表内容 - 简洁风格 */}
           {viewMode === 'list' && isListLoading && memories.length === 0 && !loadError && !isSearchMode ? (
-            <div className="flex items-center justify-center h-32">
+            <div role="status" aria-label={t('common:loading')} className="flex items-center justify-center h-32">
               <CircleNotch size={20} className="animate-spin text-muted-foreground" />
             </div>
           ) : viewMode === 'list' && loadError && !isSearchMode ? (
@@ -2360,7 +2481,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
               <span className="text-sm mb-1 text-foreground font-medium">
                 {t('memory.load_error_title')}
               </span>
-              <span className="text-xs mb-3 text-center max-w-xs">{loadError}</span>
+              <span role="alert" className="text-xs mb-3 text-center max-w-xs">{loadError}</span>
               <DsButton
                 variant="primary"
                 size="sm"
@@ -2374,7 +2495,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
           ) : viewMode === 'list' && isSearchMode ? (
             // 搜索结果
             isSearching && searchResults.length === 0 ? (
-              <div className="flex items-center justify-center h-32">
+              <div role="status" aria-label={t('common:loading')} className="flex items-center justify-center h-32">
                 <CircleNotch size={20} className="animate-spin text-muted-foreground" />
               </div>
             ) : searchResults.length === 0 ? (
@@ -2388,7 +2509,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                     {t('common:retry')}
                   </DsButton>
                 )}
-                <DsButton variant="ghost" size="sm" onClick={handleClearSearch}>
+                <DsButton variant="ghost" size="sm" onClick={clearAndFocusSearch}>
                   {t('memory.aria.clear_search')}
                 </DsButton>
               </div>
@@ -2410,7 +2531,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                   <DsButton
                     variant="ghost"
                     size="sm"
-                    onClick={handleClearSearch}
+                    onClick={clearAndFocusSearch}
                     className="!h-6 !px-2 text-2xs shrink-0 text-primary hover:bg-primary/10"
                   >
                     {t('memory.aria.clear_search')}
@@ -2423,6 +2544,8 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                     <div key={result.noteId} className="rounded-lg" data-memory-row={result.noteId}>
                       <div
                         role="button"
+                        aria-expanded={batchMode ? undefined : isExpanded}
+                        aria-pressed={batchMode ? isSelected : undefined}
                         tabIndex={0}
                         className={cn(
                           'group flex flex-col justify-center gap-0.5 px-3 py-2.5 rounded-lg cursor-pointer transition-colors text-left w-full [@media(pointer:coarse)]:min-h-11',
@@ -2458,14 +2581,14 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                           </span>
                         </div>
                         {!isExpanded && (
-                          <p className="text-xs text-muted-foreground line-clamp-1 pl-7">
+                          <p className="text-xs text-muted-foreground line-clamp-1 pl-7 [overflow-wrap:anywhere]">
                             {result.chunkText}
                           </p>
                         )}
                       </div>
                       {/* 内联展开预览 + 编辑 */}
                       <AnimatePresence initial={false}>
-                        {isExpanded && (
+                        {isExpanded && !batchMode && (
                           <motion.div key="expand" {...disclosureMotion} className="overflow-hidden">
                             <MemoryExpandPanel
                               noteId={result.noteId}
@@ -2507,117 +2630,113 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                 const isConfirmingDelete = confirmingDeleteId === memory.id;
                 return (
                   <div key={memory.id} data-memory-row={memory.id}>
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      className={cn(
-                        'group flex items-center gap-3 px-3 py-2.5 cursor-pointer transition-colors [@media(pointer:coarse)]:min-h-11',
-                        'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/50',
-                        isExpanded ? 'bg-muted/50' : !isSelected && 'hover:bg-[var(--interactive-hover)]',
-                        isSelected && 'bg-primary/5'
-                      )}
-                      onClick={() => batchMode ? toggleSelect(memory.id) : handleToggleExpand(memory.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          if (batchMode) toggleSelect(memory.id); else handleToggleExpand(memory.id);
-                        }
-                      }}
-                    >
-                      {batchMode ? (
-                        <span className="flex-shrink-0">
-                          {isSelected ? <CheckSquare size={16} className="text-primary" /> : <Square size={16} className="text-muted-foreground" />}
-                        </span>
-                      ) : (
-                        <CaretRight className={cn(
-                          'w-3.5 h-3.5 text-muted-foreground flex-shrink-0 transition-transform duration-200',
-                          isExpanded && 'rotate-90'
-                        )} />
-                      )}
-                      <div className="flex-1 min-w-0">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span className="text-sm font-medium truncate">
-                            {formatMemoryDisplayTitle(memory.title, i18n.language)}
+                    <div className="group flex min-w-0 items-center gap-1 pr-2">
+                      <div
+                        role="button"
+                        aria-expanded={batchMode ? undefined : isExpanded}
+                        aria-pressed={batchMode ? isSelected : undefined}
+                        tabIndex={0}
+                        className={cn(
+                          'flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 cursor-pointer transition-colors [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
+                          'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/50',
+                          isExpanded ? 'bg-muted/50' : !isSelected && 'hover:bg-[var(--interactive-hover)]',
+                          isSelected && 'bg-primary/5'
+                        )}
+                        onClick={() => batchMode ? toggleSelect(memory.id) : handleToggleExpand(memory.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            if (batchMode) toggleSelect(memory.id); else handleToggleExpand(memory.id);
+                          }
+                        }}
+                      >
+                        {batchMode ? (
+                          <span className="flex-shrink-0">
+                            {isSelected ? <CheckSquare size={16} className="text-primary" /> : <Square size={16} className="text-muted-foreground" />}
                           </span>
-                          {memory.isArchived ? (
-                            <DsButton
-                              variant="ghost" size="sm"
-                              className={cn('!h-auto !min-h-0 !px-1.5 !py-0 text-2xs text-muted-foreground hover:text-primary hover:bg-primary/10 flex-shrink-0', coarseHitClassFor24)}
-                              title={t('memory.archived_tooltip')}
-                              onClick={(event) => { event.stopPropagation(); handleRestoreArchived(memory.id); }}
-                              aria-label={t('memory.restore_archived')}
-                            >
-                              <Archive size={10} />
-                              {t('memory.archived_badge')}
-                            </DsButton>
-                          ) : memory.isStale ? (
-                            <DsButton
-                              variant="ghost" size="sm"
-                              className={cn('!h-auto !min-h-0 !px-1.5 !py-0 text-2xs text-muted-foreground hover:text-primary hover:bg-primary/10 flex-shrink-0', coarseHitClassFor24)}
-                              title={t('memory.stale_tooltip')}
-                              onClick={(event) => { event.stopPropagation(); handleRestoreStale(memory.id); }}
-                              aria-label={t('memory.restore_stale')}
-                            >
-                              <Clock size={10} />
-                              {t('memory.restore_stale')}
-                            </DsButton>
-                          ) : memory.needsDedupReview ? (
-                            <span
-                              className="inline-flex items-center gap-1 text-warning text-2xs font-medium flex-shrink-0"
-                              title={t('memory.needs_dedup_review_tooltip')}
-                            >
-                              {t('memory.needs_dedup_review')}
+                        ) : (
+                          <CaretRight className={cn(
+                            'w-3.5 h-3.5 text-muted-foreground flex-shrink-0 transition-transform duration-200',
+                            isExpanded && 'rotate-90'
+                          )} />
+                        )}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="text-sm font-medium truncate">
+                              {formatMemoryDisplayTitle(memory.title, i18n.language)}
                             </span>
-                          ) : null}
-                        </div>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted-foreground">
-                          {memory.isImportant && (
-                            <Star size={11} className="text-warning flex-shrink-0" weight="fill" />
-                          )}
-                          {memory.memoryType === 'fact' && (
-                            <span className="text-muted-foreground/85 flex-shrink-0">
-                              {t('memory.type_fact')}
-                            </span>
-                          )}
-                          {memory.memoryType === 'note' && (
-                            <span className="text-muted-foreground/85 flex-shrink-0">
-                              {t('memory.type_note')}
-                            </span>
-                          )}
-                          {memory.memoryType === 'study' && (
-                            <span className="text-muted-foreground/85 flex-shrink-0">
-                              {t('memory.type_study')}
-                            </span>
-                          )}
-                          {memory.memoryPurpose && memory.memoryPurpose !== 'memorized' && (
-                            <span className="text-muted-foreground/75 flex-shrink-0">
-                              {purposeLabel(t, memory.memoryPurpose)}
-                            </span>
-                          )}
-                          <span className="font-mono tabular-nums">{new Date(memory.updatedAt).toLocaleDateString()}</span>
-                          {memory.folderPath && (
-                            <span className="text-muted-foreground/75">
-                              {localizeMemoryFolderPath(memory.folderPath, t, i18n.language)}
-                            </span>
-                          )}
-                          {memory.hits > 0 && (
-                            <span className="font-mono tabular-nums text-muted-foreground/55">{memory.hits} {t('memory.hits')}</span>
-                          )}
+                            {!memory.isArchived && !memory.isStale && memory.needsDedupReview ? (
+                              <span
+                                className="inline-flex items-center gap-1 text-warning text-2xs font-medium flex-shrink-0"
+                                title={t('memory.needs_dedup_review_tooltip')}
+                              >
+                                {t('memory.needs_dedup_review')}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted-foreground">
+                            {memory.isImportant && (
+                              <Star size={11} className="text-warning flex-shrink-0" weight="fill" />
+                            )}
+                            {memory.memoryType === 'fact' && (
+                              <span className="text-muted-foreground/85 flex-shrink-0">
+                                {t('memory.type_fact')}
+                              </span>
+                            )}
+                            {memory.memoryType === 'note' && (
+                              <span className="text-muted-foreground/85 flex-shrink-0">
+                                {t('memory.type_note')}
+                              </span>
+                            )}
+                            {memory.memoryType === 'study' && (
+                              <span className="text-muted-foreground/85 flex-shrink-0">
+                                {t('memory.type_study')}
+                              </span>
+                            )}
+                            {memory.memoryPurpose && memory.memoryPurpose !== 'memorized' && (
+                              <span className="text-muted-foreground/75 flex-shrink-0">
+                                {purposeLabel(t, memory.memoryPurpose)}
+                              </span>
+                            )}
+                            <span className="font-mono tabular-nums">{new Date(memory.updatedAt).toLocaleDateString()}</span>
+                            {memory.folderPath && (
+                              <span className="min-w-0 text-muted-foreground/75 [overflow-wrap:anywhere]">
+                                {localizeMemoryFolderPath(memory.folderPath, t, i18n.language)}
+                              </span>
+                            )}
+                            {memory.hits > 0 && (
+                              <span className="font-mono tabular-nums text-muted-foreground/55">{memory.hits} {t('memory.hits')}</span>
+                            )}
+                          </div>
                         </div>
                       </div>
+                      {(memory.isArchived || memory.isStale) && !batchMode && (
+                        <DsButton
+                          variant="ghost" size="sm"
+                          className="shrink-0 px-2 text-2xs text-muted-foreground hover:text-primary hover:bg-primary/10"
+                          title={t(memory.isArchived ? 'memory.archived_tooltip' : 'memory.stale_tooltip')}
+                          disabled={isMutating}
+                          onClick={() => void handleRestore(memory.id, !!memory.isArchived)}
+                          aria-label={t(memory.isArchived ? 'memory.restore_archived' : 'memory.restore_stale')}
+                        >
+                          {memory.isArchived ? <Archive size={12} /> : <Clock size={12} />}
+                          {t(memory.isArchived ? 'memory.archived_badge' : 'memory.restore_stale')}
+                        </DsButton>
+                      )}
                       {!touchPrimary && !batchMode && !isExpanded && (
                         isConfirmingDelete ? (
                           <DsButton
                             variant="ghost" size="sm"
                             className="lg:h-7 px-2 text-xs text-danger bg-danger/10 hover:bg-danger/20 font-medium flex-shrink-0"
                             onClick={(event) => { event.stopPropagation(); handleDeleteMemory(memory.id); }}
-                            aria-label={t('memory.aria.delete')}
+                            disabled={isMutating}
+                            aria-label={t('memory.confirm_delete')}
                           >
                             <Trash size={12} />
                             {t('memory.confirm_delete')}
                           </DsButton>
                         ) : (
-                          <DsButton variant="ghost" size="icon" iconOnly className="lg:h-7 lg:w-7 p-1.5 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground hover:text-danger hover:bg-danger/10" onClick={(event) => { event.stopPropagation(); handleDeleteMemory(memory.id); }} aria-label={t('memory.aria.delete')}>
+                          <DsButton variant="ghost" size="icon" iconOnly disabled={isMutating} className="lg:h-7 lg:w-7 p-1.5 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground hover:text-danger hover:bg-danger/10" onClick={(event) => { event.stopPropagation(); handleDeleteMemory(memory.id); }} aria-label={t('memory.aria.delete')}>
                             <Trash size={14} />
                           </DsButton>
                         )
@@ -2653,10 +2772,11 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                 );
               })}
               {nextMemoryOffset !== null && (
-                <div className="flex justify-center py-2">
+                <div className="flex flex-wrap items-center justify-center gap-2 py-2">
+                  {loadMoreFailed && <span role="alert" className="text-xs text-destructive">{t('memory.load_error')}</span>}
                   <DsButton variant="ghost" size="sm" onClick={handleLoadMoreMemories} disabled={isLoadingMore || isListLoading} aria-busy={isLoadingMore} className="text-xs text-muted-foreground">
                     {isLoadingMore ? <CircleNotch size={12} className="motion-safe:animate-spin" /> : null}
-                    {t('memory.load_more')}
+                    {loadMoreFailed ? t('common:retry') : t('memory.load_more')}
                   </DsButton>
                 </div>
               )}
@@ -2715,7 +2835,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
   const isFolderExpanded = isRoot || expandedFolders.has(node.folder.id);
   const visibleChildren = node.children.filter((child) => !isInternalMemoryVfsName(child.folder.title));
   const visibleItems = node.items.filter(
-    (item) => item.itemType === 'note' && !isInternalMemoryVfsName(noteTitleMap[item.itemId]?.title || item.itemId),
+    (item) => item.itemType === 'note' && !!noteTitleMap[item.itemId] && !isInternalMemoryVfsName(noteTitleMap[item.itemId].title),
   );
   const hasChildren = visibleChildren.length > 0 || visibleItems.length > 0;
   const paddingLeft = depth * 16;
@@ -2725,6 +2845,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
       {!isRoot && (
         <div
           role="button"
+          aria-expanded={isFolderExpanded}
           tabIndex={0}
           className={cn(
             'flex items-center gap-2 px-3 py-1.5 cursor-pointer rounded-md transition-colors',
@@ -2797,52 +2918,56 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
 
               return (
                 <div key={item.id} data-memory-row={noteId}>
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    className={cn(
-                      'group flex items-center gap-2 px-3 py-2 cursor-pointer rounded-md transition-colors',
-                      // 触屏：笔记行是展开命中区，保证 ≥44px 触控高度
-                      '[@media(pointer:coarse)]:min-h-11',
-                      'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/50',
-                      isNoteExpanded ? 'bg-muted/50' : 'hover:bg-[var(--interactive-hover)]'
-                    )}
-                    style={{ paddingLeft: `${childPadding + 28}px` }}
-                    onClick={() => onClickNote(noteId)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onClickNote(noteId);
-                      }
-                    }}
-                  >
-                    <CaretRight className={cn(
-                      'w-3 h-3 text-muted-foreground flex-shrink-0 transition-transform duration-200',
-                      isNoteExpanded && 'rotate-90'
-                    )} />
-                    <FileText size={14} className="text-muted-foreground flex-shrink-0" />
-                    <span className="text-sm truncate flex-1">{noteTitle}</span>
-                    {meta?.memoryPurpose && meta.memoryPurpose !== 'memorized' && (
-                      <span className="text-2xs text-muted-foreground flex-shrink-0">
-                        {purposeLabel(t, meta.memoryPurpose)}
-                      </span>
-                    )}
-                    {meta?.isImportant && (
-                      <Star size={12} className="text-warning flex-shrink-0" weight="fill" />
-                    )}
+                  <div className="group flex min-w-0 items-center">
+                    <div
+                      role="button"
+                      aria-expanded={isNoteExpanded}
+                      tabIndex={0}
+                      className={cn(
+                        'flex min-w-0 flex-1 items-center gap-2 px-3 py-2 cursor-pointer rounded-md transition-colors',
+                        // 触屏：笔记行是展开命中区，保证 ≥44px 触控高度
+                        '[@media(pointer:coarse)]:min-h-11',
+                        'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/50',
+                        isNoteExpanded ? 'bg-muted/50' : 'hover:bg-[var(--interactive-hover)]'
+                      )}
+                      style={{ paddingLeft: `${childPadding + 28}px` }}
+                      onClick={() => onClickNote(noteId)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onClickNote(noteId);
+                        }
+                      }}
+                    >
+                      <CaretRight className={cn(
+                        'w-3 h-3 text-muted-foreground flex-shrink-0 transition-transform duration-200',
+                        isNoteExpanded && 'rotate-90'
+                      )} />
+                      <FileText size={14} className="text-muted-foreground flex-shrink-0" />
+                      <span className="text-sm truncate flex-1">{noteTitle}</span>
+                      {meta?.memoryPurpose && meta.memoryPurpose !== 'memorized' && (
+                        <span className="text-2xs text-muted-foreground flex-shrink-0">
+                          {purposeLabel(t, meta.memoryPurpose)}
+                        </span>
+                      )}
+                      {meta?.isImportant && (
+                        <Star size={12} className="text-warning flex-shrink-0" weight="fill" />
+                      )}
+                    </div>
                     {!touchPrimary && !isNoteExpanded && (isConfirmingDelete ? (
                       <DsButton
                         variant="ghost" size="sm"
                         className="lg:h-6 px-2 text-2xs text-danger bg-danger/10 hover:bg-danger/20 font-medium flex-shrink-0"
                         onClick={(e) => { e.stopPropagation(); onDeleteNote(noteId); }}
-                        aria-label={t('memory.aria.delete')}
+                        disabled={isLoading}
+                        aria-label={t('memory.confirm_delete')}
                       >
                         <Trash size={10} />
                         {t('memory.confirm_delete')}
                       </DsButton>
                     ) : (
                       <DsButton
-                        variant="ghost" size="icon" iconOnly
+                        variant="ghost" size="icon" iconOnly disabled={isLoading}
                         className="lg:h-7 lg:w-7 p-1 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground hover:text-danger hover:bg-danger/10"
                         onClick={(e) => { e.stopPropagation(); onDeleteNote(noteId); }}
                         aria-label={t('memory.aria.delete')}
@@ -2927,19 +3052,31 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
     setShowFullContent(false);
   }, [noteId]);
   const content = expandedContent?.content || '';
-  const isLongContent = content.length > 360 || content.split('\n').length > 6;
+  const previewRef = useRef<HTMLDivElement>(null);
+  const [isClipped, setIsClipped] = useState(false);
+  useLayoutEffect(() => {
+    const preview = previewRef.current;
+    if (!preview || showFullContent) return;
+    const measure = () => setIsClipped(preview.scrollHeight > preview.clientHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(preview);
+    return () => observer.disconnect();
+  }, [content, isEditing, isLoadingContent, showFullContent]);
 
   return (
     <div className={cn('border-l-2 border-primary/40 bg-foreground/[0.02] rounded-r-md overflow-hidden', className)}>
       {isLoadingContent ? (
-        <div className="flex items-center justify-center py-6">
+        <div role="status" aria-label={t('common:loading')} className="flex items-center justify-center py-6">
           <CircleNotch size={16} className="animate-spin text-muted-foreground" />
         </div>
-      ) : expandedContent ? (
+      ) : expandedContent?.noteId === noteId ? (
         <>
           {isEditing ? (
             <div className="p-3 space-y-2">
               <textarea
+                aria-label={t('memory.content_placeholder')}
+                readOnly={isLoading}
                 ref={(el) => {
                   if (el) {
                     el.style.height = 'auto';
@@ -2954,6 +3091,7 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
                   el.style.height = el.scrollHeight + 'px';
                 }}
                 onKeyDown={(e) => {
+                  if (isComposingKeyEvent(e)) return;
                   if (e.key === 'Escape') {
                     e.stopPropagation();
                     onCancelEdit();
@@ -2977,26 +3115,30 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
             </div>
           ) : (
             <div className="px-3 py-2">
-              <div className={cn(
-                'text-xs text-muted-foreground whitespace-pre-wrap leading-relaxed',
+              <div ref={previewRef} className={cn(
+                'text-xs text-muted-foreground whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed',
                 !showFullContent && 'line-clamp-6'
               )}>
                 {content || t('memory.no_content')}
               </div>
-              {isLongContent && (
-                <button
-                  className="mt-1 text-xs text-primary hover:underline [@media(pointer:coarse)]:inline-flex [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:items-center [@media(pointer:coarse)]:px-3 [@media(pointer:coarse)]:-mx-3"
+              {(isClipped || showFullContent) && (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={showFullContent}
+                  className="mt-1 -ml-2 px-2 text-xs text-primary hover:underline"
                   onClick={(e) => { e.stopPropagation(); setShowFullContent(v => !v); }}
                 >
                   {showFullContent ? t('memory.show_less') : t('memory.show_full')}
-                </button>
+                </DsButton>
               )}
             </div>
           )}
-          <div className="flex items-center justify-between px-3 py-1.5 border-t border-border/35">
-            <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1 px-3 py-1.5 border-t border-border/35">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <DsButton
                 variant="ghost" size="sm"
+                disabled={isLoading}
                 onClick={(e) => { e.stopPropagation(); onDeleteNote(noteId); }}
                 className={cn(
                   'text-danger hover:bg-danger/10 lg:h-7 px-2 text-xs transition-colors',
@@ -3007,7 +3149,7 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
                 {confirmingDelete ? t('memory.confirm_delete') : t('common:delete')}
               </DsButton>
               {!isEditing && (
-                <DsButton variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); onStartEdit(noteId, content); }} className="text-muted-foreground hover:bg-[var(--interactive-hover)] lg:h-7 px-2 text-xs">
+                <DsButton variant="ghost" size="sm" disabled={isLoading} onClick={(e) => { e.stopPropagation(); onStartEdit(noteId, content); }} className="text-muted-foreground hover:bg-[var(--interactive-hover)] lg:h-7 px-2 text-xs">
                   <PencilSimple size={12} />{t('memory.edit')}
                 </DsButton>
               )}
@@ -3024,7 +3166,7 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
                       onMoveToFolder(noteId, target);
                     }
                   }}
-                  className="h-6 rounded border border-border/40 bg-background px-1.5 text-2xs text-muted-foreground outline-none focus:border-primary [@media(pointer:coarse)]:!h-11"
+                  className="h-6 min-w-0 max-w-full rounded border border-border/40 bg-background px-1.5 text-2xs text-muted-foreground outline-none focus:border-primary [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
                 >
                   <option value="">{t('learningHub:memory.move_to_folder', { defaultValue: '移动分组…' })}</option>
                   {availableFolders

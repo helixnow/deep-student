@@ -70,6 +70,57 @@ describe('send_message.rs chat_v2_continue_message', () => {
   const invoke = (messageId: string, variantId: string | null = null, options: Record<string, unknown> | null = null) =>
     host.invoke<string>('chat_v2_continue_message', { sessionId: SESSION, messageId, variantId, options });
 
+  it('limits Stop to the admitted continuation, including a delayed Stop for the same message', async () => {
+    message('q', 'user', 1, 'question');
+    message('reply', 'assistant', 2, 'prefix', { _meta: { stoppedByUser: true } });
+    const args = { sessionId: SESSION, messageId: 'reply' };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    onExecute = () => pending;
+    const state = host.ctx.chatState;
+    try {
+      await host.invoke('chat_v2_continue_message', { ...args, streamRequestId: 'first' });
+      const streamGeneration = Number(state.registrationGeneration(SESSION));
+      expect(state.streamRequestId(SESSION, streamGeneration)).toBe('first');
+      await expect(host.invoke('chat_v2_has_active_stream', { sessionId: SESSION })).resolves.toBe(true);
+      await expect(host.invoke('chat_v2_has_active_stream', { sessionId: SESSION, includeDetails: true }))
+        .resolves.toEqual({ streamGeneration, messageId: 'reply' });
+      await expect(host.invoke('chat_v2_cancel_stream', { ...args, streamRequestId: 'rival' })).rejects.toBeDefined();
+      expect(state.hasActiveStream(SESSION)).toBe(true);
+      await host.invoke('chat_v2_cancel_stream', { ...args, streamGeneration });
+      await host.invoke('chat_v2_continue_message', { ...args, streamRequestId: 'next' });
+      await expect(host.invoke('chat_v2_cancel_stream', { ...args, streamGeneration })).rejects.toBeDefined();
+      expect(state.hasActiveStream(SESSION)).toBe(true);
+      await host.invoke('chat_v2_cancel_stream', { ...args, streamRequestId: 'next' });
+      expect(state.hasActiveStream(SESSION)).toBe(false);
+      await expect(host.invoke('chat_v2_has_active_stream', { sessionId: SESSION, includeDetails: true })).resolves.toBe(false);
+    } finally { release(); }
+  });
+
+  it('does not start a cancelled continuation after model lookup resumes', async () => {
+    message('q', 'user', 1, 'question');
+    message('reply', 'assistant', 2, 'prefix', { _meta: { stoppedByUser: true } });
+    const args = { sessionId: SESSION, messageId: 'reply', streamRequestId: 'preparing' };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const lookup = new Promise<void>(resolve => { entered = resolve; });
+    const select = host.ctx.llm.selectModelFor.bind(host.ctx.llm);
+    host.ctx.llm.selectModelFor = async (...params) => {
+      entered();
+      await pending;
+      return select(...params);
+    };
+    const result = host.invoke('chat_v2_continue_message', args);
+    await lookup;
+    await host.invoke('chat_v2_cancel_stream', args);
+    const next = host.ctx.chatState.tryRegisterStreamOwned(SESSION)!;
+    release();
+    await expect(result).rejects.toBe(new ChatV2Error('Cancelled').toCommandError());
+    expect(requests).toHaveLength(0);
+    expect(host.ctx.chatState.registrationGeneration(SESSION)).toBe(next.generation);
+  });
+
   it('continues the persisted message on the persisted variant with the preceding user content', async () => {
     message('msg_u1', 'user', 1, 'question ');
     message('msg_a1', 'assistant', 2, 'partial', { variants: [variant('var_p', 'interrupted')], activeVariantId: 'var_p' });
@@ -182,6 +233,16 @@ describe('send_message.rs chat_v2_continue_message', () => {
     expect(service.getTodoList(SESSION, target)).toBeNull();
     expect(service.getTodoList(SESSION, { messageId: 'msg_a1', variantId: null })).toEqual(original.list);
     expect(service.loadPersistedTodoList(SESSION)).toEqual(original);
+  });
+
+  it('rejects a removed selection before admitting a continuation on its stopped sibling', async () => {
+    message('q', 'user', 1, 'question');
+    message('reply', 'assistant', 2, 'partial', {
+      variants: [variant('remaining', 'cancelled')], activeVariantId: 'remaining', _meta: { stoppedByUser: true },
+    });
+    await expect(invoke('reply', 'removed')).rejects.toBe(new ChatV2Error('VariantNotFound', 'removed').toCommandError());
+    expect(host.ctx.chatState.hasActiveStream(SESSION)).toBe(false);
+    expect(requests).toHaveLength(0);
   });
 
   it('continues an explicit interrupted variant without restoring another variant’s unfinished list', async () => {

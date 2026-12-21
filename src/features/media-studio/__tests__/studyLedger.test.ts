@@ -72,4 +72,10 @@ describe('lectureCardBudget', () => {
     expect(lectureCardBudget([seg(0, 30), seg(1770, 1800)])).toBe(18);
     expect(lectureCardBudget([seg(0, 30), seg(7170, 7200), seg(9000, 9999, 'pending')])).toBe(40);
   });
+
+  it('handles very long imported subtitle tracks without spreading them into function arguments', () => {
+    const many = Array<TranscriptSegment>(150_000).fill(seg(0, 3));
+    many[149_999] = seg(7200, 7201);
+    expect(lectureCardBudget(many)).toBe(40);
+  });
 });

@@ -76,6 +76,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const pendingSeekTimeRef = useRef<number>(0);
   const [isDragging, setIsDragging] = useState(false);
+  const dragPointerRef = useRef<number | null>(null);
 
   const applyPreviewSeek = useCallback((targetTime: number) => {
     pendingSeekTimeRef.current = targetTime;
@@ -168,8 +169,10 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
 
   const handlePointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (!seekable) return;
+      if (!seekable || dragPointerRef.current !== null || (event.button != null && event.button !== 0)) return;
       event.preventDefault();
+      event.currentTarget.focus({ preventScroll: true });
+      dragPointerRef.current = event.pointerId;
       try {
         event.currentTarget.setPointerCapture(event.pointerId);
       } catch {
@@ -184,21 +187,20 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
 
   const handlePointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (seekable && (event.pointerType !== 'touch' || isDragging)) {
+      if (!seekable || (dragPointerRef.current !== null && dragPointerRef.current !== event.pointerId)) return;
+      if (event.pointerType !== 'touch' || isDragging) {
         updateHoverFromClientX(event.clientX);
       }
-      if (!isDragging) return;
-      seekFromClientX(event.clientX);
+      if (dragPointerRef.current === event.pointerId) seekFromClientX(event.clientX);
     },
     [seekable, isDragging, updateHoverFromClientX, seekFromClientX],
   );
 
   const handlePointerUp = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (event.pointerType !== 'mouse') {
-        hoverControllerRef.current?.leaveHover();
-      }
-      if (!isDragging) return;
+      if (dragPointerRef.current !== event.pointerId) return;
+      dragPointerRef.current = null;
+      if (event.pointerType !== 'mouse') hoverControllerRef.current?.leaveHover();
       setIsDragging(false);
       try {
         event.currentTarget.releasePointerCapture(event.pointerId);
@@ -206,14 +208,12 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
         // capture 已释放时忽略
       }
     },
-    [isDragging],
+    [],
   );
 
   const handlePointerCancel = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (event.pointerType !== 'mouse') {
-        hoverControllerRef.current?.leaveHover();
-      }
+      if (dragPointerRef.current !== event.pointerId) return;
       handlePointerUp(event);
       hoverControllerRef.current?.leaveHover();
     },
@@ -270,6 +270,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
       aria-valuemin={0}
       aria-valuemax={Math.max(0, Math.floor(duration))}
       aria-valuenow={Math.max(0, Math.floor(currentTime))}
+      aria-valuetext={seekable ? `${formatMediaTime(currentTime)} / ${formatMediaTime(duration)}` : undefined}
       aria-disabled={!seekable || undefined}
       tabIndex={seekable ? 0 : -1}
       className={cn(
@@ -285,6 +286,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
+      onLostPointerCapture={handlePointerCancel}
       onPointerLeave={handlePointerLeave}
       onKeyDown={handleKeyDown}
     >
@@ -309,6 +311,8 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
               <video
                 ref={previewVideoRef}
                 data-testid="scrubber-preview-video"
+                data-media-preview="true"
+                aria-hidden="true"
                 data-ready={hoverSnapshot.isFirstFrameReady ? 'true' : 'false'}
                 src={previewSrc}
                 crossOrigin={previewCrossOrigin}

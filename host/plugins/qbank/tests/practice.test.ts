@@ -96,6 +96,63 @@ async function createPractice(host: Awaited<ReturnType<typeof fixture>>['host'],
 }
 
 describe('qbank_practice.rs', () => {
+  it('keeps the old snapshot on resume but starts new practice with the edited answer and image', async () => {
+    const f = await fixture();
+    try {
+      const question = await f.host.invoke<Question>('qbank_create_question', { params: params() });
+      const old = await createPractice(f.host, [question.id]);
+      const image = { id: 'img_b', name: 'B.png', mime: 'image/png', hash: 'hash-b', role: 'answer' };
+      await f.host.invoke('qbank_update_question', {
+        request: { question_id: question.id, params: { answer: 'B', images: [image] }, record_history: false },
+      });
+      const fresh = await createPractice(f.host, [question.id], { id: 'after_edit' });
+      expect(fresh.questions[0]).toMatchObject({ answer: 'B', images: [image] });
+      expect(await createPractice(f.host, [question.id], { id: 'same_edit' })).toEqual(fresh);
+      expect(await f.host.invoke('qbank_get_practice', { id: old.id, submitted: false })).toEqual(old);
+      await f.host.invoke('qbank_save_practice', {
+        request: { id: fresh.id, revision: 1, answers: { [question.id]: 'B' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 2 },
+      });
+      const attempt = await f.host.invoke<PracticeAttempt>('qbank_submit_practice', { id: fresh.id, revision: 2 });
+      expect(attempt.results[0]).toMatchObject({ status: 'correct', source_available: true });
+    } finally { await f.dispose(); }
+  });
+
+  it('uses the original practice tags to correct a verdict after the bank was retagged', async () => {
+    const f = await fixture();
+    try {
+      const question = await f.host.invoke<Question>('qbank_create_question', { params: params() });
+      const draft = await createPractice(f.host, [question.id]);
+      await f.host.invoke('qbank_save_practice', {
+        request: { id: draft.id, revision: 1, answers: { [question.id]: 'B' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 2 },
+      });
+      const attempt = await f.host.invoke<PracticeAttempt>('qbank_submit_practice', { id: draft.id, revision: 2 });
+      const sid = attempt.results[0]!.submission_id!;
+      const snapshot = JSON.parse(questionRepo.getSubmissionSnapshot(f.db, sid)!.question_snapshot_json!);
+      await f.host.invoke('qbank_update_question', {
+        request: { question_id: question.id, params: { tags: ['新分类'] }, record_history: false },
+      });
+      const corrections: string[][] = [];
+      const host: practiceService.PracticeServiceHost = {
+        db: f.db, deviceId: 'qbank-test-device', questions: questionRepo,
+        mastery: () => ({
+          recordQbankAnswerWithConn: () => ({}),
+          recordQbankVerdictCorrectionWithConn: (_tx, _sid, _qid, tags) => corrections.push(tags),
+          syncLearnerProfile: () => undefined,
+        }),
+      };
+      practiceService.gradePracticeManually(host, draft.id, question.id, true);
+      practiceService.gradePracticeManually(host, draft.id, question.id, true);
+      // Pre-fix submissions did not include tags. Their attempt still has the original snapshot.
+      const { tags, ...legacy } = snapshot;
+      f.db.run('UPDATE answer_submissions SET question_snapshot_json=?1 WHERE id=?2', [JSON.stringify(legacy), sid]);
+      practiceService.gradePracticeManually(host, draft.id, question.id, false);
+      expect(corrections).toEqual([['算术'], ['算术']]);
+      expect(tags).toEqual(['算术']);
+    } finally { await f.dispose(); }
+  });
+
   it('reuses one unanswered blank draft and preserves it once answered', async () => {
     const f = await fixture();
     try {
@@ -141,10 +198,14 @@ describe('qbank_practice.rs', () => {
       const ids = [first.id, second.id];
       const initial = await createPractice(f.host, ids);
       const next = await createPractice(f.host, ids, { id: 'from_list', start_question_id: second.id });
+      expect(next).toMatchObject({ id: 'from_list', current_index: 1 });
       expect(next.questions[next.current_index]?.id).toBe(second.id);
       expect(await f.host.invoke('qbank_get_practice', { id: next.id, submitted: false })).toEqual(next);
       expect(await createPractice(f.host, ids, { id: 'from_first', start_question_id: first.id }))
         .toEqual(initial);
+      expect(await f.host.invoke('qbank_get_practice', { id: initial.id, submitted: false })).toEqual(initial);
+      const reversed = await createPractice(f.host, [second.id, first.id], { id: 'reversed' });
+      expect(reversed.questions.map(question => question.id)).toEqual([second.id, first.id]);
     } finally { await f.dispose(); }
   });
 

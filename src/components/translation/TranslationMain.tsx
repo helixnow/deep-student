@@ -45,10 +45,15 @@ interface TranslationMainProps {
   setTgtLang: (lang: string) => void;
   sourceText: string;
   setSourceText: (text: string) => void;
+  onSourceCompositionChange?: (composing: boolean) => void;
+  sourceCharCount?: number;
   sourceMaxChars?: number;
   isSourceOverLimit?: boolean;
+  confirmedSource?: { sourceText: string; srcLang: string; tgtLang: string } | null;
   translatedText: string;
   isTranslating: boolean;
+  isImporting?: boolean;
+  isPartialResult?: boolean;
   customPrompt: string;
   setCustomPrompt: (prompt: string) => void;
   showPromptEditor: boolean;
@@ -129,10 +134,15 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
   setTgtLang,
   sourceText,
   setSourceText,
+  onSourceCompositionChange,
+  sourceCharCount,
   sourceMaxChars,
   isSourceOverLimit,
+  confirmedSource,
   translatedText,
   isTranslating,
+  isImporting,
+  isPartialResult,
   customPrompt,
   setCustomPrompt,
   showPromptEditor,
@@ -192,7 +202,6 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
     dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'settings' });
   }, [onOpenModelSettings]);
 
-  const sourceCharCount = sourceText.length;
   const targetCharCount = (isEditingTranslation ? editedTranslation : translatedText).length;
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -429,7 +438,7 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
 
   // auto 模式下已有检测结果时允许交换（对齐 DeepL：用检测语言交换）
   // 编辑译文时禁止：交换会改写译文，踩踏未保存的编辑内容
-  const canSwap = !isTranslating && !isEditingTranslation && (srcLang !== 'auto' || !!detectedLang);
+  const canSwap = !isTranslating && !isEditingTranslation && !isPartialResult && (srcLang !== 'auto' || !!detectedLang);
 
   const toolbar = (
     // 移动端仅保留单行语向切换（语气/术语/高级开关统一收在设置面板）；桌面按容器宽度自适应折行且永不超出右边界
@@ -623,27 +632,32 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
       split={!effectiveStacked}
       sourceText={sourceText}
       setSourceText={setSourceText}
+      onCompositionChange={onSourceCompositionChange}
       sourceMaxChars={sourceMaxChars}
       isSourceOverLimit={isSourceOverLimit}
       editingTarget={isEditingTranslation}
       hasTranslation={Boolean(translatedText)}
       isTranslating={isTranslating}
+      isImporting={isImporting}
       onFilesDropped={onFilesDropped}
       onClear={onClear}
       onTranslate={onTranslate}
       onCancelTranslation={onCancelTranslation}
-      sourceCharCount={sourceCharCount}
+      sourceCharCount={sourceCharCount ?? Array.from(sourceText).length}
       autoFocus={autoFocusSource}
     />
   );
 
+  // Comparison and flashcards should use the original paired with the displayed translation.
+  const pairedSource = translatedText && !isTranslating && !isPartialResult ? confirmedSource : null;
   const targetPanelNode = (
     <TargetPanel
-      sourceText={sourceText}
-      srcLang={srcLang}
-      tgtLang={tgtLang}
+      sourceText={pairedSource?.sourceText ?? sourceText}
+      srcLang={pairedSource?.srcLang ?? srcLang}
+      tgtLang={pairedSource?.tgtLang ?? tgtLang}
       translatedText={translatedText}
       isTranslating={isTranslating}
+      isPartialResult={isPartialResult}
       isSyncScroll={isSyncScroll}
       setIsSyncScroll={setIsSyncScroll}
       isEditingTranslation={isEditingTranslation}
@@ -743,7 +757,7 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
       {useSettingsPage && desktopSettingsPage}
 
       <div className={cn(
-        'flex flex-1 min-h-0 flex-col',
+        'flex flex-1 min-h-0 flex-col overflow-y-auto',
         useSettingsPage && showPromptEditor && 'hidden',
       )}>
         {toolbar}
@@ -751,7 +765,8 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
         {/* 移动端独立使用时，设置区仍以内联方式推挤内容 */}
         {!useSettingsPage && mobileSettingsSection}
 
-        <div className="flex-1 min-h-0 flex">
+        {/* 短横屏或键盘挤压时允许整页滚动，保留上下两栏的输入、复制和末行空间。 */}
+        <div className={cn('flex flex-1', effectiveStacked ? 'min-h-[20rem]' : 'min-h-[10rem]')}>
           <div ref={mainAreaRef} className="flex-1 min-w-0 h-full">
             {effectiveStacked ? (
               /* 小屏固定 40/60 上下堆叠不可拖（fixed 模式无手柄）；桌面窄容器/上下布局仍可拖 */

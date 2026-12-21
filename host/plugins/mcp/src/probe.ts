@@ -1,7 +1,7 @@
 // Desktop transports add the local child process to the portable MCP client.
 import type { JsonValue } from '../api.ts';
 import type { McpTransportConfig } from '../../../../contracts/ipc/generated/L19-mcp-browser.ts';
-import { createRemoteTransportForConfig, probeTransport, type ProgressCallback, type Transport } from './probe-core.ts';
+import { createRemoteTransportForConfig, probeTransport, type McpRemoteNetwork, type ProgressCallback, type Transport } from './probe-core.ts';
 import { createStdioTransport, readStdioStdout, type StdioLog } from './stdio-proxy.ts';
 
 export * from './probe-core.ts';
@@ -9,11 +9,11 @@ export * from './probe-core.ts';
 type TransportWaiter = { resolve(value: string): void; reject(error: Error): void };
 function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
-export async function createTransportForConfig(config: McpTransportConfig, log?: StdioLog): Promise<Transport> {
+export async function createTransportForConfig(config: McpTransportConfig, log?: StdioLog, network?: McpRemoteNetwork): Promise<Transport> {
   if (config.type === 'stdio') {
     return stdioTransport(config.command, config.args, config.env, config.working_dir ?? null, config.framing, log);
   }
-  return createRemoteTransportForConfig(config);
+  return createRemoteTransportForConfig(config, network);
 }
 
 // ---------------------------------------------------------------- stdio

@@ -18,6 +18,8 @@ import { useTranslation } from 'react-i18next';
 import { useStore, type StoreApi } from 'zustand';
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
 import { cn } from '@/utils/cn';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { appendToChatDraft } from '../utils/appendToChatDraft';
 import { newMessageVariants } from '@/styles/motion-variants';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { MessageItem } from './MessageItem';
@@ -31,6 +33,7 @@ import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import Z_INDEX from '@/config/zIndex';
 import { useSmoothWheel } from '../hooks/useSmoothWheel';
+import { useMessageListPagination } from '../hooks/useMessageListPagination';
 import {
   registerChatMessageListScrollHandle,
   type ChatMessageScrollResult,
@@ -155,6 +158,13 @@ function interpolateEmptyStateGroupName(template: string, groupName: string): st
  */
 const ASSISTANT_ENTER_CLASS = 'chat-msg-enter';
 
+/** 消息正文里可以嵌套另一套 ChatContainer，不能观察它的输入栏。 */
+function findInputBar(viewport: HTMLElement): HTMLElement | undefined {
+  const root = viewport.closest('.chat-v2');
+  return Array.from(root?.querySelectorAll<HTMLElement>('.unified-input-docked') ?? [])
+    .find((input) => input.closest('.chat-v2') === root);
+}
+
 /**
  * P0-4: 计算输入栏对消息视口的实际遮挡像素。
  *
@@ -165,8 +175,7 @@ const ASSISTANT_ENTER_CLASS = 'chat-msg-enter';
  * （变量缺失时以视口高度 60% 兜底），避免动画中间态的异常矩形放大 padding。
  */
 function measureInputBarOverlapPx(viewport: HTMLElement): number {
-  const chatRoot = viewport.closest('.chat-v2') ?? document;
-  const inputBar = chatRoot.querySelector<HTMLElement>('.unified-input-docked');
+  const inputBar = findInputBar(viewport);
   if (!inputBar) return 0;
 
   const viewportRect = viewport.getBoundingClientRect();
@@ -192,6 +201,7 @@ interface PendingScrollCompensation {
   scrollTop: number;
   anchorMessageId?: string;
   anchorViewportOffset?: number;
+  virtualStart?: number;
 }
 
 function countInsertedBeforeExisting(
@@ -215,7 +225,8 @@ function captureScrollCompensation(
   viewport: HTMLDivElement,
 ): PendingScrollCompensation {
   const viewportRect = viewport.getBoundingClientRect();
-  const messageElements = viewport.querySelectorAll<HTMLElement>('[data-chat-message-id]');
+  const messageElements = viewport.querySelector('[role="log"]')
+    ?.querySelectorAll<HTMLElement>(':scope > [data-chat-message-id]') ?? [];
   for (const element of messageElements) {
     const rect = element.getBoundingClientRect();
     if (rect.bottom > viewportRect.top && rect.top < viewportRect.bottom) {
@@ -331,41 +342,22 @@ const MessageListInner: React.FC<MessageListProps> = ({
   // 订阅消息顺序（已通过 useMessageOrder 内部的引用缓存优化）
   const messageOrder = useMessageOrder(store);
   const chatSessionId = useStore(store, (s) => s.sessionId);
+  const addMeshPrompt = useCallback((prompt: string) => {
+    appendToChatDraft(store.getState(), prompt);
+  }, [store]);
   const hasSessionMeshActivity = useAgentMeshStore((meshState) =>
     selectHasSessionMeshActivity(meshState, chatSessionId),
   );
+  const { suspended = false } = useStreamPreferences();
+  const currentView = useViewStore((s) => s.currentView);
+  const isDataLoaded = useIsDataLoaded(store);
+  const listActive = isDataLoaded && !forceEmptyPreview && !suspended
+    && (isWorkbenchHostEnabled() || currentView === 'chat-v2');
 
   // 历史分页状态（顶部横幅 + 滚动自动触发）
-  const hasMoreHistory = useStore(store, (s) => s.hasMoreHistory);
-  const isLoadingEarlier = useStore(store, (s) => s.isLoadingEarlier);
-  const loadEarlierError = useStore(store, (s) => s.loadEarlierError);
-  const earlierHistoryExhausted = useStore(store, (s) => s.earlierHistoryExhausted);
-
-  // 历史分页：滚动接近顶部时自动加载更早消息。
-  // 出错后自动触发解除（避免失败风暴），由横幅上的重试按钮恢复；
-  // store action 内含防重入与 hasMoreHistory 守卫，这里无需节流。
-  useEffect(() => {
-    if (!viewportElement) return;
-    const maybeLoadEarlier = () => {
-      if (viewportElement.scrollTop > 120) return;
-      const s = store.getState();
-      if (s.hasMoreHistory && !s.isLoadingEarlier && !s.loadEarlierError) {
-        void s.loadEarlierMessages();
-      }
-    };
-    viewportElement.addEventListener('scroll', maybeLoadEarlier, { passive: true });
-    return () => viewportElement.removeEventListener('scroll', maybeLoadEarlier);
-  }, [viewportElement, store]);
-
-  // 历史分页：内容不足一屏时 scrollTop 恒 0、滚动事件不触发，主动补页
-  // 直到填满视口或抵达最早一页（messageOrder.length 驱动逐页复查）
-  useEffect(() => {
-    if (!viewportElement || !hasMoreHistory || isLoadingEarlier || loadEarlierError) return;
-    if (viewportElement.scrollHeight <= viewportElement.clientHeight + 120) {
-      void store.getState().loadEarlierMessages();
-    }
-  }, [viewportElement, hasMoreHistory, isLoadingEarlier, loadEarlierError, messageOrder.length, store]);
-
+  const { hasMoreHistory, isLoadingEarlier, historyFailed, earlierHistoryExhausted, loadEarlier } =
+    useMessageListPagination(store, viewportElement, listActive, messageOrder);
+  const historyBannerRef = useRef<HTMLDivElement>(null);
 
   // 搜索自身订阅 store，将变化块送入专用 Worker；消息列表只消费命中结果。
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -418,7 +410,6 @@ const MessageListInner: React.FC<MessageListProps> = ({
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [activeSearchIndex, setActiveSearchIndex] = useState(0);
-  const { suspended = false } = useStreamPreferences();
   const searchMatches = useMessageSearch(store, isSearchOpen, searchQuery, suspended);
   const resolvedActiveSearchIndex = searchMatches.length > 0
     ? Math.min(activeSearchIndex, searchMatches.length - 1)
@@ -438,14 +429,27 @@ const MessageListInner: React.FC<MessageListProps> = ({
     setActiveSearchIndex(0);
   }, [store]);
 
-  // Ctrl/Cmd+F 只拦截当前会话页的内容搜索，避免把浏览器原生查找框打开。
+  // 同一 window 下的分屏和嵌入会话都监听全局快捷键。只让当前窗口、
+  // 焦点所在的列表响应，避免多个 portal 一起打开并争抢输入焦点。
+  const canHandleSearch = useCallback(() => {
+    const host = containerRef.current;
+    if (!listActive || messageOrder.length === 0 || !host || host.closest('[inert], [hidden]')) return false;
+    const shell = host.closest<HTMLElement>('[data-wb-window-id]');
+    if (shell && shell.dataset.focused !== 'true') return false;
+    const focusedList = document.activeElement?.closest('[data-slot="message-list"]');
+    if (focusedList) return focusedList === host.closest('[data-slot="message-list"]');
+    return !host.closest('[data-chat-message-id]');
+  }, [listActive, messageOrder.length]);
+
   const handleWindowKeyDown = useCallback((event: KeyboardEvent) => {
+    if (event.defaultPrevented || isComposingKeyEvent(event)) return;
     const isFindShortcut = (event.metaKey || event.ctrlKey)
       && !event.altKey
+      && !event.shiftKey
       && event.key.toLowerCase() === 'f';
 
     if (isFindShortcut) {
-      if (forceEmptyPreview || messageOrder.length === 0) return;
+      if (!canHandleSearch()) return;
       event.preventDefault();
       setIsSearchOpen(true);
       return;
@@ -457,12 +461,12 @@ const MessageListInner: React.FC<MessageListProps> = ({
       setSearchQuery('');
       setActiveSearchIndex(0);
     }
-  }, [forceEmptyPreview, isSearchOpen, messageOrder.length]);
+  }, [canHandleSearch, isSearchOpen]);
 
   const handleOpenSearchEvent = useCallback(() => {
-    if (forceEmptyPreview || messageOrder.length === 0) return;
+    if (!canHandleSearch()) return;
     setIsSearchOpen(true);
-  }, [forceEmptyPreview, messageOrder.length]);
+  }, [canHandleSearch]);
 
   useEventRegistry([
     {
@@ -496,13 +500,11 @@ const MessageListInner: React.FC<MessageListProps> = ({
   // 之外（body / 桌面壳顶栏），ViewLayer 保活（visibility:hidden）不会连带
   // 隐藏它。状态驱动兜底，覆盖不派发 app:view-switched 的切换路径
   // （对照 InlineImageViewer 在 currentView !== 'chat-v2' 时关闭预览）。
-  const currentView = useViewStore((s) => s.currentView);
   useEffect(() => {
-    if (isWorkbenchHostEnabled()) return;
-    if (isSearchOpen && currentView !== 'chat-v2') {
+    if (isSearchOpen && (!listActive || messageOrder.length === 0)) {
       closeSearch();
     }
-  }, [isSearchOpen, currentView, closeSearch]);
+  }, [isSearchOpen, listActive, messageOrder.length, closeSearch]);
 
   const moveToSearchMatch = useCallback((direction: 1 | -1) => {
     if (searchMatches.length === 0) return;
@@ -514,17 +516,14 @@ const MessageListInner: React.FC<MessageListProps> = ({
   // 订阅会话状态
   const sessionStatus = useSessionStatus(store);
 
-  // 订阅数据是否已加载
-  const isDataLoaded = useIsDataLoaded(store);
-
   // Announce only one status per transition. Loading older messages does not
   // append an answer, and a finished stream need not change the list length.
   const [srAnnouncement, setSrAnnouncement] = useState('');
-  const sessionKey = useStore(store, (state) => state.sessionId);
-  const previousSr = useRef({ sessionKey, messageOrder, sessionStatus, isDataLoaded });
+  const sessionKey = chatSessionId;
+  const previousSr = useRef({ sessionKey, messageOrder, sessionStatus, isDataLoaded, hasMoreHistory, isLoadingEarlier, historyFailed });
   useEffect(() => {
     const previous = previousSr.current;
-    previousSr.current = { sessionKey, messageOrder, sessionStatus, isDataLoaded };
+    previousSr.current = { sessionKey, messageOrder, sessionStatus, isDataLoaded, hasMoreHistory, isLoadingEarlier, historyFailed };
     if (previous.sessionKey !== sessionKey || !previous.isDataLoaded || !isDataLoaded) {
       setSrAnnouncement('');
       return;
@@ -538,7 +537,8 @@ const MessageListInner: React.FC<MessageListProps> = ({
         || (!state.lastStreamOutcome && reply?._meta?.stoppedByUser);
       const failed = state.lastStreamOutcome === 'error' || (!state.lastStreamOutcome && reply?._meta?.terminalError);
       setSrAnnouncement(t(interrupted ? 'messageList.srStopped' : failed ? 'messageList.srFailed' : 'messageList.srComplete'));
-    } else if (messageOrder.length > previous.messageOrder.length && priorTail && last === priorTail) {
+    } else if (messageOrder.length > previous.messageOrder.length
+      && (priorTail ? last === priorTail : previous.hasMoreHistory)) {
       // Consecutive pages can add the same number. Include the new total so
       // every prepend changes the live region without announcing message text.
       setSrAnnouncement(t('messageList.srHistory', {
@@ -549,8 +549,16 @@ const MessageListInner: React.FC<MessageListProps> = ({
       setSrAnnouncement(t('messageList.waitingLabel'));
     } else if (messageOrder.length > previous.messageOrder.length && priorTail !== last && sessionStatus === 'idle') {
       setSrAnnouncement(t('messageList.srNewMessages', { count: messageOrder.length }));
+    } else if (isLoadingEarlier && !previous.isLoadingEarlier) {
+      setSrAnnouncement(t('history.loading'));
+    } else if (!isLoadingEarlier && historyFailed && (!previous.historyFailed || previous.isLoadingEarlier)) {
+      setSrAnnouncement(t('history.loadFailedRetry'));
+    } else if (previous.hasMoreHistory && !hasMoreHistory && previous.messageOrder === messageOrder) {
+      // store 先合并页，再单独结束 loading。只在空末页切换状态，
+      // 不要在 finally 的第二次提交中覆盖刚播报的历史新增条数。
+      setSrAnnouncement(t('history.exhausted'));
     }
-  }, [sessionKey, messageOrder, sessionStatus, isDataLoaded, store, t]);
+  }, [sessionKey, messageOrder, sessionStatus, isDataLoaded, hasMoreHistory, isLoadingEarlier, historyFailed, store, t]);
 
   // 📊 细粒度打点：hooks 执行完成
   sessionSwitchPerf.mark('ml_hooks_done', {
@@ -588,11 +596,22 @@ const MessageListInner: React.FC<MessageListProps> = ({
   //（滚轮/触控板/滚动条拖拽/键盘/触摸全覆盖），且浏览器收缩 clamp 恰好
   // 落在 min(observedTop, floor) 上，天然不会被误判为用户上滚。
   const observedTopRef = useRef(0);
+  // 用户接管、另一次定位或视口换主后，旧的补页结果只更新数据，不再滚动。
+  const navigationRef = useRef(0);
+  useLayoutEffect(() => () => {
+    navigationRef.current += 1;
+  }, [store, viewportElement, listActive]);
   // 是否处于吸底跟随状态（即滚动所有权在不在程序手里）
   const atBottomRef = useRef(true);
   const [shouldShowScrollToBottom, setShowScrollToBottom] = useState(false);
   const showScrollToBottom = shouldShowScrollToBottom && !(isSearchOpen && activeSearchMatch && searchOverlapsJump);
   const scrollToBottomBtnRef = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    // 键盘焦点停在回底按钮时也可能用滚轮回底，不要让焦点留在 aria-hidden 内。
+    if (!showScrollToBottom && scrollToBottomBtnRef.current === document.activeElement) {
+      viewportElement?.focus({ preventScroll: true });
+    }
+  }, [showScrollToBottom, viewportElement]);
   // P1-8: 用户滚离底部期间有新消息追加时，回到底部按钮上显示小圆点提示
   const [hasUnseenNewMessages, setHasUnseenNewMessages] = useState(false);
   // 🔧 优化：使用 ref 追踪上一次消息数量（追加 vs 插入检测）
@@ -670,11 +689,12 @@ const MessageListInner: React.FC<MessageListProps> = ({
   // 🚀 直渲染准入三条件：消息数 / 总块数 / 总正文字节（见 shouldDirectRender），
   // "一次对话消息就很长"的会话按内容总量落入虚拟化路径
   const blocksCount = useStore(store, (s) => s.blocks?.size ?? 0);
-  const contentLengthSelector = useMemo(
-    () => createBlocksContentLengthSelector(DIRECT_RENDER_MAX_CONTENT_LENGTH),
-    [],
-  );
-  const contentLength = useStore(store, contentLengthSelector);
+  // 超限后 selector 会锁定虚拟模式，不能把锁定和旧块引用带到下一会话。
+  const contentSource = useMemo(() => ({
+    store,
+    select: createBlocksContentLengthSelector(DIRECT_RENDER_MAX_CONTENT_LENGTH),
+  }), [store]);
+  const contentLength = useStore(contentSource.store, contentSource.select);
   const useDirectRender = shouldDirectRender(
     messageOrder.length,
     blocksCount,
@@ -722,13 +742,14 @@ const MessageListInner: React.FC<MessageListProps> = ({
   const virtualizerInitStart = performance.now();
 
   // 虚拟滚动配置
+  const getItemKey = useCallback((index: number) => messageOrder[index] ?? index, [messageOrder]);
   const virtualizer = useVirtualizer({
     count: virtualizerReady && !useDirectRender ? virtualRowCount : 0,
     getScrollElement: () => viewportElement,
     // History completion can insert rows at the head or between anchors.
     // Index keys would reuse a previous message's measured height for the new
     // occupant and cause a second jump after our scroll-anchor compensation.
-    getItemKey: (index) => messageOrder[index] ?? index,
+    getItemKey,
     estimateSize: () => estimatedItemSize,
     overscan,
     // 🔧 修复消息重叠：始终启用测量，不再延迟
@@ -742,16 +763,17 @@ const MessageListInner: React.FC<MessageListProps> = ({
         : element?.getBoundingClientRect().height) ?? estimatedItemSize,
   });
 
-  // 吸底跟随中禁止虚拟化器的尺寸变化补偿：其 scrollTop 调整写入未记账，
-  // 会被账本分类器误判为用户滚离而中断跟随；阅读时保持 core 默认行为
-  //（仅补偿视口上方的行，保持阅读位置稳定）。
+  // 吸底跟随中禁止虚拟化器的尺寸变化补偿，阅读时只补偿视口上方的行。
   // 注意：shouldAdjustScrollPositionOnItemSizeChange 是 virtual-core 的
   // Virtualizer 实例属性而非构造选项（scrollAdjustments 私有，默认判定中的
   // 瞬态修正项无法复刻，省略不影响主场景）
   useEffect(() => {
     virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
       if (atBottomRef.current) return false;
-      return item.start < (instance.scrollOffset ?? 0) && instance.scrollDirection !== 'backward';
+      // 当前行可能是一整篇长回答。仅行首在上方时，下半段的图片展开或流式
+      // 追加不应把正在读的内容推走。只补偿先前完全位于视口之上的行。
+      const logOffset = historyBannerRef.current?.offsetHeight ?? 0;
+      return item.end + logOffset <= (instance.scrollOffset ?? 0) && instance.scrollDirection !== 'backward';
     };
     return () => {
       virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
@@ -809,11 +831,25 @@ const MessageListInner: React.FC<MessageListProps> = ({
   // 视口自身变矮（软键盘弹出 / 输入栏长高挤压列表）时 scrollHeight 与 scrollTop
   // 都不变，但底部若干行已被裁出可视区——去重键必须包含 clientHeight。
   const lastFollowStateRef = useRef<{ top: number; height: number; client: number } | null>(null);
+  useLayoutEffect(() => {
+    // 清空再恢复同一会话时 store 不会变化，但旧滚动视口已经卸载。
+    if (viewportElement) return;
+    atBottomRef.current = true;
+    hasAnchoredRef.current = false;
+    observedTopRef.current = 0;
+    lastFollowStateRef.current = null;
+    setShowScrollToBottom(false);
+    setHasUnseenNewMessages(false);
+  }, [viewportElement]);
+
   const followBottom = useCallback(() => {
     const el = viewportElement;
     if (!el || !atBottomRef.current) return;
     const height = el.scrollHeight;
     const client = el.clientHeight;
+    // 浏览器已移动视口、scroll 事件仍在队列时，先到的媒体尺寸通知不能抹掉
+    // 读者上滚。内容收缩自动 clamp 到新底部仍正常跟随。
+    if (el.scrollTop < Math.min(observedTopRef.current, Math.max(0, height - client)) - 0.5) return;
     const last = lastFollowStateRef.current;
     if (
       last
@@ -845,13 +881,22 @@ const MessageListInner: React.FC<MessageListProps> = ({
       let delta: number | null = null;
       if (pending.anchorMessageId && pending.anchorViewportOffset !== undefined) {
         const viewportRect = viewportElement.getBoundingClientRect();
-        const anchor = Array.from(
-          viewportElement.querySelectorAll<HTMLElement>('[data-chat-message-id]'),
-        ).find((element) => element.dataset.chatMessageId === pending.anchorMessageId);
+        const log = viewportElement.querySelector<HTMLElement>('[role="log"]');
+        const anchor = Array.from(log?.children ?? [])
+          .find((element) => element.getAttribute('data-chat-message-id') === pending.anchorMessageId);
         if (anchor) {
           delta = anchor.getBoundingClientRect().top
             - viewportRect.top
             - pending.anchorViewportOffset;
+        } else if (log && pending.virtualStart !== undefined) {
+          // 补页后原行可能已被虚拟器回收。按同一 ID 在新布局中的起点恢复，
+          // 不把视口下方同时追加的回答或媒体高度算进补偿。
+          delta = log.getBoundingClientRect().top + pending.virtualStart
+            - viewportRect.top - pending.anchorViewportOffset;
+        }
+        if (delta !== null) {
+          // DOM 锚点相对提交后的实际位置，包含浏览器已经做过的 clamp / 锚定。
+          delta += viewportElement.scrollTop - pending.scrollTop;
         }
       }
       if (delta === null) {
@@ -869,6 +914,8 @@ const MessageListInner: React.FC<MessageListProps> = ({
     if (isStreaming && !wasStreaming && retrying && !atBottomRef.current) {
       setShowScrollToBottom(true);
     } else if (isStreaming && !wasStreaming) {
+      navigationRef.current += 1;
+      observedTopRef.current = viewportElement?.scrollTop ?? 0;
       atBottomRef.current = true;
       setShowScrollToBottom(false);
       setHasUnseenNewMessages(false);
@@ -877,7 +924,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
     // --- 跟随 / 未读圆点 ---
     const prevCount = prevMessageCountRef.current;
     prevMessageCountRef.current = messageOrder.length;
-    const appended = messageOrder.length > prevCount && insertedCount === 0;
+    const appended = messageOrder.length > prevCount + insertedCount;
     if (atBottomRef.current) {
       followBottom();
     } else if (appended) {
@@ -908,6 +955,8 @@ const MessageListInner: React.FC<MessageListProps> = ({
 
   // P0-4: 输入栏（键盘 inset / 浮动态）盖到消息视口上的像素数，动态抬高底部安全区
   const [inputOverlapPx, setInputOverlapPx] = useState(0);
+  // 直渲时仅 padding 变化不会触发 content-box 的 ResizeObserver。
+  useLayoutEffect(() => { followBottom(); }, [inputOverlapPx, followBottom]);
 
   // 查找条通过 portal 浮在列表上方。短屏或大字号时，原来的 1/3 位置
   // 可能落在查找条里。只在剩余空间不足时临时让回底按钮给匹配内容让位。
@@ -937,8 +986,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
   // 动态抬高消息区底部 padding。输入栏与列表是流内兄弟，常态下 overlap 为 0，无额外开销
   useEffect(() => {
     if (!viewportElement) return;
-    const chatRoot = viewportElement.closest('.chat-v2');
-    const inputBar = chatRoot?.querySelector<HTMLElement>('.unified-input-docked') ?? null;
+    const inputBar = findInputBar(viewportElement);
 
     let rafId: number | null = null;
     const sync = () => {
@@ -969,10 +1017,10 @@ const MessageListInner: React.FC<MessageListProps> = ({
     resizeObserver.observe(viewportElement);
     if (floatingSearchPanelRef.current) resizeObserver.observe(floatingSearchPanelRef.current);
     // 键盘 inset 走 inline style（padding/CSS 变量），高度不变时也要重测
-    const mutationObserver = new MutationObserver(schedule);
+    const mutationObserver = new MutationObserver(onViewportResize);
     if (inputBar) {
       resizeObserver.observe(inputBar);
-      mutationObserver.observe(inputBar, { attributes: true, attributeFilter: ['style', 'class'] });
+      mutationObserver.observe(inputBar, { attributes: true, attributeFilter: ['style', 'class', 'data-keyboard-active'] });
     }
     window.visualViewport?.addEventListener('resize', onViewportResize);
 
@@ -982,7 +1030,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
       window.visualViewport?.removeEventListener('resize', onViewportResize);
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [viewportElement, followBottom, isSearchOpen, placeSearchMatch]);
+  }, [store, viewportElement, followBottom, isSearchOpen, placeSearchMatch]);
 
   // 🔧 P0：会话切换时清空 PDF 页图模块缓存，释放跨会话滞留的 dataUrl 堆内存
   useEffect(() => {
@@ -995,11 +1043,13 @@ const MessageListInner: React.FC<MessageListProps> = ({
   // 与 deepseek/opencode 一致使用瞬时滚动：smooth 动画途中若内容继续增长，
   // 落点会短缺且跟随状态难以结算；瞬时写入即记账，后续增长由 ResizeObserver 跟随
   const scrollToBottom = useCallback(() => {
+    navigationRef.current += 1;
+    observedTopRef.current = viewportElement?.scrollTop ?? 0;
     atBottomRef.current = true;
     setShowScrollToBottom(false);
     setHasUnseenNewMessages(false);
     followBottom();
-  }, [followBottom]);
+  }, [followBottom, viewportElement]);
 
   // 🚀 虚拟化就绪交接：从直渲兜底切到虚拟定位时，若仍在吸底则重新钉底
   useEffect(() => {
@@ -1010,9 +1060,13 @@ const MessageListInner: React.FC<MessageListProps> = ({
 
   /** 点击"回到底部"按钮 */
   const handleScrollToBottomClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
-    event.currentTarget.blur();
+    if (event.detail === 0 && viewportElement) {
+      viewportElement.focus({ preventScroll: true });
+    } else {
+      event.currentTarget.blur();
+    }
     scrollToBottom();
-  }, [scrollToBottom]);
+  }, [scrollToBottom, viewportElement]);
 
   const scrollRingMetaRef = useRef({ isStreaming, contentLength });
   scrollRingMetaRef.current = { isStreaming, contentLength };
@@ -1039,10 +1093,13 @@ const MessageListInner: React.FC<MessageListProps> = ({
       );
       const movedByReader =
         Math.abs(el.scrollTop - Math.min(observedTopRef.current, floor)) > 0.5;
+      if (movedByReader) navigationRef.current += 1;
+      // 阈值只用于向下滚回。读者主动向上移动一行，也应立即暂停追随。
+      const movingUp = el.scrollTop < Math.min(observedTopRef.current, floor) - 0.5;
       const isAtBottom = movedByReader
-        ? floor - el.scrollTop <= BOTTOM_THRESHOLD_PX
-        : atBottomRef.current;
-      if (!movedByReader && isAtBottom) {
+        ? !movingUp && floor - el.scrollTop <= BOTTOM_THRESHOLD_PX
+        : atBottomRef.current || floor - el.scrollTop <= 0.5;
+      if (!movedByReader && atBottomRef.current) {
         // 账本内事件且贴底：异步内容增长可能落在两次记账之间，补钉到底
         followBottom();
         return;
@@ -1082,7 +1139,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
   // A45-5（docs/dev/acr/ACR-4.5.md）：agent 程序化滚动到指定消息
   // 旧路径（workbench chat/register.ts 直接 querySelector role="log" 子节点）
   // 在虚拟化长会话（>80 条）下目标行未渲染必然失败；这里暴露按 messageId
-  // 的滚动 handle：虚拟化走 virtualizer.scrollToIndex，直渲先补齐尾部窗口，
+  // 的滚动 handle：虚拟化按当前消息 ID 对应的位置定位，直渲先补齐尾部窗口，
   // 滚动后等目标行真实挂载才报成功。
   // ==========================================================================
 
@@ -1091,13 +1148,13 @@ const MessageListInner: React.FC<MessageListProps> = ({
     useDirectRender,
     virtualizerReady,
     tailWindowExpanded,
-    viewportElement,
+    messageOrder,
   });
   agentScrollStateRef.current = {
     useDirectRender,
     virtualizerReady,
     tailWindowExpanded,
-    viewportElement,
+    messageOrder,
   };
 
   const scrollToMessageForAgent = useCallback(
@@ -1106,6 +1163,9 @@ const MessageListInner: React.FC<MessageListProps> = ({
       searchOccurrenceIndex?: number,
       signal?: AbortSignal,
     ): Promise<ChatMessageScrollResult> => {
+      if (signal?.aborted || !listActive) return { status: 'view_not_ready' };
+      const navigation = ++navigationRef.current;
+      const cancelled = () => signal?.aborted || navigation !== navigationRef.current;
       let state = store.getState();
       const sessionId = state.sessionId;
       let order = state.messageOrder;
@@ -1116,43 +1176,26 @@ const MessageListInner: React.FC<MessageListProps> = ({
       while (index < 0 && state.hasMoreHistory) {
         const previousOrder = order;
         const previousHasMoreHistory = state.hasMoreHistory;
-        await state.loadEarlierMessages({ waitForPending: true });
-        if (signal?.aborted) return { status: 'view_not_ready' };
+        try {
+          await state.loadEarlierMessages({ waitForPending: true });
+        } catch {
+          return { status: 'view_not_ready' };
+        }
+        if (cancelled()) return { status: 'view_not_ready' };
         state = store.getState();
         if (state.sessionId !== sessionId) return { status: 'message_not_found' };
         order = state.messageOrder;
         index = order.indexOf(messageId);
         if (index >= 0) break;
+        if (state.loadEarlierError) return { status: 'view_not_ready' };
         const orderProgressed = order.length !== previousOrder.length
           || order.some((id, orderIndex) => id !== previousOrder[orderIndex]);
         const paginationProgressed = state.hasMoreHistory !== previousHasMoreHistory;
         if (!orderProgressed && !paginationProgressed) return { status: 'view_not_ready' };
       }
       if (index < 0) return { status: 'message_not_found' };
-      const viewport = agentScrollStateRef.current.viewportElement;
+      const viewport = viewportElement;
       if (!viewport) return { status: 'view_not_ready' };
-
-      // 程序化定位视为用户接管滚动：立即释放吸底所有权，
-      // 避免刚定位到历史消息又被自动拉回底部。
-      // 定位写入不记账，其 scroll 事件会被账本分类为读者移动，状态随事件结算
-      atBottomRef.current = false;
-
-      // 直渲模式且尾部窗口未补齐：目标可能在窗口之外，先展开再等挂载
-      if (
-        agentScrollStateRef.current.useDirectRender
-        && !agentScrollStateRef.current.tailWindowExpanded
-      ) {
-        setTailWindowExpanded(true);
-      }
-
-      const escapeAttr = (value: string) =>
-        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-          ? CSS.escape(value)
-          : value.replace(/["\\]/g, '\\$&');
-      const findRow = () =>
-        viewport.querySelector<HTMLElement>(
-          `[data-chat-message-id="${escapeAttr(messageId)}"]`,
-        );
       const nextFrame = () =>
         new Promise<void>((resolve) => {
           if (typeof requestAnimationFrame === 'function') {
@@ -1164,24 +1207,42 @@ const MessageListInner: React.FC<MessageListProps> = ({
 
       // 上限约 30 帧（≈0.5s）：覆盖虚拟化测量收敛与直渲窗口补齐的提交时序
       for (let frame = 0; frame < 30; frame += 1) {
-        if (signal?.aborted) return { status: 'view_not_ready' };
+        if (cancelled() || !viewport.isConnected) return { status: 'view_not_ready' };
         const mode = agentScrollStateRef.current;
-        if (!mode.useDirectRender && mode.virtualizerReady) {
-          // 虚拟化：让虚拟化器按当前测量把目标 index 滚入视口；
-          // 行挂载后仍以 DOM 实测做一次精确对齐（动态测量可能微调偏移）
-          virtualizer.scrollToIndex(index, { align: 'start', behavior: 'auto' });
+        if (mode.useDirectRender && !mode.tailWindowExpanded && mode.messageOrder.length > INITIAL_RENDER_COUNT) {
+          setTailWindowExpanded(true);
+          await nextFrame();
+          continue;
         }
-        const el = findRow();
+        if (!mode.useDirectRender && !mode.virtualizerReady) {
+          await nextFrame();
+          continue;
+        }
+        const log = viewport.querySelector<HTMLElement>('[role="log"]');
+        const el = Array.from(log?.children ?? []).find(
+          (row): row is HTMLElement => row instanceof HTMLElement && row.dataset.chatMessageId === messageId,
+        );
+        if (!el && !mode.useDirectRender) {
+          // 等 store 的新顺序提交；其间仍可能有后台补页改变 index。按最新
+          // 偏移记账写入，避免 scrollToIndex 的延迟纠偏覆盖新请求或行内精确落点。
+          index = mode.messageOrder.indexOf(messageId);
+          const offset = index >= 0 ? virtualizer.getOffsetForIndex(index, 'start') : undefined;
+          if (offset && Math.abs(offset[0] - viewport.scrollTop) > 0.5) {
+            atBottomRef.current = false;
+            writeScroll(offset[0]);
+            setShowScrollToBottom(true);
+          }
+        }
         if (el) {
           // 与既有消息定位一致：滚动只发生在消息视口内，不用 scrollIntoView
           //（scrollIntoView 会连带滚动 OS/workbench 宿主窗口）
           const viewportRect = viewport.getBoundingClientRect();
           const rowRect = el.getBoundingClientRect();
           const target = viewport.scrollTop + rowRect.top - viewportRect.top;
-          viewport.scrollTop = Math.max(
+          writeScroll(Math.max(
             0,
             Math.min(target, viewport.scrollHeight - viewport.clientHeight),
-          );
+          ));
 
           if (searchOccurrenceIndex !== undefined) {
             viewport.querySelectorAll<HTMLElement>(
@@ -1198,66 +1259,72 @@ const MessageListInner: React.FC<MessageListProps> = ({
               placeSearchMatch(viewport, activeMark);
             }
           }
+          // 定位本身不一定产生 scroll（如目标已在底部），直接结算真实落点。
+          observedTopRef.current = viewport.scrollTop;
+          const atBottom = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 0.5;
+          atBottomRef.current = atBottom;
+          setShowScrollToBottom(!atBottom);
+          if (atBottom) setHasUnseenNewMessages(false);
           return { status: 'scrolled', element: el };
         }
         await nextFrame();
       }
       return { status: 'view_not_ready' };
     },
-    [store, virtualizer, placeSearchMatch],
+    [store, listActive, viewportElement, virtualizer, writeScroll, placeSearchMatch],
   );
 
   // 先让会话加载与首次吸底完成，再复用会话内查找的分页、虚拟列表和命中定位。
   // 目标变更或卸载时取消旧请求，避免补页结束后又把学生拉回上一处。
   const settledSearchTarget = useRef<ChatSearchTarget | undefined>(undefined);
   const unavailableMessage = t('search.messageUnavailable');
+  const emptyHistory = messageOrder.length === 0 && !hasMoreHistory && !isLoadingEarlier && !historyFailed;
   useEffect(() => {
-    if (!searchTarget || searchTarget === settledSearchTarget.current) return;
-    if (!isDataLoaded || !viewportElement || !virtualizerReady) return;
+    if (!searchTarget) {
+      settledSearchTarget.current = undefined;
+      return;
+    }
+    if (!listActive || searchTarget === settledSearchTarget.current) return;
+    if (!emptyHistory && (!viewportElement || !virtualizerReady)) return;
     const controller = new AbortController();
     const { signal } = controller;
+    const lookup = scrollToMessageForAgent(searchTarget.messageId, 0, signal);
+    const navigation = navigationRef.current;
     const settle = (ok: boolean) => {
       if (signal.aborted) return;
       settledSearchTarget.current = searchTarget;
-      if (!ok) showGlobalNotification('warning', unavailableMessage);
+      if (!ok && navigation === navigationRef.current) showGlobalNotification('warning', unavailableMessage);
     };
-    const reveal = () => {
-      void scrollToMessageForAgent(searchTarget.messageId, 0, signal).then(
-        (result) => settle(result.status === 'scrolled'),
-        () => settle(false),
-      );
-    };
-    // 手动滚动已触发补页时，store 会跳过并发调用，须等它真正完成。
-    if (store.getState().isLoadingEarlier) {
-      const unsubscribe = store.subscribe((state) => {
-        if (state.isLoadingEarlier) return;
-        unsubscribe();
-        reveal();
-      });
-      return () => { unsubscribe(); controller.abort(); };
-    }
-    reveal();
+    // loadEarlierMessages({ waitForPending: true }) 会复用在途页，无需另挂订阅。
+    void lookup.then((result) => settle(result.status === 'scrolled'), () => settle(false));
     return () => controller.abort();
-  }, [searchTarget, isDataLoaded, viewportElement, virtualizerReady, scrollToMessageForAgent, store, unavailableMessage]);
+  }, [searchTarget, listActive, emptyHistory, viewportElement, virtualizerReady, scrollToMessageForAgent, unavailableMessage]);
 
   // 恢复数据与滚动视口分别提交。冷启动定位只消费一次 ready 事件，
   // 需等两者都就绪，避免直渲短会话先返回 view_not_ready。
   // 空会话没有消息视口，仍要及时返回 message_not_found。
-  const waitingForViewport = messageOrder.length > 0 && !viewportElement;
+  const waitingForViewport = !emptyHistory && !viewportElement;
   useEffect(() => {
-    const sessionId = store.getState().sessionId;
-    if (!sessionId || !isDataLoaded || waitingForViewport) return undefined;
+    if (!chatSessionId || !listActive || waitingForViewport) return undefined;
     const shell = containerRef.current?.closest<HTMLElement>('[data-wb-window-id]');
-    return registerChatMessageListScrollHandle(sessionId, {
+    let disposed = false;
+    const unregister = registerChatMessageListScrollHandle(chatSessionId, {
       windowId: shell?.dataset.wbWindowId,
       isFocused: () => shell?.dataset.focused === 'true',
-      scrollToMessage: (id, signal) => scrollToMessageForAgent(id, undefined, signal),
+      scrollToMessage: (id, signal) => disposed
+        ? Promise.resolve({ status: 'view_not_ready' })
+        : scrollToMessageForAgent(id, undefined, signal),
       openSearch: (query) => {
+        if (disposed || !store.getState().messageOrder.length) return;
         setSearchQuery(query);
         setIsSearchOpen(true);
       },
     });
-  }, [store, isDataLoaded, waitingForViewport, scrollToMessageForAgent]);
+    return () => {
+      disposed = true;
+      unregister();
+    };
+  }, [chatSessionId, store, listActive, waitingForViewport, scrollToMessageForAgent]);
 
   // 📊 性能打点：首次渲染完成
   // 只有当 isDataLoaded 为 true 时才触发 first_render，避免 race condition
@@ -1285,6 +1352,13 @@ const MessageListInner: React.FC<MessageListProps> = ({
   // 📊 细粒度打点：render 开始
   const getVirtualItemsStart = performance.now();
   const virtualItems = virtualizerReady ? virtualizer.getVirtualItems() : [];
+  // getVirtualItems 已按新顺序构建行位置，在提交前将原锚点的新坐标存入快照。
+  const pendingAnchor = pendingScrollCompensationRef.current;
+  if (!useDirectRender && virtualizerReady && pendingAnchor?.anchorMessageId) {
+    const index = messageOrder.indexOf(pendingAnchor.anchorMessageId);
+    const row = index >= 0 ? virtualizer.measurementsCache[index] : undefined;
+    pendingAnchor.virtualStart = row?.key === pendingAnchor.anchorMessageId ? row.start : undefined;
+  }
   const getVirtualItemsMs = performance.now() - getVirtualItemsStart;
   sessionSwitchPerf.mark('ml_get_virtual_items', { ms: getVirtualItemsMs, count: virtualItems.length });
   const hasViewport = !!viewportElement;
@@ -1316,7 +1390,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
   }
 
   // 空状态（当存在活跃或历史外部 CLI 回合 / 智能体交流折页时展示内联对话流而非空白欢迎页）
-  if (forceEmptyPreview || (messageOrder.length === 0 && !hasSessionMeshActivity)) {
+  if (forceEmptyPreview || (emptyHistory && !hasSessionMeshActivity)) {
     const variantKey = emptyStateGroupName
       ? 'messageList.empty.primaryActionInGroupVariants'
       : 'messageList.empty.primaryActionVariants';
@@ -1431,7 +1505,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
     {/* WCAG 4.1.3: 屏幕阅读器通知区域（虚拟化模式下不能在容器上用 aria-live） */}
     <div
       role="status"
-      aria-live="polite"
+      aria-live={listActive ? 'polite' : 'off'}
       aria-atomic="true"
       className="sr-only"
     >
@@ -1440,35 +1514,31 @@ const MessageListInner: React.FC<MessageListProps> = ({
     <CustomScrollArea
       ref={containerRef}
       viewportRef={viewportCallbackRef}
+      viewportProps={{ tabIndex: 0, role: 'region', 'aria-label': t('common:searchFeedback.messages') }}
       className={cn('h-full', className)}
       viewportClassName={cn('overscroll-contain', !showScrollToBottom && '[overflow-anchor:none]')}
       hideTrackWhenIdle
     >
       {/* 历史分页横幅：加载中 / 失败重试 / 加载更早 / 已到最早。
           常驻占位避免 exhausted 时内容跳动；滚动补偿由既有锚定逻辑承担 */}
-      {(hasMoreHistory || isLoadingEarlier || loadEarlierError || earlierHistoryExhausted) && (
+      {(hasMoreHistory || isLoadingEarlier || historyFailed || earlierHistoryExhausted) && (
         <div
-          className="flex justify-center py-2 text-xs text-muted-foreground"
+          ref={historyBannerRef}
+          className="flex min-h-11 items-center justify-center px-4 text-xs text-muted-foreground"
           data-testid="history-pagination-banner"
         >
-          {isLoadingEarlier ? (
-            <span>{t('history.loading')}</span>
-          ) : loadEarlierError ? (
-            <button
+          {isLoadingEarlier || hasMoreHistory || historyFailed ? (
+            <DsButton
               type="button"
-              className="transition-colors hover:text-foreground"
-              onClick={() => { void store.getState().loadEarlierMessages(); }}
+              variant="ghost"
+              size="sm"
+              className="h-auto min-h-11 min-w-0 whitespace-normal px-3 py-1 text-xs text-muted-foreground [overflow-wrap:anywhere] lg:h-auto"
+              aria-disabled={isLoadingEarlier || undefined}
+              aria-busy={isLoadingEarlier}
+              onClick={(event) => { void loadEarlier(event.currentTarget); }}
             >
-              {t('history.loadFailedRetry')}
-            </button>
-          ) : hasMoreHistory ? (
-            <button
-              type="button"
-              className="transition-colors hover:text-foreground"
-              onClick={() => { void store.getState().loadEarlierMessages(); }}
-            >
-              {t('history.loadEarlier')}
-            </button>
+              {t(isLoadingEarlier ? 'history.loading' : historyFailed ? 'history.loadFailedRetry' : 'history.loadEarlier')}
+            </DsButton>
           ) : (
             <span>{t('history.exhausted')}</span>
           )}
@@ -1639,7 +1709,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
       <div ref={setMeshStreamElement}>
         {hasSessionMeshActivity && (
           <React.Suspense fallback={null}>
-            <LazySessionMeshStreamSection sessionId={chatSessionId} />
+            <LazySessionMeshStreamSection sessionId={chatSessionId} onAddToInput={addMeshPrompt} />
           </React.Suspense>
         )}
       </div>

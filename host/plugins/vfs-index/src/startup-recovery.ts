@@ -68,7 +68,7 @@ export interface ResumeScope {
 }
 
 export async function resumeRecoveredTasksScoped(
-  pdf: Pick<PdfProcessingService, 'runningCount' | 'isRunning' | 'startPipeline'>,
+  pdf: Pick<PdfProcessingService, 'runningCount' | 'isRunning' | 'getStatus' | 'startPipeline'>,
   fileIds: readonly string[],
   scope: ResumeScope,
   logger?: StartupRecoveryLog,
@@ -82,9 +82,10 @@ export async function resumeRecoveredTasksScoped(
       await scope.sleep(AUTO_RESUME_POLL_MS);
     }
     if (scope.stopped()) return;
-    // The user may have restarted the file while we waited.
-    if (pdf.isRunning(fileId)) continue;
     try {
+      // A manual restart might already have completed or been cancelled
+      // while we waited for the startup gate or another processing slot.
+      if (pdf.isRunning(fileId) || pdf.getStatus(fileId)?.stage !== 'pending') continue;
       await pdf.startPipeline(fileId, null);
       logger?.info(`[MediaProcessingService] Auto-resumed pipeline for recovered file: ${fileId}`);
     } catch (error) {

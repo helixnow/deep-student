@@ -175,6 +175,24 @@ async function waitForActivationTarget(windowId: string): Promise<boolean> {
   });
 }
 
+// ready 唤醒 waiter 到调用处理器之间还有微任务间隙，原实例可能已经关闭或卸载。
+function activationTargetFailure(
+  target: Pick<AgentAppContext, 'windowId' | 'typeId' | 'instanceKey'>,
+  ready: boolean,
+): ActivationResult | null {
+  const { windowId, typeId, instanceKey } = target;
+  const state = useWindowStore.getState();
+  const win = state.windows[windowId];
+  if (!win || win.typeId !== typeId || win.instanceKey !== instanceKey ||
+      state.transientPhases?.[windowId] === 'closing') {
+    return { handled: false, code: 'WINDOW_NOT_FOUND', hint: '原目标窗口已关闭，请重新选择窗口' };
+  }
+  if (!ready || activationReadiness.get(windowId) === false) {
+    return { handled: false, code: 'ACTIVATION_NOT_READY', hint: '目标窗口内容未能完成挂载，请稍后重试' };
+  }
+  return null;
+}
+
 useWindowStore.subscribe((state, prev) => {
   if (state.windows === prev.windows) return;
   for (const windowId of activationReadiness.keys()) {
@@ -206,13 +224,8 @@ async function executeLegacyAgentAction(
 ): Promise<ActivationHandlerResult> {
   const def = appRegistry.get(ctx.typeId);
   if (!def?.onActivation) return false;
-  if (!(await waitForActivationTarget(ctx.windowId))) {
-    return {
-      handled: false,
-      code: 'ACTIVATION_NOT_READY',
-      hint: '目标窗口内容未能完成挂载，请稍后重试',
-    };
-  }
+  const failure = activationTargetFailure(ctx, await waitForActivationTarget(ctx.windowId));
+  if (failure) return failure;
   return def.onActivation({
     windowId: ctx.windowId,
     instanceKey: ctx.instanceKey,
@@ -454,6 +467,15 @@ export const workbenchBus = {
     }
     // R2-04：single 按 typeId；multi 精确 instanceKey；空 key 回落焦点窗/同 type 首窗
     const def = appRegistry.get(req.typeId);
+    const fallback = req.fallbackLaunch;
+    const targetKey = def?.instanceMode === 'multi' && req.instanceKey ? req.instanceKey : undefined;
+    // 缺省 key 可继承目标；显式冲突不能静默改写后执行，尤其是向窗口写入草稿的指令。
+    if (fallback && (fallback.typeId !== req.typeId ||
+        (targetKey && fallback.instanceKey != null && fallback.instanceKey !== targetKey))) {
+      const invalid = invalidArgsResult('fallbackLaunch 与激活目标不一致');
+      lastActivationResult = invalid.result;
+      return invalid;
+    }
     let win: (typeof store.windows)[string] | undefined;
     if (def?.instanceMode === 'single') {
       win = Object.values(store.windows).find((w) => w.typeId === req.typeId);
@@ -470,9 +492,12 @@ export const workbenchBus = {
         win = Object.values(store.windows).find((w) => w.typeId === req.typeId);
       }
     }
-    if (!win && req.fallbackLaunch) {
-      const id = workbenchBus.launch(req.fallbackLaunch);
-      win = id ? store.windows[id] ?? useWindowStore.getState().windows[id] : undefined;
+    if (!win && fallback) {
+      const id = workbenchBus.launch({
+        ...fallback,
+        instanceKey: fallback.instanceKey ?? targetKey,
+      });
+      win = id ? useWindowStore.getState().windows[id] : undefined;
     }
     if (!win) {
       lastActivationResult = {
@@ -483,20 +508,23 @@ export const workbenchBus = {
       return { delivered: false, result: lastActivationResult };
     }
     useWindowStore.getState().focusWindow(win.id);
-    if (def?.onActivation && !(await waitForActivationTarget(win.id))) {
-      const result: ActivationResult = {
-        handled: false,
-        code: 'ACTIVATION_NOT_READY',
-        hint: '目标窗口内容未能完成挂载，请稍后重试',
-      };
-      lastActivationResult = result;
-      return { delivered: false, result };
+    // 冻结窗口要先重新挂载，不能在调度器的下一帧之前把指令发给已卸载的应用。
+    if (def?.onActivation) {
+      if (store.lifecycles[win.id] === 'frozen') recomputeLifecycles();
+      const ready = await waitForActivationTarget(win.id);
+      const failure = enabled
+        ? activationTargetFailure({ windowId: win.id, typeId: win.typeId, instanceKey: win.instanceKey }, ready)
+        : { handled: false, code: 'WORKBENCH_DISABLED', hint: '桌面模式未开启' };
+      if (failure) {
+        lastActivationResult = failure;
+        return { delivered: false, result: failure };
+      }
     }
     const raw = await def?.onActivation?.({
       windowId: win.id,
       // Single resource workspaces keep a null window instanceKey. Preserve the
       // caller's exact resource target so activation can switch/validate it.
-      instanceKey: req.instanceKey ?? win.instanceKey,
+      instanceKey: def?.instanceMode === 'multi' ? win.instanceKey : req.instanceKey ?? win.instanceKey,
       action: req.action,
       payload: req.payload,
     });

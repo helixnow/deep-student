@@ -9,6 +9,8 @@ import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CaretDown, Check, Minus } from '@phosphor-icons/react';
 import { SettingSection, settingsQuietInteractiveRowClassName } from './SettingsCommon';
+import { useModelSettingsSession } from './modelSettingsSession';
+import { ModelSettingsLoadState, type ModelLoadState } from './ModelSettingsLoadState';
 import { GroupTitle } from './settingsTabPrimitives';
 import { UnifiedModelSelector } from '@/components/shared/UnifiedModelSelector';
 import { DsButton } from '@/components/ui/DsButton';
@@ -18,6 +20,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { OcrEngineCard } from './OcrEngineCard';
 import { cn } from '@/utils/cn';
 import type { ApiConfig } from '@/types';
+import { isChatGenerationModel } from '@/utils/chatModelEligibility';
 import { isOpenCodeGoConfig } from '@/utils/opencodeGo';
 import { supportsKnowledgeModelCapability } from './knowledgeModelCapabilities';
 import { isVectorIndexUnavailable, useEmbeddingReadiness } from '@/features/learning-hub/embeddingReadiness';
@@ -29,6 +32,8 @@ interface UnifiedModelInfo {
   id: string;
   name: string;
   vendorName?: string;
+  isDisabled?: boolean;
+  disabledLabel?: string;
   providerType?: string;
   isMultimodal?: boolean;
   isReasoning?: boolean;
@@ -37,6 +42,8 @@ interface UnifiedModelInfo {
 }
 
 interface ModelsTabProps {
+  modelLoadState?: ModelLoadState;
+  retryModels?: () => void;
   config: {
     model2ConfigId: string;
     ankiCardModelConfigId: string;
@@ -89,44 +96,64 @@ const ModelAssignmentRow = ({
   noModelsMessage?: string;
   onSave: (field: string, value: string | null) => Promise<any>;
   setConfig: React.Dispatch<React.SetStateAction<any>>;
-}) => (
-  // 容器查询（@[540px]/models）：确保学习桌面 460–520px 分屏窄窗内自动纵向堆叠，不发生 200+280px 横向溢出
-  <div className={cn("group flex flex-col @[540px]/models:flex-row @[540px]/models:items-start gap-2 py-2.5 px-2 rounded-lg overflow-hidden", settingsQuietInteractiveRowClassName)}>
-    <div className="flex-1 min-w-0 pt-1.5 @[540px]/models:min-w-[180px]">
-      <h3 className="text-sm text-foreground/90 leading-tight">{title}</h3>
-      <p className="mt-0.5 break-words text-xs leading-relaxed text-muted-foreground/70 @[540px]/models:line-clamp-2">
-        {description}
-      </p>
-    </div>
-    
-    <div className="w-full min-w-0 @[540px]/models:w-[260px] flex-shrink-0 [&>div]:w-full [&_button]:w-full flex items-center justify-end @[540px]/models:justify-start">
-      <UnifiedModelSelector
-        models={models}
-        value={value || ''}
-        onChange={async (v) => {
-          try {
-            const merged = await onSave(field, v || null);
-            setConfig((prev: any) => ({ ...prev, [configKey]: merged[field] || '' }));
-            showGlobalNotification('success', notificationKey);
-          } catch {
-            // Error notification is handled by onSave / saveSingleAssignmentField
-          }
-        }}
-        variant="full"
-        allowEmpty
-        placeholder={placeholder}
-        className="w-full justify-between h-9 [@media(pointer:coarse)]:!min-h-11 bg-transparent hover:bg-[var(--interactive-hover)] transition-colors border border-border/30 hover:border-border/50"
-        popoverClassName="w-[min(280px,calc(100vw-2rem))]"
-      />
-      {models.length === 0 && noModelsMessage && (
-        <div className="text-xs text-destructive/80 mt-1">
-          {noModelsMessage}
-        </div>
-      )}
-    </div>
-  </div>
-);
+}) => {
+  const { t } = useTranslation(['settings', 'common']);
+  const popupClass = `model-assignment-options-${React.useId()}`;
+  // 选项在 portal 内。打开后从触发按钮按 Tab 应进入这一行的搜索框，不能跳到下一行。
+  const enterOptions = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Tab' || event.shiftKey || event.defaultPrevented) return;
+    const trigger = event.target;
+    if (!(trigger instanceof HTMLButtonElement) || trigger.getAttribute('aria-expanded') !== 'true') return;
+    const panel = trigger.ownerDocument.getElementsByClassName(popupClass)[0];
+    const search = panel?.querySelector<HTMLInputElement>('input[type="search"]');
+    if (search) {
+      event.preventDefault();
+      search.focus();
+    }
+  };
+  const current = models.find(model => model.id === value);
+  const stale = Boolean(value && !current);
+  const warning = current?.isDisabled
+    ? current.disabledLabel || t('common:disabled')
+    : models.length === 0 && !value ? noModelsMessage : undefined;
+  return (
+    // 容器查询（@[540px]/models）：确保学习桌面 460–520px 分屏窄窗内自动纵向堆叠，不发生 200+280px 横向溢出
+    <div className={cn("group flex flex-col @[540px]/models:flex-row @[540px]/models:items-start gap-2 py-2.5 px-2 rounded-lg overflow-hidden", settingsQuietInteractiveRowClassName)}>
+      <div className="flex-1 min-w-0 pt-1.5 @[540px]/models:min-w-[180px]">
+        <h3 className="text-sm text-foreground/90 leading-tight">{title}</h3>
+        <p className="mt-0.5 break-words text-xs leading-relaxed text-muted-foreground/70 @[540px]/models:line-clamp-2">
+          {description}
+        </p>
+      </div>
 
+      <div role="group" aria-label={title} onKeyDown={enterOptions} className="w-full min-w-0 @[540px]/models:w-[260px] flex-shrink-0 space-y-1 [&>div]:w-full">
+        <UnifiedModelSelector
+          models={models}
+          value={value || ''}
+          onChange={async (v) => {
+            try {
+              const merged = await onSave(field, v || null);
+              setConfig((prev: any) => ({ ...prev, [configKey]: merged[field] || '' }));
+              showGlobalNotification('success', notificationKey);
+            } catch {
+              // Error notification is handled by onSave / saveSingleAssignmentField
+            }
+          }}
+          variant="full"
+          allowEmpty
+          placeholder={stale ? `${t('settings:searchEngine.unavailable')} · ${value}` : placeholder}
+          className="w-full justify-between h-9 bg-transparent hover:bg-[var(--interactive-hover)] transition-colors border border-border/30 hover:border-border/50"
+          popoverClassName={cn(popupClass, 'w-[min(280px,calc(100vw-2rem))] flex flex-col max-h-[calc(100dvh-2rem)] [&>div:last-child]:min-h-0')}
+        />
+        {warning && (
+          <div role="status" className="break-words text-xs text-muted-foreground">
+            {warning}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
 
 // 内部组件：翻译显示模式行 — 复用 ModelAssignmentRow 的 padding/字号节奏
 const TranslationDisplayModeRow = ({
@@ -157,9 +184,6 @@ const TranslationDisplayModeRow = ({
       <SegmentedControl<TranslationDisplayMode>
         ariaLabel={title}
         value={value}
-        // !min-h-11：app.css .study-shell-segmented-button 的 min-height:0 会压掉基元
-        // 非 important 的 coarse min-h-11，这里用 important 恢复触屏 ≥44px 命中高度
-        itemClassName="[@media(pointer:coarse)]:!min-h-11"
         options={[
           { value: 'aligned', label: alignedLabel },
           { value: 'streaming', label: streamingLabel },
@@ -189,6 +213,8 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
   getAsrApis,
   getImageGenerationApis,
   saveSingleAssignmentField,
+  modelLoadState,
+  retryModels,
 }) => {
   const { t } = useTranslation(['settings', 'common']);
   // OpenCode Go 建议只用于 Agent 对话（对话默认模型、会话标题、上下文压缩），但不强制：
@@ -210,6 +236,18 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
   // 未编入向量索引的构建（mobile-slim）：嵌入维度/模型绑定没有任何效果，换成说明
   const vectorIndexUnavailable = isVectorIndexUnavailable(useEmbeddingReadiness());
 
+  const session = useModelSettingsSession();
+  const state = modelLoadState ?? session?.modelLoadState ?? 'ready';
+  if (state !== 'ready') {
+    return <ModelSettingsLoadState state={state} retry={retryModels ?? session?.retryModels} />;
+  }
+
+  const chatReady = (id: string) => {
+    const api = findApi(id);
+    return api?.enabled && isChatGenerationModel(api) ? id : '';
+  };
+  const primaryReady = chatReady(config.model2ConfigId);
+
   // 专项模型槽位已配置统计（8 项专项能力，不含非模型槽位 translation_display_mode）
   const specializedSlotValues = [
     config.qbank_ai_generation_model_config_id,
@@ -221,7 +259,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     config.rerankerModelConfigId,
     config.vl_reranker_model_config_id,
   ];
-  const specializedConfiguredCount = specializedSlotValues.filter((val) => Boolean(val && val.trim())).length;
+  const specializedConfiguredCount = specializedSlotValues.filter(id => findApi(id)?.enabled).length;
   const specializedTotalCount = specializedSlotValues.length;
 
   const handleSave = async (field: string, value: string | null) => {
@@ -252,23 +290,23 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
         {/* 顶部单行就绪度摘要（替代底部 9 格状态大清单，减少重复视觉块） */}
         {(() => {
           const coreChecklist = [
-            { id: config.model2ConfigId, label: t('settings:config_status.model2') },
-            { id: config.chat_title_model_config_id, label: t('settings:status_labels.chat_title_model') },
-            { id: config.ankiCardModelConfigId, label: t('settings:config_status.anki_card') },
-            { id: config.qbank_ai_grading_model_config_id, label: t('settings:status_labels.qbank_ai_grading_model') },
+            { id: primaryReady, label: t('settings:config_status.model2') },
+            { id: chatReady(config.chat_title_model_config_id), label: t('settings:status_labels.chat_title_model') },
+            { id: chatReady(config.ankiCardModelConfigId), label: t('settings:config_status.anki_card') },
+            { id: chatReady(config.qbank_ai_grading_model_config_id), label: t('settings:status_labels.qbank_ai_grading_model') },
             { id: ocrEngineConfigured ? 'configured' : '', label: t('settings:status_labels.exam_sheet_ocr'), optional: true },
           ];
           const readyCount = coreChecklist.filter((item) => Boolean(item.id)).length;
           return (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/40 bg-muted/45 px-3.5 py-2 text-xs">
               <div className="flex items-center gap-2 font-medium text-foreground/85">
-                {config.model2ConfigId ? (
+                {primaryReady ? (
                   <Check size={13} weight="bold" className="shrink-0 text-success" aria-hidden="true" />
                 ) : (
                   <Minus size={13} className="shrink-0 text-muted-foreground/60" aria-hidden="true" />
                 )}
                 <span>
-                  {config.model2ConfigId
+                  {primaryReady
                     ? t('settings:status_labels.basic_config_complete')
                     : t('settings:cards.config_check_title')}
                 </span>
@@ -297,6 +335,10 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
             </div>
           );
         })()}
+
+        {!apiConfigs.some(api => api.enabled) && (
+          <p role="status" className="text-sm text-muted-foreground">{t('settings:api.no_apis_available')}</p>
+        )}
 
         {/* 1. 常显：核心学习模型（主力对话、快速辅助、闪卡制卡、错题批改） */}
         <div data-testid="core-study-models-section">

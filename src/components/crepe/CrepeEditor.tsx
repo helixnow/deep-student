@@ -34,6 +34,8 @@ import { ensureCrepeKatexLoaded, getLoadedCrepeKatex, hasMarkdownMathSyntax } fr
 import type { CrepeEditorProps, CrepeEditorApi, CrepeBlockActionsHost, CrepeDocumentCapabilities } from './types';
 import { bindCrepeCommandHost, notifyCrepeCommandState } from './commandRegistry';
 import { officialSelectionToolbarEntries, officialSlashMenuEntries } from './commandMenus';
+import { attachSlashMenuSearchAliases, createSlashInput } from './slashInput';
+export { attachSlashMenuSearchAliases, SLASH_MENU_SEARCH_ALIASES } from './slashInput';
 import { COLUMNS_REQUIRED_CAPABILITY } from './plugins/columns';
 import { BlockTransferDialog } from './blockTransfer/BlockTransferDialog';
 import { readFormattingState } from './formattingState';
@@ -70,7 +72,9 @@ import './plugins/mathLivePreview/mathLivePreview.css';
 import './plugins/tableEnhancements/tableEnhancements.css';
 import { useCrepeBlockDrag } from './hooks/useCrepeBlockDrag';
 import { useSlashMenuCustomScrollbar } from './hooks/useSlashMenuCustomScrollbar';
+import { usePreviewTools } from './hooks/usePreviewTools';
 import { useCrepeBlockMenu } from './hooks/useCrepeBlockMenu';
+import { configureCrepeBlockHandle } from './crepeBlockHandle';
 import { useCrepeExcerptDrop } from './hooks/useCrepeExcerptDrop';
 import { CrepeBlockMenu } from './CrepeBlockMenu';
 import { collapseNodeSelectionIfNeeded, createCrepeEditorApi, serializeCrepeMarkdownCached } from './crepeApiBuilder';
@@ -287,88 +291,6 @@ export function installSlashMenuImeCaptureGuard(options: {
     win.removeEventListener('keydown', onKeyDownCapture, { capture: true });
   };
 }
-
-// Only advertise line-start input rules supported by this editor. GFM's
-// checkbox rule requires an existing list item, hence the leading "- ".
-const SLASH_INPUT_HINTS: Readonly<Record<string, string>> = {
-  h1: '#', h2: '##', h3: '###', h4: '####', h5: '#####', h6: '######',
-  quote: '&gt;', 'bullet-list': '-', 'ordered-list': '1.', 'task-list': '- [ ]',
-  callout: '[!note]',
-};
-
-export const SLASH_MENU_SEARCH_ALIASES: Readonly<Record<string, readonly string[]>> = {
-  text: ['text', 'paragraph', 'plain', 'p'],
-  h1: ['h1', 'heading1', 'heading 1', 'title 1'],
-  h2: ['h2', 'heading2', 'heading 2', 'title 2'],
-  h3: ['h3', 'heading3', 'heading 3', 'title 3'],
-  h4: ['h4', 'heading4', 'heading 4', 'title 4'],
-  h5: ['h5', 'heading5', 'heading 5', 'title 5'],
-  h6: ['h6', 'heading6', 'heading 6', 'title 6'],
-  quote: ['quote', 'blockquote', 'citation'],
-  divider: ['divider', 'hr', 'line', 'rule', 'horizontal'],
-  'bullet-list': ['bullet', 'bullet-list', 'ul', 'unordered', 'list'],
-  'ordered-list': ['ordered', 'ordered-list', 'ol', 'numbered', 'number'],
-  'task-list': ['task', 'task-list', 'todo', 'check', 'checkbox'],
-  image: ['image', 'img', 'picture', 'photo'],
-  code: ['code', 'codeblock', 'code-block', 'fence', 'pre'],
-  table: ['table', 'grid'],
-  math: ['math', 'latex', 'katex', 'formula', 'equation'],
-  callout: ['callout', 'admonition', 'alert', 'note', 'tip', 'warning'],
-  toggle: ['toggle', 'collapse', 'fold', 'details'],
-  'insert-columns': ['columns', 'col', 'two-column', '2col', 'layout'],
-  'insert-cornell': ['cornell', 'notes'],
-  'convert-columns': ['columns', 'convert-columns'],
-  'convert-cornell': ['cornell', 'convert-cornell'],
-  'convert-cornell-template': ['cornell', 'template'],
-  'unwrap-columns': ['unwrap', 'uncolumns', 'flatten'],
-};
-
-/**
- * Enhances Crepe's GroupBuilder so `/h1`, `/table`, `/code`, `/math`, etc. match in `zh-CN`
- * during Crepe's filter pass (`typeof item.index !== 'number'`), while rendering pure localized
- * UI labels once Crepe assigns `item.index` immediately after filtering.
- */
-export function attachSlashMenuSearchAliases(builder: {
-  build: () => Array<{ key: string; items: Array<Record<string, unknown>> }>;
-}): void {
-  const rawBuild = builder.build.bind(builder);
-  builder.build = () => {
-    const groups = rawBuild();
-    const isSyntheticFixture = groups.some((group) =>
-      group.items.some((item) => typeof item.icon === 'string' && item.icon.startsWith('builtin:')),
-    );
-    if (isSyntheticFixture) return groups;
-
-    for (const group of groups) {
-      for (const item of group.items) {
-        const key = typeof item.key === 'string' ? item.key : '';
-        const aliases = SLASH_MENU_SEARCH_ALIASES[key];
-        if (!aliases || aliases.length === 0) continue;
-        if (Object.getOwnPropertyDescriptor(item, 'label')?.get) continue;
-
-        // Crepe renders a sanitized icon followed by a plain-text label.
-        // Keep hints out of the label so they don't change filtering.
-        const hint = SLASH_INPUT_HINTS[key];
-        if (hint && typeof item.icon === 'string') {
-          item.icon += '<kbd class="notes-slash-hint" aria-hidden="true">' + hint + ' ␣</kbd>';
-        }
-        const displayLabel = String(item.label ?? '');
-        const searchableLabel = `${displayLabel}\n${aliases.join(' ')}`;
-        Object.defineProperty(item, 'label', {
-          enumerable: true,
-          configurable: true,
-          get() {
-            return typeof (item as { index?: unknown }).index === 'number'
-              ? displayLabel
-              : searchableLabel;
-          },
-        });
-      }
-    }
-    return groups;
-  };
-}
-
 const runStashedCrepeCleanups = (crepe: unknown): void => {
   if (!crepe) return;
   const stash = crepe as Record<string, unknown>;
@@ -722,6 +644,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
   cleanupBlockDragRef.current = cleanupBlockDrag;
 
   useSlashMenuCustomScrollbar({ wrapperRef, enabled: true });
+  usePreviewTools(wrapperRef, noteId);
 
   // 块菜单状态与交互（复用 notes:slashMenu.advancedGroup.callout 与 notes:toggle.slashLabel 等共享 i18n 键）
   const {
@@ -827,12 +750,17 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         editorInstanceRef.current = editorInstance;
 
         const tLabel = (key: string) => ({ label: i18next.t(key) });
-        const slashImeGuardCleanup = installSlashMenuImeCaptureGuard({
+        const cleanupIme = installSlashMenuImeCaptureGuard({
           container,
           isEditorComposing: () => userActivityRef.current.composing || Boolean(viewRef.current?.composing),
           onUserInput: markUserInput,
         });
 
+        const slashInput = createSlashInput(container, () => userActivityRef.current.composing);
+        const slashImeGuardCleanup = () => {
+          cleanupIme();
+          slashInput.destroy();
+        };
         const crepe = new Crepe({
           root: container,
           defaultValue: processedDefaultValue,
@@ -849,6 +777,11 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
             [CrepeFeature.Latex]: true,
           },
           featureConfigs: {
+            // Let a touch-first webview own its caret, drag handles and IME.
+            // Keep the mark-boundary cursor on desktops and hybrid pointers.
+            [CrepeFeature.Cursor]: {
+              virtual: !window.matchMedia?.('(pointer: coarse) and (hover: none) and (not (any-pointer: fine))')?.matches,
+            },
             [CrepeFeature.LinkTooltip]: {
               inputPlaceholder: i18next.t('notes:crepe.link.input_placeholder', { defaultValue: 'Enter a link…' }),
             },
@@ -914,9 +847,10 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
                 table: tLabel('notes:slashMenu.advancedGroup.table'),
                 math: tLabel('notes:slashMenu.advancedGroup.math'),
               },
+              renderMenu: slashInput.renderMenu,
               buildMenu: (builder) => {
                 buildEditorSlashMenu(editorContributionsRef.current.slashMenuEntries, builder, editorInstance, reportContributionError('editor.slashMenu'));
-                attachSlashMenuSearchAliases(builder as unknown as { build: () => Array<{ key: string; items: Array<Record<string, unknown>> }> });
+                attachSlashMenuSearchAliases(builder, slashInput);
               },
             },
             [CrepeFeature.Toolbar]: {
@@ -935,6 +869,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
 
         installMilkdownCtxCompat(crepe.editor.ctx);
         crepe.editor.config((ctx) => {
+          configureCrepeBlockHandle(ctx);
           ctx.update(uploadConfig.key, (config) => ({ ...config, uploadWidgetFactory: uploadLifecycle.widgetFactory }));
           ctx.update(editorViewOptionsCtx, (prev) => {
             const prevAttrs = prev?.attributes;
@@ -1010,6 +945,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         crepeRef.current = crepe;
         uploadsRef.current = uploadLifecycle;
         const commandView = crepe.editor.ctx.get(editorViewCtx);
+        slashInput.bind(commandView, crepe.editor.ctx);
         crepeStash.__commandHostCleanup = bindCrepeCommandHost(commandView, {
           ctx: crepe.editor.ctx,
           isReviewActive: () => reviewLeasesRef.current.size > 0,
@@ -1139,6 +1075,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
 
                   invalidateBlockMenuIfStaleRef.current(view);
                   if (oldState.doc !== newState.doc || !oldState.selection.eq(newState.selection) || oldState.storedMarks !== newState.storedMarks) {
+                    slashInput.update();
                     scheduleFormattingSync();
                   }
                   if (oldState?.doc === newState?.doc) return;

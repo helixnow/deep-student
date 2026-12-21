@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { VoiceInputSettingsSection } from '../VoiceInputSettingsSection';
 import { formatShortcut } from '@/command-palette';
@@ -12,6 +12,8 @@ const {
   requestVoiceRecordingPermissionMock,
   loadVoiceInputHistoryMock,
   clearVoiceInputHistoryMock,
+  copyMock,
+  notifyMock,
 } = vi.hoisted(() => ({
   loadVoiceInputConfigMock: vi.fn(),
   saveVoiceInputConfigMock: vi.fn(),
@@ -19,7 +21,12 @@ const {
   requestVoiceRecordingPermissionMock: vi.fn(),
   loadVoiceInputHistoryMock: vi.fn(),
   clearVoiceInputHistoryMock: vi.fn(),
+  copyMock: vi.fn(),
+  notifyMock: vi.fn(),
 }));
+
+vi.mock('@/utils/clipboardUtils', () => ({ copyTextToClipboard: copyMock }));
+vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: notifyMock }));
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: () => undefined },
@@ -59,6 +66,83 @@ vi.mock('@/voice-input/support', () => ({
 }));
 
 describe('VoiceInputSettingsSection', () => {
+  function prepareSettings() {
+    vi.clearAllMocks();
+    loadVoiceInputConfigMock.mockResolvedValue({
+      maxDurationMs: 60000, insertMode: 'replace-selection',
+      hotkey: 'mod+shift+space', hotkeyMode: 'hold-to-talk',
+    });
+    saveVoiceInputConfigMock.mockImplementation(async value => value);
+    loadVoiceInputHistoryMock.mockResolvedValue([]);
+    detectVoiceRecordingSupportMock.mockResolvedValue({
+      canRecord: true, recorderMode: 'media-recorder', permissionState: 'prompt',
+    });
+  }
+
+  it('labels the fields and lets Shift+Tab leave the shortcut without rebinding it', async () => {
+    prepareSettings();
+    render(<VoiceInputSettingsSection assignedModel={{ status: 'model-assignment-required' }} />);
+    const field = await screen.findByRole('textbox', { name: 'Hotkey' });
+    field.focus();
+    expect(fireEvent.keyDown(field, { key: 'Tab', shiftKey: true })).toBe(true);
+    expect(saveVoiceInputConfigMock).not.toHaveBeenCalled();
+    expect(screen.getByRole('spinbutton', { name: 'Max Duration (ms)' })).toBeEnabled();
+    expect(screen.getByRole('textbox', { name: 'Dictation Vocabulary' })).toBeEnabled();
+  });
+
+  it('discards manual changes on Escape without persisting from the blur handler', async () => {
+    prepareSettings();
+    render(<VoiceInputSettingsSection assignedModel={{ status: 'model-assignment-required' }} />);
+    const field = await screen.findByRole('textbox', { name: 'Hotkey' });
+    field.focus();
+    fireEvent.change(field, { target: { value: 'alt+space' } });
+    fireEvent.keyDown(field, { key: 'Escape' });
+    expect(saveVoiceInputConfigMock).not.toHaveBeenCalled();
+    expect(field).toHaveValue(formatShortcut('mod+shift+space'));
+  });
+
+  it('keeps a denied decision visible even if Permissions.query still reports prompt', async () => {
+    prepareSettings();
+    requestVoiceRecordingPermissionMock.mockRejectedValueOnce(new Error('permission-denied'));
+    render(<VoiceInputSettingsSection assignedModel={{ status: 'model-assignment-required' }} />);
+    const request = await screen.findByRole('button', { name: 'Request microphone access' });
+    await act(async () => { fireEvent.click(request); });
+    expect(screen.getByRole('status')).toHaveTextContent(/denied/i);
+    expect(request).toBeEnabled();
+    expect(screen.queryByText('Ready to record')).not.toBeInTheDocument();
+  });
+
+  it('loads the form independently of slow permission probes and ignores stale history reads', async () => {
+    prepareSettings();
+    let finish!: (entries: unknown[]) => void;
+    const slowRead = new Promise(resolve => { finish = resolve; });
+    loadVoiceInputHistoryMock.mockReturnValueOnce(slowRead);
+    detectVoiceRecordingSupportMock.mockReturnValue(new Promise(() => {}));
+    render(<VoiceInputSettingsSection assignedModel={{ status: 'model-assignment-required' }} />);
+    await act(async () => {});
+    expect(screen.getByDisplayValue('60000')).toBeEnabled();
+    const latest = { id: 'new', createdAt: '2026-01-02', text: 'latest' };
+    loadVoiceInputHistoryMock.mockResolvedValue([latest]);
+    await act(async () => { window.dispatchEvent(new CustomEvent('voice-input-history-changed')); });
+    await act(async () => { finish([{ ...latest, id: 'old', text: 'stale' }]); });
+    expect(screen.queryByText('stale')).not.toBeInTheDocument();
+    expect(screen.getByText('latest')).toBeVisible();
+    copyMock.mockResolvedValueOnce(true);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Copy' })); });
+    expect(copyMock).toHaveBeenCalledWith('latest');
+  });
+
+  it('keeps load failures visible and allows a retry instead of saving defaults over a failed read', async () => {
+    prepareSettings();
+    loadVoiceInputConfigMock.mockRejectedValueOnce(new Error('offline'));
+    render(<VoiceInputSettingsSection assignedModel={{ status: 'model-assignment-required' }} />);
+    await act(async () => {});
+    expect(screen.queryByDisplayValue('60000')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByDisplayValue('60000')).toBeEnabled();
+    expect(saveVoiceInputConfigMock).not.toHaveBeenCalled();
+  });
+
   it('loads behavior settings and shows the assigned ASR model summary', async () => {
     loadVoiceInputConfigMock.mockResolvedValue({
       maxDurationMs: 60000,
@@ -108,13 +192,12 @@ describe('VoiceInputSettingsSection', () => {
       reasonCode: null,
       permissionState: 'prompt',
     });
-    saveVoiceInputConfigMock.mockResolvedValue({
-      maxDurationMs: 90000,
-      insertMode: 'replace-selection',
-      hotkey: 'alt+space',
-      hotkeyMode: 'toggle-to-record',
-      dictationVocabulary: ['DeepStudent', 'Anki'],
-    });
+    // Saving the shortcut does not preselect the mode or populate the dictionary.
+    // Return the actual production normalization of each submitted form.
+    const { normalizeVoiceInputConfig } = await vi.importActual<typeof import('@/voice-input/config')>(
+      '@/voice-input/config'
+    );
+    saveVoiceInputConfigMock.mockImplementation(async value => normalizeVoiceInputConfig(value));
 
     render(
       <VoiceInputSettingsSection
@@ -153,6 +236,7 @@ describe('VoiceInputSettingsSection', () => {
     const toggleCard = screen.getByRole('radio', {
       name: /Tap once to start, tap once to stop/i,
     });
+    expect(toggleCard).toHaveAttribute('aria-checked', 'false');
     fireEvent.click(toggleCard);
 
     await waitFor(() => {

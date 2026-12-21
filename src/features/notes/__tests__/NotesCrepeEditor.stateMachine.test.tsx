@@ -1,3 +1,4 @@
+import { setEditingProfile } from '@/components/crepe/editingProfile';
 import React, { act } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -325,6 +326,23 @@ afterEach(() => {
 });
 
 describe('NotesCrepeEditor P0/P1/P2 state machine & interaction fixes', () => {
+  it('routes the compatible parent shortcut to the containing folder without opening source mode', async () => {
+    const folder = { id: 'f1', title: 'Algebra', type: 'folder' as const };
+    const onBreadcrumbClick = vi.fn();
+    setEditingProfile('notion');
+    try {
+      render(<NotesCrepeEditor noteId="note-keymap" initialContent="One" onSave={vi.fn()}
+        breadcrumbs={[folder, { id: 'note-keymap', title: 'Unit one', type: 'note' }]}
+        onBreadcrumbClick={onBreadcrumbClick} />);
+      const body = await screen.findByTestId('mock-prosemirror');
+      act(() => body.focus());
+      fireEvent.keyDown(body, { key: 'u', ctrlKey: true, shiftKey: true });
+      expect(onBreadcrumbClick).toHaveBeenCalledWith(folder);
+      fireEvent.keyDown(body, { key: 'm', ctrlKey: true, shiftKey: true });
+      expect(screen.queryByTestId('source-textarea')).toBeNull();
+    } finally { act(() => setEditingProfile('markdown')); }
+  });
+
   it('hides Crepe with Tailwind hidden class in source mode, preserves sourceDraft authority on save/flush, and routes search/exit-to-body to CodeMirror', async () => {
     const onSave = vi.fn(async () => undefined);
     let readyApi: CrepeEditorApi | null = null;

@@ -6,15 +6,17 @@
 import type { ChatMessage, DeleteVariantResult, Variant } from '../api.ts';
 import type { SendOptions } from '../../../../contracts/ipc/generated/_shared.ts';
 import type { ChatV2State } from '../api.ts';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
+import { stringifyJsonLossless } from '../../../platform/util/lossless-json.ts';
 import { ChatV2Error } from './error.ts';
 import { ensureSessionWritable } from './handlers.ts';
 import { deleteBlock } from '../repository/blocks.ts';
-import { getMessage, getSessionMessages, updateMessage } from '../repository/messages.ts';
-import { saveSessionSkillState } from '../repository/session-state.ts';
-import type { SessionSkillState } from '../repository/session-state.ts';
-import { incrementSkillVersion, sortedSkillIds } from './session-skill-state.ts';
-import { errorText, type ChatLogger } from './logger.ts';
+import { databaseOperation } from '../repository/errors.ts';
+import { getSessionMessages } from '../repository/messages.ts';
+import { deleteVariantAt, loadVariantMutation, setActiveVariant, setVariantSkills,
+  type StoredVariant } from '../repository/variant-mutations.ts';
+import { incrementSkillVersion, parseSkillState, sortedSkillIds, type SkillState } from './session-skill-state.ts';
+import type { ChatLogger } from './logger.ts';
 
 export const VARIANT_STATUS = {
   PENDING: 'pending', STREAMING: 'streaming', SUCCESS: 'success',
@@ -22,7 +24,7 @@ export const VARIANT_STATUS = {
 } as const;
 
 /** `Variant::can_activate` (types.rs:1027-1029). */
-export function canActivateVariant(variant: Variant): boolean {
+export function canActivateVariant(variant: Pick<Variant, 'status'>): boolean {
   return variant.status !== VARIANT_STATUS.ERROR;
 }
 
@@ -42,7 +44,7 @@ export function sessionSkillStateFromSnapshot(snapshot: {
   agenticSessionSkillIds?: string[]; branchLocalSkillIds?: string[];
   effectiveAllowedExternalServers?: string[];
   version: number | bigint;
-}): SessionSkillState {
+}): SkillState {
   const agentic = sortedSkillIds(snapshot.agenticSessionSkillIds ?? []);
   return {
     manualPinnedSkillIds: snapshot.manualPinnedSkillIds ?? [],
@@ -55,97 +57,89 @@ export function sessionSkillStateFromSnapshot(snapshot: {
   };
 }
 
-/** `sync_session_skill_state_from_variant` (variant_handlers.rs:89-104); failures are ignored. */
-function syncSessionSkillStateFromVariant(db: DatabaseHandle, sessionId: string, variant: Variant, log?: ChatLogger): void {
-  const snapshot = variant.meta?.skillSnapshotAfter ?? variant.meta?.skillSnapshotBefore;
-  if (snapshot === null || snapshot === undefined) return;
-  try {
-    saveSessionSkillState(db, sessionId, sessionSkillStateFromSnapshot(snapshot));
-  } catch (error) {
-    // Rust `let _ = ...` discards the update error; keep it visible in logs.
-    log?.warn('[ChatV2::VariantHandler] Failed to sync session skill state: ' + errorText(error));
-  }
+function syncSessionSkillStateFromVariant(db: SqlExecutor, sessionId: string, variant: StoredVariant): void {
+  if (variant.skillSnapshot == null) return;
+  const snapshot = parseSkillState(stringifyJsonLossless(variant.skillSnapshot));
+  if (!snapshot) throw new ChatV2Error('Validation', 'This reply has invalid skill settings. Choose a different version.');
+  setVariantSkills(db, sessionId, sessionSkillStateFromSnapshot(snapshot));
 }
 
-/** `ensure_message_owned_by_session` (variant_handlers.rs:1127-1137). */
-function ensureMessageOwnedBySession(message: ChatMessage, sessionId: string, action: string): void {
-  if (message.sessionId !== sessionId) {
-    throw new ChatV2Error('Validation',
-      `Permission denied: cannot ${action} for message in another session`);
-  }
+/** An explicitly empty (e.g. cancelled) reply is valid. A reply whose referenced
+ * blocks are all unavailable must not silently displace a readable answer. */
+function available(variant: StoredVariant, ownedIds: Set<string>): boolean {
+  return !variant.blockIds.length || variant.blockIds.some(id => ownedIds.has(id));
 }
 
 /** `chat_v2_switch_variant` / `switch_variant_impl` (variant_handlers.rs:153-219). */
 export function switchVariantAction(
   db: DatabaseHandle, sessionId: string, messageId: string, variantId: string, log?: ChatLogger,
 ): void {
-  ensureSessionWritable(db, sessionId);
-  const message = getMessage(db, messageId);
-  if (!message) throw new ChatV2Error('MessageNotFound', messageId);
-  ensureMessageOwnedBySession(message, sessionId, 'switch variant');
-  const variant = getVariant(message, variantId);
-  if (!variant) throw new ChatV2Error('VariantNotFound', variantId);
-  if (!canActivateVariant(variant)) throw new ChatV2Error('VariantCannotActivateFailed', variantId);
-  updateMessage(db, { ...message, activeVariantId: variantId }, log);
-  syncSessionSkillStateFromVariant(db, sessionId, variant, log);
+  databaseOperation(() => db.transaction(tx => {
+    ensureSessionWritable(tx, sessionId);
+    const message = loadVariantMutation(tx, sessionId, messageId, 'switch');
+    const variant = message.variants.find(v => v.id === variantId);
+    if (!variant) throw new ChatV2Error('VariantNotFound', variantId);
+    if (!canActivateVariant(variant)) throw new ChatV2Error('VariantCannotActivateFailed', variantId);
+    if (!available(variant, message.ownedIds)) {
+      throw new ChatV2Error('Validation', 'This reply is unavailable. Reopen the conversation or choose another version.');
+    }
+    if (message.activeVariantId === variantId) return;
+    // Preserve the pending reservation. Retry commit checks whether this
+    // selection changed before auto-activating the generated answer.
+    setActiveVariant(tx, messageId, variantId);
+    syncSessionSkillStateFromVariant(tx, sessionId, variant);
+  }, { behavior: 'immediate' }));
   log?.info(`[ChatV2::VariantHandler] Variant switched: message_id=${messageId}, variant_id=${variantId}`);
+}
+
+/** Match the history viewer when an old message has no current selection. */
+function replacement(variants: StoredVariant[], ownedIds: Set<string>): StoredVariant {
+  const availableVariants = variants.filter(v => available(v, ownedIds));
+  const choices = availableVariants.length ? availableVariants : variants;
+  if (choices.every(v => v.versioned)) {
+    return choices.findLast(canActivateVariant) ?? choices[choices.length - 1]!;
+  }
+  return choices.find(v => v.status === VARIANT_STATUS.SUCCESS)
+    ?? choices.find(v => v.status === VARIANT_STATUS.CANCELLED)
+    ?? choices.find(canActivateVariant) ?? choices[0]!;
 }
 
 /** `chat_v2_delete_variant` / `delete_variant_impl` (variant_handlers.rs:224-390). */
 export function deleteVariantAction(
-  db: DatabaseHandle, sessionId: string, messageId: string, variantId: string, log?: ChatLogger,
+  db: DatabaseHandle, sessionId: string, messageId: string, variantId: string, _log?: ChatLogger,
 ): DeleteVariantResult {
-  ensureSessionWritable(db, sessionId);
-  const message = getMessage(db, messageId);
-  if (!message) throw new ChatV2Error('MessageNotFound', messageId);
-  ensureMessageOwnedBySession(message, sessionId, 'delete variant');
-  const variants = message.variants;
-  if (variants === undefined || variants === null) throw new ChatV2Error('VariantNotFound', variantId);
-  if (variants.length <= 1) throw new ChatV2Error('VariantCannotDeleteLast');
-  const variantIndex = variants.findIndex(variant => variant.id === variantId);
-  if (variantIndex < 0) throw new ChatV2Error('VariantNotFound', variantId);
-  const variantToDelete = variants[variantIndex];
-  if (!variantToDelete) throw new ChatV2Error('VariantNotFound', variantId);
-  if (variantToDelete.status === VARIANT_STATUS.STREAMING) {
-    throw new ChatV2Error('Other',
-      'Cannot delete a streaming variant. Please wait for completion or cancel it first.');
-  }
-  const blockIdsToDelete = new Set(variantToDelete.blockIds);
-  for (const blockId of blockIdsToDelete) {
-    try { deleteBlock(db, blockId); } catch (error) {
-      log?.warn(`[ChatV2::VariantHandler] Failed to delete block ${blockId}: ` + errorText(error));
+  return databaseOperation(() => db.transaction(tx => {
+    ensureSessionWritable(tx, sessionId);
+    const message = loadVariantMutation(tx, sessionId, messageId, 'delete');
+    const index = message.variants.findIndex(v => v.id === variantId);
+    const target = message.variants[index];
+    if (!target) throw new ChatV2Error('VariantNotFound', variantId);
+    if (message.variants.length <= 1) throw new ChatV2Error('VariantCannotDeleteLast');
+    if (target.status === VARIANT_STATUS.STREAMING) {
+      throw new ChatV2Error('Other',
+        'Cannot delete a streaming variant. Please wait for completion or cancel it first.');
     }
-  }
-  const newVariants = variants.filter((_, index) => index !== variantIndex);
-  let newActiveVariantId: string | null = null;
-  if (message.activeVariantId === variantId) {
-    for (const status of [VARIANT_STATUS.SUCCESS, VARIANT_STATUS.PENDING,
-      VARIANT_STATUS.STREAMING, VARIANT_STATUS.CANCELLED]) {
-      const found = newVariants.find(variant => variant.status === status);
-      if (found) { newActiveVariantId = found.id; break; }
+    if (message.variants.some(v => v.status === VARIANT_STATUS.PENDING || v.status === VARIANT_STATUS.STREAMING)) {
+      throw new ChatV2Error('Other', 'Please wait for this reply to finish or cancel it before deleting a version.');
     }
-    if (newActiveVariantId === null) {
-      const found = newVariants.find(canActivateVariant);
-      if (found) newActiveVariantId = found.id;
+
+    const remaining = message.variants.filter(v => v.id !== variantId);
+    const removed = new Set(target.blockIds);
+    for (const sibling of remaining) {
+      for (const id of sibling.blockIds) removed.delete(id);
     }
-    if (newActiveVariantId === null) newActiveVariantId = newVariants[0]?.id ?? null;
-  }
-  const updated: ChatMessage = {
-    ...message,
-    activeVariantId: message.activeVariantId === variantId ? newActiveVariantId : message.activeVariantId,
-    variants: newVariants,
-    blockIds: message.blockIds.filter(id => !blockIdsToDelete.has(id)),
-  };
-  updateMessage(db, updated, log);
-  if (newActiveVariantId !== null) {
-    const next = newVariants.find(variant => variant.id === newActiveVariantId);
-    if (next) syncSessionSkillStateFromVariant(db, message.sessionId, next, log);
-  }
-  return {
-    deletedVariantId: variantId,
-    remainingCount: newVariants.length,
-    newActiveVariantId,
-  };
+    for (const id of message.sharedIds) removed.delete(id);
+    for (const id of removed) {
+      if (message.ownedIds.has(id)) deleteBlock(tx, id);
+    }
+
+    const current = remaining.find(v => v.id === message.activeVariantId);
+    const active = current ?? replacement(remaining, message.ownedIds);
+    deleteVariantAt(tx, messageId, index, active.id, message.blockIds.filter(id => !removed.has(id)),
+      remaining.length === 1 && active.status === VARIANT_STATUS.SUCCESS);
+    if (!current) syncSessionSkillStateFromVariant(tx, sessionId, active);
+    return { deletedVariantId: variantId, remainingCount: remaining.length, newActiveVariantId: current ? null : active.id };
+  }, { behavior: 'immediate' }));
 }
 
 /** `ensure_variant_belongs_to_session` (variant_handlers.rs:1139-1158). */

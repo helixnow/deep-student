@@ -138,7 +138,7 @@
     "listenerRetryFailed": "Listener recovery failed",
     "listenerRegistrationFailedMessage": "Event listener registration failed",
     "listenerRegistrationFailed": "Listener registration failed",
-    "sessionLoadFailedMessage": "A new session was created automatically. Check network or restart the app if needed.",
+    "sessionLoadFailedMessage": "This chat couldn't be loaded. Try again or open another chat from your history.",
     "sessionLoadFailed": "Session load failed",
     "streamInterrupted": "Stream interrupted",
     "streamTimeout": "The model timed out. Any text received is still available. Continue or retry from the original message.",
@@ -591,6 +591,8 @@
     },
     "camera": "Take Photo",
     "resourceLibrary": "Library",
+    "resourceAlreadyAdded": "Already added to this chat",
+    "resourceChanged": "This item changed. Select it again.",
     "plusMenu": {
       "trigger": "Add & session options",
       "attachmentsCount": "Attachments ({{count}})",
@@ -1593,7 +1595,11 @@
     "switchingSession": "Switching session...",
     "deleteSessionFailed": "Failed to delete session",
     "createSessionFailed": "Failed to create session. Please try again.",
+    "analysisPrompt": "Read the question in the images, list the given information and what to find, then explain the solution step by step. Point out any parts you cannot read.",
+    "analysisImagesInvalid": "Choose up to {{count}} supported images. Each image must be nonempty and no larger than {{size}}.",
     "createAnalysisSessionFailed": "Failed to create analysis session. Please try again.",
+    "openSessionFailed": "This chat could not be opened. Try again.",
+    "sessionAlreadyArchived": "This chat is archived. You can restore it in Settings.",
     "loadSessionsFailed": "Failed to load sessions. Refresh and try again.",
     "loadMoreSessionsFailed": "Failed to load more sessions. Please try again.",
     "exportSession": "Export session",
@@ -1622,6 +1628,8 @@
     "hideRightSidebar": "Hide right sidebar",
     "expandSandboxWorkbench": "Expand Sandbox Workbench",
     "emptyPage": {
+      "unavailable": "Couldn’t open a new chat",
+      "retryDescription": "Try again or open a previous chat from your history.",
       "subtitle": "Start a new conversation to explore your materials, organize notes, and ask anything",
       "hint": "Tip: press Ctrl / ⌘ + N anytime to start a new chat"
     }
@@ -2085,6 +2093,7 @@
     "cancelFailed": "Cancel failed",
     "switchFailed": "Switch variant failed",
     "retryAll": "Retry All",
+    "unconfirmed": "Generation status unknown. Sync and reopen this chat.",
     "deleteMessage": "Delete Message",
     "unknownModel": "Unknown Model",
     "switchToVariant": "Switch to variant {{index}}",
@@ -2122,6 +2131,7 @@
     "openTaskDashboard": "Open task dashboard",
     "saveAsNote": "Save as note",
     "saveAsNotePickFolder": "Choose a folder",
+    "saveAsNoteTitle": "Note title",
     "saveAsNoteConfirm": "Save here",
     "saveAsNoteDefaultTitle": "Untitled note",
     "appendToNote": "Append to existing note",
@@ -2169,6 +2179,10 @@
     "openBrowser": "Open Browser View",
     "exportSession": "Export session",
     "exportSuccess": "Exported {{messageCount}} messages to {{path}}",
+    "exportDownload": "Download requested for {{path}}. Check your downloads to confirm.",
+    "exportIncomplete": "The conversation changed or could not be read in full. Retry when it has finished saving.",
+    "exportNoPath": "The save location could not be confirmed.",
+    "snapshotTooLarge": "A conversation snapshot can contain up to 100,000 messages and 50 MiB of data.",
     "importSuccess": "Messages imported: {{messageCount}}",
     "exportFailed": "Export failed: {{error}}",
     "allSessions": "All Sessions",
@@ -3219,6 +3233,7 @@
   "studySpace": {
     "title": "Study Space",
     "createSpace": "New Study Space",
+    "planSaveFailed": "Space saved. The study plan could not be saved. Retry or edit this space later.",
     "editSpace": "Edit Study Space",
     "inbox": "Inbox",
     "inboxHint": "Ungrouped conversations and quick captures",
@@ -3566,7 +3581,9 @@
     },
     "quiz": {
       "label": "Generate Quiz",
-      "description": "Create targeted practice questions from current context and active weak spots",
+      "description": "Quiz me on my materials and weak spots. Use /quiz --wait to let me answer first.",
+      "answerFirstLabel": "Quiz · Let me answer first",
+      "answerFirstPrompt": "Quiz me on this conversation and any attached materials. For this quiz, ask one question at a time. Prefer the question bank’s practice view if it can hide the answer. In chat, show only the question and any necessary choices, then stop and wait for my response. Give no hints or spoilers. Only after I answer, grade my response and give the correct answer with a brief explanation.",
       "argHint": "[topic or count]"
     },
     "mindmap": {

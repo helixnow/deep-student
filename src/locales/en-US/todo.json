@@ -518,6 +518,7 @@
     "pomodoroLoadHint": "Estimated pomodoros for today's remaining tasks",
     "progressTitle": "Completed {{done}}/{{total}}"
   },
+  "itemsLoadFailed": "Couldn’t load tasks. Please try again.",
   "empty": {
     "noItems": "No items yet",
     "hint": "Keep the momentum going.",
@@ -563,6 +564,7 @@
     "durationHoursMinutes": "{{hours}} h {{minutes}} min",
     "subtaskProgress": "{{done}}/{{total}} subtasks done",
     "pomodoroProgress": "{{done}}/{{total}} pomodoros done",
+    "textSaveFailed": "Couldn’t save changes. Your draft is still here.",
     "saved": "Saved",
     "deleteConfirm": "Delete? Undo available"
   },
@@ -610,11 +612,13 @@
     "createNew": "Create \"{{tag}}\""
   },
   "focusHistory": {
+    "loadFailed": "Couldn’t load focus history.",
+    "interrupted": "Interrupted",
     "title": "Focus History",
-    "summary": "{{count}} pomodoros · {{minutes}} min",
+    "summary": "{{count}} pomodoros · {{duration}}",
     "minutes": "{{count}} min",
     "more": "{{count}} more sessions",
-    "todayTotal": "Today {{minutes}} min",
+    "todayTotal": "Today {{duration}}",
     "showLess": "Show less"
   },
   "repeat": {

@@ -42,7 +42,7 @@ export const BROWSER_HANDBACK_RESUME_CHAT_EVENT = 'browser:handback-resume-chat'
 export interface BrowserSessionStore extends BrowserSessionState {
   hydrateFromRust: (snapshot?: BrowserSessionSnapshot | unknown) => Promise<void>;
   applyLaunchPayload: (payload: unknown) => void;
-  openSession: (url?: string) => Promise<void>;
+  openSession: (url?: string, opts?: { fromAgent?: boolean }) => Promise<void>;
   closeSession: () => Promise<void>;
   /**
    * @param opts.forceUserControl 默认 true（地址栏/用户手势）；
@@ -71,7 +71,7 @@ export interface BrowserSessionStore extends BrowserSessionState {
   setAddressDraft: (draft: string) => void;
   setLoading: (loading: boolean) => void;
   refreshTabs: () => Promise<void>;
-  createTab: (url?: string) => Promise<void>;
+  createTab: (url?: string, opts?: { fromAgent?: boolean }) => Promise<void>;
   switchTab: (tabId: string) => Promise<void>;
   closeTab: (tabId: string) => Promise<void>;
   sendRemoteInput: (event: BrowserRemoteInputEvent) => Promise<void>;
@@ -131,6 +131,7 @@ export function hasPendingBrowserNavigation(): boolean {
 /** Reject stale command snapshots after a native policy callback rolls navigation back. */
 export function invalidateBrowserNavigationSnapshot(): void {
   snapshotGeneration += 1;
+  pendingNavigation = null;
 }
 
 export function nextBrowserSnapshotGeneration(): number {
@@ -188,6 +189,7 @@ export const INITIAL_BROWSER_SESSION_STATE: BrowserSessionState = {
   error: null,
   contentVisible: false,
   addressDraft: '',
+  inactiveAddressDrafts: new Map(),
   lastError: null,
   tabs: EMPTY_TABS,
   activeTabId: null,
@@ -210,6 +212,10 @@ export const INITIAL_BROWSER_SESSION_STATE: BrowserSessionState = {
 function parseLaunchPayload(payload: unknown): BrowserLaunchPayload | null {
   if (!payload || typeof payload !== 'object') return null;
   return payload as BrowserLaunchPayload;
+}
+
+function navigationKey(url: string, forceUserControl: boolean, fromAgent: boolean): string {
+  return `${forceUserControl ? 'user' : 'agent'}:${fromAgent}:${browserApi.normalizeNavigationInput(url)}`;
 }
 
 function applySnapshot(
@@ -236,7 +242,7 @@ function applySnapshot(
     historyIndex: snapshot.historyIndex,
     agentAutomationSupported: snapshot.agentAutomationSupported,
     error: localizedError,
-    addressDraft: snapshot.currentUrl || '',
+    addressDraft: snapshot.currentUrl === 'about:blank' ? '' : snapshot.currentUrl,
     lastError: localizedError,
     userTakeover: snapshot.userTakeover ?? false,
     takeoverReason: snapshot.takeoverReason ?? null,
@@ -324,10 +330,20 @@ async function selectTab(
   tabs: BrowserTabInfo[],
 ): Promise<void> {
   const state = get();
+  const drafts = new Map(state.inactiveAddressDrafts);
+  for (const id of drafts.keys()) {
+    if (!tabs.some((tab) => tab.tabId === id)) drafts.delete(id);
+  }
   if (active.tabId === state.activeTabId) {
-    set({ tabs });
+    set({ tabs, inactiveAddressDrafts: drafts });
     return;
   }
+  if (state.activeTabId && state.addressDraft && state.addressDraft !== state.currentUrl &&
+      tabs.some((tab) => tab.tabId === state.activeTabId)) {
+    drafts.set(state.activeTabId, { url: state.currentUrl, draft: state.addressDraft });
+  }
+  const saved = drafts.get(active.tabId);
+  drafts.delete(active.tabId);
   // A tab owns its URL, page-derived data and navigation lock. A late
   // navigation or runtime snapshot from the previous tab cannot update it.
   const generation = ++snapshotGeneration;
@@ -338,7 +354,8 @@ async function selectTab(
     activeTabId: active.tabId,
     currentUrl: active.url,
     title: active.title,
-    addressDraft: active.url === 'about:blank' ? '' : active.url,
+    inactiveAddressDrafts: drafts,
+    addressDraft: saved?.url === active.url ? saved.draft : active.url === 'about:blank' ? '' : active.url,
     loading: active.loading ?? false,
     canGoBack: false,
     canGoForward: false,
@@ -348,6 +365,7 @@ async function selectTab(
     activeVideo: null,
     screencastFrame: null,
     pendingLocalOriginPrompt: null,
+    pendingAnchorReveal: null,
     sharedTab: state.sharedTab?.tabId === active.tabId ? state.sharedTab : null,
     lastError: null,
     error: null,
@@ -384,13 +402,24 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         set({ ...INITIAL_BROWSER_SESSION_STATE });
         return;
       }
-      set(applySnapshot(parsed, { loading: false }));
+      set({
+        ...(get().sessionId !== parsed.sessionId ? INITIAL_BROWSER_SESSION_STATE : {}),
+        ...applySnapshot(parsed),
+      });
       return;
     }
     // Hydration must not claim the navigation busy flag: a freshly mounted
     // fallbackLaunch can otherwise race its own app_command and fail as busy.
     set({ lastError: null });
     const persistedHandoff = readPersistedPendingHandoff();
+    const initial = get();
+    // The mount gate and get_state can both resolve after the first keystroke.
+    const keepDraft = () => {
+      const { addressDraft, currentUrl } = get();
+      return addressDraft !== initial.addressDraft || (addressDraft && addressDraft !== currentUrl)
+        ? { addressDraft }
+        : {};
+    };
     try {
       const state = await browserApi.getState();
       if (generation !== snapshotGeneration) return;
@@ -404,6 +433,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
       if (!state.sessionId) {
         set({
           ...INITIAL_BROWSER_SESSION_STATE,
+          ...(!initial.sessionId ? keepDraft() : {}),
           loading: false,
           endedHandoffNotice: persistedHandoff !== null,
         });
@@ -426,21 +456,26 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
           ? persistedHandoff
           : null;
       const endedFromPriorSession = persistedHandoff !== null && !sameSession && mergedHandoff === null;
-      set(
-        applySnapshot(
+      set({
+        ...(initial.sessionId && initial.sessionId !== state.sessionId ? INITIAL_BROWSER_SESSION_STATE : {}),
+        ...applySnapshot(
           { ...state, pendingHandoff: mergedHandoff },
           {
-            loading: false,
+            // Restoring a live session should allow its visible workbench slot
+            // to lay out the page. Respect an explicit hide on the same session.
+            ...(initial.sessionId !== state.sessionId ? { contentVisible: true } : {}),
+            ...(!initial.sessionId || initial.sessionId === state.sessionId ? keepDraft() : {}),
             endedHandoffNotice: endedFromPriorSession,
           },
         ),
-      );
+      });
     } catch (err) {
       if (generation !== snapshotGeneration) return;
       const message = errorMessage(err);
       // 无 session / 命令未就绪：保持空镜像，记录友好错误；若冷重载前存在待交回接管则如实告知会话已结束
       set({
         ...INITIAL_BROWSER_SESSION_STATE,
+        ...keepDraft(),
         loading: false,
         lastError: message,
         error: message,
@@ -453,14 +488,22 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     const parsed = parseLaunchPayload(payload);
     if (!parsed) return;
     void (async () => {
-      if (parsed.takeOver) {
+      const url = typeof parsed.url === 'string' ? parsed.url.trim() : '';
+      const fromAgent = parsed.fromAgent ?? !parsed.takeOver;
+      if (parsed.takeOver && (!url || fromAgent)) {
         await get().takeOver();
       }
-      if (typeof parsed.url === 'string' && parsed.url.length > 0) {
+      if (url) {
         // Workbench 带 URL 的 launch 主要来自 Agent open_app/fallbackLaunch。
         // 来源缺失时 fail-safe 按 Agent 导航，避免私网策略被静默绕过。
-        const fromAgent = parsed.fromAgent ?? !parsed.takeOver;
-        await get().navigate(parsed.url, {
+        if (!fromAgent) {
+          // A user opening the source of another document can redirect an
+          // existing load, just like submitting the address bar.
+          const key = navigationKey(url, true, false);
+          if (get().loading && pendingNavigation?.key !== key) get().stopLoading();
+          if (!get().sessionId) set({ addressDraft: url });
+        }
+        await get().navigate(url, {
           forceUserControl: !fromAgent,
           fromAgent,
         });
@@ -476,16 +519,16 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     }
   },
 
-  openSession: async (url) => {
+  openSession: async (url, opts) => {
     const applied = await runNav(set, get, () =>
-      browserApi.openSession(url, { fromAgent: false }),
+      browserApi.openSession(url, { fromAgent: opts?.fromAgent ?? false }),
     );
     if (!applied) return;
-    const ok = await ensureBrowserContentWindow(get().sessionId);
-    if (ok) set({ contentVisible: true });
+    await get().ensureContent();
   },
 
   closeSession: async () => {
+    const originalSession = get().sessionId;
     const inFlightNavigation = pendingNavigation?.promise;
     if (inFlightNavigation) {
       try {
@@ -494,13 +537,18 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         // Failed navigation may still have created a native window; cleanup continues.
       }
     }
-    snapshotGeneration += 1;
+    const sessionId = get().sessionId;
+    if ((originalSession && originalSession !== sessionId) ||
+        (pendingNavigation && pendingNavigation.promise !== inFlightNavigation)) return;
+    const generation = ++snapshotGeneration;
     pendingNavigation = null;
-    set({ loading: true, lastError: null });
+    set({ loading: true, lastError: null, error: null });
     let closeError: unknown = null;
     try {
-      await browserApi.closeSession(get().sessionId);
+      await browserApi.closeSession(sessionId);
+      if (sessionId) markBrowserSessionClosed(sessionId);
     } catch (err) {
+      if (generation !== snapshotGeneration || get().sessionId !== sessionId) return;
       const message = errorMessage(err);
       // NOT_FOUND = 后端早已无此 session（幂等关闭），不算失败也不留横幅
       if (!message.startsWith('NOT_FOUND')) {
@@ -509,11 +557,15 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         closeError = err;
       }
     }
+    // The host can emit closed and the workbench can reopen before invoke
+    // resolves. The legacy content window label is shared across sessions.
+    if (generation !== snapshotGeneration || get().sessionId !== sessionId) return;
     try {
       await closeBrowserContentWindow();
     } catch {
       /* ignore */
     }
+    if (generation !== snapshotGeneration || get().sessionId !== sessionId) return;
     set({
       ...INITIAL_BROWSER_SESSION_STATE,
       loading: false,
@@ -528,7 +580,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     if (!trimmed) return;
     const forceUserControl = opts?.forceUserControl !== false;
     const fromAgent = opts?.fromAgent ?? false;
-    const key = `${forceUserControl ? 'user' : 'agent'}:${fromAgent}:${browserApi.normalizeNavigationInput(trimmed)}`;
+    const key = navigationKey(trimmed, forceUserControl, fromAgent);
     if (pendingNavigation) {
       if (pendingNavigation.key === key) return pendingNavigation.promise;
       throw new BrowserApiError('browser_navigate', browserMessages.busy(), 'BROWSER_BUSY');
@@ -545,8 +597,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
           { forceUserControl },
         );
         if (!applied) return;
-        const ok = await ensureBrowserContentWindow(get().sessionId);
-        if (ok) set({ contentVisible: true });
+        await get().ensureContent();
         return;
       }
       // 用户导航硬打断 agent（design §2 UX）；agent app_command 传 forceUserControl:false
@@ -593,7 +644,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     // 让停止后的下一次 back/forward/navigate 立即可用
     snapshotGeneration += 1;
     pendingNavigation = null;
-    set({ loading: false });
+    set({ loading: false, pendingAnchorReveal: null });
   },
 
   takeOver: async () => {
@@ -807,15 +858,17 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     }
   },
 
-  createTab: async (url = 'about:blank') => {
+  createTab: async (url = 'about:blank', opts) => {
     const sessionId = get().sessionId;
     if (!sessionId) {
-      await get().openSession(url === 'about:blank' ? undefined : url);
+      // The empty shell already is a blank page. Opening without a URL would
+      // navigate to the host's sample website before the user typed anything.
+      if (url !== 'about:blank') await get().openSession(url, opts);
       return;
     }
     const command = ++tabCommandGeneration;
     try {
-      const created = await browserApi.newTab(sessionId, url);
+      const created = await browserApi.newTab(sessionId, url, opts);
       if (get().sessionId !== sessionId || command !== tabCommandGeneration) return;
       const tabs = get().tabs.filter((tab) => tab.tabId !== created.tabId)
         .map((tab) => ({ ...tab, active: false }));
@@ -863,6 +916,9 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
             ? resultObj.remaining_count
             : undefined;
       const closed = resultObj?.closed === true;
+      if (result === false || resultObj?.closed === false) {
+        throw new BrowserApiError('browser_close_tab', browserMessages.commandFailed('browser_close_tab'));
+      }
       if (remainingCount === 0) {
         get().reset();
         return;
@@ -895,9 +951,11 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     const current = get();
     const sessionId = current.sessionId;
     if (!sessionId) return;
+    const generation = ++snapshotGeneration;
     set({ loading: true, lastError: null, error: null });
     try {
       const snapshot = await browserApi.reconnectRemote(sessionId, current.currentUrl || undefined);
+      if (generation !== snapshotGeneration || get().sessionId !== sessionId) return;
       set(
         applySnapshot(snapshot, {
           loading: false,
@@ -906,6 +964,7 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         }),
       );
     } catch (err) {
+      if (generation !== snapshotGeneration || get().sessionId !== sessionId) throw err;
       const message = errorMessage(err);
       set({
         loading: false,
@@ -946,18 +1005,23 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
   setScreencastFrame: (frame) => set({ screencastFrame: frame }),
 
   showContent: async () => {
-    const ok = await showBrowserContentWindow(get().sessionId);
+    const sessionId = get().sessionId;
+    const ok = await showBrowserContentWindow(sessionId);
+    if (get().sessionId !== sessionId) return false;
     set({ contentVisible: ok });
     return ok;
   },
 
   hideContent: async () => {
-    await hideBrowserContentWindow(get().sessionId);
-    set({ contentVisible: false });
+    const sessionId = get().sessionId;
+    await hideBrowserContentWindow(sessionId);
+    if (get().sessionId === sessionId) set({ contentVisible: false });
   },
 
   ensureContent: async () => {
-    const ok = await ensureBrowserContentWindow(get().sessionId);
+    const sessionId = get().sessionId;
+    const ok = await ensureBrowserContentWindow(sessionId);
+    if (get().sessionId !== sessionId) return false;
     set({ contentVisible: ok });
     return ok;
   },

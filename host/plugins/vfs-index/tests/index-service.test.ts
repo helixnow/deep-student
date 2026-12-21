@@ -720,6 +720,79 @@ describe('Rust vfs/indexing.rs VfsFullIndexingService', () => {
     expect(getIndexState(db, 'res_stuck')!.state).toBe(INDEX_STATE_INDEXING);
   });
 
+  it.each(['edit', 'disable', 'delete', 'recreate', 'newer generation', 'updated unit'])(
+    'rejects a stale text publication after Lance append (%s) and preserves the winner',
+    async event => {
+      const { db } = freshDb();
+      insertResource(db, 'res_race', 'The original text is long enough to yield an embedding.');
+      const store = fakeStore();
+      const append = store.writeChunks;
+      store.writeChunks = async (modality, rows) => {
+        await append(modality, rows);
+        const resourceId = 'res_race';
+        if (event === 'edit') {
+          db.run("UPDATE resources SET hash='new_hash', data='new text', index_state='pending' WHERE id=?1", [resourceId]);
+        } else if (event === 'disable') {
+          db.run("UPDATE resources SET index_state='disabled' WHERE id=?1", [resourceId]);
+        } else if (event === 'delete') {
+          db.run("UPDATE resources SET deleted_at=900, index_state='disabled' WHERE id=?1", [resourceId]);
+        } else if (event === 'recreate') {
+          db.run("UPDATE resources SET created_at=99, index_state='pending' WHERE id=?1", [resourceId]);
+        } else if (event === 'newer generation') {
+          db.run("UPDATE vfs_index_units SET text_generation=5, text_state='indexed' WHERE resource_id=?1", [resourceId]);
+          db.run("UPDATE resources SET index_state='indexed' WHERE id=?1", [resourceId]);
+        } else {
+          db.run("UPDATE vfs_index_units SET text_content='revised in place' WHERE resource_id=?1", [resourceId]);
+        }
+      };
+      await expect(service(db, store).indexResource('res_race')).rejects.toThrow('Text index input changed');
+      expect(store.discarded).toEqual([store.rows.map(row => row.embedding_id)]);
+      expect(store.guarded).toHaveLength(0);
+      expect(db.pluck('SELECT COUNT(*) FROM vfs_index_segments')).toBe(0);
+      expect(getUnitsByResource(db, 'res_race')[0]?.textGeneration).toBe(event === 'newer generation' ? 5 : 0);
+      const state = getIndexState(db, 'res_race')!.state;
+      if (event === 'disable' || event === 'delete') expect(state).toBe('disabled');
+      if (event === 'newer generation') expect(state).toBe('indexed');
+      if (event === 'edit' || event === 'recreate') expect(state).toBe('pending');
+    },
+  );
+
+  it('keeps the new revision pending when the source changes during asynchronous cleanup', async () => {
+    const { db } = freshDb();
+    insertResource(db, 'res_cleanup', 'A text long enough to yield a primary segment before cleanup.');
+    const store = fakeStore();
+    store.deleteByUnitExceptIds = async () => {
+      db.run("UPDATE resources SET hash='after', data='changed', index_state='pending' WHERE id='res_cleanup'");
+      return 0;
+    };
+    await expect(service(db, store).indexResource('res_cleanup')).rejects.toThrow('Text index input changed');
+    expect(getIndexState(db, 'res_cleanup')?.state).toBe('pending');
+  });
+
+  it('does not publish or retain the remaining staged pages when another job wins an additional unit', async () => {
+    const { db } = freshDb();
+    const resourceId = 'res_page_race';
+    const text = 'A primary page long enough to index before additional pages.';
+    insertResource(db, resourceId, text);
+    const owner = bindRealOwner(db);
+    const units = [0, 1, 2].map(unitIndex => owner.embeddingUnits.create(db, {
+      resourceId, unitIndex, imageBlobHash: null, imageMimeType: null,
+      textContent: unitIndex === 0 ? text : `Additional page ${unitIndex} with enough text to index.`, textSource: 'native',
+    }));
+    const store = fakeStore();
+    const append = store.writeChunks;
+    store.writeChunks = async (modality, rows) => {
+      await append(modality, rows);
+      if (rows.some(row => row.unit_id === units[1]!.id)) {
+        db.run("UPDATE vfs_index_units SET text_generation=7, text_state='indexed' WHERE id=?1", [units[1]!.id]);
+        db.run("UPDATE resources SET index_state='indexed' WHERE id=?1", [resourceId]);
+      }
+    };
+    await expect(service(db, store).indexResource(resourceId)).rejects.toThrow('Text index input changed');
+    expect(store.discarded).toEqual([store.rows.filter(row => row.unit_id !== units[0]!.id).map(row => row.embedding_id)]);
+    expect(getUnitsByResource(db, resourceId).map(unit => unit.textGeneration)).toEqual([3, 7, 0]);
+  });
+
   it('index_resource_writes_segments_with_the_lance_embedding_ids', async () => {
     const { db } = freshDb();
     insertResource(db, 'res_full', 'Alpha beta gamma. Delta epsilon zeta.');
@@ -799,6 +872,28 @@ describe('Rust vfs/indexing.rs VfsFullIndexingService', () => {
     expect(getIndexState(db, 'res_delete')!.state).toBe(INDEX_STATE_PENDING);
   });
 
+  it('notifies search after removing old units and before the replacement is indexed', async () => {
+    const { db } = freshDb();
+    const id = 'res_search_refresh';
+    insertResource(db, id, 'Lecture notes for the search index.');
+    const changes: unknown[] = [];
+    const full = service(db, fakeStore(), {
+      events: {
+        emit(channel, payload) {
+          changes.push({ channel, payload, units: getUnitsByResource(db, id).length });
+        },
+      },
+    });
+    await full.deleteResourceIndex(id);
+    await full.indexResource(id);
+    expect(changes).toEqual([]);
+    await full.reindexResource(id);
+    expect(changes).toEqual([{
+      channel: 'vfs-index-progress', payload: { type: 'index_cleared', resourceId: id }, units: 0,
+    }]);
+    expect(getUnitsByResource(db, id).length).toBeGreaterThan(0);
+  });
+
   it('prepare_units_without_embedding_tries_each_resource_once', () => {
     const { db } = freshDb();
     insertResource(db, 'res_prepare', 'content');
@@ -832,6 +927,31 @@ describe('Rust vfs/indexing.rs VfsFullIndexingService', () => {
     await full.deleteResourceIndex('res_prepare_stamp');
     expect(full.prepareUnitsWithoutEmbedding(10)).toBe(1);
     expect(calls).toBe(3);
+  });
+
+  it('releases unstarted claims on host exit without consuming retries', async () => {
+    const { db } = freshDb();
+    for (const id of ['res_a', 'res_b', 'res_c']) insertResource(db, id, 'Batch content ' + id);
+    const store = fakeStore();
+    const index = service(db, store);
+    // Both workers have passed embedding and started committing vectors.
+    // Hold the first commit so the third resource is still waiting at exit.
+    const write = store.writeChunks.bind(store);
+    let release!: () => void;
+    const bothWriting = new Promise<void>(resolve => { release = resolve; });
+    store.writeChunks = async (modality, rows) => {
+      await write(modality, rows);
+      if (store.rows.length === 2) {
+        index.markExiting();
+        release();
+      }
+      await bothWriting;
+    };
+    await index.processPendingBatch(3);
+    const states = ['res_a', 'res_b', 'res_c'].map(id => getIndexState(db, id)!.state);
+    expect(states.sort()).toEqual(['indexed', 'indexed', 'pending']);
+    expect(await index.processPendingBatch(3)).toEqual([0, 0]);
+    expect(await service(db).processPendingBatch(3)).toEqual([1, 0]);
   });
 
   it('process_pending_batch_claims_and_indexes_pending_resources', async () => {
@@ -1120,5 +1240,48 @@ describe('Rust indexing.rs::index_resource_with_options unit sync and folder rou
     expect(store.rows.length).toBeGreaterThan(0);
     // Rust indexing.rs:2535 passes None here, so these rows fail lance `folder_id IN (...)` filters.
     expect(store.rows.every(row => row.folder_id === 'fld_rf')).toBe(true);
+  });
+});
+
+describe('memory index timestamp recovery', () => {
+  function seedLegacy(db: DatabaseHandle, id: string, state = 'indexed') {
+    insertResource(db, id, 'current content', { state, sourceId: 'note_' + id });
+    db.run(`INSERT INTO notes (id, resource_id, title, created_at, updated_at)
+      VALUES (?1, ?2, '旧记忆', '2026-12-20', '2026-12-20')`, ['note_' + id, id]);
+    db.run("UPDATE resources SET index_hash='mem_handler_123456789' WHERE id=?1", [id]);
+    db.run(`INSERT INTO vfs_index_units (id,resource_id,unit_index,text_content,text_required,text_state,
+      mm_required,mm_state,created_at,updated_at)
+      VALUES (?1, ?2, 0, 'obsolete content', 1, 'indexed', 0, 'disabled', 1, 1)`, ['unit_' + id, id]);
+  }
+
+  it('queues only live enabled notes, removes obsolete units, and is idempotent', () => {
+    const { db } = freshDb();
+    seedLegacy(db, 'legacy');
+    seedLegacy(db, 'disabled', 'disabled');
+    seedLegacy(db, 'removed');
+    db.run("UPDATE notes SET deleted_at='2026-12-21' WHERE id='note_removed'");
+    seedLegacy(db, 'current');
+    markIndexed(db, 'current', 'hash-current');
+    expect(VfsFullIndexingService.recoverStuckIndexing(db)).toBe(1);
+    expect(getIndexState(db, 'legacy')).toMatchObject({ state: 'pending', hash: null });
+    expect(getUnitsByResource(db, 'legacy')).toEqual([]);
+    expect(getIndexState(db, 'disabled')?.state).toBe('disabled');
+    for (const id of ['disabled', 'removed', 'current']) expect(getUnitsByResource(db, id)).toHaveLength(1);
+    expect(VfsFullIndexingService.recoverStuckIndexing(db)).toBe(0);
+  });
+
+  it('rolls back a failed purge before changing the timestamp or exposing stale rows', () => {
+    const { db } = freshDb();
+    seedLegacy(db, 'legacy_a');
+    seedLegacy(db, 'legacy_b');
+    db.exec(`CREATE TRIGGER fail_legacy_purge BEFORE DELETE ON vfs_index_units
+      WHEN OLD.resource_id = 'legacy_b' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;`);
+    expect(() => VfsFullIndexingService.recoverStuckIndexing(db)).toThrow(/injected failure/);
+    for (const id of ['legacy_a', 'legacy_b']) {
+      expect(getIndexState(db, id)?.hash).toBe('mem_handler_123456789');
+      expect(getUnitsByResource(db, id)).toHaveLength(1);
+    }
+    db.exec('DROP TRIGGER fail_legacy_purge');
+    expect(VfsFullIndexingService.recoverStuckIndexing(db)).toBe(2);
   });
 });

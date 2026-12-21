@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Check } from '@phosphor-icons/react';
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/shad/Popover';
 import { DsButton } from '@/components/ui/DsButton';
+import { handlePlaybackMenuKeyDown } from './mediaShortcuts';
 import { cn } from '@/utils/cn';
 import { PLAYBACK_RATES } from './useMediaPlayback';
 
@@ -42,6 +43,8 @@ export const PlaybackRateMenu: React.FC<PlaybackRateMenuProps> = ({
           size="sm"
           ref={triggerRef}
           aria-label={label}
+          aria-description={formatRate(rate)}
+          aria-haspopup="menu"
           title={label}
           className={cn(
             'min-w-[var(--touch-target-size)] shrink-0 px-1.5 text-xs font-medium tabular-nums sm:px-2 lg:min-w-0',
@@ -64,17 +67,7 @@ export const PlaybackRateMenu: React.FC<PlaybackRateMenuProps> = ({
           role="menu"
           aria-label={label}
           className="grid gap-0.5 max-sm:grid-cols-3 [@media(max-height:520px)]:grid-cols-3"
-          onKeyDown={(event) => {
-            const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitemradio"]'));
-            const index = items.indexOf(document.activeElement as HTMLElement);
-            if (index < 0) return;
-            const columns = getComputedStyle(event.currentTarget).gridTemplateColumns.split(' ').length;
-            const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowDown: columns, ArrowUp: -columns }[event.key];
-            if (delta == null) return;
-            event.preventDefault();
-            event.stopPropagation();
-            items[(index + delta + items.length) % items.length]?.focus();
-          }}
+          onKeyDown={handlePlaybackMenuKeyDown}
         >
           {PLAYBACK_RATES.map((option) => (
             <DsButton

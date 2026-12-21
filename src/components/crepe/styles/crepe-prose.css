@@ -9,18 +9,23 @@
 /* stylelint-disable selector-class-pattern */
 
 /* ===== Block Rhythm ===== */
-.crepe-editor-wrapper .ProseMirror > * + * {
+
+/* Crepe prepends a temporary widget while a text caret exists. Exclude
+   it from the block rhythm so switching to a block selection cannot move
+   the document beneath the pointer. */
+.crepe-editor-wrapper .ProseMirror > :where(:not(.prosemirror-virtual-cursor)) + * {
   margin-top: var(--notes-block-gap, 0.4em);
 }
 
-.crepe-editor-wrapper .milkdown .ProseMirror > :is(h1, h2, h3, h4, h5, h6):first-child {
+.crepe-editor-wrapper .milkdown .ProseMirror > :is(h1, h2, h3, h4, h5, h6):first-child,
+.crepe-editor-wrapper .milkdown .ProseMirror > :where(.prosemirror-virtual-cursor):first-child + :is(h1, h2, h3, h4, h5, h6) {
   margin-top: 0.4em;
 }
 
 /* Callouts & code blocks breathe slightly wider than body paragraphs */
-.crepe-editor-wrapper .ProseMirror > * + blockquote,
-.crepe-editor-wrapper .ProseMirror > * + pre,
-.crepe-editor-wrapper .ProseMirror > * + .milkdown-code-block {
+.crepe-editor-wrapper .ProseMirror > :where(:not(.prosemirror-virtual-cursor)) + blockquote,
+.crepe-editor-wrapper .ProseMirror > :where(:not(.prosemirror-virtual-cursor)) + pre,
+.crepe-editor-wrapper .ProseMirror > :where(:not(.prosemirror-virtual-cursor)) + .milkdown-code-block {
   margin-top: var(--notes-callout-gap, 1em);
 }
 
@@ -40,24 +45,120 @@
   background: var(--notes-selection-bg, hsl(var(--primary) / 14%));
 }
 
-/* Node selection outline + soft tint (avoids broad [class*="selected"] invalidation key) */
-.crepe-editor-wrapper .milkdown .ProseMirror .ProseMirror-selectednode {
-  outline: 2px solid hsl(var(--primary) / 45%);
-  outline-offset: 2px;
-  background: var(--notes-block-selected-bg, hsl(var(--primary) / 14%));
+/* Selection is a wash on content, not a focus ring around the layout box.
+   Scope these tokens to the editor and its portalled menu, not all .selected
+   elements (slash tabs, listbox options and controls have their own states). */
+.crepe-editor-wrapper,
+[data-block-menu-range='true'] {
+  --ds-selection-wash: hsl(var(--primary) / 10%);
+  --ds-selection-media: hsl(var(--primary) / 16%);
 }
 
-.crepe-editor-wrapper [data-selected],
-.crepe-editor-wrapper .selected {
-  background: var(--notes-block-selected-bg, hsl(var(--primary) / 14%));
+.dark .crepe-editor-wrapper,
+.dark [data-block-menu-range='true'] {
+  --ds-selection-wash: hsl(var(--primary) / 19%);
+  --ds-selection-media: hsl(var(--primary) / 25%);
 }
 
-.crepe-editor-wrapper .selectedCell,
-.crepe-editor-wrapper .tableWrapper .selectedCell,
-.crepe-editor-wrapper td.selectedCell,
-.crepe-editor-wrapper th.selectedCell {
-  background: var(--notes-block-selected-bg, hsl(var(--primary) / 14%));
-  border-color: hsl(var(--primary));
+.crepe-editor-wrapper .milkdown .ProseMirror :is(.ProseMirror-selectednode, .ds-block-selected),
+.crepe-editor-wrapper :where(.milkdown) .ProseMirror .milkdown-code-block.selected {
+  outline: none;
+  border-radius: 5px;
+  background-color: var(--ds-selection-wash);
+}
+
+.crepe-editor-wrapper .ProseMirror .ds-block-selected {
+  box-shadow: none;
+}
+
+/* Bleed past the glyphs without changing text wrapping or drag geometry.
+   Keep ::before free for the slash placeholder and heading hints. */
+.crepe-editor-wrapper .milkdown .ProseMirror > :where(p, h1, h2, h3, h4, h5, h6).ds-block-selected {
+  position: relative;
+  background-color: transparent;
+}
+
+.crepe-editor-wrapper .milkdown .ProseMirror > :where(p, h1, h2, h3, h4, h5, h6).ds-block-selected::after {
+  content: '';
+  pointer-events: none;
+  position: absolute;
+  inset: -2px -6px;
+  background-color: var(--ds-selection-wash);
+  border-radius: 5px;
+}
+
+/* Leave text selection visible when editing text. Do not paint it a second
+   time across an explicitly selected block or a selected cell. */
+.crepe-editor-wrapper .milkdown .ProseMirror :is(.ProseMirror-selectednode, .selectedCell)::selection,
+.crepe-editor-wrapper .milkdown .ProseMirror :is(.ProseMirror-selectednode, .selectedCell) ::selection {
+  background: transparent;
+}
+
+.crepe-editor-wrapper :where(.milkdown) .ProseMirror :is(.milkdown-image-block, .milkdown-image-inline):is(.selected, .ds-block-selected, .ProseMirror-selectednode) {
+  background: transparent;
+  outline: none;
+}
+
+.crepe-editor-wrapper :where(.milkdown) .ProseMirror :is(.milkdown-image-inline, .milkdown-image-block):is(.selected, .ds-block-selected, .ProseMirror-selectednode) img,
+.crepe-editor-wrapper .milkdown .ProseMirror img.ProseMirror-selectednode {
+  filter: brightness(0.88) saturate(0.9);
+  border-radius: 6px;
+  outline: none;
+}
+
+/* The selection filter creates a stacking context on the later img sibling.
+   Keep the caption action above it without blocking taps elsewhere. */
+.crepe-editor-wrapper .milkdown-image-block > .image-wrapper > .operation {
+  z-index: 1;
+}
+
+.crepe-editor-wrapper :where(.milkdown .ProseMirror) .milkdown-image-block.selected > .image-wrapper::before {
+  content: none;
+}
+
+.crepe-editor-wrapper :where(.milkdown .ProseMirror) .milkdown-image-block.selected > .image-edit::before,
+.crepe-editor-wrapper :where(.milkdown .ProseMirror) .milkdown-image-inline.empty.selected {
+  background: var(--ds-selection-media);
+  border-radius: 6px;
+  pointer-events: none;
+}
+
+/* Tint the selected cells once, preserving the original table grid. */
+.crepe-editor-wrapper .milkdown .milkdown-table-block :is(th, td):has(.ProseMirror-selectednode) {
+  outline: none;
+}
+
+.crepe-editor-wrapper .milkdown .ProseMirror .selectedCell::after {
+  background-color: var(--ds-selection-media);
+  opacity: 1;
+  pointer-events: none;
+}
+
+.crepe-editor-wrapper :where(.milkdown) .ProseMirror .milkdown-table-block:is(.ds-block-selected, .ProseMirror-selectednode) {
+  background: transparent;
+}
+
+.crepe-editor-wrapper :where(.milkdown) .ProseMirror .milkdown-table-block:is(.ds-block-selected, .ProseMirror-selectednode) :is(td, th),
+.crepe-editor-wrapper .milkdown .milkdown-table-block :is(td, th):has(.ProseMirror-selectednode):where(:not(.selectedCell)) {
+  background-image: linear-gradient(var(--ds-selection-wash), var(--ds-selection-wash));
+}
+
+/* A divider stays a line, even while selected. */
+.crepe-editor-wrapper .milkdown .ProseMirror hr:is(.ProseMirror-selectednode, .ds-block-selected) {
+  border-color: hsl(var(--primary) / 67%);
+  box-shadow: 0 1px var(--ds-selection-media);
+  background: transparent;
+}
+
+.crepe-editor-wrapper .milkdown .ProseMirror hr.ProseMirror-selectednode::before {
+  content: none;
+}
+
+@media (forced-colors: active) {
+  .crepe-editor-wrapper :where(.milkdown) .ProseMirror :is(.ProseMirror-selectednode, .ds-block-selected, .selectedCell, .milkdown-code-block.selected, .milkdown-image-block.selected, .milkdown-image-inline.selected) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 /* ===== Headings (em ladder from notes-typography.css, 0,3,1 beats Crepe reset) ===== */
@@ -461,7 +562,8 @@
 .crepe-editor-wrapper .image-block.selected,
 .crepe-editor-wrapper milkdown-image-block.selected,
 .crepe-editor-wrapper [data-type='image'].selected {
-  border-color: hsl(var(--primary));
+  border-color: var(--notes-hairline, hsl(var(--border)));
+  filter: brightness(0.88);
 }
 
 /* ===== KaTeX Inline & Display Math (overrides @layer crepe-vendor blue primary & bottom align) ===== */
@@ -542,3 +644,13 @@
   content: var(--ds-ph-todo);
 }
 /* stylelint-enable selector-class-pattern */
+
+.crepe-editor-wrapper .ds-block-preedit {
+  position: absolute;
+  z-index: 2;
+  padding-inline: 3px;
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+  caret-color: currentcolor;
+  border-radius: 3px;
+}

@@ -1,6 +1,6 @@
 import JSZip from 'jszip';
-import { describe, expect, it } from 'vitest';
-import { loadEpubBook, renderEpubChapter, resolveEpubNavigation, searchEpubBook } from '../epubReaderModel';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadEpubBook, markEpubSearchHits, renderEpubChapter, resolveEpubNavigation, searchEpubBook } from '../epubReaderModel';
 
 async function createMinimalEpub(): Promise<string> {
   const zip = new JSZip();
@@ -31,6 +31,89 @@ async function createMinimalEpub(): Promise<string> {
 }
 
 describe('epubReaderModel', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('decodes Chinese anchors from navigation documents and body links exactly once', async () => {
+    const zip = await JSZip.loadAsync(await createMinimalEpub(), { base64: true });
+    zip.file('OPS/nav.xhtml', '<nav><a href="text/chapter-2.xhtml">Chapter Two</a><a href="text/chapter-2.xhtml#%E6%AE%B5%E8%90%BD">段落</a></nav>');
+    const book = await loadEpubBook(await zip.generateAsync({ type: 'base64' }));
+    expect(book.chapters[1].title).toBe('Chapter Two');
+    expect(book.toc[1]).toMatchObject({ chapterIndex: 1, fragment: '段落' });
+    expect(resolveEpubNavigation(book, 0, '#%E6%AE%B5%E8%90%BD')).toEqual({ chapterIndex: 0, fragment: '段落' });
+    expect(resolveEpubNavigation(book, 0, '../text/chapter-2.xhtml#%2520')).toEqual({ chapterIndex: 1, fragment: '%20' });
+    expect(resolveEpubNavigation(book, 1, '#100%')).toEqual({ chapterIndex: 1, fragment: '100%' });
+  });
+
+  it('uses an EPUB 2 NCX or the chapter headings when optional navigation is unavailable', async () => {
+    const zip = await JSZip.loadAsync(await createMinimalEpub(), { base64: true });
+    const opf = await zip.file('OPS/package.opf')!.async('string');
+    zip.file('OPS/package.opf', opf.replace('nav.xhtml', 'absent.xhtml')
+      .replace('</manifest>', '<item id="toc" href="toc.ncx" media-type="application/x-dtbncx+xml"/></manifest>'));
+    zip.file('OPS/toc.ncx', '<ncx><navMap><navPoint><navLabel><text>书签</text></navLabel><content src="text/chapter-2.xhtml#%E8%8A%82"/></navPoint></navMap></ncx>');
+    const book = await loadEpubBook(await zip.generateAsync({ type: 'base64' }));
+    expect(book.toc).toMatchObject([{ chapterIndex: 1, fragment: '节', title: '书签' }]);
+    zip.file('OPS/toc.ncx', '<ncx><broken>');
+    const fallback = await loadEpubBook(await zip.generateAsync({ type: 'base64' }));
+    expect(fallback.toc.map(entry => entry.title)).toEqual(['Chapter One', 'Chapter Two']);
+    zip.file('OPS/package.opf', '<package><broken>');
+    await expect(loadEpubBook(await zip.generateAsync({ type: 'base64' }))).rejects.toThrow('Invalid EPUB package');
+  });
+
+  it('resolves embedded and linked CSS relative to their owners and reuses the same offline image', async () => {
+    const book = await loadEpubBook(await createMinimalEpub());
+    book.zip.file('OPS/assets/图 1.png', new Uint8Array([1, 2]));
+    book.zip.file('OPS/styles/book.css', '.linked { background-image: url("../assets/图 1.png"); }');
+    book.zip.file(book.chapters[0].path, `<html xml:lang="zh-Hans"><head>
+      <link rel="stylesheet" href="../styles/book.css">
+      <style>.inline { background: url('../assets/图%201.png'); }</style></head>
+      <body><p style="background-image:url(../assets/图%201.png)">插图</p>
+      <img alt="图" src="../assets/图%201.png">
+      <svg><image xlink:href="../assets/图%201.png"/></svg></body></html>`);
+    const create = vi.fn(() => 'blob:offline');
+    vi.stubGlobal('URL', class extends URL { static createObjectURL = create; });
+    const rendered = await renderEpubChapter(book, 0, { theme: 'light', fontScale: 1 });
+    const doc = new DOMParser().parseFromString(rendered.srcDoc, 'text/html');
+    expect(doc.documentElement.lang).toBe('zh-Hans');
+    expect(rendered.srcDoc).not.toContain('../assets/');
+    expect(rendered.srcDoc.match(/blob:offline/g)).toHaveLength(5);
+    expect(rendered.objectUrls).toEqual(['blob:offline']);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves responsive picture sources without splitting the comma in a data URI', async () => {
+    const book = await loadEpubBook(await createMinimalEpub());
+    book.zip.file('OPS/text/icon.png', new Uint8Array([1]));
+    book.zip.file(book.chapters[0].path, `<picture>
+      <source srcset="icon.png 240w, missing.png 480w">
+      <img src="icon.png" srcset="data:image/png;base64,AA== 1x, icon.png 2x">
+      </picture><img srcset="absent.png">`);
+    vi.stubGlobal('URL', class extends URL { static createObjectURL = () => 'blob:image'; });
+    const { srcDoc, objectUrls } = await renderEpubChapter(book, 0, { theme: 'light', fontScale: 1 });
+    const doc = new DOMParser().parseFromString(srcDoc, 'text/html');
+    expect(doc.querySelector('source')?.srcset).toBe('blob:image 240w');
+    expect(doc.querySelector('img')?.srcset).toBe('data:image/png;base64,AA== 1x, blob:image 2x');
+    expect(doc.querySelector('body > img')?.hasAttribute('srcset')).toBe(false);
+    expect(objectUrls).toEqual(['blob:image']);
+  });
+
+  it('releases URLs allocated before a later resource fails to decode', async () => {
+    const book = await loadEpubBook(await createMinimalEpub());
+    book.zip.file(book.chapters[0].path, '<img src="a.jpg"><img src="b.jpg">');
+    book.zip.file('OPS/text/a.jpg', new Uint8Array([1]));
+    book.zip.file('OPS/text/b.jpg', new Uint8Array([2]));
+    vi.spyOn(book.zip.file('OPS/text/b.jpg')!, 'async').mockRejectedValueOnce(new Error('decode failed'));
+    const revoke = vi.fn();
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = () => 'blob:partial';
+      static revokeObjectURL = revoke;
+    });
+    await expect(renderEpubChapter(book, 0, { theme: 'light', fontScale: 1 })).rejects.toThrow('decode failed');
+    expect(revoke).toHaveBeenCalledWith('blob:partial');
+  });
+
   it('loads metadata, spine and EPUB 3 navigation', async () => {
     const book = await loadEpubBook(await createMinimalEpub());
 
@@ -64,6 +147,32 @@ describe('epubReaderModel', () => {
       [1, 0],
       [1, 1],
     ]);
+  });
+
+  it('limits a single dense text node, groups wrapped hits and keeps SVG lettering intact', () => {
+    const doc = new DOMParser().parseFromString(
+      '<p>before</p><svg><text>1.2</text></svg><p>1.<em>2</em> ' + '1.2 '.repeat(500) + '</p><p>after</p>',
+      'text/html',
+    );
+    const hits = markEpubSearchHits(doc, '1.2', 400);
+    expect(hits).toHaveLength(400);
+    expect(hits[0]).toEqual([doc.querySelector('svg text')]);
+    expect(doc.querySelector('svg mark')).toBeNull();
+    expect(hits[1].map(node => node.textContent)).toEqual(['1.', '2']);
+    expect(doc.querySelectorAll('mark')).toHaveLength(400);
+    expect(doc.body.textContent?.match(/1\.2/g)).toHaveLength(502);
+  });
+
+  it('matches whitespace across a line wrap and points to the requested occurrence in each excerpt', async () => {
+    const book = await loadEpubBook(await createMinimalEpub());
+    book.zip.file(book.chapters[0].path, '<p>Deep   <b>study</b> and Deep study.</p>');
+    const hits = await searchEpubBook(book, 'deep study');
+    expect(hits.map(hit => hit.excerpt.slice(hit.matchStart, hit.matchStart + hit.matchLength)))
+      .toEqual(['Deep   study', 'Deep study']);
+    expect(hits[1].matchStart).toBeGreaterThan(hits[0].matchStart);
+    const controller = new AbortController();
+    controller.abort();
+    expect(await searchEpubBook(book, 'Deep', controller.signal)).toEqual([]);
   });
 
   it('keeps text inside SVG searchable', async () => {

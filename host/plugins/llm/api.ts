@@ -171,7 +171,8 @@ export interface LlmOcrPages {
   /** call_ocr_page_with_fallback: per-engine page OCR, global breaker, 4xx stop, 2×5xx → next, system-OCR whole page. */
   callOcrPageWithFallback(pagePath: string, pageIndex: number, task: OcrTaskType): Promise<ExamSegmentationCard[]>;
   /** test_ocr_with_engine (remote engines only; native system OCR is the caller's performSystemOcr branch). */
-  testOcrWithEngine(imagePath: string, engineType: OcrEngineType, configId: string | null):
+  testOcrWithEngine(imagePath: string, engineType: OcrEngineType, configId: string | null,
+    expected?: { model: string; vendorId?: string }):
     Promise<{ text: string; regions: import('../llm-providers/api.ts').OcrRegion[] }>;
   /** call_ocr_free_text_with_fallback: progressive hedging over all free-text candidates. */
   callOcrFreeTextWithFallback(imagePath: string): Promise<string>;
@@ -302,6 +303,8 @@ export interface LlmStreamEvents {
 }
 export const llmStreamEventsService = { name: 'llmStreamEvents', version: '1.0.0' } as const;
 export interface UnifiedModel2StreamInput {
+  /** Host-only permission and revision guard. Checked again for each transport attempt. */
+  isDeliveryCurrent?: () => boolean;
   /** A local desktop grant only covers the selected provider, endpoint, protocol and model. */
   desktopScope?: string;
   context: Record<string, import('../../platform/errors/api.ts').JsonValue>;

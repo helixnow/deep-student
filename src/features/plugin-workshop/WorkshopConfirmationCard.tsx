@@ -27,7 +27,8 @@ export interface WorkshopConfirmationCardProps {
 }
 
 
-// The one decision of a stage is DsButton variant="primary" (solid, 2026-11 ruling D1: one primary per card/view).
+/** Actions containing a work name or a command may need several lines, even on a wide split screen. */
+export const namedActionClass = 'min-w-0 max-w-full !h-auto min-h-[var(--touch-target-size)] lg:min-h-[var(--button-height-sm)] [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] !whitespace-normal py-1.5 !leading-snug [overflow-wrap:anywhere]';
 
 /** Section label inside the card: small, quiet, never larger than the card title. */
 export function WorkshopSectionLabel({ children }: { children: React.ReactNode }) {
@@ -247,6 +248,14 @@ export function WorkshopConfirmationCard(props: WorkshopConfirmationCardProps) {
 
 function ConfirmationContent({ item, busy, error, embedded = false, onAction, onRepair, onRefresh, askSettings }: WorkshopConfirmationCardProps & { askSettings: boolean }) {
   const { t } = useTranslation('plugin_manager');
+  const lastDecision = React.useRef<HTMLButtonElement | null>(null);
+  React.useLayoutEffect(() => {
+    if (busy) return;
+    const button = lastDecision.current;
+    lastDecision.current = null;
+    if (error && button?.isConnected && document.activeElement === document.body
+      && !button.closest('[inert], [data-wb-window-id][data-focused="false"]')) button.focus();
+  }, [busy, error]);
   const allowed = workshopActions(item.phase);
   const retryable = workshopRetryable(item);
   const deciding = item.phase === 'proposed' || item.phase === 'ready';
@@ -332,9 +341,14 @@ function ConfirmationContent({ item, busy, error, embedded = false, onAction, on
     const input = action === 'confirm' && askSettings && item.settings
       ? Object.fromEntries(item.settings.map(({ key }) => [key, (values[key] ?? '').trim()])) : undefined;
     return (
-      <DsButton key={action} size="sm" variant={action === 'confirm' ? 'primary' : 'outline'} disabled={busy || (action === 'confirm' && !settingsReady)}
+      <DsButton key={JSON.stringify([item.proposalId, item.revision, item.phase, action])} size="sm" variant={action === 'confirm' ? 'primary' : 'outline'} disabled={busy || (action === 'confirm' && !settingsReady)}
         data-testid={`workshop-action-${action === 'confirm' ? confirmKind : (deciding ? 'decline' : 'stop')}`}
-        onClick={() => (input ? onAction(action, input) : onAction(action))}>
+        onKeyDown={event => { if (event.key === 'Enter' && event.repeat) event.preventDefault(); }}
+        onClick={event => {
+          lastDecision.current = document.activeElement === event.currentTarget ? event.currentTarget : null;
+          if (input) onAction(action, input);
+          else onAction(action);
+        }}>
         {label}
       </DsButton>
     );
@@ -343,7 +357,7 @@ function ConfirmationContent({ item, busy, error, embedded = false, onAction, on
 
   if (embedded) {
     return (
-      <div className="min-w-0 space-y-3" aria-label={t('workshop.label')} data-testid="workshop-card" data-phase={item.phase} data-execution-stage={item.execution?.stage === 'blocked' ? 'blocked' : undefined}>
+      <div className="min-w-0 space-y-3 [overflow-wrap:anywhere]" aria-label={t('workshop.label')} data-testid="workshop-card" data-phase={item.phase} data-execution-stage={item.execution?.stage === 'blocked' ? 'blocked' : undefined}>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h3 className="min-w-0 break-words text-sm font-semibold leading-5">{titleText}</h3>
           {/* Embedded in a chat tool card, whose header already shows the stage: no second badge. */}
@@ -354,10 +368,10 @@ function ConfirmationContent({ item, busy, error, embedded = false, onAction, on
     );
   }
 
-  return <Card className="min-w-0 shadow-none" aria-label={t('workshop.label')} data-testid="workshop-card" data-phase={item.phase} data-execution-stage={item.execution?.stage === 'blocked' ? 'blocked' : undefined}>
+  return <Card className="min-w-0 shadow-none [overflow-wrap:anywhere]" aria-label={t('workshop.label')} data-testid="workshop-card" data-phase={item.phase} data-execution-stage={item.execution?.stage === 'blocked' ? 'blocked' : undefined}>
     <CardHeader className="space-y-2">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <CardTitle className="break-words text-sm">{titleText}</CardTitle>
+        <CardTitle className="min-w-0 text-sm !leading-snug">{titleText}</CardTitle>
         {badge}
       </div>
     </CardHeader>

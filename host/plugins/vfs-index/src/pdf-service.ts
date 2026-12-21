@@ -13,7 +13,7 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { ProcessingProgress, ProcessingStage } from '../api.ts';
 import type { MediaError } from '../../media/api.ts';
 import {
-  cancelMediaRow, getMediaMetadata, getProcessingRow, listFilesWithStatuses,
+  cancelMediaRow, getMediaMetadata, getProcessingRow, listInterruptedFiles, RESTART_RECOVERY_REASON,
   recoveredPendingWriter, setProcessingErrorRow, updateProcessingStatusRow,
 } from '../repository/pdf.ts';
 import { hasRetriableFailure, parseProcessingProgress, processingProgressSnapshot, processingStageFromString, serializeProcessingProgress } from './pdf-processing.ts';
@@ -153,7 +153,7 @@ export class PdfProcessingService {
   private readonly appDataDir: string;
   private runtime: PdfStageRuntime | undefined;
   private readonly logger: LaneLogger | undefined;
-  private readonly running = new Map<string, { controller: AbortController; generation: bigint }>();
+  private readonly running = new Map<string, { controller: AbortController; generation: bigint; mediaType: MediaType }>();
   // A cancelled generation can still be releasing a native/OCR resource.
   private readonly tasks = new Set<Promise<void>>();
   private readonly lifetime = new AbortController();
@@ -190,6 +190,9 @@ export class PdfProcessingService {
     // Rust deserializes through serde: malformed or missing required fields
     // become `ProcessingProgress::default()`; aliases keep old persisted rows.
     const progress = parseProcessingProgress(row.progressJson);
+    if (row.status === 'pending' && row.error === RESTART_RECOVERY_REASON && progress.mediaType === 'pdf') {
+      progress.stage = 'pending';
+    }
     const status: import('../api.ts').ProcessingStatus = {
       fileId,
       stage: row.status ?? 'pending',
@@ -230,6 +233,7 @@ export class PdfProcessingService {
   }
 
   async startPipeline(fileId: string, startFromStage: ProcessingStage | null = null): Promise<void> {
+    if (this.lifetime.signal.aborted) throw new PdfServiceError('Media processing service has stopped');
     const mediaType = this.detectMediaType(fileId);
     const startStage = mediaType === 'audio' || mediaType === 'video'
       ? 'queued'
@@ -241,8 +245,13 @@ export class PdfProcessingService {
       this.logger?.warn(`[MediaProcessingService] Pipeline already running for file: ${fileId}`);
       return;
     }
-    this.running.set(fileId, { controller, generation });
-    this.updateStatus(fileId, startStage, null, null);
+    // All work up to scheduling the timer is synchronous. A failed first
+    // write must leave the prior retryable state and the running slot intact.
+    const previous = mediaType === 'pdf' ? this.getStatus(fileId)?.progress : undefined;
+    this.updateStatus(fileId, startStage, previous === undefined ? null : {
+      stage: startStage, percent: 0, mediaType, readyModes: previous.readyModes, totalPages: previous.totalPages,
+    }, null);
+    this.running.set(fileId, { controller, generation, mediaType });
 
     // Rust :724-735 writes the start stage, then `tokio::spawn`s the task: the
     // caller returns and builds its view from that row before any stage runs.
@@ -263,6 +272,7 @@ export class PdfProcessingService {
     generation: bigint,
   ): Promise<void> {
     try {
+      if (mediaType === 'pdf' && !this.isCurrent(fileId, generation)) return;
       if (this.runtime === undefined) {
         throw new PdfServiceError('PDF stage runtime (F7 pdfium/image codec) is not available');
       }
@@ -387,10 +397,38 @@ export class PdfProcessingService {
 
   cancel(fileId: string): boolean {
     const entry = this.running.get(fileId);
-    if (entry === undefined) return false;
-    this.running.delete(fileId);
-    entry.controller.abort();
-    return true;
+    let stoppingPdf = entry?.mediaType === 'pdf';
+    try {
+      if (entry !== undefined && entry.mediaType !== 'pdf') return true;
+      const row = getProcessingRow(this.db, fileId);
+      if (row === null) return false;
+      // A recovered PDF can wait for a startup gate or a free slot. Ordinary
+      // pending files, already finished jobs and repeat clicks are not tasks.
+      if (entry === undefined && (row.status !== 'pending' || row.error !== RESTART_RECOVERY_REASON
+        || this.detectMediaType(fileId) !== 'pdf')) return false;
+      if (row.status === 'completed' || row.status === 'completed_with_issues' || row.status === 'error') return false;
+      stoppingPdf = true;
+      const progress = parseProcessingProgress(row.progressJson);
+      progress.stage = 'cancelled';
+      progress.mediaType = 'pdf';
+      this.updateStatus(fileId, 'cancelled', progress, null);
+      return true;
+    } catch (error) {
+      if (!stoppingPdf) throw error;
+      // If the status write failed, keep the interruption retryable whenever
+      // the owner still permits an error write. Never continue making requests.
+      try {
+        setProcessingErrorRow(this.db, fileId, 'PDF 处理已停止，但取消状态保存失败，可重试', Date.now());
+      } catch (writeError) {
+        this.logger?.error(`[PdfProcessingService] Failed to persist cancellation for ${fileId}: ${messageOf(writeError)}`);
+      }
+      throw error;
+    } finally {
+      if (entry !== undefined) {
+        this.running.delete(fileId);
+        entry.controller.abort();
+      }
+    }
   }
 
   cancelMedia(fileId: string): boolean {
@@ -429,7 +467,7 @@ export class PdfProcessingService {
     const startStage: ProcessingStage = mediaType === 'pdf'
       ? 'ocr_processing'
       : mediaType === 'image' ? 'image_compression' : 'queued';
-    this.updateStatus(fileId, 'pending', null, null);
+    if (mediaType !== 'pdf') this.updateStatus(fileId, 'pending', null, null);
     await this.startPipeline(fileId, startStage);
   }
 
@@ -438,7 +476,7 @@ export class PdfProcessingService {
     // Rust `get_conn_safe()?` (:3035) runs before the stuck query: a missing owner fails the whole
     // recovery even when nothing is stuck, and before the "Found N stuck tasks" log.
     const markRecovered = recoveredPendingWriter(this.db);
-    const stuckIds = listFilesWithStatuses(this.db, STUCK_STAGES);
+    const stuckIds = listInterruptedFiles(this.db, STUCK_STAGES).filter(id => !this.isRunning(id));
     if (stuckIds.length === 0) {
       this.logger?.debug('[MediaProcessingService] No stuck tasks found at startup');
       return [];
@@ -481,7 +519,7 @@ export class PdfProcessingService {
 
   private updateStatus(
     fileId: string,
-    stage: ProcessingStage,
+    stage: ProcessingStage | 'cancelled',
     progress: ProcessingProgress | null,
     completedAt: number | null,
   ): void {

@@ -38,6 +38,19 @@ function openWindow(): string {
 }
 
 describe('window close confirmation single-flight', () => {
+  it('确认异常保留窗口与草稿，动画和 bus 共享失败结果且能重试', async () => {
+    const id = openWindow();
+    setWindowDirty(id, true);
+    canCloseImpl = vi.fn().mockRejectedValueOnce(new Error('confirmation unavailable')).mockResolvedValue(true);
+    await expect(Promise.all([requestCloseAnimated(id), workbenchBus.closeWindow(id)]))
+      .resolves.toEqual([false, false]);
+    expect(isWindowDirty(id)).toBe(true);
+    expect(useWindowStore.getState().windows[id]).toBeDefined();
+    await expect(workbenchBus.closeWindow(id)).resolves.toBe(true);
+    expect(isWindowDirty(id)).toBe(false);
+    expect(canCloseImpl).toHaveBeenCalledTimes(2);
+  });
+
   it('两个并发动画关闭只执行一次 canClose，并得到同一结果', async () => {
     const id = openWindow();
     let resolve!: (allowed: boolean) => void;

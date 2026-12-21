@@ -52,7 +52,7 @@ function parseJson<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
-function parseStringArray(raw: string | null | undefined): string[] {
+export function parseStringArray(raw: string | null | undefined): string[] {
   const parsed = parseJson<unknown>(raw, []);
   return Array.isArray(parsed) && parsed.every(value => typeof value === 'string') ? parsed : [];
 }
@@ -92,15 +92,17 @@ function noteFromRow(row: NoteRow): VfsNote {
 }
 
 /** Collect only active favorites. Applying the generic resource page first hides older stars. */
-export function listFavoriteItemsWithConn(conn: SqlExecutor): { itemType: string; itemId: string }[] {
-  return database(() => conn.all<{ itemType: string; itemId: string }>(
-    `SELECT 'note' AS itemType, id AS itemId FROM notes WHERE is_favorite = 1 AND deleted_at IS NULL
+export function listFavoriteItemsWithConn(conn: SqlExecutor) {
+  return database(() => conn.all<{ itemType: string; itemId: string; folderId: string | null }>(
+    `SELECT favorites.*, fi.folder_id AS folderId FROM (
+     SELECT 'note' AS itemType, id AS itemId FROM notes WHERE is_favorite = 1 AND deleted_at IS NULL
      UNION ALL SELECT CASE WHEN mime_type LIKE '%pdf%' OR file_name LIKE '%.pdf' THEN 'textbook' ELSE 'file' END, id
-       FROM files WHERE is_favorite = 1 AND status = 'active'
+       FROM files WHERE is_favorite = 1 AND status = 'active' AND deleted_at IS NULL
      UNION ALL SELECT 'exam', id FROM exam_sheets WHERE is_favorite = 1 AND deleted_at IS NULL
      UNION ALL SELECT 'translation', id FROM translations WHERE is_favorite = 1 AND deleted_at IS NULL
      UNION ALL SELECT 'essay', id FROM essay_sessions WHERE is_favorite = 1 AND deleted_at IS NULL
-     UNION ALL SELECT 'mindmap', id FROM mindmaps WHERE is_favorite = 1 AND deleted_at IS NULL`,
+     UNION ALL SELECT 'mindmap', id FROM mindmaps WHERE is_favorite = 1 AND deleted_at IS NULL
+     ) favorites LEFT JOIN folder_items fi ON fi.item_id = favorites.itemId AND fi.deleted_at IS NULL`,
   ));
 }
 
@@ -809,6 +811,53 @@ export function listFilesByTypeWithConn(
      LIMIT ?2 OFFSET ?3`,
     [fileType, limit, offset],
   ).map(fileFromRow));
+}
+
+/**
+ * Hydrate a mixed list in one read per represented table. In particular a
+ * large note directory must not issue one lookup per member on every page.
+ * Direct getters have different deletion semantics and stay unchanged.
+ */
+export function getListedResourcesWithConn(
+  conn: SqlExecutor,
+  items: readonly { itemType: string; itemId: string }[],
+) {
+  const ids = new Map<string, string[]>();
+  for (const item of items) {
+    const type = item.itemType === 'image' ? 'file' : item.itemType;
+    const group = ids.get(type) ?? [];
+    group.push(item.itemId);
+    ids.set(type, group);
+  }
+
+  function read<Row, T extends { id: string }>(type: string, query: string, convert: (row: Row) => T): Map<string, T> {
+    const keys = ids.get(type);
+    if (!keys) return new Map();
+    const rows = conn.all<Row>(`${query} IN (SELECT value FROM json_each(?1))`, [JSON.stringify(keys)]);
+    const byId = new Map<string, T>();
+    for (const row of rows) {
+      const value = convert(row);
+      byId.set(value.id, value);
+    }
+    return byId;
+  }
+
+  return database(() => ({
+    notes: read('note', `SELECT ${NOTE_COLUMNS} FROM notes WHERE deleted_at IS NULL AND id`, noteFromRow),
+    exams: read('exam', `SELECT ${EXAM_COLUMNS} FROM exam_sheets WHERE deleted_at IS NULL AND id`, examFromRow),
+    translations: read('translation', `${TRANSLATION_SELECT_WITH_CONTENT} WHERE t.deleted_at IS NULL AND t.id`, translationFromRow),
+    essays: read('essay', `SELECT ${ESSAY_COLUMNS} FROM essays WHERE deleted_at IS NULL AND id`, essayFromRow),
+    sessions: read('essay', `SELECT ${SESSION_COLUMNS} FROM essay_sessions WHERE deleted_at IS NULL AND id`, sessionFromRow),
+    mindmaps: read('mindmap', `SELECT ${MINDMAP_COLUMNS} FROM mindmaps WHERE deleted_at IS NULL AND id`, mindmapFromRow),
+    textbooks: read('textbook', `SELECT ${TEXTBOOK_COLUMNS} FROM files f
+      LEFT JOIN resources r ON r.id = f.resource_id
+      WHERE f.status = 'active' AND f.deleted_at IS NULL AND f.id`, textbookFromRow),
+    // File nodes never use the large OCR, preview or extracted body columns.
+    files: read('file', `SELECT id, resource_id, blob_hash, sha256, file_name, original_path, size, page_count,
+      type AS file_type, mime_type, tags_json, is_favorite, last_opened_at, last_page, bookmarks_json,
+      cover_key, status, created_at, updated_at, deleted_at FROM files
+      WHERE status = 'active' AND deleted_at IS NULL AND id`, fileFromRow),
+  }));
 }
 
 /** `VfsNoteRepo::get_note_content_with_conn` (note_repo.rs:981-1045). */

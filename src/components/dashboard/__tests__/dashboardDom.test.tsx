@@ -3,18 +3,17 @@
  * each card opens.
  *
  * `renderDashboard` is the assembly under test: the app's UI kernel (official plugins contribute the cards to
- * `dashboard.widgets` and `dashboard.stats`). The serialized DOM and the click log must stay equal to the goldens captured before FE-B8,
- * when the components rendered their cards inline; so must a window without a UI kernel. `overview.charts.txt` is the
- * chart area for each statistics state (which charts have data, the "no data yet" card), captured while the overview
- * still rendered its charts inline; desktop, mobile, embedded and a window without a UI kernel all match it.
+ * `dashboard.widgets` and `dashboard.stats`). Windows with and without the kernel share the same v2 DOM,
+ * including the wrapping weekly-report controls. Charts and click targets retain the original FE-B8 goldens.
  */
-import fs from 'node:fs';
+import { readFileSync } from 'node:fs';
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UiKernel } from '@/ui-kernel/kernel';
 import { UiKernelProvider } from '@/ui-kernel/react';
 import { serializeDom } from '@/ui-plugins/testing/dom-snapshot';
+import { expectGolden } from '@/ui-plugins/testing/__tests__/evidence/harness';
 
 const h = vi.hoisted(() => {
   const loaded = {
@@ -78,7 +77,6 @@ vi.mock('@/components/custom-scroll-area', () => ({
 }));
 
 const GOLDEN_DIR = 'src/components/dashboard/__tests__/__golden__';
-const CAPTURE = process.env.FE_B8_CAPTURE_GOLDEN === '1';
 
 let kernel: UiKernel | undefined;
 
@@ -95,13 +93,8 @@ async function renderDashboard(ui: React.ReactElement, withKernel = true) {
   return result;
 }
 
-function golden(name: string, current: string): string {
-  const file = `${GOLDEN_DIR}/${name}`;
-  if (CAPTURE) {
-    fs.mkdirSync(GOLDEN_DIR, { recursive: true });
-    fs.writeFileSync(file, current, { flag: 'wx' });
-  }
-  return fs.readFileSync(file, 'utf8');
+function expectDashboardDom(name: string, container: HTMLElement) {
+  expectGolden(`v2/${name}`, serializeDom(container));
 }
 
 const onNavigate = (view: string) => h.log.push(`onNavigate:${view}`);
@@ -175,40 +168,38 @@ describe('dashboard DOM (FE-B8)', () => {
   it('renders the same today command center in a window without a UI kernel', async () => {
     const { container } = await renderDashboard(<TodayCommandCenter onNavigate={onNavigate} />, false);
     await settle();
-    expect(`${serializeDom(container)}\n`).toBe(golden('today-center.due.txt', ''));
+    expectDashboardDom('today-center.due.txt', container);
   });
 
   it('renders the same statistics overview in a window without a UI kernel', async () => {
     const { container } = await renderDashboard(<SOTADashboard onNavigate={onNavigate} />, false);
     await settle();
-    expect(`${serializeDom(container)}\n`).toBe(golden('overview.desktop.txt', ''));
+    expectDashboardDom('overview.desktop.txt', container);
   });
 
   it('renders the same chart area for every statistics state in a window without a UI kernel', async () => {
     const current = await chartAreas(() => <SOTADashboard onNavigate={onNavigate} />, false);
-    expect(current).toBe(golden('overview.charts.txt', current));
+    expect(current).toBe(readFileSync(`${GOLDEN_DIR}/overview.charts.txt`, 'utf8'));
   });
 
   it('renders the same overview from the backend statistics reply in a window without a UI kernel', async () => {
     h.data = { enhanced: h.backendReply };
     const { container } = await renderDashboard(<SOTADashboard onNavigate={onNavigate} />, false);
     await settle();
-    expect(`${serializeDom(container)}\n`).toBe(golden('overview.backend-reply.txt', ''));
+    expectDashboardDom('overview.backend-reply.txt', container);
   });
 
   it('renders the today command center with due work', async () => {
     const { container } = await renderDashboard(<TodayCommandCenter onNavigate={onNavigate} />);
     await settle();
-    const current = `${serializeDom(container)}\n`;
-    expect(current).toBe(golden('today-center.due.txt', current));
+    expectDashboardDom('today-center.due.txt', container);
   });
 
   it('renders the today command center when everything is done', async () => {
     h.counts = { cards: 0, mistakes: 0, notes: 0, todo: 0, jobs: 0 };
     const { container } = await renderDashboard(<TodayCommandCenter onNavigate={onNavigate} />);
     await settle();
-    const current = `${serializeDom(container)}\n`;
-    expect(current).toBe(golden('today-center.clear.txt', current));
+    expectDashboardDom('today-center.clear.txt', container);
   });
 
   it('opens the same target from every today card', async () => {
@@ -223,7 +214,7 @@ describe('dashboard DOM (FE-B8)', () => {
       return { card: within(card).getAllByText(/./)[0]?.textContent ?? '', calls: [...h.log] };
     });
     const current = `${JSON.stringify(clicks, null, 2)}\n`;
-    expect(current).toBe(golden('today-center.clicks.json', current));
+    expect(current).toBe(readFileSync(`${GOLDEN_DIR}/today-center.clicks.json`, 'utf8'));
   });
 
   it.each([
@@ -234,23 +225,20 @@ describe('dashboard DOM (FE-B8)', () => {
     const { container } = await renderDashboard(<SOTADashboard onNavigate={onNavigate} />);
     await settle();
     expect(screen.getAllByText('1.2K').length).toBeGreaterThan(0);
-    const current = `${serializeDom(container)}\n`;
-    expect(current).toBe(golden(`overview.${name}.txt`, current));
+    expectDashboardDom(`overview.${name}.txt`, container);
   });
 
   it('renders the overview from the backend statistics reply: only the resource-file card has data', async () => {
     h.data = { enhanced: h.backendReply };
     const { container } = await renderDashboard(<SOTADashboard onNavigate={onNavigate} />);
     await settle();
-    const current = `${serializeDom(container)}\n`;
-    expect(current).toBe(golden('overview.backend-reply.txt', current));
+    expectDashboardDom('overview.backend-reply.txt', container);
   });
 
   it('renders the embedded statistics overview', async () => {
     const { container } = await renderDashboard(<SOTADashboard embedded onNavigate={onNavigate} />);
     await settle();
-    const current = `${serializeDom(container)}\n`;
-    expect(current).toBe(golden('overview.embedded.txt', current));
+    expectDashboardDom('overview.embedded.txt', container);
   });
 
   it.each([
@@ -260,6 +248,6 @@ describe('dashboard DOM (FE-B8)', () => {
   ])('renders the chart area for every statistics state on %s', async (_name, small, embedded) => {
     h.smallScreen = small;
     const current = await chartAreas(() => <SOTADashboard embedded={embedded} onNavigate={onNavigate} />);
-    expect(current).toBe(golden('overview.charts.txt', current));
+    expect(current).toBe(readFileSync(`${GOLDEN_DIR}/overview.charts.txt`, 'utf8'));
   });
 });

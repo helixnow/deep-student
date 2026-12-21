@@ -48,7 +48,7 @@ import { useTodoRowMenu } from '../useTodoRowMenu';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { haptics } from '@/hooks/mobile';
-import { usePomodoroStore, usePomodoroTaskSwitch } from '@/features/pomodoro';
+import { useTodoFocus } from './useTodoFocus';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useTodoStore } from '../../stores/useTodoStore';
 import type { TodoItem, TodoPriority } from '../../types';
@@ -56,7 +56,7 @@ import {
   PRIORITY_CONFIG,
   addDays,
   formatLocalDate,
-  isDueToday,
+  localToday,
   mondayWeekStart,
   parseAttachments,
   parseRepeatRule,
@@ -67,7 +67,11 @@ import { formatDueDateLabel, isDisplayOverdue } from './dueDateLabel';
 import { openLinkedResource } from './detail/linkedResources';
 import { RescheduleMenu } from './RescheduleMenu';
 import { RowPriorityMenu } from './RowPriorityMenu';
+import { useRowActionMenu } from './useRowActionMenu';
 import '../../styles/todo-motion.css';
+
+// Share the panel's midnight/wake subscription across memoized and virtualized rows.
+export const TodoDayContext = React.createContext<string | null>(null);
 
 export const PriorityIcon: React.FC<{ priority: TodoPriority; className?: string }> = ({
   priority,
@@ -146,9 +150,12 @@ function claimSwipeHint(): boolean {
 
 const InlineRescheduleBar: React.FC<{
   item: TodoItem;
-  onClose: () => void;
-}> = ({ item, onClose }) => {
-  const { t } = useTranslation(['todo']);
+  today: string;
+  onClose: (restoreFocus?: boolean) => void;
+}> = ({ item, today, onClose }) => {
+  const { t } = useTranslation(['todo', 'common']);
+  const [dateDraft, setDateDraft] = useState(item.dueDate || '');
+  const canApply = Boolean(dateDraft && dateDraft !== item.dueDate);
   const updateItem = useTodoStore((s) => s.updateItem);
   const barRef = useRef<HTMLDivElement>(null);
 
@@ -166,16 +173,13 @@ const InlineRescheduleBar: React.FC<{
           }
         },
       },
-      {
-        target: 'document',
-        type: 'keydown',
-        listener: (e) => {
-          if ((e as KeyboardEvent).key === 'Escape') onCloseRef.current();
-        },
-      },
     ],
     [],
   );
+
+  useEffect(() => {
+    barRef.current?.querySelector('button')?.focus();
+  }, []);
 
   // Android 返回键：展开条打开时先收起，不触发页面级返回
   useEffect(() => {
@@ -185,15 +189,13 @@ const InlineRescheduleBar: React.FC<{
       const el = barRef.current;
       if (!el || !el.isConnected || el.getClientRects().length === 0) return false;
       if (window.getComputedStyle(el).visibility === 'hidden') return false;
-      onCloseRef.current();
+      onCloseRef.current(true);
       return true;
     }, BACK_PRIORITY.overlay);
   }, []);
 
-  // 打开时刻计算一次即可（展开条生命周期短，无跨午夜常驻问题）
   const options = useMemo(() => {
-    const now = new Date();
-    const today = formatLocalDate(now);
+    const now = new Date(`${today}T12:00:00`);
     const tomorrow = formatLocalDate(addDays(now, 1));
     const nextMonday = formatLocalDate(addDays(mondayWeekStart(now), 7));
     const opts: Array<{ key: string; label: string; date: string; hint?: string }> = [];
@@ -203,7 +205,7 @@ const InlineRescheduleBar: React.FC<{
     if (item.dueDate !== tomorrow) {
       opts.push({ key: 'tomorrow', label: t('todo:reschedule.tomorrow'), date: tomorrow });
     }
-    if (item.dueDate !== nextMonday) {
+    if (item.dueDate !== nextMonday && nextMonday !== tomorrow) {
       opts.push({
         key: 'nextMonday',
         label: t('todo:reschedule.nextMonday'),
@@ -211,15 +213,15 @@ const InlineRescheduleBar: React.FC<{
         hint: nextMonday.slice(5),
       });
     }
-    if (item.dueDate) {
+    if (item.dueDate && !parseRepeatRule(item.repeatJson)) {
       opts.push({ key: 'clear', label: t('todo:reschedule.clear'), date: '' });
     }
     return opts;
-  }, [item.dueDate, t]);
+  }, [item.dueDate, item.repeatJson, today, t]);
 
   const handlePick = useCallback(
     (date: string) => {
-      onCloseRef.current();
+      onCloseRef.current(true);
       void updateItem({ id: item.id, dueDate: date });
     },
     [item.id, updateItem],
@@ -232,6 +234,15 @@ const InlineRescheduleBar: React.FC<{
       aria-label={t('todo:reschedule.title')}
       className="ui-rise-in flex flex-wrap items-center gap-1.5 px-4 pb-2.5 pt-0.5 sm:px-6"
       onClick={(e) => e.stopPropagation()}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || isComposingKeyEvent(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onClose(true);
+      }}
+      onBlur={(event) => {
+        if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) onClose();
+      }}
     >
       {options.map((opt) => (
         <DsButton
@@ -257,14 +268,28 @@ const InlineRescheduleBar: React.FC<{
         <Calendar size={13} className="text-muted-foreground" />
         <Input
           type="date"
-          value={item.dueDate || ''}
-          onChange={(e) => {
-            if (e.target.value) handlePick(e.target.value);
+          value={dateDraft}
+          onChange={(event) => setDateDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter' || isComposingKeyEvent(event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (canApply) handlePick(dateDraft);
           }}
           aria-label={t('todo:fields.dueDate')}
           className="h-auto min-h-0 w-auto cursor-pointer border-0 bg-transparent p-0 text-lg md:text-xs focus-visible:ring-0 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:text-lg"
         />
       </label>
+      <DsButton
+        type="button"
+        variant="ghost"
+        size="sm"
+        disabled={!canApply}
+        onClick={() => handlePick(dateDraft)}
+        className="[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]"
+      >
+        {t('common:actions.confirm')}
+      </DsButton>
     </div>
   );
 };
@@ -384,7 +409,7 @@ const TOUCH_PRIORITY_ORDER: TodoPriority[] = ['urgent', 'high', 'medium', 'low',
 const TouchRowMoreMenu: React.FC<{
   item: TodoItem;
   isCompleted: boolean;
-  triggerRef?: React.Ref<HTMLElement>;
+  triggerRef: React.RefObject<HTMLElement>;
   compact?: boolean;
   className?: string;
   linksCount?: number;
@@ -411,7 +436,7 @@ const TouchRowMoreMenu: React.FC<{
 }) => {
   const { t } = useTranslation(['todo', 'common']);
   const updateItem = useTodoStore((s) => s.updateItem);
-  const [open, setOpen] = useState(false);
+  const { open, setOpen, setMenu, close, onKeyDown, onBlur } = useRowActionMenu(triggerRef);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [isUnder440, setIsUnder440] = useState(true);
 
@@ -421,18 +446,18 @@ const TouchRowMoreMenu: React.FC<{
       setIsUnder440(width === 0 || width < 440);
     }
     setOpen(next);
-    if (!next) setConfirmDelete(false);
-  }, [getContainerWidth]);
+    setConfirmDelete(false);
+  }, [getContainerWidth, setOpen]);
 
   const handlePickPriority = useCallback(
     (priority: TodoPriority) => {
-      setOpen(false);
+      close();
       setConfirmDelete(false);
       if (priority !== item.priority) {
         void updateItem({ id: item.id, priority });
       }
     },
-    [item.id, item.priority, updateItem],
+    [close, item.id, item.priority, updateItem],
   );
 
   return (
@@ -461,6 +486,9 @@ const TouchRowMoreMenu: React.FC<{
           </DsButton>
         </PopoverTrigger>
         <PopoverContent
+          ref={setMenu}
+          onKeyDown={onKeyDown}
+          onBlur={onBlur}
           align="end"
           className="max-h-[calc(100dvh-2rem)] w-52 overflow-y-auto overscroll-contain rounded-[var(--radius-shell-control)] p-1.5"
           role="menu"
@@ -624,14 +652,18 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
   const reminderBlocked = useReminderBlock() && item.status === 'pending';
   const { t, i18n } = useTranslation(['todo', 'common']);
   const overdue = isDisplayOverdue(item);
-  const dueToday = isDueToday(item);
+  const today = React.useContext(TodoDayContext) ?? localToday();
+  const dueToday = item.status === 'pending' && item.dueDate === today;
   const tags = parseTags(item.tagsJson);
   const links = useMemo(() => parseAttachments(item.attachmentsJson), [item.attachmentsJson]);
   const isCompleted = item.status === 'completed';
   const repeatRule = parseRepeatRule(item.repeatJson);
   // 番茄钟正在专注这一项：行尾按钮常显并换成强调色，否则看不出哪条待办在计时
-  const { chooseTask, taskDialog, nextFocusDuration } = usePomodoroTaskSwitch();
-  const isFocusing = usePomodoroStore((s) => s.mode === 'work' && s.currentTaskId === item.id);
+  const { focusStatus, taskDialog, nextFocusDuration, focusButtonEvents } = useTodoFocus(item, 'row');
+  const isFocusing = focusStatus !== null;
+  const focusAction = focusStatus === 'paused'
+    ? t('todo:pomodoro.controls.resume')
+    : isFocusing ? t('todo:actions.focusing') : t('todo:actions.startFocusSession');
 
   const [isEditing, setIsEditing] = useState(false);
   const [completing, setCompleting] = useState(false);
@@ -1313,7 +1345,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
 
         {!isTouchPrimary && !isCompleted && (
           <span className="hidden flex-shrink-0 @[500px]/todo-row:inline-flex [@media(pointer:coarse)]:hidden">
-            <RescheduleMenu item={item} />
+            <RescheduleMenu item={item} today={today} />
           </span>
         )}
 
@@ -1367,12 +1399,10 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             size="icon"
             iconOnly
             data-testid={`todo-row-focus-${item.id}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              chooseTask(item.id, item.title, 'start');
-            }}
-            title={isFocusing ? t('todo:actions.focusing') : t('todo:actions.startFocusSession')}
-            aria-label={isFocusing ? t('todo:actions.focusing') : t('todo:actions.startFocusSession')}
+            {...focusButtonEvents}
+            title={focusAction}
+            aria-label={focusAction}
+            aria-disabled={focusStatus === 'running'}
             aria-description={nextFocusDuration ? `${t('todo:pomodoro.settings.workDuration')} ${nextFocusDuration}` : undefined}
             aria-pressed={isFocusing}
             // 触屏：独立 44px 命中区，严禁负 margin（杜绝热区重叠）
@@ -1414,6 +1444,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
               item={item}
               isCompleted={isCompleted}
               compact
+              triggerRef={trigger}
               className="inline-flex @[500px]/todo-row:hidden"
               linksCount={links.length}
               onOpenLinks={links.length > 0 ? handleOpenLinks : undefined}
@@ -1445,7 +1476,14 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
       {taskDialog}
       {/* 行下方内联改期展开条（滑动「改期」动作 / 触屏路径） */}
       {rescheduleOpen && (
-        <InlineRescheduleBar item={item} onClose={() => setRescheduleOpen(false)} />
+        <InlineRescheduleBar
+          item={item}
+          today={today}
+          onClose={(restoreFocus) => {
+            setRescheduleOpen(false);
+            if (restoreFocus) trigger.current?.focus({ preventScroll: true });
+          }}
+        />
       )}
     </div>
   );

@@ -36,6 +36,7 @@ export interface UseByokAutoProvisionerReturn {
   setCustomBaseUrl: (nextUrl: string) => void;
   setSelectedPresetId: (presetId: ByokPresetId | null) => void;
   submitProvision: (overrideKey?: string) => Promise<ByokAutoProvisionSummary | null>;
+  cancelProbe: () => void;
   reset: () => void;
 }
 
@@ -148,7 +149,7 @@ export function useByokAutoProvisioner(
   const submitProvision = useCallback(
     async (overrideKey?: string): Promise<ByokAutoProvisionSummary | null> => {
       clearPasteTimer();
-      abortRef.current?.abort();
+      if (abortRef.current && !abortRef.current.signal.aborted) return null;
 
       const activeDetection =
         overrideKey !== undefined
@@ -186,6 +187,7 @@ export function useByokAutoProvisioner(
           probeResult,
           activeDetection.sanitizedApiKey,
           {
+            signal: controller.signal,
             resumeVendorId: partial.current?.vendorId,
             onSaved: (vendorId, stage) => {
               if (!controller.signal.aborted) partial.current = { vendorId, stage };
@@ -252,6 +254,8 @@ export function useByokAutoProvisioner(
         setError(formatted);
         setState('error');
         return null;
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
       }
     },
     [clearPasteTimer, customBaseUrl, detection, fetcher, formatProbeError, isZh, selectedPresetId],
@@ -329,6 +333,12 @@ export function useByokAutoProvisioner(
     [clearPasteTimer, rawApiKey, selectedPresetId],
   );
 
+  const cancelProbe = useCallback(() => {
+    clearPasteTimer();
+    abortRef.current?.abort();
+    setState((current) => current === 'probing' || current === 'detecting' ? 'idle' : current);
+  }, [clearPasteTimer]);
+
   const reset = useCallback(() => {
     partial.current = null;
     clearPasteTimer();
@@ -357,6 +367,7 @@ export function useByokAutoProvisioner(
     setCustomBaseUrl,
     setSelectedPresetId,
     submitProvision,
+    cancelProbe,
     reset,
   };
 }

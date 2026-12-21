@@ -200,6 +200,8 @@ export const BUILTIN_DESCRIPTORS: readonly ToolDescriptor[] = [
   {name:"backup_create",sensitivity:"High",readOnly:false,sideEffectClass:"WriteLocal",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
   {name:"sync_run",sensitivity:"High",readOnly:false,sideEffectClass:"WriteRemote",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
   {name:"memory_search",sensitivity:"Low",readOnly:true,sideEffectClass:"Read",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
+  {name:"study_evidence",sensitivity:"Low",readOnly:true,sideEffectClass:"Read",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
+  {name:"study_publish",sensitivity:"Medium",readOnly:false,sideEffectClass:"WriteLocal",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},
   {name:"memory_read",sensitivity:"Low",readOnly:true,sideEffectClass:"Read",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:true,ptcAllowed:true},
   {name:"memory_list",sensitivity:"Low",readOnly:true,sideEffectClass:"Read",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:true,ptcAllowed:true},
   {name:"memory_write",sensitivity:"Medium",readOnly:false,sideEffectClass:"WriteLocal",timeoutSecs:null,grantsScopeHint:"builtin",headlessAllowed:false,ptcAllowed:false},

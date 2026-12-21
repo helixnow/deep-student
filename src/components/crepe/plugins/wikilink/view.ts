@@ -10,6 +10,10 @@ import i18next from 'i18next';
 import type { Node as ProseNode } from '@milkdown/prose/model';
 import type { EditorView, NodeView } from '@milkdown/prose/view';
 import { $view } from '@milkdown/kit/utils';
+import { addTypedEventListener } from '@/events/registry';
+import { isAutocompleteNoteId } from '@/shared/notes/wikilinkPaths';
+
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
 import { wikilinkSchema, WIKILINK_NODE_NAME } from './schema';
@@ -98,7 +102,16 @@ function createWikilinkView(
       if (ambiguous) dom.setAttribute('data-ambiguous', 'true');
       else dom.removeAttribute('data-ambiguous');
       dom.textContent = displayText(n);
-      if (ambiguous) {
+      const missingId = !resolution.resolved && isAutocompleteNoteId(noteTarget);
+      if (missingId) dom.setAttribute('aria-disabled', 'true');
+      else dom.removeAttribute('aria-disabled');
+      if (resolution.resolved) closeWikilinkCreateConfirmFor(dom);
+      if (!ambiguous) closeWikilinkCandidatePickerFor(dom);
+      if (missingId) {
+        dom.title = i18next.t('notes:wikilink.missingId', {
+          defaultValue: '无法找到此笔记，请检查回收站或刷新笔记列表。',
+        });
+      } else if (ambiguous) {
         dom.title = i18next.t('notes:wikilink.ambiguousTitle', {
           defaultValue: '「{{target}}」命中 {{count}} 篇同名笔记，点击选择',
           target: noteTarget,
@@ -117,9 +130,11 @@ function createWikilinkView(
     apply(node);
 
     let lastActivatedAt = 0;
-    let touchStartPoint: { x: number; y: number } | null = null;
+    let touchStartPoint: { id: number; x: number; y: number } | null = null;
     let longPressTimer: ReturnType<typeof setTimeout> | null = null;
-    let longPressTriggered = false;
+    let suppressTap = false;
+    let ignoreClickUntil = 0;
+    let stopTrackingFingers: (() => void) | undefined;
 
     const clearLongPress = () => {
       if (longPressTimer !== null) {
@@ -129,6 +144,7 @@ function createWikilinkView(
     };
 
     const activateWikilink = () => {
+      if (dom.hasAttribute('aria-disabled')) return;
       const now = Date.now();
       if (now - lastActivatedAt < 320) return;
       lastActivatedAt = now;
@@ -140,6 +156,7 @@ function createWikilinkView(
       if (!noteTarget) return;
       const resolution = normalizeResolve(resolve, noteTarget);
       if (!resolution.resolved) {
+        if (isAutocompleteNoteId(noteTarget)) return;
         if (isWikilinkCreateConfirmOpenFor(dom)) {
           closeWikilinkCreateConfirm();
           return;
@@ -147,7 +164,14 @@ function createWikilinkView(
         openWikilinkCreateConfirm({
           anchor: dom,
           title: noteTarget,
-          onConfirm: () => dispatchCreateFromWikilink(noteTarget),
+          onConfirm: () => {
+            // A cache refresh or another editor may have resolved it while the
+            // confirmation was visible. Never create a second note in that case.
+            const latest = normalizeResolve(resolve, noteTarget);
+            if (latest.resolved && latest.noteId) dispatchOpenNote(noteTarget, latest.noteId, heading);
+            else if (config.createNote) void config.createNote(noteTarget, { open: true });
+            else dispatchCreateFromWikilink(noteTarget);
+          },
         });
         return;
       }
@@ -168,21 +192,40 @@ function createWikilinkView(
     const onClick = (event: Event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (longPressTriggered) {
-        longPressTriggered = false;
+      if (suppressTap && Date.now() < ignoreClickUntil && event instanceof MouseEvent && event.detail > 0) {
+        suppressTap = false;
         return;
       }
       activateWikilink();
     };
 
+    const cancelTouch = () => {
+      clearLongPress();
+      touchStartPoint = null;
+      suppressTap = true;
+      ignoreClickUntil = Date.now() + 400;
+      stopTrackingFingers?.();
+      stopTrackingFingers = undefined;
+    };
+
+    // A second finger may land outside the link. Track it only during this gesture.
+    const onAdditionalTouch = (event: TouchEvent) => {
+      if (event.touches.length > 1) cancelTouch();
+    };
+
     const onTouchStart = (event: TouchEvent) => {
       clearLongPress();
-      longPressTriggered = false;
+      suppressTap = false;
       if (event.touches.length !== 1) {
-        touchStartPoint = null;
+        cancelTouch();
         return;
       }
+      stopTrackingFingers?.();
+      stopTrackingFingers = registerEventEntries([{
+        target: 'document', type: 'touchstart', listener: onAdditionalTouch, options: { capture: true, passive: true },
+      }]);
       touchStartPoint = {
+        id: event.touches[0].identifier,
         x: event.touches[0].clientX,
         y: event.touches[0].clientY,
       };
@@ -194,7 +237,7 @@ function createWikilinkView(
       const resolvedId = resolution.noteId;
       longPressTimer = setTimeout(() => {
         longPressTimer = null;
-        longPressTriggered = true;
+        suppressTap = true;
         scheduleWikilinkPreview(dom, resolvedId, displayText(node) || noteTarget, {
           meta: previewMetaFor(config.getNotes, resolvedId),
           heading,
@@ -203,42 +246,23 @@ function createWikilinkView(
       }, 420);
     };
 
+    const stillTapping = (touch: Touch) =>
+      touchStartPoint !== null && touch.identifier === touchStartPoint.id &&
+      Math.hypot(touch.clientX - touchStartPoint.x, touch.clientY - touchStartPoint.y) <= 10;
+
     const onTouchMove = (event: TouchEvent) => {
-      if (!touchStartPoint || event.touches.length !== 1) {
-        clearLongPress();
-        return;
-      }
-      const moved = Math.hypot(
-        event.touches[0].clientX - touchStartPoint.x,
-        event.touches[0].clientY - touchStartPoint.y,
-      );
-      if (moved > 10) {
-        clearLongPress();
-      }
+      // Once the finger has scrolled, moving back to the origin must not open the link.
+      if (event.touches.length !== 1 || !stillTapping(event.touches[0])) cancelTouch();
     };
 
     const onTouchEnd = (event: TouchEvent) => {
-      clearLongPress();
-      if (longPressTriggered) {
-        touchStartPoint = null;
-        event.preventDefault();
-        event.stopPropagation();
-        return;
-      }
-      if (!touchStartPoint || event.changedTouches.length !== 1) {
-        touchStartPoint = null;
-        return;
-      }
-      const touch = event.changedTouches[0];
-      const moved = Math.hypot(
-        touch.clientX - touchStartPoint.x,
-        touch.clientY - touchStartPoint.y,
-      );
-      touchStartPoint = null;
-      if (moved > 10) return;
-      event.preventDefault();
+      const activate = !suppressTap && event.touches.length === 0 &&
+        event.changedTouches.length === 1 && stillTapping(event.changedTouches[0]);
+      cancelTouch();
+      // Also suppress compatibility clicks synthesized after a long press or drag.
+      if (event.cancelable) event.preventDefault();
       event.stopPropagation();
-      activateWikilink();
+      if (activate) activateWikilink();
     };
 
     const onIndexUpdated = (event: Event) => {
@@ -278,11 +302,12 @@ function createWikilinkView(
     dom.addEventListener('touchstart', onTouchStart, { passive: true });
     dom.addEventListener('touchmove', onTouchMove, { passive: true });
     dom.addEventListener('touchend', onTouchEnd);
+    dom.addEventListener('touchcancel', cancelTouch);
     dom.addEventListener('keydown', onKeyDown);
     dom.addEventListener('mouseenter', onMouseEnter);
     dom.addEventListener('mouseleave', onMouseLeave);
     dom.addEventListener('mousedown', onMouseDown);
-    window.addEventListener('notes:wikilink-index-updated', onIndexUpdated);
+    const unwatchIndex = addTypedEventListener('notes:wikilink-index-updated', (_detail, event) => onIndexUpdated(event));
 
     return {
       dom,
@@ -301,16 +326,17 @@ function createWikilinkView(
       stopEvent: () => true,
       ignoreMutation: () => true,
       destroy() {
-        clearLongPress();
+        cancelTouch();
         dom.removeEventListener('click', onClick);
         dom.removeEventListener('touchstart', onTouchStart);
         dom.removeEventListener('touchmove', onTouchMove);
         dom.removeEventListener('touchend', onTouchEnd);
+        dom.removeEventListener('touchcancel', cancelTouch);
         dom.removeEventListener('keydown', onKeyDown);
         dom.removeEventListener('mouseenter', onMouseEnter);
         dom.removeEventListener('mouseleave', onMouseLeave);
         dom.removeEventListener('mousedown', onMouseDown);
-        window.removeEventListener('notes:wikilink-index-updated', onIndexUpdated);
+        unwatchIndex();
         cancelWikilinkPreview(dom);
         closeWikilinkCandidatePickerFor(dom);
         closeWikilinkCreateConfirmFor(dom);

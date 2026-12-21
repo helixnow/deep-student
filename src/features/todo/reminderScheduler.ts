@@ -13,9 +13,11 @@
  */
 
 import i18n from '@/i18n';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { isAndroidMobileShell } from '@/utils/platform';
 import { initNotificationRouting } from '@/utils/notificationRouting';
 import { listReminderItems, listTodayItems } from './api';
+import { wallClockReminderOffset } from './components/main/detail/quickOptions';
 import type { TodoItem } from './types';
 
 const CHECK_INTERVAL_MS = 30_000;
@@ -46,6 +48,7 @@ const DATA_CHANGED_DEBOUNCE_MS = 300;
 let timer: ReturnType<typeof setInterval> | null = null;
 let exactTimer: ReturnType<typeof setTimeout> | null = null;
 let dataChangedTimer: ReturnType<typeof setTimeout> | null = null;
+let reminderRevision = 0;
 let checking = false;
 /** 检查进行中又有触发请求（精确定时器到点/数据变更）：结束后立即补跑一次 */
 let recheckRequested = false;
@@ -134,6 +137,7 @@ function saveFired(fired: Map<string, number>): void {
 // ============================================================================
 
 let stopNotificationRouting: (() => void) | null = null;
+let stopWakeListeners: (() => void) | null = null;
 
 const TODO_TARGET_PREFIX = 'todo:';
 
@@ -197,27 +201,17 @@ async function sendMissedDigest(missed: TodoItem[]): Promise<boolean> {
 function parseLocalReminder(value: string): number {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
   if (!m) return NaN;
+  const year = parseInt(m[1], 10);
   const month = parseInt(m[2], 10);
   const day = parseInt(m[3], 10);
   const hour = parseInt(m[4], 10);
   const minute = parseInt(m[5], 10);
-  const d = new Date(
-    parseInt(m[1], 10),
-    month - 1,
-    day,
-    hour,
-    minute,
-    m[6] ? parseInt(m[6], 10) : 0,
-  );
-  if (
-    d.getMonth() !== month - 1 ||
-    d.getDate() !== day ||
-    d.getHours() !== hour ||
-    d.getMinutes() !== minute
-  ) {
-    return NaN;
-  }
-  return d.getTime();
+  const second = m[6] ? parseInt(m[6], 10) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > new Date(year, month, 0).getDate() ||
+      hour > 23 || minute > 59 || second > 59) return NaN;
+  // 先验证日历字段，再按本地时区构造。春季跳过的 02:30 顺延至 03:30，
+  // 保留原始提醒，这样下一期仍在 02:30 响起。
+  return new Date(year, month - 1, day, hour, minute, second).getTime();
 }
 
 function androidSchedule(item: TodoItem): string {
@@ -365,6 +359,8 @@ function scheduleExactTimer(nextAt: number | null): void {
 }
 
 async function checkReminders(): Promise<void> {
+  const owner = timer;
+  if (owner === null) return;
   if (checking) {
     // 检查进行中到点的触发不能丢——本轮可能基于旧数据（如刚改完提醒时间），
     // 记录请求，当前轮结束后立即补跑，避免精确定时器的到点提醒被吞到下个 30s 周期
@@ -375,11 +371,18 @@ async function checkReminders(): Promise<void> {
   try {
     // ★ 3.1 每日到期早间汇总（独立于到点提醒，有自己的每日去重）
     await checkDailyDueDigest(new Date());
+    if (timer !== owner) return;
     await checkDailyLearningDigest(new Date());
+    if (timer !== owner) return;
 
+    const revision = reminderRevision;
+    const isCurrent = () => timer === owner && revision === reminderRevision;
     const items = await listReminderItems();
+    // 查询在途时可能已改期、删除或完成。变更触发的下轮检查会读取最新计划。
+    if (!isCurrent()) return;
     const fired = loadFired();
     let changed = await reconcileAndroidReminders(items);
+    if (!isCurrent()) return;
     const now = Date.now();
     const dueNow: Array<{ item: TodoItem; key: string }> = [];
     const missed: Array<{ item: TodoItem; key: string }> = [];
@@ -389,7 +392,12 @@ async function checkReminders(): Promise<void> {
       if (!item.reminder) continue;
       const key = `${item.id}@${item.reminder}`;
 
-      const at = parseLocalReminder(item.reminder);
+      // 改期后的墙钟提醒可能落入夏令时跳过或重复的小时。用截止时间消除快捷提醒的歧义。
+      const offset = wallClockReminderOffset(item);
+      const dueAt = offset && item.dueDate && item.dueTime
+        ? parseLocalReminder(item.dueDate + 'T' + item.dueTime)
+        : NaN;
+      const at = offset && Number.isFinite(dueAt) ? dueAt - offset * 60_000 : parseLocalReminder(item.reminder);
       if (Number.isNaN(at)) {
         // 非法 reminder 值：跳过并 warn 一次（不写入 fired，修复后可正常触发）
         if (!warnedInvalidReminders.has(key)) {
@@ -417,6 +425,7 @@ async function checkReminders(): Promise<void> {
 
     // Only a confirmed delivery counts. A denied permission may later be restored.
     for (const { item, key } of dueNow) {
+      if (!isCurrent()) break;
       let sentOk = false;
       try {
         sentOk = await sendSystemNotification(
@@ -434,7 +443,7 @@ async function checkReminders(): Promise<void> {
       }
     }
 
-    if (missed.length > 0) {
+    if (isCurrent() && missed.length > 0) {
       const missedItems = missed.map((m) => m.item);
       let sentOk = false;
       try {
@@ -450,7 +459,7 @@ async function checkReminders(): Promise<void> {
     }
 
     if (changed) saveFired(fired);
-    scheduleExactTimer(nextAt);
+    if (isCurrent()) scheduleExactTimer(nextAt);
   } catch (e) {
     console.warn('[TodoReminder] Check failed:', e);
   } finally {
@@ -491,7 +500,10 @@ export function initReminderScheduler(): () => void {
   }
   lastTickAt = Date.now();
   timer = setInterval(onIntervalTick, CHECK_INTERVAL_MS);
-  document.addEventListener('visibilitychange', onVisibilityChange);
+  stopWakeListeners = registerEventEntries([
+    { target: 'document', type: 'visibilitychange', listener: onVisibilityChange },
+    { target: 'window', type: 'focus', listener: onVisibilityChange },
+  ]);
   stopNotificationRouting = initNotificationRouting(openNotificationTarget);
   // 启动即检查一次（错过的提醒在此聚合补发）
   void checkReminders();
@@ -513,7 +525,8 @@ export function stopReminderScheduler(): void {
     clearTimeout(dataChangedTimer);
     dataChangedTimer = null;
   }
-  document.removeEventListener('visibilitychange', onVisibilityChange);
+  stopWakeListeners?.();
+  stopWakeListeners = null;
 }
 
 /**
@@ -522,6 +535,7 @@ export function stopReminderScheduler(): void {
  */
 export function notifyReminderDataChanged(): void {
   if (timer === null) return;
+  reminderRevision += 1;
   if (dataChangedTimer !== null) clearTimeout(dataChangedTimer);
   dataChangedTimer = setTimeout(() => {
     dataChangedTimer = null;

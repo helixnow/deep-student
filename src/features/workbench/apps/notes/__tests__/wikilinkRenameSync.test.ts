@@ -207,3 +207,62 @@ describe('syncWikiLinksAfterNoteRename', () => {
     expect(search).not.toHaveBeenCalled();
   });
 });
+
+describe('rename with duplicate titles and folder-qualified targets', () => {
+  const scoped = [
+    { id: 'note_a', title: '讲义', path: '/数学/note_a' },
+    { id: 'note_b', title: '讲义', path: '/物理/note_b' },
+  ];
+  const markdown = '见 [[讲义]] [[数学/讲义.md#章|甲]] [[物理/讲义#段落|乙]] [[其他/讲义]] [[note_b|讲义]]';
+  const request = { oldTitle: '讲义', newTitle: '讲义二', knownNotes: scoped };
+
+  it('renames only links owned by the requested folder, including a non-first duplicate', () => {
+    expect(rewriteWikiLinkTargets(markdown, { ...request, noteId: 'note_b' })).toEqual({
+      content: '见 [[讲义]] [[数学/讲义.md#章|甲]] [[物理/讲义二#段落|乙]] [[其他/讲义]] [[note_b|讲义]]',
+      rewritten: 1,
+    });
+    expect(rewriteWikiLinkTargets(markdown, { ...request, noteId: 'note_a' })).toEqual({
+      content: '见 [[讲义二]] [[数学/讲义二.md#章|甲]] [[物理/讲义#段落|乙]] [[其他/讲义]] [[note_b|讲义]]',
+      rewritten: 2,
+    });
+  });
+
+  it('preserves full-width delimiters, spacing, code and media embeds during rename', () => {
+    const input = '【【 物理\\讲义.markdown ＃章｜乙 】】 [[物理/讲义.md#段|名]] `[[物理/讲义]]`';
+    expect(rewriteWikiLinkTargets(input, { ...request, noteId: 'note_b' })).toEqual({
+      rewritten: 2,
+      content: '【【 物理\\讲义二.markdown ＃章｜乙 】】 [[物理/讲义二.md#段|名]] `[[物理/讲义]]`',
+    });
+    expect(rewriteWikiLinkTargets('![[表.pdf]] [[表.pdf]]', {
+      noteId: 'note_b', oldTitle: '表.pdf', newTitle: '笔记', knownNotes: [{ id: 'note_b', title: '表.pdf' }],
+    }).content).toBe('![[表.pdf]] [[笔记]]');
+  });
+
+  it('does not produce a link to another owner if the new name collides', () => {
+    const result = rewriteWikiLinkTargets('[[讲义#导论]] [[讲义|定理]]', {
+      ...request, noteId: 'note_a', knownNotes: [...scoped, { id: 'note_0', title: '讲义二' }],
+    });
+    expect(result.content).toBe('[[note_a#导论|讲义二]] [[note_a|定理]]');
+  });
+
+  it('does not write a source which became dirty after discovery', async () => {
+    let dirty = false;
+    const unregister = registerContentDirtyChecker('note', 'note_source', () => dirty);
+    try {
+      search.mockResolvedValue({ ok: true, value: [] });
+      get.mockResolvedValue({ ok: true, value: sourceNode('note_source') });
+      getContent.mockImplementationOnce(async () => {
+        dirty = true;
+        return { ok: true, value: '[[讲义]]' };
+      });
+      update.mockClear();
+      const result = await syncWikiLinksAfterNoteRename({
+        ...request, noteId: 'note_a', fetchBacklinks: async () => [{ sourceId: 'note_source' }],
+      });
+      expect(result.skippedDirtySources).toBe(1);
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+    }
+  });
+});

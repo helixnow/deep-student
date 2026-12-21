@@ -29,7 +29,8 @@ export async function controlDocumentTask(opts: DocumentTaskControlOptions): Pro
     return;
   }
 
-  const { documentId, action } = opts;
+  const { action } = opts;
+  const documentId = opts.documentId.trim();
   if (!documentId) {
     throw new Error('documentId is required');
   }
@@ -57,10 +58,11 @@ export interface DocumentTaskSummary {
 }
 
 export async function getDocumentTasks(documentId: string): Promise<DocumentTaskSummary[]> {
-  if (!documentId) {
+  const id = documentId.trim();
+  if (!id) {
     throw new Error('documentId is required');
   }
-  return invoke<DocumentTaskSummary[]>('get_document_tasks', { documentId });
+  return invoke<DocumentTaskSummary[]>('get_document_tasks', { documentId: id });
 }
 
 /** 拉取文档下所有「失败口径」任务（Failed / Truncated / Cancelled），带 error_message */
@@ -75,6 +77,7 @@ export interface RetryFailedResult {
   total: number;
   succeeded: number;
   failed: number;
+  firstError?: unknown;
 }
 
 /**
@@ -87,8 +90,12 @@ export async function retryFailedDocumentTasks(documentId: string): Promise<Retr
     return { total: 0, succeeded: 0, failed: 0 };
   }
   const results = await Promise.allSettled(
-    failedTasks.map(task => invoke<void>('trigger_task_processing', { taskId: task.id })),
+    failedTasks.map(task => controlDocumentTask({ action: 'retry', taskId: task.id })),
   );
   const succeeded = results.filter(r => r.status === 'fulfilled').length;
-  return { total: results.length, succeeded, failed: results.length - succeeded };
+  const rejection = results.find(result => result.status === 'rejected');
+  return {
+    total: results.length, succeeded, failed: results.length - succeeded,
+    ...(rejection ? { firstError: rejection.reason } : {}),
+  };
 }

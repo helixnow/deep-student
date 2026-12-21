@@ -28,7 +28,6 @@ import {
   createEssaySessionInFolderWithConn,
   createExamSheetInFolderWithConn,
   createFileInFolderWithConn,
-  fileReferencesBlob,
   createMindmapInFolderWithConn,
   createNoteInFolderWithConn,
   createTranslationInFolderWithConn,
@@ -38,6 +37,8 @@ import {
 } from '../repository/create.ts';
 import type { StagedFile } from '../../../platform/storage/staged-upload.ts';
 import { fs } from './local-runtime.ts';
+import { fileImportKey } from './file-import-mode.ts';
+import { ensureVfsItemFolderPlacement } from './upload-file.ts';
 
 const MAX_NAME_LENGTH = 256;
 const MAX_CONTENT_SIZE = 1024 * 1024;
@@ -48,6 +49,7 @@ const MAX_FILE_SIZE = 200 * 1024 * 1024;
 export interface DstuCreateDeps {
   readonly database: VfsDatabase;
   readonly blobs: VfsReposService['blobs'];
+  readonly repos: VfsReposService;
   readonly log: { warn(message: string, ...args: unknown[]): void };
   readonly emit?: (event: string, payload: unknown) => void;
 }
@@ -258,20 +260,39 @@ async function createMedia(
     } catch (error) {
       throw new Error(`Failed to store blob: ${error instanceof Error ? error.message : String(error)}`);
     }
-    // A content-identical import reuses the file row, so it acquires no second blob reference.
-    if (blob.refCount > 1 && fileReferencesBlob(tx, blob.hash)) {
-      deps.blobs.decrementRef(tx, blob.hash);
+    const fileKey = fileImportKey(blob.hash, metadata.duplicateMode);
+    // The Finder uses dstu_create, not vfs_upload_file. Never move a live
+    // canonical placement on duplicate import, even when the file is renamed.
+    const existing = deps.repos.files.getBySha256(tx, fileKey);
+    if (existing?.status === 'active' && !existing.deletedAt) {
+      if (blob.refCount > 1 && existing.blobHash === blob.hash) deps.blobs.decrementRef(tx, blob.hash);
+      const receipt = folderId === undefined ? null : ensureVfsItemFolderPlacement(tx, deps.repos, {
+        itemType: 'file', itemId: existing.id, targetFolderId: folderId,
+      });
+      const node = fileToDstuNode(existing);
+      return receipt?.placement === 'mounted'
+        ? withNodeMetadata(node, { ...metadataObject(node.metadata), sharedImport: true })
+        : node;
     }
     const fileName = rustTrim(options.name) === '' ? `unnamed.${extension}` : options.name;
-    return fileToDstuNode(createFileInFolderWithConn(tx, {
-      sha256: blob.hash,
+    const { file, created } = createFileInFolderWithConn(tx, {
+      sha256: fileKey,
       fileName,
       size: fileData.length,
       fileType: resourceType === 'images' ? 'image' : 'file',
       mimeType,
       blobHash: blob.hash,
       originalPath: null,
-    }, folderId));
+    }, folderId);
+    // A content-identical import reuses the file row, so it acquires no second blob reference.
+    if (!created && blob.refCount > 1 && file.blobHash === blob.hash) {
+      deps.blobs.decrementRef(tx, blob.hash);
+    }
+    const node = fileToDstuNode(file);
+    // Only this command knows whether cancelling a partial share may trash the file.
+    return created && metadata.incomingShareId
+      ? withNodeMetadata(node, { ...metadataObject(node.metadata), createdForShare: true })
+      : node;
   }, { behavior: 'immediate' });
 }
 

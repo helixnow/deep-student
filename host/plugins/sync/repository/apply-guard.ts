@@ -2,7 +2,7 @@ import { forgetRestoredKey, restoredLocalKeys } from './restored-source.ts';
 import { restoredReplays } from './restored-replays.ts';
 import type { DatabaseHandle, SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
 import type { EngineChange } from '../src/change-payload.ts';
-import { serializeSyncChange } from '../src/change-payload.ts';
+import { recordDeletionState, serializeSyncChange } from '../src/change-payload.ts';
 import { getDefaultProfileMerger, mergeField, fieldMergeColumnsForTable } from '../src/field-merge.ts';
 import { ClockDriftSuspectedError, SyncError } from '../src/errors.ts';
 import { syncClassificationRegistry } from '../src/classification.ts';
@@ -12,9 +12,9 @@ import { compareLwwTimestamps, compareTimestamps, lwwDevicePair, lwwTimestampMil
 import { recomputeTodoCompletedPomodorosIfRelevant } from './pomodoro-counts.ts';
 import { snapshotRecordWithData } from './history.ts';
 import { newBatchId, REASON_POLICY_OVERRIDE } from '../src/history.ts';
-import { canonicalizeSyncValueForCompare, getRecordData, recordsSemanticallyEqualForSync, SYNC_FIELD_DELTAS_KEY } from './record-data.ts';
+import { canonicalizeSyncValueForCompare, getRecordData, normalizeSqliteSecondDeleteTimestamp, recordsSemanticallyEqualForSync, SYNC_FIELD_DELTAS_KEY } from './record-data.ts';
 import { isProtectedSyncTable } from '../src/classification.ts';
-import { saveConflictRecord, ensureConflictTable, localHasUnsyncedChange, resolveOne } from './conflict-resolver.ts';
+import { computeConflictDataHash, saveConflictRecord, ensureConflictTable, localHasUnsyncedChange, resolveOne } from './conflict-resolver.ts';
 import { isNoteSelfReference, noteResourceBodyFields } from './conflict-copy.ts';
 import { markConflictResolved } from './conflicts.ts';
 import { hasInstallationDeck } from './snapshot-scope.ts';
@@ -55,7 +55,7 @@ import {
   rollbackAndReleaseApplySavepoint,
   setDefaultNoteHistory,
 } from './apply-shared.ts';
-import { applySingleChange, saveOpaqueDeleteUpsertConflict, suppressDownloadedEcho, upsertBlockedByDeleteVersion } from './apply-record.ts';
+import { applySingleChange, publicationInstantKey, saveOpaqueDeleteUpsertConflict, suppressDownloadedEcho, upsertBlockedByDeleteVersion, upsertPublicationOrder } from './apply-record.ts';
 import { restoredReviewDeletes } from './review-conflicts.ts';
 import { chatCreationTime, isIncompleteUpsert, orderedChangesForApply, replayUpsertTime,
   shouldSkipShadowedIncompleteUpsert, withPublishedChatTime } from './apply-order.ts';
@@ -314,26 +314,36 @@ function cardInsertsFollowedByTrash(db: SqlExecutor, ordered: readonly EngineCha
 
 /** Older writers could send consecutive edits at the exact same timestamp.
  * A higher shard sequence orders two active values only for the same writer
- * and the same row just applied in this transaction. Without that evidence
- * keep both versions for the user, independent of lexical payload order. */
-function activeUpsertTie(db: SqlExecutor, current: EngineChange, previous: EngineChange | undefined, idColumn: string) {
-  if (!current.source_device_id || !current.source_seq || current.operation === 'Delete'
-      || !isJsonObject(current.data) || current.data.deleted_at != null) return;
-  const incoming = replayUpsertTime(current);
+ * and the same row still on disk. Without that evidence keep both versions
+ * for the user, independent of lexical payload order. */
+function activePublicationTie(db: SqlExecutor, current: EngineChange, idColumn: string) {
+  if (!current.source_device_id || !current.source_seq) return;
+  const deleting = current.operation === 'Delete';
+  if (deleting ? !hasUnresolvedConflictForRecord(db, current.table_name, current.record_id)
+      : !isJsonObject(current.data) || current.data.deleted_at != null) return;
+  const incoming = deleting ? normalizeSqliteSecondDeleteTimestamp(current.changed_at) : replayUpsertTime(current);
   if (!incoming || lwwTimestampMillis(incoming) === null) return;
   const live = getRecordData(db, current.table_name, current.record_id, idColumn);
   if (!isJsonObject(live) || live.deleted_at != null) return;
   const active = timestampValueToLwwString(live.updated_at) ?? chatCreationTime(current.table_name, live);
-  if (!active || compareTimestamps(active, incoming) !== 0 || recordsSemanticallyEqualForSync(live, current.data)) return;
+  if (!active || compareTimestamps(active, incoming) !== 0) return;
+  const order = upsertPublicationOrder(db, current, live);
+  // A replay of our active version's predecessor is not another candidate
+  // for an unrelated, unresolved conflict.
+  if (order !== undefined && order < 0) return;
+  if (deleting) {
+    // Dependency ordering puts purges after live edits. A purge must not
+    // remove the active side of an exact-clock tie still awaiting a decision.
+    return db.get(`SELECT 1 FROM __sync_conflicts WHERE table_name=?1 AND record_id=?2
+      AND resolved_at IS NULL AND side='local' AND data_hash=?3`,
+      [current.table_name, current.record_id, computeConflictDataHash(live)]) ? 'conflict' : undefined;
+  }
+  if (recordsSemanticallyEqualForSync(live, current.data)) return;
   // A fresh migration seed is not an independent edit competing against a
   // user-configured deck imported with the original installation timestamp.
   if (current.table_name === 'anki_decks' && current.record_id === 'deck_default'
       && live.updated_at === live.created_at && hasInstallationDeck(db)) return 'ordered';
-  if (current.operation === 'Update' && previous?.source_device_id === current.source_device_id
-      && previous.source_seq && BigInt(current.source_seq) > BigInt(previous.source_seq)
-      && previous.operation !== 'Delete' && isJsonObject(previous.data) && previous.data.deleted_at == null
-      && live.updated_at === previous.data.updated_at && recordsSemanticallyEqualForSync(live, previous.data)
-      && !hasUnresolvedConflictForRecord(db, current.table_name, current.record_id)) return 'ordered';
+  if (order && !hasUnresolvedConflictForRecord(db, current.table_name, current.record_id)) return;
   return 'conflict';
 }
 
@@ -503,6 +513,7 @@ export function applyDownloadedChangesWithConflictGuard(
       else options.onDeferredConflict?.(key);
     };
     const appliedVersions = new Map<string, EngineChange>();
+    const deferredRestores = new Map<string, bigint>();
     const incomingResourcesById = new Map<string, EngineChange>();
     const resourcesByWriter = new Map<string, Map<string, EngineChange>>();
     for (const ch of ordered) {
@@ -576,6 +587,18 @@ export function applyDownloadedChangesWithConflictGuard(
           releaseApplySavepoint(tx, savepoint);
           return;
         }
+        // A restore already offered as the cloud side of a conflict did
+        // not become the live row. Its older purge is sorted last and must
+        // not replace that choice with a deletion.
+        if (deferredRestores.size && remapped.operation === 'Delete' && remapped.source_seq) {
+          const key = publicationInstantKey(remapped);
+          if (key && (deferredRestores.get(key) ?? 0n) > BigInt(remapped.source_seq)) {
+            applyResult.skipped_count++;
+            clearMatchingQuarantine(tx, change);
+            releaseApplySavepoint(tx, savepoint);
+            return;
+          }
+        }
 
         const restored = pendingLocalKeyMatches(restoredKeys, remapped.table_name, remapped.record_id);
         const hadDeferredLocalEdit = restored
@@ -638,7 +661,7 @@ export function applyDownloadedChangesWithConflictGuard(
           return;
         }
         const tie = options.deferConflictingOverwrite && !hasPendingLocalChange && change.record_id === remapped.record_id
-          ? activeUpsertTie(tx, remapped, previous, idColumn) : undefined;
+          ? activePublicationTie(tx, remapped, idColumn) : undefined;
         let outcome = replay === 'cloud' ? null : pendingRemoval !== undefined ? {
           winner: 'Local' as const, loser: 'Cloud' as const, winner_data: pendingRemoval, loser_data: remapped.data,
         } : resolveOne(tx, remapped, idColumn, {
@@ -850,6 +873,12 @@ export function applyDownloadedChangesWithConflictGuard(
         releaseApplySavepoint(tx, savepoint);
         split?.afterRelease();
         if (rememberVersion) appliedVersions.set(identity, remapped);
+        if (outcome && options.deferConflictingOverwrite && remapped.source_seq
+            && isJsonObject(remapped.data) && recordDeletionState(remapped) === 'active') {
+          const key = publicationInstantKey(remapped);
+          const seq = BigInt(remapped.source_seq);
+          if (key && seq > (deferredRestores.get(key) ?? 0n)) deferredRestores.set(key, seq);
+        }
       } catch (error) {
         rollbackAndReleaseApplySavepoint(tx, savepoint);
         applyResult.success_count = applyBefore.success;

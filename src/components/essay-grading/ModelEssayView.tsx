@@ -119,7 +119,7 @@ export const ModelEssayView: React.FC<ModelEssayViewProps> = ({ essay, className
       <div className="rounded-xl border border-border/35 bg-card/30 px-6 py-5">
         <div
           className={cn(
-            'text-sm sm:text-base leading-[1.9] text-foreground/85 space-y-3',
+            'text-sm sm:text-base leading-[1.9] text-foreground/85 space-y-3 [overflow-wrap:anywhere]',
             serif && 'font-serif'
           )}
         >

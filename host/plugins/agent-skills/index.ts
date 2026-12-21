@@ -3,7 +3,7 @@ import { CommandError, definePlugin, type Disposer } from '../../kernel/api.ts';
 import type { Commands } from '../../../contracts/ipc/generated/L07-agent-skills-ptc.ts';
 import type { CryptoService } from '../../platform/crypto/api.ts';
 import type { FilesService } from '../../platform/files/api.ts';
-import type { HttpService } from '../../platform/http/api.ts';
+import { createHostFetch, type HttpService } from '../../platform/http/api.ts';
 import type { NativeOffice } from '../../platform/native/office/api.ts';
 import type { SettingsService } from '../../platform/settings/api.ts';
 import type { SqlExecutor } from '../../platform/storage/api.ts';
@@ -98,7 +98,7 @@ class SkillsService extends Service implements AgentSkillsService {
   listPackageFiles(path: string) { return this._files.listPackageFiles(path); }
   readFile(path: string) { return this._files.readFile(path); }
   create(basePath: string, skillId: string, content: string) { return this._files.create(basePath, skillId, content); }
-  update(path: string, content: string) { return this._files.update(path, content); }
+  update(path: string, content: string, expectedContent?: string) { return this._files.update(path, content, expectedContent); }
   delete(path: string) { return this._files.delete(path); }
   importZip(zipPath: string, basePath: string, overwrite: boolean, dryRun: boolean | null | undefined): Promise<SkillImportZipResult> {
     return this._packages.importZip(zipPath, basePath, overwrite, dryRun, this._readVirtual);
@@ -262,12 +262,21 @@ export default definePlugin({
       });
     }
     ctx.commands.register<Commands['desktop_control']['args']>('desktop_control', async ({ sessionId, request }, call) => {
-      if (!tooling.desktop) throw new CommandError('unsupported');
+      if (!tooling.desktop) {
+        // A composer can subscribe or detach without a native provider. It has no active session.
+        if (request && typeof request === 'object' && 'op' in request && (request.op === 'connect' || request.op === 'disconnect')) return null;
+        throw new CommandError('unsupported');
+      }
       try { return await tooling.desktop.control(call.source, sessionId, request, call.signal); }
       catch (error) { throw new CommandError(commandErrorText(error)); }
     });
-    const mcpTester = createMcpConnectionTester({ testStdio, testSse, testHttp, testWebSocket, testStreamableHttpRmcp },
-      (level, message) => ctx.log.logger('dstu_mcp::mcp::test_helpers')[level](message));
+    const network = { fetch: createHostFetch(() => ctx.get('http'), { bypassLoopback: true }) };
+    const mcpTester = createMcpConnectionTester({
+      testStdio, testWebSocket,
+      testHttp: (url, key, headers, log) => testHttp(url, key, headers, log, network),
+      testSse: (url, key, headers, log) => testSse(url, key, headers, log, network),
+      testStreamableHttpRmcp: (url, key) => testStreamableHttpRmcp(url, key, network),
+    }, (level, message) => ctx.log.logger('dstu_mcp::mcp::test_helpers')[level](message));
     const mcpToolDeps: McpToolExecutorDeps = {
       settings: () => ctx.settings, events: () => ctx.backendEvents, tester: () => mcpTester,
       warn: message => ctx.logger.warn(message),
@@ -352,7 +361,8 @@ export default definePlugin({
     ctx.commands.register<Commands['skill_list_package_files']['args'], Commands['skill_list_package_files']['result']>('skill_list_package_files', ({ path }) => skills.listPackageFiles(path));
     ctx.commands.register<Commands['skill_read_file']['args'], Commands['skill_read_file']['result']>('skill_read_file', ({ path }) => skills.readFile(path));
     ctx.commands.register<Commands['skill_create']['args'], Commands['skill_create']['result']>('skill_create', ({ basePath, skillId, content }) => skills.create(basePath, skillId, content));
-    ctx.commands.register<Commands['skill_update']['args'], Commands['skill_update']['result']>('skill_update', ({ path, content }) => skills.update(path, content));
+    ctx.commands.register<Commands['skill_update']['args'], Commands['skill_update']['result']>(
+      'skill_update', ({ path, content, expectedContent }) => skills.update(path, content, expectedContent ?? undefined));
     ctx.commands.register<Commands['skill_delete']['args'], Commands['skill_delete']['result']>('skill_delete', ({ path }) => skills.delete(path));
     ctx.commands.register<Commands['skill_import_zip']['args'], Commands['skill_import_zip']['result']>(
       'skill_import_zip', ({ zipPath, basePath, overwrite, dryRun }) => skills.importZip(zipPath, basePath, overwrite, dryRun),

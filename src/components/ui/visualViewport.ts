@@ -25,6 +25,10 @@ export function getVisualViewportSize(): ViewportSize {
     return { width: 0, height: 0 };
   }
   const vv = window.visualViewport;
+  // 隐藏或恢复 WebView 时可能短暂读到零尺寸，不能把菜单限高算成零或 NaN。
+  if (vv && (!Number.isFinite(vv.width) || !Number.isFinite(vv.height) || vv.width <= 0 || vv.height <= 0)) {
+    return { width: window.innerWidth, height: window.innerHeight };
+  }
   return {
     width: vv?.width ?? window.innerWidth,
     height: vv?.height ?? window.innerHeight,

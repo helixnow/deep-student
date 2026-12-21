@@ -37,6 +37,7 @@
   --wb-switcher-cell-w: 64px;
   --wb-switcher-cell-h: 64px;
   --wb-switcher-gap: 6px;
+
   /* 圆角节奏：玻璃条 22px → 候选格/焦点框共用一档 14px */
   --wb-switcher-cell-radius: 14px;
 }
@@ -57,6 +58,8 @@
   align-items: center;
   gap: 10px;
   max-width: min(80%, 760px);
+  /* 短横屏让图标滚动区收缩，保留标题和快捷键。 */
+  max-height: calc(100% - 16px);
   padding: 16px 20px 12px;
   border-radius: 22px;
   /* 中央玻璃件走 overlay 档阴影（O1 token 注释点名切换条用此档） */
@@ -319,7 +322,8 @@
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  max-width: 380px;
+  max-width: min(100%, 380px);
+  flex-shrink: 0;
 }
 
 /* key 随选中项变化重挂 → 每次切换轻微上浮淡入 */

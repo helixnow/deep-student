@@ -112,6 +112,7 @@ import {
 } from './tools/directory-import.ts';
 import { BuiltinRetrievalExecutor, type ChatRetrievalScopePort, type MemoryRetrievalPort } from './tools/retrieval-executor.ts';
 import type { RetrievalRerankerPort } from './tools/retrieval-rerank.ts';
+import { createEvidenceService } from './tools/resource-evidence.ts';
 import { BuiltinResourceExecutor } from './tools/resource-executor.ts';
 import { extraMemoryRootsFromServices } from './tools/resource-scope.ts';
 import type { MindmapXmlParser } from './tools/mindmap-import-xml.ts';
@@ -276,7 +277,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       withSavepoint: <T>(conn: SqlExecutor, name: string, work: () => T) => uploadSavepoint(conn, name, work, ctx.logger),
     };
     const resourceCreatedHooks = createResourceCreatedHooks();
-    ctx.provide('vfs', { version: 1, database, repositories, unitIndex, mediaIndex, ocr, upload, attachmentConfig, resourceCreatedHooks,
+    ctx.provide('vfs', { version: 1, evidence: createEvidenceService(ctx), database, repositories, unitIndex, mediaIndex, ocr, upload, attachmentConfig, resourceCreatedHooks,
       buildNumberedSources } satisfies VfsService);
     ctx.provide('dstu', { version: 1, parsePath: parseDstuPath });
     registerProtocols(ctx, database);
@@ -532,7 +533,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
     ctx.commands.register<{ path: string; options: DstuCreateOptions }>(
       'dstu_create',
       ({ path, options }) => createCommand(
-        { database, blobs: ctx.vfsRepo.blobs, log: ctx.logger, emit: (event, payload) => ctx.backendEvents.emit(event, payload) },
+        { database, repos: ctx.vfsRepo, blobs: ctx.vfsRepo.blobs, log: ctx.logger, emit: (event, payload) => ctx.backendEvents.emit(event, payload) },
         path,
         options,
       ),

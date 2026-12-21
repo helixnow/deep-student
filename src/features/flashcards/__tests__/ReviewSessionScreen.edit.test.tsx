@@ -14,14 +14,20 @@ const { invokeMock, labTemplate, redactionTemplate, templateState } = vi.hoisted
     note_type: 'Cloze',
   };
   return {
-    invokeMock: vi.fn(async () => null as unknown),
+    invokeMock: vi.fn(async (_cmd: string, _payload?: unknown) => null as unknown),
     labTemplate: lab,
     redactionTemplate: redaction,
-    templateState: { lab },
+    templateState: { lab, initialLoadPending: false },
   };
 });
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+vi.mock('@/data/ankiTemplates', () => ({
+  templateManager: {
+    get isInitialLoadPending() { return templateState.initialLoadPending; },
+    getTemplateById: (id: string) => id === 'design-lab' ? templateState.lab : undefined,
+  },
+}));
 vi.mock('@/components/anki/AnkiTemplateCardFace', () => ({
   AnkiTemplateCardFace: () => <div data-testid="card-face" />,
 }));
@@ -88,6 +94,7 @@ describe('ReviewSessionScreen template-aware editing', () => {
     invokeMock.mockReset();
     invokeMock.mockResolvedValue(null);
     templateState.lab = labTemplate;
+    templateState.initialLoadPending = false;
   });
 
   it('saves the imported reverse card with its own direction and no undefined text field', async () => {
@@ -131,6 +138,51 @@ describe('ReviewSessionScreen template-aware editing', () => {
     expect(screen.queryByTestId('fc-review-more-actions')).toBeNull();
     expect(screen.queryByRole('button', { name: '退出' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '保存' })).toBeInTheDocument();
+  });
+
+  it('edits a missed card with the fields it displayed, even after navigating to a different template', async () => {
+    seedCard({
+      id: 'missed', ankiCardId: 'lab-card', templateId: 'design-lab',
+      front: 'core', back: 'answer',
+      extraFields: {
+        Front: 'older mirror', Back: 'older answer',
+        Question: 'Visible question', explanation: 'Visible explanation', correct: 'A',
+      },
+    });
+    const first = useFsrsReviewStore.getState().queue[0];
+    useFsrsReviewStore.setState({
+      queue: [first, {
+        id: 'next', ankiCardId: 'next-card', templateId: 'design-redaction',
+        front: '{{c1::Oxygen}}', back: '',
+      }],
+      sessionMode: 'batch', flipped: true,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'fsrs_rate' ? {
+      logId: 'again-log', dueMs: Date.now() + 60_000, cardState: { state: 1 },
+    } : null);
+    templateState.initialLoadPending = true;
+    const view = render(<ReviewSessionScreen />);
+    fireEvent.keyDown(window, { key: '1' });
+    const edit = await screen.findByTestId('fc-nudge-edit-card');
+    expect(edit).toBeDisabled();
+    templateState.initialLoadPending = false;
+    view.rerender(<ReviewSessionScreen />);
+    expect(edit).toBeEnabled();
+    fireEvent.click(edit);
+    expect(screen.getByLabelText('正面')).toHaveValue('Visible question');
+    const back = screen.getByLabelText('背面');
+    expect(back).toHaveValue('Visible explanation');
+    fireEvent.change(back, { target: { value: 'Revised explanation' } });
+    fireEvent.keyDown(back, { key: 'Enter', ctrlKey: true });
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('update_anki_card', {
+      card: expect.objectContaining({
+        id: 'lab-card', front: 'Visible question',
+        extra_fields: expect.objectContaining({
+          Question: 'Visible question', explanation: 'Revised explanation', correct: 'A',
+        }),
+      }),
+    }));
+    expect(useFsrsReviewStore.getState().queue[0].id).toBe('next');
   });
 
   it('opens with design-lab primary fields and saves them through the store payload', async () => {

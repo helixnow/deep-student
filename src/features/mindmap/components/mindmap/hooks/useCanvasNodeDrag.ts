@@ -3,7 +3,7 @@ import type React from 'react';
 import type { Node, NodeChange, OnNodeDrag, Position } from '@xyflow/react';
 import type { LayoutDirection, MindMapNode } from '../../../types';
 import { isDescendantOf } from '../../../utils/node/find';
-import { getCachedNodeIndex } from '../../../store/mindmapStoreHelpers';
+import { collectOrderedBranchIds, getCachedNodeIndex } from '../../../store/mindmapStoreHelpers';
 import {
   resolveDropTarget,
   dropOrientationForDirection,
@@ -278,8 +278,7 @@ export interface UseCanvasNodeDragOptions {
     patch: { preferredSide?: 'left' | 'right' | null },
   ) => void;
   prevFocusedNodeIdRef: React.MutableRefObject<string | null>;
-  /** 单叶节点拖拽时是否仍同步回写 dragPositionOverride（如画布存在归纳大括号需实时跟随） */
-  trackSingleNodePosition?: boolean;
+  screenToFlowPosition?: (point: Node['position']) => Node['position'];
 }
 
 /** 判断当前布局是否支持根下一级分支左右侧粘性锚定 */
@@ -298,6 +297,7 @@ export function resolveBalancedPreferredSide(
 export interface UseCanvasNodeDragResult {
   isDragging: boolean;
   dropTargetId: string | null;
+  isOverDropTarget: boolean;
   dropMode: DropMode;
   dropOrientation: DropOrientation;
   dropPreview: DropPreviewRect | null;
@@ -306,6 +306,8 @@ export interface UseCanvasNodeDragResult {
   dragNodeIdRef: React.MutableRefObject<string | null>;
   dragNodeSizeRef: React.MutableRefObject<{ width: number; height: number }>;
   dragSubtreeOffsetsRef: React.MutableRefObject<Record<string, { dx: number; dy: number }>>;
+  cancelDrag: () => void;
+  onNodePointerDownCapture: React.PointerEventHandler<HTMLDivElement>;
   onNodeDragStart: OnNodeDrag;
   onNodeDrag: OnNodeDrag;
   onNodeDragStop: OnNodeDrag;
@@ -376,7 +378,7 @@ export function applyDragPositionOverrides<T extends Node>(
 
 /** 同步收集 ReactFlow 的节点尺寸测量结果，避免受控 nodes 重建后丢失 measured */
 export function captureRfNodeDimensions(
-  changes: NodeChange[],
+  changes: Iterable<NodeChange>,
   measuredById: Map<string, { width: number; height: number }>,
 ): void {
   for (const change of changes) {
@@ -515,7 +517,8 @@ export function enrichCanvasNodes({
     }
 
     const selected = selectionSet ? selectionSet.has(node.id) : node.id === focusedNodeId;
-    const draggable = node.id !== rootId && !isSubtreeOfDragged;
+    // 普通节点继承画布的 nodesDraggable，根和正跟随父级移动的子树始终锁定。
+    const draggable = node.id === rootId || isSubtreeOfDragged ? false : undefined;
     const className = classes.length > 0 ? classes.join(' ') : undefined;
 
     const rawMeasured = measuredById?.get(node.id) ?? node.measured;
@@ -576,6 +579,21 @@ export function enrichCanvasNodes({
   });
 }
 
+export function applyCanvasSelection(
+  nodes: Node[], selection: string[], focusedNodeId: string | null, allowTouchDrag: boolean,
+  touchMultiSelectMode = false,
+): Node[] {
+  if (!selection.length && !focusedNodeId) return nodes;
+  const selected = new Set(selection.length ? selection : [focusedNodeId]);
+  return nodes.map((node) => {
+    if (!selected.has(node.id)) return node;
+    // 触屏先选中再拖动。初始焦点、搜索定位和未选中节点仍可作为平移的起点。
+    const canDrag = allowTouchDrag && node.draggable !== false &&
+      (selection.length === 1 || (touchMultiSelectMode && selection.length > 1));
+    return { ...node, selected: true, draggable: canDrag ? true : node.draggable };
+  });
+}
+
 /**
  * 画布节点拖拽编排 Hook：
  * - 拖拽开始一次性构建 250x250 二维空间网格，将落点检索从 O(N) 降为 O(1) 邻域查询
@@ -596,7 +614,7 @@ export function useCanvasNodeDrag({
   updateNode,
   updateNodesBatch,
   prevFocusedNodeIdRef,
-  trackSingleNodePosition = false,
+  screenToFlowPosition,
 }: UseCanvasNodeDragOptions): UseCanvasNodeDragResult {
   const lockedRootId = effectiveRootId ?? root.id;
   const lockedRootIdRef = useRef(lockedRootId);
@@ -607,8 +625,17 @@ export function useCanvasNodeDrag({
   updateNodeRef.current = updateNode;
   const updateNodesBatchRef = useRef(updateNodesBatch);
   updateNodesBatchRef.current = updateNodesBatch;
-  const trackSingleRef = useRef(trackSingleNodePosition);
-  trackSingleRef.current = trackSingleNodePosition;
+  const pointerDownRef = useRef<{ id: string; x: number; y: number } | null>(null);
+  const dragCorrectionRef = useRef<{
+    x: number; y: number; grabX: number; grabY: number;
+  } | null>(null);
+
+  const onNodePointerDownCapture = useCallback<React.PointerEventHandler<HTMLDivElement>>((event) => {
+    const id = (event.target as Element).closest<HTMLElement>('.react-flow__node')?.dataset.id;
+    pointerDownRef.current = id && event.button === 0
+      ? { id, x: event.clientX, y: event.clientY }
+      : null;
+  }, []);
 
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [dropMode, setDropMode] = useState<DropMode>('child');
@@ -728,10 +755,7 @@ export function useCanvasNodeDrag({
     const dragId = dragNodeIdRef.current;
     if (!dragId) return;
     const offsetList = dragSubtreeOffsetsListRef.current;
-    const needsOverride =
-      offsetList.length > 0 || dragRootIdsRef.current.length > 1 || trackSingleRef.current;
-    if (!needsOverride) return;
-
+    // 受控 nodes 不会自行应用 React Flow 的位置变更，单叶也需要跟随指针。
     const dragPos = draggedNode.position;
     const next: Record<string, { x: number; y: number }> = { [dragId]: dragPos };
     for (let i = 0; i < offsetList.length; i += 1) {
@@ -757,6 +781,8 @@ export function useCanvasNodeDrag({
     dragSubtreeOffsetsRef.current = {};
     spatialGridRef.current = null;
     dragStartPosRef.current = null;
+    dragCorrectionRef.current = null;
+    pointerDownRef.current = null;
     lastDraggedNodeRef.current = null;
     rootCenterXRef.current = null;
     cancelPendingDragOverride();
@@ -770,6 +796,11 @@ export function useCanvasNodeDrag({
     setDropMode('child');
     setDropPreview(null);
   }, [cancelPendingDragOverride]);
+
+  // 第二根手指加入时 RF 可能直接中止手势，不再发出 onNodeDragStop。
+  const cancelDrag = useCallback(() => {
+    if (dragNodeIdRef.current) resetDragState();
+  }, [resetDragState]);
 
   useEffect(() => () => cancelPendingDragOverride(), [cancelPendingDragOverride]);
 
@@ -786,7 +817,9 @@ export function useCanvasNodeDrag({
         event.stopPropagation();
         resetDragState();
         if (typeof MouseEvent === 'function') {
-          win.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+          // d3-drag 从 event.view 清理拖拽监听和临时禁用的文本选择。
+          const view = event.currentTarget as Window;
+          view.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, view }));
         }
       }
     };
@@ -812,10 +845,13 @@ export function useCanvasNodeDrag({
   }, [isDragging, disabled, root, resetDragState]);
 
   const onNodeDragStart = useCallback<OnNodeDrag>(
-    (_, node) => {
+    (event, node) => {
       if (disabled || node.id === lockedRootId) return;
       prevFocusedNodeIdRef.current = node.id;
-      const dragRootIds = resolveCanvasDragNodeIds(root, selection, node.id);
+      // 多选从任意分支起拖，按树中原有顺序移动，并且只搬运一次选中父节点的后代。
+      const dragRootIds = selection.length > 1 && selection.includes(node.id)
+        ? collectOrderedBranchIds(root, selection.filter(id => id !== lockedRootId))
+        : resolveCanvasDragNodeIds(root, selection, node.id);
       if (!selection.includes(node.id)) setSelection([node.id]);
       setFocusedNodeId(node.id);
       dragNodeIdRef.current = node.id;
@@ -865,7 +901,6 @@ export function useCanvasNodeDrag({
 
       const offsets: Record<string, { dx: number; dy: number }> = {};
       const offsetList: Array<{ id: string; dx: number; dy: number }> = [];
-      const overrides: Record<string, { x: number; y: number }> = { [node.id]: node.position };
 
       for (const draggedId of draggedTreeIds) {
         if (draggedId === node.id) continue;
@@ -875,16 +910,31 @@ export function useCanvasNodeDrag({
         const dy = layoutNode.position.y - node.position.y;
         offsets[draggedId] = { dx, dy };
         offsetList.push({ id: draggedId, dx, dy });
-        overrides[draggedId] = layoutNode.position;
       }
 
       dragSubtreeOffsetsRef.current = offsets;
       dragSubtreeOffsetsListRef.current = offsetList;
       cancelPendingDragOverride();
-      if (offsetList.length > 0 || dragRootIds.length > 1 || trackSingleRef.current) {
-        setDragPositionOverride(overrides);
-      } else {
-        setDragPositionOverride({});
+      // RF 在越过 nodeDragThreshold 时才记录抓取点。补回按下至该事件的位移，
+      // 保留边缘抓取的相对偏移；后续帧复用该差值，不反复读取容器矩形。
+      const down = pointerDownRef.current;
+      const pointer = 'touches' in event ? event.touches[0] : event;
+      if (screenToFlowPosition && down?.id === node.id && pointer) {
+        const from = screenToFlowPosition({ x: down.x, y: down.y });
+        const to = screenToFlowPosition({ x: pointer.clientX, y: pointer.clientY });
+        const delta = { x: to.x - from.x, y: to.y - from.y };
+        dragCorrectionRef.current = {
+          ...delta,
+          grabX: from.x - node.position.x,
+          grabY: from.y - node.position.y,
+        };
+        const moved = {
+          ...node,
+          position: { x: node.position.x + delta.x, y: node.position.y + delta.y },
+        };
+        lastDraggedNodeRef.current = moved;
+        commitDragPositionForNode(moved);
+        evaluateDropForNode(moved);
       }
     },
     [
@@ -896,13 +946,20 @@ export function useCanvasNodeDrag({
       setSelection,
       getNodes,
       cancelPendingDragOverride,
+      screenToFlowPosition,
+      commitDragPositionForNode,
+      evaluateDropForNode,
       prevFocusedNodeIdRef,
     ],
   );
 
   const onNodeDrag = useCallback<OnNodeDrag>(
-    (_, draggedNode) => {
+    (_, node) => {
       if (!dragNodeIdRef.current) return;
+      const delta = dragCorrectionRef.current;
+      const draggedNode = delta
+        ? { ...node, position: { x: node.position.x + delta.x, y: node.position.y + delta.y } }
+        : node;
       lastDraggedNodeRef.current = draggedNode;
       // 首事件立即做一次 O(1) 网格落点评估保证零延迟反馈，同帧后续高频指针事件合并到下一 rAF 统一处理
       if (dragFrameRafRef.current == null) {
@@ -944,16 +1001,31 @@ export function useCanvasNodeDrag({
   );
 
   const onNodeDragStop = useCallback<OnNodeDrag>(
-    (_, stoppedNode) => {
-      // 若最后一帧仍有尚未冲刷的指针采样，先同步评估落点确保快速甩放准确命中
-      if (pendingDragNodeRef.current) {
-        const lastPending = pendingDragNodeRef.current;
-        pendingDragNodeRef.current = null;
-        lastDraggedNodeRef.current = lastPending;
-        evaluateDropForNode(lastPending);
+    (event, stoppedNode) => {
+      const draggedId = dragNodeIdRef.current;
+      if (!draggedId) return;
+      if (event.type === 'touchcancel') {
+        resetDragState();
+        return;
       }
 
-      const draggedId = dragNodeIdRef.current;
+      // Android WebView 可能把最后一段位移仅交给 touchend。用释放时的视口换算，
+      // 再减去按下时的抓取偏移，以兼容拖至边缘自动平移和非居中抓取。
+      const touch = 'changedTouches' in event ? event.changedTouches[0] : undefined;
+      const grab = dragCorrectionRef.current;
+      let finalNode = pendingDragNodeRef.current;
+      if (touch && grab && screenToFlowPosition) {
+        const end = screenToFlowPosition({ x: touch.clientX, y: touch.clientY });
+        finalNode = {
+          ...stoppedNode,
+          position: { x: end.x - grab.grabX, y: end.y - grab.grabY },
+        };
+      }
+      if (finalNode) {
+        lastDraggedNodeRef.current = finalNode;
+        evaluateDropForNode(finalNode);
+      }
+
       const draggedRootIds = dragRootIdsRef.current;
       const draggedSubtreeIds = dragSubtreeIdsRef.current;
       const finalTargetId = dropTargetIdRef.current;
@@ -961,22 +1033,12 @@ export function useCanvasNodeDrag({
       const finalMode = finalTargetId === curLockedRootId ? 'child' : dropModeRef.current;
       const startPos = dragStartPosRef.current;
       const latestNode = lastDraggedNodeRef.current;
-      // 若测试向 onNodeDragStop 传入了未移动的初始节点引用而 onNodeDrag 已推进坐标，优先取实际更新过位置的节点
-      const resolvedStoppedNode =
-        stoppedNode &&
-        startPos &&
-        stoppedNode.position.x === startPos.x &&
-        stoppedNode.position.y === startPos.y &&
-        latestNode &&
-        (latestNode.position.x !== startPos.x || latestNode.position.y !== startPos.y)
-          ? latestNode
-          : (stoppedNode ?? latestNode);
+      // 与预览和落点判定共用最后一次校正后的坐标。
+      const resolvedStoppedNode = latestNode ?? stoppedNode;
       const cachedRootCenterX = rootCenterXRef.current;
       const draggedSize = dragNodeSizeRef.current;
 
       resetDragState();
-      if (!draggedId) return;
-
       const balancedAnchorActive = isBalancedSideAnchorLayout(layoutIdRef.current);
       const resolveCurrentRootCenterX = (): number | null => {
         if (cachedRootCenterX !== null && Number.isFinite(cachedRootCenterX)) {
@@ -1065,12 +1127,20 @@ export function useCanvasNodeDrag({
         }
       }
     },
-    [root, getNodes, moveNodes, resetDragState, evaluateDropForNode, applyPreferredSidePatch],
+    [root, getNodes, moveNodes, resetDragState, evaluateDropForNode, applyPreferredSidePatch, screenToFlowPosition],
   );
 
+  // 邻近落点的吸附范围较大。仅当拖动中心确实进入目标卡片时，才暂停边缘平移。
+  // 复用已提交的拖动位置和起拖时建立的网格，不新增指针监听或每帧状态更新。
+  const position = dragNodeIdRef.current && dragPositionOverride[dragNodeIdRef.current];
+  const target = dropTargetId && spatialGridRef.current?.byId.get(dropTargetId);
+  const isOverDropTarget = !!(position && target &&
+    Math.abs(position.x + dragNodeSizeRef.current.width / 2 - target.x - target.width / 2) <= target.width / 2 &&
+    Math.abs(position.y + dragNodeSizeRef.current.height / 2 - target.y - target.height / 2) <= target.height / 2);
   return {
     isDragging,
     dropTargetId,
+    isOverDropTarget,
     dropMode,
     dropOrientation,
     dropPreview,
@@ -1079,6 +1149,8 @@ export function useCanvasNodeDrag({
     dragNodeIdRef,
     dragNodeSizeRef,
     dragSubtreeOffsetsRef,
+    cancelDrag,
+    onNodePointerDownCapture,
     onNodeDragStart,
     onNodeDrag,
     onNodeDragStop,

@@ -1,4 +1,5 @@
 import { saveSettings } from '@/utils/settingsApi';
+import { resolveSettingsStdioFraming } from '../constants';
 import type { McpToolConfig } from '../hookDepsTypes';
 import type { McpTestResult } from './types';
 import type { SystemConfig } from '../types';
@@ -43,61 +44,31 @@ export const resolveServerId = (tool: McpToolConfig, idx: number): string => {
 };
 
 export const buildToolJson = (tool: McpToolConfig) => {
-  if (tool?.mcpServers) {
+  const wrapped = Object.entries(tool.mcpServers ?? {});
+  const [legacyName, legacy] = wrapped[0] ?? [];
+  if (tool.mcpServers && (wrapped.length !== 1 || !legacy || typeof legacy !== 'object' || Array.isArray(legacy))) {
+    // Opening an unsupported import must not silently reduce it to one server.
     return JSON.stringify({ mcpServers: tool.mcpServers }, null, 2);
   }
-  const serverKey = tool?.name || tool?.id || 'mcp_server';
-  const config: Record<string, Record<string, Record<string, unknown>>> = {};
-  if (tool?.fetch) {
-    config.mcpServers = {
-      [serverKey]: {
-        type: tool.fetch.type,
-        url: tool.fetch.url,
-      },
-    };
-  } else if (tool?.transportType === 'websocket') {
-    config.mcpServers = {
-      [serverKey]: {
-        type: 'websocket',
-        url: tool.url,
-      },
-    };
-  } else if (tool?.transportType === 'sse' || tool?.transportType === 'streamable_http') {
-    config.mcpServers = {
-      [serverKey]: {
-        type: tool.transportType,
-        url: tool.endpoint || tool.url || '',
-      },
-    };
-  } else if (tool?.transportType === 'stdio') {
-    config.mcpServers = {
-      [serverKey]: {
-        command: tool.command,
-    args: Array.isArray(tool.args) ? tool.args : (typeof tool.args === 'string' && tool.args.includes(',') ? tool.args.split(',').map((item: string) => item.trim()).filter((item: string) => item.length > 0) : (typeof tool.args === 'string' && tool.args.length > 0 ? [tool.args.trim()] : [])),
-      },
-    };
+  const name = tool.name || legacyName || tool.id || 'mcp_server';
+  // Older editors sometimes kept a second, stale copy in mcpServers. Match
+  // the fields consumed by the runtime while retaining JSON-only extensions.
+  const server: Record<string, unknown> = { ...(legacy as Record<string, unknown>) };
+  const transport = tool.transportType ?? tool.transport ?? tool.fetch?.type ?? server.type ?? server.transportType;
+  if (transport === 'stdio' || (!transport && (tool.command || server.command))) {
+    const args = tool.args ?? server.args;
+    server.command = tool.command ?? server.command;
+    server.args = typeof args === 'string' ? args.split(',').map(arg => arg.trim()).filter(Boolean) : args ?? [];
+    server.cwd = tool.cwd ?? tool.workingDir ?? server.cwd;
+    const framing = tool.framing ?? tool.framingMode ?? server.framing;
+    if (typeof framing === 'string') server.framing = resolveSettingsStdioFraming(framing);
+  } else {
+    const url = tool.fetch?.url || tool.endpoint || tool.url || server.url;
+    server.type = transport ?? (typeof url === 'string' && /^wss?:/i.test(url) ? 'websocket' : 'sse');
+    server.url = url;
   }
-  if (tool?.apiKey && typeof tool.apiKey === 'string') {
-    config.mcpServers = config.mcpServers || { [serverKey]: {} };
-    config.mcpServers[serverKey].apiKey = tool.apiKey;
+  for (const key of ['apiKey', 'headers', 'oauth', 'namespace', 'env']) {
+    if (tool[key] !== undefined) server[key] = tool[key];
   }
-  if (tool?.namespace && typeof tool.namespace === 'string') {
-    config.mcpServers = config.mcpServers || { [serverKey]: {} };
-    config.mcpServers[serverKey].namespace = tool.namespace;
-  }
-  if (tool?.env && Object.keys(tool.env).length > 0) {
-    if (!config.mcpServers) {
-      config.mcpServers = { [serverKey]: {} };
-    }
-    config.mcpServers[serverKey].env = tool.env;
-  }
-  if (tool?.cwd) {
-    config.mcpServers = config.mcpServers || { [serverKey]: {} };
-    config.mcpServers[serverKey].cwd = tool.cwd;
-  }
-  if (tool?.framing) {
-    config.mcpServers = config.mcpServers || { [serverKey]: {} };
-    config.mcpServers[serverKey].framing = tool.framing;
-  }
-  return JSON.stringify(config, null, 2);
+  return JSON.stringify({ mcpServers: { [name]: server } }, null, 2);
 };

@@ -3,7 +3,8 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import plugin from '../index.ts';
 import vfsRepositories from '../../vfs-repos/index.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
-import { databaseFixture, vfsStub } from './database-fixture.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
+import { databaseFixture } from './database-fixture.ts';
 import { createGroup, getGroup, listGroups } from '../repository/groups.ts';
 import { createSession, getSession } from '../repository/sessions.ts';
 import { createMessage } from '../repository/messages.ts';
@@ -96,6 +97,152 @@ describe('chat_v2 topic (group) commands', () => {
     const returned = await host.invoke<SessionGroup>('chat_v2_get_group', { groupId: 'group_rename' });
     expect(returned.pinnedResourceIds).toEqual([existing.id, ' fld_unrelated']);
     expect(getVfsFolder(vfsDb, existing.id, host.ctx.vfsRepo.folders)!.title).toBe('New name');
+  });
+
+  it('keeps pinned folders as references when creating a group, including same-name folders and other roots', async () => {
+    const folders = host.ctx.vfsRepo.folders;
+    const existing = newVfsFolder('资料', null, 'book');
+    createVfsFolder(vfsDb, existing, folders);
+    const chemistry = await host.invoke<SessionGroup>('chat_v2_create_group', { request: { name: 'Chemistry' } });
+    const pins = [existing.id, 'note_user', chemistry.rootFolderId!];
+    const created = await host.invoke<SessionGroup>('chat_v2_create_group', {
+      request: { name: '资料', pinnedResourceIds: pins },
+    });
+    expect(created.pinnedResourceIds).toEqual([created.rootFolderId, ...pins]);
+    expect(getVfsFolder(vfsDb, created.rootFolderId!, folders)?.title).toBe('资料 (1)');
+    const computing = await host.invoke<SessionGroup>('chat_v2_create_group', {
+      request: { name: 'Computing', pinnedResourceIds: [chemistry.rootFolderId] },
+    });
+    expect(computing.rootFolderId).not.toBe(chemistry.rootFolderId);
+    expect(computing.pinnedResourceIds).toEqual([computing.rootFolderId, chemistry.rootFolderId]);
+    const renamed = await host.invoke<SessionGroup>('chat_v2_update_group', {
+      groupId: created.id, request: { name: '资料 / 冲刺', pinnedResourceIds: pins },
+    });
+    expect(renamed.rootFolderId).toBe(created.rootFolderId);
+    await host.invoke('chat_v2_list_groups', {});
+    expect(getVfsFolder(vfsDb, created.rootFolderId!, folders)?.title).toBe('资料 _ 冲刺');
+    expect(getVfsFolder(vfsDb, existing.id, folders)).toMatchObject({ title: '资料', icon: 'book' });
+    expect(getVfsFolder(vfsDb, chemistry.rootFolderId!, folders)?.title).toBe('Chemistry');
+  });
+
+  it('keeps explicit directory names and independent folder edits on reads, unrelated updates and restore', async () => {
+    const folders = host.ctx.vfsRepo.folders;
+    const root = newVfsFolder('My library', null, 'book');
+    createVfsFolder(vfsDb, root, folders);
+    const group = await host.invoke<SessionGroup>('chat_v2_create_group', {
+      request: { name: 'Exam', rootFolderId: root.id, pinnedResourceIds: ['note_extra'] },
+    });
+    expect(group.rootFolderId).toBe(root.id);
+    expect(getVfsFolder(vfsDb, root.id, folders)?.title).toBe('My library');
+    folders.updateFolder(vfsDb, { ...folders.getFolder(vfsDb, root.id)!, title: 'My syllabus' });
+    await host.invoke('chat_v2_get_group', { groupId: group.id });
+    await host.invoke('chat_v2_update_group', { groupId: group.id, request: { color: '#abc' } });
+    await host.invoke('chat_v2_archive_group', { groupId: group.id });
+    await host.invoke('chat_v2_restore_group', { groupId: group.id });
+    await host.invoke('chat_v2_list_groups', {});
+    expect(getVfsFolder(vfsDb, root.id, folders)?.title).toBe('My syllabus');
+    expect(getGroup(f.db, group.id)?.pinnedResourceIds).toEqual([root.id, 'note_extra']);
+  });
+
+  it('rolls back a provisioned folder and group when profile creation fails, then creates exactly one on retry', async () => {
+    const request = { name: 'Retry' };
+    const count = () => vfsDb.pluck("SELECT COUNT(*) FROM folders WHERE title LIKE 'Retry%'");
+    vfsDb.exec(`CREATE TEMP TRIGGER fail_profile BEFORE INSERT ON vfs_study_space_profiles
+      BEGIN SELECT RAISE(ABORT, 'profile unavailable'); END`);
+    await expect(host.invoke('chat_v2_create_group', { request })).rejects.toBeDefined();
+    expect(listGroups(f.db, 'active', null)).toEqual([]);
+    expect(count()).toBe(0);
+    vfsDb.exec('DROP TRIGGER fail_profile');
+    const created = await host.invoke<SessionGroup>('chat_v2_create_group', { request });
+    expect(listGroups(f.db, 'active', null)).toHaveLength(1);
+    expect(count()).toBe(1);
+    expect(new StudySpaceRepo().getProfile(vfsDb, created.id)?.rootFolderId).toBe(created.rootFolderId);
+  });
+
+  it('exposes the committed chat ID on a late VFS commit failure and repairs that same group in place', () => {
+    // A deferred constraint fails at COMMIT, after both INSERT statements ran.
+    vfsDb.exec(`PRAGMA foreign_keys = ON;
+      CREATE TEMP TABLE parent_probe (id INTEGER PRIMARY KEY);
+      CREATE TEMP TABLE child_probe (id INTEGER REFERENCES parent_probe(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TEMP TRIGGER delay_failure AFTER INSERT ON vfs_study_space_profiles
+        BEGIN INSERT INTO child_probe VALUES (1); END`);
+    let partial: SessionGroup | undefined;
+    try {
+      host.ctx.chatSession.createStudySpaceGroup!({ name: 'Late commit', pinnedResourceIds: ['note_keep'] });
+    } catch (error) {
+      partial = (error as Error & { partialGroup?: SessionGroup }).partialGroup;
+    }
+    const repo = new StudySpaceRepo();
+    expect(partial?.id).toBeTruthy();
+    const groupId = partial!.id;
+    expect(getGroup(f.db, groupId)?.name).toBe('Late commit');
+    expect(repo.getProfile(vfsDb, groupId)).toBeNull();
+    expect(host.ctx.vfsRepo.folders.folderExists(vfsDb, partial!.rootFolderId!)).toBe(false);
+    vfsDb.exec('DROP TRIGGER delay_failure');
+    const retry = { groupId, name: 'Late commit' };
+    const repaired = host.ctx.chatSession.updateStudySpaceGroup!(retry);
+    expect(listGroups(f.db, 'active', null)).toHaveLength(1);
+    expect(repaired.id).toBe(groupId);
+    expect(repaired.pinnedResourceIds).toEqual([repaired.rootFolderId, 'note_keep']);
+    expect(repo.getProfile(vfsDb, groupId)?.rootFolderId).toBe(repaired.rootFolderId);
+  });
+
+  it('propagates a profile read failure and retries legacy root repair without leaving a second folder', async () => {
+    const old = newVfsFolder('Old name', null, null);
+    createVfsFolder(vfsDb, old, host.ctx.vfsRepo.folders);
+    createGroup(f.db, group('group_legacy', 'Old group', {
+      rootFolderId: null, pinnedResourceIds: ['note_old', old.id],
+    }));
+    createGroup(f.db, group('group_empty', 'Fresh'));
+    const count = () => vfsDb.pluck('SELECT COUNT(*) FROM folders');
+    const before = count();
+    vfsDb.exec('CREATE TEMP VIEW vfs_study_space_profiles AS SELECT * FROM missing_profile_table');
+    await expect(host.invoke('chat_v2_get_group', { groupId: 'group_empty' })).rejects.toBeDefined();
+    expect(count()).toBe(before);
+    expect(getGroup(f.db, 'group_empty')?.pinnedResourceIds).toEqual([]);
+    vfsDb.exec('DROP VIEW temp.vfs_study_space_profiles');
+    const list = () => host.invoke<SessionGroup[]>('chat_v2_list_groups', { status: 'active' });
+    const groups = await list();
+    expect(groups.find(item => item.id === 'group_legacy')).toMatchObject({
+      rootFolderId: old.id, pinnedResourceIds: [old.id, 'note_old'],
+    });
+    expect(getVfsFolder(vfsDb, old.id, host.ctx.vfsRepo.folders)?.title).toBe('Old group');
+    expect(await list()).toHaveLength(2);
+    expect(count()).toBe(Number(before) + 1);
+  });
+
+  it('does not retitle a shared folder when one of its groups is renamed', async () => {
+    const first = await host.invoke<SessionGroup>('chat_v2_create_group', { request: { name: 'Shared' } });
+    const second = await host.invoke<SessionGroup>('chat_v2_create_group', {
+      request: { name: 'Reading', rootFolderId: first.rootFolderId },
+    });
+    await host.invoke('chat_v2_update_group', { groupId: first.id, request: { name: 'New name' } });
+    await host.invoke('chat_v2_list_groups', {});
+    expect(getGroup(f.db, second.id)?.rootFolderId).toBe(first.rootFolderId);
+    expect(getVfsFolder(vfsDb, first.rootFolderId!, host.ctx.vfsRepo.folders)?.title).toBe('Shared');
+  });
+
+  it('keeps the chat root and both mounts intact on a conflicting rebind and supports retry', async () => {
+    const repo = new StudySpaceRepo();
+    const a = await host.invoke<SessionGroup>('chat_v2_create_group', { request: { name: 'A' } });
+    const b = await host.invoke<SessionGroup>('chat_v2_create_group', { request: { name: 'B' } });
+    const [first, second] = [a, b].map(g => repo.addMount(vfsDb, {
+      spaceId: g.id, targetFolderId: g.rootFolderId!, itemType: 'note', itemId: 'note_joint',
+    }));
+    const rebind = () => host.invoke('chat_v2_update_group', {
+      groupId: a.id, request: { rootFolderId: b.rootFolderId },
+    });
+    await expect(rebind()).rejects.toBeDefined();
+    expect(getGroup(f.db, a.id)?.rootFolderId).toBe(a.rootFolderId);
+    expect(repo.getProfile(vfsDb, a.id)?.rootFolderId).toBe(a.rootFolderId);
+    expect(repo.listMounts(vfsDb, { spaceId: a.id })).toEqual([first]);
+    expect(repo.listMounts(vfsDb, { spaceId: b.id })).toEqual([second]);
+    expect(getVfsFolder(vfsDb, b.rootFolderId!, host.ctx.vfsRepo.folders)?.title).toBe('B');
+    await expect(host.invoke('chat_v2_list_groups', {})).resolves.toHaveLength(2);
+    repo.removeMount(vfsDb, { mountId: second!.id });
+    await rebind();
+    expect(repo.listMounts(vfsDb, { spaceId: a.id })).toEqual([{ ...first, targetFolderId: b.rootFolderId }]);
+    expect(getGroup(f.db, a.id)?.rootFolderId).toBe(b.rootFolderId);
   });
 
   it('get_group returns null for missing groups and leaves archived groups untouched', async () => {
@@ -317,6 +464,147 @@ describe('chat_v2 topic (group) commands', () => {
     await host.invoke('chat_v2_delete_group', { groupId: created.id });
     expect(repo.getProfile(vfsDb, created.id)).toBeNull();
     expect(repo.listMounts(vfsDb, { spaceId: created.id })).toEqual([]);
+  });
+
+  it('rejects stale profile, memory and mount writes from another connection until the group is restored', async () => {
+    const group = await host.invoke<SessionGroup>('chat_v2_create_group', { request: { name: '离线窗口' } });
+    const repo = new StudySpaceRepo();
+    const rootFolderId = group.rootFolderId!;
+    const spaceId = group.id;
+    const memory = newVfsFolder('Memory', null, null);
+    createVfsFolder(vfsDb, memory, host.ctx.vfsRepo.folders);
+    const plan = { spaceId, rootFolderId, dailyBudgetMinutes: 80, defaultDeckId: 'old-deck',
+      workbenchLayoutPreset: 'freeform_desktop', examDate: '2027-03-20' };
+    repo.upsertProfile(vfsDb, plan);
+    const input = { spaceId, targetFolderId: rootFolderId, itemType: 'note', itemId: 'note_old' };
+    const mount = repo.addMount(vfsDb, input);
+    const other = createStorageService({ baseDir: f.root, dataLocalDir: f.root, auditDbPath: null });
+    try {
+      const second = other.database('vfs');
+      expect(repo.getProfile(second, spaceId)).toMatchObject(plan);
+      await host.invoke('chat_v2_archive_group', { groupId: spaceId });
+      expect(repo.getProfile(second, spaceId)).toBeNull();
+      const writes = [
+        () => repo.addMount(second, { ...input, itemId: 'note_stale' }),
+        () => repo.addMount(second, input),
+        () => repo.removeMount(second, { mountId: mount.id }),
+        () => repo.removeMount(second, input),
+        () => repo.bindMemoryFolder(second, { spaceId, rootFolderId, memoryFolderId: memory.id }),
+        () => repo.upsertProfile(second, { spaceId, rootFolderId, dailyBudgetMinutes: 120 }),
+      ];
+      for (const write of writes) expect.soft(write).toThrow('VALIDATION_ERROR');
+      expect(repo.getProfile(vfsDb, spaceId)).toBeNull();
+      expect(repo.getProfile(vfsDb, spaceId, true)).toMatchObject({ ...plan, memoryFolderId: null });
+      await host.invoke('chat_v2_restore_group', { groupId: spaceId });
+      expect(repo.getProfile(second, spaceId)).toMatchObject(plan);
+      expect(repo.listMounts(second, { spaceId })).toEqual([mount]);
+      expect(repo.removeMount(second, { mountId: mount.id })).toBe(true);
+      expect(repo.upsertProfile(second, { spaceId, rootFolderId, dailyBudgetMinutes: 120 }))
+        .toMatchObject({ ...plan, dailyBudgetMinutes: 120 });
+    } finally {
+      other.dispose();
+    }
+  });
+
+  it('does not update archived group metadata from a stale editor and restores through update_group', async () => {
+    const created = await host.invoke<SessionGroup>('chat_v2_create_group', { request: { name: 'Linear algebra' } });
+    const update = (request: Record<string, unknown>) =>
+      host.invoke<SessionGroup>('chat_v2_update_group', { groupId: created.id, request });
+    await update({ persistStatus: 'archived' });
+    await expect(update({ name: 'Stale edit' })).rejects.toContain('VALIDATION_ERROR');
+    expect(getGroup(f.db, created.id)?.name).toBe('Linear algebra');
+    expect(getVfsFolder(vfsDb, created.rootFolderId!, host.ctx.vfsRepo.folders)?.title).toBe('Linear algebra');
+    const restored = await update({ persistStatus: 'active' });
+    expect(restored.persistStatus).toBe('active');
+    expect(new StudySpaceRepo().getProfile(vfsDb, created.id)?.rootFolderId).toBe(created.rootFolderId);
+  });
+
+  it('keeps group, sessions and profile aligned on failed archive and restore, then retries', async () => {
+    const created = await host.invoke<SessionGroup>('chat_v2_create_group', { request: { name: 'Retry status' } });
+    const session = { ...newSession('sess_status', 'chat'), groupId: created.id };
+    createSession(f.db, session);
+    const repo = new StudySpaceRepo();
+    const update = (persistStatus: string) =>
+      host.invoke('chat_v2_update_group', { groupId: created.id, request: { persistStatus } });
+    const check = (expected: 'active' | 'archived') => {
+      expect(getGroup(f.db, created.id)?.persistStatus).toBe(expected);
+      expect(getSession(f.db, session.id)?.persistStatus).toBe(expected);
+      expect(!!repo.getProfile(vfsDb, created.id)).toBe(expected === 'active');
+    };
+    for (const next of ['archived', 'active'] as const) {
+      f.db.exec(`CREATE TEMP TRIGGER fail_status BEFORE UPDATE OF persist_status ON chat_v2_sessions
+        BEGIN SELECT RAISE(ABORT, 'session unavailable'); END`);
+      await expect(update(next)).rejects.toBeDefined();
+      check(next === 'active' ? 'archived' : 'active');
+      f.db.exec('DROP TRIGGER fail_status');
+      await update(next);
+      check(next);
+    }
+  });
+
+  it('restores the plan and permits a new memory binding when the previous memory folder was trashed', async () => {
+    const created = await host.invoke<SessionGroup>('chat_v2_create_group', { request: { name: '记忆恢复' } });
+    const key = { spaceId: created.id, rootFolderId: created.rootFolderId! };
+    const repo = new StudySpaceRepo();
+    const original = newVfsFolder('Memory', null, null);
+    const replacement = newVfsFolder('Replacement', null, null);
+    createVfsFolder(vfsDb, original, host.ctx.vfsRepo.folders);
+    createVfsFolder(vfsDb, replacement, host.ctx.vfsRepo.folders);
+    const plan = { ...key, dailyBudgetMinutes: 100, memoryScope: 'space_isolated', defaultDeckId: 'deck_keep' };
+    repo.upsertProfile(vfsDb, { ...plan, memoryFolderId: original.id });
+    await host.invoke('chat_v2_archive_group', { groupId: created.id });
+    vfsDb.run('UPDATE folders SET deleted_at = 1 WHERE id = ?1', [original.id]);
+    await host.invoke('chat_v2_restore_group', { groupId: created.id });
+    expect(repo.getProfile(vfsDb, created.id)).toMatchObject({ ...plan, memoryFolderId: original.id });
+    expect(repo.upsertProfile(vfsDb, { ...key, examDate: '2027-02-01' })).toMatchObject(plan);
+    expect(repo.bindMemoryFolder(vfsDb, { ...key, memoryFolderId: replacement.id }))
+      .toMatchObject({ ...plan, examDate: '2027-02-01', memoryFolderId: replacement.id });
+    expect(() => repo.upsertProfile(vfsDb, { ...key, memoryFolderId: original.id })).toThrow('FOLDER_NOT_FOUND');
+    expect(host.ctx.vfsRepo.folders.folderExists(vfsDb, original.id)).toBe(false);
+  });
+
+  it('keeps legacy first-pin roots on archive before provisioning, and rejects a missing explicit replacement', async () => {
+    const legacy = newVfsFolder('原始资料', null, null);
+    createVfsFolder(vfsDb, legacy, host.ctx.vfsRepo.folders);
+    const id = 'group_legacy_archive';
+    createGroup(f.db, group(id, '旧空间', { rootFolderId: null, pinnedResourceIds: [legacy.id] }));
+    await host.invoke('chat_v2_archive_group', { groupId: id });
+    const repo = new StudySpaceRepo();
+    expect(() => repo.addMount(vfsDb, {
+      spaceId: id, targetFolderId: legacy.id, itemType: 'note', itemId: 'note_old',
+    })).toThrow('VALIDATION_ERROR');
+    await host.invoke('chat_v2_restore_group', { groupId: id });
+    const count = vfsDb.pluck('SELECT COUNT(*) FROM folders');
+    await expect(host.invoke('chat_v2_update_group', {
+      groupId: id, request: { rootFolderId: 'fld_missing' },
+    })).rejects.toContain('VALIDATION_ERROR');
+    expect(vfsDb.pluck('SELECT COUNT(*) FROM folders')).toBe(count);
+    expect(repo.getProfile(vfsDb, id)?.rootFolderId).toBe(legacy.id);
+    expect(getGroup(f.db, id)?.rootFolderId).toBe(legacy.id);
+    expect(getVfsFolder(vfsDb, legacy.id, host.ctx.vfsRepo.folders)?.title).toBe('原始资料');
+  });
+
+  it('reserves archived mount cleanup for permanent group deletion and keeps the group on cleanup failure', async () => {
+    const created = await host.invoke<SessionGroup>('chat_v2_create_group', { request: { name: '保留资料' } });
+    const repo = new StudySpaceRepo();
+    const spaceId = created.id;
+    const mount = repo.addMount(vfsDb, {
+      spaceId, targetFolderId: created.rootFolderId!, itemType: 'note', itemId: 'note_lesson',
+    });
+    await host.invoke('chat_v2_archive_group', { groupId: spaceId });
+    expect(repo.deleteProfile(vfsDb, spaceId)).toBe(false);
+    expect(repo.listMounts(vfsDb, { spaceId })).toEqual([mount]);
+    const purge = () => host.invoke('chat_v2_delete_group', { groupId: spaceId });
+    vfsDb.exec(`CREATE TEMP TRIGGER stop_cleanup BEFORE UPDATE ON vfs_space_mounts
+      BEGIN SELECT RAISE(ABORT, 'mount unavailable'); END`);
+    await expect(purge()).rejects.toBeDefined();
+    expect(getGroup(f.db, spaceId)?.persistStatus).toBe('archived');
+    expect(repo.listMounts(vfsDb, { spaceId })).toEqual([mount]);
+    vfsDb.exec('DROP TRIGGER stop_cleanup');
+    await purge();
+    expect(repo.listMounts(vfsDb, { spaceId })).toEqual([]);
+    expect(getGroup(f.db, spaceId)).toBeNull();
+    expect(getVfsFolder(vfsDb, created.rootFolderId!, host.ctx.vfsRepo.folders)?.title).toBe('保留资料');
   });
 
   it('does not adopt or rename Inbox, or create orphan folders on invalid runtime roots', async () => {

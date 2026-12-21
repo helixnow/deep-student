@@ -34,14 +34,10 @@ function setResolvedCache(key: string, url: string): void {
   resolvedCache.set(key, url);
 }
 
+// Only a real bare-name read may populate a bare-name cache entry. Different
+// data directories can have entirely different files with the same basename.
 function getCachedMediaDataUrl(path: string): string | null {
-  const direct = resolvedCache.get(path);
-  if (direct) return direct;
-  const base = mediaBasename(decodeName(path));
-  if (base && base !== path.trim() && !/[\\/:]/.test(base) && base !== '.' && base !== '..') {
-    return resolvedCache.get(base) ?? null;
-  }
-  return null;
+  return resolvedCache.get(path) ?? null;
 }
 
 export function clearCardMediaCache(): void {
@@ -86,7 +82,7 @@ function loadMediaDataUrlOnce(path: string): Promise<string | null> {
   const cached = cache.get(path);
   if (cached) return cached;
   const trimmed = path.trim();
-  const pending = (
+  const pending: Promise<string | null> = (
     isVfsMediaRef(trimmed)
       ? (async () => {
           const fileId = trimmed.replace(/^vfs:\/\/\/?/i, '');
@@ -108,18 +104,14 @@ function loadMediaDataUrlOnce(path: string): Promise<string | null> {
   )
     .then((url) => {
       if (typeof url === 'string' && url.startsWith('data:')) {
-        setResolvedCache(path, url);
-        const base = mediaBasename(decodeName(path));
-        if (base && base !== path && !/[\\/:]/.test(base) && base !== '.' && base !== '..') {
-          setResolvedCache(base, url);
-        }
+        if (cache.get(path) === pending) setResolvedCache(path, url);
         return url;
       }
-      cache.delete(path);
+      if (cache.get(path) === pending) cache.delete(path);
       return null;
     })
     .catch(() => {
-      cache.delete(path);
+      if (cache.get(path) === pending) cache.delete(path);
       return null;
     });
   cache.set(path, pending);
@@ -159,8 +151,8 @@ export function extractInlineMediaNames(html: string): string[] {
     seen.add(key);
     names.push(base);
   };
-  for (const match of html.matchAll(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi)) {
-    push(match[1] ?? match[2] ?? match[3] ?? '');
+  for (const match of html.matchAll(/(?:^|\s)src\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi)) {
+    push(decodeMediaAttribute(match[1] ?? match[2] ?? match[3] ?? ''));
   }
   for (const match of html.matchAll(SOUND_TAG)) {
     push(match[1] ?? '');
@@ -316,6 +308,11 @@ function escapeAttr(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 }
 
+function decodeMediaAttribute(value: string): string {
+  return value.replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&#39;', "'")
+    .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+}
+
 function decodeName(raw: string): string {
   try {
     return decodeURIComponent(raw.trim());
@@ -338,6 +335,7 @@ export interface InjectCardMediaOptions {
   noAutoplay?: Set<string>;
   /** 本地媒体是否仍在异步加载中（用于展示明确的音频加载态，而非静态文件名徽标） */
   mediaLoading?: boolean;
+  labels?: { loading: string; retry: string; play: string };
 }
 
 /**
@@ -359,7 +357,7 @@ export function injectCardMedia(
         /(\ssrc\s*=\s*)(?:(["'])([^"']*)\2|([^\s"'=<>`]+))/gi,
         (whole, prefix: string, quote: string | undefined, quotedVal: string | undefined, unquotedVal: string | undefined) => {
           const value = quotedVal ?? unquotedVal ?? '';
-          const trimmed = value.trim();
+          const trimmed = decodeMediaAttribute(value.trim());
           if (trimmed && SANDBOX_SAFE_MEDIA_SRC_RE.test(trimmed)) return whole;
           touched = true;
           const url = trimmed ? lookupCardMedia(media, trimmed) : undefined;
@@ -384,19 +382,22 @@ export function injectCardMedia(
     const name = decodeName(raw);
     const url = lookupCardMedia(media, name);
     const safeName = escapeAttr(name);
+    const action = url ? options.labels?.play ?? 'Play audio'
+      : options.mediaLoading ? options.labels?.loading ?? 'Loading audio' : options.labels?.retry ?? 'Retry';
+    const safeAction = escapeAttr(action);
     if (!url) {
       if (options.mediaLoading) {
-        return `<button type="button" class="anki-sound anki-sound-btn" data-sound-file="${safeName}" data-sound-state="loading" aria-busy="true" aria-label="Loading audio ${safeName}" title="${safeName}" disabled>`
+        return `<button type="button" class="anki-sound anki-sound-btn" data-sound-file="${safeName}" data-sound-state="loading" aria-busy="true" aria-label="${safeAction} ${safeName}" title="${safeName}" disabled>`
           + `<span class="anki-sound-icon" aria-hidden="true">&#9654;</span>`
-          + `<span class="anki-sound-label">Loading&#8230;</span></button>`;
+          + `<span class="anki-sound-label">${safeAction}</span></button>`;
       }
-      return `<button type="button" class="anki-sound anki-sound-btn" data-sound-file="${safeName}" data-sound-state="unavailable" aria-label="Play audio ${safeName}" title="${safeName}">`
+      return `<button type="button" class="anki-sound anki-sound-btn" data-sound-file="${safeName}" data-sound-state="unavailable" aria-label="${safeAction} ${safeName}" title="${safeName}">`
         + `<span class="anki-sound-icon" aria-hidden="true">&#9654;</span>`
-        + `<span class="anki-sound-name">${safeName}</span></button>`;
+        + `<span class="anki-sound-name">${safeAction} ${safeName}</span></button>`;
     }
     const autoplay = options.noAutoplay?.has(name) ? '0' : '1';
     return `<span class="anki-sound-player" data-sound-file="${safeName}">`
-      + `<button type="button" class="anki-sound-play" data-sound-file="${safeName}" data-sound-state="ready" aria-label="Play audio ${safeName}" title="${safeName}">`
+      + `<button type="button" class="anki-sound-play" data-sound-file="${safeName}" data-sound-state="ready" aria-label="${safeAction} ${safeName}" title="${safeName}">`
       + `<span class="anki-sound-icon" aria-hidden="true">&#9654;</span></button>`
       + `<audio class="anki-audio" controls preload="auto" src="${url}" data-sound-file="${safeName}" data-autoplay="${autoplay}"></audio>`
       + `</span>`;
@@ -492,6 +493,8 @@ export const CARD_FACE_HELPER_SCRIPT = `<script>(function(){
       }
     }
     if (target && target.closest && target.closest('a,button,summary,details,audio,video,input,select,textarea,label,[onclick]')) return;
+    var selection = window.getSelection();
+    if (selection && !selection.isCollapsed) return;
     try { parent.postMessage({ type: 'sdp-click' }, '*'); } catch (e) {}
   });
   function canScroll(el, dy){

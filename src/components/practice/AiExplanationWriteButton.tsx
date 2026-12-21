@@ -5,6 +5,7 @@ import { CircleNotch, NotePencil } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { cn } from '@/lib/utils';
 import { resolveAiExplanationWrite, toExplanationText } from './aiExplanation';
 
@@ -13,6 +14,8 @@ const ARM_RESET_MS = 3000;
 
 export interface AiExplanationWriteButtonProps {
   questionId: string;
+  updatedAt?: string;
+  onConflict?: () => void | Promise<void>;
   /** 题目当前的解析 */
   explanation?: string | null;
   /** 待写入的 AI 解析文本 */
@@ -29,6 +32,8 @@ export interface AiExplanationWriteButtonProps {
  */
 export const AiExplanationWriteButton: React.FC<AiExplanationWriteButtonProps> = ({
   questionId,
+  updatedAt,
+  onConflict,
   explanation,
   aiText,
   onWritten,
@@ -51,7 +56,7 @@ export const AiExplanationWriteButton: React.FC<AiExplanationWriteButtonProps> =
   useEffect(() => {
     setArmed(false);
     clearArmTimer();
-  }, [questionId, aiText, clearArmTimer]);
+  }, [questionId, updatedAt, explanation, aiText, clearArmTimer]);
 
   useEffect(() => clearArmTimer, [clearArmTimer]);
 
@@ -70,19 +75,32 @@ export const AiExplanationWriteButton: React.FC<AiExplanationWriteButtonProps> =
       await invoke('qbank_update_question', {
         request: {
           question_id: questionId,
-          params: { explanation: toExplanationText(aiText) },
+          params: { explanation: toExplanationText(aiText), expected_updated_at: updatedAt },
           record_history: true,
         },
       });
-      showGlobalNotification('success', t('editor.explanationSaved'));
-      await onWritten?.();
+      try {
+        await onWritten?.();
+        showGlobalNotification('success', t('editor.explanationSaved'));
+      } catch {
+        showGlobalNotification('warning', t('learningHub:exam.mutationRefreshFailed'));
+      }
     } catch (err: unknown) {
       debugLog.error('[AiExplanationWriteButton] write explanation failed:', err);
-      showGlobalNotification('error', t('editor.explanationSaveFailed'));
+      if (getErrorMessage(err).includes('QBANK_CONFLICT')) {
+        showGlobalNotification('error', t('common:vfsErrors.versionConflict'));
+        try {
+          await onConflict?.();
+        } catch (refreshError) {
+          debugLog.warn('[AiExplanationWriteButton] refresh failed:', refreshError);
+        }
+      } else {
+        showGlobalNotification('error', t('editor.explanationSaveFailed'));
+      }
     } finally {
       setSaving(false);
     }
-  }, [action, aiText, armed, clearArmTimer, onWritten, questionId, saving, t]);
+  }, [action, aiText, armed, clearArmTimer, onWritten, onConflict, questionId, updatedAt, saving, t]);
 
   if (action === 'none') return null;
 

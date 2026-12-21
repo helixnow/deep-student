@@ -40,6 +40,50 @@ export function isLegacyRootEntry(name: string): boolean {
     && !PLATFORM_SECURITY_ENTRIES.has(name);
 }
 
+/** Use the same registered paths as the databases that migrations actually open. */
+export function existingCoreFiles(dir: string): string[] {
+  if (fs.lstatSync(path.join(dir, 'databases'), { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error('核心数据库目录是符号链接，请检查数据目录后重试');
+  }
+  const names = ['mistakes', 'chat_v2', 'llm_usage', 'vfs'] as const;
+  return names.map(name => coreDatabasePath(dir, name))
+    .filter(file => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined);
+}
+
+export function hasNonemptyCoreFiles(dir: string): boolean {
+  const files = existingCoreFiles(dir);
+  return files.length > 0 && files.every(file => {
+    const meta = fs.lstatSync(file);
+    return meta.isFile() && meta.size > 0;
+  });
+}
+
+/** An override must point at the application root, never its slots directory or a slot itself. */
+export function assertDataSpaceRoot(base: string): void {
+  const resolved = path.resolve(base);
+  if ((path.basename(path.dirname(resolved)) === 'slots' && slotFromName(path.basename(resolved)))
+    || (path.basename(resolved) === 'slots' && ['slotA', 'slotB', 'state.json'].some(name => fs.existsSync(path.join(resolved, name))))) {
+    throw new Error('数据目录指向了数据槽，请选择包含 slots 的应用数据根目录后重新启动');
+  }
+  for (const name of ['slots', 'slots/slotA', 'slots/slotB', 'slots/slotC', 'slots/slotD', 'recovery']) {
+    if (fs.lstatSync(path.join(base, name), { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`数据目录 ${name} 是符号链接，无法确认数据槽相互独立，请检查后重试`);
+    }
+  }
+}
+
+export function legacyRootEntryNames(base: string): string[] {
+  if (!fs.existsSync(base)) return [];
+  const names: string[] = [];
+  for (const bytes of fs.readdirSync(base, { encoding: 'buffer' })) {
+    if (utf8ErrorMessage(bytes) !== null) throw new Error('旧版数据根目录包含非 UTF-8 文件名，无法建立恢复清单');
+    const name = decodeUtf8Strict(bytes);
+    // These services live at the application root, independently of the active slot.
+    if (isLegacyRootEntry(name) && !['plugins', 'dstu-workshop', 'community-consent.json'].includes(name)) names.push(name);
+  }
+  return names.sort();
+}
+
 export interface RestoreCutoverLease {
   target_slot: string;
   backup_id: string;
@@ -93,6 +137,11 @@ export class DataSpace {
     return path.join(this.slotsDir, slot);
   }
 
+  /** Preflight must not persist a guess before the user chooses a timeline. */
+  persistedState(): SlotState | undefined {
+    return readStateFile(this.statePath, true) ?? readStateFile(path.join(this.slotsDir, 'state.json.tmp'), true);
+  }
+
   /**
    * `read_state`：缺失或解析失败依次回退到 .tmp、目录推断，并持久化恢复结果。
    * state.json 存在却读不出来时抛错（启动走恢复外壳），不推断也不覆盖。
@@ -102,7 +151,7 @@ export class DataSpace {
     const parsed = readStateFile(this.statePath, true);
     if (parsed !== undefined) return parsed;
     if (fs.existsSync(tmpPath)) {
-      const fromTmp = readStateFile(tmpPath);
+      const fromTmp = readStateFile(tmpPath, true);
       if (fromTmp !== undefined) {
         // 回写 state.json；成功后才清理 .tmp（与 Rust 相同：回写失败保留 .tmp）。
         let written = true;
@@ -134,8 +183,11 @@ export class DataSpace {
     let active: SlotName;
     if (aValid && !bValid) active = 'slotA';
     else if (!aValid && bValid) active = 'slotB';
-    else if (aValid && bValid) active = dirLatestMtime(b) > dirLatestMtime(a) ? 'slotB' : 'slotA';
-    else active = 'slotA';
+    else if (aValid && bValid) {
+      const aCore = hasNonemptyCoreFiles(a), bCore = hasNonemptyCoreFiles(b);
+      if (aCore !== bCore) active = bCore ? 'slotB' : 'slotA';
+      else active = dirLatestMtime(b) > dirLatestMtime(a) ? 'slotB' : 'slotA';
+    } else active = 'slotA';
     return { active, pending: null };
   }
 
@@ -240,7 +292,10 @@ function parseSlotState(value: unknown, source: string): SlotState | undefined {
     storageLog(LOG_TARGET, 'warn', `[DataSpace] ${source} pending 字段类型错误`);
     return undefined;
   }
-  const state: SlotState = { active: record.active, pending: typeof pending === 'string' ? pending : null };
+  const state: SlotState = {
+    active: slotFromName(record.active) ?? record.active,
+    pending: typeof pending === 'string' ? slotFromName(pending) ?? pending : null,
+  };
   const lease = record.restore_cutover_pending;
   if (lease !== undefined && lease !== null) {
     if (typeof lease !== 'object' || Array.isArray(lease)) {

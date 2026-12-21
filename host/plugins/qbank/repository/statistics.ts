@@ -35,20 +35,29 @@ export interface KnowledgeRow {
   new_count: number; total_attempts: number; total_correct: number;
 }
 
+/** One row per live question and distinct tag. Match mastery's Unicode
+ * White_Space trimming and tolerate pre-validation imports with invalid tags. */
+export function questionTagRowsSql(byExam: boolean): string {
+  return `SELECT DISTINCT q.id, q.status, q.attempt_count, q.correct_count,
+      trim(t.value, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,
+        8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) AS tag
+    FROM questions q, json_each(CASE WHEN json_valid(q.tags) THEN q.tags ELSE '[]' END) t
+    WHERE q.deleted_at IS NULL ${byExam ? 'AND q.exam_id = ?1' : ''}
+      AND typeof(t.key) = 'integer' AND t.type = 'text'`;
+}
+
 export function knowledgeRows(db: SqlExecutor, examId: string | null): KnowledgeRow[] {
-  const condition = examId === null ? 'questions.deleted_at IS NULL' : 'questions.exam_id = ?1 AND questions.deleted_at IS NULL';
-  return db.all<KnowledgeRow>(`SELECT json_each.value AS tag, COUNT(*) AS total,
-      SUM(CASE WHEN questions.status = 'mastered' THEN 1 ELSE 0 END) AS mastered,
-      SUM(CASE WHEN questions.status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress,
-      SUM(CASE WHEN questions.status = 'review' THEN 1 ELSE 0 END) AS review,
-      SUM(CASE WHEN questions.status = 'new' THEN 1 ELSE 0 END) AS new_count,
-      SUM(questions.attempt_count) AS total_attempts,
-      SUM(questions.correct_count) AS total_correct
-    FROM questions, json_each(questions.tags)
-    WHERE ${condition}
-      AND json_each.value NOT LIKE '错因:%'
-      AND json_each.value NOT IN ('概念不清', '计算失误', '审题遗漏', '公式记错')
-    GROUP BY json_each.value HAVING total >= 1 ORDER BY total DESC LIMIT 10`,
+  return db.all<KnowledgeRow>(`SELECT tag, COUNT(*) AS total,
+      SUM(CASE WHEN status = 'mastered' THEN 1 ELSE 0 END) AS mastered,
+      SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress,
+      SUM(CASE WHEN status = 'review' THEN 1 ELSE 0 END) AS review,
+      SUM(CASE WHEN status = 'new' THEN 1 ELSE 0 END) AS new_count,
+      SUM(attempt_count) AS total_attempts,
+      SUM(correct_count) AS total_correct
+    FROM (${questionTagRowsSql(examId !== null)})
+    WHERE tag <> '' AND tag NOT LIKE '错因:%'
+      AND tag NOT IN ('概念不清', '计算失误', '审题遗漏', '公式记错')
+    GROUP BY tag ORDER BY total DESC LIMIT 10`,
   examId === null ? [] : [examId]);
 }
 

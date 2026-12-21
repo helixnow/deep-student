@@ -358,7 +358,7 @@ describe('子应用 Portal 进标题栏槽位时的拖拽与双击冒泡', () =>
     const Harness: React.FC = () => {
       const [slot, setSlot] = React.useState<HTMLElement | null>(null);
       React.useLayoutEffect(() => {
-        setSlot(document.querySelector('[data-wb-titlebar-slot]'));
+        setSlot(document.querySelector<HTMLElement>('[data-wb-titlebar-slot]'));
       }, []);
       return (
         <div>
@@ -407,6 +407,81 @@ describe('子应用 Portal 进标题栏槽位时的拖拽与双击冒泡', () =>
 });
 
 describe('Window tiling input changes', () => {
+  it('keeps the touch menu after lifting a long press and closes on an outside tap', () => {
+    vi.useFakeTimers();
+    try {
+      const { container } = renderBar();
+      const zoom = container.querySelector<HTMLButtonElement>('.wb-traffic-zoom')!;
+      const touch = (type: string) => fireEvent(zoom, Object.assign(
+        new MouseEvent(type, { bubbles: true, button: 0 }), { pointerType: 'touch', pointerId: 1 },
+      ));
+      touch('pointerover');
+      touch('pointerdown');
+      act(() => { vi.advanceTimersByTime(410); });
+      touch('pointerup');
+      touch('pointerout');
+      fireEvent.click(zoom);
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(zoom).toHaveAttribute('aria-expanded', 'true');
+      fireEvent.pointerDown(document.body);
+      expect(zoom).toHaveAttribute('aria-expanded', 'false');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the same cell focused when Option changes the middle column', () => {
+    const { container, props } = renderBar();
+    const zoom = container.querySelector<HTMLButtonElement>('.wb-traffic-zoom')!;
+    zoom.focus();
+    fireEvent.keyDown(zoom, { key: 'ArrowDown' });
+    fireEvent.keyDown(document.activeElement!, { key: 'Alt', altKey: true });
+    expect(document.activeElement).toHaveAttribute('data-wb-tile-action', 'maximized');
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown', altKey: true });
+    expect(document.activeElement).toHaveAttribute('data-wb-tile-action', 'tiled-bottom');
+    fireEvent.keyUp(document.activeElement!, { key: 'Alt' });
+    expect(document.activeElement).toHaveAttribute('data-wb-tile-action', 'restore');
+    fireEvent.keyDown(document.activeElement!, { key: 'Enter' });
+    expect(props.onTileAction).toHaveBeenCalledWith('restore');
+    expect(zoom).toHaveFocus();
+  });
+
+  it('honors an already held Option key and consumes held Enter after selection', () => {
+    const { container, props } = renderBar();
+    const zoom = container.querySelector<HTMLButtonElement>('.wb-traffic-zoom')!;
+    zoom.focus();
+    fireEvent.keyDown(zoom, { key: 'Alt', altKey: true });
+    fireEvent.keyDown(zoom, { key: 'ArrowDown', altKey: true });
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp', altKey: true });
+    fireEvent.keyDown(document.activeElement!, { key: 'Enter', altKey: true });
+    expect(props.onTileAction).toHaveBeenCalledWith('tiled-top');
+    expect(zoom).toHaveFocus();
+    expect(fireEvent.keyDown(zoom, { key: 'Enter', repeat: true })).toBe(false);
+    expect(fireEvent.keyDown(zoom, { key: 'Enter' })).toBe(true);
+  });
+
+  it('keeps keyboard focus despite pointer exit and dismisses a hover with Escape', () => {
+    vi.useFakeTimers();
+    try {
+      const { container } = renderBar();
+      const zoom = container.querySelector<HTMLButtonElement>('.wb-traffic-zoom')!;
+      zoom.focus();
+      fireEvent.keyDown(zoom, { key: 'ArrowDown' });
+      fireEvent.pointerLeave(zoom);
+      act(() => { vi.advanceTimersByTime(250); });
+      expect(zoom).toHaveAttribute('aria-expanded', 'true');
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+      fireEvent.pointerEnter(zoom);
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(zoom).toHaveAttribute('aria-expanded', 'true');
+      expect(zoom).toHaveFocus();
+      fireEvent.keyDown(zoom, { key: 'Escape' });
+      expect(zoom).toHaveAttribute('aria-expanded', 'false');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('moves focus immediately for a keyboard open and restores it after Escape or a selection', () => {
     const { container, props } = renderBar();
     const zoom = container.querySelector<HTMLButtonElement>('.wb-traffic-zoom')!;
@@ -446,6 +521,49 @@ describe('Window tiling input changes', () => {
       expect(document.activeElement).not.toHaveAttribute('data-wb-tile-action');
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('平铺菜单的可达范围', () => {
+  it('旋转到 430px 时关闭已隐藏的菜单并把键盘焦点交给窄屏窗口菜单', () => {
+    const media = window.matchMedia;
+    let narrow = false;
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      ...media(query), matches: narrow && query === '(max-width: 640px)',
+    }));
+    try {
+      renderBar();
+      const zoom = screen.getByRole('button', { name: '进入沉浸模式' });
+      zoom.focus();
+      fireEvent.keyDown(zoom, { key: 'ArrowDown' });
+      expect(screen.getByRole('menu')).toContainElement(document.activeElement as HTMLElement);
+      narrow = true;
+      fireEvent(window, new Event('resize'));
+      expect(zoom).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.getByTestId('wb-titlebar-window-menu')).toHaveFocus();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('低横屏右下角的平铺选项可向左移并在剩余高度内滚动', () => {
+    vi.stubGlobal('innerWidth', 844);
+    vi.stubGlobal('innerHeight', 250);
+    const { container } = renderBar();
+    const wrap = container.querySelector<HTMLElement>('.wb-traffic-zoom-wrap')!;
+    const zoom = wrap.querySelector('button')!;
+    const width = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(168);
+    const rect = vi.spyOn(wrap, 'getBoundingClientRect').mockReturnValue(new DOMRect(760, 36, 44, 44));
+    try {
+      fireEvent.keyDown(zoom, { key: 'ArrowDown' });
+      const menu = screen.getByRole('menu');
+      expect(menu.style.left).toBe('-92px');
+      expect(menu.style.maxHeight).toBe('158px');
+    } finally {
+      width.mockRestore();
+      rect.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 });

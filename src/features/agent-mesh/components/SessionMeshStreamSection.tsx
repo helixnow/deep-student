@@ -47,6 +47,7 @@ const LazyPeerExchangeStrip = React.lazy(() =>
 
 export interface SessionMeshStreamSectionProps {
   sessionId?: string | null;
+  onAddToInput?: (prompt: string) => void;
   className?: string;
 }
 
@@ -60,9 +61,10 @@ const EMPTY_EXCHANGES: readonly PeerExchangeRecord[] = Object.freeze([]);
 
 interface NativeTurnDiffStripProps {
   thread: MeshThreadState;
+  onAddToInput?: (prompt: string) => void;
 }
 
-const NativeTurnDiffStrip: React.FC<NativeTurnDiffStripProps> = React.memo(({ thread }) => {
+const NativeTurnDiffStrip: React.FC<NativeTurnDiffStripProps> = React.memo(({ thread, onAddToInput }) => {
   const { t } = useTranslation(['agentMesh']);
   const [expanded, setExpanded] = useState(false);
   const [reverting, setReverting] = useState(false);
@@ -157,10 +159,12 @@ const NativeTurnDiffStrip: React.FC<NativeTurnDiffStripProps> = React.memo(({ th
       files: fileList,
       defaultValue: `请结合刚才 ${agentLabel} 的代码改动（${fileList}），帮我总结核心实现原理，并指出值得记入笔记或制成闪卡的要点。`,
     });
+    if (onAddToInput) return onAddToInput(prompt);
     dispatchAppEvent(APP_EVENTS.CHAT_V2_SET_INPUT, {
       content: prompt,
+      appendToDraft: true,
     });
-  }, [agentLabel, files, t, workspaceLabel]);
+  }, [agentLabel, files, onAddToInput, t, workspaceLabel]);
 
   return (
     <div
@@ -287,7 +291,7 @@ const NativeTurnDiffStrip: React.FC<NativeTurnDiffStripProps> = React.memo(({ th
 NativeTurnDiffStrip.displayName = 'NativeTurnDiffStrip';
 
 export const SessionMeshStreamSection: React.FC<SessionMeshStreamSectionProps> = React.memo(
-  ({ sessionId, className }) => {
+  ({ sessionId, className, onAddToInput }) => {
     const threadOrder = useAgentMeshStore((state) =>
       sessionId ? (state.sessionThreadOrder[sessionId] ?? EMPTY_IDS) : EMPTY_IDS,
     );
@@ -349,10 +353,10 @@ export const SessionMeshStreamSection: React.FC<SessionMeshStreamSectionProps> =
         <React.Suspense fallback={null}>
           {items.map((item) => {
             if (item.kind === 'native_diff') {
-              return <NativeTurnDiffStrip key={item.key} thread={item.thread} />;
+              return <NativeTurnDiffStrip key={item.key} thread={item.thread} onAddToInput={onAddToInput} />;
             }
             if (item.kind === 'thread') {
-              return <LazyInlineExternalTurnCard key={item.key} thread={item.thread} />;
+              return <LazyInlineExternalTurnCard key={item.key} thread={item.thread} onAddToInput={onAddToInput} />;
             }
             return <LazyPeerExchangeStrip key={item.key} exchange={item.exchange} />;
           })}

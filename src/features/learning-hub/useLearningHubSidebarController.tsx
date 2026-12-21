@@ -1,6 +1,7 @@
-import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import { useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { addTypedEventListener } from '@/events';
 import { cn } from '@/utils/cn';
 import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import { exportResourceById } from './utils/exportResource';
@@ -51,6 +52,10 @@ import { useExamsView } from './mistakeBook/mistakeBookNavigation';
 import {
   CANVAS_BLOCKED_VIEW_KINDS,
   CANVAS_FALLBACK_PATH,
+  DOCUMENT_EXTENSIONS,
+  IMAGE_EXTENSIONS,
+  MEDIA_EXTENSIONS,
+  MODULE_GUIDANCE_EXTENSIONS,
   isPendingFolderId,
   type DeleteConfirmTarget,
   type PendingFolderDraft,
@@ -69,13 +74,14 @@ import { beginPendingFolderDraft, confirmInlineEdit } from './sidebar/inlineEdit
 import { createResourceCreators } from './sidebar/resourceCreators';
 import { useMarkdownNoteImport, importMarkdownNoteFromDialog } from './sidebar/useMarkdownNoteImport';
 import { useQuickAccessNavigation } from './sidebar/useQuickAccessNavigation';
-import { importPathsIntoLibrary, importDroppedFiles } from './sidebar/importActions';
+import { importPathsIntoLibrary, importDroppedFiles, importIndependentFiles } from './sidebar/importActions';
 import { createContextMenuHandlers } from './sidebar/contextMenuHandlers';
 import {
   showSoftDeleteUndo,
   deleteFolderToTrash,
   deleteResourceToTrash,
   executeBatchSoftDelete,
+  restoreTrashBatch,
   restoreTrashItem,
   permanentlyDeleteTrashItem,
   permanentlyDeleteTrashBatch,
@@ -108,6 +114,10 @@ import { AttachImportProgressBanner } from './sidebar/AttachImportProgressBanner
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import { getErrorMessage } from '@/utils/errorUtils';
 
+const libraryDropExtensions = new Set([
+  ...DOCUMENT_EXTENSIONS, ...IMAGE_EXTENSIONS, ...MEDIA_EXTENSIONS,
+  ...Object.keys(MODULE_GUIDANCE_EXTENSIONS),
+]);
 
 export function useLearningHubSidebarController(props: LearningHubSidebarProps) {
   const {
@@ -335,13 +345,16 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
   // ★ MEDIUM-004/005: 组件卸载标志，防止内存泄漏
   const isMountedRef = useRef(true);
 
-  // ★ P0-001 修复: 防止 UnifiedDragDropZone 同时调用 onPathsDropped 和 onFilesDropped 导致双重导入
+  // UnifiedDragDropZone hands each batch to just one of the two import routes.
   const pathsDropHandledRef = useRef(false);
   const softDeleteUndoGenRef = useRef(0);
   const softDeleteUndoInFlightRef = useRef(false);
 
   // ★ VFS 上下文注入 Hook（用于批量添加到对话）
-  const { injectToChat, canInject, isInjecting } = useVfsContextInject();
+  const { injectToChat, getReferenceTarget, canInject, isInjecting } = useVfsContextInject({
+    // When the target is already active, session navigation alone leaves the mobile library over chat.
+    onOpenChat: mode === 'canvas' && isSmallScreen ? onClose : undefined,
+  });
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -571,7 +584,7 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     notifyMarkdownImportResult,
   }, folderId), [currentCreatableFolderId, ensureCreatableView, handleRefresh, importMarkdownPathNotes, importMarkdownFileObjects, notifyMarkdownImportResult, openImportedMarkdownNote, t]);
 
-  const handleReferenceToChat = useSidebarReferenceToChat({ folderId: effectivePath.folderId, injectToChat, onReferenceToChat, t });
+  const handleReferenceToChat = useSidebarReferenceToChat({ folderId: effectivePath.folderId, isSmallScreen, injectToChat, onReferenceToChat, t });
 
   const handleQuickAccessNavigate = useQuickAccessNavigation({ enterFolder, quickAccessNavigate, t, mode, sessionActive, onNotesRequest });
 
@@ -579,7 +592,7 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     (resource) => {
       if (attachOnClick) {
         void handleReferenceToChat({ type: 'resource', resource }).then((ok) => {
-          if (ok && isSmallScreen) {
+          if (ok && isSmallScreen && resource.type !== 'note') {
             onClose?.();
           }
         });
@@ -631,6 +644,73 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     commandEventsEnabled,
   );
 
+  // An unconfirmed selection expires on navigation, including A → B → A.
+  // A confirmed drop keeps its original destination, but must not open a
+  // preview or refresh another host's list after the user has moved on.
+  const activeSpaceId = useStudySpaceStore(state => state.activeSpaceId);
+  const importTarget = useMemo(() => ({
+    hostId, mode, activeSpaceId, sessionActive, viewKind: currentPath.viewKind,
+    folderId: currentPath.folderId, typeFilter: currentPath.typeFilter,
+  }), [hostId, mode, activeSpaceId, sessionActive, currentPath.viewKind, currentPath.folderId, currentPath.typeFilter]);
+  const activeImportTarget = useRef<typeof importTarget | null>(null);
+  const pickerState = useRef<'open' | 'returned' | null>(null);
+  useLayoutEffect(() => {
+    activeImportTarget.current = importTarget;
+    const input = finderFileInputRef.current;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stopTimer = () => clearTimeout(timer);
+    const release = () => {
+      stopTimer();
+      pickerState.current = null;
+    };
+    // The empty-state button can click the resident input directly.
+    const start = (event: MouseEvent) => {
+      if (pickerState.current === 'open') {
+        event.preventDefault();
+        return;
+      }
+      pickerState.current = 'open';
+    };
+    const handleFocus = () => {
+      // Some WebViews omit cancel and return focus before change.
+      if (pickerState.current !== 'open' || !input) return;
+      stopTimer();
+      timer = setTimeout(() => {
+        if (input.files?.length) input.dispatchEvent(new Event('change', { bubbles: true }));
+        // Unlock a new click even when cancel is missing. A cloud provider
+        // may still deliver change later on the same, unchanged target.
+        else pickerState.current = 'returned';
+      }, 400);
+    };
+    input?.addEventListener('click', start);
+    input?.addEventListener('cancel', release);
+    input?.addEventListener('change', stopTimer);
+    const removeFocus = addTypedEventListener('focus', handleFocus);
+    return () => {
+      activeImportTarget.current = null;
+      release();
+      input?.removeEventListener('click', start);
+      input?.removeEventListener('cancel', release);
+      input?.removeEventListener('change', stopTimer);
+      removeFocus();
+    };
+  }, [importTarget]);
+  const isCurrentImportTarget = useCallback(() => {
+    if (activeImportTarget.current !== importTarget || importTarget.sessionActive === false || !isMountedRef.current) return false;
+    const path = finderStore.getState().currentPath;
+    return path.folderId === importTarget.folderId && path.viewKind === importTarget.viewKind
+      && path.typeFilter === importTarget.typeFilter && useStudySpaceStore.getState().activeSpaceId === importTarget.activeSpaceId;
+  }, [finderStore, importTarget]);
+  const refreshImportedFolder = useCallback(async () => {
+    if (isCurrentImportTarget()) await handleRefresh();
+  }, [isCurrentImportTarget, handleRefresh]);
+  const openImportedResource = useCallback((item: ResourceListItem) => {
+    if (isCurrentImportTarget()) onOpenApp?.(item);
+  }, [isCurrentImportTarget, onOpenApp]);
+  const openImportedNote = useCallback((node: DstuNode | null) => {
+    if (isCurrentImportTarget()) openImportedMarkdownNote(node);
+  }, [isCurrentImportTarget, openImportedMarkdownNote]);
+
   const importPaths = useCallback((paths: string[]) => importPathsIntoLibrary({
     importProgress: { isImporting: importProgress.isImporting },
     currentPath,
@@ -640,25 +720,26 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     isMountedRef,
     setImportProgress,
     setAttachImportProgress,
-    handleRefresh,
-    openImportedMarkdownNote,
-    onOpenApp,
-  }, paths), [currentCreatableFolderId, currentPath, importMarkdownPathNotes, importProgress.isImporting, openImportedMarkdownNote, t, handleRefresh, onOpenApp]);
+    handleRefresh: refreshImportedFolder,
+    openImportedMarkdownNote: openImportedNote,
+    onOpenApp: openImportedResource,
+  }, paths), [currentCreatableFolderId, currentPath, importMarkdownPathNotes, importProgress.isImporting, openImportedNote, t, refreshImportedFolder, openImportedResource]);
 
   /**
    * 处理 Tauri 原生文件路径拖拽（优先路径，性能更好）
    */
-  const handlePathsDrop = useCallback(async (paths: string[]) => {
+  const handlePathsDrop = useMemo(() => Object.assign(async (paths: string[]) => {
     if (paths.length === 0) return;
     // 回收站/特殊视图不允许拖入
     if (isDragDropBlockedView(currentPath)) {
       showGlobalNotification('warning', t('finder.dragDrop.notAllowedHere'));
       return;
     }
-    // 统一导入主链路：本次拖拽已走路径分支，后续 files 回调直接跳过。
-    pathsDropHandledRef.current = true;
     await importPaths(paths);
-  }, [currentPath, importPaths, t]);
+  }, {
+    // Keep the receiver identity independent of callback churn during Web staging.
+    library: { target: importTarget, extensions: libraryDropExtensions },
+  }), [currentPath, importPaths, importTarget, t]);
 
   const importFileObjects = useCallback((files: File[], fromPicker = false) => importDroppedFiles({
     pathsDropHandledRef,
@@ -668,10 +749,10 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     currentCreatableFolderId,
     isMountedRef,
     setAttachImportProgress,
-    handleRefresh,
-    openImportedMarkdownNote,
-    onOpenApp,
-  }, files, fromPicker), [currentCreatableFolderId, currentPath, handleRefresh, importMarkdownFileObjects, openImportedMarkdownNote, onOpenApp, t]);
+    handleRefresh: refreshImportedFolder,
+    openImportedMarkdownNote: openImportedNote,
+    onOpenApp: openImportedResource,
+  }, files, fromPicker), [currentCreatableFolderId, currentPath, refreshImportedFolder, importMarkdownFileObjects, openImportedNote, openImportedResource, t]);
 
   const handleFilesDrop = useCallback((files: File[]) => importFileObjects(files), [importFileObjects]);
 
@@ -691,9 +772,10 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     onOpenApp,
     setSelectedIds,
     importProgress,
-    importPaths,
-    importFiles: (files) => importFileObjects(files, true),
+    importPaths: async (paths) => { if (isCurrentImportTarget()) await importPaths(paths); },
+    importFiles: async (files) => { if (isCurrentImportTarget()) await importFileObjects(files, true); },
     openWebFileInput: () => {
+      if (!isCurrentImportTarget() || pickerState.current === 'open') return true;
       const input = finderFileInputRef.current;
       if (!input || !input.isConnected) return false;
       try {
@@ -701,15 +783,34 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
         input.click();
         return true;
       } catch {
+        pickerState.current = null;
         return false;
       }
     },
   });
 
+  const handleImportIndependent = useCallback(() => {
+    const folderId = currentCreatableFolderId;
+    if (!folderId || !ensureCreatableView()) return;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.onchange = () => {
+      const files = Array.from(input.files ?? []);
+      if (!files.length) return;
+      void importIndependentFiles(files, folderId, t, isMountedRef, handleRefresh).catch((err: unknown) => {
+        showGlobalNotification('error', t('finder.dragDrop.importFailed'), String(err));
+      });
+    };
+    input.click();
+  }, [currentCreatableFolderId, ensureCreatableView, handleRefresh, t]);
+
   const handleWebFileInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = '';
-    if (files.length === 0) return;
+    if (!pickerState.current) return;
+    pickerState.current = null;
+    if (!files.length || !isCurrentImportTarget()) return;
     void importFileObjects(files, true).catch((err: unknown) => {
       showGlobalNotification(
         'error',
@@ -717,10 +818,10 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
         err instanceof Error ? err.message : String(err),
       );
     });
-  }, [importFileObjects, t]);
+  }, [importFileObjects, isCurrentImportTarget, t]);
 
   // 是否允许拖拽导入（排除回收站、特殊视图等）
-  const isDragDropEnabled = mode !== 'canvas' && canDragDropInCurrentView;
+  const isDragDropEnabled = mode !== 'canvas' && sessionActive !== false && canDragDropInCurrentView;
 
   const { handleContextMenu, handleContainerContextMenu, handleEmptyStateCreate } = createContextMenuHandlers({
     setContextMenuPosition,
@@ -990,25 +1091,16 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
   }, id, itemType), [t, handleRefresh]);
 
   const handleBatchRestore = useCallback(async () => {
-    if (!isTrashView || selectedIds.size === 0) return;
+    if (!isTrashView || isBatchProcessing || selectedIds.size === 0) return;
     const targets = items.filter((item) => selectedIds.has(item.id));
     if (targets.length === 0) return;
     setIsBatchProcessing(true);
     try {
-      for (const item of targets) {
-        await restoreTrashItem({
-          isMountedRef,
-          t,
-          handleRefresh: async () => undefined,
-        }, item.id, item.type);
-      }
-      if (!isMountedRef.current) return;
-      clearSelection();
-      await handleRefresh();
+      await restoreTrashBatch({ isMountedRef, t, handleRefresh }, targets, () => queryItemsForPath(currentPath));
     } finally {
       if (isMountedRef.current) setIsBatchProcessing(false);
     }
-  }, [isTrashView, selectedIds, items, t, clearSelection, handleRefresh]);
+  }, [isTrashView, isBatchProcessing, selectedIds, items, t, handleRefresh, queryItemsForPath, currentPath]);
 
   // 永久删除项目
   const handlePermanentDeleteItem = useCallback((id: string, itemType: string) => {
@@ -1112,6 +1204,7 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     selectedIds,
     canAddToChatInCurrentView,
     canInject,
+    sessionId: getReferenceTarget()?.sessionId,
     t,
     setIsBatchProcessing,
     items,
@@ -1119,7 +1212,7 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     isMountedRef,
     clearSelection,
     setSelectedIds,
-  }), [selectedIds, items, canInject, injectToChat, t, clearSelection, setSelectedIds, canAddToChatInCurrentView]);
+  }), [selectedIds, items, canInject, getReferenceTarget, injectToChat, t, clearSelection, setSelectedIds, canAddToChatInCurrentView]);
 
   // 批量移动（打开移动对话框）
   const handleBatchMove = useCallback(() => {
@@ -1243,6 +1336,7 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
       }}
       onNewExam={handleNewExam}
       onNewTextbook={handleNewTextbook}
+      onImportIndependent={currentCreatableFolderId ? handleImportIndependent : undefined}
       onNewTranslation={handleNewTranslation}
       onNewEssay={handleNewEssay}
       onNewMindMap={handleNewMindMap}
@@ -1253,5 +1347,5 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
   ) : null;
 
 
-  return { ...props, addRecent, attachImportProgress, baseQuickAccessType, canAddToChatInCurrentView, canCreateInCurrentView, canDeleteInCurrentView, canDragDropInCurrentView, canInject, canMoveInCurrentView, canPasteHere, canRecordMoveUndo, canSearchInCurrentView, cancelInlineEdit, canvasError, canvasIsLoading, canvasItems, canvasLastSelectedId, canvasRequestIdRef, canvasSearchQuery, canvasSelectedIds, clearSelection, clipboardCount, commandEventsEnabled, containerRef, contextMenuOpen, contextMenuPosition, contextMenuTarget, creatingLearningNote, currentCreatableFolderId, currentPath, currentPathDisplay, currentQuickAccessType, debouncedSearchQuery, deleteConfirmOpen, deleteTarget, displayBreadcrumbs, displayQuickLookItem, displayedItems, effectivePath, effectiveQuickAccessCollapsed, ensureCreatableView, enterCanvasFolder, enterFolder, error, examsMistakesActive, examsView, executeBatchDelete, executeBatchPermanentDelete, executeCopyEntries, executeEmptyTrash, executePermanentDelete, favoriteCount, finderFileInputRef, finderRefresh, finderStore, focusSearchInput, getItemDisplayName, getSelectedNodes, goBack, goCanvasBack, goCanvasForward, goCanvasUp, goForward, goUp, handleBatchAddToChat, handleBatchDelete, handleBatchMove, handleBatchMoveConfirm, handleBatchRestore, handleClearSelection, handleConfirmDelete, handleContainerContextMenu, handleContextMenu, handleCopyFromContextMenu, handleCopySelection, handleDeleteFolder, handleDeleteResource, handleDuplicateFromContextMenu, handleDuplicateSelection, handleEmptyStateCreate, handleEmptyTrash, handleExportFolder, handleExportResource, handleFilesDrop, handleImportMarkdownNote, handleInlineEditCancel, handleInlineEditConfirm, handleMakeCards, handleMoveItem, handleMoveItems, handleMoveTo, handleNewEssay, handleNewExam, handleNewFolder, handleNewMindMap, handleNewNote, handleNewTextbook, handleNewTranslation, handleOpen, handleOpenFolder, handleOpenMany, handleOpenRenameDialog, handleOpenRenameResourceDialog, handlePaste, handlePathsDrop, handlePermanentDeleteItem, handleQuickAccessNavigate, handleQuickLookOpen, handleReferenceToChat, handleRefresh, handleRestoreItem, handleSelectAll, handleSilentRefresh, handleSpecialDrop, handleToggleFavorite, handleUndoLastOperation, handleWebFileInputChange, onUnmountFromCurrentFolder, history, historyIndex, importMarkdownFileObjects, importMarkdownPathNotes, importPaths, importProgress, injectToChat, inlineEdit, isBatchProcessing, isCanvasPathBlocked, isDeleting, isDragDropEnabled, isInMemoryFolder, isInjecting, isLearningHubViewActive, isLoading, isMountedRef, isMultiSelectMode, isSearching, isSmallScreen, isTouchPrimary, isTrashView, items, jumpCanvasToBreadcrumb, jumpToBreadcrumb, lastLoadSignatureRef, memoryTreeView, mobileCreateMenuOpen, mobileCreateMenuTriggerRef, mobileSearchExpanded, searchExpandSeq, moveDialogOpen, moveTargetIds, moveUndoSourceFolderId, multiSelectActive, navigateCanvasQuickAccess, navigateCanvasTo, navigateTo, notesLearningView, notifyMarkdownImportResult, openImportedMarkdownNote, parentDropTargets, pathsDropHandledRef, pendingFolderDraft, pendingFolderDraftRef, pendingFolderSequenceRef, queryItemsForPath, quickAccessCollapsed, quickAccessNavigate, quickAccessNode, quickLookItem, refreshCanvas, resetCanvasLocalSelection, resetCanvasLocalState, resolveContextTargetNodes, searchMeta, searchPlaceholder, searchQuery, select, selectAll, selectedIds, setAttachImportProgress, setCanvasError, setCanvasIsLoading, setCanvasItems, setCanvasLastSelectedId, setCanvasSearchQuery, setCanvasSelectedIds, setContextMenuOpen, setContextMenuPosition, setContextMenuTarget, setCreatingLearningNote, setDeleteConfirmOpen, setDeleteTarget, setExamsView, setFavoriteCount, setImportProgress, setIsBatchProcessing, setIsDeleting, setIsMultiSelectMode, setMemoryTreeView, setMobileCreateMenuOpen, setMobileSearchExpanded, setMoveDialogOpen, setMoveTargetIds, setNotesLearningView, setPendingFolderDraft, setQuickAccessCollapsed, setQuickLookItem, setSearchQuery, setSelectedIds, setSorting, setViewMode, shouldRenderQuickAccess, showSoftDeleteUndoToast, softDeleteUndoGenRef, softDeleteUndoInFlightRef, sortBy, sortOrder, specialDropTargets, startInlineEdit, storeClearSelection, storeCurrentPath, storeEnterFolder, storeError, storeGoBack, storeGoForward, storeGoUp, storeHistory, storeHistoryIndex, storeIsLoading, storeItems, storeJumpToBreadcrumb, storeNavigateTo, storeQuickAccessNavigate, storeSearchQuery, storeSelect, storeSelectAll, storeSelectedIds, storeSetSearchQuery, storeSetSelectedIds, t, toggleMultiSelect, viewCapabilities, viewMode };
+  return { ...props, addRecent, attachImportProgress, baseQuickAccessType, canAddToChatInCurrentView, canCreateInCurrentView, canDeleteInCurrentView, canDragDropInCurrentView, canInject, canMoveInCurrentView, canPasteHere, canRecordMoveUndo, canSearchInCurrentView, cancelInlineEdit, canvasError, canvasIsLoading, canvasItems, canvasLastSelectedId, canvasRequestIdRef, canvasSearchQuery, canvasSelectedIds, clearSelection, clipboardCount, commandEventsEnabled, containerRef, contextMenuOpen, contextMenuPosition, contextMenuTarget, creatingLearningNote, currentCreatableFolderId, currentPath, currentPathDisplay, currentQuickAccessType, debouncedSearchQuery, deleteConfirmOpen, deleteTarget, displayBreadcrumbs, displayQuickLookItem, displayedItems, effectivePath, effectiveQuickAccessCollapsed, ensureCreatableView, enterCanvasFolder, enterFolder, error, examsMistakesActive, examsView, executeBatchDelete, executeBatchPermanentDelete, executeCopyEntries, executeEmptyTrash, executePermanentDelete, favoriteCount, finderFileInputRef, finderRefresh, finderStore, focusSearchInput, getItemDisplayName, getSelectedNodes, goBack, goCanvasBack, goCanvasForward, goCanvasUp, goForward, goUp, handleBatchAddToChat, handleBatchDelete, handleBatchMove, handleBatchMoveConfirm, handleBatchRestore, handleClearSelection, handleConfirmDelete, handleContainerContextMenu, handleContextMenu, handleCopyFromContextMenu, handleCopySelection, handleDeleteFolder, handleDeleteResource, handleDuplicateFromContextMenu, handleDuplicateSelection, handleEmptyStateCreate, handleEmptyTrash, handleExportFolder, handleExportResource, handleFilesDrop, handleImportMarkdownNote, handleInlineEditCancel, handleInlineEditConfirm, handleMakeCards, handleMoveItem, handleMoveItems, handleMoveTo, handleNewEssay, handleNewExam, handleNewFolder, handleNewMindMap, handleNewNote, handleNewTextbook, handleImportIndependent, handleNewTranslation, handleOpen, handleOpenFolder, handleOpenMany, handleOpenRenameDialog, handleOpenRenameResourceDialog, handlePaste, handlePathsDrop, handlePermanentDeleteItem, handleQuickAccessNavigate, handleQuickLookOpen, handleReferenceToChat, handleRefresh, handleRestoreItem, handleSelectAll, handleSilentRefresh, handleSpecialDrop, handleToggleFavorite, handleUndoLastOperation, handleWebFileInputChange, onUnmountFromCurrentFolder, history, historyIndex, importMarkdownFileObjects, importMarkdownPathNotes, importPaths, importProgress, injectToChat, inlineEdit, isBatchProcessing, isCanvasPathBlocked, isDeleting, isDragDropEnabled, isInMemoryFolder, isInjecting, isLearningHubViewActive, isLoading, isMountedRef, isMultiSelectMode, isSearching, isSmallScreen, isTouchPrimary, isTrashView, items, jumpCanvasToBreadcrumb, jumpToBreadcrumb, lastLoadSignatureRef, memoryTreeView, mobileCreateMenuOpen, mobileCreateMenuTriggerRef, mobileSearchExpanded, searchExpandSeq, moveDialogOpen, moveTargetIds, moveUndoSourceFolderId, multiSelectActive, navigateCanvasQuickAccess, navigateCanvasTo, navigateTo, notesLearningView, notifyMarkdownImportResult, openImportedMarkdownNote, parentDropTargets, pathsDropHandledRef, pendingFolderDraft, pendingFolderDraftRef, pendingFolderSequenceRef, queryItemsForPath, quickAccessCollapsed, quickAccessNavigate, quickAccessNode, quickLookItem, refreshCanvas, resetCanvasLocalSelection, resetCanvasLocalState, resolveContextTargetNodes, searchMeta, searchPlaceholder, searchQuery, select, selectAll, selectedIds, setAttachImportProgress, setCanvasError, setCanvasIsLoading, setCanvasItems, setCanvasLastSelectedId, setCanvasSearchQuery, setCanvasSelectedIds, setContextMenuOpen, setContextMenuPosition, setContextMenuTarget, setCreatingLearningNote, setDeleteConfirmOpen, setDeleteTarget, setExamsView, setFavoriteCount, setImportProgress, setIsBatchProcessing, setIsDeleting, setIsMultiSelectMode, setMemoryTreeView, setMobileCreateMenuOpen, setMobileSearchExpanded, setMoveDialogOpen, setMoveTargetIds, setNotesLearningView, setPendingFolderDraft, setQuickAccessCollapsed, setQuickLookItem, setSearchQuery, setSelectedIds, setSorting, setViewMode, shouldRenderQuickAccess, showSoftDeleteUndoToast, softDeleteUndoGenRef, softDeleteUndoInFlightRef, sortBy, sortOrder, specialDropTargets, startInlineEdit, storeClearSelection, storeCurrentPath, storeEnterFolder, storeError, storeGoBack, storeGoForward, storeGoUp, storeHistory, storeHistoryIndex, storeIsLoading, storeItems, storeJumpToBreadcrumb, storeNavigateTo, storeQuickAccessNavigate, storeSearchQuery, storeSelect, storeSelectAll, storeSelectedIds, storeSetSearchQuery, storeSetSelectedIds, t, toggleMultiSelect, viewCapabilities, viewMode };
 }

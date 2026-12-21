@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { dstu } from '@/dstu';
+import { addTypedEventListener } from '@/events';
 import { threeWayMergeMarkdown, type ThreeWayMergeResult } from '../noteThreeWayMerge';
 import { computeDiffLines, type DiffLine } from './useAIEditState';
 
@@ -11,11 +12,12 @@ import { computeDiffLines, type DiffLine } from './useAIEditState';
  * baseContent 为可选的共同祖先快照（存在时可自动计算无损三路合并候选）。
  */
 export interface NoteConflictAction {
-  restoreMine: () => void;
+  /** Synchronous false means the host rejected this stale resolution. */
+  restoreMine: () => void | boolean | Promise<void>;
   mineContent: string;
   serverContent?: string;
   baseContent?: string;
-  applyMerged?: (mergedContent: string) => void;
+  applyMerged?: (mergedContent: string) => void | boolean;
 }
 
 export type ConflictRemoteStatus = 'idle' | 'loading' | 'error';
@@ -27,14 +29,16 @@ export interface ConflictDiffStats {
 
 export interface UseNoteConflictOptions {
   noteId?: string;
+  windowId?: string;
   noteIdRef: React.RefObject<string | null>;
   contentRef: React.RefObject<string>;
   isUnmountedRef: React.RefObject<boolean>;
   /** 可选：共同祖先快照引用（支持直接传字符串或按 noteId 存储的 Map，如 lastSavedMapRef） */
   baseContentRef?: React.RefObject<string | ReadonlyMap<string, string> | null>;
-  onConflictDetected?: () => void;
+  onConflictDetected?: (fullLocalDraft?: string) => void;
   onConflictResolved?: () => void;
-  onApplyMerged?: (mergedContent: string, noteId: string) => void;
+  canReplaceCurrent?: (action: NoteConflictAction) => boolean;
+  onApplyMerged?: (mergedContent: string, noteId: string) => void | boolean;
 }
 
 export interface UseNoteConflictResult {
@@ -55,19 +59,21 @@ export interface UseNoteConflictResult {
   fetchConflictRemote: () => Promise<void>;
   resolveConflict: (
     mode: 'mine' | 'remote' | 'merged',
-    action: { restoreMine: () => void; applyMerged?: (mergedContent: string) => void },
+    action: NoteConflictAction,
     mergedContent?: string,
   ) => void;
 }
 
 export function useNoteConflict({
   noteId,
+  windowId,
   noteIdRef,
   contentRef,
   isUnmountedRef,
   baseContentRef,
   onConflictDetected,
   onConflictResolved,
+  canReplaceCurrent,
   onApplyMerged,
 }: UseNoteConflictOptions): UseNoteConflictResult {
   const [conflictAction, setConflictAction] = useState<NoteConflictAction | null>(null);
@@ -77,6 +83,8 @@ export function useNoteConflict({
   const [conflictRemoteFetched, setConflictRemoteFetched] = useState<string | null>(null);
   const [conflictRemoteStatus, setConflictRemoteStatus] = useState<ConflictRemoteStatus>('idle');
   const conflictDiffRegionId = useId();
+  const remoteRequest = useRef(0);
+  const activeAction = useRef<NoteConflictAction | null>(null);
 
   const onConflictDetectedRef = useRef(onConflictDetected);
   onConflictDetectedRef.current = onConflictDetected;
@@ -86,23 +94,11 @@ export function useNoteConflict({
   onApplyMergedRef.current = onApplyMerged;
 
   useEffect(() => {
-    const onConflict = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{
-          noteId?: string;
-          restoreMine?: () => void;
-          /** 可选：发起方携带的完整本地冲突草稿（长文档分窗下包含未展开尾部，避免截断） */
-          mineContent?: string;
-          /** 可选：发起方随事件带来的远端胜出版本（向后兼容旧发起方） */
-          serverContent?: string;
-          /** 可选：发起方携带的共同基线版本（用于三路合并） */
-          baseContent?: string;
-          /** 可选：发起方提供的合并结果写回回调 */
-          applyMerged?: (mergedContent: string) => void;
-        }>
-      ).detail;
+    return addTypedEventListener<Partial<NoteConflictAction> & { noteId?: string; windowId?: string }>('notes:content-conflict', detail => {
       const activeNoteId = noteIdRef.current;
       if (!detail?.restoreMine || !activeNoteId || detail.noteId !== activeNoteId) return;
+      if (detail.windowId && detail.windowId !== windowId) return;
+      remoteRequest.current++;
       let fallbackBase: string | undefined;
       const rawBaseSource = baseContentRef?.current;
       if (typeof rawBaseSource === 'string') {
@@ -114,43 +110,51 @@ export function useNoteConflict({
         typeof detail.baseContent === 'string' ? detail.baseContent : fallbackBase;
       const resolvedMine =
         typeof detail.mineContent === 'string' ? detail.mineContent : contentRef.current;
-      setConflictAction({
+      const action: NoteConflictAction = {
         restoreMine: detail.restoreMine,
         // 优先使用宿主分窗合成的全文快照；未提供时回退至当前编辑器内容。
         mineContent: resolvedMine,
         serverContent: typeof detail.serverContent === 'string' ? detail.serverContent : undefined,
         ...(typeof resolvedBase === 'string' ? { baseContent: resolvedBase } : {}),
         ...(typeof detail.applyMerged === 'function' ? { applyMerged: detail.applyMerged } : {}),
-      });
+      };
+      activeAction.current = action;
+      setConflictAction(action);
       setConflictDiffOpen(false);
       setConflictRemoteFetched(null);
       setConflictRemoteStatus('idle');
-      onConflictDetectedRef.current?.();
-    };
-    window.addEventListener('notes:content-conflict', onConflict);
-    return () => window.removeEventListener('notes:content-conflict', onConflict);
-  }, [noteIdRef, contentRef, baseContentRef]);
+      onConflictDetectedRef.current?.(detail.mineContent);
+    });
+  }, [noteIdRef, contentRef, baseContentRef, windowId]);
 
   // 切换笔记时清掉上一篇的冲突横幅/对比区，避免旧笔记的 restoreMine 挂在新笔记上。
   useEffect(() => {
+    remoteRequest.current++;
+    activeAction.current = null;
     setConflictAction(null);
     setConflictDiffOpen(false);
     setConflictRemoteFetched(null);
     setConflictRemoteStatus('idle');
-  }, [noteId]);
+  }, [noteId, windowId]);
 
   /** 兼容旧发起方：payload 无 serverContent 时按需拉取磁盘最新版本 */
   const fetchConflictRemote = useCallback(async () => {
     const targetNoteId = noteIdRef.current;
     if (!targetNoteId) return;
+    const request = ++remoteRequest.current;
+    const isCurrent = () => !isUnmountedRef.current && targetNoteId === noteIdRef.current && request === remoteRequest.current;
     setConflictRemoteStatus('loading');
-    const result = await dstu.getContent(`/${targetNoteId}`);
-    if (isUnmountedRef.current || targetNoteId !== noteIdRef.current) return;
-    if (result.ok && typeof result.value === 'string') {
-      setConflictRemoteFetched(result.value);
-      setConflictRemoteStatus('idle');
-    } else {
-      setConflictRemoteStatus('error');
+    try {
+      const result = await dstu.getContent(`/${targetNoteId}`);
+      if (!isCurrent()) return;
+      if (result.ok && typeof result.value === 'string') {
+        setConflictRemoteFetched(result.value);
+        setConflictRemoteStatus('idle');
+      } else {
+        setConflictRemoteStatus('error');
+      }
+    } catch {
+      if (isCurrent()) setConflictRemoteStatus('error');
     }
   }, [noteIdRef, isUnmountedRef]);
 
@@ -202,44 +206,47 @@ export function useNoteConflict({
     [conflictAction, conflictRemoteContent],
   );
 
-  /** 冲突行动收尾：清横幅/对比区，按模式执行恢复我的版本、保留远端或应用无损三路合并 */
+  /** Close only the accepted conflict. A rejected write leaves all recovery choices intact. */
   const resolveConflict = useCallback(
     (
       mode: 'mine' | 'remote' | 'merged',
-      action: { restoreMine: () => void; applyMerged?: (mergedContent: string) => void },
+      action: NoteConflictAction,
       mergedContent?: string,
     ) => {
       const resolvedMerged = mergedContent ?? conflictMergedCandidate ?? undefined;
       const targetNoteId = noteIdRef.current;
+      if (activeAction.current !== action || !targetNoteId || isUnmountedRef.current) return;
+      if (mode !== 'remote' && canReplaceCurrent?.(action) === false) return;
+      if (mode === 'mine' && action.restoreMine() === false) return;
+      if (mode === 'merged') {
+        if (typeof resolvedMerged !== 'string') return;
+        if (action.applyMerged) {
+          if (action.applyMerged(resolvedMerged) === false) return;
+        } else if (onApplyMergedRef.current) {
+          if (onApplyMergedRef.current(resolvedMerged, targetNoteId) === false) return;
+        } else {
+          window.dispatchEvent(
+            new CustomEvent('notes:external-updated', {
+              detail: { noteId: targetNoteId, windowId, content: resolvedMerged, force: true },
+            }),
+          );
+          window.dispatchEvent(
+            new CustomEvent('notes:request-save', {
+              detail: { noteId: targetNoteId, windowId, content: resolvedMerged },
+            }),
+          );
+        }
+      }
+      if (activeAction.current !== action) return;
+      activeAction.current = null;
+      remoteRequest.current++;
       setConflictAction(null);
       setConflictDiffOpen(false);
       setConflictRemoteFetched(null);
       setConflictRemoteStatus('idle');
       onConflictResolvedRef.current?.();
-      if (mode === 'mine') {
-        action.restoreMine();
-        return;
-      }
-      if (mode === 'merged' && typeof resolvedMerged === 'string') {
-        if (action.applyMerged) {
-          action.applyMerged(resolvedMerged);
-        } else if (targetNoteId && onApplyMergedRef.current) {
-          onApplyMergedRef.current(resolvedMerged, targetNoteId);
-        } else if (targetNoteId) {
-          window.dispatchEvent(
-            new CustomEvent('notes:external-updated', {
-              detail: { noteId: targetNoteId, content: resolvedMerged, force: true },
-            }),
-          );
-          window.dispatchEvent(
-            new CustomEvent('notes:request-save', {
-              detail: { noteId: targetNoteId, content: resolvedMerged },
-            }),
-          );
-        }
-      }
     },
-    [conflictMergedCandidate, noteIdRef],
+    [canReplaceCurrent, conflictMergedCandidate, isUnmountedRef, noteIdRef, windowId],
   );
 
   return {

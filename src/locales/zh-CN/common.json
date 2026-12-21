@@ -3859,6 +3859,8 @@
     "permissionDenied": "权限不足，无法执行此操作{{details}}",
     "invalidInput": "输入参数无效：{{message}}",
     "nameConflict": "名称冲突，资源已存在{{details}}",
+    "versionConflict": "内容已在其他位置修改。请核对最新版本后再保存。",
+    "resourceBusy": "另一项操作正在使用此内容。请稍后再试。",
     "operationTimeout": "操作超时，请稍后重试{{details}}",
     "storageInsufficient": "存储空间不足，请清理磁盘空间{{details}}",
     "invalidState": "当前状态不允许此操作：{{message}}",

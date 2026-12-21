@@ -5,7 +5,8 @@ import { decodeUtf8Lossy } from '../../../platform/util/utf8.ts';
 import { hostPath as path } from '../../../platform/util/path.ts';
 import { ZipArchiveReader, ZipError, type ZipSource } from './apkg-zip.ts';
 import type { ApkgMediaReport } from './apkg-types.ts';
-import { ioErrorText } from './files.ts';
+import { distinctAnkiMediaName, ioErrorText } from './files.ts';
+import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { equalBytes } from './bytes.ts';
 import { ankiLocalRuntime } from './local-runtime.ts';
 import {
@@ -41,7 +42,7 @@ import {
   type ParsedPackage,
 } from './apkg-import-types.ts';
 import type { AnkiLogger } from './logger.ts';
-import { MediaSkipTracker, sanitizeMediaFilename } from './apkg-import-media.ts';
+import { MediaSkipTracker, replaceApkgMedia, sanitizeMediaFilename } from './apkg-import-media.ts';
 import { parseCollectionDatabase } from './apkg-import-collection.ts';
 import {
   isZstdFrame,
@@ -354,7 +355,7 @@ async function decodeMediaEntryBoundedAsync(
   return { kind: 'ok', bytes: result.data };
 }
 
-function rollbackCreatedMedia(createdPaths: ReadonlySet<string>): void {
+export function rollbackCreatedMedia(createdPaths: ReadonlySet<string>): void {
   const local = ankiLocalRuntime();
   for (const writtenPath of createdPaths) {
     try {
@@ -380,7 +381,7 @@ interface PreparedMediaTarget {
   readonly fileName: string;
   readonly target: string;
   readonly entryIndex: number;
-  readonly existingMetadata: { kind: string; size: number } | null;
+  readonly renameConflicts: boolean;
 }
 
 function prepareMediaTarget(
@@ -390,6 +391,7 @@ function prepareMediaTarget(
   mediaDir: string,
   warnings: string[],
   skipTracker: MediaSkipTracker,
+  renameConflicts: boolean,
 ): PreparedMediaTarget | null {
   const fileName = sanitizeMediaFilename(rawName);
   if (fileName === null) {
@@ -413,25 +415,22 @@ function prepareMediaTarget(
     return null;
   }
 
-  let existingMetadata: { kind: string; size: number } | null = null;
-  try {
-    const stats = ankiLocalRuntime().lstat(target);
-    if (stats.kind !== 'file') {
-      warnings.push(`媒体目标已存在但不是普通文件，已跳过: ${fileName}`);
-      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
-      return null;
-    }
-    existingMetadata = stats;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      warnings.push(`检查媒体目标失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
-      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
-      return null;
-    }
-    existingMetadata = null;
-  }
+  return { fileName, target, entryIndex, renameConflicts };
+}
 
-  return { fileName, target, entryIndex, existingMetadata };
+/** Check the actual destination immediately before an exclusive write. A
+ * decompression await can let another import finish between scan and write. */
+function mediaAlreadyPresent(target: string, bytes: Uint8Array): boolean | undefined {
+  const local = ankiLocalRuntime();
+  let stat;
+  try {
+    stat = local.lstat(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  if (stat.kind !== 'file') throw new Error('媒体目标不是普通文件');
+  return stat.size === bytes.length && equalBytes(bytes, local.readBytes(target));
 }
 
 function commitMediaBytes(
@@ -445,34 +444,30 @@ function commitMediaBytes(
   warnings: string[],
   skipTracker: MediaSkipTracker,
 ): boolean {
-  const { fileName, target, existingMetadata } = prepared;
-  if (existingMetadata !== null) {
-    try {
-      const existingBytes = ankiLocalRuntime().readBytes(target);
-      if (equalBytes(bytes, existingBytes)) {
-        mediaPaths.set(rawName, target);
-        if (fileName !== rawName && !mediaPaths.has(fileName)) mediaPaths.set(fileName, target);
-        if (entryMeta.sha1Hex !== null && !writtenBySha1.has(entryMeta.sha1Hex)) {
-          writtenBySha1.set(entryMeta.sha1Hex, { targetPath: target, size: bytes.length });
-        }
-        return true;
+  const { fileName } = prepared;
+  // Repeated manifest names keep the first binding, including renamed files.
+  const prior = mediaPaths.get(rawName);
+  let target = prior ?? prepared.target;
+  try {
+    let present = mediaAlreadyPresent(target, bytes);
+    if (!prior && present === false && prepared.renameConflicts) {
+      const alternative = distinctAnkiMediaName(fileName, sha256HexSync(bytes));
+      if (sanitizeMediaFilename(alternative) === alternative) {
+        target = path.join(path.dirname(target), alternative);
+        present = mediaAlreadyPresent(target, bytes);
       }
+    }
+    if (present === false) {
       warnings.push(`媒体目录已有同名但内容不同的文件，已跳过: ${fileName}`);
       skipTracker.record(MEDIA_SKIP_REASON_FILENAME_CONFLICT, fileName);
       return false;
-    } catch (error) {
-      warnings.push(`校验同名媒体内容失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
-      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
-      return false;
     }
-  }
-
-  try {
-    // create_new 语义（O_CREAT|O_EXCL）：拒绝符号链接、绝不截断既有路径。
-    ankiLocalRuntime().writeBytes(target, bytes, { exclusive: true });
-    createdPaths.add(target);
+    if (present === undefined) {
+      ankiLocalRuntime().writeBytes(target, bytes, { exclusive: true });
+      createdPaths.add(target);
+    }
   } catch (error) {
-    warnings.push(`创建媒体文件失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
+    warnings.push(`保存媒体文件失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
     skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
     return false;
   }
@@ -486,53 +481,26 @@ function commitMediaBytes(
 
 function tryReuseSha1Blob(
   cached: CachedSha1Blob,
-  rawName: string,
+  entry: ModernMediaEntry,
   prepared: PreparedMediaTarget,
-  limits: ImportLimits,
   budget: UncompressedBudget,
   mediaPaths: Map<string, string>,
   createdPaths: Set<string>,
+  writtenBySha1: Map<string, CachedSha1Blob>,
   warnings: string[],
   skipTracker: MediaSkipTracker,
 ): boolean {
-  const { fileName, target, existingMetadata } = prepared;
-  if (cached.size > limits.maxEntryBytes) {
-    warnings.push(`媒体文件解压后超过 ${limits.maxEntryBytes} 字节上限，已跳过: ${fileName}`);
-    skipTracker.record(MEDIA_SKIP_REASON_ENTRY_OVERSIZED, fileName);
-    return false;
-  }
-  if (existingMetadata !== null) {
-    try {
-      const same = target === cached.targetPath
-        || equalBytes(ankiLocalRuntime().readBytes(cached.targetPath), ankiLocalRuntime().readBytes(target));
-      if (same) {
-        mediaPaths.set(rawName, target);
-        if (fileName !== rawName && !mediaPaths.has(fileName)) mediaPaths.set(fileName, target);
-        return true;
-      }
-      warnings.push(`媒体目录已有同名但内容不同的文件，已跳过: ${fileName}`);
-      skipTracker.record(MEDIA_SKIP_REASON_FILENAME_CONFLICT, fileName);
-      return false;
-    } catch (error) {
-      warnings.push(`校验同名媒体内容失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
-      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
-      return false;
-    }
-  }
-
+  // A cached blob was already checked against this archive's entry limit.
   budget.consume(cached.size);
+  let bytes: Uint8Array;
   try {
-    const cachedBytes = ankiLocalRuntime().readBytes(cached.targetPath);
-    ankiLocalRuntime().writeBytes(target, cachedBytes, { exclusive: true });
-    createdPaths.add(target);
+    bytes = ankiLocalRuntime().readBytes(cached.targetPath);
   } catch (error) {
-    warnings.push(`创建媒体文件失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
-    skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
+    warnings.push(`读取复用媒体失败，已跳过 ${prepared.fileName}: ${ioErrorText(error)}`);
+    skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, prepared.fileName);
     return false;
   }
-  mediaPaths.set(rawName, target);
-  if (fileName !== rawName && !mediaPaths.has(fileName)) mediaPaths.set(fileName, target);
-  return true;
+  return commitMediaBytes(bytes, entry.name, prepared, entry, mediaPaths, createdPaths, writtenBySha1, warnings, skipTracker);
 }
 
 function sortManifestEntries(
@@ -556,6 +524,7 @@ function extractDeclaredMedia(
   skipTracker: MediaSkipTracker,
   modernPackage: boolean,
   predecoded: ReadonlyMap<number, Uint8Array>,
+  renameConflicts: boolean,
 ): ExtractMediaResult {
   const mediaPaths = new Map<string, string>();
   const createdPaths = new Set<string>();
@@ -577,14 +546,14 @@ function extractDeclaredMedia(
   try {
     for (const [key, entryMeta] of sortManifestEntries(manifestEntries)) {
       const rawName = entryMeta.name;
-      const prepared = prepareMediaTarget(archive, key, rawName, mediaDir, warnings, skipTracker);
+      const prepared = prepareMediaTarget(archive, key, rawName, mediaDir, warnings, skipTracker, renameConflicts);
       if (prepared === null) continue;
 
       if (modernPackage && entryMeta.sha1Hex !== null) {
         const cached = writtenBySha1.get(entryMeta.sha1Hex);
         if (cached !== undefined && (entryMeta.size === null || cached.size === entryMeta.size)) {
           if (tryReuseSha1Blob(
-            cached, rawName, prepared, limits, budget, mediaPaths, createdPaths, warnings, skipTracker,
+            cached, entryMeta, prepared, budget, mediaPaths, createdPaths, writtenBySha1, warnings, skipTracker,
           )) {
             importedKeys += 1;
           }
@@ -657,6 +626,7 @@ async function extractDeclaredMediaAsync(
   skipTracker: MediaSkipTracker,
   modernPackage: boolean,
   compression: NativeCompression,
+  renameConflicts: boolean,
 ): Promise<ExtractMediaResult> {
   const mediaPaths = new Map<string, string>();
   const createdPaths = new Set<string>();
@@ -679,16 +649,17 @@ async function extractDeclaredMediaAsync(
   try {
     for (const [key, entryMeta] of sortManifestEntries(manifestEntries)) {
       const rawName = entryMeta.name;
-      const prepared = prepareMediaTarget(archive, key, rawName, mediaDir, warnings, skipTracker);
+      const before = createdPaths.size;
+      const prepared = prepareMediaTarget(archive, key, rawName, mediaDir, warnings, skipTracker, renameConflicts);
       if (prepared === null) continue;
 
       if (modernPackage && entryMeta.sha1Hex !== null) {
         const cached = writtenBySha1.get(entryMeta.sha1Hex);
         if (cached !== undefined && (entryMeta.size === null || cached.size === entryMeta.size)) {
           if (tryReuseSha1Blob(
-            cached, rawName, prepared, limits, budget, mediaPaths, createdPaths, warnings, skipTracker,
+            cached, entryMeta, prepared, budget, mediaPaths, createdPaths, writtenBySha1, warnings, skipTracker,
           )) {
-            if (persist && !prepared.existingMetadata) await persist(prepared.target);
+            if (persist && createdPaths.size > before) await persist(mediaPaths.get(rawName)!);
             importedKeys += 1;
           }
           continue;
@@ -741,7 +712,7 @@ async function extractDeclaredMediaAsync(
         skipTracker,
       )) {
         // 提交后再取下一项，避免 OPFS 写队列保留整个媒体目录的解压数据。
-        if (persist && !prepared.existingMetadata) await persist(prepared.target);
+        if (persist && createdPaths.size > before) await persist(mediaPaths.get(rawName)!);
         importedKeys += 1;
       }
     }
@@ -946,6 +917,23 @@ function finalizeParsedPackage(
   }
   if (mediaToPersist) for (const filePath of createdMediaPaths) mediaToPersist.add(filePath);
 
+  packageResult.createdMediaPaths = createdMediaPaths;
+  const renamed = new Map<string, string>();
+  for (const [original, target] of mediaPaths) {
+    const name = path.basename(target);
+    if (name !== sanitizeMediaFilename(original)) renamed.set(original, name);
+  }
+  if (renamed.size > 0) {
+    for (const card of packageResult.cards) {
+      if (!card.images.length) continue;
+      card.front = replaceApkgMedia(card.front, renamed);
+      card.back = replaceApkgMedia(card.back, renamed);
+      if (card.text !== null) card.text = replaceApkgMedia(card.text, renamed);
+      for (const [key, value] of Object.entries(card.extraFields)) {
+        if (!key.startsWith('_')) card.extraFields[key] = replaceApkgMedia(value, renamed);
+      }
+    }
+  }
   packageResult.mediaSkipped = mediaSkipped;
   packageResult.mediaImported = mediaImported;
   packageResult.mediaReport = mediaReport;
@@ -1127,6 +1115,7 @@ export async function parseArchiveWithNativeCompression(
         skipTracker,
         modernPackage,
         compression,
+        runtime.renameConflictingMedia === true,
       );
       mediaPaths = extracted.mediaPaths;
       createdMediaPaths = extracted.createdPaths;
@@ -1257,6 +1246,7 @@ export function parseArchive(
         skipTracker,
         modernPackage,
         predecoded,
+        runtime.renameConflictingMedia === true,
       );
       mediaPaths = extracted.mediaPaths;
       createdMediaPaths = extracted.createdPaths;

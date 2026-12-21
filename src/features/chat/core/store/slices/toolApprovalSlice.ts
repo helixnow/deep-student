@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import i18n from 'i18next';
 import type { BranchSessionResult } from '../../../adapters/types';
 import type {
   AuthorityMode,
@@ -12,6 +13,7 @@ import type { ChatStoreState, GetState, SetState } from '../types';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { eventRegistry, type EventHandler } from '../../../registry/eventRegistry';
+import { beginContinuation, rejectContinuation } from '../continuation';
 import { isStoreSubagentSession } from '../../subagentSession';
 import { rememberPermissionPreset } from '../../session/permissionPresetDefaults';
 
@@ -271,7 +273,7 @@ export function createToolApprovalSlice(
       console.log('[ChatStore] DeliverInbox callback', callback ? 'set' : 'cleared');
     },
 
-    setAbortCallback: (callback: (() => Promise<void>) | null): void => {
+    setAbortCallback: (callback: (() => Promise<void | false>) | null): void => {
       set({ _abortCallback: callback } as Partial<ChatStoreState>);
       console.log('[ChatStore] Abort callback', callback ? 'set' : 'cleared');
     },
@@ -288,216 +290,22 @@ export function createToolApprovalSlice(
         console.warn('[ChatStore] continueMessage blocked for read-only subagent session:', messageId);
         return;
       }
-      if (getState().pendingBlockingInteraction?.kind === 'tool_limit') {
-        set(blockingInteractionPatch(null));
-      }
-
-      interface StoppedMarkersRollback {
-        targetId: string;
-        hadStoppedByUser: boolean;
-        previousStoppedByUser: boolean | undefined;
-        hadTerminalError: boolean;
-        previousTerminalError: string | undefined;
-        variantSnapshots: Map<
-          string,
-          {
-            status: 'cancelled' | 'interrupted' | 'error';
-            hadError: boolean;
-            error: string | undefined;
-          }
-        >;
-        abortedBlockIds: string[];
-        erroredBlocks: Map<string, { hadError: boolean; error: string | undefined }>;
-      }
-
-      const clearStoppedMarkers = (targetId: string, targetVariantId?: string): StoppedMarkersRollback | null => {
-        const currentState = getState();
-        const targetMsg = currentState.messageMap?.get?.(targetId);
-        if (!targetMsg) return null;
-
-        const hadStoppedByUser = Boolean(targetMsg._meta && 'stoppedByUser' in targetMsg._meta);
-        const previousStoppedByUser = targetMsg._meta?.stoppedByUser;
-        const hadTerminalError = Boolean(targetMsg._meta && 'terminalError' in targetMsg._meta);
-        const previousTerminalError = targetMsg._meta?.terminalError;
-        const variantSnapshots = new Map<
-          string,
-          {
-            status: 'cancelled' | 'interrupted' | 'error';
-            hadError: boolean;
-            error: string | undefined;
-          }
-        >();
-        const abortedBlockIds: string[] = [];
-        const erroredBlocks = new Map<string, { hadError: boolean; error: string | undefined }>();
-
-        const nextMessages = new Map(currentState.messageMap);
-        const nextMeta = targetMsg._meta ? { ...targetMsg._meta } : undefined;
-        if (nextMeta) {
-          delete nextMeta.stoppedByUser;
-          delete nextMeta.terminalError;
-        }
-        const nextVariants = targetMsg.variants?.map((variant) => {
-          const matchesTarget =
-            !targetVariantId || variant.id === targetVariantId || variant.id === targetMsg.activeVariantId;
-          if (
-            matchesTarget &&
-            (variant.status === 'cancelled' || variant.status === 'interrupted' || variant.status === 'error')
-          ) {
-            variantSnapshots.set(variant.id, {
-              status: variant.status,
-              hadError: 'error' in variant,
-              error: variant.error,
-            });
-            const { error: _variantError, ...restVariant } = variant;
-            void _variantError;
-            return { ...restVariant, status: 'success' as const };
-          }
-          return variant;
-        });
-        nextMessages.set(targetId, {
-          ...targetMsg,
-          _meta: nextMeta,
-          ...(nextVariants ? { variants: nextVariants } : {}),
-        });
-
-        const nextBlocks = currentState.blocks ? new Map(currentState.blocks) : undefined;
-        if (nextBlocks) {
-          for (const blockId of targetMsg.blockIds ?? []) {
-            const block = nextBlocks.get(blockId);
-            if (!block) continue;
-            let updatedBlock = block;
-            let blockChanged = false;
-            if (updatedBlock.aborted) {
-              abortedBlockIds.push(blockId);
-              updatedBlock = { ...updatedBlock, aborted: false };
-              blockChanged = true;
-            }
-            if ((updatedBlock.type === 'content' || updatedBlock.type === 'thinking') && updatedBlock.status === 'error') {
-              erroredBlocks.set(blockId, {
-                hadError: 'error' in updatedBlock,
-                error: updatedBlock.error,
-              });
-              const { error: _blockError, ...restBlock } = updatedBlock;
-              void _blockError;
-              updatedBlock = { ...restBlock, status: 'success' };
-              blockChanged = true;
-            }
-            if (blockChanged) {
-              nextBlocks.set(blockId, updatedBlock);
-            }
-          }
-        }
-
-        if (
-          !hadStoppedByUser &&
-          !hadTerminalError &&
-          variantSnapshots.size === 0 &&
-          abortedBlockIds.length === 0 &&
-          erroredBlocks.size === 0
-        ) {
-          return null;
-        }
-
-        set({
-          messageMap: nextMessages,
-          ...(nextBlocks ? { blocks: nextBlocks } : {}),
-        });
-
-        return {
-          targetId,
-          hadStoppedByUser,
-          previousStoppedByUser,
-          hadTerminalError,
-          previousTerminalError,
-          variantSnapshots,
-          abortedBlockIds,
-          erroredBlocks,
-        };
-      };
-
-      const restoreStoppedMarkers = (rollback: StoppedMarkersRollback | null) => {
-        if (!rollback) return;
-        const latestState = getState();
-        const latestMsg = latestState.messageMap?.get?.(rollback.targetId);
-        let messagesChanged = false;
-        let blocksChanged = false;
-
-        const nextMessages = latestState.messageMap ? new Map(latestState.messageMap) : undefined;
-        if (latestMsg && nextMessages) {
-          const metaChanged = rollback.hadStoppedByUser || rollback.hadTerminalError;
-          const nextMeta = metaChanged
-            ? {
-                ...(latestMsg._meta ?? {}),
-                ...(rollback.hadStoppedByUser ? { stoppedByUser: rollback.previousStoppedByUser } : {}),
-                ...(rollback.hadTerminalError ? { terminalError: rollback.previousTerminalError } : {}),
-              }
-            : latestMsg._meta;
-          let variantsChanged = false;
-          const nextVariants = latestMsg.variants?.map((variant) => {
-            const prev = rollback.variantSnapshots.get(variant.id);
-            if (prev && variant.status === 'success') {
-              variantsChanged = true;
-              return {
-                ...variant,
-                status: prev.status,
-                ...(prev.hadError ? { error: prev.error } : {}),
-              };
-            }
-            return variant;
-          });
-          if (metaChanged || variantsChanged) {
-            nextMessages.set(rollback.targetId, {
-              ...latestMsg,
-              _meta: nextMeta,
-              ...(nextVariants ? { variants: nextVariants } : {}),
-            });
-            messagesChanged = true;
-          }
-        }
-
-        const nextBlocks = latestState.blocks ? new Map(latestState.blocks) : undefined;
-        if (nextBlocks && (rollback.abortedBlockIds.length > 0 || rollback.erroredBlocks.size > 0)) {
-          const affectedIds = new Set([...rollback.abortedBlockIds, ...rollback.erroredBlocks.keys()]);
-          for (const blockId of affectedIds) {
-            const block = nextBlocks.get(blockId);
-            if (!block) continue;
-            let updatedBlock = block;
-            let blockChanged = false;
-            if (rollback.abortedBlockIds.includes(blockId) && !updatedBlock.aborted) {
-              updatedBlock = { ...updatedBlock, aborted: true };
-              blockChanged = true;
-            }
-            const prevError = rollback.erroredBlocks.get(blockId);
-            if (prevError && updatedBlock.status === 'success') {
-              updatedBlock = {
-                ...updatedBlock,
-                status: 'error',
-                ...(prevError.hadError ? { error: prevError.error } : {}),
-              };
-              blockChanged = true;
-            }
-            if (blockChanged) {
-              nextBlocks.set(blockId, updatedBlock);
-              blocksChanged = true;
-            }
-          }
-        }
-
-        if (messagesChanged || blocksChanged) {
-          set({
-            ...(messagesChanged && nextMessages ? { messageMap: nextMessages } : {}),
-            ...(blocksChanged && nextBlocks ? { blocks: nextBlocks } : {}),
-          });
-        }
-      };
-
-      const continueCallback = getState()._continueMessageCallback;
-      if (!continueCallback) return;
-      const stoppedRollback = clearStoppedMarkers(messageId, variantId);
+      const state = getState();
+      const callback = state._continueMessageCallback;
+      if (!callback) throw new Error(i18n.t('chatV2:messageItem.actions.continueFailed'));
+      const patch = beginContinuation(state, messageId, variantId);
+      set(patch);
       try {
-        await continueCallback(messageId, variantId);
+        await callback(messageId, patch.continuation.variantId);
+        // A callback without a streaming adapter completes the entire operation.
+        if (getState().continuation === patch.continuation) {
+          set({ continuation: undefined, currentStreamingMessageId: null, sessionStatus: 'idle' });
+        }
       } catch (error) {
-        restoreStoppedMarkers(stoppedRollback);
+        const latest = getState();
+        if (latest.continuation === patch.continuation) {
+          set(rejectContinuation(latest, patch.continuation, 'error'));
+        }
         throw error;
       }
     },

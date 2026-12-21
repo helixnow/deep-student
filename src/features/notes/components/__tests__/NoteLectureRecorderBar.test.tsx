@@ -1,4 +1,5 @@
 import React from 'react';
+import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -7,6 +8,7 @@ import {
   computeLectureSeekSeconds,
   createLectureTimelineTracker,
   stripPendingLectureMediaRefs,
+  type LectureRecordingResult,
 } from '../../lectureAudioSync';
 import { NoteLectureRecorderBar } from '../NoteLectureRecorderBar';
 import { inferLectureAudioExt } from '../../inlineCopilotBridge';
@@ -150,6 +152,233 @@ describe('lectureAudioSync & NoteLectureRecorderBar', () => {
     ).toBe('残留 [01:04 · 此处待复盘]');
   });
 
+  function installRecorder(Recorder = MockMediaRecorder) {
+    const stop = vi.fn();
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop }] }));
+    Object.defineProperty(globalThis, 'MediaRecorder', { configurable: true, value: Recorder });
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
+    return { stop, getUserMedia };
+  }
+
+  async function startLecture() {
+    const start = await screen.findByRole('button', { name: '开始课堂录音' });
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    return screen.findByRole('button', { name: '结束并整理' });
+  }
+
+  it('keeps a saved-only receipt visible in compact mode and retries only the handoff, including after cancellation', async () => {
+    installRecorder();
+    let complete!: (success: boolean) => void;
+    const retryHandoff = vi.fn((_signal: AbortSignal) => new Promise<boolean>(resolve => { complete = resolve; }));
+    const onFinishRecording = vi.fn(async () => ({
+      savedAsset: true, ok: false, error: 'chat unavailable', retryHandoff,
+    }));
+    const onSessionActiveChange = vi.fn();
+    render(<NoteLectureRecorderBar open compact onClose={vi.fn()} noteId="A"
+      onFinishRecording={onFinishRecording} onSessionActiveChange={onSessionActiveChange} />);
+    fireEvent.click(await startLecture());
+    expect(await screen.findByRole('alert')).toHaveTextContent('录音已保存');
+    expect(screen.getByRole('alert')).toHaveTextContent('尚未确认整理请求是否已放入对话草稿');
+    expect(onSessionActiveChange).toHaveBeenLastCalledWith(true);
+    expect(screen.queryByTestId('lecture-recorder-retry-btn')).toBeNull();
+    expect(screen.queryByTestId('lecture-recorder-export-backup-btn')).toBeNull();
+    const retry = screen.getByRole('button', { name: '重试送到对话' });
+    fireEvent.click(retry);
+    expect(screen.getByRole('region')).toHaveAttribute('aria-busy', 'true');
+    fireEvent.keyDown(screen.getByRole('button', { name: '取消重试' }), { key: 'Escape' });
+    expect(retryHandoff.mock.calls[0][0].aborted).toBe(true);
+    await act(async () => { complete(true); });
+    expect(screen.getByRole('alert')).toHaveTextContent('尚未确认整理请求是否已放入对话草稿');
+    fireEvent.click(screen.getByRole('button', { name: '重试送到对话' }));
+    await act(async () => { complete(true); });
+    expect(screen.getByRole('status')).toHaveTextContent('对话草稿');
+    expect(onSessionActiveChange).toHaveBeenLastCalledWith(false);
+    expect(onFinishRecording).toHaveBeenCalledTimes(1);
+    expect(retryHandoff).toHaveBeenCalledTimes(2);
+  });
+
+  it('never reports delivery without an explicit acknowledgment or suggests saving an archived asset again', async () => {
+    installRecorder();
+    render(<NoteLectureRecorderBar open onClose={vi.fn()} noteId="A"
+      onFinishRecording={() => ({ savedAsset: true })} />);
+    fireEvent.click(await startLecture());
+    expect(await screen.findByRole('alert')).toHaveTextContent('录音已保存');
+    expect(screen.queryByTestId('lecture-recorder-retry-btn')).toBeNull();
+    expect(screen.queryByText(/已送达/)).toBeNull();
+  });
+
+  it('preserves unsaved audio until discard is explicitly confirmed, including when the outer toggle is shown', async () => {
+    installRecorder();
+    const close = vi.fn();
+    const onFinishRecording = vi.fn(async () => ({ ok: true, savedAsset: false }));
+    render(<NoteLectureRecorderBar open hideCloseButton onClose={close} onFinishRecording={onFinishRecording} />);
+    fireEvent.click(await startLecture());
+    expect(await screen.findByTestId('lecture-recorder-retry-btn')).toBeInTheDocument();
+    const discard = screen.getByRole('button', { name: '放弃录音' });
+    fireEvent.click(discard);
+    const keep = screen.getByRole('button', { name: '保留录音' });
+    expect(keep).toHaveFocus();
+    fireEvent.keyDown(keep, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: '放弃录音' })).toHaveFocus();
+    expect(screen.getByTestId('lecture-recorder-export-backup-btn')).toBeEnabled();
+    expect(close).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '放弃录音' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认放弃' }));
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(onFinishRecording).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('lecture-recorder-export-backup-btn')).toBeNull();
+  });
+
+  it('isolates late permission errors from a new recording and suppresses duplicate start requests', async () => {
+    const { stop, getUserMedia } = installRecorder();
+    let rejectOld!: (error: Error) => void;
+    getUserMedia.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject; }));
+    const props = { open: true, onClose: vi.fn(), onFinishRecording: vi.fn() };
+    const view = render(<NoteLectureRecorderBar {...props} noteId="A" />);
+    const start = screen.getByRole('button', { name: '开始课堂录音' });
+    fireEvent.click(start);
+    fireEvent.click(start);
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    view.rerender(<NoteLectureRecorderBar {...props} noteId="B" />);
+    await startLecture();
+    await act(async () => { rejectOld(new Error('old denial')); });
+    expect(stop).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
+    view.unmount();
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases acquired tracks when constructing the recorder fails', async () => {
+    const { stop } = installRecorder(class extends MockMediaRecorder {
+      constructor() { super(); throw new Error('unsupported encoding'); }
+    });
+    render(<NoteLectureRecorderBar open onClose={vi.fn()} onFinishRecording={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '开始课堂录音' }));
+    await screen.findByRole('alert');
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not offer note A’s failed audio to note B when the save returns late', async () => {
+    const { stop } = installRecorder();
+    let fail!: () => void;
+    const finishA = vi.fn(() => new Promise<{ savedAsset: boolean; ok: boolean }>(resolve => {
+      fail = () => resolve({ savedAsset: false, ok: false });
+    }));
+    const props = { open: true, onClose: vi.fn() };
+    const view = render(<NoteLectureRecorderBar {...props} noteId="A" onFinishRecording={finishA} />);
+    fireEvent.click(await startLecture());
+    await waitFor(() => expect(finishA).toHaveBeenCalledTimes(1));
+    const finishB = vi.fn(async () => ({ ok: true, savedAsset: true }));
+    view.rerender(<NoteLectureRecorderBar {...props} noteId="B" onFinishRecording={finishB} />);
+    await act(async () => { fail(); });
+    expect(screen.queryByTestId('lecture-recorder-retry-btn')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(await startLecture());
+    await waitFor(() => expect(finishB).toHaveBeenCalledTimes(1));
+    expect(stop).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports an empty capture without requesting synthesis or claiming an audio file was saved', async () => {
+    installRecorder(class extends MockMediaRecorder {
+      stop() { this.state = 'inactive'; this.onstop?.(new Event('stop')); }
+    });
+    const onFinishRecording = vi.fn();
+    render(<NoteLectureRecorderBar open onClose={vi.fn()} onFinishRecording={onFinishRecording} />);
+    fireEvent.click(await startLecture());
+    await act(async () => {});
+    expect(onFinishRecording).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('未录到音频');
+    expect(screen.getByRole('button', { name: '开始课堂录音' })).toBeEnabled();
+  });
+
+  it('preserves captured chunks if the microphone stream ends unexpectedly and waits for an explicit save', async () => {
+    const recorders: MockMediaRecorder[] = [];
+    const { stop } = installRecorder(class extends MockMediaRecorder {
+      start() { super.start(); recorders.push(this); }
+    });
+    const save = vi.fn(async (_result: LectureRecordingResult) => ({ savedAsset: true, ok: true }));
+    render(<NoteLectureRecorderBar open onClose={vi.fn()} onFinishRecording={save} />);
+    await startLecture();
+    act(() => recorders[0].stop());
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('alert')).toHaveTextContent('录音意外中断');
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('lecture-recorder-retry-btn'));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].audioBlob?.size).toBe(10);
+    expect(screen.getByRole('status')).toHaveTextContent('对话草稿');
+  });
+
+  it('shows an export failure without clearing the only copy of the recording', async () => {
+    installRecorder();
+    const save = vi.fn(async () => ({ savedAsset: false, ok: false, error: 'disk full' }));
+    render(<NoteLectureRecorderBar open onClose={vi.fn()} onFinishRecording={save} />);
+    fireEvent.click(await startLecture());
+    const backup = await screen.findByTestId('lecture-recorder-export-backup-btn');
+    const original = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    try {
+      Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: undefined });
+      fireEvent.click(backup);
+      expect(screen.getByRole('alert')).toHaveTextContent('未能导出');
+      expect(screen.getByTestId('lecture-recorder-retry-btn')).toBeEnabled();
+      expect(save).toHaveBeenCalledTimes(1);
+    } finally {
+      if (original) Object.defineProperty(URL, 'createObjectURL', original);
+      else Reflect.deleteProperty(URL, 'createObjectURL');
+    }
+  });
+
+  it('allows Android back to cancel discard and skips background or inert bars', async () => {
+    const { stop } = installRecorder();
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([new DOMRect(0, 0, 390, 90)] as unknown as DOMRectList);
+    const close = vi.fn();
+    const hiddenClose = vi.fn();
+    render(<NoteLectureRecorderBar open onClose={close} onFinishRecording={vi.fn()} />);
+    await startLecture();
+    render(<div aria-hidden="true"><NoteLectureRecorderBar open onClose={hiddenClose} onFinishRecording={vi.fn()} /></div>);
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(hiddenClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '保留录音' })).toHaveFocus();
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(screen.getByRole('button', { name: '放弃录音' })).toHaveFocus();
+    expect(stop).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('routes Android back to the focused editor when two visible windows have recorder bars', () => {
+    installRecorder();
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([new DOMRect(0, 0, 390, 90)] as unknown as DOMRectList);
+    const closeLeft = vi.fn();
+    const closeRight = vi.fn();
+    render(<>
+      <div className="notes-crepe-shell" data-note-command-host="active">
+        <NoteLectureRecorderBar open onClose={closeLeft} onFinishRecording={vi.fn()} />
+      </div>
+      <div className="notes-crepe-shell" data-note-command-host="active">
+        <NoteLectureRecorderBar open onClose={closeRight} onFinishRecording={vi.fn()} />
+      </div>
+    </>);
+    act(() => screen.getAllByRole('button', { name: '开始课堂录音' })[0].focus());
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(closeLeft).toHaveBeenCalledTimes(1);
+    expect(closeRight).not.toHaveBeenCalled();
+  });
+
+  it('keeps the microphone state truthful when pause fails and allows finishing', async () => {
+    installRecorder(class extends MockMediaRecorder {
+      pause() { throw new Error('pause unavailable'); }
+    });
+    const save = vi.fn(async () => ({ savedAsset: true, ok: true }));
+    render(<NoteLectureRecorderBar open onClose={vi.fn()} onFinishRecording={save} />);
+    const finish = await startLecture();
+    fireEvent.click(screen.getByRole('button', { name: '暂停' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('暂停失败');
+    expect(screen.getByRole('button', { name: '暂停' })).toBeEnabled();
+    fireEvent.click(finish);
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+  });
+
   it('degrades safely when MediaRecorder is unavailable and disables recording without silent no-ops', async () => {
     Object.defineProperty(globalThis, 'MediaRecorder', {
       configurable: true,
@@ -192,7 +421,7 @@ describe('lectureAudioSync & NoteLectureRecorderBar', () => {
     });
 
     const onInsertConfusedSpot = vi.fn();
-    const onFinishRecording = vi.fn(async () => ({ ok: true, savedAsset: true }));
+    const onFinishRecording = vi.fn(async (_result: LectureRecordingResult) => ({ ok: true, savedAsset: true }));
 
     const { rerender } = render(
       <NoteLectureRecorderBar
@@ -389,7 +618,7 @@ describe('lectureAudioSync & NoteLectureRecorderBar', () => {
       .mockImplementation(() => undefined);
 
     let attempt = 0;
-    const onFinishRecording = vi.fn(async () => {
+    const onFinishRecording = vi.fn(async (_result: LectureRecordingResult) => {
       attempt += 1;
       if (attempt === 1) {
         return { ok: false, savedAsset: false, error: 'ENOSPC: disk full' };

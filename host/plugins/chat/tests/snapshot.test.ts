@@ -5,7 +5,7 @@ import { databaseFixture, vfsStub } from './database-fixture.ts';
 import { createSession, getSession } from '../repository/sessions.ts';
 import { createMessage } from '../repository/messages.ts';
 import { createBlock, getBlock } from '../repository/blocks.ts';
-import { loadSessionState } from '../repository/session-state.ts';
+import { loadSessionState, saveSessionState } from '../repository/session-state.ts';
 import { newSession } from '../src/types.ts';
 import { remapIdsInValue } from '../src/snapshot.ts';
 import type { ExportMessagesChunk, ExportSessionMeta, ImportSessionResult } from '../api.ts';
@@ -166,6 +166,82 @@ describe('chat_v2 conversation snapshots', () => {
     expect(state.activeSkillIdsJson).toBe('["a"]');
     expect(state.skillStateJson).toBe('{}');
     expect(state.updatedAt).not.toBe('2026-01-01T00:00:00Z');
+  });
+
+  it('excludes unsent drafts, internal prompt snapshots and credentials before writing a portable file', async () => {
+    seed();
+    f.db.run('UPDATE chat_v2_sessions SET metadata_json = ?1 WHERE id = ?2', [JSON.stringify({
+      groupSystemPromptSnapshot: 'private group', availableSkillsSnapshot: 'private skills',
+      memoryKernelSnapshot: 'private memory', origin: 'unit',
+    }), SESSION_ID]);
+    saveSessionState(f.db, SESSION_ID, {
+      sessionId: SESSION_ID, inputValue: 'private draft', pendingContextRefsJson: '["private draft ref"]',
+      modeState: { apiKey: 'private key' }, features: { webSearch: true }, updatedAt: '2026-01-01T00:00:00Z',
+    });
+    f.db.run('UPDATE chat_v2_blocks SET tool_input_json = ?1 WHERE id = ?2',
+      [JSON.stringify({ apiKey: 'private input', ref: 'blk_user' }), 'blk_tool']);
+    const meta = await host.invoke<ExportSessionMeta>('chat_v2_export_session_meta', { sessionId: SESSION_ID });
+    const page = await host.invoke<ExportMessagesChunk>('chat_v2_export_session_messages', { sessionId: SESSION_ID, offset: 0 });
+    expect(JSON.stringify({ meta, page })).not.toContain('private');
+    expect(meta.session.metadata).toMatchObject({ origin: 'unit' });
+    expect(meta.sessionState?.features).toEqual({ webSearch: true });
+    expect(page.blocks[1]!.toolInput).toMatchObject({ ref: 'blk_user' });
+    expect(loadSessionState(f.db, SESSION_ID)?.inputValue).toBe('private draft');
+  });
+
+  it('does not silently omit corrupted messages from an otherwise complete snapshot', async () => {
+    seed();
+    f.db.run("UPDATE chat_v2_messages SET variants_json = '{}' WHERE id = 'msg_assistant'");
+    const meta = await host.invoke<ExportSessionMeta>('chat_v2_export_session_meta', { sessionId: SESSION_ID });
+    expect(meta.messageCount).toBe(2);
+    await expect(host.invoke('chat_v2_export_session_messages', { sessionId: SESSION_ID, offset: 0 }))
+      .rejects.toContain('message');
+    await expect(host.invoke('chat_v2_export_session', { sessionId: SESSION_ID })).rejects.toContain('message');
+  });
+
+  it('round-trips a selected branch through multiple real pages, with tied timestamps and two variants', async () => {
+    createSession(f.db, newSession(SESSION_ID, 'chat'));
+    for (let i = 0; i < 102; i++) {
+      createMessage(f.db, {
+        id: 'msg_' + i, sessionId: SESSION_ID, role: 'user', timestamp: 1, blockIds: ['blk_' + i],
+      });
+      createBlock(f.db, {
+        id: 'blk_' + i, messageId: 'msg_' + i, type: 'content', status: 'success', content: 'Line ' + i,
+      });
+    }
+    const branch = await host.invoke<{ id: string }>('chat_v2_branch_session', {
+      sourceSessionId: SESSION_ID, upToMessageId: 'msg_100',
+    });
+    createMessage(f.db, {
+      id: 'msg_variant', sessionId: branch.id, role: 'assistant', timestamp: 2, blockIds: ['blk_old'],
+      activeVariantId: 'v2', variants: [
+        { id: 'v1', modelId: 'a', status: 'success', createdAt: 2, blockIds: ['blk_old'] },
+        { id: 'v2', modelId: 'b', status: 'success', createdAt: 3, blockIds: ['blk_active'] },
+      ],
+    });
+    for (const id of ['blk_old', 'blk_active']) {
+      createBlock(f.db, { id, messageId: 'msg_variant', type: 'content', status: 'success', content: id });
+    }
+    const sessionId = branch.id;
+    const meta = await host.invoke<ExportSessionMeta>('chat_v2_export_session_meta', { sessionId });
+    const first = await host.invoke<ExportMessagesChunk>('chat_v2_export_session_messages', { sessionId, offset: 0 });
+    expect(first.nextOffset).toBe(100);
+    const second = await host.invoke<ExportMessagesChunk>('chat_v2_export_session_messages', { sessionId, offset: first.nextOffset });
+    expect(second.nextOffset).toBeNull();
+    expect(second.messages).toHaveLength(2);
+    const messages = [...first.messages, ...second.messages];
+    const blocks = [...first.blocks, ...second.blocks];
+    expect(new Set(messages.map(message => message.id)).size).toBe(meta.messageCount);
+    expect(blocks.slice(0, 101).map(block => block.content)).toEqual(Array.from({ length: 101 }, (_, i) => 'Line ' + i));
+    const imported = await host.invoke<ImportSessionResult>('chat_v2_import_session', {
+      snapshotJson: JSON.stringify({ ...meta, messages, blocks }),
+    });
+    expect(imported).toMatchObject({ messageCount: 102, blockCount: 103 });
+    const result = await host.invoke<{ content: string }>('chat_v2_export_session', { sessionId: imported.sessionId });
+    expect(result.content).toContain('Line 100');
+    expect(result.content).not.toContain('Line 101');
+    expect(result.content).toContain('blk_active');
+    expect(result.content).not.toContain('blk_old');
   });
 
   it('import rejects invalid format, version and oversized payloads', async () => {

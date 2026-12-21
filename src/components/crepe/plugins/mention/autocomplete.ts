@@ -22,6 +22,15 @@ interface ActiveTrigger {
   query: string;
 }
 
+function readTrigger(view: EditorView): ActiveTrigger | null {
+  const { state, editable } = view;
+  const { selection } = state;
+  if (!editable || !(selection instanceof TextSelection) || !selection.empty || shouldSkipMentionContext(state)) return null;
+  const { $from } = selection;
+  const detected = detectMentionTrigger($from.parent.textBetween(0, $from.parentOffset, undefined, '\ufffc'));
+  return detected && { from: $from.start() + detected.triggerStartInText, query: detected.query };
+}
+
 export function createMentionAutocompletePlugin(config: MentionPluginConfig = {}) {
   const maxSuggestions = config.maxSuggestions ?? 8;
   const debounceMs = config.debounceMs ?? 150;
@@ -30,9 +39,7 @@ export function createMentionAutocompletePlugin(config: MentionPluginConfig = {}
   return $prose(() => {
     const overlay = createMentionOverlay(() => active?.query ?? '');
     let active: ActiveTrigger | null = null;
-    let requestId = 0;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-    let lastSignature = '';
 
     const clearDebounce = () => {
       if (debounceTimer !== null) {
@@ -42,122 +49,72 @@ export function createMentionAutocompletePlugin(config: MentionPluginConfig = {}
     };
 
     const closeAll = () => {
-      requestId += 1;
       clearDebounce();
       overlay.close();
       active = null;
-      lastSignature = '';
     };
 
     const applyPick = (view: EditorView, note: MentionNoteCandidate) => {
-      if (!active) return;
-      const from = active.from;
-      const to = view.state.selection.from;
-      const tr = applyMentionInsert(view.state, from, to, note);
-      if (!tr) return;
-      view.dispatch(tr);
-      closeAll();
-    };
-
-    const runSearch = (view: EditorView, query: string) => {
-      const myRequest = ++requestId;
-
-      const loadingRect = anchorRectFromView(view, view.state.selection.from);
-      if (!overlay.isOpen()) {
-        overlay.open(loadingRect, [], (note) => applyPick(view, note), 'loading');
-      } else {
-        overlay.moveAnchor(loadingRect);
-        overlay.update([], 0, 'loading');
+      if (!active || view.isDestroyed || view.composing || !overlay.getItems().includes(note)) return;
+      const trigger = readTrigger(view);
+      if (!trigger || trigger.from !== active.from || trigger.query !== active.query) {
+        closeAll();
+        return;
       }
-
-      void Promise.resolve(searchNotes(query))
-        .then((results) => {
-          if (myRequest !== requestId) return;
-          if (!view.dom.isConnected) return;
-
-          const notes = sliceSuggestions(results, maxSuggestions);
-          const rect = anchorRectFromView(view, view.state.selection.from);
-
-          if (overlay.isOpen()) {
-            overlay.moveAnchor(rect);
-            overlay.update(notes, 0, 'empty');
-          } else {
-            overlay.open(rect, notes, (note) => applyPick(view, note), 'empty');
-          }
-        })
-        .catch(() => {
-          if (myRequest !== requestId) return;
-          if (overlay.isOpen()) {
-            overlay.update([], 0, 'empty');
-          }
-        });
+      const tr = applyMentionInsert(view.state, trigger.from, view.state.selection.from, note);
+      if (!tr) return;
+      closeAll();
+      view.dispatch(tr);
     };
 
-    const scheduleSearch = (view: EditorView, query: string) => {
-      clearDebounce();
-      debounceTimer = setTimeout(() => {
-        debounceTimer = null;
-        runSearch(view, query);
-      }, debounceMs);
+    const runSearch = async (view: EditorView, trigger: ActiveTrigger) => {
+      try {
+        const results = await searchNotes(trigger.query);
+        if (trigger !== active || view.isDestroyed || !view.dom.isConnected || !overlay.isOpen()) return;
+        overlay.moveAnchor(anchorRectFromView(view, view.state.selection.from));
+        overlay.update(sliceSuggestions(results, maxSuggestions), 0, 'empty');
+      } catch {
+        if (trigger === active && overlay.isOpen()) overlay.update([], 0, 'empty');
+      }
     };
 
     return new Plugin({
       key: mentionAutocompleteKey,
       view(editorView) {
         const refresh = () => {
-          const editable = editorView.editable;
-          if (!editable) {
-            if (overlay.isOpen()) closeAll();
+          const trigger = readTrigger(editorView);
+          if (!trigger) {
+            if (active) closeAll();
             return;
           }
 
-          const { state } = editorView;
-          const { selection } = state;
-          if (!(selection instanceof TextSelection) || !selection.empty) {
-            if (overlay.isOpen()) closeAll();
+          const rect = anchorRectFromView(editorView, editorView.state.selection.from);
+          if (active?.from === trigger.from && active.query === trigger.query && overlay.isOpen()) {
+            overlay.moveAnchor(rect);
             return;
           }
 
-          if (shouldSkipMentionContext(state)) {
-            if (overlay.isOpen()) closeAll();
-            return;
-          }
-
-          const $from = selection.$from;
-          const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, '\ufffc');
-          const detected = detectMentionTrigger(textBefore);
-          if (!detected) {
-            if (overlay.isOpen()) closeAll();
-            return;
-          }
-
-          const from = $from.start() + detected.triggerStartInText;
-          const query = detected.query;
-          const signature = `${from}:${query}`;
-          active = { from, query };
-
-          if (signature === lastSignature && overlay.isOpen()) {
-            overlay.moveAnchor(anchorRectFromView(editorView, selection.from));
-            return;
-          }
-          lastSignature = signature;
-
-          // 立即展示 loading，再防抖真正查询
-          const rect = anchorRectFromView(editorView, selection.from);
+          // 每次查询或锚点改变时立刻换代。旧结果不能在新搜索的防抖窗口中写回，
+          // 即使用户删字后又输入相同内容（A → AB → A）。
+          active = trigger;
+          clearDebounce();
           if (!overlay.isOpen()) {
             overlay.open(rect, [], (note) => applyPick(editorView, note), 'loading');
           } else {
             overlay.moveAnchor(rect);
             overlay.update([], 0, 'loading');
           }
-
-          scheduleSearch(editorView, query);
+          debounceTimer = setTimeout(() => {
+            debounceTimer = null;
+            void runSearch(editorView, trigger);
+          }, debounceMs);
         };
 
         return {
           update(view, prevState) {
             if (
-              view.state.doc.eq(prevState.doc)
+              editorView.editable
+              && view.state.doc.eq(prevState.doc)
               && view.state.selection.eq(prevState.selection)
             ) {
               return;
@@ -166,6 +123,7 @@ export function createMentionAutocompletePlugin(config: MentionPluginConfig = {}
           },
           destroy() {
             closeAll();
+            overlay.destroy();
           },
         };
       },
@@ -208,6 +166,10 @@ export function createMentionAutocompletePlugin(config: MentionPluginConfig = {}
           return false;
         },
         handleDOMEvents: {
+          blur() {
+            closeAll();
+            return false;
+          },
           click(view, event) {
             return handleMentionLinkClick(view, event);
           },

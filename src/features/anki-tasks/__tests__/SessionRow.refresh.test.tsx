@@ -1,4 +1,5 @@
 import React from 'react';
+import userEvent from '@testing-library/user-event';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import zhAnki from '@/locales/zh-CN/anki.json';
@@ -161,5 +162,59 @@ describe('SessionRow detail updates and retry targets', () => {
     view.rerender(row({ totalCards: 1 }));
     expect(await screen.findByText('edited')).toBeInTheDocument();
     expect(screen.queryByText('original')).toBeNull();
+  });
+
+  it('opens details with the keyboard and keeps the source action independent on mobile', async () => {
+    const user = userEvent.setup();
+    const jump = vi.fn();
+    function MobileRow() {
+      const [expanded, setExpanded] = React.useState(false);
+      return <SessionRow session={{ ...session, sourceSessionId: 'course' }} isSmallScreen
+        expanded={expanded} onToggle={() => setExpanded(value => !value)}
+        onJump={jump} onRefresh={onRefresh} />;
+    }
+    render(<MobileRow />);
+    const toggle = screen.getByRole('button', { name: /Test/ });
+    await user.tab();
+    expect(toggle).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(await screen.findByText('first error')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'taskDashboard.jumpToChat' }));
+    expect(jump).toHaveBeenCalledTimes(1);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    toggle.focus();
+    await user.keyboard(' ');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('explains which failed segment each retry targets', async () => {
+    tasks = [first, second];
+    render(row({ failedTasks: 2, activeTasks: 0 }));
+    const panel = await screen.findByRole('alert');
+    const buttons = within(panel).getAllByRole('button', { name: 'taskDashboard.retryFailed' });
+    expect(buttons[0]).toHaveAccessibleDescription(/first error/);
+    expect(buttons[1]).toHaveAccessibleDescription(/second error/);
+  });
+
+  it('keeps a card load failure visible and retries the preview without generating again', async () => {
+    readCards = async () => { throw new Error('snapshot unavailable'); };
+    render(row({ totalCards: 1, failedTasks: 0 }));
+    const error = await screen.findByRole('alert');
+    expect(error).toHaveTextContent('snapshot unavailable');
+    readCards = async () => [{ id: 'x', front: 'existing card' }];
+    fireEvent.click(within(error).getByRole('button', { name: 'taskDashboard.retry' }));
+    expect(await screen.findByText('existing card')).toBeInTheDocument();
+    expect(screen.queryByText('snapshot unavailable')).toBeNull();
+    expect(trigger).not.toHaveBeenCalled();
+  });
+
+  it('reports a fully rejected retry as an error with the host reason', async () => {
+    trigger = async () => { throw new Error('no generation service'); };
+    render(row());
+    fireEvent.click(await screen.findByRole('button', { name: 'tasks.retryAll' }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(notify).toHaveBeenCalledWith('error', expect.stringContaining('no generation service'));
+    expect(screen.getByText('first error')).toBeInTheDocument();
   });
 });

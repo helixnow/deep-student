@@ -262,18 +262,16 @@ function normalizeUtcIsoForCompare(raw: string): string | null {
 export function getLastSyncedChangeAt(db: SqlExecutor): string | null {
   const changedAt = db.pluck<string | null>('SELECT MAX(changed_at) FROM __change_log WHERE sync_version > 0') ?? null;
   let syncIso: string | null = null;
-  try {
-    const rawSyncVersion = db.pluck<number | bigint | null>('SELECT MAX(sync_version) FROM __change_log WHERE sync_version > 0') ?? null;
-    if (rawSyncVersion !== null) {
-      const numeric = Number(rawSyncVersion);
-      if (Number.isFinite(numeric) && numeric >= 1_000_000_000) {
-        const seconds = numeric > 100_000_000_000 ? Math.floor(numeric / 1000) : numeric;
-        const d = new Date(seconds * 1000);
-        if (!Number.isNaN(d.getTime())) syncIso = d.toISOString();
-      }
+  // The edit can predate its acknowledgement. Let the status command mark
+  // an unreadable acknowledgement as unknown and retry it on the next refresh.
+  const rawSyncVersion = db.pluck<number | bigint | null>('SELECT MAX(sync_version) FROM __change_log WHERE sync_version > 0') ?? null;
+  if (rawSyncVersion !== null) {
+    const numeric = Number(rawSyncVersion);
+    if (Number.isFinite(numeric) && numeric >= 1_000_000_000) {
+      const seconds = numeric > 100_000_000_000 ? Math.floor(numeric / 1000) : numeric;
+      const d = new Date(seconds * 1000);
+      if (!Number.isNaN(d.getTime())) syncIso = d.toISOString();
     }
-  } catch {
-    // Best-effort fallback when test stubs only mock changed_at query.
   }
   if (!syncIso) return changedAt;
   if (!changedAt) return syncIso;

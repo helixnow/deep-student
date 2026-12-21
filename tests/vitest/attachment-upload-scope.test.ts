@@ -64,11 +64,13 @@ describe('attachment upload ownership', () => {
   });
 
   it('does not cancel a replacement upload from an older callback', () => {
-    const { result } = setup();
+    const { result, rerender } = setup();
     const oldUpload = result.current.beginUpload('upload', new File(['old'], 'old.txt'));
     const newUpload = result.current.beginUpload('upload', new File(['new'], 'new.txt'));
     oldUpload.cancel();
     expect(oldUpload.isActive()).toBe(false);
     expect(newUpload.isActive()).toBe(true);
+    rerender({ sessionId: 'a', attachments: [] });
+    expect(newUpload.signal.aborted).toBe(true);
   });
 });

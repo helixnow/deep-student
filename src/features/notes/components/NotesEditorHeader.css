@@ -7,6 +7,52 @@
   max-width: 100%;
   container-type: inline-size;
   container-name: notes-doc-header;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+/* Keep the first line stable while the caret moves between title and body.
+   The path is allowed to shrink before the edit targets do. */
+.notes-document-header > * {
+  min-width: 0;
+  grid-column: 1 / -1;
+}
+
+.notes-document-header > .notes-document-breadcrumbs-row {
+  grid-area: 1 / 1;
+  margin-bottom: 4px;
+  margin-inline-end: 6px;
+}
+
+.notes-document-header > .notes-document-affordances {
+  grid-area: 1 / 2;
+}
+
+.notes-document-header > .notes-document-icon {
+  place-self: start;
+}
+
+.notes-document-header .notes-document-tags[hidden] {
+  display: none;
+}
+
+.notes-document-header .notes-document-tags {
+  max-width: 100%;
+}
+
+.notes-document-header .notes-document-tags > span {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.notes-document-header .notes-tag-summary {
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-document-header .notes-tag-summary[aria-expanded='true'] {
+  color: hsl(var(--foreground));
+  background: var(--interactive-selected, hsl(var(--accent)));
 }
 
 .notes-document-header .notes-document-title {
@@ -31,7 +77,7 @@
   .notes-document-header:not([data-notes-small-text='true']) {
     --notes-doc-title-size: calc(36px * var(--font-size-scale, 1));
 
-    padding-top: clamp(32px, 5cqi, 56px);
+    padding-top: clamp(24px, 4cqi, 44px);
     padding-bottom: 12px;
   }
 }
@@ -78,10 +124,6 @@
     max-width: 96px;
   }
 
-  .notes-document-affordances {
-    margin-inline-start: -6px;
-  }
-
   .notes-document-affordance {
     padding: 0 6px;
     font-size: 12px;
@@ -91,7 +133,7 @@
 /* ── Notion / Obsidian 式路径面包屑（与标题及正文严格共享 0px 左基线） ── */
 .notes-document-breadcrumbs {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 2px;
   min-width: 0;
@@ -146,11 +188,15 @@
 }
 
 .notes-breadcrumb-ellipsis {
+  flex: none;
   padding-inline: 6px;
   line-height: 1.2;
 }
 
 .notes-breadcrumb-popover {
+  max-height: min(50dvh, var(--radix-popover-content-available-height, 50dvh));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   border: 1px solid hsl(var(--border));
   border-radius: var(--notes-radius-popup, 12px);
   background: hsl(var(--popover));
@@ -212,84 +258,59 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .notes-breadcrumb-item,
-  .notes-breadcrumb-popover-item,
-  .notes-document-affordances,
-  .notes-document-affordance,
-  .notes-document-icon,
-  .notes-icon-option {
-    transition: none;
-  }
-}
-
-/* ── Notion 式页面操作行（添加图标 / 添加标签）──────────────────────
- * 桌面空闲态完全隐形（opacity: 0），悬停标题区或键盘聚焦时淡入；
- * 移动端已有标题且未聚焦头部时折叠 50px 空动作行，避免挤占首屏正文。 */
+/* Keep the tag count visible when a large set is folded. Reveal desktop
+   edit controls without moving the baseline or changing the tab order. */
 .notes-document-affordances {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 2px;
   min-height: 22px;
-  height: auto;
-  margin: 0 0 4px -7px;
-  opacity: 0;
-  transition: opacity 150ms ease;
+  margin-bottom: 4px;
+  color: hsl(var(--muted-foreground));
 }
 
-/* 桌面端路径短时，与标题操作共享一行。空间不足则由 flex 自然换行。 */
-@media (hover: hover) and (pointer: fine) {
-  @container notes-shell (width > 640px) {
-    .notes-document-header:has(.notes-document-breadcrumbs-row + .notes-document-affordances) {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-    }
-
-    .notes-document-breadcrumbs-row {
-      min-width: 0;
-      max-width: 100%;
-      margin-inline-end: auto;
-    }
-
-    .notes-document-breadcrumbs-row + .notes-document-affordances {
-      margin-inline-start: 8px;
-    }
-  }
-}
-
-.notes-document-header:hover .notes-document-affordances,
-.notes-document-header:focus-within .notes-document-affordances,
-.notes-document-affordances:focus-within,
-.notes-document-affordances:has([aria-expanded='true']) {
-  opacity: 1;
-}
-
-@container (width <= 560px) {
-  .notes-document-affordances {
+@media (hover: hover) and (pointer: fine) and (width >= 768px) {
+  .notes-document-header :is(.notes-breadcrumb-item, .notes-document-affordance),
+  .notes-document-header .notes-document-tags button {
+    min-width: 24px;
     min-height: 24px;
+    height: 24px;
+  }
+
+  .notes-document-tags button[aria-label]:has(> svg:only-child) {
+    width: 24px;
+  }
+
+  .notes-document-header:not(:hover, :focus-within) .notes-document-affordance:not(.notes-tag-summary, [aria-expanded='true']) {
+    opacity: 0;
+  }
+
+  .notes-document-header:not(:hover, :focus-within) .notes-document-tags button:not(:disabled) {
+    opacity: 0;
   }
 }
 
-/* 触屏或移动窄视口：仅在空白标题或聚焦头部/展开弹窗时显示 44px 操作行，折叠常驻空行 */
-@media (width <= 767.98px), (hover: none), (pointer: coarse) {
-  .notes-document-affordances {
-    min-height: 44px;
-    height: auto;
-    margin: 0 0 4px -7px;
-    opacity: 0.9;
-    overflow: visible;
-    transition: none;
-  }
-
-  .notes-document-header:not(:focus-within, [data-empty-title='true']) .notes-document-affordances:not(:has([aria-expanded='true'])) {
+@container notes-doc-header (width <= 560px) {
+  .notes-document-affordance > span {
     display: none;
   }
+}
 
-  .notes-document-header:focus-within .notes-document-affordances,
-  .notes-document-affordances:has([aria-expanded='true']) {
-    opacity: 1;
+@media (width <= 767.98px), (pointer: coarse) {
+  /* Controls have their own 44px boxes. Expanded pseudo hit regions would
+     cover the next control, including the parent path on shorter screens. */
+  .notes-document-header .notes-breadcrumb-ellipsis::after,
+  .notes-document-header .notes-document-tags button::after {
+    content: none;
+  }
+
+  .notes-crepe-shell .notes-document-header {
+    padding-top: 4px;
+  }
+
+  .notes-document-affordance > span {
+    display: none;
   }
 }
 
@@ -306,7 +327,10 @@
   white-space: nowrap;
   color: hsl(var(--muted-foreground) / 80%);
   background: transparent;
-  transition: background-color var(--notes-hover-transition, 120ms ease), color var(--notes-hover-transition, 120ms ease);
+  transition:
+    opacity var(--notes-hover-transition, 120ms ease),
+    background-color var(--notes-hover-transition, 120ms ease),
+    color var(--notes-hover-transition, 120ms ease);
 }
 
 .notes-document-affordance:hover,
@@ -397,4 +421,15 @@
 .notes-icon-option[aria-disabled='true'] {
   cursor: wait;
   opacity: 0.6;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notes-document-header .notes-breadcrumb-item,
+  .notes-breadcrumb-popover-item,
+  .notes-document-header .notes-document-affordance,
+  .notes-document-header .notes-document-tags button,
+  .notes-document-header .notes-document-icon,
+  .notes-icon-option {
+    transition: none;
+  }
 }

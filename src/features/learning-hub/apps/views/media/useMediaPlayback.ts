@@ -78,6 +78,22 @@ function saveStoredRate(rate: number): void {
   }
 }
 
+// 同一页面只有一套系统播控。优先交给最近播放的实例，关闭时归还给仍在播放/可见的实例。
+type SessionOwner = (selected: boolean) => void;
+const sessionPlayers = new Map<SessionOwner, boolean>();
+let sessionOwner: SessionOwner | undefined;
+
+function selectSessionOwner() {
+  let next: SessionOwner | undefined;
+  for (const [player, playing] of sessionPlayers) {
+    if (playing || !next || !sessionPlayers.get(next)) next = player;
+  }
+  if (next === sessionOwner) return;
+  sessionOwner?.(false);
+  sessionOwner = next;
+  next?.(true);
+}
+
 export interface UseMediaPlaybackOptions {
   /** 媒体源 URL（filestream:// 转换后的 URL 或 blob URL） */
   src: string;
@@ -89,6 +105,8 @@ export interface UseMediaPlaybackOptions {
   title?: string;
   /** 媒体作者/来源（用于 MediaSession 元数据） */
   artist?: string;
+  /** 进度条、快捷键和系统媒体控件主动定位，不含恢复与外部引用。 */
+  onManualSeek?: () => void;
   /** 媒体加载/解码失败回调 */
   onError?: (reason?: 'timeout' | 'media') => void;
 }
@@ -99,6 +117,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
   allowBackgroundPlayback = false,
   title,
   artist = 'DeepStudent',
+  onManualSeek,
   onError,
 }: UseMediaPlaybackOptions) {
   const mediaRef = useRef<T | null>(null);
@@ -118,6 +137,8 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
 
   const onErrorRef = useRef(onError);
   const activeRef = useRef(isActive);
+  const playAttempt = useRef(0);
+  const invalidatePlay = useCallback(() => { playAttempt.current++; }, []);
   const visibilityChangedAt = useRef(0);
   activeRef.current = isActive;
   useEventRegistry([
@@ -133,6 +154,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     if (!el) return;
     el.volume = storedRef.current.volume;
     el.muted = storedRef.current.muted;
+    el.defaultPlaybackRate = storedRateRef.current;
     el.playbackRate = storedRateRef.current;
   }, [src]);
 
@@ -153,6 +175,8 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     const fail = (reason: 'timeout' | 'media') => {
       if (failed) return;
       failed = true;
+      // 错误提示出现后播放器可能仍挂载，且媒体失败不一定派发 pause。
+      setIsPlaying(false);
       setIsBuffering(false);
       if (/^(?:bilistream:|https?:\/\/bilistream\.localhost\/|http:\/\/127\.0\.0\.1:\d+\/deepstudent-bili-stream\/v1\/)/.test(src)) {
         const details = {
@@ -221,16 +245,24 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
       updateBuffered();
     };
     const handlePlay = () => { noteProgress(); setIsPlaying(true); };
-    const handlePause = () => { waiting = false; setIsPlaying(false); setIsBuffering(false); };
-    const handleEnded = () => setIsPlaying(false);
+    const handlePause = () => {
+      invalidatePlay();
+      // pause / ended 可能早于下一次 timeupdate 或节流后的动画帧。
+      setCurrentTime(el.currentTime);
+      waiting = false;
+      setIsPlaying(false);
+      setIsBuffering(false);
+    };
     const handleWaiting = () => {
       if (!waiting) noteProgress();
       waiting = true;
       setIsBuffering(true);
     };
     const handlePlaying = () => {
+      invalidatePlay();
       noteProgress();
       waiting = false;
+      setIsPlaying(true);
       setIsBuffering(false);
     };
     const handleCanPlay = () => { waiting = false; setIsBuffering(false); };
@@ -248,7 +280,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     el.addEventListener('timeupdate', handleTimeUpdate);
     el.addEventListener('play', handlePlay);
     el.addEventListener('pause', handlePause);
-    el.addEventListener('ended', handleEnded);
+    el.addEventListener('ended', handlePause);
     el.addEventListener('waiting', handleWaiting);
     el.addEventListener('playing', handlePlaying);
     el.addEventListener('canplay', handleCanPlay);
@@ -257,13 +289,14 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     el.addEventListener('error', handleError);
 
     return () => {
+      invalidatePlay();
       window.clearInterval(watchdog);
       el.removeEventListener('loadedmetadata', handleLoadedMetadata);
       el.removeEventListener('durationchange', handleDurationChange);
       el.removeEventListener('timeupdate', handleTimeUpdate);
       el.removeEventListener('play', handlePlay);
       el.removeEventListener('pause', handlePause);
-      el.removeEventListener('ended', handleEnded);
+      el.removeEventListener('ended', handlePause);
       el.removeEventListener('waiting', handleWaiting);
       el.removeEventListener('playing', handlePlaying);
       el.removeEventListener('canplay', handleCanPlay);
@@ -271,7 +304,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
       el.removeEventListener('volumechange', handleVolumeChange);
       el.removeEventListener('error', handleError);
     };
-  }, [src]);
+  }, [src, invalidatePlay]);
 
   // 播放中刷新进度：timeupdate 仅约 4Hz（细进度条明显跳动），rAF 又是 60Hz
   // 的 React 重渲染（进度条/时间标签整棵子树每帧 render）。折中为 ~10Hz：
@@ -309,39 +342,39 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
   // 非活跃标签页自动暂停；纯音频或已开启后台听课时允许继续播放
   useEffect(() => {
     if (!isActive && !allowBackgroundPlayback) {
+      invalidatePlay();
       mediaRef.current?.pause();
     }
-  }, [isActive, allowBackgroundPlayback]);
+  }, [isActive, allowBackgroundPlayback, invalidatePlay]);
 
-  const togglePlay = useCallback(() => {
-    const el = mediaRef.current;
-    if (!el) return;
-    if (el.paused) {
-      void el.play().catch((err: unknown) => {
-        // pause()/切源打断 play() 时以 AbortError reject，并非真正的播放失败
-        if (el !== mediaRef.current || (err as DOMException | null)?.name === 'AbortError') return;
-        onErrorRef.current?.();
-      });
-    } else {
-      el.pause();
-    }
-  }, []);
-
-  /** 外部驱动（引用跳转 / 转写面板点击）：开始播放，自动播放策略拒绝时静默 */
-  const play = useCallback(() => {
-    const el = mediaRef.current;
-    if (!el || !el.paused) return;
+  const requestPlay = useCallback((el: T, automatic: boolean) => {
+    const attempt = ++playAttempt.current;
     void el.play().catch((err: unknown) => {
       const name = (err as DOMException | null)?.name;
-      // AbortError：被 pause/切源打断；NotAllowedError：无用户手势的自动播放被拒
-      if (el !== mediaRef.current || name === 'AbortError' || name === 'NotAllowedError') return;
+      // 旧请求不得让已播放成功或主动暂停的播放器误入文件加载回退。
+      if (attempt !== playAttempt.current || el !== mediaRef.current || name === 'AbortError') return;
+      if (automatic && name === 'NotAllowedError') return;
       onErrorRef.current?.();
     });
   }, []);
 
   const pause = useCallback(() => {
+    invalidatePlay();
     mediaRef.current?.pause();
-  }, []);
+  }, [invalidatePlay]);
+
+  const togglePlay = useCallback(() => {
+    const el = mediaRef.current;
+    if (!el) return;
+    if (el.paused) requestPlay(el, false);
+    else pause();
+  }, [pause, requestPlay]);
+
+  /** 外部驱动（引用跳转 / 转写面板点击）：开始播放，自动播放策略拒绝时静默 */
+  const play = useCallback(() => {
+    const el = mediaRef.current;
+    if (el?.paused) requestPlay(el, true);
+  }, [requestPlay]);
 
   const seekTo = useCallback((time: number) => {
     const el = mediaRef.current;
@@ -352,13 +385,18 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     setCurrentTime(clamped);
   }, []);
 
+  const seekManually = useCallback((time: number) => {
+    onManualSeek?.();
+    seekTo(time);
+  }, [onManualSeek, seekTo]);
+
   const seekBy = useCallback(
     (delta: number) => {
       const el = mediaRef.current;
       if (!el) return;
-      seekTo(el.currentTime + delta);
+      seekManually(el.currentTime + delta);
     },
-    [seekTo],
+    [seekManually],
   );
 
   const setVolume = useCallback((next: number) => {
@@ -388,6 +426,8 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
   const setRate = useCallback((next: number) => {
     const el = mediaRef.current;
     if (el) {
+      // load() 会把实际倍速重置为 defaultPlaybackRate。长按加速不更改这个默认值。
+      el.defaultPlaybackRate = next;
       el.playbackRate = next;
     }
     storedRateRef.current = next;
@@ -407,7 +447,18 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
   }, []);
 
   // 锁屏与通知栏播控（Media Session API）
-  const mediaSessionActive = isActive || (allowBackgroundPlayback && isPlaying);
+  const eligible = isActive || (allowBackgroundPlayback && isPlaying);
+  const [ownsSession, setOwnsSession] = useState(false);
+  useEffect(() => {
+    if (!eligible || typeof navigator === 'undefined' || !navigator.mediaSession) return;
+    sessionPlayers.set(setOwnsSession, isPlaying);
+    selectSessionOwner();
+    return () => {
+      sessionPlayers.delete(setOwnsSession);
+      selectSessionOwner();
+    };
+  }, [eligible, isPlaying]);
+  const mediaSessionActive = eligible && ownsSession;
 
   useEffect(() => {
     if (!mediaSessionActive) return;
@@ -493,7 +544,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     });
     safeSet('seekto', (details) => {
       if (typeof details?.seekTime === 'number' && Number.isFinite(details.seekTime)) {
-        seekTo(details.seekTime);
+        seekManually(details.seekTime);
       }
     });
 
@@ -504,7 +555,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
       safeSet('seekforward', null);
       safeSet('seekto', null);
     };
-  }, [mediaSessionActive, play, pause, seekBy, seekTo]);
+  }, [mediaSessionActive, play, pause, seekBy, seekManually]);
 
   return {
     mediaRef,
@@ -522,6 +573,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
     play,
     pause,
     seekTo,
+    seekManually,
     seekBy,
     setVolume,
     toggleMute,

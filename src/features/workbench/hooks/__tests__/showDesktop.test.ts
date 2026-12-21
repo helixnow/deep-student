@@ -65,6 +65,7 @@ describe('toggleShowDesktop stash merge', () => {
     toggleShowDesktop();
     expect(useWindowStore.getState().windows[idA].minimized).toBe(false);
     expect(useWindowStore.getState().windows[idB].minimized).toBe(false);
+    expect(useWindowStore.getState().focusStack.at(-1)).toBe(idA);
     expect(getShowDesktopStashForTests()).toEqual([]);
   });
 

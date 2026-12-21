@@ -108,18 +108,34 @@ export function blockIdentityPlugin() {
     },
     props: {
       handleDOMEvents: { click: handleBlockLinkClick },
-      handlePaste(view, event) {
+      handlePaste(view, event, slice) {
         const data = event.clipboardData;
-        if (!view.editable || !data || data.getData('text/html') || view.state.selection.$from.parent.type.spec.code) return false;
+        const { $from, $to } = view.state.selection;
+        if (!view.editable || !data || $from.parent.type.spec.code) return false;
+        const html = data.getData('text/html');
         const text = data.getData('text/plain');
-        if (!text.includes('<!-- ds:block-id=')) return false;
+        const inParagraph = $from.depth === 1 && $from.parent.type.name === 'paragraph' && $from.sameParent($to);
+        const startsWithList = (content: Fragment) =>
+          ['ordered_list', 'bullet_list'].includes(content.firstChild?.type.name ?? '');
+        // An open first list item would merge into the paragraph, promoting
+        // its nested items. Preserve internal PM slices and in-list editing.
+        if (html || !text.includes('<!-- ds:block-id=')) {
+          if (!inParagraph || data.files?.length || data.getData('vscode-editor-data') || html.includes('data-pm-slice')) return false;
+          if (!html && !/^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]/.test(text)) return false;
+          const content = html ? slice.content : ctx.get(parserCtx)(text)?.content;
+          if (!content || !startsWithList(content)) return false;
+          view.dispatch(view.state.tr.replaceSelection(new Slice(content, 0, 0)).setMeta('uiEvent', 'paste').scrollIntoView());
+          return true;
+        }
         try {
           normalizeMarkdown(ctx, text);
           const parsed = ctx.get(parserCtx)(text);
           if (!parsed) return true;
           const nodes: ProseNode[] = [];
           parsed.forEach(node => nodes.push(copyBlockWithFreshIdentity(node, Boolean(blockIdentityKey.getState(view.state)))));
-          view.dispatch(view.state.tr.replaceSelection(Slice.maxOpen(Fragment.fromArray(nodes))).setMeta('uiEvent', 'paste'));
+          const content = Fragment.fromArray(nodes);
+          const inserted = inParagraph && startsWithList(content) ? new Slice(content, 0, 0) : Slice.maxOpen(content);
+          view.dispatch(view.state.tr.replaceSelection(inserted).setMeta('uiEvent', 'paste'));
         } catch { /* Reject malformed/colliding imports without altering the document. */ }
         return true;
       },

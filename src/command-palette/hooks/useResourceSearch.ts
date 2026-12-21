@@ -9,10 +9,16 @@
  *（`globalSearchProviders`），本 Hook 保持 legacy 导出签名不变。
  */
 
+import { invoke } from '@tauri-apps/api/core';
 import type { DstuNode } from '@/dstu/types';
+import { useAbortableDebouncedQuery, type ReportSearchFailure, type SearchFailure } from '@/hooks/useAbortableDebouncedQuery';
+import { useSearchInvalidation } from '@/hooks/useSearchInvalidation';
+import { useSidebarFilterPrefs } from '@/stores/sidebarFilterPrefs';
+import { isVisibleHistorySession, type HistorySession } from '@/shared/chat/sessionVisibility';
 import { openResource, getOpenResourceHandler } from '@/dstu/openResource';
 import { launchWorkbenchApp } from '@/shared/workbenchHost';
 import {
+  CHAT_RESULT_LIMIT,
   CHAT_SEARCH_MIN_CHARS,
   CONTENT_SEARCH_MIN_CHARS,
   GLOBAL_SEARCH_DEBOUNCE_MS,
@@ -21,16 +27,15 @@ import {
   fetchFlashcardSearchResults,
   formatDstuSearchSubtitle,
   formatFlashcardSearchSubtitle,
+  isChatSearchResultAvailable,
   openChatInWorkbench,
   openDstuInWorkbench,
   openFlashcardInWorkbench,
   stripSnippetMarkers,
-  useAbortableDebouncedQuery,
   type FlashcardSearchItem,
   type SessionSearchItem,
 } from '@/features/workbench/search/globalSearchProviders';
-import type { ChatSearchTarget } from '@/features/chat/navigation/pendingChatNavigation';
-import type { SearchFailure } from '@/hooks/useAbortableDebouncedQuery';
+import { requestChatSessionNavigation, type ChatSearchTarget } from '@/shared/pendingChatNavigation';
 import type { DependencyResolver } from '../registry/types';
 
 export type { FlashcardSearchItem, SessionSearchItem };
@@ -49,6 +54,41 @@ const EMPTY_FILES: DstuNode[] = [];
 const EMPTY_FLASHCARDS: FlashcardSearchItem[] = [];
 const EMPTY_SESSIONS: SessionSearchItem[] = [];
 
+async function searchPaletteSessions(
+  query: string, signal: AbortSignal, reportFailure: ReportSearchFailure,
+  showSubagentSessions: boolean | undefined,
+): Promise<SessionSearchItem[]> {
+  // Keep the provider's 30 body candidates until after sidebar filtering.
+  // Resolve metadata one display page at a time, once per distinct session.
+  const historyOnly = showSubagentSessions !== undefined;
+  const items = await fetchChatSearchResults(query, signal, historyOnly ? 30 : CHAT_RESULT_LIMIT, reportFailure);
+  const results: SessionSearchItem[] = [];
+  const visible = new Map<string, boolean>();
+  // Recheck untitled list fallbacks against the global scope. Sidebar
+  // preferences apply only when the search was opened from history.
+  for (let i = 0; i < items.length && results.length < CHAT_RESULT_LIMIT; i += CHAT_RESULT_LIMIT) {
+    if (signal.aborted) return [];
+    const batch = items.slice(i, i + CHAT_RESULT_LIMIT);
+    const ids = new Set(batch.filter(item => historyOnly || (!item.title && !item.messageId)).map(item => item.sessionId));
+    await Promise.all(Array.from(ids, async (sessionId) => {
+      if (visible.has(sessionId)) return;
+      try {
+        if (historyOnly) {
+          const row = await invoke<HistorySession | null>('chat_v2_get_session', { sessionId });
+          visible.set(sessionId, row?.id === sessionId && isVisibleHistorySession(row, showSubagentSessions));
+        } else {
+          visible.set(sessionId, await isChatSearchResultAvailable(sessionId));
+        }
+      } catch {
+        visible.set(sessionId, false);
+        reportFailure('sessions');
+      }
+    }));
+    results.push(...batch.filter(item => visible.get(item.sessionId) !== false));
+  }
+  return signal.aborted ? [] : results.slice(0, CHAT_RESULT_LIMIT);
+}
+
 /**
  * Legacy 命令面板资源搜索。签名保持 `{ fileResults, sessionResults, loading }` 并增补 `flashcardResults`。
  * dstu / flashcards / chat 各自独立 250ms 防抖与 AbortController 过期丢弃。
@@ -58,12 +98,21 @@ export function useResourceSearch(
   enabled: boolean,
   scope: 'files' | 'flashcards' | 'sessions' | 'all' = 'all',
 ): ResourceSearchState {
+  const length = enabled ? query.trim().length : 0;
+  const searchFiles = (scope === 'all' || scope === 'files') && length >= CONTENT_SEARCH_MIN_CHARS;
+  const searchCards = (scope === 'all' || scope === 'flashcards') && length >= CONTENT_SEARCH_MIN_CHARS;
+  const searchSessions = (scope === 'all' || scope === 'sessions') && length >= CHAT_SEARCH_MIN_CHARS;
+  const revision = useSearchInvalidation({ files: searchFiles, flashcards: searchCards, sessions: searchSessions });
+  const showSubagents = useSidebarFilterPrefs(state =>
+    searchSessions && scope === 'sessions' ? state.showSubagentSessions : undefined);
+
   const files = useAbortableDebouncedQuery(
     query,
-    enabled && (scope === 'all' || scope === 'files'),
+    searchFiles,
     (q, signal) => fetchDstuSearchResults(q, signal),
     {
       source: 'files',
+      scopeKey: revision.files,
       debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
       minChars: CONTENT_SEARCH_MIN_CHARS,
       empty: EMPTY_FILES,
@@ -72,10 +121,11 @@ export function useResourceSearch(
 
   const flashcards = useAbortableDebouncedQuery(
     query,
-    enabled && (scope === 'all' || scope === 'flashcards'),
+    searchCards,
     (q, signal) => fetchFlashcardSearchResults(q, signal),
     {
       source: 'flashcards',
+      scopeKey: revision.flashcards,
       debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
       minChars: CONTENT_SEARCH_MIN_CHARS,
       empty: EMPTY_FLASHCARDS,
@@ -84,10 +134,11 @@ export function useResourceSearch(
 
   const sessions = useAbortableDebouncedQuery(
     query,
-    enabled && (scope === 'all' || scope === 'sessions'),
-    (q, signal, reportFailure) => fetchChatSearchResults(q, signal, undefined, reportFailure),
+    searchSessions,
+    (q, signal, reportFailure) => searchPaletteSessions(q, signal, reportFailure, showSubagents),
     {
       source: 'sessions',
+      scopeKey: `${revision.sessions}:${showSubagents ?? 'global'}`,
       debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
       minChars: CHAT_SEARCH_MIN_CHARS,
       empty: EMPTY_SESSIONS,
@@ -112,22 +163,17 @@ export function useResourceSearch(
 // 资源打开动作
 // ============================================================================
 
-async function waitFor(check: () => boolean, timeoutMs: number, intervalMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (check()) return true;
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
-  }
-  return check();
-}
-
 /**
  * 打开文件资源：跳转 Workbench 对应应用或 Learning Hub 并在标签页中打开聚焦。
  * Learning Hub 的 OpenResourceHandler 在页面挂载后才注册，因此需要等待。
  */
 export async function openFileFromPalette(deps: DependencyResolver, node: DstuNode): Promise<void> {
   const targetId = (node.id || node.sourceId || '').trim();
-  if (!targetId) return;
+  if (deps.signal?.aborted) return;
+  if (!targetId) {
+    deps.showNotification('error', deps.t('command_palette:error.open_resource_failed'));
+    return;
+  }
 
   if (deps.getCurrentView() === 'workbench') {
     // Notes and mind maps are routed through the shared Notes workspace by
@@ -136,6 +182,7 @@ export async function openFileFromPalette(deps: DependencyResolver, node: DstuNo
     const typeId = node.type === 'note' || node.type === 'mindmap'
       ? node.type
       : (await import('@/features/workbench/apps/content/typeMap')).resourceTypeToAppTypeId(node.type);
+    if (deps.signal?.aborted || deps.getCurrentView() !== 'workbench') return;
     if (!typeId) {
       deps.showNotification(
         'warning',
@@ -154,19 +201,32 @@ export async function openFileFromPalette(deps: DependencyResolver, node: DstuNo
     return;
   }
 
+  const origin = deps.getCurrentView();
   deps.navigate('learning-hub');
-  const ready = await waitFor(() => !!getOpenResourceHandler('learning-hub'), 4000, 80);
-  if (!ready) {
-    if (node.type === 'note') {
-      window.dispatchEvent(new CustomEvent('DSTU_OPEN_NOTE', {
-        detail: { noteId: targetId, source: 'command-palette' },
-      }));
-      return;
+  const deadline = Date.now() + 4000;
+  let reachedHub = false;
+  while (!deps.signal?.aborted) {
+    const view = deps.getCurrentView();
+    if (view === 'learning-hub') {
+      reachedHub = true;
+      if (getOpenResourceHandler('learning-hub')) {
+        await openResource(node, { handlerNamespace: 'learning-hub' });
+        return;
+      }
+    } else if (reachedHub || view !== origin) {
+      return; // 已切页，延迟的处理器和笔记兜底都不能再抢回焦点。
     }
-    console.warn('[CommandPalette] learning-hub OpenResourceHandler 未就绪');
-    return;
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 80));
   }
-  await openResource(node, { handlerNamespace: 'learning-hub' });
+  if (deps.signal?.aborted || !reachedHub) return;
+  if (node.type === 'note') {
+    window.dispatchEvent(new CustomEvent('DSTU_OPEN_NOTE', {
+      detail: { noteId: targetId, source: 'command-palette' },
+    }));
+  } else {
+    deps.showNotification('error', deps.t('command_palette:error.open_resource_failed'));
+  }
 }
 
 /**
@@ -178,7 +238,9 @@ export async function openFlashcardFromPalette(
   item: Pick<FlashcardSearchItem, 'cardId' | 'front' | 'deck'>,
   searchQuery?: string,
 ): Promise<void> {
-  if (deps.getCurrentView() === 'workbench') {
+  const origin = deps.getCurrentView();
+  if (deps.signal?.aborted) return;
+  if (origin === 'workbench') {
     await openFlashcardInWorkbench(item, searchQuery);
     return;
   }
@@ -190,6 +252,7 @@ export async function openFlashcardFromPalette(
       useFlashcardsLibraryStore,
       requestLibraryCardFocus,
     } = await import('@/features/flashcards');
+    if (deps.signal?.aborted || deps.getCurrentView() !== origin) return;
     requestLibraryCardFocus({
       cardId: item.cardId,
       query: focusQuery,
@@ -208,7 +271,11 @@ export async function openFlashcardFromPalette(
     useFsrsReviewStore.getState().setScreen('library');
     void useFlashcardsLibraryStore.getState().load(focusQuery, 1);
   } catch {
-    // fallback: still navigate to flashcards library with route params
+    // 经典壳的 navigate 只切视图，不能靠路由参数恢复失败的卡片定位。
+    if (!deps.signal?.aborted && deps.getCurrentView() === origin) {
+      deps.showNotification('error', deps.t('command_palette:error.open_resource_failed'));
+    }
+    return;
   }
   deps.navigate('flashcards', {
     screen: 'library',
@@ -220,7 +287,7 @@ export async function openFlashcardFromPalette(
 
 /**
  * 打开聊天会话：跳转 Chat V2 并切换到目标会话。
- * 优先走 pendingChatNavigation 握手（动态引入，避免静态闭包膨胀），并兼容旧事件重发。
+ * 同步提交给共享导航握手，避免延迟加载或定时重发覆盖用户的下一次选择。
  */
 export function openSessionFromPalette(deps: DependencyResolver, sessionId: string, target?: ChatSearchTarget): void {
   if (deps.getCurrentView() === 'workbench') {
@@ -228,17 +295,6 @@ export function openSessionFromPalette(deps: DependencyResolver, sessionId: stri
     return;
   }
   deps.navigate('chat-v2');
-  void import('@/features/chat/navigation/pendingChatNavigation')
-    .then(({ requestChatSessionNavigation }) => {
-      if (target) requestChatSessionNavigation(sessionId, target);
-      else requestChatSessionNavigation(sessionId);
-    })
-    .catch(() => {
-      const fire = () => {
-        window.dispatchEvent(new CustomEvent('navigate-to-session', { detail: { sessionId, target } }));
-      };
-      fire();
-      setTimeout(fire, 400);
-      setTimeout(fire, 1200);
-    });
+  if (target) requestChatSessionNavigation(sessionId, target);
+  else requestChatSessionNavigation(sessionId);
 }

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { copyFile, lstat, mkdir, mkdtemp, open, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
@@ -194,6 +194,9 @@ export async function exportBackupToZip(
       throw new Error('[E_CLOUD_ENCRYPTION_PASSWORD_REQUIRED] 全量加密导出必须提供非空备份密码');
     }
     let sourceManifest = loadManifest(join(backupDir, 'manifest.json'));
+    if (sourceManifest.files.some(file => file.database_id != null && file.size === 0)) {
+      throw new Error(formatBackupProgressMessage(locale, 'zip.export.empty_database'));
+    }
     // Older internal callers only asked to seal the key directory. A database or a
     // private attachment would then either leak or be lost during portable filtering.
     const walked = await walkExportEntries(backupDir, sourceManifest);
@@ -279,7 +282,7 @@ export async function exportBackupToZip(
     });
     if (isCancelled()) throw zipCancelled('导出');
 
-    const zipPath = options.outputPath ?? join(dirname(backupDir), `${basename(backupDir)}.zip`);
+    let zipPath = options.outputPath ?? join(dirname(backupDir), `${basename(backupDir)}.zip`);
     await ensureZipOutputOutsideSource(backupDir, zipPath);
     await mkdir(dirname(zipPath), { recursive: true });
     revokes.push(await allowPath(io.files, dirname(zipPath)));
@@ -379,11 +382,31 @@ export async function exportBackupToZip(
         currentFile: null,
         message: formatBackupProgressMessage(locale, 'zip.export.computing_checksum'),
       });
-      compressedSize = (await stat(tempPath)).size;
+      const verified = await lstat(tempPath, { bigint: true });
+      compressedSize = Number(verified.size);
       zipChecksum = await sha256FileFullAsync(tempPath);
       if (isCancelled()) throw zipCancelled('导出');
       options.beforePublish?.();
-      await rename(tempPath, zipPath);
+      const current = await lstat(tempPath, { bigint: true });
+      if (!current.isFile() || verified.dev !== current.dev || verified.ino !== current.ino
+        || verified.size !== current.size || verified.mtimeNs !== current.mtimeNs || verified.ctimeNs !== current.ctimeNs) {
+        throw new Error(formatBackupProgressMessage(locale, 'zip.export.file_changed'));
+      }
+      // Publish the fully synced file without replacing a ZIP saved by another window.
+      // Both names are in the same directory. A copy fallback would expose a partial ZIP.
+      try { await link(tempPath, zipPath); }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EEXIST') {
+          if (options.outputPath != null) throw new Error(formatBackupProgressMessage(locale, 'zip.export.already_exists'));
+          // No path was selected. Keep both generated archives and return the actual name.
+          zipPath = join(dirname(backupDir), `${basename(backupDir)}-${randomUUID()}.zip`);
+          await link(tempPath, zipPath);
+        } else if (code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'EPERM') {
+          throw new Error(formatBackupProgressMessage(locale, 'zip.export.cannot_publish'));
+        } else throw error;
+      }
+      await removeTempFile(ctx, tempPath);
     } catch (error) {
       await removeTempFile(ctx, tempPath);
       throw error;

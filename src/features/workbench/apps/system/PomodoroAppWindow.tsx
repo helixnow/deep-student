@@ -53,12 +53,11 @@ import {
   formatFocusDisplay,
   formatFocusTooltip,
   formatPomodoroPhase,
-  getPomodoroTodayStats,
+  usePomodoroTodayStats,
   MIN_FOCUS_SECONDS_FOR_CREDIT,
   PomodoroStatsContent,
   usePomodoroStore,
   usePomodoroTaskSwitch,
-  type PomodoroTodayStats,
 } from '@/features/pomodoro';
 import { listAllPendingItems } from '@/features/todo/api';
 import type { TodoItem } from '@/features/todo/types';
@@ -108,20 +107,22 @@ const PomoSubView: React.FC<{
   title: string;
   /** 是否处于前台；false 时保持挂载走退场过渡，由父级延迟卸载 */
   active: boolean;
+  focused: boolean;
   onClose: () => void;
   children: React.ReactNode;
-}> = ({ title, active, onClose, children }) => {
+}> = ({ title, active, focused, onClose, children }) => {
   const { t } = useTranslation('common');
   const panelRef = useRef<HTMLDivElement>(null);
 
   // 切入即聚焦面板；退回主视图时焦点由父级还给触发钮
   useEffect(() => {
-    if (active) panelRef.current?.focus();
-  }, [active]);
+    const panel = panelRef.current;
+    if (active && focused && panel && !panel.contains(document.activeElement)) panel.focus();
+  }, [active, focused]);
 
   // Esc 退回主视图（capture：先于 workbench 全局快捷键消费）
   useEventRegistry(
-    active
+    active && focused
       ? [
           {
             target: 'document',
@@ -129,15 +130,18 @@ const PomoSubView: React.FC<{
             options: { capture: true },
             listener: (event: Event) => {
               const e = event as KeyboardEvent;
-              if (e.key === 'Escape') {
-                e.stopPropagation();
-                onClose();
-              }
+              if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
+              const target = e.target instanceof Element ? e.target : null;
+              if (target && target !== document.body && !panelRef.current?.contains(target)) return;
+              if (target?.closest('dialog, [role="menu"], [role="listbox"], [role="alertdialog"], [role="dialog"]:not([data-wb-window])')) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
             },
           },
         ]
       : [],
-    [active, onClose],
+    [active, focused, onClose],
   );
 
   return (
@@ -182,6 +186,7 @@ type PomoView = 'main' | SubViewKind;
 
 const PomodoroAppWindow: React.FC<AppWindowProps> = ({
   onTitleChange,
+  isActive,
   isVisible,
   renderThrottleMs = 0,
 }) => {
@@ -220,7 +225,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
   // 视图切换：view 为目标视图；renderedSub 让子视图在退场过渡期间保持挂载
   const [view, setView] = useState<PomoView>('main');
   const [renderedSub, setRenderedSub] = useState<SubViewKind | null>(null);
-  const [todayStats, setTodayStats] = useState<PomodoroTodayStats | null>(null);
+  const todayStats = usePomodoroTodayStats(isVisible);
   // 休息期联动：有到期闪卡时给「去复习 N 张」入口（与菜单栏共用同一 watcher）
   const dueCount = useSyncExternalStore(
     subscribeFlashcardsDueCount,
@@ -256,7 +261,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
   useEffect(() => {
     const last = lastViewRef.current;
     lastViewRef.current = view;
-    if (view !== 'main') return;
+    if (view !== 'main' || !isActive || !isVisible) return;
     if (last === 'main') return;
     // 等主视图重新可见后再归还焦点，切回时不抢走用户已移到别处的焦点。
     const trigger = last === 'settings' ? settingsBtnRef.current : statsBtnRef.current;
@@ -267,12 +272,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [view]);
-
-  // 今日统计 + 待绑定待办列表：完成数变化 / 阶段切换（含中断停止）时刷新
-  useEffect(() => {
-    getPomodoroTodayStats().then(setTodayStats).catch(() => {});
-  }, [completedPomodorosToday, mode]);
+  }, [view, isActive, isVisible]);
 
   useEffect(() => {
     let cancelled = false;
@@ -656,19 +656,6 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                 </span>
               )}
             </span>
-            <DsButton
-              ref={statsBtnRef}
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="wb-sys-pomo-today-stats h-6 gap-1 !px-2 text-2xs text-muted-foreground hover:text-foreground"
-              onClick={() => openSubView('stats')}
-              aria-label={t('pomodoro.statsTitle')}
-              title={t('pomodoro.statsTitle')}
-            >
-              <ChartLineUp size={13} aria-hidden />
-              <span>{t('pomodoro.today.statsButton')}</span>
-            </DsButton>
             <div className="wb-sys-pomo-tools">
               {mode !== 'idle' && (
                 <DsButton
@@ -697,6 +684,19 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                 )}
               >
                 {noiseEnabled ? <SpeakerHigh size={15} /> : <SpeakerSlash size={15} />}
+              </DsButton>
+              <DsButton
+                ref={statsBtnRef}
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="wb-sys-pomo-today-stats h-6 gap-1 !px-2 text-2xs text-muted-foreground hover:text-foreground"
+                onClick={() => openSubView('stats')}
+                aria-label={t('pomodoro.statsTitle')}
+                title={t('pomodoro.statsTitle')}
+              >
+                <ChartLineUp size={13} aria-hidden />
+                <span>{t('pomodoro.today.statsButton')}</span>
               </DsButton>
               <DsButton
                 ref={settingsBtnRef}
@@ -813,6 +813,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                   variant="utility"
                   size="sm"
                   data-short-preview={isShortFocusPreview ? 'true' : undefined}
+                  disabled={isShortFocusPreview && confirmingStop}
                   onClick={() => {
                     if (isShortFocusPreview) {
                       handleStop();
@@ -924,6 +925,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
               : t('pomodoro.statsTitle')
           }
           active={view === renderedSub}
+          focused={isActive && isVisible}
           onClose={closeSubView}
         >
           {renderedSub === 'settings' ? (

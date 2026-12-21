@@ -342,6 +342,27 @@ describe('MindMapFormatBar upgrades', () => {
 });
 
 describe('StyleSettings upgrades', () => {
+  it('commits a complete font size once and restores the last size on empty blur', () => {
+    render(<StyleSettings placement="inline" />);
+    const input = screen.getByLabelText('字号') as HTMLInputElement;
+    input.focus();
+    fireEvent.change(input, { target: { value: '1' } });
+    expect(input.value).toBe('1');
+    expect(useMindMapStore.getState().history.past).toHaveLength(0);
+    fireEvent.change(input, { target: { value: '14' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(findNodeById(useMindMapStore.getState().document.root, 'l2_a1')?.style?.fontSize).toBe(14);
+    expect(useMindMapStore.getState().history.past).toHaveLength(1);
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.blur(input);
+    expect(input.value).toBe('14');
+    expect(useMindMapStore.getState().history.past).toHaveLength(1);
+    fireEvent.change(input, { target: { value: '99' } });
+    fireEvent.blur(input);
+    expect(input.value).toBe('72');
+    expect(useMindMapStore.getState().history.past).toHaveLength(2);
+  });
+
   it('shows level-accurate default fontSize (Root 18 / L1 14.5 / L2+ 13) and batch-updates selection', () => {
     const { rerender } = render(<StyleSettings placement="inline" />);
 

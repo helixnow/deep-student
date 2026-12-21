@@ -16,6 +16,10 @@ export interface MediaPlayerStatus {
   duration: number;
   isPlaying: boolean;
   isReady: boolean;
+  /** HTMLMediaElement 的 play 到 pause 之间仍可能在等待缓冲。 */
+  isBuffering?: boolean;
+  /** 连按快进退时已展示、尚未交给解码器的目标秒数。 */
+  pendingSeek?: number;
   /** An iframe can accept a URL-based seek without exposing media readiness. */
   canSeek?: boolean;
 }

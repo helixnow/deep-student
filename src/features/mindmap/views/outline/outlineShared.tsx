@@ -84,7 +84,11 @@ export interface OutlineRowEnv {
   searchOptions: SearchOptions;
   excerptById: ReadonlyMap<string, NodeExcerptMeta>;
   caret: OutlineCaretController;
+  addNode: OutlineStoreActions['addNode'];
+  requestEdit: (nodeId: string, offset: number) => void;
+  takeEditRequest: (nodeId: string) => boolean;
   measureRowRef?: (nodeId: string, el: HTMLElement | null) => void;
+  touchEditHostRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 export const OutlineRowEnvContext = createContext<OutlineRowEnv | null>(null);

@@ -97,8 +97,16 @@ export async function handleTodoActivation(ctx: ActivationContext): Promise<Acti
       current.setWorkspaceView('todos');
       if (current.filter.view !== 'all') current.setViewFilter('all');
       useTodoStore.getState().setActiveList(listId);
-      await useTodoStore.getState().loadItems(listId, false);
-      useTodoStore.getState().requestQuickAdd(dueDate ?? undefined);
+      const loading = useTodoStore.getState().loadItems(listId, false);
+      const requestVersion = useTodoStore.getState().itemsRequestVersion;
+      await loading;
+      // A newer date selection or list navigation owns the editor now.
+      const target = useTodoStore.getState();
+      if (target.itemsRequestVersion !== requestVersion || target.activeListId !== listId ||
+          target.workspaceView !== 'todos' || target.filter.view !== 'all' || target.selectedItemId) {
+        return { handled: true };
+      }
+      target.requestQuickAdd(dueDate ?? undefined);
       const after = useTodoStore.getState();
       const preset = after.quickAddPreset;
       const dueOk = dueDate ? preset?.dueDate === dueDate : preset != null;

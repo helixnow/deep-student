@@ -1,7 +1,7 @@
 diff --git a/node_modules/@milkdown/plugin-automd/lib/index.js b/node_modules/@milkdown/plugin-automd/lib/index.js
 --- a/node_modules/@milkdown/plugin-automd/lib/index.js
 +++ b/node_modules/@milkdown/plugin-automd/lib/index.js
-@@ -116,6 +116,9 @@
+@@ -123,6 +123,9 @@
  	return state.selection.$from.node();
  }
  function getMarkdown(ctx, state, node, globalNode) {
@@ -11,7 +11,7 @@ diff --git a/node_modules/@milkdown/plugin-automd/lib/index.js b/node_modules/@m
  	return ctx.get(serializerCtx)(state.schema.topNodeType.create(void 0, [node, ...globalNode]));
  }
  function addPlaceholder(ctx, markdown) {
-@@ -257,7 +260,7 @@
+@@ -263,7 +266,7 @@
  	let tr = state.tr.setMeta(key, true).insertText(holePlaceholder, state.selection.from);
  	const nextState = state.apply(tr);
  	const context = getContextByState(ctx, nextState);

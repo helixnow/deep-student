@@ -1,24 +1,14 @@
 import type { ChatSession } from '../types/session';
-import { isSubagentSession } from '../core/subagentSession';
+import { isSubagentSession, isSuperAgentSession, isVisibleHistorySession } from '@/shared/chat/sessionVisibility';
 import {
-  isHiddenDraftSession,
   isHiddenDraftSessionId,
   isHiddenDraftSessionMetadata,
 } from './draftSession';
-
-/**
- * Last active chat session persistence key.
- * Shared with desktop ModernSidebar initial highlight (`chat-v2-last-session-id`).
- */
-export const LAST_ACTIVE_SESSION_KEY = 'chat-v2-last-session-id';
-
-function getStorage(): Storage | null {
-  try {
-    return typeof window !== 'undefined' ? window.localStorage : null;
-  } catch {
-    return null;
-  }
-}
+import {
+  LAST_ACTIVE_SESSION_KEY,
+  clearLastActiveSessionIdIfMatches,
+  readLastActiveSessionId,
+} from '@/shared/chat/sessionStorage';
 
 export interface ResumableSessionIdOptions {
   mode?: string | null;
@@ -39,11 +29,14 @@ export function isResumableSessionId(
   if (!trimmed) return false;
   if (trimmed.startsWith('demo-draft-')) return false;
   if (isHiddenDraftSessionId(trimmed)) return false;
-  if (isHiddenDraftSessionMetadata(options?.metadata)) return false;
-  if (isSubagentSession({ sessionId: trimmed, mode: options?.mode, metadata: options?.metadata })) {
-    return false;
+  const session = { id: trimmed, mode: options?.mode ?? 'chat', metadata: options?.metadata ?? undefined };
+  // The dedicated Super-agent entry may be restored explicitly. Other rows
+  // follow history visibility, including older hidden drafts with no scope.
+  if (isSuperAgentSession(session)) {
+    return !isHiddenDraftSessionMetadata(session.metadata)
+      && !isSubagentSession({ sessionId: trimmed, mode: session.mode, metadata: session.metadata });
   }
-  return true;
+  return isVisibleHistorySession(session, false);
 }
 
 /**
@@ -57,25 +50,25 @@ export function isResumableSession<
   if (session.persistStatus === 'archived' || session.persistStatus === 'deleted') {
     return false;
   }
-  if (isHiddenDraftSession(session)) return false;
   return isResumableSessionId(session.id, {
     mode: session.mode,
     metadata: session.metadata,
   });
 }
 
-export function readLastActiveSessionId(
-  storageKey: string = LAST_ACTIVE_SESSION_KEY,
+/** Stay in the selected Study Space when a conversation disappears or a draft cannot load. */
+export function pickFallbackResumableSessionId(
+  sessions: readonly ChatSession[],
+  activeSpaceId: string | null,
+  pendingRemoval?: ReadonlySet<string>,
 ): string | null {
-  const storage = getStorage();
-  if (!storage) return null;
-  try {
-    const raw = storage.getItem(storageKey);
-    const trimmed = raw?.trim() ?? '';
-    return trimmed.length > 0 ? trimmed : null;
-  } catch {
-    return null;
-  }
+  return sessions.find(session =>
+    !pendingRemoval?.has(session.id)
+    // Inbox is a specific space too. IPC omits groupId for its rows.
+    && (session.groupId ?? null) === activeSpaceId
+    && !isSuperAgentSession(session)
+    && isResumableSession(session)
+  )?.id ?? null;
 }
 
 export function persistLastActiveSessionId(
@@ -86,36 +79,11 @@ export function persistLastActiveSessionId(
   if (!isResumableSessionId(sessionId, options)) {
     return false;
   }
-  const storage = getStorage();
-  if (!storage) return false;
   try {
-    storage.setItem(storageKey, sessionId);
+    window.localStorage.setItem(storageKey, sessionId);
     return true;
   } catch {
     return false;
-  }
-}
-
-export function clearLastActiveSessionId(
-  storageKey: string = LAST_ACTIVE_SESSION_KEY,
-): void {
-  const storage = getStorage();
-  if (!storage) return;
-  try {
-    storage.removeItem(storageKey);
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export function clearLastActiveSessionIdIfMatches(
-  sessionId: string | null | undefined,
-  storageKey: string = LAST_ACTIVE_SESSION_KEY,
-): void {
-  if (!sessionId) return;
-  const current = readLastActiveSessionId(storageKey);
-  if (current === sessionId) {
-    clearLastActiveSessionId(storageKey);
   }
 }
 

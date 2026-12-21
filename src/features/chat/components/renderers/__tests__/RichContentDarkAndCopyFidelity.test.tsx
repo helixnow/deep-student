@@ -441,6 +441,20 @@ describe('U04 Heavy Mixed Rich Content — Containment, Dark-Mode Readability & 
       expect(copied).not.toContain('▶');
     });
 
+    it('round-trips selected Markdown examples without flattening their whitespace or inner fences', () => {
+      const code = ['line 1  ', '', '', '```ts', '  a = 1;\t', '  ```', 'after'].join('\n');
+      const content = ['说明', '', '````md', code, '````', '', '结尾'].join('\n');
+      const { container, rerender } = render(<StreamingBlockRenderer content={content} isStreaming={false} />);
+      const root = container.querySelector('.streaming-block-renderer')!;
+      const range = document.createRange();
+      range.selectNodeContents(root);
+      const { written } = dispatchCopyWithSelection(root, range);
+      expect(written['text/plain']).toBe(content);
+      rerender(<StreamingBlockRenderer content={written['text/plain']} isStreaming={false} />);
+      expect(container.querySelector('pre code')?.textContent).toBe(code + '\n');
+      expect(container.querySelectorAll('pre')).toHaveLength(1);
+    });
+
     it('leaves plain prose copy unhandled so native browser selection copy works unchanged', () => {
       const { container } = render(<MarkdownRenderer content="Plain text without math or code." />);
       const paragraph = container.querySelector('p')!;

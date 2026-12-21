@@ -151,4 +151,12 @@
 .crepe-editor-wrapper .ProseMirror.ProseMirror-focused {
   caret-color: hsl(var(--primary));
 }
+
+/* Respect Crepe's cursor mode. Never key inherited styles on the blinking
+   widget class, which changes twice on every cursor update. */
+.crepe-editor-wrapper .ProseMirror.virtual-cursor-enabled.ProseMirror-focused {
+  --prosemirror-virtual-cursor-color: hsl(var(--primary));
+
+  caret-color: transparent;
+}
 /* stylelint-enable selector-class-pattern */

@@ -338,8 +338,15 @@ describe('CloudStorageSection E2EE 覆盖文案', () => {
     expect(Object.keys(zhLocale.errors).sort()).toEqual(
       Object.keys(enLocale.errors).sort(),
     );
+    // The dashboard routes the three backup entry points through one localized
+    // handler. LocalBackup.lifecycle also exercises failures through job events.
+    const describeError = dashboardSource.slice(
+      dashboardSource.indexOf('const describeBackupError = useCallback'),
+      dashboardSource.indexOf('const { startListening, stopListening } = useBackupJobListener'),
+    );
+    expect(describeError).toContain('localizeCloudStorageError(error, t, i18n?.language)');
     expect(
-      (dashboardSource.match(/localizeCloudStorageError\(error, t\)/g) ?? []).length,
+      (dashboardSource.match(/notifyBackupJobError\(describeBackupError\(error\)\)/g) ?? []).length,
     ).toBeGreaterThanOrEqual(3);
   });
 });

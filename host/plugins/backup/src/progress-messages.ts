@@ -74,6 +74,10 @@ export type BackupProgressMessageKey =
   | 'zip.export.publishing'
   | 'zip.export.computing_checksum'
   | 'zip.export.finalizing'
+  | 'zip.export.already_exists'
+  | 'zip.export.cannot_publish'
+  | 'zip.export.file_changed'
+  | 'zip.export.empty_database'
   | 'zip.export.completed_files'
   | 'zip.export.completed_path'
   | 'zip.export.completed_encrypted_restorable'
@@ -86,6 +90,10 @@ export type BackupProgressMessageKey =
   | 'zip.backup_and_export.cancelled'
   | 'zip.import.started'
   | 'zip.import.resumed'
+  | 'zip.import.interrupted'
+  | 'zip.import.in_progress'
+  | 'zip.import.source_changed'
+  | 'zip.export.restart_required'
   | 'zip.import.validating'
   | 'zip.import.resuming_validating'
   | 'zip.import.validated'
@@ -263,6 +271,22 @@ export function formatBackupProgressMessage(
       return en ? 'Computing ZIP checksum...' : '正在计算 ZIP 校验和...';
     case 'zip.export.finalizing':
       return en ? 'Finalizing export...' : '正在完成导出...';
+    case 'zip.export.already_exists':
+      return en
+        ? 'A file or folder with this name already exists. Choose a different ZIP name.'
+        : '同名文件或文件夹已存在，请更换 ZIP 文件名后重试。';
+    case 'zip.export.cannot_publish':
+      return en
+        ? 'Cannot safely save the ZIP in this location. Try a folder on your local drive.'
+        : '无法在此位置安全保存 ZIP，请改用本机磁盘上的文件夹。';
+    case 'zip.export.file_changed':
+      return en
+        ? 'The ZIP changed during export. Check the destination drive and export again.'
+        : 'ZIP 文件在导出时发生变化，请检查目标磁盘后重新导出。';
+    case 'zip.export.empty_database':
+      return en
+        ? 'A core database in this backup is empty. Choose another backup.'
+        : '此备份中的核心数据库为 0 字节，请改用其他备份。';
     case 'zip.export.completed_files':
       return en
         ? `ZIP export complete (${params.fileCount ?? 0} files)`
@@ -305,6 +329,22 @@ export function formatBackupProgressMessage(
       return en
         ? 'Import job resumed from checkpoint'
         : '导入任务已恢复，将从断点继续解压';
+    case 'zip.import.interrupted':
+      return en
+        ? 'ZIP import was interrupted. Resume to verify the files and finish importing.'
+        : 'ZIP 导入中断。继续后将重新检查文件并完成导入。';
+    case 'zip.import.in_progress':
+      return en
+        ? 'This ZIP is already being imported. Check the backup list when it finishes.'
+        : '此 ZIP 正在导入，请在完成后查看本机备份列表。';
+    case 'zip.import.source_changed':
+      return en
+        ? 'The selected ZIP has changed. Select the intended file and start a new import.'
+        : '原 ZIP 文件已更改。请重新选择要导入的文件并开始新导入。';
+    case 'zip.export.restart_required':
+      return en
+        ? 'Start a new ZIP export and choose a file name and encryption settings again.'
+        : '请重新导出 ZIP，并确认保存位置和加密选项。';
     case 'zip.import.validating':
       return en ? 'Validating ZIP archive...' : '正在验证 ZIP 文件...';
     case 'zip.import.resuming_validating':

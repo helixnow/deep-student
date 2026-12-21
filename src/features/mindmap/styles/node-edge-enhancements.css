@@ -215,6 +215,7 @@
   transition: none;
 }
 
+.mm-exporting *,
 [data-large-graph='true'] .mm-root-node,
 [data-large-graph='true'] .mm-branch-node,
 [data-large-graph='true'] [data-node-chrome='underline'],

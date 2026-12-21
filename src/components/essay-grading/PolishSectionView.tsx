@@ -24,7 +24,7 @@ interface PolishSectionViewProps {
 
 /** 分词：拉丁词/数字为一个 token，CJK 逐字，空白与标点各自成 token */
 function tokenize(text: string): string[] {
-  return text.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|\s+|[^\sA-Za-z0-9]/g) ?? [];
+  return text.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|\s+|[^\sA-Za-z0-9]/gu) ?? [];
 }
 
 type DiffOp = { kind: 'equal' | 'del' | 'ins'; text: string };
@@ -198,7 +198,7 @@ export const PolishSectionView: React.FC<PolishSectionViewProps> = ({ items, cla
                   <span>·</span>
                   <span>{t('essay_grading:sections.original')}</span>
                 </div>
-                <div className="text-sm text-foreground/70 leading-relaxed whitespace-pre-wrap">
+                <div className="text-sm text-foreground/70 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
                   {showDiff ? diff.original : item.original}
                 </div>
               </div>
@@ -227,7 +227,7 @@ export const PolishSectionView: React.FC<PolishSectionViewProps> = ({ items, cla
                     <span>{copied ? t('essay_grading:sections.copied') : t('common:copy')}</span>
                   </DsButton>
                 </div>
-                <div className="text-sm text-foreground/85 leading-relaxed font-medium whitespace-pre-wrap">
+                <div className="text-sm text-foreground/85 leading-relaxed font-medium whitespace-pre-wrap [overflow-wrap:anywhere]">
                   {showDiff ? diff.polished : item.polished}
                 </div>
               </div>

@@ -194,10 +194,13 @@ function focusedAppHandlesTabCycleShortcut(): boolean {
   return Boolean(focused && appRegistry.get(focused.typeId)?.handlesTabCycleShortcut);
 }
 
-/** 按 lastFocusedAt 降序（最近使用在前）的全部窗口 id，含最小化窗口 */
+/** 当前焦点排首位，其余按最近使用排序。同毫秒开窗时用 z 序消歧。 */
 function getSwitcherOrder(): string[] {
-  return Object.values(useWindowStore.getState().windows)
-    .sort((a, b) => b.lastFocusedAt - a.lastFocusedAt)
+  const { windows, focusStack } = useWindowStore.getState();
+  const focused = focusStack.at(-1);
+  return Object.values(windows)
+    .sort((a, b) => Number(b.id === focused) - Number(a.id === focused)
+      || b.lastFocusedAt - a.lastFocusedAt || b.zIndex - a.zIndex)
     .map((w) => w.id);
 }
 
@@ -207,7 +210,7 @@ function startOrStepSwitcher(backwards: boolean): void {
     const ids = getSwitcherOrder();
     if (ids.length === 0) return;
     // 初始选中：下一个最近使用（反向则队尾）；单窗时选自身
-    const initial = ids.length === 1 ? 0 : backwards ? ids.length - 1 : 1;
+    const initial = backwards ? ids.length - 1 : ids.length > 1 && getFocusedWindowId() ? 1 : 0;
     overlay.openSwitcher(ids, initial);
   } else {
     overlay.stepSwitcher(backwards ? -1 : 1);
@@ -249,9 +252,10 @@ function cycleSameAppWindows(backwards: boolean): void {
 }
 
 /** 关闭所有窗口（逐窗经 requestCloseAnimated 走 canClose 拦截） */
-function closeAllWindows(): void {
+async function closeAllWindows(): Promise<void> {
   const ids = Object.keys(useWindowStore.getState().windows);
-  for (const id of ids) void requestCloseAnimated(id);
+  // 等当前窗口的未保存确认完成，再询问下一窗，防止多个模态框同时争抢焦点。
+  for (const id of ids) await requestCloseAnimated(id);
 }
 
 const TILE_ZONE_I18N_KEY: Partial<Record<DisplayMode, string>> = {
@@ -349,7 +353,7 @@ function runShortcut(id: WorkbenchShortcutId): void {
       dispatchShortcutFeedback({ shortcutId: id });
       return;
     case 'close-all':
-      closeAllWindows();
+      void closeAllWindows();
       dispatchShortcutFeedback({ shortcutId: id });
       return;
     default:
@@ -587,7 +591,13 @@ export function useWorkbenchShortcuts(options?: UseWorkbenchShortcutsOptions): v
         releaseTransientCheatsheet();
       }
       // 松开主修饰键（Ctrl；macOS 上 ⌘/Ctrl 双通道）→ 提交切换器选中窗口
-      if (e.key === 'Control' || (isMac && e.key === 'Meta')) commitSwitcher();
+      if ((e.key === 'Control' || (isMac && e.key === 'Meta')) && useWorkbenchOverlay.getState().switcherOpen) {
+        if (shortcutManager.isRecording() || isShortcutGuardedEvent(e)) {
+          useWorkbenchOverlay.getState().closeSwitcher('cancel');
+        } else {
+          commitSwitcher();
+        }
+      }
     };
 
     const onBlur = () => {

@@ -8,6 +8,7 @@ import type {
 import { AppError } from '../../../platform/errors/api.ts';
 import type { QuestionRepository } from '../../vfs-repos/api.ts';
 import type { QbankPorts } from './ports.ts';
+import { matchesSubmissionSource } from './question-source.ts';
 import { checkAnswerCorrectness } from './answer-correctness.ts';
 import { toStatus } from './question-enums.ts';
 import { attachPracticeVerdicts, localDate, utcNow, type MistakeListFilters, type MistakeListResult } from '../repository/questions.ts';
@@ -48,6 +49,7 @@ function warnStats(host: QuestionServiceHost, examId: string, error: unknown): v
 export interface MasteryRecorder {
   recordQbankAnswerWithConn(conn: SqlExecutor, submissionId: string, questionId: string, tags: string[], correct: boolean): unknown;
   recordQbankVerdictCorrectionWithConn(conn: SqlExecutor, submissionId: string, questionId: string, tags: string[], correct: boolean): unknown;
+  getQbankSubmissionStateWithConn?(conn: SqlExecutor, submissionId: string): unknown;
   syncLearnerProfile(state: unknown): void;
 }
 
@@ -186,21 +188,40 @@ function recordChanges(host: QuestionServiceHost, db: SqlExecutor, old: Question
   }
 }
 
-export function updateQuestion(host: QuestionServiceHost, questionId: string, params: UpdateQuestionParams,
+// A shared passage can change without changing the question row. Only the
+// question editor supplies this ordered snapshot. Metadata-only callers keep
+// their existing row-level guard. Older snapshots may have no local_version.
+export type QuestionEditParams = UpdateQuestionParams & {
+  expected_materials?: Array<{ id: string; version?: number; content?: string; images?: unknown[] }>;
+};
+
+export function updateQuestion(host: QuestionServiceHost, questionId: string, params: QuestionEditParams,
   recordHistory: boolean): Question {
-  return withDatabase(() => {
-    const old = recordHistory ? host.questions.getQuestion(host.db, questionId) : null;
-    const updated = host.questions.updateQuestion(host.db, questionId, vfsUpdateParams(params));
-    if (recordHistory && old !== null) recordChanges(host, host.db, old, updated);
+  // The repository writes the row and its sync hash separately. A failed
+  // history or hash write must leave the original revision usable for retry.
+  return withDatabase(() => host.db.transaction(tx => {
+    const { expected_materials: expected, ...fields } = params;
+    const old = recordHistory || expected !== undefined ? host.questions.getQuestion(tx, questionId) : null;
+    if (expected !== undefined && (!Array.isArray(expected) || !old || old.materials.length !== expected.length
+        || old.materials.some((material, i) => {
+          const base = expected[i];
+          if (base?.id !== material.id) return true;
+          if (base.version != null) return base.version !== material.version;
+          return base.content !== material.content || !structurallyEqual(base.images, material.images);
+        }))) {
+      validation('QBANK_CONFLICT: shared materials changed');
+    }
+    const updated = host.questions.updateQuestion(tx, questionId, vfsUpdateParams(fields));
+    if (recordHistory && old !== null) recordChanges(host, tx, old, updated);
     if (params.status != null) {
       try {
-        host.questions.refreshStats(host.db, updated.exam_id);
+        host.questions.refreshStats(tx, updated.exam_id);
       } catch (error) {
         warnStats(host, updated.exam_id, error);
       }
     }
     return updated;
-  });
+  }));
 }
 
 export function batchUpdateQuestions(host: QuestionServiceHost, questionIds: string[],
@@ -313,11 +334,11 @@ export function batchDeleteQuestionsIfVersions(host: QuestionServiceHost,
 }
 
 export function toggleFavorite(host: QuestionServiceHost, questionId: string): Question {
-  return withDatabase(() => {
-    const question = host.questions.getQuestion(host.db, questionId);
+  return withDatabase(() => host.db.transaction(tx => {
+    const question = host.questions.getQuestion(tx, questionId);
     if (question === null) notFound(`Question not found: ${questionId}`);
-    return host.questions.updateQuestion(host.db, questionId, { is_favorite: !question.is_favorite });
-  });
+    return host.questions.updateQuestion(tx, questionId, { is_favorite: !question.is_favorite });
+  }));
 }
 
 export function countByType(host: QuestionServiceHost, examId: string): Record<string, number> {
@@ -412,6 +433,10 @@ export function submissionMasteryTags(questions: QuestionRepository, conn: SqlEx
 export function applySubmissionVerdict(host: QuestionServiceHost, conn: SqlExecutor, question: Question,
   submission: AnswerSubmission, newIsCorrect: boolean, gradingMethod: string, now: string): VerdictOutcome {
   const questionId = question.id;
+  if (gradingMethod === 'manual' &&
+      !matchesSubmissionSource(question, host.questions.getSubmissionSnapshot(conn, submission.id))) {
+    validation('原题已更改，无法对这次作答改判。请刷新后重新作答。');
+  }
   // L11 owns the submission/question update + sync_status/content_hash side effects.
   // The caller already bound `submission` to this question in the same executor.
   const outcome = host.questions.applySubmissionVerdict(conn, questionId, submission.id,
@@ -419,7 +444,8 @@ export function applySubmissionVerdict(host: QuestionServiceHost, conn: SqlExecu
   if (!outcome.changed) {
     return { changed: false, updated_question: outcome.updated_question,
       updated_stats: host.questions.refreshStats(conn, question.exam_id),
-      mastery_state: null, needs_review_plan: false, should_advance_review_plan: false };
+      mastery_state: host.mastery()?.getQbankSubmissionStateWithConn?.(conn, submission.id) ?? null,
+      needs_review_plan: false, should_advance_review_plan: false };
   }
 
   // mastery 与仓储写入共用同一个 SqlExecutor；SM-2/profile 仍由调用方在提交后执行。
@@ -468,7 +494,8 @@ export function submitAnswer(host: QuestionServiceHost, questionId: string, user
           const updatedQuestion = host.questions.getQuestion(tx, questionId);
           if (updatedQuestion === null) notFound(`Question not found: ${questionId}`);
           const updatedStats = host.questions.refreshStats(tx, question.exam_id);
-          return { kind: 'idempotent' as const, question, existing, updatedQuestion, updatedStats };
+          const masteryState = host.mastery()?.getQbankSubmissionStateWithConn?.(tx, existing.id) ?? null;
+          return { kind: 'idempotent' as const, question, existing, updatedQuestion, updatedStats, masteryState };
         }
       }
 
@@ -497,6 +524,7 @@ export function submitAnswer(host: QuestionServiceHost, questionId: string, user
     });
 
     if (outcome.kind === 'idempotent') {
+      syncProfile(host, questionId, outcome.masteryState);
       const isCorrect = outcome.existing.is_correct;
       return {
         is_correct: isCorrect, correct_answer: outcome.question.answer,

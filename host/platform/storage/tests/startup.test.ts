@@ -114,6 +114,43 @@ it('legacy root data is migrated before a fresh migration can create a replaceme
   const h = await start(); expect(fs.existsSync(path.join(base, 'mistakes.db'))).toBe(false);
   expect(h.ctx.storage.database('mistakes').pluck('SELECT value FROM user_marker')).toBe('preserved');
 });
+it('gates a damaged active space through IPC, then opens the chosen legacy row after a fresh Host', async () => {
+  const slot = path.join(base, 'slots/slotB');
+  fs.mkdirSync(slot, { recursive: true });
+  fs.writeFileSync(path.join(slot, 'chat_v2.db'), '');
+  fs.writeFileSync(path.join(slot, '附件.png'), 'keep');
+  fs.writeFileSync(path.join(base, 'slots/state.json'), JSON.stringify({ active: 'slotB', pending: null }));
+  const db = new Database(path.join(base, 'mistakes.db'));
+  try { db.exec("CREATE TABLE notes_marker (label TEXT); INSERT INTO notes_marker VALUES ('preserved')"); }
+  finally { db.close(); }
+
+  const first = await start();
+  expect(await first.invoke('get_startup_recovery_status')).toMatchObject({
+    recovery_required: true, incident: { candidates: expect.arrayContaining([
+      expect.objectContaining({ id: 'legacy', recommended: true, selectable: true }),
+      expect.objectContaining({ id: 'slotB', recommended: false, selectable: false, size_bytes: 4 }),
+    ]) },
+  });
+  await expect(first.invoke('resolve_startup_recovery', { candidateId: 'slotB' })).rejects.toMatchObject({
+    message: expect.stringContaining('核心数据库'),
+  });
+  expect(await first.invoke('resolve_startup_recovery', { candidateId: 'legacy' })).toMatchObject({
+    selected_candidate: 'legacy', resolved: true, restart_required: true,
+  });
+  expect(() => first.ctx.storage.database('mistakes')).toThrow('业务数据库保持关闭');
+  await first.dispose();
+  host = undefined;
+
+  const next = await start();
+  expect(await next.invoke('get_startup_recovery_status')).toEqual({ recovery_required: false });
+  expect(next.ctx.storage.database('mistakes').pluck('SELECT label FROM notes_marker')).toBe('preserved');
+  await expect(next.invoke('mark_data_space_pending_switch_to_inactive')).rejects.toMatchObject({
+    message: expect.stringContaining('核心数据库'),
+  });
+  expect(await next.invoke('get_data_space_info')).toMatchObject({ active_slot: 'slotA', pending_slot: null });
+  expect(fs.statSync(path.join(slot, 'chat_v2.db')).size).toBe(0);
+  expect(fs.readFileSync(path.join(slot, '附件.png'), 'utf8')).toBe('keep');
+});
 it('slot and marker commands retain their Rust IPC values', async () => {
   const h = await start();
   expect(await h.invoke('get_slot_directory', { slotName: 'D' })).toBe(path.join(base, 'slots/slotD'));

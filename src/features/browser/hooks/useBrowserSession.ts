@@ -15,7 +15,7 @@ import {
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { ensureBrowserControlModeSync } from '../controlModeSync';
 import { BROWSER_SETTING_KEYS } from '../navigationPolicy';
-import { useBrowserSessionStore } from '../sessionStore';
+import { getBrowserSnapshotGeneration, useBrowserSessionStore } from '../sessionStore';
 import type { BrowserLaunchPayload } from '../types';
 
 export function shouldCloseBrowserForGateChange(eventType: string, detail: unknown): boolean {
@@ -115,6 +115,7 @@ export function useBrowserSession(options?: {
   useEffect(() => {
     if (!hydrateOnMount) return;
     let cancelled = false;
+    const generation = getBrowserSnapshotGeneration();
     void (async () => {
       const snap = await resolveBrowserLaunchability();
       if (cancelled) return;
@@ -126,7 +127,9 @@ export function useBrowserSession(options?: {
         });
         return;
       }
-      await hydrateFromRust();
+      // A launch or address submission may already have finished (or failed)
+      // while the settings read was in flight. Keep its result and retry draft.
+      if (generation === getBrowserSnapshotGeneration()) await hydrateFromRust();
     })();
     return () => {
       cancelled = true;

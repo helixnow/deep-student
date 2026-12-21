@@ -114,10 +114,11 @@ export interface MediaPlaybackProgress {
 }
 
 export interface MediaProgressUpdate {
-  positionMs: number;
+  /** 只校正时长时不发送位置、观看增量和完成状态。 */
+  positionMs?: number;
   durationMs?: number | null;
   /** 自上次上报以来新增的实际观看时长（毫秒，后端累加） */
-  watchedDeltaMs: number;
+  watchedDeltaMs?: number;
   finished?: boolean;
 }
 
@@ -308,14 +309,16 @@ export const mediaTranscriptApi = {
   async setProgress(resourceId: string, update: MediaProgressUpdate): Promise<void> {
     await invoke('media_progress_set', {
       resourceId,
-      positionMs: Math.max(0, Math.round(update.positionMs)),
+      positionMs: update.positionMs == null ? null : Math.max(0, Math.round(update.positionMs)),
       durationMs:
         update.durationMs == null || !Number.isFinite(update.durationMs)
           ? null
           : Math.round(update.durationMs),
       // 后端单次上限 120s（防异常累计灌入）
-      watchedDeltaMs: Math.min(MAX_WATCHED_DELTA_MS, Math.max(0, Math.round(update.watchedDeltaMs))),
-      finished: Boolean(update.finished),
+      watchedDeltaMs: update.watchedDeltaMs == null
+        ? null
+        : Math.min(MAX_WATCHED_DELTA_MS, Math.max(0, Math.round(update.watchedDeltaMs))),
+      finished: update.finished ?? null,
     });
   },
 };

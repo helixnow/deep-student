@@ -57,12 +57,13 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
 
   return (
     <>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 [@container_(min-width:540px)]:grid-cols-2">
         <DsButton
           variant="ghost"
           size="sm"
           onClick={() => setProvider('webdav')}
-          className={`relative !h-auto !justify-start flex-col items-start gap-1 !rounded-xl border !p-3 text-left ${
+          aria-pressed={provider === 'webdav'}
+          className={`relative min-w-0 !h-auto !justify-start flex-col items-start gap-1 !rounded-xl border !p-3 text-left !whitespace-normal [overflow-wrap:anywhere] ${
             provider === 'webdav'
               ? 'border-primary/50 bg-primary/5'
               : 'border-border/40 bg-background/60'
@@ -70,11 +71,11 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
         >
           {provider === 'webdav' && (
             <div className="absolute right-2 top-2">
-              <CheckCircle size={16} className="text-primary" />
+              <CheckCircle size={16} className="text-primary" aria-hidden />
             </div>
           )}
           <span className="font-medium">{t('cloudStorage:provider.webdav')}</span>
-          <span className="text-xs text-muted-foreground line-clamp-2 whitespace-normal">
+          <span className="text-xs text-muted-foreground whitespace-normal">
             {t('cloudStorage:provider.webdavDesc')}
           </span>
         </DsButton>
@@ -82,8 +83,9 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
           variant="ghost"
           size="sm"
           onClick={() => s3Enabled !== false && setProvider('s3')}
+          aria-pressed={provider === 's3'}
           disabled={s3Enabled === false}
-          className={`relative !h-auto !justify-start flex-col items-start gap-1 !rounded-xl border !p-3 text-left ${
+          className={`relative min-w-0 !h-auto !justify-start flex-col items-start gap-1 !rounded-xl border !p-3 text-left !whitespace-normal [overflow-wrap:anywhere] ${
             s3Enabled === false
               ? 'opacity-50 border-border/40'
               : provider === 's3'
@@ -93,13 +95,13 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
         >
           {provider === 's3' && s3Enabled !== false && (
             <div className="absolute right-2 top-2">
-              <CheckCircle size={16} className="text-primary" />
+              <CheckCircle size={16} className="text-primary" aria-hidden />
             </div>
           )}
           <span className={`font-medium ${s3Enabled === false ? 'line-through' : ''}`}>
             {t('cloudStorage:provider.s3')}
           </span>
-          <span className={`text-xs line-clamp-2 whitespace-normal ${s3Enabled === false ? 'text-destructive/70' : 'text-muted-foreground'}`}>
+          <span className={`text-xs whitespace-normal ${s3Enabled === false ? 'text-destructive/70' : 'text-muted-foreground'}`}>
             {s3Enabled === false
               ? t('cloudStorage:provider.s3Disabled')
               : t('cloudStorage:provider.s3Desc')}
@@ -110,8 +112,9 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
             variant="ghost"
             size="sm"
             onClick={() => !ftpDisabledOnMobile && setProvider('ftp')}
+            aria-pressed={provider === 'ftp'}
             disabled={ftpDisabledOnMobile}
-            className={`relative !h-auto !justify-start flex-col items-start gap-1 !rounded-xl border !p-3 text-left ${
+            className={`relative min-w-0 !h-auto !justify-start flex-col items-start gap-1 !rounded-xl border !p-3 text-left !whitespace-normal [overflow-wrap:anywhere] ${
               ftpDisabledOnMobile
                 ? 'opacity-50 border-border/40'
                 : provider === 'ftp'
@@ -121,13 +124,13 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
           >
             {provider === 'ftp' && !ftpDisabledOnMobile && (
               <div className="absolute right-2 top-2">
-                <CheckCircle size={16} className="text-primary" />
+                <CheckCircle size={16} className="text-primary" aria-hidden />
               </div>
             )}
             <span className={`font-medium ${ftpDisabledOnMobile ? 'line-through' : ''}`}>
               {t('cloudStorage:provider.ftp')}
             </span>
-            <span className={`text-xs line-clamp-2 whitespace-normal ${
+            <span className={`text-xs whitespace-normal ${
               ftpDisabledOnMobile ? 'text-destructive/70' : 'text-warning'
             }`}>
               {ftpDisabledOnMobile
@@ -159,7 +162,7 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
             />
             <p className="text-xs text-muted-foreground">{t('cloudStorage:webdav.endpointHint')}</p>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 [@container_(min-width:540px)]:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="webdav-username">{t('cloudStorage:webdav.username')}</Label>
               <Input
@@ -193,7 +196,7 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
         </TabsContent>
 
         <TabsContent value="s3" className="space-y-4 mt-0">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 [@container_(min-width:540px)]:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="s3-endpoint">{t('cloudStorage:s3.endpoint')}</Label>
               <Input
@@ -218,7 +221,7 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
               />
             </div>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 [@container_(min-width:540px)]:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="s3-access-key">{t('cloudStorage:s3.accessKeyId')}</Label>
               <Input
@@ -247,7 +250,7 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
               />
             </div>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 [@container_(min-width:540px)]:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="s3-region">{t('cloudStorage:s3.region')}</Label>
               <Input
@@ -291,7 +294,7 @@ export const ProviderConfigTabs: React.FC<ProviderConfigTabsProps> = ({
             />
             <p className="text-xs text-muted-foreground">{t('cloudStorage:ftp.endpointHint')}</p>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 [@container_(min-width:540px)]:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="ftp-username">{t('cloudStorage:ftp.username')}</Label>
               <Input

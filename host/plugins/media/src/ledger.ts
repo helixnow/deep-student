@@ -71,24 +71,26 @@ export function mediaCitationSecondsFor(text: string, resourceId: string): numbe
 }
 
 /** 讲义笔记 Markdown → 章节：每个 `##` 小节标题配其后第一个本课锚点，按时刻排序去重。 */
-export function parseHandoutChapters(markdown: string, resourceId: string): MediaChapter[] {
+export function parseHandoutChapters(markdown: string, resourceId: string, aliasId?: string | null): MediaChapter[] {
   const chapters: MediaChapter[] = [];
+  const readAnchor = (text: string) => mediaCitationSecondsFor(text, resourceId)
+    ?? (aliasId ? mediaCitationSecondsFor(text, aliasId) : null);
   let pending: string | null = null;
   for (const line of markdown.split('\n')) {
     const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line;
-    const text = trimmed.trim();
+    const text = trimmed.trim().replace(/\[媒体\s*@\s*/g, '[媒体@');
     if (text.startsWith('## ')) {
       const heading = text.slice(3);
       const title = stripMediaRefs(heading);
       pending = null;
       if (title === '') continue;
-      const seconds = mediaCitationSecondsFor(heading, resourceId);
+      const seconds = readAnchor(heading);
       if (seconds !== null) chapters.push({ title, seconds });
       else pending = title;
       continue;
     }
     if (pending !== null) {
-      const seconds = mediaCitationSecondsFor(text, resourceId);
+      const seconds = readAnchor(text);
       if (seconds !== null) {
         chapters.push({ title: pending, seconds });
         pending = null;

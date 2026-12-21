@@ -33,6 +33,34 @@ describe('scrollSelectionIntoEditorViewport', () => {
     expect(viewport.scrollTop).toBe(142);
   });
 
+  it('reveals both edges of a backwards block range above the mobile toolbar', () => {
+    const viewport = document.body.appendChild(document.createElement('div'));
+    viewport.className = 'scroll-area--native';
+    const editor = viewport.appendChild(document.createElement('div'));
+    editor.className = 'ProseMirror ds-block-selecting';
+    const toolbar = document.body.appendChild(document.createElement('div'));
+    toolbar.className = 'mobile-editor-toolbar';
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 600 }, scrollHeight: { value: 2400 },
+    });
+    viewport.scrollTop = 188;
+    vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 56, 390, 600));
+    vi.spyOn(toolbar, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 443, 390, 57));
+    const first = editor.appendChild(document.createElement('p'));
+    const last = editor.appendChild(document.createElement('p'));
+    vi.spyOn(first, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 431, 390, 24));
+    vi.spyOn(last, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 537, 390, 24));
+    const nodeDOM = vi.fn((pos: number) => pos === 2 ? first : last);
+    scrollSelectionIntoEditorViewport({
+      dom: editor,
+      state: { selection: { head: 2, from: 2, to: 22, $to: { nodeBefore: { nodeSize: 5 } } } },
+      nodeDOM,
+      coordsAtPos: () => { throw new Error('A structural boundary is not a text caret'); },
+    });
+    expect(nodeDOM.mock.calls).toEqual([[2], [17]]);
+    expect(viewport.scrollTop).toBe(318);
+  });
+
   it('lets ProseMirror use its fallback when no editor viewport exists', () => {
     const editor = document.createElement('div');
     expect(scrollSelectionIntoEditorViewport({

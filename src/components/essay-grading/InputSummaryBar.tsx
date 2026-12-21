@@ -13,6 +13,7 @@ interface InputSummaryBarProps {
   textStats: EssayTextStats;
   isGrading: boolean;
   canGrade: boolean;
+  expandButtonRef?: React.Ref<HTMLButtonElement>;
   onExpand: () => void;
   onGrade: () => void;
   onCancelGrading: () => void;
@@ -26,6 +27,7 @@ export const InputSummaryBar: React.FC<InputSummaryBarProps> = ({
   textStats,
   isGrading,
   canGrade,
+  expandButtonRef,
   onExpand,
   onGrade,
   onCancelGrading,
@@ -84,6 +86,7 @@ export const InputSummaryBar: React.FC<InputSummaryBarProps> = ({
       <DsButton
         variant="ghost"
         size="sm"
+        ref={expandButtonRef}
         onClick={onExpand}
         aria-label={isGrading ? t('essay_grading:input_summary.view') : t('essay_grading:input_summary.edit')}
         title={isGrading ? t('essay_grading:input_summary.view') : t('essay_grading:input_summary.edit')}

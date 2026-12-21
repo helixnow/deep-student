@@ -39,6 +39,7 @@ import {
   isSubjectiveQuestionType,
   parseImageAnswerEnvelope,
   IMAGE_ANSWER_MAX_IMAGES,
+  type QuestionMaterial,
 } from '@/api/questionBankApi';
 import {
   getPracticeSessionKey,
@@ -415,7 +416,18 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     }
   }, [selectedTagProp]);
 
-  const currentQuestion = questions[currentIndex];
+  // The bank refresh can finish after navigation. Use only confirmed
+  // revisions from this session while props for a sibling are still stale.
+  const [materialEdits, setMaterialEdits] = useState<{ sessionId: string; saved: Map<string, QuestionMaterial> }>();
+  const currentQuestion = useMemo(() => {
+    const row = questions[currentIndex];
+    if (!row?.materials?.length || materialEdits?.sessionId !== sessionId) return row;
+    const materials = row.materials.map(item => {
+      const saved = materialEdits.saved.get(item.id);
+      return saved && (!Number.isSafeInteger(item.version) || saved.version > item.version) ? saved : item;
+    });
+    return { ...row, materials };
+  }, [questions, currentIndex, materialEdits, sessionId]);
   const totalQuestions = questions.length;
   const progressPercent = totalQuestions > 0 ? ((currentIndex + 1) / totalQuestions) * 100 : 0;
 
@@ -953,7 +965,23 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   const isFavorite = currentQuestion?.isFavorite ?? false;
 
   const hasUnsavedNote = isEditingNote && noteText !== lastSavedNote;
-  const hasUnsavedDraft = canSubmit || isUploadingAnswerImage || hasUnsavedNote;
+  const [materialDirty, setMaterialDirty] = useState(false);
+  const hasUnsavedDraft = canSubmit || isUploadingAnswerImage || hasUnsavedNote || materialDirty;
+  const handleMaterialUpdated = useCallback(async (material: QuestionMaterial) => {
+    if (!onRefreshQuestion || !currentQuestion) return;
+    setMaterialEdits(previous => {
+      const saved = new Map(previous?.sessionId === sessionId ? previous.saved : undefined);
+      saved.set(material.id, material);
+      return { sessionId, saved };
+    });
+    // refreshQuestion also recalculates the entire bank's statistics. Let the
+    // normal batched domain refresh cover all other references in one pass.
+    const entityIds = questions.filter(q => q.materials?.some(item => item.id === material.id)).map(q => q.id);
+    window.dispatchEvent(new CustomEvent('qbank:refresh', {
+      detail: { source: 'user', action: 'update_material', examId: sessionId, entityIds },
+    }));
+    await onRefreshQuestion(currentQuestion.id);
+  }, [currentQuestion, onRefreshQuestion, questions, sessionId]);
 
   useEffect(() => {
     onDraftDirtyChange?.(hasUnsavedDraft);
@@ -1099,6 +1127,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     <QuestionExplanation
       key={currentQuestion.id}
       questionId={currentQuestion.id}
+      updatedAt={currentQuestion.updatedAt}
       explanation={submitResult?.explanation || currentQuestion.explanation}
       aiFeedback={currentQuestion.ai_feedback}
       defaultExpanded={defaultExpanded}
@@ -1388,7 +1417,8 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
                 onToggleFavorite={() => { void handleToggleFavorite(); }}
                 onOpenCropDialog={() => setCropDialogOpen(true)}
                 onToggleSettingsPanel={() => setShowSettingsPanel(!showSettingsPanel)}
-                onRefreshQuestion={onRefreshQuestion}
+                onMaterialDirtyChange={setMaterialDirty}
+                onMaterialUpdated={onRefreshQuestion ? handleMaterialUpdated : undefined}
                 onRevealAnswer={() => setAnswerRevealed(true)}
                 onSubmit={() => { void handleSubmit(); }}
               />
@@ -1514,7 +1544,8 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
             onToggleFavorite={() => { void handleToggleFavorite(); }}
             onOpenCropDialog={() => setCropDialogOpen(true)}
             onToggleSettingsPanel={() => setShowSettingsPanel(!showSettingsPanel)}
-            onRefreshQuestion={onRefreshQuestion}
+            onMaterialDirtyChange={setMaterialDirty}
+            onMaterialUpdated={onRefreshQuestion ? handleMaterialUpdated : undefined}
             onRevealAnswer={() => setAnswerRevealed(true)}
             onSubmit={() => { void handleSubmit(); }}
           />

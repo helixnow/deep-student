@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { MediaStudyCompanionRenderContext } from '@/features/learning-hub/apps/views/media/mediaStudyCompanion';
 import type { TranscriptSegment } from '@/features/learning-hub/apps/views/media/mediaTranscriptApi';
 import { addAppEventListener, APP_EVENTS } from '@/events';
@@ -511,6 +511,75 @@ describe('MediaAskTab Companion QA UI integration', () => {
     resolveLlm('过期回答');
     await Promise.resolve();
     expect(screen.getByTestId('mini-chat-message-list').textContent).not.toContain('过期回答');
+  });
+
+  it('does not let cancelled QA unlock a later request or discard its draft', async () => {
+    const finishes: ((reply: string) => void)[] = [];
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'handout_llm_complete' ? new Promise<string>(resolve => finishes.push(resolve)) : null);
+    render(<MediaAskTab ctx={createCompanionCtx()} meta={{ name: 'lecture.wav' }} />);
+    const input = screen.getByRole('textbox');
+    const submit = screen.getByRole('button', { name: '发送伴读提问' });
+    fireEvent.change(input, { target: { value: '第一题' } });
+    fireEvent.click(submit);
+    fireEvent.click(await screen.findByTestId('media-qa-cancel-btn'));
+    fireEvent.change(input, { target: { value: '第二题' } });
+    fireEvent.click(submit);
+    fireEvent.change(input, { target: { value: '保留草稿' } });
+    await act(async () => finishes[0]('过期回答'));
+    expect(submit).toBeDisabled();
+    expect(input).toHaveValue('保留草稿');
+    expect(screen.getByTestId('media-qa-cancel-btn')).toBeInTheDocument();
+    await act(async () => finishes[1]('第二题答案'));
+    expect(screen.getByRole('log')).toHaveTextContent('第二题答案');
+    expect(screen.getByRole('log')).not.toHaveTextContent('过期回答');
+    expect(submit).toBeEnabled();
+  });
+
+  it('returns focus to the draft on anchor removal, respects IME and keeps promotion unanchored', async () => {
+    render(<MediaAskTab ctx={createCompanionCtx()} meta={{ name: 'lecture.wav' }} />);
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '拼音输入中' } });
+    fireEvent.click(screen.getByRole('button', { name: '移除上下文锚点' }));
+    expect(input).toHaveFocus();
+    expect(fireEvent.keyDown(input, { key: 'Enter', isComposing: true })).toBe(false);
+    fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 });
+    expect(input).toHaveValue('拼音输入中');
+    expect(screen.queryByTestId('mini-chat-anchor-pill')).toBeNull();
+    fireEvent.click(screen.getByTestId('promote-to-main-chat-btn'));
+    await waitFor(() => expect(startMediaChatMock).toHaveBeenCalledWith(expect.objectContaining({
+      resourceId: 'file_calc_05', prompt: undefined,
+    })));
+    fireEvent.keyDown(input, { key: 'Escape' });
+    const expand = screen.getByRole('button', { name: '展开伴读小窗' });
+    await waitFor(() => expect(expand).toHaveFocus());
+    fireEvent.click(expand);
+    await waitFor(() => expect(screen.getByRole('textbox')).toHaveFocus());
+    expect(screen.getByRole('textbox')).toHaveValue('拼音输入中');
+  });
+
+  it('retries the original question and timestamp after the player moves, without duplicating history', async () => {
+    const prompts: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: { prompt: string }) => {
+      if (cmd !== 'handout_llm_complete') return null;
+      prompts.push(args!.prompt);
+      if (prompts.length === 1) throw new Error('offline');
+      return '重试成功';
+    });
+    let playhead = 12;
+    const ctx = createCompanionCtx({ getCurrentTime: () => playhead });
+    const view = render(<MediaAskTab ctx={ctx} meta={{ name: 'lecture.wav' }} />);
+    playhead = 3650;
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '为何这样推导？' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送伴读提问' }));
+    const retry = await screen.findByTestId('media-qa-retry-btn');
+    playhead = 206;
+    view.rerender(<MediaAskTab ctx={{ ...ctx }} meta={{ name: 'lecture.wav' }} />);
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.getByRole('log')).toHaveTextContent('重试成功'));
+    expect(prompts[0]).toContain('当前播放位置：[1:00:50]');
+    expect(prompts[1]).toBe(prompts[0]);
+    expect(screen.queryByTestId('media-qa-error')).toBeNull();
   });
 
   it('includes narrow ~460px split-window container query rules for MediaStudyPage and MediaLibraryPage', () => {

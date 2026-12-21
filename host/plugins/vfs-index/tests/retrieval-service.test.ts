@@ -171,7 +171,7 @@ function runtime(overrides: Partial<RetrievalRuntime> = {}): RetrievalRuntime {
 
 function lanceRows(row: Partial<VfsLanceSearchResult> = {}): VfsLanceStore {
   return {
-    vectorSearchProfileFull: async () => [{
+    vectorSearchProfileFull: async (profileId: string) => [{
       embedding_id: 'vector-row',
       resource_id: 'res_note_1',
       unit_id: 'unit_vector',
@@ -181,7 +181,7 @@ function lanceRows(row: Partial<VfsLanceSearchResult> = {}): VfsLanceStore {
       text: 'vector ledger text',
       score: 0.91,
       metadata_json: null,
-      index_profile_id: 'profile',
+      index_profile_id: profileId,
       generation: 0,
       page_index: null,
       source_id: 'note_1',
@@ -272,6 +272,55 @@ describe('Rust vfs/unified_retriever.rs runtime service', () => {
     expect(vectorHits).toHaveLength(1);
     expect(vectorHits[0]!.hit.embeddingId).toBe('vector-row');
     expect(response.result.failures).toEqual([]);
+  });
+
+  it('keeps text-only results identical without loading unused image fallback catalogs', async () => {
+    const { db, blobsDir } = freshDb();
+    insertLexicalUnit(db);
+    const structured = vi.fn(async () => []);
+    const freeText = vi.fn(async () => []);
+    const retriever = new VfsUnifiedRetriever({
+      db, blobsDir, lanceStore: null,
+      runtime: runtime({ getStructuredOcrCandidates: structured, getFreeTextOcrCandidates: freeText }),
+    });
+    const query = textRequest('quantum');
+    const results = await retriever.searchTextResults(query);
+    expect(structured).not.toHaveBeenCalled();
+    expect(freeText).not.toHaveBeenCalled();
+    const full = await retriever.search(query);
+    expect(structured).toHaveBeenCalledOnce();
+    expect(freeText).toHaveBeenCalledOnce();
+    expect(results.hits.map(h => h.hit.identity.resourceId)).toEqual(['res_note_1']);
+    expect(results.hits.map(h => h.hit)).toEqual(full.result.hits.map(h => h.hit));
+  });
+
+  it('shares only validated query vectors within one tool, never scoped search results', async () => {
+    const { db, blobsDir } = freshDb();
+    insertLexicalUnit(db);
+    const embeddingConfig = config();
+    insertActiveProfile(db, embeddingConfig);
+    const embed = vi.fn(async () => [new Array<number>(128).fill(0.25)]);
+    const store = lanceRows();
+    const search = vi.spyOn(store, 'vectorSearchProfileFull');
+    const retriever = new VfsUnifiedRetriever({
+      db, blobsDir, lanceStore: store,
+      runtime: runtime({ getApiConfigs: async () => [embeddingConfig], callEmbeddingApi: embed }),
+    });
+    const parent = new AbortController();
+    const scope = retriever.createQuerySignal(parent.signal);
+    const query = textRequest('vector ledger');
+    embed.mockRejectedValueOnce(new Error('unavailable'));
+    expect((await retriever.search(query, scope)).result.failures).toHaveLength(1);
+    await retriever.search(query, scope);
+    await retriever.search({ ...query, resourceIds: ['res_note_1'] }, scope);
+    expect(embed).toHaveBeenCalledTimes(2);
+    expect(search).toHaveBeenCalledTimes(2);
+    expect(search.mock.calls[1]![4]).toEqual(['res_note_1']);
+    await retriever.search(textRequest('another query'), scope);
+    await retriever.search(query, retriever.createQuerySignal(parent.signal));
+    expect(embed).toHaveBeenCalledTimes(4);
+    parent.abort();
+    expect(scope.aborted).toBe(true);
   });
 
   it('search_reports_dimension_mismatch_and_opens_the_profile_circuit', async () => {

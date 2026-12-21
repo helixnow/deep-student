@@ -36,6 +36,7 @@ import { Input } from '@/components/ui/shad/Input';
 import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem } from '@/components/ui/app-menu/AppMenu';
 import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { useAnkiTemplateLoader } from '@/hooks/useAnkiTemplateLoader';
+import { templateManager } from '@/data/ankiTemplates';
 import { replayCardAudio } from '@/components/anki/utils/cardMedia';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { controlOwnsActivation } from '@/utils/keyboard';
@@ -56,12 +57,14 @@ import {
 } from '../library/cardMediaSource';
 import { parseTagsInput } from '../library/libraryView';
 import { consumeLibraryReturnOrigin } from '../library/libraryViewState';
+import { useLatestCardLookup } from '../hooks/useLatestCardLookup';
 import { useSwipeRating } from '../hooks/useSwipeRating';
 import { isEditableTarget } from '../isEditableTarget';
 import { isKeyEventFromOtherModal } from '@/utils/modalKeyGuard';
 import {
   getReviewCardEditValues,
   isClozeReviewCard,
+  type ReviewEditTemplate,
 } from '../reviewCardEditFields';
 import {
   PERSISTED_UNDO_WINDOW_MS,
@@ -116,6 +119,8 @@ function ratingFromKey(event: KeyboardEvent): FsrsRating | null {
   if (event.key === '1' || event.key === '2' || event.key === '3' || event.key === '4') {
     return Number(event.key) as FsrsRating;
   }
+  // Num Lock off sends navigation keys such as End with code Numpad1.
+  if (event.key && event.key !== 'Unidentified') return null;
   switch (event.code) {
     case 'Digit1':
     case 'Numpad1':
@@ -189,32 +194,55 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   const sessionGeneration = useFsrsReviewStore((state) => state.sessionGeneration);
   const current = queue[queueIndex];
 
-  const [editing, setEditing] = React.useState(false);
-  const [editingCardId, setEditingCardId] = React.useState<string | null>(null);
+  // The Again and leech actions can edit a different card from the one on screen.
+  // A peer rating may remove that target while the learner is typing.
+  const [editTarget, setEditTarget] = React.useState<{
+    card: ReviewCard;
+    generation: number;
+    template: ReviewEditTemplate | null;
+  } | null>(null);
+  const editing = editTarget != null && editTarget.generation === sessionGeneration;
+  const editingCard = editing ? queue.find((card) => (
+    card.id === editTarget.card.id && card.ankiCardId === editTarget.card.ankiCardId
+  )) : undefined;
   const [draftFront, setDraftFront] = React.useState('');
   const [draftBack, setDraftBack] = React.useState('');
   const [draftTags, setDraftTags] = React.useState('');
   const [draftClozeMode, setDraftClozeMode] = React.useState(false);
   const editFrontRef = React.useRef<HTMLTextAreaElement | null>(null);
-  const editedCardIdentityRef = React.useRef<string | null>(null);
+  const sessionRef = React.useRef<HTMLDivElement>(null);
+  const editSaveFocus = React.useRef<HTMLElement | null>(null);
+  const editReturnGeneration = React.useRef<number | null>(null);
 
-  const editingCard = React.useMemo<ReviewCard | undefined>(() => {
-    if (editing && editingCardId) {
-      return queue.find((card) => card.id === editingCardId)
-        ?? lastReview?.queueSnapshot?.find((card) => card.id === editingCardId)
-        ?? current;
+  React.useLayoutEffect(() => {
+    if (ratingBusy) return;
+    const field = editSaveFocus.current;
+    editSaveFocus.current = null;
+    const restoreCard = !editing && editReturnGeneration.current === sessionGeneration;
+    if (!editing) editReturnGeneration.current = null;
+    if (!isActive || document.activeElement !== document.body) return;
+    if (editing && errorKind === 'edit' && field?.isConnected) {
+      // Disabling the editor while saving can blur the selected text in WebViews.
+      field.focus();
+    } else if (restoreCard) {
+      sessionRef.current?.querySelector<HTMLElement>('.wb-fc-card')?.focus({ preventScroll: true });
     }
-    return current;
-  }, [editing, editingCardId, queue, lastReview, current]);
+  }, [editing, errorKind, isActive, ratingBusy, sessionGeneration]);
 
-  const openSource = React.useCallback(() => {
+  const beginSourceLookup = useLatestCardLookup(isActive && !editing ? current : null);
+  const openSource = React.useCallback(async (anchor?: { anchorUri: string; locatorLabel: string }) => {
     if (!current) return;
-    void openReviewCardSource(current).then((opened) => {
-      if (!opened) showGlobalNotification('info', t('session.noSource'));
-    }).catch(() => {
-      showGlobalNotification('warning', t('session.sourceFailed'));
-    });
-  }, [current, t]);
+    const isCurrent = beginSourceLookup();
+    try {
+      if (anchor) {
+        await openCardSourceTarget({ kind: 'anchor', ...anchor }, 'flashcards-review');
+      } else if (!await openReviewCardSource(current, isCurrent) && isCurrent()) {
+        showGlobalNotification('info', t('session.noSource'));
+      }
+    } catch {
+      if (isCurrent()) showGlobalNotification('warning', t('session.sourceFailed'));
+    }
+  }, [beginSourceLookup, current, t]);
   const askAi = React.useCallback(() => {
     if (current) askAiAboutCard(current, t);
   }, [current, t]);
@@ -233,9 +261,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       })
     );
   }, [current, flipped, uiKernel]);
-  const { template, loading: templateLoading } = useAnkiTemplateLoader(
-    editing ? editingCard?.templateId : current?.templateId,
-  );
+  const { template, loading: templateLoading } = useAnkiTemplateLoader(current?.templateId);
   const flip = useFsrsReviewStore((state) => state.flip);
   const rate = useFsrsReviewStore((state) => state.rate);
   const hydrateLastUndoableReview = useFsrsReviewStore((state) => state.hydrateLastUndoableReview);
@@ -413,15 +439,11 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     { keys: '?', label: t('review.shortcuts.help', { defaultValue: 'Toggle this shortcut sheet' }) },
   ], [t]);
 
-  const draftTargetCard = editing ? editingCard : current;
-  const draftIsCloze = editing
-    ? draftClozeMode
-    : Boolean(current && isClozeReviewCard(current, template));
-  const draftClozeInvalid = draftIsCloze && Boolean(draftFront.trim()) && !hasValidCloze(draftFront);
+  const draftClozeInvalid = draftClozeMode && Boolean(draftFront.trim()) && !hasValidCloze(draftFront);
   const draftIsValid = Boolean(
-    draftTargetCard
+    editingCard
     && draftFront.trim()
-    && (draftIsCloze ? hasValidCloze(draftFront) : draftBack.trim()),
+    && (draftClozeMode ? hasValidCloze(draftFront) : draftBack.trim()),
   );
   const flipAriaLabel = flipped
     ? t('session.showFront')
@@ -617,29 +639,6 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     [upcoming],
   );
 
-  React.useEffect(() => {
-    const cardIdentity = current ? `${current.id}:${current.ankiCardId ?? ''}` : null;
-    const cardChanged = editedCardIdentityRef.current !== cardIdentity;
-    editedCardIdentityRef.current = cardIdentity;
-    if (cardChanged) {
-      setEditing(false);
-      setEditingCardId(null);
-    }
-    if (!cardChanged && editing) return;
-    if (!current) {
-      setDraftFront('');
-      setDraftBack('');
-      setDraftTags('');
-      setDraftClozeMode(false);
-      return;
-    }
-    const values = getReviewCardEditValues(current, template);
-    setDraftFront(values.front);
-    setDraftBack(values.back);
-    setDraftTags((current.tags ?? []).join(', '));
-    setDraftClozeMode(isClozeReviewCard(current, template));
-  }, [current, editing, template]);
-
   const flashRating = React.useCallback((rating: FsrsRating) => {
     if (pressTimerRef.current != null) window.clearTimeout(pressTimerRef.current);
     setPressedRating(rating);
@@ -657,12 +656,13 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   const handleRate = React.useCallback((rating: FsrsRating) => {
     const live = useFsrsReviewStore.getState();
     const active = live.queue[live.queueIndex];
-    if (ratingBusy || !flipped || !active || active.id !== current?.id || active.lastReviewMs !== current.lastReviewMs) return;
+    if (ratingBusy || !flipped || !active || live.sessionGeneration !== sessionGeneration
+      || active.id !== current?.id || active.lastReviewMs !== current.lastReviewMs) return;
     flashRating(rating);
     void rate(rating, getAnswerDuration(), change => {
       showGlobalNotification('info', t(change === 'restored' ? 'session.reviewRestored' : 'session.ratedElsewhere'));
     });
-  }, [current, flashRating, flipped, rate, ratingBusy, getAnswerDuration, t]);
+  }, [current, flashRating, flipped, rate, ratingBusy, getAnswerDuration, sessionGeneration, t]);
 
   const handleRateClick = React.useCallback((
     rating: FsrsRating,
@@ -688,25 +688,33 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     resetKey: swipeResetKey,
     onRate: handleRate,
   });
-  // 评分失败（错误条出现）时把已飞出的卡片拉回原位，避免卡面空悬
+  // 改评未确认的操作可能连续返回同一个错误。每次飞出都要检查是否已被拒绝。
   const swipeReset = swipe.reset;
-  React.useEffect(() => {
-    if (error && errorKind === 'rate') swipeReset();
-  }, [error, errorKind, swipeReset]);
+  React.useLayoutEffect(() => {
+    if (swipe.state.flyout && !ratingBusy && errorKind === 'rate') swipeReset();
+  }, [swipe.state.flyout, ratingBusy, errorKind, swipeReset]);
+
+  const editTemplateLoading = React.useCallback((card: ReviewCard) => (
+    card.id === current?.id ? templateLoading : Boolean(card.templateId && templateManager.isInitialLoadPending)
+  ), [current?.id, templateLoading]);
 
   const beginEditForCard = React.useCallback((targetCard: ReviewCard | null | undefined) => {
     const live = useFsrsReviewStore.getState();
     if (!targetCard || live.ratingBusy || !targetCard.ankiCardId) return;
-    const targetTemplate = targetCard.id === current?.id ? template : null;
-    if (targetCard.id === current?.id && templateLoading) return;
+    if (editTemplateLoading(targetCard)) return;
+    // A missed card can have different primary fields from the next question.
+    // Use the same field mapping when opening the draft and when writing it.
+    const targetTemplate = targetCard.id === current?.id
+      ? template
+      : targetCard.templateId ? templateManager.getTemplateById(targetCard.templateId) ?? null : null;
     const values = getReviewCardEditValues(targetCard, targetTemplate);
-    setEditingCardId(targetCard.id);
+    editReturnGeneration.current = live.sessionGeneration;
+    setEditTarget({ card: targetCard, generation: live.sessionGeneration, template: targetTemplate });
     setDraftFront(values.front);
     setDraftBack(values.back);
     setDraftTags((targetCard.tags ?? []).join(', '));
     setDraftClozeMode(isClozeReviewCard(targetCard, targetTemplate));
-    setEditing(true);
-  }, [current?.id, template, templateLoading]);
+  }, [current?.id, editTemplateLoading, template]);
 
   const beginEdit = React.useCallback(() => {
     const live = useFsrsReviewStore.getState();
@@ -714,8 +722,10 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   }, [beginEditForCard]);
 
   const cancelEdit = React.useCallback(() => {
-    setEditing(false);
-    setEditingCardId(null);
+    if (useFsrsReviewStore.getState().errorKind === 'edit') {
+      useFsrsReviewStore.setState({ error: null, errorKind: null });
+    }
+    setEditTarget(null);
   }, []);
 
   const handleInsertEditCloze = React.useCallback(() => {
@@ -738,17 +748,18 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
 
   const saveEdit = React.useCallback(async () => {
     const target = editingCard;
-    if (!target) return;
-    const saved = await updateCurrentCard(draftFront, draftBack, template, {
+    const live = useFsrsReviewStore.getState();
+    if (!target || !editTarget || !draftIsValid || live.ratingBusy || live.sessionGeneration !== sessionGeneration
+      || !live.queue.some(card => card.id === target.id && card.ankiCardId === target.ankiCardId)) return;
+    const focused = document.activeElement;
+    editSaveFocus.current = focused instanceof HTMLElement && sessionRef.current?.contains(focused) ? focused : null;
+    const saved = await updateCurrentCard(draftFront, draftBack, editTarget.template, {
       cardStateId: target.id,
       tags: parseTagsInput(draftTags),
       forceCloze: draftClozeMode,
     });
-    if (saved) {
-      setEditing(false);
-      setEditingCardId(null);
-    }
-  }, [draftBack, draftClozeMode, draftFront, draftTags, editingCard, template, updateCurrentCard]);
+    if (saved) setEditTarget(null);
+  }, [draftBack, draftClozeMode, draftFront, draftIsValid, draftTags, editingCard, editTarget, sessionGeneration, updateCurrentCard]);
 
   // 完成态「继续复习」：重新拉取到期队列并直接开新一轮，不必回 Today
   const continueWithDue = React.useCallback(() => {
@@ -767,25 +778,28 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     if (isKeyEventFromOtherModal(event)) return;
     if (ratingBusy || editing) return;
 
-    if (shortcutsOpen && event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      setShortcutsOpen(false);
-      shortcutsTriggerRef.current?.focus();
-      return;
-    }
-
     const isQuestionKey = (event.key === '?' || (event.code === 'Slash' && event.shiftKey))
       && !event.ctrlKey
       && !event.metaKey
       && !event.altKey;
-    if (isQuestionKey && !loading && !isSessionEnded) {
+    const shortcutsVisible = (shortcutsOpen || isQuestionKey) && shortcutsContainerRef.current
+      && window.getComputedStyle(shortcutsContainerRef.current).display !== 'none';
+    if (shortcutsVisible && isQuestionKey && !loading && !isSessionEnded) {
       event.preventDefault();
+      if (shortcutsOpen) shortcutsTriggerRef.current?.focus();
       setShortcutsOpen((open) => !open);
       return;
     }
-
-    if (shortcutsOpen) return;
+    if (shortcutsVisible && shortcutsOpen) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setShortcutsOpen(false);
+        shortcutsTriggerRef.current?.focus();
+      }
+      return;
+    }
+    if (event.shiftKey && !['1', '2', '3', '4'].includes(event.key)) return;
 
     // 撤销：Z 与 Ctrl/Cmd+Z 仅在复习会话进行中生效（Session Complete 完成态禁用）
     const isUndoKey = event.key.toLowerCase() === 'z' || event.code === 'KeyZ';
@@ -875,7 +889,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   );
 
   const onEditKeyDown = React.useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (isComposingKeyEvent(event) || ratingBusy) return;
+    if (event.defaultPrevented || event.repeat || isComposingKeyEvent(event) || ratingBusy) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -924,7 +938,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                 {ttsLabel}
               </AppMenuItem>
             )}
-            <AppMenuItem icon={<ArrowSquareOut size={18} />} onClick={openSource}>{t('session.viewSource')}</AppMenuItem>
+            <AppMenuItem icon={<ArrowSquareOut size={18} />} onClick={() => void openSource()}>{t('session.viewSource')}</AppMenuItem>
             <AppMenuItem icon={<ChatCircleText size={18} />} onClick={askAi}>{t('session.askAi')}</AppMenuItem>
             {cardActionEntries.map((entry) => {
               const Icon = entry.value.icon;
@@ -955,22 +969,26 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     </>,
   }, [t, editing, current, sessionDone, sessionRatedCount, remainingCount, handleMobileBack, ratingBusy, draftIsValid, saveEdit, ttsLabel, speaking, speechText, handleToggleSpeak, hasCardAudio, handleReplayAudio, replayAudioLabel, canUndoInSession, handleUndoWithFeedback, lastSuspended, resumeLabel, templateLoading, beginEdit, skipCurrent, suspendCurrent, buryCurrent, resumeLastSuspended, openSource, askAi, cardActionEntries, runContributedCardAction]);
 
-  const errorBanner = error ? (
+  // A save can replace or clear the error banner without confirming the rating.
+  const unconfirmed = !editing && !error && !ratingBusy && flipped ? current?.unconfirmedRating : null;
+  const visibleError = unconfirmed ? t('session.errors.retryOriginalRating') : error;
+  const retryRating = unconfirmed?.rating ?? (errorKind === 'rate' ? lastRated : null);
+  const errorBanner = visibleError && (editing ? errorKind === 'edit' : errorKind !== 'edit') ? (
     <div role="alert" className="wb-fc-session-error mx-auto flex w-full max-w-[44rem] items-start justify-between gap-3">
       <div className="min-w-0 flex items-start gap-2">
         <Warning size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-destructive" />
         <div className="min-w-0 space-y-0.5 text-left">
           <p className="text-xs font-medium text-destructive">{errorTitle(t, errorKind)}</p>
-          <p className="break-words text-2xs text-destructive/90">{error}</p>
+          <p className="break-words text-2xs text-destructive/90">{visibleError}</p>
         </div>
       </div>
-      {errorKind === 'rate' && lastRated && flipped ? (
+      {retryRating && flipped ? (
         <DsButton
           type="button"
           size="sm"
           variant="default"
           disabled={ratingBusy}
-          onClick={() => handleRate(lastRated)}
+          onClick={() => handleRate(retryRating)}
           className="shrink-0 text-xs"
         >
           <ArrowClockwise size={14} />
@@ -983,36 +1001,37 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   if (loading) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
-        <span className="wb-fc-spinner" aria-hidden="true" />
-        {t('session.loading')}
+        <div role="status" className="flex items-center gap-2">
+          <span className="wb-fc-spinner" aria-hidden="true" />
+          {t('session.loading')}
+        </div>
+        {!mobileChrome && <DsButton type="button" variant="ghost" onClick={exitSession}>
+          {t('session.exit')}
+        </DsButton>}
       </div>
     );
   }
 
   if (error && !current && (errorKind === 'prepare' || retryBatchRequest)) {
     return (
-      <div role="alert" className="flex h-full flex-col items-center justify-center gap-4 p-6 text-center">
-        <div className="wb-fc-summary-icon wb-fc-summary-icon--error">
+      <div role="alert" className="flex h-full min-h-0 flex-col items-center gap-4 overflow-y-auto p-6 text-center">
+        <div className="wb-fc-summary-icon wb-fc-summary-icon--error mt-auto shrink-0">
           <Warning size={30} weight="duotone" aria-hidden="true" />
         </div>
-        <div className="space-y-1">
-          <p className="text-sm font-medium text-foreground">
-            {t('session.prepareFailed')}
-          </p>
-          <p className="max-w-md break-words text-xs text-destructive/90">{error}</p>
+        <p className="shrink-0 text-sm font-medium text-foreground">{t('session.prepareFailed')}</p>
+        <div className="min-h-10 w-full max-w-md overflow-y-auto text-xs text-destructive/90 [overflow-wrap:anywhere]">
+          {error}
         </div>
-        <div className="flex flex-wrap items-center justify-center gap-2">
-          {retryBatchRequest ? (
-            <DsButton
-              type="button"
-              variant="primary"
-              onClick={() => void retryBatchSession()}
-              className="wb-fcx-cta-primary"
-            >
-              <ArrowClockwise size={16} />
-              {t('session.retry')}
-            </DsButton>
-          ) : null}
+        <div className="mb-auto flex shrink-0 flex-wrap items-center justify-center gap-2">
+          <DsButton
+            type="button"
+            variant="primary"
+            onClick={retryBatchRequest ? () => void retryBatchSession() : continueWithDue}
+            className="wb-fcx-cta-primary"
+          >
+            <ArrowClockwise size={16} />
+            {t('session.retry')}
+          </DsButton>
           {!mobileChrome && <DsButton
             type="button"
             variant="default"
@@ -1025,7 +1044,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     );
   }
 
-  if (sessionEmpty || !current || sessionDone) {
+  if (!editing && isSessionEnded) {
     const stillDue = (remainingDueAfterSession ?? 0) > 0;
     // If we rated cards this session then the queue was reconciled empty,
     // still show the completion summary (not the virgin "empty queue" empty-state).
@@ -1085,7 +1104,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
 
   // 底部留出移动端手势导航安全区（评分栏贴屏幕底部，避免与 Home indicator 冲突）
   return (
-    <div className="wb-fc-session flex h-full min-h-0 flex-col gap-3 px-4 pt-4 pb-[calc(1rem+var(--mobile-safe-area-bottom,0px))] sm:px-5 sm:pt-5 sm:pb-[calc(1.25rem+var(--mobile-safe-area-bottom,0px))]">
+    <div ref={sessionRef} className="wb-fc-session flex h-full min-h-0 flex-col gap-3 px-4 pt-4 pb-[calc(1rem+var(--mobile-safe-area-bottom,0px))] sm:px-5 sm:pt-5 sm:pb-[calc(1.25rem+var(--mobile-safe-area-bottom,0px))]">
       {!editing && (
         <div
           className="wb-fc-session-progress"
@@ -1123,7 +1142,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
         </div>
       ) : null}
 
-      {lastSuspended?.reason === 'leech' ? (
+      {!editing && lastSuspended?.reason === 'leech' ? (
         <div
           role="status"
           data-testid="fc-leech-banner"
@@ -1154,7 +1173,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                 size="sm"
                 data-testid="fc-leech-edit-card"
                 onClick={() => beginEditForCard(leechCard)}
-                disabled={ratingBusy}
+                disabled={ratingBusy || editTemplateLoading(leechCard)}
                 className="shrink-0 gap-1 text-xs"
               >
                 <PencilSimple size={14} aria-hidden="true" />
@@ -1339,7 +1358,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
           <AppMenuContent align="end" width={200}>
             <AppMenuItem
               icon={<ArrowSquareOut size={16} />}
-              onClick={openSource}
+              onClick={() => void openSource()}
               data-testid="fc-review-view-source"
             >
               {t('session.viewSource')}
@@ -1384,7 +1403,8 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       {editing ? (
         <div className="wb-fc-edit-panel mx-auto flex min-h-0 w-full max-w-[44rem] flex-1 flex-col" onKeyDown={onEditKeyDown}>
           <ScrollArea applyDefaultViewportClassName={false} className="min-h-0 flex-1">
-          <div className="wb-fc-edit-fields flex min-h-full flex-col gap-3">
+          <fieldset disabled={ratingBusy} className="wb-fc-edit-fields flex min-h-full min-w-0 flex-col gap-3">
+          {!editingCard && <p role="alert" className="text-sm text-destructive">{t('session.editTargetGone')}</p>}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div
               role="group"
@@ -1476,7 +1496,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               className="h-9 text-base font-normal sm:text-sm"
             />
           </label>
-          </div>
+          </fieldset>
           </ScrollArea>
           {!mobileChrome && <div className="wb-fc-edit-actions flex flex-wrap items-center gap-2">
             <span className="wb-fc-shortcut-hint" aria-hidden="true">
@@ -1546,12 +1566,12 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
           ) : null}
           backAccessory={
             currentMediaSource || taskPage || currentUnderlyingAnchors.length > 0 ? (
-              <div className="flex max-w-full flex-wrap items-center gap-1">
+              <div role="group" aria-label={t('session.viewSource')} className="flex max-w-full items-center gap-1">
                 {currentMediaSource ? renderMediaChip(currentMediaSource) : null}
-                {taskPage ? renderSourceChip(`p.${taskPage}`, openSource, 'task-page') : null}
+                {taskPage ? renderSourceChip(`p.${taskPage}`, () => void openSource(), 'task-page') : null}
                 {currentUnderlyingAnchors.map(({ locatorLabel, anchorUri }) => renderSourceChip(
                   locatorLabel,
-                  () => void openCardSourceTarget({ kind: 'anchor', anchorUri, locatorLabel }, 'flashcards-review'),
+                  () => void openSource({ anchorUri, locatorLabel }),
                   anchorUri,
                 ))}
               </div>
@@ -1594,7 +1614,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                       variant="ghost"
                       size="sm"
                       data-testid="fc-nudge-edit-card"
-                      disabled={ratingBusy}
+                      disabled={ratingBusy || editTemplateLoading(lastAgainCard)}
                       onKeyDown={(event) => {
                         if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
                       }}
@@ -1622,6 +1642,11 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               ref={shortcutsContainerRef}
               data-testid="fc-review-shortcut-hint"
               className="wb-fc-shortcut-hint relative justify-center"
+              onBlur={(event) => {
+                if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+                  setShortcutsOpen(false);
+                }
+              }}
             >
               <span aria-hidden="true" className="inline-flex flex-wrap items-center justify-center gap-1.5">
                 {!flipped ? (
@@ -1692,6 +1717,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                       variant="ghost"
                       size="icon"
                       data-testid="fc-review-shortcuts-close"
+                      autoFocus
                       aria-label={t('common:close', { defaultValue: 'Close' })}
                       onKeyDown={(event) => {
                         if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();

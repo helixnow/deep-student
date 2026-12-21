@@ -9,6 +9,68 @@ const file = {
 };
 
 describe('unsent drafts', () => {
+  it('excludes a failed attachment from a direct submission and restores its retry ref on preflight failure', async () => {
+    const id = 'direct-excluded-file';
+    const store = createChatStore(id);
+    const failedRef = { ...ref, resourceId: 'res_abcdefghij', hash: 'b'.repeat(64) };
+    const failed = { ...file, id: 'failed', resourceId: failedRef.resourceId, status: 'error' as const };
+    store.setState({ attachments: [failed, file], pendingContextRefs: [failedRef, ref] });
+    const sent = vi.fn(async () => { throw new Error('preflight failed'); });
+    store.getState().setSendCallback(sent);
+    const sending = store.getState().sendMessage('one file', [file]);
+    const prepared = readUnsentDrafts(id);
+    const remaining = store.getState().pendingContextRefs;
+    await expect(sending).rejects.toThrow('preflight failed');
+    expect(sent).toHaveBeenCalledWith('one file', [file], expect.any(String), expect.any(String), [ref]);
+    expect(prepared[0].contextRefs).toEqual([ref]);
+    expect(remaining).toEqual([failedRef]);
+    expect(store.getState().pendingContextRefs).toEqual([failedRef, ref]);
+    expect(store.getState().attachments).toEqual([failed, file]);
+  });
+
+  it('keeps a failed file out of queue delivery and its recovery copy without taking away retry', async () => {
+    const id = 'queue-excluded-attachment';
+    const store = createChatStore(id);
+    const failedRef = { ...ref, resourceId: 'res_abcdefghij', hash: 'b'.repeat(64) };
+    const failed = { ...file, id: 'failed', resourceId: failedRef.resourceId, status: 'error' as const };
+    const note = { ...ref, resourceId: 'res_012345abcd', typeId: 'note' };
+    store.setState({ attachments: [failed, file], pendingContextRefs: [failedRef, ref, note] });
+    store.getState().enqueueMessage('ready files only', [file], [failedRef, ref, note]);
+    expect(readUnsentDrafts(id)[0].contextRefs).toEqual([ref, note]);
+    expect(store.getState().attachments).toEqual([failed]);
+    expect(store.getState().pendingContextRefs).toEqual([failedRef]);
+    const sendMessage = vi.fn();
+    store.setState({ sendMessage });
+    await store.getState().maybeDequeue();
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith('ready files only', [file], [ref, note]);
+    store.getState().disposeRuntimeTimers?.();
+  });
+
+  it('keeps both the edited draft and the next queued files isolated on failed retry', async () => {
+    const id = 'queue-retry-edit';
+    const store = createChatStore(id);
+    const next = { ...file, id: 'att_b', resourceId: 'res_0987654321', previewUrl: 'blob:second' };
+    const nextRef = { ...ref, resourceId: next.resourceId, hash: 'b'.repeat(64) };
+    const sendMessage = vi.fn().mockRejectedValueOnce(new Error('offline'));
+    store.setState({ sendMessage });
+    store.getState().enqueueMessage('first', [file], [ref]);
+    store.getState().enqueueMessage('second', [next], [nextRef]);
+    await store.getState().maybeDequeue();
+    const firstId = store.getState().queuedMessages[0].id;
+    store.getState().recallToDraft(firstId);
+    store.getState().setInputValue('edited');
+    expect(store.getState()).toMatchObject({ inputValue: 'edited', attachments: [file], pendingContextRefs: [ref] });
+    expect(readUnsentDrafts(id)).toMatchObject([{ content: 'second', contextRefs: [nextRef] }]);
+    store.getState().enqueueMessage('edited', store.getState().attachments, store.getState().pendingContextRefs);
+    const reloaded = createChatStore(id);
+    expect(reloaded.getState().queuedMessages).toEqual([]);
+    expect(reloaded.getState().unsentDrafts.map(item => [item.content, item.contextRefs[0]?.resourceId]))
+      .toEqual([['second', nextRef.resourceId], ['edited', ref.resourceId]]);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    store.getState().disposeRuntimeTimers?.();
+    reloaded.getState().disposeRuntimeTimers?.();
+  });
+
   it('owns a direct send until local commit and never restores it after a transport error', async () => {
     const id = 'direct-draft-prepare';
     const store = createChatStore(id);

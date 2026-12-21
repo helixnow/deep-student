@@ -84,7 +84,7 @@ export interface GhostReactFlowBridge {
   ) => unknown;
   fitBounds?: (
     bounds: { x: number; y: number; width: number; height: number },
-    options?: { padding?: number; duration?: number },
+    options?: { padding?: number | `${number}%`; duration?: number },
   ) => unknown;
   setViewport?: (
     viewport: { x: number; y: number; zoom: number },
@@ -643,7 +643,7 @@ function actuateCameraComfort(
         height: ghostBounds.height,
       },
       {
-        padding: 0.16,
+        padding: '6.9%',
         duration: decision.duration,
       },
     );

@@ -277,6 +277,28 @@ describe('dstu folder commands', { timeout: 30_000 }, () => {
       .rejects.toBe('FOLDER_NOT_FOUND: fld_missing');
   });
 
+  it('renames a folder with a migrated text timestamp and keeps stale versions rejected', async () => {
+    const { id } = await create('旧标题');
+    conn.run("UPDATE folders SET updated_at='2025-03-08T01:02:03.456Z' WHERE id=?1", [id]);
+    const before = await invoke<VfsFolder>('dstu_folder_get', { folderId: id });
+    await expect(invoke('dstu_folder_rename', { folderId: id, title: '新标题', expectedName: '旧标题' }))
+      .resolves.toBeNull();
+    expect(() => renameFolderIfVersionWithConn(conn, id, '旧状态', before.updatedAt)).toThrow('folders.conflict');
+    expect(conn.pluck('SELECT title FROM folders WHERE id=?1', [id])).toBe('新标题');
+  });
+
+  it('rejects moving a folder through a cross-space mount back into itself', async () => {
+    const math = await create('数学');
+    const physics = await create('物理');
+    const child = await create('实验', { parentId: physics.id });
+    await invoke('vfs_space_mount_add', { input: {
+      spaceId: 'grp_math', targetFolderId: math.id, itemType: 'folder', itemId: physics.id,
+    } });
+    await expect(invoke('dstu_folder_move', { folderId: math.id, newParentId: child.id }))
+      .rejects.toContain('INVALID_PARENT');
+    expect(conn.pluck('SELECT parent_id FROM folders WHERE id=?1', [math.id])).toBeNull();
+  });
+
   it('moves folders while rejecting self, descendant and missing parents', async () => {
     const first = await create('一');
     const second = await create('二');

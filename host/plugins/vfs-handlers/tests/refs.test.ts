@@ -184,6 +184,25 @@ describe('ref_handlers.rs::tests', { timeout: 120_000 }, () => {
 });
 
 describe('reference command integration', { timeout: 120_000 }, () => {
+  it('resolves OCR without image bytes and hides the text until its resource is restored', async () => {
+    const conn = vfs.storage.database('vfs');
+    const { blobs, files } = vfs.host.ctx.vfsRepo;
+    const blob = blobs.storeBlob(conn, vfs.host.ctx.vfsDatabase.blobsDir(), Buffer.from('sample'), 'image/png', 'png');
+    const image = files.createFile(conn, blob.hash, 'scan.png', 6, 'image', 'image/png', blob.hash);
+    conn.run('UPDATE resources SET ocr_text=? WHERE id=?', ['A & B', image.resourceId!]);
+    const refs = [{ sourceId: image.id, resourceHash: image.sha256, name: image.fileName,
+      type: 'image', injectModes: { image: ['ocr'] } }];
+    const read = async () => (await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', { refs }))[0]!;
+    const original = await read();
+    expect(original.content).toBe('<image_ocr name="scan.png">A &amp; B</image_ocr>');
+    expect(original.multimodalBlocks?.some(block => block.type === 'image')).toBeFalsy();
+    conn.run('UPDATE resources SET deleted_at=1 WHERE id=?', [image.resourceId!]);
+    expect(await read()).toMatchObject({ found: false });
+    expect(repo.getImageOcrText(conn, image.id, vfs.host.ctx.logger)).toBeNull();
+    conn.run('UPDATE resources SET deleted_at=NULL WHERE id=?', [image.resourceId!]);
+    expect(await read()).toEqual(original);
+  });
+
   it('preserves PDF image-only content, compressed image preference and escaped OCR blocks', async () => {
     const conn = vfs.storage.database('vfs');
     const repos = vfs.host.ctx.vfsRepo;

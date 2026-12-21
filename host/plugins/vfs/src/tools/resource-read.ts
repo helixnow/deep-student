@@ -1,4 +1,5 @@
 /** builtin_resource_executor.rs:380-545,1104-1673 and content_helpers.rs:413-519. */
+import { bindPayload } from './resource-payload.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { charCount, rustTrim, utf8ByteLength } from '../../../../platform/util/portable.ts';
 import { sha256HexSync } from '../../../../platform/crypto/sync.ts';
@@ -8,6 +9,8 @@ import {
 import { getContentByType } from '../dstu-content.ts';
 import { parseOcrPages } from '../ocr.ts';
 import { joinOcrPagesText, resolveFileIdForReadWithConn } from '../../repository/resources.ts';
+import { inspectReadEntityWithConn } from '../../repository/resource-scope.ts';
+import { liveResourceHeader, resourceEvidence } from '../../repository/resource-evidence.ts';
 import { sourceIdForResource } from '../../repository/resource-tools.ts';
 import type { VfsFile } from '../../../vfs-repos/api.ts';
 import { readTranscriptRange, formatMediaTimestamp, mediaCitation, type TranscriptRead } from '../media-index.ts';
@@ -32,10 +35,10 @@ export function resolveReadTarget(ctx: Context, raw: string): ResolvedReadTarget
   if (direct !== null) return { requestedId, readId: requestedId, resourceType: direct, resolvedBy: 'direct' };
   if (!requestedId.startsWith('res_')) throw new Error(`Cannot infer resource type from ID: ${requestedId}. 请传入 note_/tb_/file_/exam_/essay_/tr_/mm_ 或 res_ 开头的资源 ID。`);
   let resource;
-  try { resource = toolVfsRepos(ctx).resources.getResource(toolVfsDatabase(ctx).getConnSafe(), requestedId); }
+  try { resource = liveResourceHeader(toolVfsDatabase(ctx).getConnSafe(), requestedId); }
   catch (error) { throw new Error(`Failed to resolve resource '${requestedId}': ${detail(error)}`); }
   if (resource === null) throw new Error(`Resource '${requestedId}' not found. 请先调用 unified_search/resource_list 获取最新 ID。`);
-  if (resource.sourceId !== undefined) {
+  if (resource.sourceId) {
     const type = inferTypeFromId(resource.sourceId);
     if (type !== null) return { requestedId, readId: resource.sourceId, resourceType: type, resolvedBy: 'resource.source_id' };
   }
@@ -406,6 +409,9 @@ export function executeResourceRead(
   if (wrapPageFn !== undefined) {
     attachPagedContentWrapper(result, { rawContent: page.content, wrap: wrapPageFn });
   }
+  if (resolved.resourceType === 'notes') {
+    result.citationGuide = '直读笔记不分配编号。仅当本轮检索中同一笔记、同一版本有 citationTag 时才可照抄该标记，否则用《笔记标题》注明出处，不要编造编号。';
+  }
   if (file && !media) result.totalPages = pages;
   if (range && selected) {
     result.pageStart = range.start;
@@ -445,11 +451,18 @@ export function executeResourceRead(
   }
   if (metadataError !== null) result.metadata_error = `Failed to retrieve metadata for '${resolved.readId}': ${metadataError}. The content is still available.`;
   else if (metadata === null && includeMetadata) result.metadata_error = 'Metadata not found for this resource. The content is still available.';
+  const conn = toolVfsDatabase(ctx).getConnSafe();
+  const placement = inspectReadEntityWithConn(conn, resolved.resourceType, resolved.readId);
+  if (placement.resourceId) {
+    const evidence = resourceEvidence(conn, [placement.resourceId]).get(placement.resourceId);
+    if (evidence) result.evidence = { ...evidence, payloadHash: '0'.repeat(64) }; // reserve serialized space
+  }
   fitResourceReadResult(result, page.offset, utf8ByteLength(logical));
   if (result.truncated === true) {
     const next = uint(result.next_offset) ?? page.next_offset, returned = uint(result.returned_bytes) ?? 0;
     const hint = pages !== null ? `请缩小 page_start/page_end 范围，或用 offset=${next} 继续读取（共 ${pages} 页）。` : `请用 offset=${next} 继续读取剩余内容。`;
     result.truncationNotice = `内容过长已分页：逻辑内容 ${count} 字符，本次返回 ${returned} 字节。${hint}`;
   }
+  bindPayload(result);
   return result;
 }

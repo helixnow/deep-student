@@ -142,6 +142,7 @@ function getConflictPreviews(
   limit?: number | null,
   offset?: number | null,
 ): Record<string, ConflictPreviewEntry> {
+  assertNotInMaintenance(ctx);
   const rows = listRecordConflicts(ctx.storage, limit, offset);
   const noteIds = new Set<string>();
   const resourceIds = new Set<string>();
@@ -419,7 +420,10 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
         detectChangeLogGaps(storage, { ...options, logger: ctx.logger('sync') }, openState),
       parseHlc: Hlc.parse,
       createHlc: (millis, counter) => new Hlc(millis, counter),
-      countRecordConflicts: () => countRecordConflicts(ctx.storage),
+      countRecordConflicts: () => {
+        assertNotInMaintenance(ctx);
+        return countRecordConflicts(ctx.storage);
+      },
       discardQuarantine: (name, id) => discardOne(ctx.storage, name, id),
       discardAllQuarantine: () => discardAll(ctx.storage),
       getSyncStatus: () => {
@@ -436,8 +440,14 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       },
       listSyncSnapshotBatches: limit => listSyncSnapshotBatches(ctx.storage, limit),
       purgeResolvedConflicts: days => purgeResolvedConflicts(ctx.storage, days),
-      listQuarantine: (limit, offset) => listQuarantine(ctx.storage, limit, offset),
-      listRecordConflicts: (limit, offset) => listRecordConflicts(ctx.storage, limit, offset),
+      listQuarantine: (limit, offset) => {
+        assertNotInMaintenance(ctx);
+        return listQuarantine(ctx.storage, limit, offset);
+      },
+      listRecordConflicts: (limit, offset) => {
+        assertNotInMaintenance(ctx);
+        return listRecordConflicts(ctx.storage, limit, offset);
+      },
       resolveConflicts: (strategy, cloudManifestJson) => resolveConflicts(strategy, cloudManifestJson, () => {
         ctx.logger('sync').info(`[data_governance] 开始解决冲突，策略: ${strategy}`);
         assertNotInMaintenance(ctx);
@@ -513,7 +523,7 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
     ctx.commands.register<{ databaseName: string; batchId: string }, RollbackSnapshotResponse>('data_governance_rollback_sync_snapshot_batch',
       ({ databaseName, batchId }) => service.rollbackSyncSnapshotBatch(databaseName, batchId));
     ctx.commands.register('data_governance_count_record_conflicts', () => service.countRecordConflicts());
-    ctx.commands.register<{ databaseName: string; quarantineId: number }, boolean>('data_governance_discard_quarantine',
+    ctx.commands.register<{ databaseName: string; quarantineId: number | string }, boolean>('data_governance_discard_quarantine',
       ({ databaseName, quarantineId }) => service.discardQuarantine(databaseName, quarantineId));
     ctx.commands.register('data_governance_discard_all_quarantine', () => service.discardAllQuarantine());
     ctx.commands.register('data_governance_get_sync_status', () => service.getSyncStatus());
@@ -609,7 +619,7 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
     );
     ctx.commands.register<{ strategy: string; cloudManifestJson: string }, never>('data_governance_resolve_conflicts',
       ({ strategy, cloudManifestJson }) => service.resolveConflicts(strategy, cloudManifestJson));
-    ctx.commands.register<{ databaseName: string; quarantineId: number }, boolean>('data_governance_retry_quarantine',
+    ctx.commands.register<{ databaseName: string; quarantineId: number | string }, boolean>('data_governance_retry_quarantine',
       ({ databaseName, quarantineId }) => service.retryQuarantine(databaseName, quarantineId));
     ctx.commands.register<Record<string, never>, BatchQuarantineResult>('data_governance_retry_all_quarantine',
       () => service.retryAllQuarantine());

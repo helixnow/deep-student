@@ -21,7 +21,7 @@ import { errorText, type ChatLogger } from './logger.ts';
 import { KILL_SWITCH_BLOCKED_MESSAGE, StreamGuard, type ChatV2State } from './state.ts';
 import { isModelMultimodal, type BackendSendRequest, type SendModelLookup, type SendPipelinePort } from './send-message.ts';
 import {
-  filterPathMapForSendRefs, findPrecedingUserMessageWithAttachments, restoreContextRefsFromSnapshot,
+  findPrecedingUserMessageWithAttachments, restoreContextRefsFromSnapshot,
   type ContextRefRestoreDeps,
 } from './context-restore.ts';
 
@@ -135,7 +135,7 @@ function isResumableAssistantMessage(message: ChatMessage, variantId: string | n
 
 /** `chat_v2_continue_message`; returns the persisted assistant message id. */
 export async function continueMessageAction(deps: ContinueCommandDeps, sessionId: string, messageId: string,
-  variantId: string | null, options: SendOptions | null, window: WindowRef): Promise<string> {
+  variantId: string | null, options: SendOptions | null, window: WindowRef, streamRequestId?: string): Promise<string> {
   const { database, state, log } = deps;
   log.info(`[ChatV2::handlers] chat_v2_continue_message: session_id=${sessionId}, message_id=${messageId}, variant_id=${debugOption(variantId)}`);
   const conn = databaseOperation(() => database.getConnSafe());
@@ -167,6 +167,11 @@ export async function continueMessageAction(deps: ContinueCommandDeps, sessionId
   try { todoInfo = loadPersistedTodoListWithConn(database.getConn(), sessionId, todoLog, { messageId, variantId: requestedVariant }); }
   catch (error) { throw new ChatV2Error('Other', `Failed to load TodoList: ${errorText(error)}`); }
   const targetVariantId = requestedVariant ?? (todoInfo?.variantId?.trim() || null);
+  // Legacy task lists may carry a variant id without a stored variant list.
+  // With a list, never use another version's blocks to admit a removed target.
+  if (targetVariantId && original?.variants?.length && !original.variants.some(v => v.id === targetVariantId)) {
+    throw new ChatV2Error('VariantNotFound', targetVariantId);
+  }
   const variantBlocks = original === null ? [] : selectBlocksForVariant(original, targetVariantId, allBlocks);
   const pendingTakeoverBlock = variantBlocks.find(isPendingBrowserTakeoverBlock) ?? null;
 
@@ -229,7 +234,7 @@ export async function continueMessageAction(deps: ContinueCommandDeps, sessionId
 
   // Admit and register the stream before restoring the persisted list.
   if (state.killSwitch.isTripped()) throw new ChatV2Error('Other', KILL_SWITCH_BLOCKED_MESSAGE);
-  const registration = state.tryRegisterStreamOwned(sessionId);
+  const registration = state.tryRegisterStreamOwned(sessionId, { streamRequestId, messageId, variantId: targetVariantId ?? undefined });
   if (registration === null) {
     throw new ChatV2Error('Other', state.killSwitch.isTripped() ? KILL_SWITCH_BLOCKED_MESSAGE
       : 'Session has an active stream. Please wait for completion or cancel first.');
@@ -286,10 +291,13 @@ export async function continueMessageAction(deps: ContinueCommandDeps, sessionId
     const user = findPrecedingUserMessageWithAttachments(databaseOperation(() => database.getConnSafe()), sessionId, original);
     const modelId = cleanOptions?.modelId ?? null;
     const multimodal = await isModelMultimodal(deps.llm, modelId, log);
+    if (registration.token.signal.aborted) throw new ChatV2Error('Cancelled');
     log.info(`[ChatV2::handlers] Continue: model_id=${debugOption(modelId)}, is_multimodal=${multimodal}`);
-    const restoredRefs = user.contextSnapshot === null ? null
+    const restored = user.contextSnapshot === null ? null
       : await restoreContextRefsFromSnapshot(deps.contextRefs, user.contextSnapshot, multimodal, log);
-    const restoredPathMap = filterPathMapForSendRefs(user.contextSnapshot?.pathMap, restoredRefs);
+    if (!state.registrationForToken(sessionId, registration.token)) throw new ChatV2Error('Cancelled');
+    const restoredRefs = restored?.refs ?? null;
+    const restoredPathMap = restored?.pathMap ?? null;
 
     const merged = {
       ...(cleanOptions ?? {}),

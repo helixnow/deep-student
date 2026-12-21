@@ -12,6 +12,7 @@ vi.mock('@/features/todo/api', () => ({
   TodoApiError: class extends Error {},
   batchDeleteTodoItems: vi.fn(),
   batchCompleteTodoItems: vi.fn(),
+  batchRescheduleTodoItems: vi.fn(),
   listTodoLists: vi.fn(),
   ensureInbox: vi.fn(),
   createTodoList: vi.fn(),
@@ -106,6 +107,7 @@ function resetTodoStore() {
     },
     isLoadingLists: false,
     isLoadingItems: false,
+    itemsLoadFailed: false,
     itemsRequestVersion: 0,
     error: null,
   });
@@ -115,6 +117,97 @@ describe('useTodoStore', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     resetTodoStore();
+  });
+
+  it('discards the old view on a failed read and ignores a stale failure after retry', async () => {
+    const item = makeItem();
+    useTodoStore.setState({ activeListId: item.todoListId, items: [item] });
+    vi.mocked(api.listUpcomingItems).mockRejectedValueOnce(new Error('offline'));
+    useTodoStore.getState().setViewFilter('upcoming');
+    await waitFor(() => expect(useTodoStore.getState().itemsLoadFailed).toBe(true));
+    expect(useTodoStore.getState().items).toEqual([]);
+    const slow = deferred<TodoItem[]>();
+    const upcoming = makeItem({ id: 'upcoming' });
+    vi.mocked(api.listUpcomingItems).mockReturnValueOnce(slow.promise).mockResolvedValueOnce([upcoming]);
+    const retry = useTodoStore.getState().reloadCurrentView();
+    await useTodoStore.getState().reloadCurrentView();
+    slow.reject(new Error('stale failure'));
+    await retry;
+    expect(useTodoStore.getState()).toMatchObject({ items: [upcoming], itemsLoadFailed: false, error: null });
+  });
+
+  it.each(['rows', 'error'])('keeps the confirmed schedule if an older view refresh returns late %s', async result => {
+    const item = makeItem({ dueDate: '2026-03-10', dueTime: '10:00', reminder: '2026-03-10T09:45' });
+    const moved = { ...item, dueTime: '11:00', reminder: '2026-03-10T10:45' };
+    useTodoStore.setState({ activeListId: item.todoListId, selectedItemId: item.id, items: [item] });
+    const read = deferred<TodoItem[]>();
+    vi.mocked(api.listTodoItems).mockReturnValueOnce(read.promise).mockResolvedValue([moved]);
+    vi.mocked(api.updateTodoItem).mockResolvedValueOnce(moved);
+    const loading = useTodoStore.getState().reloadCurrentView();
+    await useTodoStore.getState().updateItem({ id: item.id, dueTime: moved.dueTime });
+    await waitFor(() => expect(useTodoStore.getState().isLoadingItems).toBe(false));
+    if (result === 'rows') read.resolve([item]);
+    else read.reject(new Error('prior refresh failed'));
+    await loading;
+    expect(useTodoStore.getState()).toMatchObject({
+      items: [moved], itemsLoadFailed: false, selectedItemId: item.id, error: null,
+    });
+  });
+
+  it('does not replay a lost completion against a newer occurrence revision', async () => {
+    const item = makeItem({ repeatJson: '{"freq":"daily"}', dueDate: '2026-03-10' });
+    const successor = makeItem({ ...item, id: 'next', dueDate: '2026-03-11' });
+    useTodoStore.setState({ activeListId: item.todoListId, items: [item] });
+    vi.mocked(api.toggleTodoItem).mockRejectedValueOnce(new Error('lost reply'));
+    vi.mocked(api.listTodoItems).mockResolvedValue([successor]);
+    await useTodoStore.getState().toggleItem(item.id);
+    expect(api.toggleTodoItem).toHaveBeenCalledExactlyOnceWith(item.id, item.updatedAt);
+    await waitFor(() => expect(useTodoStore.getState().items).toEqual([successor]));
+    // A completion animation may end after the row is gone.
+    await useTodoStore.getState().toggleItem(item.id);
+    expect(api.batchCompleteTodoItems).toHaveBeenCalledExactlyOnceWith([item.id]);
+    expect(api.toggleTodoItem).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['update', 'delete', 'bulkComplete', 'bulkReschedule', 'bulkDelete'] as const)(
+    'reconciles the calendar on a lost %s reply without replaying the write', async operation => {
+      const item = makeItem({ dueDate: '2026-03-10', dueTime: '10:00', reminder: '2026-03-10T09:45' });
+      const moved = { ...item, dueDate: '2026-03-11', reminder: '2026-03-11T09:45' };
+      const stored = operation === 'bulkComplete' ? [{ ...moved, id: 'next' }]
+        : operation === 'update' || operation === 'bulkReschedule' ? [moved] : [];
+      useTodoStore.setState({ activeListId: item.todoListId, items: [item] });
+      vi.mocked(api.listTodoItems).mockResolvedValue(stored);
+      const state = useTodoStore.getState();
+      const [write, run] = ({
+        update: [api.updateTodoItem, () => state.updateItem({ id: item.id, dueDate: moved.dueDate })],
+        delete: [api.deleteTodoItem, () => state.deleteItem(item.id)],
+        bulkComplete: [api.batchCompleteTodoItems, () => state.bulkCompleteItems([item.id])],
+        bulkReschedule: [api.batchRescheduleTodoItems, () => state.bulkRescheduleItems([item.id], moved.dueDate)],
+        bulkDelete: [api.batchDeleteTodoItems, () => state.bulkDeleteItems([item.id])],
+      } as const)[operation];
+      vi.mocked(write).mockRejectedValueOnce(new Error('lost reply'));
+      await run();
+      await waitFor(() => expect(useTodoStore.getState().items).toEqual(stored));
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(useTodoStore.getState().error).toBe('lost reply');
+    },
+  );
+
+  it('only retries a toggle conflict on the exact revision from the preceding blur save', async () => {
+    const item = makeItem();
+    const edited = { ...item, title: 'edited', updatedAt: '2026-03-10T00:00:00.001Z' };
+    const edit = deferred<TodoItem>();
+    useTodoStore.setState({ activeListId: item.todoListId, items: [item] });
+    vi.mocked(api.updateTodoItem).mockReturnValueOnce(edit.promise);
+    const conflict = Object.assign(new api.TodoApiError('conflict', 'conflict', 'todo_toggle_item'), { code: 'conflict' });
+    vi.mocked(api.toggleTodoItem).mockRejectedValueOnce(conflict).mockResolvedValueOnce({ ...edited, status: 'completed' });
+    vi.mocked(api.listTodoItems).mockResolvedValue([]);
+    const write = useTodoStore.getState().updateItem({ id: item.id, title: edited.title });
+    const toggle = useTodoStore.getState().toggleItem(item.id);
+    edit.resolve(edited);
+    await Promise.all([write, toggle]);
+    expect(vi.mocked(api.toggleTodoItem).mock.calls).toEqual([[item.id, item.updatedAt], [item.id, edited.updatedAt]]);
+    expect(useTodoStore.getState().error).toBeNull();
   });
 
   it('ignores stale list responses when switching lists quickly', async () => {
@@ -456,6 +549,97 @@ describe('useTodoStore', () => {
     it('reports a deleted todo as missing', async () => {
       await expect(useTodoStore.getState().focusItem('ti_gone')).resolves.toBe('missing');
       expect(useTodoStore.getState().selectedItemId).toBeNull();
+    });
+
+    it('does not let an earlier lookup replace a newer task, even when both are in the same list', async () => {
+      const other = makeItem({ id: 'ti_other', todoListId: listB.id });
+      const lookup = deferred<TodoItem | null>();
+      vi.mocked(api.getTodoItem).mockReturnValueOnce(lookup.promise).mockResolvedValueOnce(other);
+      vi.mocked(api.listTodoItems).mockResolvedValue([target, other]);
+      const older = useTodoStore.getState().focusItem(target.id);
+      await expect(useTodoStore.getState().focusItem(other.id)).resolves.toBe('focused');
+      lookup.resolve(target);
+      await older;
+      expect(useTodoStore.getState().selectedItemId).toBe(other.id);
+      expect(api.listTodoItems).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not select a stale row after a second focus has already reloaded the list', async () => {
+      const other = makeItem({ id: 'ti_other', todoListId: listB.id });
+      const firstList = deferred<TodoItem[]>();
+      vi.mocked(api.listTodoItems).mockReturnValueOnce(firstList.promise).mockResolvedValue([target, other]);
+      vi.mocked(api.getTodoItem).mockResolvedValue(other);
+      useTodoStore.setState({ items: [target] });
+      const older = useTodoStore.getState().focusItem(target.id);
+      await useTodoStore.getState().focusItem(other.id);
+      firstList.resolve([target]);
+      await older;
+      expect(useTodoStore.getState().selectedItemId).toBe(other.id);
+    });
+
+    it('does not replay a closed detail when a window initializes within ten seconds', async () => {
+      await useTodoStore.getState().focusItem(target.id);
+      useTodoStore.getState().selectItem(null);
+      await useTodoStore.getState().initialize();
+      expect(useTodoStore.getState().selectedItemId).toBeNull();
+    });
+
+    it('does not reopen a task while its deletion is outstanding, including a concurrent list reload', async () => {
+      const deletion = deferred<void>();
+      const other = makeItem({ id: 'ti_other', todoListId: listB.id });
+      vi.mocked(api.deleteTodoItem).mockReturnValueOnce(deletion.promise);
+      vi.mocked(api.listTodoItems).mockResolvedValue([target, other]);
+      useTodoStore.setState({ items: [target, other], activeListId: listB.id });
+      const removing = useTodoStore.getState().deleteItem(target.id);
+      try {
+        await useTodoStore.getState().reloadCurrentView();
+        useTodoStore.getState().selectItem(other.id);
+        await useTodoStore.getState().focusItem(target.id);
+        expect(useTodoStore.getState().items.map(item => item.id)).toEqual([other.id]);
+        expect(useTodoStore.getState().selectedItemId).toBe(other.id);
+      } finally {
+        vi.mocked(api.listTodoItems).mockResolvedValue([other]);
+        deletion.resolve();
+        await removing;
+      }
+    });
+
+    it('honors a list change while a task is being looked up and during initialization', async () => {
+      const lookup = deferred<TodoItem | null>();
+      vi.mocked(api.getTodoItem).mockReturnValueOnce(lookup.promise);
+      const earlier = useTodoStore.getState().focusItem(target.id);
+      useTodoStore.getState().setActiveList(inbox.id);
+      lookup.resolve(target);
+      await earlier;
+      await useTodoStore.getState().initialize();
+      expect(useTodoStore.getState()).toMatchObject({ activeListId: inbox.id, selectedItemId: null });
+    });
+
+    it.each(['pending', 'committed'])('does not reinsert a subtask from a stale detail query after a %s deletion', async stage => {
+      const child = makeItem({ id: 'child', todoListId: listB.id, parentId: target.id });
+      const unseen = makeItem({ id: 'unseen', todoListId: listB.id, parentId: target.id });
+      const deletion = deferred<void>();
+      const children = deferred<TodoItem[]>();
+      vi.mocked(api.listTodoItems).mockReturnValueOnce(children.promise).mockResolvedValue([target, unseen]);
+      vi.mocked(api.deleteTodoItem).mockReturnValueOnce(deletion.promise);
+      useTodoStore.setState({ items: [target, child], activeListId: listB.id });
+      const load = () => useTodoStore.getState().ensureSubtasksLoaded(target.id, listB.id);
+      let reading = stage === 'committed' ? load() : undefined;
+      const writing = useTodoStore.getState().deleteItem(child.id);
+      try {
+        if (stage === 'committed') {
+          deletion.resolve();
+          await writing;
+        } else {
+          reading = load();
+        }
+        children.resolve([target, child, unseen]);
+        await reading;
+        expect(useTodoStore.getState().items.map(item => item.id)).toEqual([target.id, unseen.id]);
+      } finally {
+        deletion.resolve();
+        await writing;
+      }
     });
 
     it('survives the todo page mounting right after the focus request', async () => {

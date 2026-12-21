@@ -11,6 +11,12 @@
  */
 
 import type { Block, Citation } from '../../core/types/block';
+import { parseCitations } from '../../utils/citationParser';
+import {
+  citationSourceForItem,
+  extractCitationLocator,
+  isPrecisionTarget,
+} from '../../plugins/blocks/components/citationLocator';
 // 使用本地类型定义，与 UnifiedSourcePanel 保持一致
 import type {
   UnifiedSourceBundle,
@@ -83,8 +89,8 @@ const RETRIEVAL_BLOCK_TYPE_TO_ORIGIN: Record<string, string> = {
  * 归一化后端提供的 typeIndex（1-based 正整数才有效）
  */
 function normalizeBackendTypeIndex(value: unknown): number | undefined {
-  const num = typeof value === 'string' ? Number(value) : value;
-  if (typeof num === 'number' && Number.isInteger(num) && num >= 1) {
+  const num = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+  if (typeof num === 'number' && Number.isSafeInteger(num) && num >= 1) {
     return num;
   }
   return undefined;
@@ -93,18 +99,18 @@ function normalizeBackendTypeIndex(value: unknown): number | undefined {
 /**
  * 从后端 citationTag（如 `[知识库-2]` / `[搜索-3]`）解析类型内序号
  */
-function parseCitationTagIndex(tag: unknown): number | undefined {
+function parseCitationTag(tag: unknown) {
   if (typeof tag !== 'string') return undefined;
-  const match = tag.match(/-(\d+)\]\s*$/);
-  if (!match) return undefined;
-  return normalizeBackendTypeIndex(Number(match[1]));
+  const text = tag.trim();
+  const [citation] = parseCitations(text);
+  return citation?.fullMatch === text ? citation : undefined;
 }
 
 /**
  * 提取 item 上后端已声明的类型内序号：typeIndex 优先，citationTag 兜底
  */
 function backendTypeIndexOf(item: UnifiedSourceItem): number | undefined {
-  return normalizeBackendTypeIndex(item.typeIndex) ?? parseCitationTagIndex(item.citationTag);
+  return normalizeBackendTypeIndex(item.typeIndex) ?? parseCitationTag(item.citationTag)?.index;
 }
 
 /**
@@ -197,7 +203,7 @@ export function blocksToSourceBundle(blocks: Block[]): UnifiedSourceBundle | nul
   for (const block of blocks) {
     // 1. 从 citations 字段提取（数据契约的正确方式）
     if (block.citations && block.citations.length > 0) {
-      const items = citationsToSourceItems(block.citations, block.id, block.type);
+      const items = retrievalOutputToSourceItems(block, block.citations);
       allItems.push(...items);
     }
     // 2. 从 toolOutput 提取（当前 retrieval.ts 的实现方式）
@@ -231,76 +237,6 @@ export function blocksToSourceBundle(blocks: Block[]): UnifiedSourceBundle | nul
   };
 }
 
-/**
- * 将 V2 Citation 数组转换为 UnifiedSourceItem 数组
- *
- * @param citations - Citation 数组
- * @param blockId - 块 ID（用于生成稳定的 item ID）
- * @param blockType - 块类型（用于在 citation.type 缺失时推断类型）
- */
-function citationsToSourceItems(
-  citations: Citation[],
-  blockId: string,
-  blockType: string
-): UnifiedSourceItem[] {
-  return citations.map((citation, index) => {
-    // 防御式读取后端 Citation Ledger 字段（Citation 类型可能尚未声明这两个字段）
-    const ledger = citation as Citation & { citationTag?: string; typeIndex?: number };
-    // 🔧 防御性处理：如果 citation.type 缺失，从 blockType 推断
-    // 这可以处理后端 SourceInfo 被错误地当作 Citation 使用的情况
-    let groupType: string;
-    if (citation.type && CITATION_TYPE_TO_GROUP[citation.type]) {
-      groupType = CITATION_TYPE_TO_GROUP[citation.type];
-    } else {
-      // 从 blockType 推断
-      groupType = blockType;
-    }
-    const providerId = getProviderIdFromBlockType(blockType);
-    // 注意：providerLabel 返回 i18n key，由 UI 组件翻译
-    const providerLabelKey = getProviderLabelKey(blockType);
-
-    // 构造原始 RagSourceInfo（用于兼容旧 UnifiedSourcePanel）
-    const raw: RagSourceInfo = {
-      document_id: '',
-      file_name: citation.title || '',
-      chunk_text: citation.snippet || '',
-      score: citation.score || 0,
-      chunk_index: index,
-      origin: groupType,
-      provider_id: providerId,
-      provider_label: providerLabelKey,
-      url: citation.url,
-    };
-
-    return {
-      // 使用 blockId + index 生成稳定 ID，避免重渲染问题
-      id: `${blockId}-citation-${index}`,
-      title: citation.title || getDefaultTitleKey(blockType, index),
-      snippet: citation.snippet || '',
-      score: citation.score,
-      link: citation.url,
-      origin: groupType as UnifiedSourceItem['origin'],
-      providerId,
-      providerLabel: providerLabelKey,
-      raw,
-      // 后端 Citation Ledger 字段（存在即被 finalizeSourceItems 信任）
-      citationTag: ledger.citationTag,
-      typeIndex: normalizeBackendTypeIndex(ledger.typeIndex),
-    };
-  });
-}
-
-/**
- * 从知识检索块的 toolOutput 提取来源项
- *
- * 后端 retrieval.ts 将检索结果存储在 toolOutput 中（而非 citations）
- * 这是一个兼容层，处理多种可能的数据格式：
- * 1. { citations: Citation[] } - 包含 citations 数组
- * 2. SourceInfo[] - 直接是来源数组
- * 3. { items: SourceInfo[] } - 包含 items 数组
- *
- * @param block - 知识检索块（rag, memory, web_search, multimodal_rag）
- */
 function formatAcademicSourceLabel(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const lower = raw.trim().toLowerCase();
@@ -344,48 +280,89 @@ function extractAcademicMeta(
   return { sourceLabel, year, citationCount, venue };
 }
 
-function retrievalOutputToSourceItems(block: Block): UnifiedSourceItem[] {
+// 检索块、旧版 citations 和共享检索历史使用两种字段命名。
+interface RetrievalSourceRecord {
+  title?: string;
+  snippet?: string;
+  url?: string;
+  score?: number;
+  type?: string;
+  metadata?: Record<string, unknown>;
+  note_title?: string;
+  chunk_text?: string;
+  text_content?: string;
+  thumbnail_base64?: string;
+  blob_hash?: string;
+  source?: MultimodalRetrievalSource;
+  sourceId?: string;
+  resourceId?: string;
+  resourceType?: string;
+  pageIndex?: number;
+  imageUrl?: string;
+  imageCitation?: string;
+  chunkIndex?: number;
+  sourceType?: string;
+  citationTag?: string;
+  typeIndex?: number;
+  timeRange?: UnifiedSourceItem['timeRange'];
+  mediaCitation?: string;
+}
+
+function readCitationFields(source: RetrievalSourceRecord) {
+  const data = source as Record<string, unknown>;
+  const meta = source.metadata ?? {};
+  const field = (name: string, legacy: string) =>
+    data[name] ?? data[legacy] ?? meta[name] ?? meta[legacy];
+  const text = (value: unknown) => typeof value === 'string' ? value.trim() || undefined : undefined;
+  const pageNumber = normalizeBackendTypeIndex(field('pageNumber', 'page_number'));
+  const pageIndex = field('pageIndex', 'page_index') ?? (pageNumber ? pageNumber - 1 : undefined);
+  const chunkIndex = field('chunkIndex', 'chunk_index');
+  const range = field('timeRange', 'time_range') as Record<string, unknown> | undefined;
+  const timeRange = range && typeof range === 'object' ? {
+    startMs: range.startMs ?? range.start_ms,
+    endMs: range.endMs ?? range.end_ms,
+  } as UnifiedSourceItem['timeRange'] : undefined;
+  return {
+    sourceType: text(field('sourceType', 'source_type')),
+    sourceId: text(field('sourceId', 'source_id')),
+    resourceId: text(field('resourceId', 'resource_id')),
+    resourceType: text(field('resourceType', 'resource_type')),
+    pageIndex: typeof pageIndex === 'number' && Number.isSafeInteger(pageIndex + 1)
+      && Number.isSafeInteger(pageIndex) && pageIndex >= 0 ? pageIndex : undefined,
+    chunkIndex: typeof chunkIndex === 'number' && Number.isSafeInteger(chunkIndex)
+      && chunkIndex >= 0 ? chunkIndex : undefined,
+    imageUrl: text(field('imageUrl', 'image_url')),
+    imageCitation: text(field('imageCitation', 'image_citation')),
+    citationTag: text(field('citationTag', 'citation_tag')),
+    typeIndex: normalizeBackendTypeIndex(field('typeIndex', 'type_index')),
+    timeRange,
+    mediaCitation: text(field('mediaCitation', 'media_citation')),
+    path: text(data.path ?? meta.path ?? field('resourcePath', 'resource_path')),
+    noteId: text(field('noteId', 'note_id') ?? meta.document_id ?? meta.memory_id),
+  };
+}
+
+/**
+ * 从知识检索块的 toolOutput 提取来源项
+ *
+ * 后端 retrieval.ts 将检索结果存储在 toolOutput 中（而非 citations）
+ * 这是一个兼容层，处理多种可能的数据格式：
+ * 1. { citations: Citation[] } - 包含 citations 数组
+ * 2. SourceInfo[] - 直接是来源数组
+ * 3. { items: SourceInfo[] } - 包含 items 数组
+ *
+ * @param block - 知识检索块（rag, memory, web_search, multimodal_rag）
+ */
+function retrievalOutputToSourceItems(block: Block, citations?: Citation[]): UnifiedSourceItem[] {
   const items: UnifiedSourceItem[] = [];
-  const output = block.toolOutput;
+  const output = citations ?? block.toolOutput;
 
   if (!output) {
     return items;
   }
 
   // 提取来源数据（支持多种格式）
-  let sources: Array<{
-    title?: string;
-    snippet?: string;
-    url?: string;
-    score?: number;
-    type?: string;
-    metadata?: Record<string, unknown>; // 包含 cardId 等信息
-    // 兼容旧 memory_search 结果字段
-    note_id?: string;
-    note_title?: string;
-    chunk_text?: string;
-    // 多模态结果扩展字段
-    source_type?: MultimodalSourceType;
-    source_id?: string;
-    page_index?: number;
-    chunk_index?: number;
-    text_content?: string;
-    thumbnail_base64?: string;
-    blob_hash?: string;
-    source?: MultimodalRetrievalSource;
-    imageUrl?: string;
-    imageCitation?: string;
-    // 🔧 P18 修复：VfsSearchResult 顶层字段（用于 PDF 页面图片获取）
-    resourceId?: string;
-    resourceType?: string;
-    pageIndex?: number;
-    // 后端 Citation Ledger 字段（numbered sources 契约）
-    citationTag?: string;
-    typeIndex?: number;
-    // 音视频转写命中（媒体学习 §1.4）
-    timeRange?: { startMs: number; endMs: number };
-    mediaCitation?: string;
-  }> = [];
+  let sources: RetrievalSourceRecord[] = [];
 
   const outputRecord = !Array.isArray(output) && typeof output === 'object'
     ? (output as Record<string, unknown>)
@@ -424,66 +401,29 @@ function retrievalOutputToSourceItems(block: Block): UnifiedSourceItem[] {
   }
 
   // 多模态块统一映射到 multimodal 分组
-  const defaultGroupType = block.type === 'multimodal_rag' ? 'multimodal' : block.type;
+  const defaultGroupType = RETRIEVAL_BLOCK_TYPE_TO_ORIGIN[block.type] ?? block.type;
 
   // 过滤 null/undefined 元素，增强边界情况处理
-  const validSources = sources.filter((s) => s != null);
+  const validSources = sources.filter((s) => s && typeof s === 'object');
 
   validSources.forEach((source, index) => {
-    // 从 metadata 中提取 cardId（用于图谱定位）
-    const cardId = (source.metadata?.cardId as string) || '';
-    
-    // 🔧 修复：从 metadata 中提取多模态信息（后端将这些字段放在 metadata 中）
-    const metadata = source.metadata || {};
-    const sourceType =
-      source.source_type
-      || (metadata.source_type as MultimodalSourceType)
-      || (metadata.sourceType as MultimodalSourceType);
-
-    // unified_search 的 rag 块里可能混有 multimodal/memory 结果，按 sourceType 动态分组
-    const groupType = resolveSourceGroupType(defaultGroupType, sourceType);
+    const metadata = source.metadata ?? {};
+    const fields = readCitationFields(source);
+    const { sourceType, pageIndex, imageUrl, imageCitation, resourceId, resourceType,
+      citationTag, typeIndex, timeRange, mediaCitation, path, chunkIndex } = fields;
+    const declaredGroup = source.type && Object.hasOwn(CITATION_TYPE_TO_GROUP, source.type)
+      ? CITATION_TYPE_TO_GROUP[source.type as Citation['type']]
+      : defaultGroupType;
+    const groupType = resolveSourceGroupType(declaredGroup, sourceType, citationTag);
     const providerId = getProviderIdFromBlockType(block.type, groupType);
     const providerLabelKey = getProviderLabelKey(block.type, groupType);
-
-    const memoryDocumentId = groupType === 'memory'
-      ? source.note_id
-        || (metadata.note_id as string)
-        || (metadata.noteId as string)
-        || (metadata.document_id as string)
-        || (metadata.memory_id as string)
-        || undefined
-      : undefined;
-    const sourceId = source.source_id
-      // VfsSearchResult / 多模态检索输出为 camelCase（此前漏读，点击来源打不开原文）
-      || (source as { sourceId?: string }).sourceId
-      || (metadata.source_id as string)
-      || (metadata.sourceId as string)
-      || cardId
-      || memoryDocumentId
-      || undefined;
-    // 🔧 P18 修复：优先使用 camelCase（VfsSearchResult），回退到 snake_case（多模态结果）
-    const pageIndex = source.pageIndex ?? source.page_index ?? (metadata.pageIndex as number | undefined);
+    const memoryDocumentId = groupType === 'memory' ? fields.noteId : undefined;
+    const sourceId = fields.sourceId || (metadata.cardId as string) || memoryDocumentId;
     const blobHash = source.blob_hash || (metadata.blobHash as string | undefined);
     const thumbnailBase64 = source.thumbnail_base64 || (metadata.imageBase64 as string | undefined);
     const retrievalSource = source.source || (metadata.retrievalSource as string | undefined);
-    // 🔧 修复：提取图片 URL（后端返回的 imageUrl 字段）
-    const imageUrl = source.imageUrl || (metadata.imageUrl as string | undefined);
-    const imageCitation = source.imageCitation || (metadata.imageCitation as string | undefined);
-    // 🔧 P18 修复：优先从顶层提取 resourceId/resourceType（VfsSearchResult 格式）
-    // 回退到 metadata 中提取（兼容其他格式）
-    const resourceId = source.resourceId || (metadata.resourceId as string | undefined);
-    const resourceType = source.resourceType || (metadata.resourceType as string | undefined);
-    // 后端 Citation Ledger：citationTag/typeIndex 存在时直接信任（finalize 阶段消费）
-    const citationTag = source.citationTag || (metadata.citationTag as string | undefined);
-    const backendTypeIndex = normalizeBackendTypeIndex(source.typeIndex ?? metadata.typeIndex);
-    const timeRange = source.timeRange
-      || (metadata.timeRange as { startMs: number; endMs: number } | undefined);
-    const mediaCitation = source.mediaCitation || (metadata.mediaCitation as string | undefined);
-    
     const resolvedTitle = source.title || source.note_title || '';
     const resolvedSnippet = source.snippet || source.chunk_text || source.text_content || '';
-
-    const path = (metadata.path as string | undefined) || (metadata.resourcePath as string | undefined);
 
     const raw: RagSourceInfo = {
       document_id: groupType === 'memory'
@@ -494,7 +434,7 @@ function retrievalOutputToSourceItems(block: Block): UnifiedSourceItem[] {
       file_name: resolvedTitle,
       chunk_text: resolvedSnippet,
       score: source.score || 0,
-      chunk_index: source.chunk_index ?? index,
+      chunk_index: chunkIndex ?? index,
       origin: groupType,
       provider_id: providerId,
       provider_label: providerLabelKey,
@@ -523,7 +463,7 @@ function retrievalOutputToSourceItems(block: Block): UnifiedSourceItem[] {
 
     // 构建基础 item
     const item: UnifiedSourceItem = {
-      id: `${block.id}-source-${index}`,
+      id: `${block.id}-${citations ? 'citation' : 'source'}-${index}`,
       // 使用 i18n 键作为默认标题，格式与 chatV2.json 中的 blocks.retrieval.defaultSourceTitle 一致
       // UnifiedSourcePanel 会在渲染时翻译
       title: resolvedTitle || getDefaultTitleKey(getProviderContextType(block.type, groupType), index),
@@ -545,7 +485,8 @@ function retrievalOutputToSourceItems(block: Block): UnifiedSourceItem[] {
       pageIndex,
       resourceType,
       citationTag,
-      typeIndex: backendTypeIndex,
+      typeIndex,
+      chunkIndex,
       ...(timeRange ? { timeRange } : {}),
       ...(mediaCitation ? { mediaCitation } : {}),
       ...(academicMeta ? { academicMeta } : {}),
@@ -730,7 +671,12 @@ function isMultimodalSourceType(value: unknown): value is MultimodalSourceType {
 /** 学术来源可辨识的 sourceType 值（web_search 结果中独立成学术分组） */
 const ACADEMIC_SOURCE_TYPES = new Set(['academic', 'academic_search', 'paper', 'arxiv', 'openalex']);
 
-function resolveSourceGroupType(defaultGroupType: string, sourceType: unknown): string {
+function resolveSourceGroupType(defaultGroupType: string, sourceType: unknown, tag?: string): string {
+  // [图片-N] 与 [知识库-N] 独立计数。历史序列化可能只留下 tag，不能再按外层 rag 块归类。
+  const taggedType = parseCitationTag(tag)?.type;
+  if (taggedType && taggedType !== ORIGIN_TO_CITATION_TYPE[defaultGroupType]) {
+    return taggedType;
+  }
   if (typeof sourceType !== 'string') {
     return defaultGroupType;
   }
@@ -738,11 +684,11 @@ function resolveSourceGroupType(defaultGroupType: string, sourceType: unknown): 
   if (defaultGroupType === 'web_search' && ACADEMIC_SOURCE_TYPES.has(sourceType)) {
     return 'academic_search';
   }
-  if (defaultGroupType !== 'rag') {
+  if (taggedType || defaultGroupType !== 'rag') {
     return defaultGroupType;
   }
-  if (sourceType === 'memory') {
-    return 'memory';
+  if (sourceType === 'memory' || sourceType === 'insight' || sourceType === 'web_search') {
+    return sourceType;
   }
   if (sourceType.includes('multimodal')) {
     return 'multimodal';
@@ -840,32 +786,84 @@ export function extractSourcesFromMessageBlocks(
 }
 
 /**
- * 按"引用类型 + 类型内序号"查找来源项（纯函数）
- *
- * 与 citation `[类型-N]` 契约对应：type 为引用类型，index 为 1-based 的类型内序号。
- * 供 citation 徽章 / CitationPopover 等消费方解析引用指向的来源。
- *
- * @param bundle - 来源包（可为 null/undefined）
- * @param type - 引用类型（rag/memory/web_search/multimodal）
- * @param index - 类型内序号（从 1 开始）
- * @returns 匹配的来源项或 null
+ * 一个编号可以重复命中同页的文本和页图。保留一条完整记录，不从别的命中借用
+ * 引文、图片或目标。若出现互相矛盾的明确目标，卡片仍可逐条查看，正文不猜选。
  */
+function chooseCitationHit(items: UnifiedSourceItem[]): UnifiedSourceItem | null {
+  if (items.length === 1) return items[0];
+  const hits = items.map(item => ({
+    item,
+    locator: extractCitationLocator(citationSourceForItem(item)),
+  }));
+  const conflicting = (values: unknown[]) => new Set(values.filter(v => v != null && v !== '')).size > 1;
+  const type = items[0].citationType;
+  if (type === 'web_search') {
+    if (conflicting(items.map(item => item.link || item.raw?.url))) return null;
+  } else {
+    // res_ 是内部资源 ID；同一页图还可能带有 file_/tb_ 的原文 ID。
+    const ids = hits.map(({ locator }) => locator.sourceId);
+    const sourceIds = ids.filter(id => id && !id.startsWith('res_'));
+    const resourceIds = ids.filter(id => id?.startsWith('res_'));
+    if (conflicting(sourceIds) || conflicting(resourceIds)) return null;
+    // 只有记录本身给出了对应关系才允许从内部 ID 定向到原文 ID。
+    if (sourceIds.length && resourceIds.length && !hits.some(({ item, locator }) =>
+      locator.sourceId === sourceIds[0] && item.resourceId === resourceIds[0]
+    )) return null;
+    if (conflicting(items.map(item => item.pageIndex ?? item.multimodal?.pageIndex)) ||
+        conflicting(hits.map(({ locator }) => locator.mediaSeconds)) ||
+        conflicting(hits.map(({ locator }) => isPrecisionTarget(locator.kind) ? locator.kind : null))) {
+      return null;
+    }
+    // 后端 multimodal 按页归并，rag 额外按真实分块和时间窗区分。
+    if (type === 'rag' && (conflicting(items.map(item => item.chunkIndex)) ||
+        conflicting(items.map(item => item.timeRange?.startMs)) ||
+        conflicting(items.map(item => item.timeRange?.endMs)))) return null;
+  }
+
+  // 优先能直接定位的原文，其次是有明确图片的同一页。相同条件保持检索顺序。
+  const direct = hits.filter(({ locator }) => isPrecisionTarget(locator.kind));
+  const originals = direct.filter(({ locator }) => !locator.sourceId?.startsWith('res_'));
+  const candidates = originals.length ? originals : direct.length ? direct : hits;
+  return (candidates.find(({ item }) => item.imageUrl || item.multimodal?.thumbnailBase64)
+    ?? candidates.find(({ locator }) => locator.kind === 'web')
+    ?? candidates.find(({ locator }) => locator.kind === 'local')
+    ?? candidates[0]).item;
+}
+
+/** 先按检索顺序建表，面板的排序、分类、分页均不参与选取。 */
+export function buildCitationLookup(
+  bundle: UnifiedSourceBundle | null | undefined,
+  shared?: UnifiedSourceBundle | null,
+): Map<string, UnifiedSourceItem> {
+  const candidates = new Map<string, UnifiedSourceItem[]>();
+  for (const group of bundle?.groups ?? []) {
+    for (const item of group.items) {
+      if (!item.citationType || !normalizeBackendTypeIndex(item.typeIndex)) continue;
+      const key = `${item.citationType}:${item.typeIndex}`;
+      const hits = candidates.get(key);
+      if (hits) hits.push(item);
+      else candidates.set(key, [item]);
+    }
+  }
+  // A private citation takes precedence. A conflict within that answer must
+  // stay unresolved, even if the shared panel has a hit with the same number.
+  const lookup = shared ? buildCitationLookup(shared) : new Map<string, UnifiedSourceItem>();
+  for (const [key, hits] of candidates) {
+    const target = chooseCitationHit(hits);
+    if (target) lookup.set(key, target);
+    else lookup.delete(key);
+  }
+  return lookup;
+}
+
+/** 按 [类型-N] 的类型内 1-based 序号解析来源，未命中或有歧义时返回 null。 */
 export function resolveCitationSource(
   bundle: UnifiedSourceBundle | null | undefined,
   type: string,
   index: number
 ): UnifiedSourceItem | null {
-  if (!bundle || !Number.isFinite(index) || index < 1) {
-    return null;
-  }
-  for (const group of bundle.groups) {
-    for (const item of group.items) {
-      if (item.citationType === type && item.typeIndex === index) {
-        return item;
-      }
-    }
-  }
-  return null;
+  if (!bundle || !Number.isSafeInteger(index) || index < 1) return null;
+  return buildCitationLookup(bundle).get(`${type}:${index}`) ?? null;
 }
 
 /**
@@ -881,33 +879,13 @@ export function resolveCitationSource(
  * @param sharedContext - SharedContext 对象
  * @returns UnifiedSourceBundle 或 null
  */
-/** SharedContext 中各来源数组的元素形状（多变体共享检索结果） */
-interface SharedContextSource {
-  title?: string;
-  snippet?: string;
-  url?: string;
-  score?: number;
-  metadata?: Record<string, unknown>;
-  sourceId?: string;
-  resourceId?: string;
-  resourceType?: string;
-  pageIndex?: number;
-  imageUrl?: string;
-  imageCitation?: string;
-  chunkIndex?: number;
-  sourceType?: string;
-  /** 后端 Citation Ledger 字段（存在即信任） */
-  citationTag?: string;
-  typeIndex?: number;
-}
-
 export function extractSourcesFromSharedContext(
   sharedContext: {
-    ragSources?: SharedContextSource[];
-    memorySources?: SharedContextSource[];
-    graphSources?: SharedContextSource[];
-    webSearchSources?: SharedContextSource[];
-    multimodalSources?: SharedContextSource[];
+    ragSources?: RetrievalSourceRecord[];
+    memorySources?: RetrievalSourceRecord[];
+    graphSources?: RetrievalSourceRecord[];
+    webSearchSources?: RetrievalSourceRecord[];
+    multimodalSources?: RetrievalSourceRecord[];
   } | undefined
 ): UnifiedSourceBundle | null {
   if (!sharedContext) {
@@ -918,7 +896,7 @@ export function extractSourcesFromSharedContext(
 
   // 处理每种来源类型
   const sourceTypeMap: Array<{
-    sources: SharedContextSource[] | undefined;
+    sources: RetrievalSourceRecord[] | undefined;
     origin: string;
     providerId: string;
     providerLabelKey: string;
@@ -959,49 +937,16 @@ export function extractSourcesFromSharedContext(
     if (!sources || sources.length === 0) continue;
 
     sources.forEach((source, index) => {
-      const metadata = source.metadata || {};
-      const sourceId = source.sourceId
-        || (metadata.sourceId as string | undefined)
-        || (metadata.source_id as string | undefined);
-      const resourceId = source.resourceId
-        || (metadata.resourceId as string | undefined)
-        || (metadata.resource_id as string | undefined);
-      const resourceType = source.resourceType
-        || (metadata.resourceType as string | undefined)
-        || (metadata.resource_type as string | undefined);
-      const pageIndex = source.pageIndex
-        ?? (metadata.pageIndex as number | undefined)
-        ?? (metadata.page_index as number | undefined);
-      const imageUrl = source.imageUrl
-        || (metadata.imageUrl as string | undefined)
-        || (metadata.image_url as string | undefined);
-      const imageCitation = source.imageCitation
-        || (metadata.imageCitation as string | undefined)
-        || (metadata.image_citation as string | undefined);
-      const chunkIndex = source.chunkIndex
-        ?? (metadata.chunkIndex as number | undefined)
-        ?? (metadata.chunk_index as number | undefined);
-      const sourceType = source.sourceType
-        || (metadata.sourceType as string | undefined)
-        || (metadata.source_type as string | undefined);
-      // 后端 Citation Ledger：存在即信任（finalize 阶段消费）
-      const citationTag = source.citationTag
-        || (metadata.citationTag as string | undefined)
-        || (metadata.citation_tag as string | undefined);
-      const backendTypeIndex = normalizeBackendTypeIndex(
-        source.typeIndex ?? metadata.typeIndex ?? metadata.type_index
-      );
-      const path = (metadata.path as string | undefined) || (metadata.resourcePath as string | undefined);
-      const memoryDocumentId =
-        origin === 'memory'
-          ? sourceId
-            || (metadata.note_id as string | undefined)
-            || (metadata.noteId as string | undefined)
-            || (metadata.document_id as string | undefined)
-            || (metadata.memory_id as string | undefined)
-          : undefined;
+      if (!source || typeof source !== 'object') return;
+      const metadata = source.metadata ?? {};
+      const fields = readCitationFields(source);
+      const { resourceId, resourceType, pageIndex, imageUrl, imageCitation, chunkIndex,
+        sourceType, citationTag, typeIndex, timeRange, mediaCitation, path } = fields;
+      const group = origin === 'graph' ? origin : resolveSourceGroupType(origin, sourceType, citationTag);
+      const memoryDocumentId = group === 'memory' ? fields.sourceId || fields.noteId : undefined;
+      const sourceId = fields.sourceId || memoryDocumentId;
       const documentId =
-        origin === 'memory'
+        group === 'memory'
           ? memoryDocumentId || ''
           : (metadata.document_id as string | undefined)
             || (metadata.documentId as string | undefined)
@@ -1013,7 +958,7 @@ export function extractSourcesFromSharedContext(
         chunk_text: source.snippet || '',
         score: source.score || 0,
         chunk_index: chunkIndex ?? index,
-        origin,
+        origin: group,
         provider_id: providerId,
         provider_label: providerLabelKey,
         url: source.url,
@@ -1027,7 +972,7 @@ export function extractSourcesFromSharedContext(
         snippet: source.snippet || '',
         score: source.score,
         link: source.url,
-        origin: origin as UnifiedSourceItem['origin'],
+        origin: group,
         providerId,
         providerLabel: providerLabelKey,
         raw,
@@ -1039,7 +984,10 @@ export function extractSourcesFromSharedContext(
         imageUrl,
         imageCitation,
         citationTag,
-        typeIndex: backendTypeIndex,
+        typeIndex,
+        chunkIndex,
+        timeRange,
+        mediaCitation,
       });
     });
   }

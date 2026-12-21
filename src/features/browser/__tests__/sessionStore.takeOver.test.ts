@@ -441,6 +441,7 @@ describe('sessionStore ControlMode R2-10', () => {
   it('resumeAgentControl dispatches handback event once, rejects concurrent duplicate handback, and cancelHandback keeps user control', async () => {
     const handoff = {
       handoffId: 's1:handoff:1',
+      browserSessionId: 's1',
       chatSessionId: 'chat-1',
       messageId: 'msg-assist-1',
       variantId: 'var-1',
@@ -654,6 +655,7 @@ describe('sessionStore ControlMode R2-10', () => {
       sessionId: 'chat-dedup-1',
       messageId: 'msg_a9',
       variantId: 'var_9',
+      streamRequestId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i),
       options: expect.objectContaining({
         modelId: 'cfg_1',
         browserHandback: expect.objectContaining({

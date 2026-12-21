@@ -1,6 +1,7 @@
 import { nanoid } from 'nanoid';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import { CommandError } from '../../../kernel/api.ts';
+import { checkedEmbeddingBatch } from './vector-validation.ts';
 import { invalidState } from './lance-types.ts';
 import type { ChunkWithEmbedding, EmbeddingPipelineStore, EmbeddingProgressCallback, EmbeddingResult, EmbeddingRuntime, IndexChunksResult, TextChunk, VfsLanceRow } from '../api.ts';
 
@@ -77,16 +78,22 @@ export class VfsEmbeddingService {
       throw new Error(`生成嵌入向量失败: ${message(e)}`);
     }
     if (!vectors.length) throw new Error('嵌入 API 返回空结果');
-    return vectors[0]!.map(Math.fround);
+    throwIfAborted(signal);
+    return checkedEmbeddingBatch(vectors, 1)[0]!;
   }
   private async generateBatchWithRetry(
     texts: string[], modelId: string, start: number, end: number, total: number, signal?: AbortSignal | null,
   ): Promise<number[][]> {
     for (let attempt = 1; ; attempt++) {
       throwIfAborted(signal);
-      try { return (await this.runtime.callEmbeddingApi(texts, modelId)).map(v => v.map(Math.fround)); }
+      try { return await this.runtime.callEmbeddingApi([...texts], modelId); }
       catch (e) {
         throwIfAborted(signal);
+        const value = e instanceof CommandError ? e.value : e;
+        const details = value && typeof value === 'object' && 'details' in value ? value.details : null;
+        if (details && typeof details === 'object' && 'code' in details && details.code === 'INVALID_EMBEDDING_RESPONSE') {
+          throw new Error(`嵌入生成失败 (批次 ${start + 1}-${end}/${total}): ${message(e)}`);
+        }
         if (attempt >= 3) throw new Error(`嵌入生成失败 (批次 ${start + 1}-${end}/${total}): ${message(e)} (已重试 3 次)`);
         const backoffMs = 400 * 2 ** (attempt - 1);
         this.logger?.warn(
@@ -99,13 +106,14 @@ export class VfsEmbeddingService {
   async generateEmbeddingsBatch(texts: string[], signal?: AbortSignal | null): Promise<number[][]> {
     if (!texts.length) return [];
     throwIfAborted(signal);
+    texts = [...texts];
     const id = await this.getEmbeddingModelId(), result: number[][] = [];
     for (let start = 0; start < texts.length; start += this.batchSize) {
       throwIfAborted(signal);
       const end = Math.min(start + this.batchSize, texts.length), batch = texts.slice(start, end);
       const vectors = await this.generateBatchWithRetry(batch, id, start, end, texts.length, signal);
-      if (vectors.length !== batch.length) throw new Error(`嵌入数量不匹配: expected ${batch.length}, got ${vectors.length}`);
-      result.push(...vectors);
+      throwIfAborted(signal);
+      result.push(...checkedEmbeddingBatch(vectors, batch.length, result[0]?.length));
     }
     return result;
   }
@@ -114,16 +122,19 @@ export class VfsEmbeddingService {
   ): Promise<EmbeddingResult> {
     if (!chunks.length) return { chunks: [], embedding_dim: 0, model_config_id: '', model_name: '', model_fingerprint: '', modality: MODALITY_TEXT };
     throwIfAborted(signal);
+    // Freeze input before the first await to keep each vector bound to the
+    // exact text submitted, even if the caller subsequently edits its chunks.
+    chunks = chunks.map(chunk => ({ ...chunk }));
     const [id, model, fingerprint] = await this.getEmbeddingModelInfo(), result: ChunkWithEmbedding[] = [];
     let dim = 0;
     for (let start = 0; start < chunks.length; start += this.batchSize) {
       throwIfAborted(signal);
       const end = Math.min(start + this.batchSize, chunks.length), batch = chunks.slice(start, end);
-      const vectors = await this.generateBatchWithRetry(batch.map(c => c.text), id, start, end, chunks.length, signal);
-      if (vectors.length !== batch.length) throw new Error(`嵌入数量不匹配: expected ${batch.length}, got ${vectors.length}`);
-      if (dim === 0 && vectors.length) dim = vectors[0]!.length;
-      vectors.forEach((v, i) => { if (dim > 0 && v.length !== dim) throw new Error(`嵌入维度不一致: 期望 ${dim}, 第 ${start + i} 个向量为 ${v.length}`); });
-      batch.forEach((chunk, i) => result.push({ chunk: { ...chunk }, embedding: vectors[i]! }));
+      const raw = await this.generateBatchWithRetry(batch.map(c => c.text), id, start, end, chunks.length, signal);
+      throwIfAborted(signal);
+      const vectors = checkedEmbeddingBatch(raw, batch.length, dim || undefined);
+      dim = vectors[0]!.length;
+      batch.forEach((chunk, i) => result.push({ chunk, embedding: vectors[i]! }));
       progress?.(end, chunks.length);
     }
     return { chunks: result, embedding_dim: dim, model_config_id: id, model_name: model, model_fingerprint: fingerprint, modality: MODALITY_TEXT };

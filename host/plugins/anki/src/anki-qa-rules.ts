@@ -3,6 +3,7 @@
  *
  * 由 `anki-qa-lint.ts` 的编排入口按 `LintConfig` 逐项调用。
  */
+import { inspectCloze } from '../../../../contracts/anki-cloze.ts';
 import { LintIssue, QA_FLAGS_FIELD, type CardLintInput, type LintConfig } from './anki-qa-types.ts';
 import {
   ALPHANUMERIC,
@@ -10,7 +11,6 @@ import {
   formatFixed0,
   isAsciiAlphanumeric,
   isAsciiAlphabetic,
-  isAsciiDigit,
   isCjk,
   normalizeForCompare,
   stripHtml,
@@ -25,13 +25,12 @@ import {
  * cloze 卡（Text 字段含 `{{c` 挖空）允许 back 为空——答案在挖空里。
  */
 export function lintEmptyFields(input: CardLintInput, issues: LintIssue[]): void {
-  const hasClozeText =
-    input.text !== null ? input.text.includes('{{c') && input.text.trim() !== '' : false;
+  const hasClozeText = inspectCloze(input.text).indices.length > 0;
 
   if (input.front.trim() === '' && !hasClozeText) {
     issues.push(LintIssue.new('empty_front', 'front', 'front 为空或纯空白', 'error'));
   }
-  if (input.back.trim() === '' && !hasClozeText && !input.front.includes('{{c')) {
+  if (input.back.trim() === '' && !hasClozeText && !inspectCloze(input.front).indices.length) {
     issues.push(LintIssue.new('empty_back', 'back', 'back 为空或纯空白', 'error'));
   }
 }
@@ -45,72 +44,6 @@ export function lintFrontBackIdentical(input: CardLintInput, issues: LintIssue[]
   }
 }
 
-/** cloze 语法扫描结果。 */
-interface ClozeScan {
-  /** 合法挖空数（`{{cN::非空内容}}`） */
-  valid: number;
-  /** 空挖空（`{{c1::}}` 或 `{{c1::   }}`） */
-  empty: number;
-  /** 非法序号（`{{c0::x}}`、`{{cabc::x}}`） */
-  badIndex: number;
-  /** `{{c` 开头但没有配对 `}}` 收尾 */
-  unclosed: number;
-}
-
-/**
- * 手写扫描器（不用 regex 以精确处理嵌套 `}}` 边界）：
- * 逐个定位 `{{c`，解析 `数字::内容}}`。
- *
- * 索引均为 UTF-16 偏移（搜索 token 全为 ASCII，切分点必然落在字符边界上，
- * 等价于 Rust 的字节索引）；跳转始终前进，保证不会死循环。
- */
-function scanCloze(s: string): ClozeScan {
-  const scan: ClozeScan = { valid: 0, empty: 0, badIndex: 0, unclosed: 0 };
-  let i = 0;
-  for (;;) {
-    const start = s.indexOf('{{c', i);
-    if (start < 0) break;
-    const bodyStart = start + 3;
-    // 解析数字序号
-    let digitsEnd = bodyStart;
-    while (digitsEnd < s.length && isAsciiDigit(s.charCodeAt(digitsEnd))) {
-      digitsEnd += 1;
-    }
-    const digits = s.slice(bodyStart, digitsEnd);
-    // 序号后必须紧跟 "::"
-    if (!s.startsWith('::', digitsEnd)) {
-      // 不是 cloze 语法（如 {{correct}} 模板变量），跳过这个 "{{c"
-      i = bodyStart;
-      continue;
-    }
-    const contentStart = digitsEnd + 2;
-    const close = s.indexOf('}}', contentStart);
-    if (close >= 0) {
-      const content = s.slice(contentStart, close);
-      const indexOk = isU32Index(digits);
-      if (!indexOk) {
-        scan.badIndex += 1;
-      } else if (content.trim() === '') {
-        scan.empty += 1;
-      } else {
-        scan.valid += 1;
-      }
-      i = close + 2;
-    } else {
-      scan.unclosed += 1;
-      i = contentStart;
-    }
-  }
-  return scan;
-}
-
-/** `digits.parse::<u32>().map(|n| n >= 1)`：非空、可解析为 u32、且 ≥ 1。 */
-function isU32Index(digits: string): boolean {
-  if (digits === '') return false;
-  const parsed = Number(digits);
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 0xffff_ffff;
-}
-
 /**
  * 规则 3：cloze `{{cN::...}}` 未配对 / 空挖空 / 非法序号。
  * 检查对象：Text 字段（优先）+ front（有些模型把 cloze 写进 front）。
@@ -121,10 +54,10 @@ export function lintCloze(input: CardLintInput, issues: LintIssue[]): void {
     ['front', input.front],
   ];
   for (const [field, content] of targets) {
-    if (!content.includes('{{c')) {
+    if (!/\{\{c/i.test(content)) {
       continue;
     }
-    const scan = scanCloze(content);
+    const scan = inspectCloze(content);
     if (scan.unclosed > 0) {
       issues.push(
         LintIssue.new(
@@ -154,7 +87,7 @@ export function lintCloze(input: CardLintInput, issues: LintIssue[]): void {
     // 交由占位符规则处理，这里不报
   }
   // Text 字段存在但没有任何合法挖空 → cloze 卡不可复习
-  if (input.text !== null && input.text.trim() !== '' && !input.text.includes('{{c')) {
+  if (input.text !== null && input.text.trim() !== '' && !/\{\{c/i.test(input.text)) {
     issues.push(
       LintIssue.new(
         'cloze_missing',

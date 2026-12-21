@@ -2,8 +2,13 @@ import type { TranslationRequest } from '../api.ts';
 
 // Rust char::is_whitespace uses Unicode White_Space, including NEL and excluding BOM.
 export const isWhitespace = (ch: string): boolean => /\p{White_Space}/u.test(ch);
-export const trim = (text: string): string => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
-export const trimEnd = (text: string): string => text.replace(/\p{White_Space}+$/u, '');
+// Scan backwards once. An unanchored whitespace run before $ repeatedly scans long interior padding.
+export function trimEnd(text: string): string {
+  let end = text.length;
+  while (end > 0 && isWhitespace(text[end - 1]!)) end--;
+  return text.slice(0, end);
+}
+export const trim = (text: string): string => trimEnd(text.replace(/^\p{White_Space}+/u, ''));
 export const charLength = (text: string): number => Array.from(text).length;
 export const tailChars = (text: string, count: number): string => Array.from(text).slice(Math.max(0, charLength(text) - count)).join('');
 export interface TextSegment { content: string; separator: string }
@@ -23,21 +28,53 @@ function splitParagraphs(text: string): TextSegment[] {
       if (next === '\n') newlines++;
     }
     if (newlines < 2) { content += separator; continue; }
-    if (content) { parts.push({ content, separator }); content = ''; }
-    else if (parts.length) parts[parts.length - 1]!.separator += separator;
+    if (parts.length && !trim(content)) parts[parts.length - 1]!.separator += content + separator;
+    else if (content) parts.push({ content, separator });
+    content = '';
   }
   if (content) parts.push({ content, separator: '' });
   return parts;
 }
 
+function splitLongSentence(sentence: string, target: number): string[] {
+  // Keep combining marks and ZWJ sequences together even when a hard split is necessary.
+  const units = typeof Intl.Segmenter === 'function'
+    ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(sentence), part => part.segment)
+    : Array.from(sentence);
+  const lengths = units.map(unit => unit.length === 1 ? 1 : charLength(unit));
+  const pack = (wholeWords: boolean): string[] | null => {
+    const parts: string[] = [];
+    for (let start = 0; start < units.length;) {
+      let end = start;
+      let used = 0;
+      while (end < units.length && (end === start || used + lengths[end]! <= target)) {
+        used += lengths[end++]!;
+      }
+      if (wholeWords && end < units.length && !isWhitespace(units[end]!)) {
+        while (end > start && !isWhitespace(units[end - 1]!)) end--;
+        if (end === start) return null;
+      }
+      parts.push(units.slice(start, end).join(''));
+      start = end;
+    }
+    return parts;
+  };
+  // Do not increase the number of provider requests just to move a word boundary.
+  const wrapped = pack(true);
+  if (wrapped && wrapped.length <= Math.ceil(charLength(sentence) / target)) return wrapped;
+  return pack(false)!;
+}
+
 function sentenceChunks(text: string, target: number): TextSegment[] {
   const sentences: string[] = [];
-  let current = '';
-  for (const ch of text) {
-    current += ch;
-    if ('。！？；.!?;\n'.includes(ch)) { sentences.push(current); current = ''; }
+  let start = 0;
+  // A dot inside a number, name or URL is not a sentence boundary.
+  for (const match of text.matchAll(/[。！？；!?;\n]|\.(?!\S)/gu)) {
+    const end = match.index + 1;
+    sentences.push(text.slice(start, end));
+    start = end;
   }
-  if (current) sentences.push(current);
+  if (start < text.length) sentences.push(text.slice(start));
   const chunks: TextSegment[] = [];
   let buffer = '';
   let count = 0;
@@ -47,26 +84,21 @@ function sentenceChunks(text: string, target: number): TextSegment[] {
     if (count > 0 && count + n > target) flush();
     if (n > target * 2) {
       if (buffer) flush();
-      let piece = '';
-      let pieceCount = 0;
-      for (const ch of sentence) {
-        piece += ch;
-        if (++pieceCount >= target) {
-          chunks.push({ content: piece, separator: '' }); piece = ''; pieceCount = 0;
-        }
-      }
-      if (piece) chunks.push({ content: piece, separator: '' });
+      for (const content of splitLongSentence(sentence, target)) chunks.push({ content, separator: '' });
     } else { buffer += sentence; count += n; }
   }
   if (buffer) flush();
-  for (let i = 1; i < chunks.length; i++) {
-    const leading = chunks[i]!.content.match(/^\p{White_Space}+/u)?.[0] ?? '';
-    if (leading) {
-      chunks[i]!.content = chunks[i]!.content.slice(leading.length);
-      chunks[i - 1]!.separator = leading;
+  const nonEmpty: TextSegment[] = [];
+  for (const chunk of chunks) {
+    const previous = nonEmpty.at(-1);
+    const leading = chunk.content.match(/^\p{White_Space}+/u)?.[0] ?? '';
+    if (leading && previous) {
+      previous.separator += leading;
+      chunk.content = chunk.content.slice(leading.length);
     }
+    if (trim(chunk.content)) nonEmpty.push(chunk);
   }
-  return chunks.filter(chunk => trim(chunk.content) !== '');
+  return nonEmpty;
 }
 
 /** dstu-translation-core/policy.rs:137-197; leading empty paragraphs are discarded. */
@@ -81,12 +113,22 @@ export function buildSegments(text: string, target: number): TextSegment[] {
     const n = charLength(paragraph.content);
     if (n > target * 2) {
       if (content) flush(); else separator = '';
-      const chunks = sentenceChunks(paragraph.content, target);
-      if (chunks.length) chunks[chunks.length - 1]!.separator = paragraph.separator;
+      // A whole chunk of indentation would otherwise be discarded before the first word.
+      const previous = segments.at(-1);
+      let body = paragraph.content;
+      if (previous && trim(previous.content)) {
+        const indent = body.match(/^\p{White_Space}+/u)?.[0] ?? '';
+        previous.separator += indent;
+        body = body.slice(indent.length);
+      }
+      const chunks = sentenceChunks(body, target);
+      const last = chunks.at(-1);
+      if (last) last.separator = paragraph.separator ? last.separator + paragraph.separator : '';
       segments.push(...chunks);
       continue;
     }
-    if (count > 0 && count + n > target) flush();
+    // Separators may themselves span thousands of characters in extracted documents.
+    if (count > 0 && (count + n > target || count + charLength(separator) + n > target * 2)) flush();
     if (count > 0) { content += separator; count += charLength(separator); }
     separator = paragraph.separator;
     content += paragraph.content;

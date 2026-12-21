@@ -7,6 +7,7 @@
  * - 键盘：可访问性排序
  */
 
+import { useMemo } from 'react';
 import { KeyboardSensor, MouseSensor, TouchSensor, useSensor, useSensors } from '@dnd-kit/core';
 import { sortableKeyboardCoordinates } from '@dnd-kit/sortable';
 
@@ -34,17 +35,18 @@ export const SHELL_SAFE_AUTO_SCROLL = {
   },
 };
 
+const touchOptions = {
+  activationConstraint: { delay: TOUCH_DRAG_DELAY_MS, tolerance: TOUCH_DRAG_TOLERANCE_PX },
+};
+const keyboardOptions = { coordinateGetter: sortableKeyboardCoordinates };
+
 export function useTouchFriendlyDndSensors(options?: { mouseDistance?: number }) {
-  const mouseDistance = options?.mouseDistance ?? 8;
+  const distance = options?.mouseDistance ?? 8;
+  // useSensor 按配置对象引用缓存。滚动时重建配置会让 DndContext 通知每个可拖动行重新渲染。
+  const mouseOptions = useMemo(() => ({ activationConstraint: { distance } }), [distance]);
   return useSensors(
-    useSensor(MouseSensor, {
-      activationConstraint: { distance: mouseDistance },
-    }),
-    useSensor(TouchSensor, {
-      activationConstraint: { delay: TOUCH_DRAG_DELAY_MS, tolerance: TOUCH_DRAG_TOLERANCE_PX },
-    }),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    }),
+    useSensor(MouseSensor, mouseOptions),
+    useSensor(TouchSensor, touchOptions),
+    useSensor(KeyboardSensor, keyboardOptions),
   );
 }

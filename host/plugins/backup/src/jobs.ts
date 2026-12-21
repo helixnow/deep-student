@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, extname } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { CommandError } from '../../../kernel/api.ts';
@@ -9,6 +9,7 @@ import type {
   BackupJobSummary, JobCheckpoint, PersistedJob, ImportProgress,
 } from '../api.ts';
 import { ioMessage, utcNow } from './io.ts';
+import { assertPrivateBackupRoot, backupDir, validateBackupId } from './paths.ts';
 import {
   backupPhaseStageCode, formatBackupProgressMessage, inferBackupProgressMessageKey, resolveBackupLocale,
 } from './progress-messages.ts';
@@ -70,7 +71,7 @@ export function parseJobParams(value: unknown): BackupJobParams {
     include_assets: field(obj, 'include_assets') === undefined ? false : boolean(field(obj, 'include_assets')),
     include_checksums: field(obj, 'include_checksums') === undefined ? false : boolean(field(obj, 'include_checksums')),
   };
-  for (const name of ['backup_type', 'base_version', 'zip_path', 'backup_id', 'output_path'] as const) {
+  for (const name of ['backup_type', 'base_version', 'zip_path', 'zip_revision', 'backup_id', 'output_path'] as const) {
     const v = field(obj, name);
     if (v != null) result[name] = text(v);
   }
@@ -85,6 +86,15 @@ export function parseJobParams(value: unknown): BackupJobParams {
   }
   return result;
 }
+
+// A ZIP export cannot be replayed by the ordinary backup worker. Its password
+// and the user's file selection are deliberately not recoverable from disk.
+export function isZipExportCheckpoint(job: Pick<PersistedJob, 'kind' | 'params'>): boolean {
+  if (job.kind !== 'export' || !job.params || typeof job.params !== 'object') return false;
+  const params = job.params as Record<string, unknown>;
+  return (params.output_path ?? params.outputPath ?? params.zip_path ?? params.zipPath) != null;
+}
+
 function parseCheckpoint(value: unknown): JobCheckpoint {
   const obj = record(value);
   const checkpoint: JobCheckpoint = {
@@ -130,7 +140,9 @@ export class Jobs implements BackupJobManager {
       this._disposed = true;
       for (const timer of this._timers) clearTimeout(timer);
       this._timers.clear();
-      for (const state of this._states.values()) if (!terminal(state.event.status)) state.cancelled = true;
+      for (const state of this._states.values()) {
+        if (state.event.cancellable && !terminal(state.event.status)) state.cancelled = true;
+      }
     });
   }
   createJob(kind: BackupJobKind): BackupJobContext { return this.createJobWithId(randomUUID(), kind); }
@@ -146,6 +158,9 @@ export class Jobs implements BackupJobManager {
     const state = this._states.get(id);
     if (!state || state.cancelled || !state.event.cancellable || terminal(state.event.status)) return false;
     state.cancelled = true;
+    // The worker may still be writing an entry when the process exits. A user
+    // cancellation must not look like an interrupted import on the next start.
+    if (state.checkpoint && state.params?.zip_path) this._persistQuietly(id);
     return true;
   }
   /** Publication cannot be undone by a cancellation request once the cutover starts. */
@@ -166,7 +181,7 @@ export class Jobs implements BackupJobManager {
       ...(e.started_at === undefined ? {} : { started_at: e.started_at }),
       ...(e.finished_at === undefined ? {} : { finished_at: e.finished_at }),
       ...(e.result === undefined ? {} : { result: e.result }),
-      resumable: e.status === 'failed' && state.checkpoint !== undefined });
+      resumable: e.status === 'failed' && e.result?.resumable_job_id === id });
   }
   listJobs(): BackupJobSummary[] { return [...this._states.keys()].map(id => this.getJob(id)!); }
   _update(id: string, status: BackupJobStatus, phase: BackupJobPhase, progress: number, message: string | null,
@@ -189,8 +204,9 @@ export class Jobs implements BackupJobManager {
     } else if (terminal(status)) {
       // Only the accepted transition owns the checkpoint. A timeout can be followed by a late cancel.
       state.event.finished_at = utcNow();
-      if (status === 'failed') this._persistQuietly(id);
-      else {
+      if (status === 'failed') {
+        if (!this._persistQuietly(id) && state.event.result) state.event.result.resumable_job_id = null;
+      } else {
         this._deleteQuietly(id);
         this.scheduleJobRemoval(id);
       }
@@ -201,7 +217,7 @@ export class Jobs implements BackupJobManager {
     const state = this._states.get(id);
     if (!state || this._disposed) return;
     const event = structuredClone(state.event);
-    event.cancellable = event.cancellable && !terminal(event.status);
+    event.cancellable = event.cancellable && !state.cancelled && !terminal(event.status);
     event.eta_seconds = null;
     if (event.progress > 0 && event.progress < 100 && state.startedInstant !== undefined) {
       const elapsed = Math.fround((performance.now() - state.startedInstant) / 1000);
@@ -225,7 +241,9 @@ export class Jobs implements BackupJobManager {
     const state = this._states.get(id);
     if (!state) throw new CommandError(`任务不存在: ${id}`);
     const e = state.event;
-    const persisted: PersistedJob = { job_id: id, kind: e.kind, status: e.status, phase: e.phase,
+    const cancelling = state.cancelled && !terminal(e.status);
+    const persisted: PersistedJob = { job_id: id, kind: e.kind,
+      status: cancelling ? 'cancelled' : e.status, phase: cancelling ? 'cancelled' : e.phase,
       progress: e.progress, created_at: e.created_at, params: state.params ?? null,
       ...(e.started_at === undefined ? {} : { started_at: e.started_at }),
       ...(state.checkpoint === undefined ? {} : { checkpoint: state.checkpoint }),
@@ -246,11 +264,42 @@ export class Jobs implements BackupJobManager {
     for (const name of entries) {
       const path = join(this._persistDir, name);
       try {
-        if (extname(path) !== '.json' || !statSync(path).isFile()) continue;
-        jobs.push(parsePersistedJob(JSON.parse(readFileSync(path, 'utf8'))));
+        if (extname(path) !== '.json' || !lstatSync(path).isFile()) continue;
+        const job = parsePersistedJob(JSON.parse(readFileSync(path, 'utf8')));
+        if (name !== `${job.job_id}.json` || validateBackupId(job.job_id) !== job.job_id) continue;
+        if (this.interruptedImport(job)) {
+          job.phase = 'failed';
+          job.status = 'failed';
+          job.error_message = formatBackupProgressMessage(resolveBackupLocale(this._ctx), 'zip.import.interrupted');
+        }
+        jobs.push(job);
       } catch (e) { this._warn(`读取持久化任务失败 ${path}`, e); }
     }
     return jobs;
+  }
+  private interruptedImport(job: PersistedJob): boolean {
+    if (job.kind !== 'import' || job.status !== 'running' || !job.checkpoint || this._states.has(job.job_id)) return false;
+    const params = parseJobParams(job.params);
+    if (!params.zip_path || !params.backup_id) return false;
+    const base = this._ctx.app.dataDir;
+    const root = backupDir(base);
+    const stage = join(root, '.importing', job.job_id);
+    // A published directory must never be re-imported if the process stopped
+    // between rename and deleting the checkpoint. Do not adopt arbitrary paths.
+    if (job.checkpoint.partial_output !== stage || lstatSync(join(root, validateBackupId(params.backup_id)), { throwIfNoEntry: false })
+      || !lstatSync(join(root, '.importing'), { throwIfNoEntry: false })?.isDirectory()
+      || !lstatSync(stage, { throwIfNoEntry: false })?.isDirectory()) return false;
+    assertPrivateBackupRoot(base);
+    const lock = join(base, 'recovery', '.data-governance-operation.lock');
+    if (existsSync(lock)) {
+      const owner = JSON.parse(readFileSync(lock, 'utf8'));
+      if (owner.operation_id === job.job_id) {
+        // Same liveness check as acquireProcessOperationLockAt. Signal 0 only probes the PID.
+        try { process.kill(owner.process_id, 0); return false; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return false; }
+      }
+    }
+    return true;
   }
   deletePersistedJob(id: string): void {
     const path = join(this._persistDir, `${id}.json`);
@@ -272,7 +321,8 @@ export class Jobs implements BackupJobManager {
     return ctx;
   }
   listResumableJobs(): PersistedJob[] {
-    return this.loadPersistedJobs().filter(job => job.status === 'failed' && job.checkpoint != null && this.canRestore(job.job_id));
+    return this.loadPersistedJobs().filter(job => job.status === 'failed' && job.checkpoint != null
+      && this.canRestore(job.job_id) && !isZipExportCheckpoint(job));
   }
   cleanupFinishedPersistedJobs(): number {
     let cleaned = 0;
@@ -306,19 +356,33 @@ export class Jobs implements BackupJobManager {
       }
     }
   }
-  markFailure(id: string, error: string): void {
-    const e = this._states.get(id)?.event;
+  markFailure(id: string, error: string, stats?: BackupJobResultPayload['stats']): void {
+    const state = this._states.get(id);
+    const e = state?.event;
     this._update(id, 'failed', 'failed', e?.progress ?? 0, error, e?.processed_items ?? 0, e?.total_items ?? 0,
-      { success: false, output_path: null, message: null, error, duration_ms: null, requires_restart: false, resumable_job_id: id });
+      { success: false, output_path: null, message: null, error, duration_ms: null, requires_restart: false,
+        resumable_job_id: state?.checkpoint && !isZipExportCheckpoint({ kind: state.event.kind, params: state.params }) ? id : null,
+        ...(stats === undefined ? {} : { stats }) });
   }
-  markCancelled(id: string, message: string | null): void {
+  markCancelled(id: string, message: string | null, stats?: BackupJobResultPayload['stats']): void {
     const locale = resolveBackupLocale(this._ctx);
     this._update(id, 'cancelled', 'cancelled', 0, message, 0, 0,
-      { success: false, output_path: null, message, error: formatBackupProgressMessage(locale, 'backup.job_cancelled'), duration_ms: null, requires_restart: false });
+      { success: false, output_path: null, message, error: formatBackupProgressMessage(locale, 'backup.job_cancelled'),
+        duration_ms: null, requires_restart: false, ...(stats === undefined ? {} : { stats }) });
   }
   _warn(message: string, error: unknown): void { this._ctx.logger('backup').warn(`${message}: ${ioMessage(error)}`); }
-  _persistQuietly(id: string): void { try { this.persistJob(id); } catch (e) { this._warn('持久化任务时出错', e); } }
-  _deleteQuietly(id: string): void { try { this.deletePersistedJob(id); } catch (e) { this._warn('删除持久化任务时出错', e); } }
+  _persistQuietly(id: string): boolean {
+    try { this.persistJob(id); return true; }
+    catch (e) { this._warn('持久化任务时出错', e); return false; }
+  }
+  _deleteQuietly(id: string): void {
+    try { this.deletePersistedJob(id); }
+    catch (e) {
+      this._warn('删除持久化任务时出错', e);
+      // Never offer an old failure again if the final record can still be replaced.
+      this._persistQuietly(id);
+    }
+  }
 }
 
 class JobContext implements BackupJobContext {
@@ -341,8 +405,12 @@ class JobContext implements BackupJobContext {
   complete(message: string | null, processed: number, total: number, result: BackupJobResultPayload): void {
     if (this.current) this._manager._update(this.job_id, 'completed', 'completed', 100, message, processed, total, result);
   }
-  fail(error: string): void { if (this.current) this._manager.markFailure(this.job_id, error); }
-  cancelled(message: string | null): void { if (this.current) this._manager.markCancelled(this.job_id, message); }
+  fail(error: string, stats?: BackupJobResultPayload['stats']): void {
+    if (this.current) this._manager.markFailure(this.job_id, error, stats);
+  }
+  cancelled(message: string | null, stats?: BackupJobResultPayload['stats']): void {
+    if (this.current) this._manager.markCancelled(this.job_id, message, stats);
+  }
   emitLegacyProgress(progress: ImportProgress): void { if (this.active) this._manager.emitLegacyProgress(progress); }
   setParams(params: BackupJobParams): void {
     if (!this.active) return;

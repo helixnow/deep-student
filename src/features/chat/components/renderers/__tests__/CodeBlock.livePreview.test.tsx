@@ -256,3 +256,37 @@ describe('CodeBlock HTML live preview', () => {
     expect(screen.getByText('1,024')).toBeInTheDocument();
   });
 });
+
+describe('preview identity when a code block is reused', () => {
+  it('replaces equal-length SVG edits and never uses the old graphic for a failed retry', () => {
+    vi.useFakeTimers();
+    const svg = (source: string, streaming = true) => (
+      <CodeBlock className="language-svg" isStreaming={streaming}>{source}</CodeBlock>
+    );
+    const { container, rerender } = render(svg(SVG_HEAD + RECT_A));
+    expect(container.querySelector('rect')?.getAttribute('x')).toBe('0');
+    rerender(svg(SVG_HEAD + RECT_A.replace('x="0"', 'x="8"')));
+    act(() => { vi.advanceTimersByTime(SVG_STREAM_INTERVAL_MS + 5); });
+    expect(container.querySelector('rect')?.getAttribute('x')).toBe('8');
+    rerender(svg('retry interrupted', false));
+    expect(container.querySelector('.mermaid-content')).toBeNull();
+    expect(container.querySelector('pre code')?.textContent).toBe('retry interrupted');
+  });
+
+  it('keeps a keyboard-accessible expansion control and resets it for a replacement HTML document', () => {
+    const html = (body: string) => <CodeBlock className="language-html">{PAGE_HEAD + body + '</body></html>'}</CodeBlock>;
+    const { container, rerender } = render(html('original'));
+    const frame = container.querySelector('iframe')!;
+    Object.defineProperty(frame.contentDocument!.body, 'scrollHeight', { value: 1400 });
+    fireEvent.load(frame);
+    const expand = screen.getByRole('button', { name: /展开预览|Expand preview/ });
+    expand.focus();
+    fireEvent.click(expand);
+    expect(expand).toHaveFocus();
+    expect(expand).toHaveAttribute('aria-expanded', 'true');
+    expect(document.getElementById(expand.getAttribute('aria-controls')!)).toContainElement(frame);
+    rerender(html('edited'));
+    expect(container.querySelector('iframe[data-state="front"]')?.getAttribute('srcdoc')).toContain('edited');
+    expect(container.querySelector('[aria-expanded="true"]')).toBeNull();
+  });
+});

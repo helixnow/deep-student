@@ -1,9 +1,10 @@
-import React, { useRef, useState } from 'react';
+import React, { useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Camera, Check, Image as ImagePlus, CircleNotch, X } from '@phosphor-icons/react';
 import { isMobilePlatform } from '@/utils/platform';
 import type { Question } from '@/api/questionBankApi';
 import {
+  IMAGE_ANSWER_MIME_TYPES,
   decodeUserAnswer,
   encodeImageAnswerUserAnswer,
   isSubjectiveQuestionType,
@@ -44,6 +45,7 @@ interface Props {
 
 export function PracticeAnswerInput({ question, value, onChange, onUploadingChange, onPrimaryAction }: Props) {
   const { t } = useTranslation('practice');
+  const answerGroup = useId();
   const fileRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
   const numericInputRef = useRef<HTMLInputElement>(null);
@@ -126,7 +128,7 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
                 <input
                   className="sr-only"
                   type={multiple ? 'checkbox' : 'radio'}
-                  name={`answer-${question.id}`}
+                  name={answerGroup}
                   checked={checked}
                   onChange={() => {
                     if (!multiple) updateText(option.key);
@@ -150,7 +152,7 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
                 >
                   {option.key}
                 </span>
-                <div className="min-w-0 flex-1 pt-0.5 text-sm leading-relaxed text-foreground [&_.katex]:[font-size:1em] [&_.katex]:leading-normal [&_.katex-html]:align-baseline">
+                <div className="min-w-0 flex-1 pt-0.5 [overflow-wrap:anywhere] text-sm leading-relaxed text-foreground [&_.katex]:[font-size:1em] [&_.katex]:leading-normal [&_.katex-html]:align-baseline">
                   <MarkdownRenderer content={option.content} />
                 </div>
                 <Check
@@ -184,7 +186,7 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
                 <input
                   className="sr-only"
                   type="radio"
-                  name={`answer-${question.id}`}
+                  name={answerGroup}
                   checked={checked}
                   onChange={() => updateText(answer)}
                 />
@@ -213,7 +215,7 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
             );
           })}
         </div>
-      ) : question.questionType === 'fill_blank' && !images.length ? (
+      ) : question.questionType === 'fill_blank' ? (
         <FillBlankAnswer
           answers={Array.from({ length: count }, (_, i) => blanks[i] ?? '')}
           onChange={(next) =>
@@ -272,11 +274,11 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
         <div className="flex flex-wrap gap-2">
           {images.map((image, index) => (
             <DsButton
-              key={image.id}
+              key={`${image.id}:${index}`}
               variant="ghost"
               size="sm"
               onClick={() => {
-                const next = images.filter((i) => i.id !== image.id);
+                const next = images.filter((_, i) => i !== index);
                 onChange(next.length ? encodeImageAnswerUserAnswer(next, text) : text);
               }}
             >
@@ -291,7 +293,7 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
           <input
             ref={fileRef}
             type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif,image/heic,image/heif"
+            accept={IMAGE_ANSWER_MIME_TYPES.join(',')}
             multiple
             className="hidden"
             onChange={(event) => void upload(event.target.files)}
@@ -300,7 +302,7 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
             <input
               ref={cameraRef}
               type="file"
-              accept="image/*"
+              accept={IMAGE_ANSWER_MIME_TYPES.join(',')}
               capture="environment"
               className="hidden"
               onChange={(event) => void upload(event.target.files)}

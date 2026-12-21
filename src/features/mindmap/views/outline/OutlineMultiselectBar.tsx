@@ -121,7 +121,7 @@ const OutlineMultiselectBarImpl: React.FC<OutlineMultiselectBarProps> = ({
         ) : (
           <motion.div
             key="actions"
-            className="flex items-center gap-1"
+            className="outline-multiselect-actions flex items-center gap-1"
             initial={prefersReducedMotion ? false : { opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={prefersReducedMotion ? undefined : { opacity: 0 }}

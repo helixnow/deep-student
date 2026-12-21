@@ -288,6 +288,9 @@ async function uploadFileInner(deps: UploadFileDeps, params: VfsUploadFileParams
   deps.log.info('[VFS::handlers] vfs_upload_file: name=%s, mime_type=%s, folder_id=%s',
     params.name, params.mimeType, params.folderId ?? null);
 
+  if (typeof params.base64Content !== "string" || params.stagedUploadId !== undefined || params.duplicateMode === "independent") {
+    throw new Error("Staged uploads and independent copies require the VFS upload command.");
+  }
   const decoded = decodeBase64Standard(params.base64Content);
   if (decoded.error !== undefined) throw new Error(`Base64 decode failed: ${decoded.error}`);
   const content = new Uint8Array(decoded.bytes);

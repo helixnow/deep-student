@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApisTab } from '../ApisTab';
@@ -47,6 +47,8 @@ const vendor = (overrides: Partial<VendorConfig>): VendorConfig => ({
 
 interface RenderApisTabOptions {
   selectedVendor?: VendorConfig | null;
+  vendorLoadState?: 'loading' | 'failed' | 'ready';
+  retryLoadVendors?: () => void;
   openAICodexAuthenticated?: boolean;
 }
 
@@ -56,6 +58,8 @@ const renderApisTab = (sortedVendors: VendorConfig[], options: RenderApisTabOpti
   return render(
     <ApisTab
       vendors={sortedVendors}
+      vendorLoadState={options.vendorLoadState}
+      retryLoadVendors={options.retryLoadVendors}
       sortedVendors={sortedVendors}
       selectedVendor={selectedVendor}
       selectedVendorId={selectedVendor?.id ?? null}
@@ -101,6 +105,22 @@ const renderApisTab = (sortedVendors: VendorConfig[], options: RenderApisTabOpti
 describe('ApisTab vendor list icons', () => {
   beforeEach(() => {
     i18nMock.language = 'en-US';
+  });
+
+  it('does not offer to create the first provider on a pending or failed read', () => {
+    const retry = vi.fn();
+    const loading = renderApisTab([], { vendorLoadState: 'loading' });
+    expect(screen.queryByText('settings:vendor_panel.empty_vendors')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'settings:vendor_panel.add_vendor_button' })).not.toBeInTheDocument();
+    loading.unmount();
+    const failed = renderApisTab([], { vendorLoadState: 'failed', retryLoadVendors: retry });
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'common:retry' }));
+    expect(retry).toHaveBeenCalledOnce();
+    failed.unmount();
+    renderApisTab([], { vendorLoadState: 'ready' });
+    expect(screen.getByText('settings:vendor_panel.empty_vendors')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'settings:vendor_panel.add_vendor_button' })).toBeEnabled();
   });
 
   it('renders the Codex OAuth vendor with the ChatGPT icon and preserves its auth tone', () => {

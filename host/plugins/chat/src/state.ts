@@ -28,7 +28,11 @@ export class AgentKillSwitch {
   }
 }
 
-export interface StreamRegistration { readonly token: AbortController; readonly generation: bigint; }
+export interface StreamRegistration {
+  readonly token: AbortController;
+  readonly generation: bigint;
+  readonly continuation?: { streamRequestId?: string; messageId: string; variantId?: string };
+}
 
 /** Rust state.rs: each mutation runs synchronously, matching the Mutex critical section. */
 export class ChatV2State {
@@ -80,9 +84,9 @@ export class ChatV2State {
     return token;
   }
   tryRegisterStream(id: string): AbortController | null { return this.tryRegisterStreamOwned(id)?.token ?? null; }
-  tryRegisterStreamOwned(id: string): StreamRegistration | null {
+  tryRegisterStreamOwned(id: string, continuation?: StreamRegistration['continuation']): StreamRegistration | null {
     if (this.killSwitch.isTripped() || this.hasActiveStream(id)) return null;
-    const registration = { token: new AbortController(), generation: this.allocateGeneration() };
+    const registration = { token: new AbortController(), generation: this.allocateGeneration(), continuation };
     this._active.set(id, registration);
     return registration;
   }
@@ -93,9 +97,24 @@ export class ChatV2State {
     if (!token.signal.aborted) this._active.set(id, registration);
     return registration;
   }
-  cancelStream(id: string): boolean {
+  streamRequestId(id: string, generation: number | null): string | undefined {
+    const active = this._active.get(id);
+    return active && Number(active.generation) === generation ? active.continuation?.streamRequestId : undefined;
+  }
+  activeStreamDetails(id: string) {
+    if (!this.hasActiveStream(id)) return false;
+    const { generation, continuation } = this._active.get(id)!;
+    return {
+      streamGeneration: Number(generation),
+      ...(continuation && { messageId: continuation.messageId }),
+      ...(continuation?.variantId && { variantId: continuation.variantId }),
+    };
+  }
+  cancelStream(id: string, expected?: { streamRequestId?: string; streamGeneration?: number }): boolean {
     const active = this._active.get(id);
     if (!active) return false;
+    if (expected?.streamRequestId !== undefined && active.continuation?.streamRequestId !== expected.streamRequestId) return false;
+    if (expected?.streamGeneration !== undefined && Number(active.generation) !== expected.streamGeneration) return false;
     this._active.delete(id);
     active.token.abort();
     return true;

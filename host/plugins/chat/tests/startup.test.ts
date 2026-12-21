@@ -5,7 +5,8 @@ import plugin from '../index.ts';
 import { databaseFixture, vfsStub } from './database-fixture.ts';
 import { newSession } from '../src/types.ts';
 import { createSession } from '../repository/sessions.ts';
-import { createMessage } from '../repository/messages.ts';
+import { createMessage, getMessage } from '../repository/messages.ts';
+import { canRetryVariant } from '../src/variant-actions.ts';
 import { reconcileInterruptedBlocksOnStartup, INTERRUPTED_BY_RESTART_ERROR } from '../repository/startup.ts';
 
 describe('chat_v2 startup recovery', () => {
@@ -34,6 +35,21 @@ describe('chat_v2 startup recovery', () => {
   async function boot() {
     host = await createTestHost({ plugins: [logger, plugin], provide: { storage: f.storage, vfs: vfsStub } });
   }
+  it('makes unfinished variant reservations retryable after restart without changing finished versions', async () => {
+    const statuses = ['pending', 'streaming', 'success', 'cancelled', 'error'];
+    const variants = statuses.map((status, index) => ({ id: `var_${index}`, modelId: 'model',
+      blockIds: index === 1 ? ['blk_text'] : [], createdAt: 123, status }));
+    createMessage(f.db, { id: 'msg_reconcile', sessionId: 'sess_reconcile', role: 'assistant',
+      blockIds: ['blk_text'], timestamp: 1000, activeVariantId: 'var_1', variants });
+    insert('blk_text', 'content', 'running', '先说结论');
+    await boot();
+    const message = getMessage(f.db, 'msg_reconcile')!;
+    expect(message.activeVariantId).toBe('var_1');
+    expect(message.variants!.map(v => v.status)).toEqual(['cancelled', 'cancelled', ...statuses.slice(2)]);
+    expect(message.variants!.slice(0, 2).every(canRetryVariant)).toBe(true);
+    expect(message.variants![1]!.blockIds).toEqual(['blk_text']);
+    expect(status('blk_text').status).toBe('success');
+  });
   it('startup_reconcile_finishes_streamed_text_and_interrupts_the_rest', async () => {
     insert('blk_think', 'thinking', 'running', '推理到一半');
     insert('blk_text', 'content', 'running', '先说结论');

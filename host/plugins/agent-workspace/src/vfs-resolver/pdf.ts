@@ -1,10 +1,9 @@
 /**
  * PDF/教材文本格式化与多模态页面读取：移植 `chat_v2/vfs_resolver.rs`。
  */
-import * as fs from 'node:fs';
-import path from 'node:path';
+import { readPageBase64 } from './page-blob.ts';
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
-import { blobRow, textbookFileRow } from '../../repository/vfs-resolver-repository.ts';
+import { textbookFileRow } from '../../repository/vfs-resolver-repository.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
 import {
   escapeXmlAttr, escapeXmlContent, parseOcrPagesJson, resolvePdfInjectModes,
@@ -127,27 +126,6 @@ export function parsePreviewJson(
   }
 }
 
-function readBlobBytes(
-  db: SqlExecutor,
-  blobsDir: string,
-  hash: string,
-  logger: VfsResolverLogger,
-  notFoundMessage: string,
-  readLabel: string,
-): Buffer | null {
-  const blob = blobRow(db, hash);
-  if (!blob) {
-    logger.warn(`[VfsResolver] ${notFoundMessage}: ${hash}`);
-    return null;
-  }
-  try {
-    return fs.readFileSync(path.join(blobsDir, blob.relativePath));
-  } catch (error) {
-    logger.warn(`[VfsResolver] Failed to read ${readLabel}: ${errorMessage(error)}`);
-    return null;
-  }
-}
-
 /**
  * `resolve_pdf_multimodal` / `resolve_textbook_multimodal` 的共同实现。
  * 优先压缩版本；页数/字节预算与 Rust 一致。
@@ -169,23 +147,10 @@ export function resolveMultimodalPages(
       logger.info(`[VfsResolver] ${label} ${vfsRef.sourceId} truncated: byte budget exceeded at page ${blocks.length}`);
       break;
     }
-    let selected: { content: Buffer; compressed: boolean } | null = null;
-    if (page.compressedBlobHash != null && page.compressedBlobHash !== page.blobHash) {
-      const content = readBlobBytes(
-        db, blobsDir, page.compressedBlobHash, logger,
-        `${label} compressed blob not found`, `${label} compressed blob`,
-      );
-      if (content !== null) selected = { content, compressed: true };
-    }
-    if (selected === null) {
-      const content = readBlobBytes(
-        db, blobsDir, page.blobHash, logger,
-        `${label} blob not found`, `${label} blob`,
-      );
-      if (content !== null) selected = { content, compressed: false };
-    }
-    if (selected !== null) {
-      const base64Content = selected.content.toString('base64');
+    const compressed = page.compressedBlobHash != null && page.compressedBlobHash !== page.blobHash
+      ? readPageBase64(db, blobsDir, page.compressedBlobHash, logger) : null;
+    const base64Content = compressed ?? readPageBase64(db, blobsDir, page.blobHash, logger);
+    if (base64Content !== null) {
       if (totalBytes + base64Content.length > MULTIMODAL_BUDGET_MAX_BYTES) {
         truncated = true;
         if (blocks.length === 0) {
@@ -197,7 +162,7 @@ export function resolveMultimodalPages(
       }
       totalBytes += base64Content.length;
       blocks.push(buildPdfPageLabelBlock(vfsRef, page.pageIndex + 1));
-      blocks.push({ type: 'image', mediaType: selected.compressed ? 'image/jpeg' : page.mimeType, base64: base64Content });
+      blocks.push({ type: 'image', mediaType: compressed !== null ? 'image/jpeg' : page.mimeType, base64: base64Content });
     }
   }
   if (preview.pages.length > MULTIMODAL_BUDGET_MAX_PAGES) truncated = true;

@@ -285,13 +285,13 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
       clearTimeout(openTimer.current);
       openTimer.current = null;
     }
-    if (!menuOpen || closeTimer.current) return;
+    if (!menuOpen || menuAutoFocus || closeTimer.current) return;
     closeTimer.current = setTimeout(() => {
       closeTimer.current = null;
       setMenuOpen(false);
       setMenuAutoFocus(false);
     }, TILE_MENU_CLOSE_GRACE);
-  }, [menuOpen]);
+  }, [menuOpen, menuAutoFocus]);
 
   const closeMenu = useCallback(
     (returnFocus = false) => {
@@ -324,11 +324,39 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
 
   useEffect(() => clearLongPress, [clearLongPress]);
 
+  // Hover and touch do not move focus into the menu, so blur alone cannot dismiss it.
+  useEventRegistry(menuOpen ? [
+    {
+      target: 'document',
+      type: 'pointerdown',
+      options: true,
+      listener: (event) => {
+        if (event.target instanceof Node && zoomButtonRef.current?.parentElement?.contains(event.target)) return;
+        clearLongPress();
+        closeMenu();
+      },
+    },
+    {
+      target: 'document',
+      type: 'keydown',
+      listener: (event) => {
+        if ((event as KeyboardEvent).key !== 'Escape' || event.defaultPrevented) return;
+        event.preventDefault();
+        event.stopPropagation();
+        clearLongPress();
+        closeMenu(menuAutoFocus);
+      },
+    },
+  ] : [], [menuOpen, menuAutoFocus, clearLongPress, closeMenu]);
+
   useLayoutEffect(() => {
-    if (focused) return;
+    if (focused && !isNarrowViewport) return;
+    if (focused && isNarrowViewport && zoomButtonRef.current?.parentElement?.contains(document.activeElement)) {
+      barRef.current?.querySelector<HTMLElement>('.wb-title-window-menu-btn')?.focus({ preventScroll: true });
+    }
     clearLongPress();
     closeMenu();
-  }, [focused, clearLongPress, closeMenu]);
+  }, [focused, isNarrowViewport, clearLongPress, closeMenu]);
 
   const handleZoomPointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -654,10 +682,13 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
             onPointerUp={clearLongPress}
             onPointerCancel={clearLongPress}
             onDoubleClick={stop}
-            onPointerEnter={scheduleOpen}
-            onPointerLeave={() => {
+            onPointerEnter={(e) => {
+              if (e.pointerType !== 'touch') scheduleOpen();
+            }}
+            onPointerLeave={(e) => {
               clearLongPress();
-              scheduleClose();
+              // On touch, pointerleave follows finger-up before the next tap.
+              if (e.pointerType !== 'touch') scheduleClose();
             }}
             onClick={(e) => {
               e.stopPropagation();
@@ -676,11 +707,18 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
               toggleImmersive(windowId);
             }}
             onKeyDown={(e) => {
+              // Enter may still be held when a keyboard selection returns focus here.
+              if (e.repeat && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                e.stopPropagation();
+                return;
+              }
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 e.stopPropagation();
                 clearLongPress();
                 clearTimers();
+                setAltHeld(e.altKey);
                 setMenuAutoFocus(true);
                 setMenuOpen(true);
               }
@@ -691,6 +729,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
           <TileMenuPopover
             open={menuOpen}
             autoFocus={menuAutoFocus}
+            triggerAltHeld={altHeld}
             currentMode={displayMode}
             onSelect={handleTileSelect}
             onRequestClose={(options) => closeMenu(options?.returnFocus ?? true)}

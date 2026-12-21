@@ -1,6 +1,6 @@
 /** sleep_executor.rs:20–529 `CoordinatorSleepExecutor` over the L05 WorkspaceCoordinator/SleepManager. */
 import {
-  createBlockWithConn, createMessageWithConn, getMessageWithConn, getSessionWithConn,
+  getSessionWithConn,
   type ExecutionContext, type ToolCall, type ToolResultInfo, type ToolSensitivity,
 } from '../../chat/api.ts';
 import { newSleepBlockData } from '../../agent-workspace/portable.ts';
@@ -18,7 +18,6 @@ const MAX_TIMEOUT_MS = 60 * 60 * 1000;
 
 type SleepCoordinator = Pick<WorkspaceCoordinator, 'listAgents' | 'getSleepManager' | 'emitCoordinatorAwakened'>;
 type Log = (message: string) => void;
-type AppendBlockId = (conn: Parameters<typeof getMessageWithConn>[0], messageId: string, blockId: string) => void;
 
 const field = (args: unknown, key: string): unknown =>
   args !== null && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>)[key] : undefined;
@@ -109,7 +108,7 @@ export class CoordinatorSleepExecutor {
     }
     ctx.emitToolCallStart(call.name, enriched, call.id);
     try {
-      const output = await this.sleep(call.arguments, ctx);
+      const output = await this.sleep(call, ctx);
       const durationMs = elapsed();
       ctx.emitToolCallEnd({ result: output, durationMs });
       return persistResult({ toolCallId: call.id, blockId: ctx.block_id, toolName: call.name, input: call.arguments,
@@ -147,7 +146,8 @@ export class CoordinatorSleepExecutor {
   }
 
   /** sleep_executor.rs:159–406 `execute_sleep`. */
-  private async sleep(args: unknown, ctx: ExecutionContext): Promise<Record<string, unknown>> {
+  private async sleep(call: ToolCall, ctx: ExecutionContext): Promise<Record<string, unknown>> {
+    const args = call.arguments;
     const started = performance.now();
     const workspaceId = field(args, 'workspace_id');
     if (typeof workspaceId !== 'string') throw new Error('workspace_id is required');
@@ -168,7 +168,7 @@ export class CoordinatorSleepExecutor {
     };
     this.info(`[CoordinatorSleepExecutor] Creating sleep: id=${data.id}, workspace=${workspaceId}, awaiting=${debugStrings(awaiting)}, condition=${WAKE_CONDITION_DEBUG[condition.type]}`);
     const manager: SleepManager = this.coordinator.getSleepManager(workspaceId);
-    this.preSaveSleepBlock(ctx, args, data.id, workspaceId, awaiting);
+    this.preSaveSleepBlock(ctx, call, data.id, workspaceId, awaiting);
     this.info(`[CoordinatorSleepExecutor] Starting sleep: id=${data.id}, workspace=${workspaceId}, awaiting=${debugStrings(awaiting)}`);
     let receiver;
     try { receiver = manager.beginSleep(data); }
@@ -220,38 +220,21 @@ export class CoordinatorSleepExecutor {
   }
 
   /** sleep_executor.rs:232–302 (P16): persist the running sleep block before blocking. */
-  private preSaveSleepBlock(ctx: ExecutionContext, args: unknown, sleepId: string, workspaceId: string,
+  private preSaveSleepBlock(ctx: ExecutionContext, call: ToolCall, sleepId: string, workspaceId: string,
     awaiting: readonly string[]): void {
     if (ctx.chat_v2_db === null) {
       this.warn('[CoordinatorSleepExecutor] No chat_v2_db available for pre-save');
       return;
     }
-    let conn;
-    try { conn = ctx.chat_v2_db.getConnSafe(); }
-    catch { return; }
-    const now = Date.now();
     try {
-      createBlockWithConn(conn, { id: ctx.block_id, messageId: ctx.message_id, type: 'sleep', status: 'running',
-        toolName: COORDINATOR_SLEEP_TOOL_NAME, toolInput: args,
-        toolOutput: { sleep_id: sleepId, workspace_id: workspaceId, awaiting_agents: awaiting, status: 'sleeping',
-          created_at: chronoRfc3339() },
-        startedAt: now, firstChunkAt: now, blockIndex: 0 });
+      ctx.saveToolBlock({ blockId: ctx.block_id, toolCallId: call.id, toolName: call.name, input: call.arguments,
+        success: true, output: { sleep_id: sleepId, workspace_id: workspaceId, awaiting_agents: awaiting,
+          status: 'sleeping', created_at: chronoRfc3339() } }, 'running');
       this.info(`[CoordinatorSleepExecutor] Pre-saved sleep block before blocking: id=${ctx.block_id}`);
     } catch (cause) {
+      // Never register a wait for a reservation lost during admission.
+      if (ctx.check_tool_block) throw cause;
       this.warn(`[CoordinatorSleepExecutor] Failed to pre-save sleep block: ${errorText(cause)}`);
-    }
-    try {
-      const message = getMessageWithConn(conn, ctx.message_id);
-      if (message !== null) {
-        (ctx.services.chatSession.appendBlockIdToMessageWithConn as AppendBlockId)(conn, ctx.message_id, ctx.block_id);
-      } else {
-        createMessageWithConn(conn, { id: ctx.message_id, sessionId: ctx.session_id, role: 'assistant',
-          blockIds: [ctx.block_id], timestamp: now });
-        this.info(`[CoordinatorSleepExecutor] Created message with sleep block: msg=${ctx.message_id}, block=${ctx.block_id}`);
-      }
-      this.info(`[CoordinatorSleepExecutor] Appended sleep block to message: msg=${ctx.message_id}, block=${ctx.block_id}`);
-    } catch (cause) {
-      this.warn(`[CoordinatorSleepExecutor] Failed to append block_id to message: ${errorText(cause)}`);
     }
   }
 }

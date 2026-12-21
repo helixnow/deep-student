@@ -1,15 +1,17 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { VendorConfig, ModelProfile, ApiConfig, ModelAssignments } from '@/types';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { dispatchTypedEvent } from '@/events';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
-import { GENERAL_DEFAULT_MIN_P, GENERAL_DEFAULT_TOP_K } from './ShadApiEditModal';
+import { GENERAL_DEFAULT_MIN_P, GENERAL_DEFAULT_TOP_K, initialModelForm } from './ShadApiEditModal';
 import {
   convertProfileToApiConfig,
   convertApiConfigToProfile,
   defaultApiProtocolForProvider,
   getAllowedApiProtocolsForProviderType,
   inferProviderTypeFromBaseUrl,
+  isModelProfileEnabled,
   normalizeApiProtocolForProviderType,
   normalizeBaseUrl,
   providerTypeFromConfig,
@@ -23,6 +25,9 @@ import { inferApiCapabilities } from '@/utils/apiCapabilityEngine';
 import type { VendorModelAddPayload } from './vendorModelService';
 import { type UnifiedModelInfo } from '@/components/shared/UnifiedModelSelector';
 import { isEnteredCredential, safeParseOrigin, vendorCredentialChange } from './vendorProtocolFormUtils';
+import { ConfigEditConflict, getModelProfiles, getVendorConfigs } from '@/utils/configApi';
+import type { ModelSettingsSession } from './modelSettingsSession';
+import type { InlineEditState } from './VendorSettingsContext';
 import type { UseSettingsVendorStateDeps } from './hookDepsTypes';
 import { buildVendorOrderMap, sortApiConfigsByVendorOrder, sortVendorsBySettingsOrder } from '@/utils/modelSorting';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
@@ -31,15 +36,44 @@ import {
   getVisibleVoiceInputApis,
   type VoiceInputSelectableApi,
 } from '@/voice-input/modelSelection';
+import { isImageGenerationApi, readAssignments, runAssignmentWrite } from './settingsModelAssignments';
 import { isChatGenerationModel } from '@/utils/chatModelEligibility';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 const isTauri = typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__;
 const invoke = isTauri ? tauriInvoke : null;
 
+function modelReferenceKeys(assignments: ModelAssignments, profileId: string) {
+  return (Object.keys(assignments) as Array<keyof ModelAssignments>).filter(
+    (key): key is Exclude<keyof ModelAssignments, 'translation_display_mode'> =>
+      key !== 'translation_display_mode' && assignments[key] === profileId,
+  );
+}
+
+// A form displays inherited defaults, and cannot represent every legacy field.
+// Apply only the fields that changed in this editor to the freshly read row.
+// The host checks the same read again when it serializes concurrent writers.
+function applyModelEdits(original: ModelProfile, initial: ApiConfig, submitted: ApiConfig, current: ModelProfile) {
+  const before = convertApiConfigToProfile(initialModelForm(initial), original.vendorId);
+  const after = convertApiConfigToProfile(submitted, original.vendorId);
+  const merged = { ...current };
+  const apply = <K extends keyof ModelProfile>(key: K) => {
+    if (key === 'enabled' || key === 'status' || key === 'isFavorite') return;
+    if (before[key] === after[key] || (before[key] == null && after[key] == null)) return;
+    if (original[key] !== current[key] && after[key] !== current[key]) throw new ConfigEditConflict();
+    merged[key] = after[key];
+  };
+  for (const key of Object.keys(after) as (keyof ModelProfile)[]) apply(key);
+  if (!isModelProfileEnabled(current)) {
+    merged.enabled = false;
+    merged.status = 'disabled';
+  }
+  return merged;
+}
+
 export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   // P2-13：closeRightPanel 单一来源——直接使用 Settings.tsx 传入的实现，不再本地重复定义
-  const { resolvedApiConfigs, vendorLoading, vendorSaving, vendors, modelProfiles, modelAssignments, config, t, loading, upsertVendor, upsertModelProfile, deleteModelProfile, persistAssignments, persistModelProfiles, persistVendors, refreshVendors, refreshProfiles, refreshApiConfigsFromBackend, isSmallScreen, setScreenPosition, setRightPanelType, activeTab, deleteVendorById: deleteVendor, closeRightPanel } = deps;
+  const { resolvedApiConfigs, vendorLoading, vendorSaving, vendors, modelProfiles, modelAssignments, config, t, loading, upsertVendor, upsertModelProfile, persistAssignments, persistModelProfiles, persistVendors, refreshVendors, refreshProfiles, refreshApiConfigsFromBackend, isSmallScreen, setScreenPosition, setRightPanelType, activeTab, deleteVendorById: deleteVendor, closeRightPanel } = deps;
 
   const apiConfigsForApisTab = resolvedApiConfigs;
   const [selectedVendorId, setSelectedVendorId] = useState<string | null>(null);
@@ -49,17 +83,18 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   const [vendorFormData, setVendorFormData] = useState<Partial<VendorConfig>>({});
   const [modelEditor, setModelEditor] = useState<{ vendor: VendorConfig; profile?: ModelProfile; api: ApiConfig } | null>(null);
   const savingLockRef = useRef(false);
-  // 内联编辑状态（用于卡片展开编辑）
-  const [inlineEditState, setInlineEditState] = useState<{ profileId: string; api: ApiConfig } | null>(null);
-  // 标记当前是否正在内联新增模型
-  const [isAddingNewModel, setIsAddingNewModel] = useState(false);
+  // Keep one inline editor per provider in this settings window. Never render
+  // the previous provider's form during the render before selection effects run.
+  const [inlineEditors, setInlineEditors] = useState(() => new Map<string, InlineEditState & { adding?: boolean; profile?: ModelProfile }>());
   const [modelDeleteDialog, setModelDeleteDialog] = useState<{
     profile: ModelProfile;
     referencingKeys: Array<keyof ModelAssignments>;
   } | null>(null);
   const [vendorDeleteDialog, setVendorDeleteDialog] = useState<VendorConfig | null>(null);
   const [testingApi, setTestingApi] = useState<string | null>(null);
-  const vendorBusy = vendorLoading || vendorSaving;
+  const [updatingReferences, setUpdatingReferences] = useState(false);
+  const [modelSave, setModelSave] = useState<ModelSettingsSession['modelSave']>(null);
+  const vendorBusy = vendorLoading || vendorSaving || updatingReferences || modelSave?.status === 'saving';
   const sortedVendors = useMemo(() => {
     return sortVendorsBySettingsOrder(vendors);
   }, [vendors]);
@@ -90,6 +125,76 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     }
     return sortedVendors.find(v => v.id === selectedVendorId) ?? defaultVendor;
   }, [sortedVendors, selectedVendorId, defaultVendor]);
+  const owner = selectedVendor?.id;
+  const inlineEditState = owner ? inlineEditors.get(owner) ?? null : null;
+  const isAddingNewModel = Boolean(inlineEditState?.adding);
+  const setInlineEditState = (next: InlineEditState | null) => {
+    if (!owner) return;
+    setInlineEditors(current => {
+      if (next) {
+        const profile = modelProfiles.find(row => row.vendorId === owner && row.id === next.profileId);
+        return new Map(current).set(owner, { ...next, profile });
+      }
+      if (current.get(owner) !== inlineEditState) return current;
+      const remaining = new Map(current);
+      remaining.delete(owner);
+      return remaining;
+    });
+  };
+  const setIsAddingNewModel = (adding: boolean) => {
+    if (!owner) return;
+    setInlineEditors(current => {
+      const editor = current.get(owner);
+      if (!editor || Boolean(editor.adding) === adding) return current;
+      return new Map(current).set(owner, { ...editor, adding });
+    });
+  };
+
+  const editors = useRef({ modelEditor, inlineEditState, vendorFormData, owner });
+  React.useLayoutEffect(() => {
+    editors.current = { modelEditor, inlineEditState, vendorFormData, owner };
+    return () => {
+      editors.current = { modelEditor: null, inlineEditState: null, vendorFormData: {}, owner: undefined };
+    };
+  }, [modelEditor, inlineEditState, vendorFormData, owner]);
+  const isEditorOpen = (api: ApiConfig) =>
+    editors.current.modelEditor?.api === api || editors.current.inlineEditState?.api === api;
+
+  const mobileTrigger = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (modelEditor || vendorBusy || !mobileTrigger.current) return;
+    const trigger = mobileTrigger.current;
+    mobileTrigger.current = null;
+    const active = trigger.ownerDocument.activeElement;
+    if (isSmallScreen && activeTab === 'apis' && trigger.isConnected && !trigger.closest('[inert]') &&
+        (active === trigger.ownerDocument.body || active?.closest('[data-mobile-shell="header"]'))) {
+      trigger.focus({ preventScroll: true });
+    }
+  }, [modelEditor, vendorBusy, isSmallScreen, activeTab]);
+
+  // Release the failed draft once its editor has been cancelled or replaced.
+  useEffect(() => {
+    if (modelSave && modelSave.status !== 'saving' && modelEditor?.api !== modelSave.api &&
+        !Array.from(inlineEditors.values()).some(editor => editor.api === modelSave.api)) {
+      if (modelSave.status === 'conflict') void refreshProfiles?.();
+      setModelSave(null);
+    }
+  }, [inlineEditors, modelEditor, modelSave, refreshProfiles]);
+
+  useEffect(() => {
+    setInlineEditors(current => {
+      if (!current.size) return current;
+      const valid = new Map(current);
+      for (const [id, editor] of current) {
+        if (!vendors.some(v => v.id === id) || (!editor.adding &&
+            !modelProfiles.some(p => p.vendorId === id && p.id === editor.profileId))) {
+          valid.delete(id);
+        }
+      }
+      return valid.size === current.size ? current : valid;
+    });
+  }, [vendors, modelProfiles]);
+
   const selectedVendorProfiles = useMemo(
     () => (selectedVendor ? modelProfiles.filter(mp => mp.vendorId === selectedVendor.id) : []),
     [modelProfiles, selectedVendor]
@@ -130,15 +235,24 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     }
   }, [sortedVendors, selectedVendorId, defaultVendor]);
 
-  // 切换供应商时退出编辑模式并清空内联模型草稿
+  // Connection fields (including credentials) never follow a provider change.
   useEffect(() => {
     setIsEditingVendor(false);
     setVendorFormData({});
-    setInlineEditState(null);
-    setIsAddingNewModel(false);
-  }, [selectedVendorId]);
+  }, [owner]);
+
+  const testRequest = useRef({ sequence: 0 });
+  React.useLayoutEffect(() => {
+    const request = testRequest.current;
+    setTestingApi(null);
+    return () => { request.sequence++; };
+  }, [selectedVendorModels, activeTab]);
 
   const testApiConnection = async (api: ApiConfig) => {
+    if (!invoke) {
+      showGlobalNotification('info', t('settings:api.modal.test_connection_unavailable'));
+      return;
+    }
     if (api.isBuiltin) {
       // 内置模型同样允许测试（后端可通过 vendor_id 从安全存储读取真实密钥）
       showGlobalNotification('info', t('settings:notifications.api_test_start', { name: api.name }));
@@ -161,88 +275,62 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       return;
     }
 
+    const sequence = ++testRequest.current.sequence;
     setTestingApi(api.id);
     const testStartedAt = performance.now();
 
     try {
-      if (invoke) {
-        // 使用用户指定的模型名称进行测试
-        // 传递 vendor_id 以便后端从安全存储获取真实密钥
-        const vendorId = api.vendorId;
-        // 键名以 contracts/ipc test_api_connection 为准（Rust 参数 supports_openai_responses → supportsOpenaiResponses）。
-        const outcome = await invoke<ConnectionTestOutcome>('test_api_connection', {
-          apiKey: api.apiKey,
-          apiBase: api.baseUrl,
-          apiProtocol: api.apiProtocol,
-          supportsOpenaiResponses: api.supportsOpenAIResponses,
-          providerType: api.providerType,
-          providerScope: api.providerScope,
-          authMode: api.authMode,
-          modelAdapter: api.modelAdapter,
-          model: api.model, // 传递用户指定的模型名称
-          vendorId, // 传递供应商 ID 以便后端获取真实密钥
-          headers: api.headers,
-          // 能力字段透传：后端据此构造与生产一致的探测请求（推理方言/思考开关/模型类型）
-          isEmbedding: api.isEmbedding,
-          isReranker: api.isReranker,
-          isImageGeneration: api.isImageGeneration,
-          isReasoning: api.isReasoning,
-          supportsReasoning: api.supportsReasoning,
-          enableThinking: api.enableThinking,
-          thinkingBudget: api.thinkingBudget,
-          includeThoughts: api.includeThoughts,
-          reasoningEffort: api.reasoningEffort,
-          maxOutputTokens: api.maxOutputTokens,
-          maxTokensLimit: api.maxTokensLimit,
-          geminiApiVersion: api.geminiApiVersion,
-        });
-
-        if (outcome?.ok) {
-          const latencyMs = outcome.latencyMs ?? Math.round(performance.now() - testStartedAt);
-          showGlobalNotification(
-            'success',
-            t('settings:notifications.api_test_success', { name: api.name, model: api.model }),
-            outcome.warning ?? t('settings:notifications.api_test_latency', { latency: latencyMs})
-          );
-        } else {
-          showGlobalNotification(
-            'error',
-            t('settings:notifications.api_test_failed', { name: api.name, model: api.model }),
-            outcome?.message
-          );
-        }
-      } else {
-        // 浏览器环境模拟
-        await new Promise(resolve => setTimeout(resolve, 2000));
-        showGlobalNotification('success', t('settings:notifications.api_test_success_mock', { name: api.name }));
-      }
-    } catch (error) {
-      console.error('连接测试失败:', error);
-      console.log('🔍 [前端调试] API配置:', {
-        name: api.name,
-        baseUrl: api.baseUrl,
-        model: api.model,
-        modelAdapter: api.modelAdapter || 'unknown',
-        apiKeyLength: api.apiKey.length,
-        vendorId: api.vendorId,
+      // 使用用户指定的模型名称进行测试
+      // 传递 vendor_id 以便后端从安全存储获取真实密钥
+      const vendorId = api.vendorId;
+      // 键名以 contracts/ipc test_api_connection 为准（Rust 参数 supports_openai_responses → supportsOpenaiResponses）。
+      const outcome = await invoke<ConnectionTestOutcome>('test_api_connection', {
+        apiKey: api.apiKey,
+        apiBase: api.baseUrl,
+        apiProtocol: api.apiProtocol,
+        supportsOpenaiResponses: api.supportsOpenAIResponses,
+        providerType: api.providerType,
+        providerScope: api.providerScope,
+        authMode: api.authMode,
+        modelAdapter: api.modelAdapter,
+        model: api.model, // 传递用户指定的模型名称
+        vendorId, // 传递供应商 ID 以便后端获取真实密钥
+        headers: api.headers,
+        // 能力字段透传：后端据此构造与生产一致的探测请求（推理方言/思考开关/模型类型）
+        isEmbedding: api.isEmbedding,
+        isReranker: api.isReranker,
+        isImageGeneration: api.isImageGeneration,
+        isReasoning: api.isReasoning,
+        supportsReasoning: api.supportsReasoning,
+        enableThinking: api.enableThinking,
+        thinkingBudget: api.thinkingBudget,
+        includeThoughts: api.includeThoughts,
+        reasoningEffort: api.reasoningEffort,
+        maxOutputTokens: api.maxOutputTokens,
+        maxTokensLimit: api.maxTokensLimit,
+        geminiApiVersion: api.geminiApiVersion,
       });
-      
-      // 提取更详细的错误信息
-      let errorMessage = '';
-      if (typeof error === 'string') {
-        errorMessage = error;
-      } else if (error instanceof Error) {
-        errorMessage = error.message;
-      } else if (typeof error === 'object' && error !== null) {
-        errorMessage = JSON.stringify(error, null, 2);
+
+      if (sequence !== testRequest.current.sequence) return;
+      if (outcome?.ok) {
+        const latencyMs = outcome.latencyMs ?? Math.round(performance.now() - testStartedAt);
+        showGlobalNotification(
+          'success',
+          t('settings:notifications.api_test_success', { name: api.name, model: api.model }),
+          outcome.warning ?? t('settings:notifications.api_test_latency', { latency: latencyMs})
+        );
       } else {
-        errorMessage = String(error);
+        showGlobalNotification(
+          'error',
+          t('settings:notifications.api_test_failed', { name: api.name, model: api.model }),
+          outcome?.message
+        );
       }
-      
-      console.error('🔍 [前端调试] 详细错误信息:', errorMessage);
-      showGlobalNotification('error', t('settings:notifications.api_test_error', { name: api.name, error: errorMessage }));
+    } catch {
+      if (sequence !== testRequest.current.sequence) return;
+      showGlobalNotification('error', t('settings:notifications.api_test_failed', { name: api.name, model: api.model }));
     } finally {
-      setTestingApi(null);
+      if (sequence === testRequest.current.sequence) setTestingApi(null);
     }
   };
 
@@ -320,8 +408,6 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       setEditingVendor(null);
       setVendorFormData({});
       setIsEditingVendor(false);
-      setInlineEditState(null);
-      setIsAddingNewModel(false);
       setVendorModalOpen(true);
       if (isSmallScreen) {
         setRightPanelType('vendorConfig');
@@ -432,9 +518,10 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
           ? { enablePromptCacheKey: mergedVendor.enablePromptCacheKey }
           : {}),
       });
-      setIsEditingVendor(false);
-      setVendorFormData({});
-      setSelectedVendorId(saved.id);
+      if (editors.current.vendorFormData === vendorFormData) {
+        setIsEditingVendor(false);
+        setVendorFormData({});
+      }
       showGlobalNotification('success', t('common:config_saved'));
       // noApiKey 供应商：编辑保存后自动获取模型列表
       if (saved.authMode === 'none' || saved.noApiKey) {
@@ -479,8 +566,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     }
     // 移动端行内二次确认路径：确认已在行内完成，直接执行删除（P0-5）
     if (options?.skipConfirm) {
-      void performDeleteVendor(vendor);
-      return;
+      return performDeleteVendor(vendor);
     }
     setVendorDeleteDialog(vendor);
   };
@@ -570,9 +656,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       };
       await upsertVendor(updated);
       return true;
-    } catch (error) {
-      const errorMessage = getErrorMessage(error);
-      console.error('保存接口地址失败:', errorMessage);
+    } catch {
       showGlobalNotification('error', t('settings:vendor_panel.base_url_save_failed'));
       return false;
     }
@@ -662,14 +746,19 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   // 供应商删除的实际执行体（桌面对话框确认 / 移动行内二次确认共用）
   const performDeleteVendor = async (vendor: VendorConfig) => {
     try {
-      await deleteVendor(vendor.id);
+      await deleteVendor(vendor.id, vendor);
       showGlobalNotification('success', t('settings:notifications.vendor_deleted'));
-      if (selectedVendorId === vendor.id) {
-        setSelectedVendorId(null);
-      }
+      if (editors.current.owner !== vendor.id) return false;
+      setSelectedVendorId(null);
+      return true;
     } catch (error) {
-      const errorMessage = getErrorMessage(error);
-      showGlobalNotification('error', t('settings:notifications.vendor_delete_failed', { error: errorMessage }));
+      if (error instanceof ConfigEditConflict) {
+        void refreshProfiles?.();
+        showGlobalNotification('error', t('settings:api.config_conflict'));
+      } else {
+        showGlobalNotification('error', t('settings:notifications.vendor_delete_failed', { error: getErrorMessage(error) }));
+      }
+      return false;
     }
   };
 
@@ -721,6 +810,8 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     setModelEditor({ vendor, profile, api: draftApi });
     // 移动端：同步切到三屏右侧面板（不依赖 useEffect 时序，避免 Sheet/Dialog 抢层）
     if (isSmallScreen) {
+      const active = document.activeElement;
+      mobileTrigger.current = active instanceof HTMLButtonElement ? active : null;
       setInlineEditState(null);
       setIsAddingNewModel(false);
       setRightPanelType('modelEditor');
@@ -731,8 +822,10 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   // 手动添加/启用模型后，自动为空模型槽位补齐默认分配（不覆盖用户已选模型）
   const autoAssignEmptySlotsAfterModelAdded = useCallback(async () => {
     try {
-      const { autoAssignAllModels } = await import('@/features/chat/readiness/autoAssignModel');
-      const result = await autoAssignAllModels();
+      const result = await runAssignmentWrite(async () => {
+        const { autoAssignAllModels } = await import('@/features/chat/readiness/autoAssignModel');
+        return autoAssignAllModels();
+      });
       if (result.assigned && result.assignedCount > 0) {
         showGlobalNotification(
           'info',
@@ -747,6 +840,54 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     }
   }, [t]);
 
+  // A fresh IPC read can differ from this render. In standalone mode the
+  // persistence callback already owns the same local snapshot.
+  const saveReadAssignments = (next: ModelAssignments, base: ModelAssignments) =>
+    invoke ? persistAssignments(next, base) : persistAssignments(next);
+
+  // 宿主负责在档案事务中清除引用。替换引用和独立存储仍需分两次写入。
+  const changeProfileReferences = async (
+    profileId: string,
+    replacement: string | null,
+    saveProfiles: () => Promise<unknown>,
+  ) => {
+    setUpdatingReferences(true);
+    try {
+      return await runAssignmentWrite(async () => {
+        const current = await readAssignments(modelAssignments);
+        const keys = modelReferenceKeys(current, profileId);
+        if (invoke && replacement === null && modelProfiles.some(item => item.id === profileId)) {
+          await saveProfiles();
+          dispatchTypedEvent('model_assignments_changed');
+          return keys.length > 0;
+        }
+        const next = { ...current };
+        for (const key of keys) next[key] = replacement;
+        if (keys.length) await saveReadAssignments(next, current);
+        try {
+          await saveProfiles();
+        } catch (error) {
+          if (keys.length) {
+            const latest = await readAssignments(next);
+            const restored = { ...latest };
+            let changed = false;
+            for (const key of keys) {
+              if (latest[key] === replacement) {
+                restored[key] = profileId;
+                changed = true;
+              }
+            }
+            if (changed) await saveReadAssignments(restored, latest);
+          }
+          throw error;
+        }
+        return keys.length > 0;
+      });
+    } finally {
+      setUpdatingReferences(false);
+    }
+  };
+
   /**
    * 校验并保存单条模型配置：
    * - 拒绝空/全空白的 model ID，避免落库后在模型选择器出现空白行；
@@ -755,110 +896,126 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   const persistValidatedModelProfile = async (
     vendorId: string,
     api: ApiConfig,
-    existingProfileId?: string,
+    initial: ApiConfig,
+    original?: ModelProfile,
   ): Promise<ModelProfile | null> => {
+    const existingProfileId = original?.id;
     const trimmedModel = (api.model ?? '').trim();
     if (!trimmedModel) {
       showGlobalNotification('error', t('common:model_name_required'));
       return null;
     }
-    const normalizedModelKey = trimmedModel.toLowerCase();
+    // Validate against a fresh catalog and use that same snapshot as the
+    // edit base. Another window can still save between this read and write.
+    const [accounts, profiles] = invoke
+      ? await Promise.all([getVendorConfigs(), getModelProfiles()])
+      : [vendors, modelProfiles];
+    // Back or unmount may have dismissed this exact draft while IPC was
+    // reading. Do not start a write for a form that has already been closed.
+    if (!isEditorOpen(initial)) return null;
+    if (!Array.isArray(accounts) || !Array.isArray(profiles)) {
+      throw new Error(t('settings:developer.load_failed'));
+    }
+    if (!accounts.some(account => account.id === vendorId)) {
+      throw new Error(t('settings:mcp.vendor_not_found'));
+    }
+    const existing = existingProfileId
+      ? profiles.find(profile => profile.id === existingProfileId && profile.vendorId === vendorId)
+      : undefined;
+    if (existingProfileId && !existing) {
+      throw new ConfigEditConflict();
+    }
     const explicitCustomName = (api.name ?? '').trim();
     const normalizedApi: ApiConfig = {
       ...api,
+      // 开关和收藏由模型行单独保存，表单里没有这两个字段的编辑入口。
+      ...(existing && {
+        enabled: isModelProfileEnabled(existing),
+        isFavorite: existing.isFavorite,
+      }),
       model: trimmedModel,
       name: explicitCustomName || trimmedModel,
     };
-    const normalizedNameKey = normalizedApi.name.trim().toLowerCase();
-    const normalizedEffortKey = normalizedApi.reasoningEffort ?? '';
-    const duplicate = modelProfiles.find(
+    const edited = original && existing
+      ? applyModelEdits(original, initial, normalizedApi, existing)
+      : convertApiConfigToProfile(normalizedApi, vendorId);
+    const duplicate = profiles.find(
       profile =>
         profile.vendorId === vendorId
-        && profile.id !== normalizedApi.id
-        && profile.model.trim().toLowerCase() === normalizedModelKey
-        && (profile.label ?? profile.model).trim().toLowerCase() === normalizedNameKey
-        && (profile.reasoningEffort ?? '') === normalizedEffortKey
+        && profile.id !== edited.id
+        && profile.model.trim().toLowerCase() === edited.model.trim().toLowerCase()
+        && (profile.label ?? profile.model).trim().toLowerCase() === edited.label.trim().toLowerCase()
+        && (profile.reasoningEffort ?? '') === (edited.reasoningEffort ?? '')
     );
-    const mergedApi: ApiConfig = duplicate
-      ? {
-          ...normalizedApi,
-          id: duplicate.id,
-          isFavorite: normalizedApi.isFavorite || duplicate.isFavorite,
-        }
-      : normalizedApi;
-    const toSave = convertApiConfigToProfile(mergedApi, vendorId);
-    toSave.enabled = api.enabled;
-    toSave.status = api.enabled ? 'enabled' : 'disabled';
+    const toSave = duplicate ? {
+      ...edited,
+      id: duplicate.id,
+      // A disabled alias must not disable another profile that is still in use.
+      enabled: edited.enabled || isModelProfileEnabled(duplicate),
+      status: edited.enabled || isModelProfileEnabled(duplicate) ? 'enabled' : 'disabled',
+      isFavorite: edited.isFavorite || duplicate.isFavorite,
+    } : edited;
 
     if (duplicate && existingProfileId && existingProfileId !== duplicate.id) {
-      const nextProfiles = modelProfiles
+      const nextProfiles = profiles
         .filter(profile => profile.id !== existingProfileId && profile.id !== duplicate.id);
       nextProfiles.push(toSave);
-      await persistModelProfiles(nextProfiles);
-
-      const remappedAssignments: ModelAssignments = { ...modelAssignments };
-      let assignmentsChanged = false;
-      for (const key of Object.keys(remappedAssignments) as Array<keyof ModelAssignments>) {
-        if (remappedAssignments[key] === existingProfileId) {
-          (remappedAssignments as unknown as Record<string, unknown>)[key] = duplicate.id;
-          assignmentsChanged = true;
-        }
-      }
-      if (assignmentsChanged) {
-        await persistAssignments(remappedAssignments);
-      }
+      await changeProfileReferences(existingProfileId, toSave.enabled ? duplicate.id : null,
+        () => invoke ? persistModelProfiles(nextProfiles, profiles) : persistModelProfiles(nextProfiles));
       return toSave;
     }
 
-    await upsertModelProfile(toSave);
+    if (invoke) {
+      await persistModelProfiles([...profiles.filter(profile => profile.id !== toSave.id), toSave], profiles);
+    } else {
+      await upsertModelProfile(toSave);
+    }
     return toSave;
   };
 
-  const handleSaveModelProfile = async (api: ApiConfig) => {
-    if (!modelEditor || savingLockRef.current) return;
+  const saveEditor = async (
+    target: ApiConfig,
+    vendorId: string,
+    api: ApiConfig,
+    original: ModelProfile | undefined,
+    close: () => void,
+  ) => {
+    if (vendorBusy || savingLockRef.current || (api.vendorId && api.vendorId !== vendorId) ||
+        (original && original.id !== api.id)) return;
     savingLockRef.current = true;
-    const vendor = modelEditor.vendor;
+    setModelSave({ api: target, status: 'saving' });
     try {
-      const saved = await persistValidatedModelProfile(vendor.id, api, modelEditor.profile?.id);
+      const saved = await persistValidatedModelProfile(vendorId, api, target, original);
+      setModelSave(null);
       if (!saved) return;
       showGlobalNotification('success', t('common:config_saved'));
-      handleCloseModelEditor();
-      if (saved.enabled) {
-        void autoAssignEmptySlotsAfterModelAdded();
-      }
+      close();
+      if (saved.enabled) void autoAssignEmptySlotsAfterModelAdded();
     } catch (error) {
-      const errorMessage = getErrorMessage(error);
-      showGlobalNotification('error', t('settings:notifications.model_save_failed', { error: errorMessage }));
+      if (!isEditorOpen(target)) {
+        setModelSave(null);
+        return;
+      }
+      const conflict = error instanceof ConfigEditConflict;
+      setModelSave({ api: target, status: conflict ? 'conflict' : 'failed' });
+      showGlobalNotification('error', t(conflict ? 'settings:api.model_save_conflict' : 'settings:api.model_save_failed'));
     } finally {
       savingLockRef.current = false;
     }
   };
 
-  // 内联编辑保存处理（用于卡片展开编辑）
+  const handleSaveModelProfile = async (api: ApiConfig) => {
+    if (!modelEditor || editors.current.modelEditor !== modelEditor) return;
+    await saveEditor(modelEditor.api, modelEditor.vendor.id, api, modelEditor.profile, () => {
+      if (editors.current.modelEditor === modelEditor) handleCloseModelEditor();
+    });
+  };
+
   const handleSaveInlineEdit = async (api: ApiConfig) => {
-    if (!selectedVendor || savingLockRef.current) return;
-    if (inlineEditState?.api.vendorId && inlineEditState.api.vendorId !== selectedVendor.id) {
-      setInlineEditState(null);
-      setIsAddingNewModel(false);
-      return;
-    }
-    savingLockRef.current = true;
-    try {
-      const existingProfileId = !isAddingNewModel ? inlineEditState?.profileId : undefined;
-      const saved = await persistValidatedModelProfile(selectedVendor.id, api, existingProfileId);
-      if (!saved) return;
-      showGlobalNotification('success', t('common:config_saved'));
-      setInlineEditState(null);
-      setIsAddingNewModel(false);
-      if (saved.enabled) {
-        void autoAssignEmptySlotsAfterModelAdded();
-      }
-    } catch (error) {
-      const errorMessage = getErrorMessage(error);
-      showGlobalNotification('error', t('settings:notifications.model_save_failed', { error: errorMessage }));
-    } finally {
-      savingLockRef.current = false;
-    }
+    if (!selectedVendor || !inlineEditState || editors.current.inlineEditState !== inlineEditState ||
+        api.id !== inlineEditState.profileId) return;
+    await saveEditor(inlineEditState.api, selectedVendor.id, api,
+      isAddingNewModel ? undefined : inlineEditState.profile, () => setInlineEditState(null));
   };
 
   // 桌面端内联新增模型
@@ -868,6 +1025,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       handleOpenModelEditor(vendor);
       return;
     }
+    if (isAddingNewModel || vendor.id !== owner) return;
     const baseAdapter = providerTypeFromConfig(vendor.providerType, vendor.providerType);
     const isGeneralAdapter = baseAdapter === 'general';
     const tempId = `new_model_${Date.now()}`;
@@ -925,27 +1083,27 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     }
   }, [isSmallScreen, closeRightPanel]);
 
-  // 保存模型配置后关闭编辑器
-  const handleSaveModelProfileAndClose = useCallback(async (api: ApiConfig) => {
-    await handleSaveModelProfile(api);
-  }, [handleSaveModelProfile]);
+  // Mobile and desktop close the originating editor only after persistence succeeds.
+  const handleSaveModelProfileAndClose = handleSaveModelProfile;
 
   // 模型删除的实际执行体（桌面对话框确认 / 移动行内二次确认共用）
-  const performDeleteModelProfile = async (
-    profile: ModelProfile,
-    referencingKeys: Array<keyof ModelAssignments>
-  ) => {
+  const performDeleteModelProfile = async (profile: ModelProfile) => {
     try {
-      if (referencingKeys.length > 0) {
-        const clearedAssignments: ModelAssignments = { ...modelAssignments };
-        referencingKeys.forEach(key => {
-          clearedAssignments[key] = null;
-        });
-        await persistAssignments(clearedAssignments);
+      if (invoke && modelProfiles.some(item => item.id === profile.id)) {
+        // L02 checks the confirmed row and clears references in one transaction.
+        await deps.deleteModelProfile(profile.id, profile);
+      } else {
+        // Standalone stores and dangling references have no host-side cascade.
+        await changeProfileReferences(profile.id, null,
+          () => persistModelProfiles(modelProfiles.filter(item => item.id !== profile.id)));
       }
-      await deleteModelProfile(profile.id);
       showGlobalNotification('success', t('settings:notifications.api_deleted'));
     } catch (error) {
+      if (error instanceof ConfigEditConflict) {
+        void refreshProfiles?.();
+        showGlobalNotification('error', t('settings:api.config_conflict'));
+        return;
+      }
       const errorMessage = getErrorMessage(error);
       showGlobalNotification('error', t('settings:notifications.api_delete_failed', { error: errorMessage }));
     }
@@ -956,12 +1114,10 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       showGlobalNotification('error', t('settings:common_labels.builtin_cannot_delete'));
       return;
     }
-    const referencingKeys = (Object.keys(modelAssignments) as Array<keyof ModelAssignments>).filter(
-      key => modelAssignments[key] === profile.id
-    );
+    const referencingKeys = modelReferenceKeys(modelAssignments, profile.id);
     // 移动端行内二次确认路径：确认已在行内完成，直接执行删除（P0-5）
     if (options?.skipConfirm) {
-      void performDeleteModelProfile(profile, referencingKeys);
+      void performDeleteModelProfile(profile);
       return;
     }
     setModelDeleteDialog({ profile, referencingKeys });
@@ -969,31 +1125,22 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
 
   const confirmDeleteModelProfile = async () => {
     if (!modelDeleteDialog) return;
-    const { profile, referencingKeys } = modelDeleteDialog;
+    const { profile } = modelDeleteDialog;
     setModelDeleteDialog(null);
-    await performDeleteModelProfile(profile, referencingKeys);
+    await performDeleteModelProfile(profile);
   };
 
   const handleToggleModelProfile = async (profile: ModelProfile, enabled: boolean) => {
     try {
-      await upsertModelProfile({
+      const save = () => upsertModelProfile({
         ...profile,
         enabled,
         status: enabled ? 'enabled' : 'disabled',
       });
-      if (!enabled) {
-        const referencingKeys = (Object.keys(modelAssignments) as Array<keyof ModelAssignments>).filter(
-          key => modelAssignments[key] === profile.id,
-        );
-        if (referencingKeys.length > 0) {
-          const clearedAssignments: ModelAssignments = { ...modelAssignments };
-          for (const key of referencingKeys) {
-            (clearedAssignments as unknown as Record<string, unknown>)[key] = null;
-          }
-          await persistAssignments(clearedAssignments);
-          void autoAssignEmptySlotsAfterModelAdded();
-        }
-      } else {
+      if (enabled) {
+        await save();
+        void autoAssignEmptySlotsAfterModelAdded();
+      } else if (await changeProfileReferences(profile.id, null, save)) {
         void autoAssignEmptySlotsAfterModelAdded();
       }
     } catch (error) {
@@ -1215,17 +1362,6 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     return sortApiConfigsByVendorOrder(candidates, vendors);
   };
 
-  const isImageGenerationApi = (api: ApiConfig) => {
-    if (api.isEmbedding || api.isReranker) return false;
-    if (api.isImageGeneration === true) return true;
-    const caps = inferApiCapabilities({
-      id: api.model,
-      name: api.name,
-      providerScope: api.providerScope ?? api.providerType,
-    });
-    return caps.imageModel;
-  };
-
   // 获取生图模型，支持包含当前已分配但被禁用的模型
   const getImageGenerationApis = (currentValue?: string) => {
     const enabledApis = config.apiConfigs.filter(api => api.enabled && isImageGenerationApi(api));
@@ -1338,16 +1474,11 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   // 应用模型分配预设封装逻辑
   const handleApplyPreset = async (assignments: ModelAssignments) => {
     try {
-      const merged: ModelAssignments = { ...modelAssignments };
-      (Object.keys(assignments) as Array<keyof ModelAssignments>).forEach(key => {
-        const value = assignments[key];
-        if (value !== null && value !== undefined && value !== '') {
-          // 各字段类型不一（多数为 string|null，translation_display_mode 为 'aligned'|'streaming'|null），
-          // 此处统一以源对象的同字段值赋值，类型已由调用方保证。
-          (merged as unknown as Record<string, unknown>)[key as string] = value;
-        }
+      await runAssignmentWrite(async () => {
+        const current = await readAssignments(modelAssignments);
+        const selected = Object.fromEntries(Object.entries(assignments).filter(([, value]) => value));
+        await saveReadAssignments({ ...current, ...selected }, current);
       });
-      await persistAssignments(merged);
       showGlobalNotification('success', t('settings:mcp_descriptions.preset_applied_saved'));
     } catch (error) {
       const errorMessage = getErrorMessage(error);
@@ -1398,5 +1529,5 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     return sensitivePatterns.some(pattern => key.includes(pattern));
   };
 
-  return { selectedVendorId, setSelectedVendorId, vendorModalOpen, setVendorModalOpen, editingVendor, setEditingVendor, isEditingVendor, vendorFormData, setVendorFormData, modelEditor, setModelEditor, inlineEditState, setInlineEditState, isAddingNewModel, setIsAddingNewModel, modelDeleteDialog, setModelDeleteDialog, vendorDeleteDialog, setVendorDeleteDialog, testingApi, vendorBusy, sortedVendors, selectedVendor, selectedVendorModels, profileCountByVendor, selectedVendorIsSiliconflow, testApiConnection, handleOpenVendorModal, handleStartEditVendor, handleCancelEditVendor, handleSaveEditVendor, handleSaveVendorModal, handleDeleteVendor, handleSaveVendorApiKey, handleSaveVendorBaseUrl, handleReorderVendors, confirmDeleteVendor, handleOpenModelEditor, handleSaveModelProfile, handleSaveInlineEdit, handleAddModelInline, handleCloseModelEditor, handleSaveModelProfileAndClose, handleDeleteModelProfile, confirmDeleteModelProfile, handleToggleModelProfile, handleToggleFavorite, handleSiliconFlowConfig, handleAddVendorModels, getAllEnabledApis, getEmbeddingApis, getRerankerApis, getAsrApis, getImageGenerationApis, toUnifiedModelInfo, handleBatchCreateConfigs, handleApplyPreset, handleBatchConfigsCreated, handleClearVendorApiKey, triggerPostSaveAutoFlow, isSensitiveKey, maskApiKey, apiConfigsForApisTab };
+  return { selectedVendorId, setSelectedVendorId, vendorModalOpen, setVendorModalOpen, editingVendor, setEditingVendor, isEditingVendor, vendorFormData, setVendorFormData, modelEditor, setModelEditor, inlineEditState, setInlineEditState, isAddingNewModel, setIsAddingNewModel, modelDeleteDialog, setModelDeleteDialog, vendorDeleteDialog, setVendorDeleteDialog, testingApi, vendorBusy, modelSave, sortedVendors, selectedVendor, selectedVendorModels, profileCountByVendor, selectedVendorIsSiliconflow, testApiConnection, handleOpenVendorModal, handleStartEditVendor, handleCancelEditVendor, handleSaveEditVendor, handleSaveVendorModal, handleDeleteVendor, handleSaveVendorApiKey, handleSaveVendorBaseUrl, handleReorderVendors, confirmDeleteVendor, handleOpenModelEditor, handleSaveModelProfile, handleSaveInlineEdit, handleAddModelInline, handleCloseModelEditor, handleSaveModelProfileAndClose, handleDeleteModelProfile, confirmDeleteModelProfile, handleToggleModelProfile, handleToggleFavorite, handleSiliconFlowConfig, handleAddVendorModels, getAllEnabledApis, getEmbeddingApis, getRerankerApis, getAsrApis, getImageGenerationApis, toUnifiedModelInfo, handleBatchCreateConfigs, handleApplyPreset, handleBatchConfigsCreated, handleClearVendorApiKey, triggerPostSaveAutoFlow, isSensitiveKey, maskApiKey, apiConfigsForApisTab };
 }

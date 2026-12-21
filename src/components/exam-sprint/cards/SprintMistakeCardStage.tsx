@@ -80,9 +80,13 @@ export function evaluateMistakeChoiceAnswer(
   item: SprintMistakeItem,
   selectedKeys: readonly string[],
 ): boolean | null {
-  if (selectedKeys.length === 0 || !item.answer) return null;
+  if (!item.answer) return null;
   const canonical = normalizeChoiceAnswerToken(item.answer);
   if (!canonical) return null;
+  // An unanswered objective question is a miss. Free responses still use self-assessment.
+  if (selectedKeys.length === 0) {
+    return item.options?.length || item.questionType === 'true_false' ? false : null;
+  }
   const picked = [...new Set(selectedKeys.map((k) => normalizeChoiceAnswerToken(k)).filter(Boolean))]
     .sort()
     .join('');
@@ -391,7 +395,9 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
                   <X size={14} weight="bold" className="shrink-0" aria-hidden="true" />
                 )}
                 <span>
-                  {objectiveMatched
+                  {selectedOptionKeys.length === 0
+                    ? t('examSprint.player.suggestedUnanswered')
+                    : objectiveMatched
                     ? t('examSprint.player.suggestedGood')
                     : t('examSprint.player.suggestedAgain')}
                 </span>

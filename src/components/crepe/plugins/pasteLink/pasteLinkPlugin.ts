@@ -56,8 +56,16 @@ function createPasteLinkPmPlugin(): Plugin {
   return new Plugin({
     key: pasteLinkKey,
     props: {
-      handlePaste(view, event) {
-        return handlePasteUrl(view, event as ClipboardEvent);
+      handlePaste(view, event, slice) {
+        const html = event.clipboardData?.getData('text/html');
+        if (html) {
+          const first = slice.content.firstChild;
+          // Browser address-bar HTML is still a single URL. Let the normal
+          // rich-text handler retain any other structure or formatting.
+          const text = first?.type.name === 'paragraph' && first.childCount === 1 ? first.firstChild : first;
+          if (slice.content.childCount !== 1 || !text?.isText || text.marks.some(mark => mark.type.name !== 'link')) return false;
+        }
+        return handlePasteUrl(view, event);
       },
     },
   });

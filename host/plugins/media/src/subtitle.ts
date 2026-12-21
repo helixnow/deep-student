@@ -77,7 +77,7 @@ export function parseCueTime(raw: string): number | null {
   const hms = dot >= 0 ? normalized.slice(0, dot) : normalized;
   const frac = dot >= 0 ? normalized.slice(dot + 1) : '';
   const parts = hms.split(':').map(parseI64);
-  if (parts.some(p => p === null)) return null;
+  if (parts.some(p => p === null || p < 0)) return null;
   const n = parts as number[];
   let secs: number;
   if (n.length === 3) secs = n[0]! * 3600 + n[1]! * 60 + n[2]!;
@@ -92,22 +92,17 @@ export function parseCueTime(raw: string): number | null {
     if (parsed === null) return null;
     ms = parsed * 10 ** (3 - digits.length);
   }
-  return secs * 1000 + ms;
+  const value = secs * 1000 + ms;
+  return Number.isSafeInteger(value) ? value : null;
 }
 
 function stripMarkup(line: string): string {
-  let out = '';
-  let angle = false;
-  let brace = false;
-  for (const ch of line) {
-    if (ch === '<') { angle = true; continue; }
-    if (ch === '>' && angle) { angle = false; continue; }
-    if (ch === '{') { brace = true; continue; }
-    if (ch === '}' && brace) { brace = false; continue; }
-    if (angle || brace) continue;
-    out += ch;
-  }
-  return rustTrim(out.replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>'));
+  // Only strip cue markup. Inequalities, sets and code are lecture content.
+  const out = line
+    .replace(/<\/?(?:b|i|u|s|font|ruby|rt|c|v|lang)(?:\.[^\s.<>]+)*(?:\s[^<>]*)?>/gi, '')
+    .replace(/<(?:\d+:)?\d{2}:\d{2}\.\d{3}>/g, '')
+    .replace(/\{\\[^{}]*\}/g, '');
+  return rustTrim(out.replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
 }
 
 function parseCues(text: string): Array<[PlannedSpan, string]> {
@@ -152,12 +147,13 @@ function parseBcc(text: string): Array<[PlannedSpan, string]> {
   const out: Array<[PlannedSpan, string]> = [];
   for (const raw of body) {
     const item = raw as { from?: unknown; to?: unknown; content?: unknown };
-    if (typeof item.from !== 'number' || typeof item.to !== 'number' || typeof item.content !== 'string') {
+    if (typeof item?.from !== 'number' || typeof item.to !== 'number' || typeof item.content !== 'string') {
       throw new MediaError('InvalidInput', 'BCC 字幕 JSON 解析失败: invalid body item');
     }
     if (!Number.isFinite(item.from) || !Number.isFinite(item.to) || item.from < 0) continue;
     const start = Math.round(item.from * 1000);
     const end = Math.max(Math.round(item.to * 1000), start);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) continue;
     out.push([{ start_ms: start, end_ms: end }, rustTrim(item.content.replace(/\n/g, ' '))]);
   }
   return out;
@@ -181,5 +177,9 @@ export function exportSegments(segments: readonly MediaSegmentRow[], format: Exp
   if (format === 'srt') {
     return done.map((s, i) => `${i + 1}\n${formatCueTime(s.start_ms, ',')} --> ${formatCueTime(s.end_ms, ',')}\n${rustTrim(s.text).replace(/-->/g, '→')}\n\n`).join('');
   }
-  return `WEBVTT\n\n${done.map(s => `${formatCueTime(s.start_ms, '.')} --> ${formatCueTime(s.end_ms, '.')}\n${rustTrim(s.text).replace(/-->/g, '→')}\n\n`).join('')}`;
+  return `WEBVTT\n\n${done.map(s => {
+    const text = rustTrim(s.text).replace(/-->/g, '→')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return `${formatCueTime(s.start_ms, '.')} --> ${formatCueTime(s.end_ms, '.')}\n${text}\n\n`;
+  }).join('')}`;
 }

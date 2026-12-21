@@ -4,7 +4,7 @@ import type { TFunction } from 'i18next';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { DsAlertDialog, DsDialog, DsDialogHeader, DsDialogTitle, DsDialogDescription, DsDialogBody, DsDialogFooter } from '@/components/ui/DsDialog';
+import { DsDialog, DsDialogHeader, DsDialogTitle, DsDialogDescription, DsDialogBody, DsDialogFooter } from '@/components/ui/DsDialog';
 import { DsButton } from '@/components/ui/DsButton';
 import { ShellViewSwitch } from '@/components/ui/ShellViewSwitch';
 import { cn } from '@/utils/cn';
@@ -30,6 +30,30 @@ const WIDE_SETTINGS_TABS = new Set([
   'usage',
 ]);
 
+// content-visibility:auto 首屏使用估算高度。恢复阅读位置时，避免浏览器在下一帧
+// 展开分组后再次补偿滚动；若首帧触底，仅在用户和搜索均未改动位置时补足。
+function restoreAfterLayout(viewport: HTMLElement, offset: number) {
+  const previous = viewport.style.overflowAnchor;
+  viewport.style.overflowAnchor = 'none';
+  let frame = requestAnimationFrame(() => {
+    const initial = viewport.scrollTop;
+    frame = requestAnimationFrame(() => {
+      if (initial < offset && viewport.scrollTop === initial && !viewport.querySelector('.settings-search-hit')) {
+        viewport.scrollTop = offset;
+      }
+      finish();
+    });
+  });
+  const finish = () => {
+    cancelAnimationFrame(frame);
+    viewport.style.overflowAnchor = previous;
+    for (const event of events) viewport.removeEventListener(event, finish);
+  };
+  const events = ['pointerdown', 'wheel', 'keydown', 'touchstart'];
+  for (const event of events) viewport.addEventListener(event, finish, { passive: true });
+  return finish;
+}
+
 const SettingsTabFallback = () => {
   const { t } = useTranslation(['settings']);
   return (
@@ -49,6 +73,7 @@ const SettingsTabFallback = () => {
  */
 export function SettingsMainContent({
   activeTab,
+  tabOffsets,
   setActiveTab,
   activeCategory,
   activeSectionEntry,
@@ -71,6 +96,7 @@ export function SettingsMainContent({
   setConfig,
 }: {
   activeTab: string;
+  tabOffsets: Map<string, number>;
   setActiveTab: (tab: string) => void;
   activeCategory: SettingsSidebarCategory | undefined;
   activeSectionEntry: SlotEntry<SettingsSection> | undefined;
@@ -95,16 +121,33 @@ export function SettingsMainContent({
   const localViewportRef = React.useRef<HTMLDivElement | null>(null);
   const contentWrapRef = React.useRef<HTMLDivElement | null>(null);
   // 等待实际分区挂载再恢复。退出动画和 Suspense 期间，视口里可能还是上一页。
-  const tabOffsets = React.useRef(new Map<string, number>());
-  const handlePanelRef = React.useCallback((panel: HTMLDivElement | null) => {
-    const viewport = localViewportRef.current ?? panel?.closest<HTMLElement>('.settings-scroll-viewport');
-    if (!viewport) return;
-    if (panel) viewport.scrollTop = tabOffsets.current.get(activeTab) ?? 0;
-    else tabOffsets.current.set(activeTab, viewport.scrollTop);
-  }, [activeTab]);
-  const pendingTabChange = useSettingsShellStore((state) => state.pendingTabChange);
-  const confirmPendingTabChange = useSettingsShellStore((state) => state.confirmPendingTabChange);
-  const cancelPendingTabChange = useSettingsShellStore((state) => state.cancelPendingTabChange);
+  const handlePanelRef = React.useMemo(() => {
+    // 整个内容页退场时，外层 viewport ref 会先解绑，保留本次挂载对应的视口。
+    let viewport: HTMLElement | null = null;
+    let finishRestore: (() => void) | undefined;
+    return (panel: HTMLDivElement | null) => {
+      if (!panel) {
+        finishRestore?.();
+        if (viewport) tabOffsets.set(activeTab, viewport.scrollTop);
+        viewport = null;
+        return;
+      }
+      viewport = localViewportRef.current ?? panel.closest<HTMLElement>('.settings-scroll-viewport');
+      if (viewport) {
+        const offset = tabOffsets.get(activeTab) ?? 0;
+        viewport.scrollTop = offset;
+        if (offset > 0) finishRestore = restoreAfterLayout(viewport, offset);
+      }
+      if (mobilePageMode && document.activeElement === document.body) panel.focus({ preventScroll: true });
+    };
+  }, [activeTab, mobilePageMode, tabOffsets]);
+
+  // 仅新挂载的视口需要在 OverlayScrollbars 初始化后恢复一次；内部切页仍等 panel ref。
+  React.useEffect(() => {
+    const viewport = localViewportRef.current;
+    const tab = viewport?.querySelector<HTMLElement>('[data-settings-panel-tab]')?.dataset.settingsPanelTab;
+    if (viewport && tab && tabOffsets.has(tab)) viewport.scrollTop = tabOffsets.get(tab)!;
+  }, [tabOffsets]);
 
   const handleCategoryTabChange = React.useCallback(
     (nextTab: string) => {
@@ -118,13 +161,6 @@ export function SettingsMainContent({
     },
     [activeTab, setActiveTab],
   );
-
-  const handleConfirmPendingTabChange = React.useCallback(() => {
-    const target = confirmPendingTabChange();
-    if (target) {
-      setActiveTab(target);
-    }
-  }, [confirmPendingTabChange, setActiveTab]);
 
   const handleViewportRef = React.useCallback(
     (el: HTMLDivElement | null) => {
@@ -147,6 +183,7 @@ export function SettingsMainContent({
     let lastHeight = contentWrap.getBoundingClientRect().height;
 
     const markUserInteracted = () => {
+      lastHit = contentWrap.querySelector<HTMLElement>('.settings-search-hit');
       userInteracted = true;
     };
     viewport.addEventListener('wheel', markUserInteracted, { passive: true });
@@ -194,7 +231,13 @@ export function SettingsMainContent({
   }, [activeTab, mobilePageMode]);
 
   const renderActiveSection = (placement: SettingsSectionPlacement) => {
-    if (!activeSectionEntry || (activeSectionEntry.value.placement ?? 'main') !== placement) return null;
+    if (!activeSectionEntry) {
+      // 扩展延迟注册或已卸载时保持路由，允许挂载后原地接续。
+      return placement === 'main' ? (
+        <p role="status" className="py-10 text-sm text-muted-foreground">{t('common:utils.warnings.feature_unavailable')}</p>
+      ) : null;
+    }
+    if ((activeSectionEntry.value.placement ?? 'main') !== placement) return null;
     return <SectionContent entry={activeSectionEntry} getProps={sectionProps} isMobile={isMobile} t={t} />;
   };
   const contentMaxWidthClass = WIDE_SETTINGS_TABS.has(activeTab) ? 'max-w-[68rem]' : 'max-w-[52rem]';
@@ -202,6 +245,7 @@ export function SettingsMainContent({
   return (
     <div
       id="settings-main-content"
+      data-settings-active-tab={activeTab}
       className={cn(
         'flex-1 min-w-0 h-full flex flex-col overflow-hidden max-w-full relative bg-[color:var(--shell-workspace-panel)] [container-type:inline-size]',
         mobilePageMode && 'settings-mobile-sheet-body text-foreground'
@@ -250,6 +294,8 @@ export function SettingsMainContent({
             <React.Suspense fallback={<SettingsTabFallback />}>
             <div
               ref={handlePanelRef}
+              data-settings-panel-tab={activeTab}
+              data-settings-panel-title={activeSectionEntry ? t(activeSectionEntry.value.titleKey) : undefined}
               className="min-w-0 max-w-full space-y-6"
               id={`${settingsNavigationId}-panel`}
               role={activeCategory && !(mobilePageMode && mobileVendorDetailOpen) ? 'tabpanel' : undefined}
@@ -293,26 +339,6 @@ export function SettingsMainContent({
         />
         {/* 原快捷键 / 关于页位于全局编辑模态之后 */}
         {renderActiveSection('after-modals')}
-        <DsAlertDialog
-          open={pendingTabChange !== null}
-          onOpenChange={(open) => {
-            if (!open) cancelPendingTabChange();
-          }}
-          title={t('workbench:settings.unsavedTabGuard.title', {
-            defaultValue: '有未保存的更改，确定要切换吗？',
-          })}
-          description={t('workbench:settings.unsavedTabGuard.desc', {
-            defaultValue: '当前设置页还有尚未保存的修改，切换标签页将放弃这些未保存内容。',
-          })}
-          confirmText={t('workbench:settings.unsavedTabGuard.confirm', {
-            defaultValue: '放弃并切换',
-          })}
-          cancelText={t('workbench:settings.unsavedTabGuard.cancel', {
-            defaultValue: '留在此页',
-          })}
-          confirmVariant="warning"
-          onConfirm={handleConfirmPendingTabChange}
-        />
             </div>
             </React.Suspense>
           </ShellViewSwitch>

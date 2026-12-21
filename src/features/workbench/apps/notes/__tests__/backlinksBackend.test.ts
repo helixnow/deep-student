@@ -79,3 +79,31 @@ describe('backlinkRowToRelationship', () => {
     expect(relationship.link.raw).toBe('[Active](note://note_active)');
   });
 });
+
+describe('stored positions in saved markdown', () => {
+  const row: NoteBacklinkDto = {
+    sourceId: 'note_src', sourceTitle: '来源', position: 0, sourceUpdatedAt: '2026-07-01T00:00:00Z',
+    alias: null, heading: null,
+  };
+
+  it('recovers the visible label when the stored position starts at a Markdown URI', () => {
+    const token = '[第二次](note://note_owner#%E7%AB%A0)';
+    const body = '😀数学 ' + token + ' 后文 [[旁注]]';
+    const position = new TextEncoder().encode('😀数学 [第二次](').length;
+    const { link } = backlinkRowToRelationship({ ...row, position }, 'note_owner', '目标', body);
+    expect(link.raw).toBe(token);
+    expect(link.label).toBe('第二次');
+    expect(body.slice(link.end)).toBe(' 后文 [[旁注]]');
+  });
+
+  it('does not absorb a following link from a bare URI, fullwidth transclusion or stale position', () => {
+    for (const [token, expected] of [
+      ['note://note_owner', 'note://note_owner'],
+      ['！【【目标＃章节】】', '【【目标＃章节】】'],
+      ['old text', ''],
+    ]) {
+      const { link } = backlinkRowToRelationship(row, 'note_owner', '目标', token + ' ... [[旁注]]');
+      expect(link.raw).toBe(expected);
+    }
+  });
+});

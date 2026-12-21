@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { SendContextRef } from '../../resources/types';
-import { prepareRetainedAttachmentsAndCommit } from '../attachmentMaterialization';
+import { filterStagedPathMap, prepareRetainedAttachmentsAndCommit } from '../attachmentMaterialization';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 const invokeMock = vi.mocked(invoke);
@@ -33,6 +33,39 @@ const objectHandle = {
 
 describe('attachment send ordering contract', () => {
   beforeEach(() => invokeMock.mockReset());
+
+  it('retries same-name files by identity, keeping only retained paths and committing once', async () => {
+    const refs = [ref('first'), ref('second')];
+    const candidates = ['first', 'omitted', 'second'].map(resourceId => ({
+      resourceId, sourceId: 'file_' + resourceId, displayName: 'same.png',
+    }));
+    const staged = candidates.map(item => ({
+      ...item, rootId: 'temp', relativePath: 'attachments/' + item.sourceId + '.png',
+      sha256: 'b'.repeat(64), sizeBytes: 1, reused: false, objectHandle,
+    }));
+    const counts = { expectedItems: 2, observedItems: 2, coverageComplete: true, truncated: false };
+    invokeMock.mockResolvedValueOnce({
+      ...counts, attachments: [staged[0]], failures: [{ ...candidates[2], error: 'offline' }],
+    }).mockResolvedValueOnce({
+      ...counts, attachments: [staged[2], staged[0]], failures: [],
+    });
+    const commit = vi.fn(async () => undefined);
+    const prepare = () => prepareRetainedAttachmentsAndCommit('sess-retry', refs, candidates, { omitted: '/old' }, commit);
+    await expect(prepare()).rejects.toThrow(/same.png.*offline/);
+    expect(commit).not.toHaveBeenCalled();
+    expect(refs.map(item => item.formattedBlocks)).toEqual([[], []]);
+    const paths = filterStagedPathMap(await prepare(), new Set(refs.map(item => item.resourceId)));
+    expect(commit).toHaveBeenCalledOnce();
+    expect(Object.keys(paths).sort()).toEqual([
+      '__staged_attachment__:first:file_first', '__staged_attachment__:second:file_second', 'first', 'second',
+    ]);
+    for (const item of refs) {
+      expect(paths[item.resourceId]).toBe('temp:attachments/file_' + item.resourceId + '.png');
+      expect(item.formattedBlocks).toEqual([
+        { type: 'text', text: expect.stringContaining('"sourceId":"file_' + item.resourceId + '"') },
+      ]);
+    }
+  });
 
   it('stages only token-retained refs before committing the local turn', async () => {
     const retained = ref('keep');

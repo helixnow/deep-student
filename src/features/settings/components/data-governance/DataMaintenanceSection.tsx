@@ -2,7 +2,7 @@
  * 数据维护与高危操作区（挂载于「设置 → 数据与系统 → 恢复」）
  *
  * 从旧版 DataImportExport 迁移收口：
- * - 原生端（桌面 / 移动）显示 A/B 数据空间切换
+ * - 桌面端显示 A/B 数据空间切换
  * - 统一提供三步确认的「清空所有数据」入口
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -19,7 +19,7 @@ import {
 } from '@/components/ui/DsDialog';
 import { Input } from '@/components/ui/shad/Input';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { isWebUiShell } from '@/utils/platform';
+import { isNativeMobileShell, isWebUiShell } from '@/utils/platform';
 import { TauriAPI } from '@/utils/tauriApi';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { cn } from '@/lib/utils';
@@ -40,9 +40,11 @@ const isMobileRuntime = (): boolean => {
 
 export const DataMaintenanceSection: React.FC = () => {
   const { t } = useTranslation(['data', 'common']);
-  const isWebUi = isWebUiShell();
+  const supportsSlots = !isWebUiShell() && !isNativeMobileShell();
 
   const [slotInfo, setSlotInfo] = useState<DataSpaceSlotInfo | null>(null);
+  const [slotError, setSlotError] = useState<string | null>(null);
+  const slotRequest = useRef(0);
   const [switchingSlot, setSwitchingSlot] = useState(false);
 
   const [showClearDataDialog, setShowClearDataDialog] = useState(false);
@@ -60,14 +62,18 @@ export const DataMaintenanceSection: React.FC = () => {
   }, []);
 
   const loadDataSpaceInfo = useCallback(async () => {
-    if (isWebUi) return;
+    if (!supportsSlots) return;
+    const request = ++slotRequest.current;
+    setSlotError(null);
     try {
       const info = await TauriAPI.getDataSpaceInfo();
-      setSlotInfo(info);
-    } catch {
-      /* 非原生环境或槽位信息不可用时静默跳过 */
+      if (request === slotRequest.current) setSlotInfo(info);
+    } catch (error) {
+      if (request !== slotRequest.current) return;
+      setSlotInfo(null);
+      setSlotError(getErrorMessage(error));
     }
-  }, [isWebUi]);
+  }, [supportsSlots]);
 
   useEffect(() => {
     void loadDataSpaceInfo();
@@ -152,17 +158,15 @@ export const DataMaintenanceSection: React.FC = () => {
   };
 
   const handleSwitchSlot = async () => {
-    if (switchingSlot) return;
+    if (switchingSlot || !slotInfo || slotInfo.pending_slot) return;
     setSwitchingSlot(true);
+    setSlotError(null);
     try {
       const msg = await TauriAPI.markDataSpacePendingSwitchToInactive();
       showGlobalNotification('success', msg + t('data:data_space.switch_success_suffix'));
       await loadDataSpaceInfo();
     } catch (error: unknown) {
-      showGlobalNotification(
-        'error',
-        t('data:data_space.switch_failed', { error: getErrorMessage(error) })
-      );
+      setSlotError(getErrorMessage(error));
     } finally {
       setSwitchingSlot(false);
     }
@@ -170,8 +174,7 @@ export const DataMaintenanceSection: React.FC = () => {
 
   return (
     <div className="space-y-6" data-testid="data-maintenance-section">
-      {/* A/B 数据空间切换仅原生端可用，WebUI 隐藏 */}
-      {!isWebUi && (
+      {supportsSlots && (
         <section>
           <GroupTitle title={t('data:data_space.title')} />
           <div className="rounded-2xl bg-muted p-4 space-y-3">
@@ -206,14 +209,27 @@ export const DataMaintenanceSection: React.FC = () => {
                   </div>
                 </div>
               </div>
-            ) : (
+            ) : !slotError && (
               <div className="text-xs text-muted-foreground">{t('data:data_space.loading')}</div>
+            )}
+            {slotError && (
+              <div className="flex flex-wrap items-center gap-2">
+                <p role="alert" className="min-w-0 flex-1 text-sm text-destructive [overflow-wrap:anywhere]">
+                  {t('data:data_space.switch_failed', { error: slotError })}
+                </p>
+                {!slotInfo && (
+                  <DsButton variant="outline" size="sm" className="min-h-11" onClick={() => void loadDataSpaceInfo()}>
+                    {t('data:data_space.refresh_button')}
+                  </DsButton>
+                )}
+              </div>
             )}
             <div className="pt-1">
               <DsButton
                 variant="outline"
                 size="sm"
-                disabled={switchingSlot}
+                disabled={switchingSlot || !slotInfo || Boolean(slotInfo.pending_slot)}
+                aria-busy={switchingSlot}
                 onClick={() => void handleSwitchSlot()}
                 className="!h-auto min-h-11 max-w-full !whitespace-normal rounded-xl border-border/70 bg-background/60 px-3.5 py-2 text-foreground hover:bg-background/90"
               >

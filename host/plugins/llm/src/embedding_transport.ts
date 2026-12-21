@@ -94,6 +94,57 @@ export function normalizeMultimodalEmbeddingInput(input: MultimodalEmbeddingInpu
   return item;
 }
 
+// Malformed HTTP 200 payloads cannot be fixed by blindly retrying a paid batch.
+function invalidEmbeddingResponse(message: string): AppError {
+  return AppError.with_details('LLM', message, { code: 'INVALID_EMBEDDING_RESPONSE' });
+}
+
+function checkNorm(vector: readonly number[]): void {
+  let normSquared = 0;
+  for (const coordinate of vector) normSquared += coordinate * coordinate;
+  if (normSquared <= 1e-16 || !Number.isFinite(Math.fround(normSquared))) {
+    throw invalidEmbeddingResponse('嵌入向量范数无效');
+  }
+}
+
+/** An indexed batch must be a complete permutation. Some compatible providers
+ * omit the index on every row and contractually return input order. Never mix
+ * the two conventions, including when a provider sends an explicit null. */
+function decodeBatch(data: JsonNode | undefined, expectedCount: number, flavor: EmbeddingRequestFlavor): number[][] {
+  if (data?.kind !== 'array') throw invalidEmbeddingResponse(`${flavor.label}API响应格式无效：缺少data字段`);
+  if (data.items.length !== expectedCount) {
+    throw invalidEmbeddingResponse(
+      flavor.adapter === 'openai_embeddings'
+        ? '嵌入向量数量与输入文本数量不匹配'
+        : `多模态嵌入向量数量(${data.items.length})与输入数量(${expectedCount})不匹配`,
+    );
+  }
+  const indexed = field(data.items[0], 'index') !== undefined;
+  const embeddings = new Array<number[]>(expectedCount);
+  let dimension: number | undefined;
+  for (const [position, item] of data.items.entries()) {
+    const index = field(item, 'index');
+    const slot = indexed ? asU64(index) : BigInt(position);
+    if ((index !== undefined) !== indexed || slot === null || slot >= BigInt(expectedCount)
+      || embeddings[Number(slot)] !== undefined) {
+      throw invalidEmbeddingResponse('嵌入向量索引缺失、重复或越界');
+    }
+    const vector = field(item, 'embedding');
+    if (vector?.kind !== 'array') throw invalidEmbeddingResponse(`${flavor.label}API响应格式无效：缺少embedding字段`);
+    dimension ??= vector.items.length;
+    if (dimension === 0 || dimension !== vector.items.length) throw invalidEmbeddingResponse('嵌入向量维度无效');
+    const values = vector.items.map(value => {
+      if (value.kind !== 'number') throw invalidEmbeddingResponse('嵌入向量包含无效数值');
+      const number = Math.fround(Number(value.value.raw === '-0' ? '0' : value.value.raw));
+      if (!Number.isFinite(number)) throw invalidEmbeddingResponse('嵌入向量包含无效数值');
+      return number;
+    });
+    checkNorm(values);
+    embeddings[Number(slot)] = values;
+  }
+  return embeddings;
+}
+
 export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbeddingModels,
   fetcher: typeof fetch, usage: () => Pick<LlmUsageService, 'recordLlmUsageExt'>,
   failoverPolicy: () => Promise<FailoverPolicyExact>): TextEmbeddingService {
@@ -169,25 +220,7 @@ export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbed
     let json: JsonNode;
     try { json = parseJsonDocument(decodeUtf8Strict(bytes)); }
     catch (error) { throw AppError.llm(`解析${flavor.label}API响应失败: error decoding response body: ${error instanceof Error ? error.message : String(error)}`); }
-    const data = field(json, 'data');
-    if (data?.kind !== 'array') throw AppError.llm(`${flavor.label}API响应格式无效：缺少data字段`);
-    const embeddings = data.items.map(item => {
-      const vector = field(item, 'embedding');
-      if (vector?.kind !== 'array') throw AppError.llm(`${flavor.label}API响应格式无效：缺少embedding字段`);
-      return vector.items.map(value => {
-        if (value.kind !== 'number') throw AppError.llm('嵌入向量包含无效数值');
-        const number = Number(value.value.raw === '-0' ? '0' : value.value.raw);
-        if (!Number.isFinite(number)) throw AppError.llm('嵌入向量包含无效数值');
-        return Math.fround(number);
-      });
-    });
-    if (embeddings.length !== expectedCount) {
-      throw AppError.llm(
-        flavor.adapter === 'openai_embeddings'
-          ? '嵌入向量数量与输入文本数量不匹配'
-          : `多模态嵌入向量数量(${embeddings.length})与输入数量(${expectedCount})不匹配`,
-      );
-    }
+    const embeddings = decodeBatch(field(json, 'data'), expectedCount, flavor);
     const usageNode = field(json, 'usage');
     const measured = asU64(field(usageNode, 'prompt_tokens') ?? field(usageNode, 'total_tokens'));
     recorder.recordLlmUsageExt({ callerType: flavor.callerType, model: config.model,
@@ -218,6 +251,7 @@ export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbed
     }
     logInfo(`嵌入分块：检测到长文本，启用分块处理 (模型限制: ${maxTokens} tokens)`);
     const chunks = batchChunkTexts(texts, chunker);
+    if (chunks.some(chunk => !chunk.chunks.length)) throw AppError.validation('嵌入文本分块后为空');
     const allChunks = chunks.flatMap(result => result.chunks);
     logInfo(`嵌入分块：${texts.length} 个文本分为 ${allChunks.length} 个块`);
     logDebug(`调用嵌入API，文本数量: ${allChunks.length} (分块后)`);
@@ -225,9 +259,10 @@ export function createTextEmbeddingService(manager: LLMManager, models: LlmEmbed
     let index = 0;
     const result = chunks.map(chunk => {
       const count = chunk.chunks.length;
-      const vector = count === 0 ? Array<number>(vectors[0]?.length ?? 1024).fill(0)
-        : count === 1 ? [...vectors[index]!]
-          : EmbeddingChunker.aggregateEmbeddings(vectors.slice(index, index + count), 'MeanPooling', chunkLogger);
+      const vector = count === 1 ? [...vectors[index]!]
+        : EmbeddingChunker.aggregateEmbeddings(vectors.slice(index, index + count), 'MeanPooling', chunkLogger);
+      // Valid vectors can still cancel out during mean pooling.
+      if (count > 1) checkNorm(vector);
       index += count;
       return vector;
     });

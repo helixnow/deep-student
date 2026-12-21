@@ -877,6 +877,37 @@ describe('DataGovernanceDashboard import ZIP flow', () => {
     else expect(warning).not.toBeInTheDocument();
   });
 
+  it('keeps progress and a single working cancellation inside the active import dialog', async () => {
+    mockOpenDialog.mockResolvedValue('/stage/big.zip');
+    mockDataGovernanceApi.importZip.mockResolvedValue({ job_id: 'long-import' });
+    let rejectCancel!: (error: Error) => void;
+    mockDataGovernanceApi.cancelBackup.mockReturnValueOnce(new Promise((_, reject) => { rejectCancel = reject; }))
+      .mockResolvedValueOnce(true);
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    await confirmImportWithoutPassword();
+    await act(async () => capturedListenerCallbacks.onProgress!({
+      job_id: 'long-import', kind: 'import', status: 'running', phase: 'extract',
+      progress: 37.2, processed_items: 9, total_items: 100, cancellable: true, message: 'a'.repeat(180),
+    }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '37');
+    const cancel = dialog.getByRole('button', { name: 'common:cancel' });
+    fireEvent.click(cancel);
+    fireEvent.click(cancel);
+    expect(mockDataGovernanceApi.cancelBackup).toHaveBeenCalledTimes(1);
+    expect(mockDataGovernanceApi.cancelBackup).toHaveBeenCalledWith('long-import');
+    await act(async () => rejectCancel(new Error('offline')));
+    expect(cancel).toBeEnabled();
+    await act(async () => fireEvent.click(cancel));
+    expect(cancel).toBeDisabled();
+    expect(dialog.getByRole('status')).toHaveTextContent('backup_cancel_requested');
+    await act(async () => capturedListenerCallbacks.onCancelled!({ job_id: 'long-import' }));
+    expect(dialog.queryByRole('progressbar')).not.toBeInTheDocument();
+    expect(dialog.getByRole('button', { name: importButtonName })).toBeEnabled();
+    expect(mockDataGovernanceApi.restoreBackup).not.toHaveBeenCalled();
+  });
+
   it('shows import progress with correct operation text', async () => {
     mockOpenDialog.mockResolvedValue('/path/to/backup.zip');
     mockDataGovernanceApi.importZip.mockResolvedValue({

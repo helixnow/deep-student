@@ -212,6 +212,43 @@ it('D2 registered finalizer rotates real identity and sync state once after cuto
   });
 }, 120_000);
 
+it('rejects an activation marker from a different backup before changing the device or cursors', async () => {
+  const { host, storage, paths, dataSpace } = await setup(true);
+  const active = storage.locations.activeDir;
+  const before = await paths.deviceId();
+  const sync = host.ctx.syncSupport.state;
+  sync.setCursor('instance', 'uploader', 17n);
+  const marker = { backup_id: 'stale-backup', snapshot_epoch: 'stale-epoch', created_at: '2026-01-01T00:00:00Z' };
+  persistRestoreActivationMarker(active, marker);
+  const sink = startupEventSink(host);
+  await storage.runStartupFinalizers();
+  expect(sink.migration).toContainEqual(expect.objectContaining({ restore_activation_failed: true }));
+  expect(await paths.deviceId()).toBe(before);
+  expect(sync.getCursor('instance', 'uploader')).toBe(17n);
+  expect(JSON.parse(readFileSync(restoreActivationMarkerPath(active), 'utf8'))).toEqual(marker);
+  expect(dataSpace.restoreCutoverPending()).toMatchObject({ backup_id: 'activation-backup', activation_committed: false });
+});
+
+it('finishes interrupted cleanup without replaying an already committed activation', async () => {
+  const { host, storage, paths, dataSpace } = await setup(true);
+  const active = storage.locations.activeDir;
+  const current = await paths.deviceId();
+  const sync = host.ctx.syncSupport.state;
+  sync.setCursor('instance', 'uploader', 23n);
+  persistRestoreActivationMarker(active, {
+    backup_id: 'activation-backup', snapshot_epoch: 'epoch-1', created_at: '2026-01-01T00:00:00Z',
+    old_device_id: 'previous-device', new_device_id: current,
+  });
+  // The process exited between persisting activation_committed and unlinking the marker.
+  dataSpace.markRestoreActivationCommitted(active, 'activation-backup');
+  await storage.runStartupFinalizers();
+  expect(sync.getCursor('instance', 'uploader')).toBe(23n);
+  expect(sync.deviceRotationsForNew(current)).toEqual([]);
+  expect(await paths.deviceId()).toBe(current);
+  expect(existsSync(restoreActivationMarkerPath(active))).toBe(false);
+  expect(dataSpace.restoreCutoverPending()).toBeNull();
+});
+
 it('V09-P1-3 a binding that misses the startup finalizers skips by default and runs right away with late:"run"', async () => {
   const host = await createTestHost();
   hosts.push(host);

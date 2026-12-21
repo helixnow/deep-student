@@ -117,6 +117,7 @@ it('planned_search_citation_guide_instructs_1_based_pageNumber_over_0_based_page
     expect(guide).toContain('1-based');
     expect(guide).toContain('pageNumber');
     expect(guide).toContain('pageIndex');
+    expect(guide).toContain('resource_list');
   });
 });
 it('numbered_sources_carry_media_time_fields_only_for_media_hits', () => withLedger(ledger => {

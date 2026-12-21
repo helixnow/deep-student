@@ -50,21 +50,27 @@ function isValidTarget(resourceId: unknown, seconds: unknown): boolean {
  * 意图在点击时记下，媒体视图就绪后按资源匹配领取；任一路径兑现后清除，避免重复 seek。
  */
 export const PENDING_MEDIA_FOCUS_TTL_MS = 30_000;
-let pendingMediaFocus: { resourceId: string; seconds: number; at: number } | null = null;
+type PendingMediaFocus = Pick<MediaFocusEventDetail, 'resourceId' | 'seconds' | 'targetScopeId' | 'isStale'>;
+let pendingMediaFocus: (PendingMediaFocus & { at: number }) | null = null;
 
-export function rememberPendingMediaFocus(resourceId: string, seconds: number): void {
+export function rememberPendingMediaFocus(
+  resourceId: string,
+  seconds: number,
+  options?: Pick<PendingMediaFocus, 'targetScopeId' | 'isStale'>,
+): void {
   if (!isValidTarget(resourceId, seconds)) return;
-  pendingMediaFocus = { resourceId, seconds, at: Date.now() };
+  pendingMediaFocus = { resourceId, seconds, ...options, at: Date.now() };
 }
 
 /** 领取匹配本视图资源且未过期的意图（领取即清除）；无则 null */
-export function takePendingMediaFocus(matches: (resourceId: string) => boolean): number | null {
+export function takePendingMediaFocus(matches: (resourceId: string) => boolean, scopeId?: string): number | null {
   const pending = pendingMediaFocus;
   if (!pending) return null;
-  if (Date.now() - pending.at > PENDING_MEDIA_FOCUS_TTL_MS) {
+  if (pending.isStale?.() || Date.now() - pending.at > PENDING_MEDIA_FOCUS_TTL_MS) {
     pendingMediaFocus = null;
     return null;
   }
+  if (pending.targetScopeId && pending.targetScopeId !== scopeId) return null;
   if (!matches(pending.resourceId)) return null;
   pendingMediaFocus = null;
   return pending.seconds;
@@ -100,15 +106,26 @@ export interface MediaFocusTarget {
 }
 
 /** @returns 取消函数（停止剩余重发） */
-export function requestMediaFocusUntilHandled(target: MediaFocusTarget): () => void {
+export function requestMediaFocusUntilHandled(target: MediaFocusTarget & { isStale?: () => boolean }): () => void {
   const { resourceId, seconds, targetScopeId, play } = target;
   if (!isValidTarget(resourceId, seconds)) return () => undefined;
+  // The newly mounted player may claim the pending seek between two events.
+  // A later click at the same timestamp is a separate request.
+  const pending = pendingMediaFocus?.resourceId === resourceId && pendingMediaFocus.seconds === seconds
+    && pendingMediaFocus.targetScopeId === targetScopeId ? pendingMediaFocus : null;
   let handled = false;
   const timers: number[] = [];
+  const isStale = () => handled || target.isStale?.() === true
+    || (pending !== null && (pendingMediaFocus !== pending || pending.isStale?.() === true));
+  const cancel = () => {
+    handled = true;
+    if (pending && pendingMediaFocus === pending) pendingMediaFocus = null;
+    for (const id of timers) window.clearTimeout(id);
+  };
   for (const delay of MEDIA_FOCUS_RETRY_DELAYS_MS) {
     timers.push(
       window.setTimeout(() => {
-        if (handled) return;
+        if (isStale()) return;
         document.dispatchEvent(
           new CustomEvent<MediaFocusEventDetail>(MEDIA_REF_FOCUS_EVENT, {
             detail: {
@@ -116,8 +133,9 @@ export function requestMediaFocusUntilHandled(target: MediaFocusTarget): () => v
               seconds,
               targetScopeId,
               play,
+              isStale,
               acknowledge: (ok: boolean) => {
-                if (ok) handled = true;
+                if (ok) cancel();
               },
             },
           }),
@@ -125,10 +143,7 @@ export function requestMediaFocusUntilHandled(target: MediaFocusTarget): () => v
       }, delay),
     );
   }
-  return () => {
-    handled = true;
-    for (const id of timers) window.clearTimeout(id);
-  };
+  return cancel;
 }
 
 /** 单发 + 超时回执（同 workbench pdfFocusAck.requestPdfPageFocus） */

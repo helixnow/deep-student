@@ -178,7 +178,7 @@
   display: flex;
   align-items: center;
   min-width: 0;
-  padding-left: calc(var(--deck-depth, 0) * 16px);
+  padding-left: min(calc(var(--deck-depth, 0) * 16px), 30%);
 }
 
 .fc-lib-deck-toggle {
@@ -286,6 +286,17 @@
 }
 
 /* ---------- 列表头（全选） ---------- */
+
+.fc-lib-list-head [data-state='indeterminate'] [data-radix-checkbox-indicator] svg {
+  display: none;
+}
+
+.fc-lib-list-head [data-state='indeterminate'] [data-radix-checkbox-indicator]::before {
+  content: '';
+  width: 10px;
+  height: 2px;
+  background: hsl(var(--foreground));
+}
 
 .fc-lib-list-head {
   position: sticky;
@@ -590,8 +601,11 @@
   color: hsl(var(--foreground) / 85%);
 }
 
-.fc-lib-meta > div {
-  white-space: nowrap;
+.fc-lib-meta > div,
+.fc-lib-row .wb-fc-tag,
+.fc-lib-edit-error {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .fc-lib-edit {
@@ -956,11 +970,6 @@
   .fc-lib-expand-actions button {
     flex: 1 1 auto;
     justify-content: center;
-  }
-
-  .fc-lib-meta > div {
-    white-space: normal;
-    overflow-wrap: anywhere;
   }
 }
 

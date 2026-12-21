@@ -11,6 +11,7 @@ import {
   validateCommandArgs,
 } from '../../../platform/errors/api.ts';
 import * as questions from './question-service.ts';
+import { updateLinkedMaterial, type LinkedMaterialEdit } from './authoring-service.ts';
 import { serviceCall, type QbankPluginDeps } from './plugin-deps.ts';
 
 interface ListQuestionsRequest { exam_id: string; filters?: QuestionFilters | null; page?: number; page_size?: number }
@@ -18,7 +19,12 @@ interface ListMistakesRequest { filters?: MistakeListFilters; page?: number; pag
 interface SearchQuestionsRequest {
   keyword: string; exam_id?: string | null; filters?: QuestionSearchFilters | null; page?: number; page_size?: number;
 }
-interface UpdateQuestionRequest { question_id: string; params: UpdateQuestionParams; record_history?: boolean }
+interface UpdateQuestionRequest {
+  question_id: string;
+  params: questions.QuestionEditParams;
+  record_history?: boolean;
+  material_edit?: LinkedMaterialEdit;
+}
 interface BatchUpdateQuestionsRequest { question_ids: string[]; params: UpdateQuestionParams }
 interface SubmitAnswerRequest {
   question_id: string; user_answer: string; is_correct_override?: boolean | null;
@@ -58,9 +64,26 @@ export function registerQuestions(deps: QbankPluginDeps): void {
     validateCommandArgs('qbank_update_question', rawArgs, (a) => {
       const req = assertPlainObject('qbank_update_question', a.request, 'request');
       assertNonEmptyString('qbank_update_question', req.question_id, 'request.question_id');
-      assertPlainObject('qbank_update_question', req.params, 'request.params');
+      const params = assertPlainObject('qbank_update_question', req.params, 'request.params');
+      if (req.material_edit !== undefined) {
+        const edit = assertPlainObject('qbank_update_question', req.material_edit, 'request.material_edit');
+        assertNonEmptyString('qbank_update_question', params.expected_updated_at, 'request.params.expected_updated_at');
+        assertNonEmptyString('qbank_update_question', edit.id, 'request.material_edit.id');
+        assertNonEmptyString('qbank_update_question', edit.content, 'request.material_edit.content');
+        if (!Number.isSafeInteger(edit.expected_version) || Object.keys(params).some(key => key !== 'expected_updated_at')) {
+          throw invalidArgumentError('qbank_update_question', 'a material edit requires its own version and no question changes');
+        }
+      }
     });
     const { request } = rawArgs;
+    // The standalone material command only accepts materialId/content/expectedVersion.
+    // Question-scoped edits need the same question ID and revision check as other edits.
+    const edit = request.material_edit;
+    if (edit) return serviceCall(() => {
+      const question = updateLinkedMaterial(deps.authoringHost(), request.question_id, request.params.expected_updated_at, edit);
+      ctx.backendEvents.emit('qbank://changed', { exam_id: question.exam_id, reason: 'material_updated', material_id: edit.id });
+      return question;
+    });
     return serviceCall(() => qbank.updateQuestion(request.question_id, request.params, request.record_history ?? false));
   });
   ctx.commands.register<{ request: BatchUpdateQuestionsRequest }>('qbank_batch_update_questions', (rawArgs) => {

@@ -380,7 +380,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
           size="icon"
           iconOnly
           onClick={roundNavigation.onPrev}
-          disabled={roundNavigation.currentIndex <= 0}
+          disabled={isGrading || roundNavigation.currentIndex <= 0}
           aria-label={t('common:aria.previous_round')}
           className={roundButtonClass}
         >
@@ -405,7 +405,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
           size="icon"
           iconOnly
           onClick={roundNavigation.onNext}
-          disabled={roundNavigation.currentIndex >= roundNavigation.total - 1}
+          disabled={isGrading || roundNavigation.currentIndex >= roundNavigation.total - 1}
           aria-label={t('common:aria.next_round')}
           className={roundButtonClass}
         >

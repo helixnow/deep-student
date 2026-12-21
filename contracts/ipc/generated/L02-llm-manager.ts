@@ -704,6 +704,7 @@ export interface Commands {
     args: {
       assignments: ModelAssignments__De;
       resumeVendor?: ByokResumeVendor;
+      base?: ModelAssignments__De;
     };
     result: null;
     error: Shared.AppError;
@@ -713,6 +714,7 @@ export interface Commands {
     args: {
       profiles: ModelProfile__De[];
       resumeVendor?: ByokResumeVendor;
+      base?: ModelProfile__De[];
     };
     result: null;
     error: Shared.AppError;
@@ -721,6 +723,7 @@ export interface Commands {
   save_vendor_configs: {
     args: {
       configs: VendorConfig__De[];
+      base?: VendorConfig__De[];
     };
     result: null;
     error: Shared.AppError;

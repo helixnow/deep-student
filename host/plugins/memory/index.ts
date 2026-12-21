@@ -1,3 +1,5 @@
+import { StudyEvidence } from './src/study-evidence.ts';
+import { currentRecallRows } from './src/recall-delivery.ts';
 import { CommandError, definePlugin } from '../../kernel/api.ts';
 import { StorageError } from '../../platform/storage/errors.ts';
 import type { HttpService } from '../../platform/http/api.ts';
@@ -91,7 +93,7 @@ export default definePlugin<MemoryPluginConfig | undefined>({
     provides: ['memory', 'memoryProvider', 'insight', 'masteryProfileSink', 'memoryRetrieval', 'hpiasResearch', 'memoryConfig',
       'memoryToolMetadata', 'insightHints'],
     remote: {
-      memoryProvider: ['inspect', 'mutateFromUser', 'reflect'],
+      memoryProvider: ['inspect', 'mutateFromUser', 'reflect', 'manageStudy'],
     },
     commands: [...MEMORY_COMMANDS],
     platforms: ['desktop', 'mobile'],
@@ -125,8 +127,14 @@ export default definePlugin<MemoryPluginConfig | undefined>({
       scoped: scope => toProviderHost(svc.scoped(scope)),
       warn: message => memoryLog.warn(message),
     });
+    const study = new StudyEvidence(ctx, service);
+    ctx.effect(() => () => study.dispose());
     const rawMemoryProvider = new LocalMemoryProvider(toProviderHost(service));
     const memoryProvider: typeof rawMemoryProvider = Object.assign(rawMemoryProvider, {
+      manageStudy: study.manageStudy.bind(study),
+      verifyStudyDelivery: study.verifyStudyDelivery.bind(study),
+      verifyMemoryReadDelivery: study.verifyMemoryReadDelivery.bind(study),
+      verifyMemorySourceDelivery: study.verifyMemorySourceDelivery.bind(study),
       mutateFromUser: (
         mutation: Parameters<typeof rawMemoryProvider.mutateFromUser>[0],
         scope?: Parameters<typeof rawMemoryProvider.mutateFromUser>[1],
@@ -217,7 +225,7 @@ export default definePlugin<MemoryPluginConfig | undefined>({
     });
     ctx.inject(['agentTools'], scoped => {
       const registration = scoped.agentTools.registerToolExecutors([
-        memoryTools, academicSearch, paperSave, learningOverview, insightRecall, knowledge,
+        memoryTools, study, academicSearch, paperSave, learningOverview, insightRecall, knowledge,
       ]);
       scoped.effect(() => () => registration.dispose());
     });
@@ -243,6 +251,7 @@ export default definePlugin<MemoryPluginConfig | undefined>({
     }));
     ctx.provide('masteryProfileSink', createMasteryProfileSink(service));
     ctx.provide('memoryRetrieval', {
+      isCurrent: currentRecallRows,
       getRootFolderId: () => service.getRootFolderId(),
       search: (query: string, topK: number, signal: AbortSignal | null, scope) =>
         service.search(query, topK, signal, scope),
@@ -298,7 +307,7 @@ export default definePlugin<MemoryPluginConfig | undefined>({
       commandResult(() => service.list(args.folderPath ?? null,
         Math.min(500, Math.max(1, args.limit ?? 100)), args.offset ?? 0)));
     ctx.commands.register<Commands['memory_get_tree']['args']>('memory_get_tree', () =>
-      commandResult(() => service.getTree()));
+      commandResult(() => service.getTree(true)));
     ctx.commands.register<Commands['memory_add_relation']['args']>('memory_add_relation', ({ noteIdA, noteIdB }) =>
       commandResult(() => {
         service.addRelation(noteIdA, noteIdB);
@@ -426,7 +435,7 @@ export default definePlugin<MemoryPluginConfig | undefined>({
     ctx.commands.register<Commands['memory_search']['args']>('memory_search', args =>
       commandResultAsync(async () => {
         const topK = Math.min(100, Math.max(1, args.topK ?? 5));
-        return service.searchWithRerank(args.query, topK, false);
+        return service.searchForPurpose(args.query, topK, 'management');
       }));
     ctx.commands.register<Commands['quick_assistant_show']['args']>('quick_assistant_show', () =>
       quickAssistant.show());

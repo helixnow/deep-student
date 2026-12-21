@@ -1,15 +1,17 @@
-import React, { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import type { RefObject } from 'react';
 import type { TFunction } from 'i18next';
 
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 
 import {
+  DEFAULT_VOICE_INPUT_CONFIG,
   VOICE_INPUT_CONFIG_CHANGED_EVENT,
 } from './config';
 import { createVoiceInputController } from './controller';
@@ -33,36 +35,46 @@ function openSettingsTab(tab: 'general' | 'apis' | 'models' | 'voice-input'): vo
 }
 
 function attachGlobalVoiceInputListeners(): () => void {
-  const handleKeyDown = (event: KeyboardEvent) => {
-    voiceInputController.handleHotkeyKeyDown(event);
+  // All composers share one controller. A late config read must not restore a
+  // cleared or superseded ASR assignment.
+  let configRead = 0;
+  const configEvents = [
+    VOICE_INPUT_CONFIG_CHANGED_EVENT, 'model_assignments_changed',
+    'api_configurations_changed', 'siliconflow-apikey-changed',
+  ];
+  const syncRuntimeConfig = () => {
+    const read = ++configRead;
+    void loadVoiceInputRuntimeConfig()
+      .catch(() => ({
+        ...DEFAULT_VOICE_INPUT_CONFIG,
+        assignedModel: { status: 'model-config-missing' as const },
+      }))
+      .then(config => {
+        if (read === configRead) voiceInputController.setConfig(config);
+      });
   };
-  const handleKeyUp = (event: KeyboardEvent) => {
-    voiceInputController.handleHotkeyKeyUp(event);
-  };
-  const handleCommand = () => {
-    void voiceInputController.toggleRecording();
-  };
-  const handleWindowBlur = () => {
-    voiceInputController.handleWindowBlur();
-  };
-  const handleVisibilityChange = () => {
-    if (document.visibilityState === 'hidden') {
-      voiceInputController.handleWindowBlur();
-    }
-  };
-
-  document.addEventListener('keydown', handleKeyDown);
-  document.addEventListener('keyup', handleKeyUp);
-  window.addEventListener(COMMAND_EVENTS.CHAT_VOICE_INPUT, handleCommand as EventListener);
-  window.addEventListener('blur', handleWindowBlur);
-  document.addEventListener('visibilitychange', handleVisibilityChange);
-
+  syncRuntimeConfig();
+  const handleWindowBlur = () => voiceInputController.handleWindowBlur();
+  const unregister = registerEventEntries([
+    ...configEvents.map(type => ({ target: window, type, listener: syncRuntimeConfig })),
+    { target: 'document', type: 'keydown', listener: event => {
+      voiceInputController.handleHotkeyKeyDown(event as KeyboardEvent);
+    } },
+    { target: 'document', type: 'keyup', options: true, listener: event => {
+      voiceInputController.handleHotkeyKeyUp(event as KeyboardEvent);
+    } },
+    { target: 'window', type: COMMAND_EVENTS.CHAT_VOICE_INPUT, listener: () => {
+      void voiceInputController.toggleRecording();
+    } },
+    { target: 'window', type: 'blur', listener: handleWindowBlur },
+    { target: 'window', type: 'pagehide', listener: handleWindowBlur },
+    { target: 'document', type: 'visibilitychange', listener: () => {
+      if (document.visibilityState === 'hidden') handleWindowBlur();
+    } },
+  ]);
   return () => {
-    document.removeEventListener('keydown', handleKeyDown);
-    document.removeEventListener('keyup', handleKeyUp);
-    window.removeEventListener(COMMAND_EVENTS.CHAT_VOICE_INPUT, handleCommand as EventListener);
-    window.removeEventListener('blur', handleWindowBlur);
-    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    configRead++;
+    unregister();
   };
 }
 
@@ -328,13 +340,21 @@ export function useVoiceInputIntegration(options: {
   disabled?: boolean;
   t: TFunction;
 }) {
+  const instanceId = useId();
+  const targetId = `${options.targetId}:${instanceId}`;
+  const disabledRef = useRef(options.disabled);
   const inputValueRef = useRef(options.inputValue);
   const onInputChangeRef = useRef(options.onInputChange);
   const afterInsertRef = useRef(options.afterInsert);
 
-  inputValueRef.current = options.inputValue;
-  onInputChangeRef.current = options.onInputChange;
-  afterInsertRef.current = options.afterInsert;
+  // Keep the registered target bound to the committed editor even if React
+  // starts rendering a different session and then suspends that render.
+  useLayoutEffect(() => {
+    disabledRef.current = options.disabled;
+    inputValueRef.current = options.inputValue;
+    onInputChangeRef.current = options.onInputChange;
+    afterInsertRef.current = options.afterInsert;
+  });
 
   const state = useSyncExternalStore(
     voiceInputController.subscribe,
@@ -346,45 +366,19 @@ export function useVoiceInputIntegration(options: {
     voiceInputController.setNotifications(createNotificationBridge(options.t));
   }, [options.t]);
 
-  useEffect(() => {
-    let cancelled = false;
-
-    const syncRuntimeConfig = () => {
-      void loadVoiceInputRuntimeConfig().then((config) => {
-        if (cancelled) {
-          return;
-        }
-        voiceInputController.setConfig(config);
-      });
-    };
-
-    syncRuntimeConfig();
-    window.addEventListener(VOICE_INPUT_CONFIG_CHANGED_EVENT, syncRuntimeConfig);
-    window.addEventListener('model_assignments_changed', syncRuntimeConfig);
-    window.addEventListener('api_configurations_changed', syncRuntimeConfig);
-    window.addEventListener('siliconflow-apikey-changed', syncRuntimeConfig);
-
-    return () => {
-      cancelled = true;
-      window.removeEventListener(VOICE_INPUT_CONFIG_CHANGED_EVENT, syncRuntimeConfig);
-      window.removeEventListener('model_assignments_changed', syncRuntimeConfig);
-      window.removeEventListener('api_configurations_changed', syncRuntimeConfig);
-      window.removeEventListener('siliconflow-apikey-changed', syncRuntimeConfig);
-    };
-  }, []);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     const target = createTextareaVoiceInputTarget({
-      id: options.targetId,
+      id: targetId,
       getTextarea: () => options.textareaRef.current,
       getValue: () => inputValueRef.current,
+      isDisabled: () => !!disabledRef.current,
       setValue: (value) => onInputChangeRef.current(value),
       afterInsert: () => afterInsertRef.current?.(),
     });
     voiceInputTargetRegistry.registerTarget(target);
 
     const textarea = options.textareaRef.current;
-    const activateTarget = () => voiceInputTargetRegistry.setActiveTarget(options.targetId);
+    const activateTarget = () => voiceInputTargetRegistry.setActiveTarget(targetId);
 
     textarea?.addEventListener('focus', activateTarget);
     textarea?.addEventListener('pointerdown', activateTarget);
@@ -395,9 +389,9 @@ export function useVoiceInputIntegration(options: {
     return () => {
       textarea?.removeEventListener('focus', activateTarget);
       textarea?.removeEventListener('pointerdown', activateTarget);
-      voiceInputTargetRegistry.unregisterTarget(options.targetId);
+      voiceInputTargetRegistry.unregisterTarget(targetId);
     };
-  }, [options.targetId, options.textareaRef]);
+  }, [targetId, options.textareaRef]);
 
   useEffect(() => {
     return retainGlobalVoiceInputListeners();
@@ -409,9 +403,11 @@ export function useVoiceInputIntegration(options: {
         state,
         disabled: options.disabled,
         onToggleRecording: () => {
+          if (state.phase === 'idle') voiceInputTargetRegistry.setActiveTarget(targetId);
           void voiceInputController.toggleRecording();
         },
         onStartHoldRecording: () => {
+          if (state.phase === 'idle') voiceInputTargetRegistry.setActiveTarget(targetId);
           void voiceInputController.startHoldRecording();
         },
         onStopHoldRecording: () => {
@@ -421,7 +417,7 @@ export function useVoiceInputIntegration(options: {
           void voiceInputController.cancelRecording();
         },
       }),
-    [options.disabled, state]
+    [options.disabled, state, targetId]
   );
 
   return {

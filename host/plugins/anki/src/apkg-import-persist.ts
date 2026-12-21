@@ -11,7 +11,8 @@ import {
   iterateExistingApkgCards,
 } from '../repository/apkg-import.ts';
 import { getTemplateById, insertTemplate } from '../repository/templates.ts';
-import type {} from './apkg-import-collection.ts';
+import { isInternalProtocolField } from './apkg-export-model.ts';
+import { rollbackCreatedMedia } from './apkg-import-archive.ts';
 import {
   emptyApkgMediaReport,
   type ApkgImportResult,
@@ -104,6 +105,17 @@ export interface PersistPackageResult {
   warnings: string[];
 }
 
+// A matching GUID and the same two faces do not imply that examples,
+// extra media or image masks still match. Ignore import and scheduling data.
+function sameNoteFields(current: Record<string, string>, previous: Record<string, string>): boolean {
+  for (const name of new Set([...Object.keys(current), ...Object.keys(previous)])) {
+    if (isInternalProtocolField(name)
+      && name !== '_occlusion' && name !== '_occlusion_mode' && name !== '_occlusion_target') continue;
+    if ((current[name] ?? '') !== (previous[name] ?? '')) return false;
+  }
+  return true;
+}
+
 function existingDocuments(db: SqlExecutor, cards: readonly ParsedCard[]): Map<ParsedCard, string> {
   const byIdentity = new Map<string, ParsedCard[]>();
   const noteIds = new Set<string>();
@@ -129,10 +141,13 @@ function existingDocuments(db: SqlExecutor, cards: readonly ParsedCard[]): Map<P
   for (const row of iterateExistingApkgCards(db, noteIds, guids)) {
     const byGuid = row.guid && byIdentity.get(JSON.stringify([row.guid, row.cardOrd]));
     const candidates = byGuid || byIdentity.get(JSON.stringify([row.modelId, row.noteId, row.cardOrd]));
+    let previous: Record<string, string> | undefined;
     for (const card of candidates ?? []) {
       if (row.guid && card.extraFields._anki_guid && card.extraFields._anki_guid !== row.guid) continue;
       if (card.front === row.front && card.back === row.back && card.text === row.text
         && !matched.has(card)) {
+        previous ??= JSON.parse(row.extraFieldsJson) as Record<string, string>;
+        if (!sameNoteFields(card.extraFields, previous)) continue;
         matched.set(card, row.documentId);
       }
     }
@@ -295,6 +310,7 @@ export function persistPackage(
       };
     }, { behavior: 'immediate' });
   } catch (error) {
+    if (parsedPackage.createdMediaPaths) rollbackCreatedMedia(parsedPackage.createdMediaPaths);
     if (isAppErrorValue(error)) throw error;
     throw databaseError(`Failed to commit APKG import transaction: ${errorMessage(error)}`);
   }

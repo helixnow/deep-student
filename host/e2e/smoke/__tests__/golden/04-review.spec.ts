@@ -82,10 +82,9 @@ test.describe.serial('④ flashcard review', () => {
     await app.mark('review-session');
     await openDockApp(page, 'flashcards');
     const win = focused(page);
-    await expect(win.getByRole('img', {
-      name: `今日已复习 0 张，还剩 ${CARDS.length} 张到期`, exact: true,
-    })).toBeVisible();
-    await win.getByRole('button', { name: /开始复习|Start review/ }).click();
+    await expect(win.getByRole('img', { name: '当前进度 0%', exact: true })).toBeVisible();
+    await expect(win.getByText(`今天已评 0 次，当前待学 ${CARDS.length} 张`, { exact: true })).toBeVisible();
+    await win.getByRole('button', { name: `开始学习 ${CARDS.length} 张`, exact: true }).click();
     await rateEachCard(0);
     // Good advances a new card to its ten-minute step, inside the default 15-minute learn-ahead window.
     await expect(win.getByText('稍后重现', { exact: true })).toBeVisible();
@@ -134,9 +133,7 @@ test.describe.serial('④ flashcard review', () => {
     await app.mark('review-relaunch');
     await dismissWelcome(page);
     await openDockApp(page, 'flashcards');
-    await expect(focused(page).getByRole('img', {
-      name: `今日已复习 ${CARDS.length * 2} 张，还剩 0 张到期`, exact: true,
-    })).toBeVisible();
+    await expect(focused(page).getByText(`今天已评 ${CARDS.length * 2} 次，当前待学 0 张`, { exact: true })).toBeVisible();
     expect(await app.call<CardState[]>('fsrs_get_due', { limit: 50 })).toEqual([]);
     const db = join(activeSlotDir(app.dataDir), 'mistakes.db');
     const graduated = query<{ anki_card_id: string }>(db,

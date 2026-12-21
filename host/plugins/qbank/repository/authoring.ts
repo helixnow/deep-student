@@ -116,29 +116,28 @@ export function readMaterial(db: SqlExecutor, id: string): QuestionMaterial {
     source_refs: fromStr(row.source_refs_json, vec(sourceRef)), version: row.local_version };
 }
 
-export function updateMaterialRow(db: DatabaseHandle, materialId: string, content: string,
-  expectedVersion: number, ports?: QbankPorts): QuestionMaterial {
-  return db.transaction(tx => {
-    const changed = tx.run(`UPDATE qbank_materials SET content = ?1, local_version = local_version + 1,
-        updated_at = ?2 WHERE id = ?3 AND local_version = ?4 AND deleted_at IS NULL`,
-    [content, now(), materialId, expectedVersion]).changes;
-    if (changed !== 1) conflict('材料版本已变化或材料不存在');
-    const material = readMaterial(tx, materialId);
-    const resourceIds = tx.all<{ resource_id: string | null }>(
-      `SELECT e.resource_id FROM exam_sheets e JOIN qbank_materials m ON m.exam_id = e.id
-       WHERE m.id = ?1`, [materialId]);
-    const indexing = ports?.indexing;
-    for (const row of resourceIds) {
-      if (row.resource_id === null || row.resource_id.trim() === '') continue;
-      if (indexing === undefined) {
-        ports?.log?.warn(`[qbank] 无法标记材料索引待重建：vfsIndex 未提供 markResourcePending resource=${row.resource_id}`);
-        continue;
-      }
-      indexing.markResourcePending(row.resource_id);
-      ports?.log?.debug?.(`[qbank] 材料更新失效索引 material=${materialId} resource=${row.resource_id}`);
+export function updateMaterialInTx(tx: SqlExecutor, materialId: string, content: string,
+  expectedVersion: number, ports: QbankPorts): QuestionMaterial {
+  if (content.trim() === '') validation('材料内容不能为空');
+  const changed = tx.run(`UPDATE qbank_materials SET content = ?1, local_version = local_version + 1,
+      updated_at = ?2 WHERE id = ?3 AND local_version = ?4 AND deleted_at IS NULL`,
+  [content, now(), materialId, expectedVersion]).changes;
+  if (changed !== 1) conflict('材料版本已变化或材料不存在');
+  const material = readMaterial(tx, materialId);
+  const resourceIds = tx.all<{ resource_id: string | null }>(
+    `SELECT e.resource_id FROM exam_sheets e JOIN qbank_materials m ON m.exam_id = e.id
+     WHERE m.id = ?1`, [materialId]);
+  const indexing = ports.indexing;
+  for (const row of resourceIds) {
+    if (row.resource_id === null || row.resource_id.trim() === '') continue;
+    if (indexing === undefined) {
+      ports.log?.warn(`[qbank] 无法标记材料索引待重建：vfsIndex 未提供 markResourcePending resource=${row.resource_id}`);
+      continue;
     }
-    return material;
-  });
+    indexing.markResourcePending(row.resource_id);
+    ports.log?.debug?.(`[qbank] 材料更新失效索引 material=${materialId} resource=${row.resource_id}`);
+  }
+  return material;
 }
 
 export function materialReferenced(db: SqlExecutor, materialId: string): boolean {

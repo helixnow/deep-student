@@ -9,6 +9,36 @@ import { createPayloadCodec } from '../api.ts';
 import { commitDownloadProgress } from '../src/download-changes.ts';
 import type { SyncStateStore } from '../../sync-support/api.ts';
 import type { CloudStorage } from '../../sync-providers/api.ts';
+import { serviceHost } from '../../sync-support/tests/service-host.ts'; // boundary-allow cross-plugin-impl: real SQLite state adapter
+
+it('rolls back all cursor aliases when a later legacy receipt fails, then commits the same download once', async () => {
+  const h = await serviceHost(undefined, true);
+  const codec = await createPayloadCodec(undefined, null);
+  const storage = {
+    providerName: () => 'memory', instanceBindingHint: () => 'ack',
+    get: async (key: string) => key.endsWith('format.json') ? Buffer.from('{"format_version":4,"min_client":4}') : Buffer.from('{"instance_id":"current"}'),
+  } as unknown as CloudStorage;
+  const batch = {
+    instance_id: 'current', changes: [], decode_failures: [],
+    cursor_advancements: new Map([['a', 9007199254740993n], ['b', 2n]]),
+    legacy_processed_keys: ['first', 'second'],
+  };
+  try {
+    const { state } = h.service;
+    state.setCursor('current', 'a', 3n);
+    h.db.exec(`CREATE TRIGGER reject_second BEFORE INSERT ON legacy_processed_key
+      WHEN NEW.object_key='second' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    const commit = () => h.sync!.commitDownloadProgress(storage, batch, { deviceId: 'reader', codec });
+    await expect(commit()).rejects.toThrow('disk full');
+    expect(state.cursors('current')).toEqual(new Map([['a', 3n]]));
+    expect(state.isLegacyProcessed('current', 'first')).toBe(false);
+    h.db.exec('DROP TRIGGER reject_second');
+    await commit();
+    await commit();
+    expect(state.cursors('current')).toEqual(batch.cursor_advancements);
+    expect(h.db.pluck('SELECT COUNT(*) FROM legacy_processed_key')).toBe(2);
+  } finally { codec.dispose(); await h.dispose(); }
+});
 
 it('download acknowledgement binds the current instance and stops at the first failed cursor without processing legacy keys', async () => {
   const calls: string[] = [];

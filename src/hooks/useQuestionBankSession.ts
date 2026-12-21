@@ -10,6 +10,8 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { saveQuestionMetadata } from '@/services/practice/questionMetadata';
+import i18n from '@/i18n';
 import { onLearningSync } from '@/events/learningSync';
 import {
   type Question,
@@ -120,6 +122,7 @@ function generateClientRequestId(): string {
 export function convertToApiQuestion(q: StoreQuestion): Question {
   const question: Question = {
     id: q.id,
+    updatedAt: q.updated_at,
     cardId: q.card_id || q.id,
     questionLabel: q.question_label || '',
     content: q.content,
@@ -196,7 +199,7 @@ interface UseQuestionBankSessionReturn {
   /** 自评改判。返回本次改判的提交结果（含权威 daily 快照），供调用点回写进度。 */
   markCorrect: (questionId: string, isCorrect: boolean) => Promise<SessionSubmitResult>;
   navigate: (index: number) => void;
-  toggleFavorite: (questionId: string) => Promise<void>;
+  toggleFavorite: (questionId: string, favorite?: boolean, displayed?: Question) => Promise<void>;
   practiceMode: PracticeMode;
   setPracticeMode: (mode: PracticeMode) => void;
   refreshStats: () => Promise<void>;
@@ -637,23 +640,27 @@ export function useQuestionBankSession({
   }, [localOrder]);
 
   // ========== 切换收藏 ==========
-  const toggleFavorite = useCallback(async (questionId: string) => {
+  const toggleFavorite = useCallback(async (questionId: string, favorite?: boolean, displayed?: Question) => {
     const epoch = sessionEpochRef.current;
     const currentExamId = examIdRef.current;
-    try {
-      const question = await invoke<StoreQuestion>('qbank_toggle_favorite', { questionId });
-      if (sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) return;
-      setLocalQuestions(prev => {
-        if (!prev.has(question.id)) return prev;
-        const next = new Map(prev);
-        next.set(question.id, question);
-        return next;
-      });
-    } catch (err: unknown) {
-      debugLog.error('[useQuestionBankSession] toggleFavorite failed:', err);
-      throw err;
+    const row = localQuestions.get(questionId);
+    const question = displayed ?? (row ? convertToApiQuestion(row) : null);
+    if (!currentExamId || !question || question.id !== questionId) {
+      throw new Error(i18n.t('exam_sheet:errors.toggle_favorite_failed'));
     }
-  }, []);
+    const { source, saved } = await saveQuestionMetadata(question, currentExamId, {
+      favorite: favorite ?? !question.isFavorite,
+    });
+    if (sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) return;
+    if (!source || !saved) throw new Error(i18n.t('exam_sheet:errors.toggle_favorite_failed'));
+    setLocalQuestions(prev => {
+      // A submit, regrade or refresh that finished later owns the newer row.
+      if (!row || prev.get(questionId) !== row) return prev;
+      const next = new Map(prev);
+      next.set(questionId, { ...row, ...source });
+      return next;
+    });
+  }, [localQuestions]);
 
   // ========== 练习模式 ==========
   const setPracticeMode = useCallback((mode: PracticeMode) => {

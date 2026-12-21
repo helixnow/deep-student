@@ -53,6 +53,18 @@ function headers(prepared: Model2Prepared, config: ApiConfig): Headers {
   return result;
 }
 
+export function assertCurrentDelivery(input: UnifiedModel2StreamInput): void {
+  if (!input.isDeliveryCurrent) return;
+  let current: boolean;
+  try {
+    current = input.isDeliveryCurrent() === true;
+  } catch {
+    // A failed recheck cannot authorize delivery or expose the underlying lookup error.
+    current = false;
+  }
+  if (!current) throw AppError.configuration('资料版本或读取权限已变化，请重新读取并重试。');
+}
+
 export async function establishModel2(prepared: Model2Prepared, config: ApiConfig, input: UnifiedModel2StreamInput,
   requestId: string, maximum: number, manager: LLMManager, cancel: AbortSignal,
   fetcher: typeof fetch, codex: LlmCodexAuthService): Promise<{ response: Response; close(): void }> {
@@ -75,9 +87,13 @@ export async function establishModel2(prepared: Model2Prepared, config: ApiConfi
     const close = (): void => { clearTimeout(timer); cancel.removeEventListener('abort', abort); controller.abort(); };
     let response: Response;
     try {
-      const send: typeof fetch = (url, options) => fetcher(url, { ...options,
-        signal: options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
-        requestTimeoutMs: STREAMING_REQUEST_TIMEOUT_MS } as LlmRequestInit);
+      const send: typeof fetch = (url, options) => {
+        // Covers ordinary HTTP retries and a second send after a Codex auth refresh.
+        assertCurrentDelivery(input);
+        return fetcher(url, { ...options,
+          signal: options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
+          requestTimeoutMs: STREAMING_REQUEST_TIMEOUT_MS } as LlmRequestInit);
+      };
       response = prepared.codexRequest !== null
         ? await codex.sendStreamWithSingleRefresh(prepared.codexRequest, { fetch: send, timeoutMs: STREAMING_REQUEST_TIMEOUT_MS })
         : await send(prepared.request.url, { method: 'POST', headers: headers(prepared, config), body: JSON.stringify(prepared.request.body) });

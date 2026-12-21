@@ -68,6 +68,7 @@ export interface SidebarFinderToolbarProps {
   handleImportMarkdownNote: (folderId?: string | null) => Promise<void>;
   handleNewExam: () => Promise<void>;
   handleNewTextbook: () => Promise<void>;
+  handleImportIndependent?: () => void;
   handleNewTranslation: () => Promise<void>;
   handleNewEssay: () => Promise<void>;
   handleNewMindMap: () => Promise<void>;
@@ -107,6 +108,7 @@ export function SidebarFinderToolbar({
   handleImportMarkdownNote,
   handleNewExam,
   handleNewTextbook,
+  handleImportIndependent,
   handleNewTranslation,
   handleNewEssay,
   handleNewMindMap,
@@ -167,6 +169,7 @@ export function SidebarFinderToolbar({
       onImportMarkdownNote={() => { void handleImportMarkdownNote(); }}
       onNewExam={handleNewExam}
       onNewTextbook={handleNewTextbook}
+      onImportIndependent={handleImportIndependent}
       onNewTranslation={handleNewTranslation}
       onNewEssay={handleNewEssay}
       onNewMindMap={handleNewMindMap}

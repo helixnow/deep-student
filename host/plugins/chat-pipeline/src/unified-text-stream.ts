@@ -61,6 +61,7 @@ export function createUnifiedTextStream(service: LlmModel2Streaming, manager: LL
       try {
         if (request.signal.aborted) { cancel(); await cancellation; }
         const result = await service.callUnifiedModel2Stream({
+          ...(request.isDeliveryCurrent ? { isDeliveryCurrent: request.isDeliveryCurrent } : {}),
           context, chatHistory: request.messages.map(messageForModel2), subject: '',
           enableChainOfThought: true, enableThinking: options.enableThinking ?? false,
           taskContext: 'chat_v2', sink: sinkUntilAbandoned(sink, request.signal), streamEvent: request.streamEvent, messageId: request.messageId,

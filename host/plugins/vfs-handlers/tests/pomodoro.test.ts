@@ -13,6 +13,40 @@ function todayLocal(): string {
 }
 
 describe('vfs/pomodoro_handlers.rs command layer', { timeout: 120_000 }, () => {
+  it('accepts one fact per timer phase, even after a lost reply or a later deletion', async () => {
+    const list = await invoke<{ id: string }>('todo_create_list', { input: { title: 'L' } });
+    const item = await invoke<{ id: string }>('todo_create_item', {
+      input: { todoListId: list.id, title: 'T' },
+    });
+    const input = {
+      requestId: 'same-phase-0123456789', todoItemId: item.id, startTime: new Date().toISOString(),
+      duration: 1500, actualDuration: 75,
+    };
+    const first = await invoke<{ id: string }>('pomodoro_create_record', { input });
+    expect(await invoke('pomodoro_create_record', { input })).toEqual(first);
+    expect(await invoke('pomodoro_today_stats')).toMatchObject({ completedCount: 1, totalFocusSeconds: 75 });
+    expect(await invoke('todo_get_item', { itemId: item.id })).toMatchObject({ completedPomodoros: 1 });
+
+    // Distinct sessions can have identical timestamps after a device clock adjustment.
+    await invoke('pomodoro_create_record', { input: { ...input, requestId: 'next-phase-0123456789' } });
+    expect(await invoke('pomodoro_today_stats')).toMatchObject({ completedCount: 2, totalFocusSeconds: 150 });
+    await invoke('pomodoro_delete_record', { recordId: first.id });
+    await invoke('pomodoro_create_record', { input });
+    expect(await invoke('pomodoro_get_record', { recordId: first.id })).toBeNull();
+    expect(await invoke('todo_get_item', { itemId: item.id })).toMatchObject({ completedPomodoros: 1 });
+    expect(await invoke('pomodoro_today_stats')).toMatchObject({ completedCount: 1, totalFocusSeconds: 75 });
+  });
+
+  it('rejects an invalid request key or reuse for an unrelated record', async () => {
+    const input = {
+      requestId: 'same-phase-0123456789', startTime: new Date().toISOString(), duration: 300, actualDuration: 300,
+    };
+    await invoke('pomodoro_create_record', { input });
+    await expect(invoke('pomodoro_create_record', { input: { ...input, type: 'short_break' } })).rejects.toBeDefined();
+    await expect(invoke('pomodoro_create_record', { input: { ...input, requestId: 'invalid' } })).rejects.toBeDefined();
+    expect(await invoke('pomodoro_list_today')).toHaveLength(1);
+  });
+
   it('pomodoro_create_record defaults type and status and links the todo cache', async () => {
     const list = await invoke<{ id: string }>('todo_create_list', { input: { title: 'L' } });
     const item = await invoke<{ id: string; completedPomodoros?: number }>('todo_create_item', {

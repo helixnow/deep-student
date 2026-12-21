@@ -1584,7 +1584,7 @@ export async function rollbackSyncSnapshotBatch(
 // ==================== 同步检疫 API ====================
 
 export interface SyncQuarantineRow {
-  id: number;
+  id: number | string;
   database_name: string;
   source_device_id: string;
   source_seq: number;
@@ -1610,7 +1610,7 @@ export async function listQuarantine(
 
 export async function retryQuarantine(
   databaseName: string,
-  quarantineId: number,
+  quarantineId: number | string,
 ): Promise<boolean> {
   const applied = await invoke<boolean>("data_governance_retry_quarantine", { databaseName, quarantineId });
   if (applied) notifyLearningSync(databaseName);
@@ -1619,7 +1619,7 @@ export async function retryQuarantine(
 
 export async function discardQuarantine(
   databaseName: string,
-  quarantineId: number,
+  quarantineId: number | string,
 ): Promise<boolean> {
   return invoke<boolean>("data_governance_discard_quarantine", {
     databaseName,

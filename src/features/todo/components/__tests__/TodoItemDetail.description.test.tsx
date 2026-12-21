@@ -1,7 +1,8 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { usePomodoroStore } from '@/features/pomodoro';
+import { listPomodorosByTodo, usePomodoroStore } from '@/features/pomodoro';
+import * as pomodoroApi from '@/features/pomodoro/api';
 import type { TodoItem } from '../../types';
 
 const { updateItemMock, toggleItemMock, deleteItemMock } = vi.hoisted(() => ({
@@ -75,6 +76,73 @@ describe('TodoItemDetail focus controls', () => {
       usePomodoroStore.getState().updateSettings({ strictMode: false });
     });
     vi.useRealTimers();
+  });
+
+  it('refreshes interrupted work without a completion increment and rolls the task total over at local midnight', async () => {
+    vi.setSystemTime(new Date(2026, 11, 31, 23, 59, 30));
+    const task = makeItem({ completedPomodoros: 0 });
+    const records: pomodoroApi.PomodoroRecord[] = [];
+    const create = vi.spyOn(pomodoroApi, 'createPomodoroRecord').mockImplementation(async (input) => {
+      const record: pomodoroApi.PomodoroRecord = {
+        id: 'interrupt', type: 'work', status: 'interrupted', ...input, createdAt: new Date().toISOString(),
+      };
+      records.push(record);
+      return record;
+    });
+    vi.mocked(listPomodorosByTodo).mockImplementation(async () => [...records]);
+    try {
+      render(<TodoItemDetail item={task} onClose={vi.fn()} />);
+      await act(async () => { await Promise.resolve(); });
+      fireEvent.click(screen.getByRole('button', { name: 'todo:actions.startFocusSession' }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(75_000);
+        usePomodoroStore.getState().stop();
+        await usePomodoroStore.getState().flushPendingRecords();
+      });
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ todoItemId: task.id, actualDuration: 75, status: 'interrupted' });
+      expect(screen.getByText('todo:focusHistory.todayTotal')).toBeInTheDocument();
+      vi.setSystemTime(new Date(2027, 0, 2, 0, 5));
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(screen.queryByText('todo:focusHistory.todayTotal')).toBeNull();
+      expect(screen.getByText('todo:focusHistory.minutes')).toBeInTheDocument();
+    } finally {
+      create.mockRestore();
+      vi.mocked(listPomodorosByTodo).mockResolvedValue([]);
+    }
+  });
+
+  it('keeps the last history visible during an outage and recovers in place on retry', async () => {
+    const task = makeItem();
+    const started = new Date(Date.now() - 15_000).toISOString();
+    const record: pomodoroApi.PomodoroRecord = {
+      id: 'short', startTime: started, createdAt: new Date().toISOString(), type: 'work',
+      duration: 1500, actualDuration: 15, status: 'interrupted', todoItemId: task.id,
+    };
+    vi.mocked(listPomodorosByTodo)
+      .mockResolvedValueOnce([record])
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([record, { ...record, id: 'later', actualDuration: 88 }]);
+    const { rerender } = render(<TodoItemDetail item={task} onClose={vi.fn()} />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByText('todo:pomodoro.stats.seconds')).toBeInTheDocument();
+    await act(async () => { rerender(<TodoItemDetail item={{ ...task, completedPomodoros: 1 }} onClose={vi.fn()} />); });
+    expect(screen.getByText('todo:focusHistory.loadFailed')).toBeInTheDocument();
+    expect(screen.getByText('todo:pomodoro.stats.seconds')).toBeInTheDocument();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'common:retry' })); });
+    expect(screen.queryByText('todo:focusHistory.loadFailed')).toBeNull();
+    expect(screen.getByText('todo:focusHistory.minutes')).toBeInTheDocument();
+  });
+
+  it('lets the IME consume Escape and modified Enter before the detail panel', () => {
+    const onClose = vi.fn();
+    render(<TodoItemDetail item={makeItem()} onClose={onClose} />);
+    const title = screen.getByPlaceholderText('todo:placeholders.title');
+    act(() => title.focus());
+    fireEvent.keyDown(title, { key: 'Escape', isComposing: true });
+    fireEvent.keyDown(title, { key: 'Enter', ctrlKey: true, keyCode: 229 });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(title).toHaveFocus();
   });
 
   it('shows the configured focus duration independently of task estimates', () => {

@@ -5,15 +5,18 @@ import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { pLimit } from '@/utils/concurrency';
+import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import type { VfsResourceType } from '@/features/chat/context/types';
 import type { ContextMenuTarget } from '../components/LearningHubContextMenu';
 import type { UseVfsContextInjectReturn } from '../hooks';
 import type { LearningHubSidebarProps } from '../types';
 import type { SidebarT } from './sidebarConstants';
 
+type ReferenceOptions = { openAttachmentPanel?: boolean; draftPrompt?: string };
+
 type ReferenceToChat = (
   target: ContextMenuTarget,
-  options?: { openAttachmentPanel?: boolean },
+  options?: ReferenceOptions,
 ) => Promise<boolean>;
 
 export async function resolveReferenceGroupId(folderId: string | null | undefined): Promise<string | null> {
@@ -37,11 +40,13 @@ export async function resolveReferenceGroupId(folderId: string | null | undefine
 /** 右键「引用到对话」→ injectToChat */
 export function useSidebarReferenceToChat({
   folderId,
+  isSmallScreen = false,
   injectToChat,
   onReferenceToChat,
   t,
 }: {
   folderId?: string | null;
+  isSmallScreen?: boolean;
   injectToChat: UseVfsContextInjectReturn['injectToChat'];
   onReferenceToChat: LearningHubSidebarProps['onReferenceToChat'];
   t: SidebarT;
@@ -49,7 +54,7 @@ export function useSidebarReferenceToChat({
   // ★ 右键「引用到对话」→ injectToChat（对齐批量注入契约）
   const handleReferenceToChat = useCallback(async (
     target: ContextMenuTarget,
-    options?: { openAttachmentPanel?: boolean },
+    options?: ReferenceOptions,
   ): Promise<boolean> => {
     // Keep the pre-refactor map semantics; changing inherited-key behaviour is
     // a separate behaviour change, not part of the switch migration.
@@ -80,22 +85,35 @@ export function useSidebarReferenceToChat({
       return false;
     }
 
+    const initialSessionId = sessionManager.getCurrentSessionId();
+    const initialStore = initialSessionId && sessionManager.peek(initialSessionId);
     let groupId: string | null;
+    let chat: typeof import('@/features/chat');
     try {
       const targetFolderId = target.type === 'folderItem' ? target.item.folderId : folderId;
       const sourceFolderId = targetFolderId ?? (await pathApi.getResourceLocation(sourceId)).folderId;
       groupId = await resolveReferenceGroupId(sourceFolderId);
+      chat = await import('@/features/chat');
     } catch {
       showGlobalNotification('error', t('notes:reference.to_chat_failed'));
       return false;
     }
-    const { ensureActiveChatSession, requestChatSessionNavigation } = await import('@/features/chat');
-    const sessionId = await ensureActiveChatSession({ groupId });
+    // A folder lookup or cold chat load must not retarget this action to a newer draft.
+    if (sessionManager.getCurrentSessionId() !== initialSessionId
+      || (initialStore && sessionManager.peek(initialSessionId) !== initialStore)) {
+      showGlobalNotification('warning', t('notes:reference.to_chat_failed'));
+      return false;
+    }
+    const { ensureActiveChatSession, requestChatSessionNavigation, appendToChatDraft } = chat;
+    const deferActivation = isSmallScreen && sourceType === 'note' && options?.openAttachmentPanel !== false;
+    const sessionId = await ensureActiveChatSession({ groupId, ...(deferActivation && { deferActivation: true }) });
     if (!sessionId) {
       showGlobalNotification('warning', t('finder.multiSelect.noChatSession'));
       return false;
     }
 
+    const recipient = sessionManager.peek(sessionId);
+    const selected = sessionManager.getCurrentSessionId();
     const result = await injectToChat({
       sessionId,
       sourceId,
@@ -105,13 +123,18 @@ export function useSidebarReferenceToChat({
       openAttachmentPanel: options?.openAttachmentPanel,
     });
     if (result.success) {
-      const spaces = useStudySpaceStore.getState();
-      if (spaces.activeSpaceId !== groupId) spaces.setActiveSpace(groupId);
-      requestChatSessionNavigation(sessionId);
+      if (options?.draftPrompt && recipient && sessionManager.peek(sessionId) === recipient) {
+        appendToChatDraft(recipient.getState(), options.draftPrompt);
+      }
+      if (!result.navigationOffered && sessionManager.getCurrentSessionId() === selected) {
+        const spaces = useStudySpaceStore.getState();
+        if (spaces.activeSpaceId !== groupId) spaces.setActiveSpace(groupId);
+        requestChatSessionNavigation(sessionId);
+      }
       if (result.contextRef) onReferenceToChat?.(result.contextRef);
     }
     return result.success;
-  }, [folderId, injectToChat, onReferenceToChat, t]);
+  }, [folderId, injectToChat, isSmallScreen, onReferenceToChat, t]);
 
   return handleReferenceToChat;
 }
@@ -127,13 +150,13 @@ export function useMakeCardsAction({
   // 资料 → 闪卡一步入口：新开一个对话（不混进正在进行的话题）→ 引用这份资料 →
   // 切到聊天并预填制卡指令（不自动发送，便于改数量/模板）。
   const handleMakeCards = useCallback(async (target: ContextMenuTarget) => {
-    const ok = await handleReferenceToChat(target, { openAttachmentPanel: false });
-    if (!ok) return;
     const name = target.type === 'resource'
       ? target.resource.title
       : target.type === 'folderItem' ? (target.item.itemId || target.item.id) : '';
-    const { requestChatPrefill } = await import('@/features/chat');
-    requestChatPrefill(t('contextMenu.makeCardsPrompt', { name }));
+    await handleReferenceToChat(target, {
+      openAttachmentPanel: false,
+      draftPrompt: t('contextMenu.makeCardsPrompt', { name }),
+    });
   }, [handleReferenceToChat, t]);
 
   return handleMakeCards;
@@ -143,6 +166,7 @@ export interface BatchAddToChatContext {
   selectedIds: Set<string>;
   canAddToChatInCurrentView: boolean;
   canInject: UseVfsContextInjectReturn['canInject'];
+  sessionId?: string;
   t: SidebarT;
   setIsBatchProcessing: React.Dispatch<React.SetStateAction<boolean>>;
   items: DstuNode[];
@@ -157,6 +181,7 @@ export async function batchAddSelectionToChat({
   selectedIds,
   canAddToChatInCurrentView,
   canInject,
+  sessionId,
   t,
   setIsBatchProcessing,
   items,
@@ -200,6 +225,7 @@ export async function batchAddSelectionToChat({
         }
 
         const result = await injectToChat({
+          ...(sessionId && { sessionId }),
           sourceId: item.sourceId || item.id,
           sourceType,
           name: item.name,
@@ -219,7 +245,7 @@ export async function batchAddSelectionToChat({
     const failed = failedResults.length;
 
     if (succeeded > 0) {
-      window.dispatchEvent(new CustomEvent('CHAT_V2_OPEN_ATTACHMENT_PANEL'));
+      window.dispatchEvent(new CustomEvent('CHAT_V2_OPEN_ATTACHMENT_PANEL', { detail: sessionId ? { sessionId } : undefined }));
     }
 
     if (failed === 0) {

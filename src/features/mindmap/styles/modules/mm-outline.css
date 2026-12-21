@@ -49,10 +49,45 @@
   }
 }
 
+/* 独占滚动区下方一行，键盘弹出时由应用统一的 inset 缩小可视区。 */
+.outline-touch-edit-bar {
+  display: flex;
+  justify-content: center;
+  border-top: 1px solid var(--mm-border);
+  background: var(--mm-bg-elevated);
+  padding-inline: max(6px, env(safe-area-inset-left, 0px)) max(6px, env(safe-area-inset-right, 0px));
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px), var(--keyboard-inset, 0px));
+}
+
+.outline-touch-edit-bar > button {
+  flex: 1 1 0;
+  max-width: 160px;
+  min-height: var(--touch-target-size, 44px);
+  padding-inline: 4px;
+  gap: 4px;
+  touch-action: manipulation;
+}
+
+.outline-touch-edit-bar > button:last-child {
+  color: var(--mm-primary);
+}
+
+.mm-outline-touch {
+  container-type: size;
+}
+
+.mm-outline-touch textarea.node-input {
+  /* 仅超出键盘上方可用空间的编辑框内部滚动，阅读态仍完整展开。 */
+  max-height: max(44px, 100cqh);
+  overflow-y: auto;
+}
+
 .outline-multiselect-bar {
   position: absolute;
   left: 50%;
-  bottom: 16px;
+  bottom: max(16px, 8px + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px)));
+  width: max-content;
+  max-width: calc(100% - 16px);
   transform: translateX(-50%);
   animation: mm-bar-rise-in var(--mm-dur-enter, 150ms) var(--mm-ease-enter, cubic-bezier(0.16, 1, 0.3, 1)) both;
   z-index: 20;
@@ -94,6 +129,36 @@
 
 .outline-multiselect-btn.destructive {
   color: hsl(var(--destructive));
+}
+
+/* 桌面分屏和手机使用相同的可用宽度；计数、六项操作和退出固定两排。 */
+@container mm-root (width < 600px) {
+  .outline-multiselect-bar {
+    width: calc(100% - 16px);
+    justify-content: center;
+  }
+
+  .outline-multiselect-actions {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    justify-items: center;
+  }
+
+  .outline-multiselect-actions .outline-multiselect-btn {
+    flex-direction: column;
+    gap: 1px;
+    width: 100%;
+    min-height: 44px;
+    padding: 2px;
+    font-size: 12px;
+  }
+
+  .outline-multiselect-count {
+    padding: 0;
+    text-align: center;
+    white-space: normal;
+  }
 }
 
 .outline-drag-count-badge {
@@ -307,7 +372,6 @@
 
 .outline-text-highlight {
   border-radius: 2px;
-  padding: 0 2px;
   box-decoration-break: clone;
 }
 
@@ -368,33 +432,29 @@
 }
 
 .node-actions {
-  position: absolute;
-  right: 4px;
-  top: 0;
-  bottom: 0;
   display: flex;
+  flex-shrink: 0;
+  min-height: 28px;
   align-items: center;
   gap: 2px;
   opacity: 0;
   background: transparent;
   border-radius: var(--mm-radius-control, 5px);
-  padding: 0 4px;
   pointer-events: none;
   transition: opacity var(--mm-hover-transition, 120ms ease);
   z-index: 10;
 }
 
-.outline-node-row:hover .node-actions,
-.outline-node-row.focused .node-actions {
+.outline-node-row:where(:not(.outline-touch-row)):hover .node-actions,
+.outline-node-row:where(:not(.outline-touch-row)).focused .node-actions {
   opacity: 1;
   pointer-events: auto;
-  padding-left: 14px;
-  background: linear-gradient(90deg, transparent 0%, var(--mm-bg-hover) 24%, var(--mm-bg-hover) 100%);
 }
 
-.outline-node-row.selected:hover .node-actions,
-.outline-node-row.selected.focused .node-actions {
-  background: linear-gradient(90deg, transparent 0%, var(--mm-selection-hover) 24%, var(--mm-selection-hover) 100%);
+/* 给桌面操作留出固定列，悬停和编辑时不再覆盖标题与备注。 */
+.outline-node-row:not(.outline-touch-row) .node-actions .action-btn {
+  width: 24px;
+  padding-inline: 0;
 }
 
 .action-btn {
@@ -577,6 +637,12 @@
 
 /* 窄分屏（<= 560px，如 460px 双栏分屏与 360px 移动屏）自动收紧大纲层级缩进，防止深层子树挤压成一字竖排 */
 @container mm-root (max-width: 560px) {
+  /* OverlayScrollbars 从宿主搬运 padding，原生滚动直接读内部视口。 */
+  .outline-scroll-viewport[data-native-scrollbars='false'],
+  .outline-scroll-viewport[data-native-scrollbars='true'] .mm-outline-list {
+    padding-inline: 16px;
+  }
+
   .outline-node-row {
     --mm-outline-base-pad: 8px;
     --mm-indent-width: 16px;

@@ -21,6 +21,7 @@ import type {
 } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
 
 export interface CreatePomodoroInput {
+  requestId?: string;
   todoItemId?: string | null;
   startTime: string;
   endTime?: string | null;
@@ -43,6 +44,7 @@ function fail(error: unknown): never {
 
 export function createRecord(deps: PomodoroDeps, input: CreatePomodoroInput): PomodoroRecord {
   const params: CreatePomodoroRecordParams = {
+    ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
     todoItemId: input.todoItemId ?? null,
     startTime: input.startTime,
     endTime: input.endTime ?? null,

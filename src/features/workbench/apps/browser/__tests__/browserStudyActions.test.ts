@@ -105,7 +105,9 @@ vi.mock('@/features/browser', async (importOriginal) => {
 import { useBrowserSessionStore } from '@/features/browser';
 import { parseSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import {
+  buildBrowserVideoAnchor,
   buildCanonicalVideoTimestampUrl,
+  isSameVideoLessonUrl,
   captureCourseVideoNoteMoment,
   createBrowserFlashcardAndEnqueue,
   escapeMarkdownLinkLabel,
@@ -297,6 +299,63 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     expect(mocks.appendTextToNoteAndNotify.mock.calls[0][0].content).toContain(
       'notes_assets/_global/note_created_1/asset_1.jpg',
     );
+  });
+
+  it.each([
+    ['https://www.youtube.com/shorts/a', 'https://www.youtube.com/shorts/b'],
+    ['https://www.youtube.com/embed/first', 'https://www.youtube.com/embed/second'],
+    ['https://lessons.example/#/course/one', 'https://lessons.example/#/course/two'],
+  ])('keeps different lessons apart even when they share a player shell: %s', (first, second) => {
+    expect(isSameVideoLessonUrl(first, second)).toBe(false);
+    expect(isSameVideoLessonUrl(first, buildCanonicalVideoTimestampUrl(first, 15))).toBe(true);
+  });
+
+  it('does not append a frame from another lesson to the original note', async () => {
+    mocks.captureVideoMoment.mockResolvedValueOnce({
+      ok: true, pageUrl: 'https://lessons.example/two', currentTime: 45, activeCaptionText: 'Other lesson',
+    });
+    const result = await captureCourseVideoNoteMoment({
+      sessionId: 's1', existingNoteId: 'note-one', fallbackUrl: 'https://lessons.example/one',
+    });
+    expect(result.ok).toBe(false);
+    expect(mocks.appendTextToNoteAndNotify).not.toHaveBeenCalled();
+    expect(mocks.saveTextAsNoteAndNotify).not.toHaveBeenCalled();
+  });
+
+  it.each(['failed', 'superseded'])('does not seek in the wrong tab after a %s switch', async (outcome) => {
+    const pageUrl = 'https://lessons.example/one';
+    const { anchor } = buildBrowserVideoAnchor({ pageUrl, timeSec: 32 });
+    useBrowserSessionStore.setState({
+      sessionId: 's1', activeTabId: 't2', currentUrl: 'https://lessons.example/two',
+      tabs: [{ tabId: 't1', url: pageUrl, title: 'First', active: false }],
+    });
+    const switchTab = vi.fn(async () => {
+      if (outcome === 'failed') throw new Error('tab closed');
+      useBrowserSessionStore.setState({ activeTabId: 't3', currentUrl: pageUrl });
+    });
+    expect(await executeBrowserAnchorReveal(anchor, { switchTab })).toBe(false);
+    expect(switchTab).toHaveBeenCalledWith('t1');
+    expect(mocks.videoControl).not.toHaveBeenCalled();
+  });
+
+  it('does not acknowledge a failed navigation or leave a seek for a later visit', async () => {
+    const { anchor } = buildBrowserVideoAnchor({ pageUrl: 'https://lessons.example/one', timeSec: 32 });
+    const navigate = vi.fn().mockRejectedValue(new Error('offline'));
+    const result = await executeBrowserAnchorReveal(anchor, { sessionId: 's1', navigate });
+    expect(result).toBe(false);
+    expect(useBrowserSessionStore.getState().pendingAnchorReveal).toBeNull();
+  });
+
+  it('does not apply an old seek response to a second tab showing the same URL', async () => {
+    const pageUrl = 'https://lessons.example/one';
+    const { anchor } = buildBrowserVideoAnchor({ pageUrl, timeSec: 32 });
+    useBrowserSessionStore.setState({ sessionId: 's1', activeTabId: 't1', currentUrl: pageUrl });
+    mocks.videoControl.mockImplementationOnce(async () => {
+      useBrowserSessionStore.setState({ activeTabId: 't2' });
+      return { hasVideo: true, currentTime: 32 };
+    });
+    await executeBrowserAnchorReveal(anchor);
+    expect(useBrowserSessionStore.getState().activeVideo).toBeNull();
   });
 
   it('reveals browser video anchor with 0ms seek in Workbench, or falls back to openUrl outside Workbench', async () => {

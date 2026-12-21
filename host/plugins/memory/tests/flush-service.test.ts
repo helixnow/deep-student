@@ -9,6 +9,7 @@ afterEach(async () => { await current?.dispose(); current = undefined; });
 
 const SEGMENT_ID = 'seg_test_1';
 const SESSION_ID = 'sess_flush_1';
+const modelInput = '对话'.repeat(30) + '我偏好先看结论。复习了二次函数。使用系统保留目录。前一条失败后仍然写入。完成失败继续验证。';
 
 function extraction(): FlushExtraction {
   return {
@@ -33,13 +34,13 @@ describe('compaction memory flush', () => {
   it('extract_compaction_segment_uses_memory_decision_prompt_and_parses', async () => {
     current = await setupMemoryHost({
       memoryDecision: () => JSON.stringify({
-        facts: [{ title: '偏好', content: '偏好先看结论', folder: '偏好' }],
-        activities: ['复习了二次函数'],
+        facts: [{ title: '偏好', content: '偏好先看结论', decision:'retain',evidence:['我偏好先看结论'], folder: '偏好' }],
+        activities: [{content:'复习了二次函数',decision:'retain',evidence:['复习了二次函数']}],
       }),
     });
     const service = serviceOf(current);
 
-    const result = await service.extractCompactionSegment('对话'.repeat(30));
+    const result = await service.extractCompactionSegment(modelInput);
 
     expect(result.facts).toEqual([{ title: '偏好', content: '偏好先看结论', folder: '偏好' }]);
     expect(result.activities).toEqual(['复习了二次函数']);
@@ -63,7 +64,7 @@ describe('compaction memory flush', () => {
     current = await setupMemoryHost();
     const service = serviceOf(current);
 
-    await expect(service.extractCompactionSegment('对话'.repeat(30)))
+    await expect(service.extractCompactionSegment(modelInput))
       .rejects.toThrow('Memory flush LLM call failed: L02 service does not expose '
         + 'callMemoryDecisionRawPrompt');
   });
@@ -153,13 +154,13 @@ describe('compaction memory flush', () => {
   it('flush_segment extracts and persists in one production call', async () => {
     current = await setupMemoryHost({
       memoryDecision: () => JSON.stringify({
-        facts: [{ title: '偏好', content: '偏好先看结论', folder: null }],
+        facts: [{ title: '偏好', content: '偏好先看结论', decision:'retain',evidence:['我偏好先看结论'], folder: null }],
         activities: [],
       }),
     });
     const service = serviceOf(current);
 
-    const report = await service.flushSegment('对话'.repeat(30), SESSION_ID, SEGMENT_ID);
+    const report = await service.flushSegment(modelInput, SESSION_ID, SEGMENT_ID);
 
     expect(report).toEqual({
       facts_extracted: 1, facts_stored: 1, activities_extracted: 0, activities_stored: 0,
@@ -175,15 +176,15 @@ describe('compaction memory flush', () => {
     current = await setupMemoryHost({
       memoryDecision: () => JSON.stringify({
         facts: [
-          { title: '坏事实', content: '使用系统保留目录', folder: '__system__' },
-          { title: '好事实', content: '前一条失败后仍然写入', folder: null },
+          { title: '坏事实', content: '使用系统保留目录', decision:'retain',evidence:['使用系统保留目录'], folder: '__system__' },
+          { title: '好事实', content: '前一条失败后仍然写入', decision:'retain',evidence:['前一条失败后仍然写入'], folder: null },
         ],
-        activities: ['完成失败继续验证'],
+        activities: [{content:'完成失败继续验证',decision:'retain',evidence:['完成失败继续验证']}],
       }),
     });
     const service = serviceOf(current);
 
-    const report = await service.flushSegment('对话'.repeat(30), SESSION_ID, SEGMENT_ID);
+    const report = await service.flushSegment(modelInput, SESSION_ID, SEGMENT_ID);
 
     expect(report).toEqual({
       facts_extracted: 2, facts_stored: 1,

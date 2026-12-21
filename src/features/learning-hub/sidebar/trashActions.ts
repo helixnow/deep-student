@@ -6,10 +6,14 @@ import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { pLimit } from '@/utils/concurrency';
 import { finderUndoStack, runFinderUndo, type FinderSoftDeleteUndoOp } from '../utils/finderUndoStack';
 import { useDesktopStore } from '../stores/desktopStore';
+import type { QueryItemsForPathResult } from '../stores/finderStore';
 import type { ResourceListItem } from '../types';
 import type { DeleteConfirmTarget, SidebarT, SoftDeleteTarget } from './sidebarConstants';
 
 type IsMountedRef = React.MutableRefObject<boolean>;
+
+// dstu_delete_many and dstu_restore_many both enforce this transaction limit.
+const TRASH_BATCH_SIZE = 100;
 
 export interface SoftDeleteUndoContext {
   softDeleteUndoGenRef: React.MutableRefObject<number>;
@@ -26,7 +30,7 @@ export function showSoftDeleteUndo(
   opts?: { refCount?: number },
 ): void {
   if (targets.length === 0) return;
-  const generation = ++softDeleteUndoGenRef.current;
+  softDeleteUndoGenRef.current += 1;
   const op: FinderSoftDeleteUndoOp = {
     kind: 'soft-delete',
     targets: targets.map(({ id, type, name }) => ({ id, type, name })),
@@ -48,7 +52,7 @@ export function showSoftDeleteUndo(
         softDeleteUndoInFlightRef.current = true;
         try {
           await restoreFinderDeletion(op, t);
-          if (isMountedRef.current || generation === softDeleteUndoGenRef.current) await handleRefresh();
+          if (isMountedRef.current) await handleRefresh();
         } finally {
           softDeleteUndoInFlightRef.current = false;
         }
@@ -68,8 +72,7 @@ export async function restoreFinderDeletion(op: FinderSoftDeleteUndoOp, t: Sideb
     const result = results[i];
     return result.status === 'fulfilled' && result.value.ok;
   }).map(({ id }) => id);
-  const shortcuts = finderUndoStack.consumeDeletions('restored', restored);
-  if (shortcuts.length) useDesktopStore.getState().restoreShortcuts(shortcuts);
+  finishRestore(restored);
   if (restored.length === targets.length) {
     showGlobalNotification('success', t('finder.restored'));
   } else if (restored.length > 0) {
@@ -98,15 +101,13 @@ export async function deleteFolderToTrash(
   const folder = items.find((i) => i.id === folderId);
   const result = await folderApi.deleteFolder(folderId);
 
-  if (!isMountedRef.current) return;
-
   if (result.ok) {
     showSoftDeleteUndoToast([{
       id: folderId,
       type: 'folder',
       name: folder?.name || folderId,
     }]);
-    handleRefresh();
+    if (isMountedRef.current) handleRefresh();
   } else {
     reportError(result.error, 'delete folder');
     showGlobalNotification('error', result.error.toUserMessage());
@@ -138,14 +139,13 @@ export async function deleteResourceToTrash(
   }
 
   const deleteResult = await dstu.delete(deletePath);
-  if (!isMountedRef.current) return;
 
   if (deleteResult.ok) {
     showSoftDeleteUndoToast(
       [{ id: resource.id, type: resource.type, name: resource.title }],
       { refCount }
     );
-    handleRefresh();
+    if (isMountedRef.current) handleRefresh();
   } else {
     reportError(deleteResult.error, 'delete resource');
     showGlobalNotification('error', deleteResult.error.toUserMessage());
@@ -219,30 +219,22 @@ export async function executeBatchSoftDelete(
       })
     ));
 
-    let resourceResults: Array<{ id: string; ok: boolean; error: string | null }> = [];
-    if (resourceEntries.length > 0) {
-      const paths = resourceEntries.map(entry => entry.path);
-      const batchResult = await dstu.deleteMany(paths);
-
-      if (!batchResult.ok) {
-        resourceResults = resourceEntries.map(entry => ({
-          id: entry.id,
-          ok: false,
-          error: batchResult.error.toUserMessage(),
-        }));
-      } else if (batchResult.value === resourceEntries.length) {
-        resourceResults = resourceEntries.map(entry => ({
-          id: entry.id,
-          ok: true,
-          error: null,
-        }));
+    const resourceResults: Array<{ id: string; ok: boolean; error: string | null }> = [];
+    for (let start = 0; start < resourceEntries.length; start += TRASH_BATCH_SIZE) {
+      const batch = resourceEntries.slice(start, start + TRASH_BATCH_SIZE);
+      const result = await dstu.deleteMany(batch.map(entry => entry.path));
+      if (!result.ok) {
+        const error = result.error.toUserMessage();
+        resourceResults.push(...batch.map(({ id }) => ({ id, ok: false, error })));
+      } else if (result.value === batch.length) {
+        resourceResults.push(...batch.map(({ id }) => ({ id, ok: true, error: null })));
       } else {
-        // 部分成功：逐个验证剩余资源，确认失败项
-        resourceResults = await Promise.all(resourceEntries.map(entry =>
+        // Older hosts may return a partial count without the IDs.
+        const verified = await Promise.all(batch.map(entry =>
           limit(async () => {
             const check = await dstu.get(entry.path);
             if (!check.ok) {
-              if (check.error?.code === VfsErrorCode.NOT_FOUND) {
+              if (check.error.code === VfsErrorCode.NOT_FOUND) {
                 return { id: entry.id, ok: true, error: null };
               }
               return { id: entry.id, ok: false, error: check.error.toUserMessage() };
@@ -250,6 +242,7 @@ export async function executeBatchSoftDelete(
             return { id: entry.id, ok: false, error: t('finder.batch.deleteFailed') };
           })
         ));
+        resourceResults.push(...verified);
       }
     }
 
@@ -258,9 +251,6 @@ export async function executeBatchSoftDelete(
       ...folderResults,
       ...resourceResults,
     ];
-
-    // ★ MEDIUM-005: 检查组件是否已卸载
-    if (!isMountedRef.current) return;
 
     // ★ 单次遍历统计成功、失败和失败ID
     const failedResults = deleteResults.filter(r => !r.ok);
@@ -278,19 +268,16 @@ export async function executeBatchSoftDelete(
         };
       });
 
+    // The undo stack and desktop shortcuts outlive the view that initiated the operation.
+    if (succeeded > 0) showSoftDeleteUndoToast(succeededTargets);
     if (failed === 0) {
-      showSoftDeleteUndoToast(succeededTargets);
-      clearSelection();
+      if (isMountedRef.current) clearSelection();
     } else if (succeeded > 0) {
-      showSoftDeleteUndoToast(succeededTargets);
+      if (isMountedRef.current) setSelectedIds(new Set(failedIds));
       showGlobalNotification('warning',
         t('finder.batch.deletePartial', { succeeded, failed }) +
-        ' ' + t('finder.batch.failedItemsSelected')
+        (isMountedRef.current ? ' ' + t('finder.batch.failedItemsSelected') : '')
       );
-
-      // ★ 只保留失败项的选择
-      const newSelected = new Set(failedIds);
-      setSelectedIds(newSelected);
 
       debugLog.error('[LearningHub] 批量删除部分失败:', {
         failedIds,
@@ -302,7 +289,7 @@ export async function executeBatchSoftDelete(
       showGlobalNotification('error', firstError?.error || t('finder.batch.deleteFailed'));
     }
 
-    handleRefresh();
+    if (isMountedRef.current) handleRefresh();
   } finally {
     // ★ 使用 finally 确保状态恢复，即使操作失败
     if (isMountedRef.current) {
@@ -317,6 +304,75 @@ export interface TrashItemContext {
   handleRefresh: () => Promise<void>;
 }
 
+function finishRestore(ids: string[]) {
+  const shortcuts = finderUndoStack.consumeDeletions('restored', ids);
+  if (shortcuts.length) useDesktopStore.getState().restoreShortcuts(shortcuts);
+}
+
+export async function restoreTrashBatch(
+  { isMountedRef, t, handleRefresh }: TrashItemContext,
+  targets: readonly DstuNode[],
+  readTrash: () => Promise<QueryItemsForPathResult>,
+): Promise<void> {
+  if (!targets.length) return;
+  const tracked = finderUndoStack.pendingDeletions();
+  let restoredCount = 0;
+  const failure = await runFinderUndo(async () => {
+    // A queued undo may have restored part of this selection already.
+    const remaining = finderUndoStack.pendingDeletions();
+    let items = targets.filter(({ id }) => !tracked.has(id) || remaining.has(id));
+
+    // The host restores ancestors first within one transaction. Keep that order
+    // across transactions too, or a child restored first moves to the root.
+    if (items.length > TRASH_BATCH_SIZE) {
+      const folders = items.filter(item => item.type === 'folder');
+      if (folders.length > TRASH_BATCH_SIZE) {
+        const limit = pLimit(3);
+        const paths = await Promise.all(folders.map(({ id }) => limit(() => folderApi.getBreadcrumbs(id))));
+        const depths = new Map<string, number>();
+        for (const [index, path] of paths.entries()) {
+          if (!path.ok) return path.error;
+          depths.set(folders[index].id, path.value.length);
+        }
+        folders.sort((a, b) => depths.get(a.id)! - depths.get(b.id)!);
+      }
+      items = [...folders, ...items.filter(item => item.type !== 'folder')];
+    }
+
+    while (items.length) {
+      const batch = items.splice(0, TRASH_BATCH_SIZE);
+      const result = await dstu.restoreMany(batch.map(({ id }) => `/_trash/${id}`));
+      if (!result.ok) return result.error;
+      finishRestore(batch.map(item => item.id));
+      restoredCount += result.value;
+      if (items.length && batch.some(item => item.type === 'folder')) {
+        // A parent can also restore entries in a later batch. Sending them a
+        // second time would roll back the whole next transaction.
+        const latest = await readTrash();
+        if (latest.ok === false) return latest.error;
+        const stillTrashed = new Set(latest.value.map(item => item.id));
+        const restored = items.filter(item => !stillTrashed.has(item.id));
+        finishRestore(restored.map(item => item.id));
+        restoredCount += restored.length;
+        items = items.filter(item => stillTrashed.has(item.id));
+      }
+    }
+  });
+  if (!isMountedRef.current) return;
+  if (failure) {
+    reportError(failure, 'restore selection', { showNotification: false });
+    if (restoredCount) {
+      showGlobalNotification('warning', t('finder.trash.restorePartial', { count: restoredCount }), failure.toUserMessage());
+    } else {
+      showGlobalNotification('error', failure.toUserMessage());
+    }
+  } else if (restoredCount) {
+    showGlobalNotification('success', t('finder.trash.restoreSuccessWithReindex'));
+  }
+  // Refresh prunes only the restored rows. Keep failures and any newer selection.
+  await handleRefresh();
+}
+
 // ★ 2025-12-11: 回收站相关操作
 // 恢复项目
 export async function restoreTrashItem(
@@ -329,8 +385,7 @@ export async function restoreTrashItem(
     if (tracked && !finderUndoStack.pendingDeletions().has(id)) return;
     const restored = await trashApi.restoreItem(id, itemType);
     if (restored.ok) {
-      const shortcuts = finderUndoStack.consumeDeletions('restored', [id]);
-      if (shortcuts.length) useDesktopStore.getState().restoreShortcuts(shortcuts);
+      finishRestore([id]);
     }
     return restored;
   });

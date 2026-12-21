@@ -375,6 +375,7 @@ export interface ComposerToolbarProps {
   onAddAttachment: () => void;
   onOpenResourceLibrary?: () => void;
   onOpenCamera: () => void;
+  onDraftAnswerFirstQuiz?: () => void;
   onOpenSkillPanel?: () => void;
   onCompactContext?: () => void | Promise<void>;
   isCompactingContext: boolean;
@@ -486,6 +487,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
   onAddAttachment,
   onOpenResourceLibrary,
   onOpenCamera,
+  onDraftAnswerFirstQuiz,
   onOpenSkillPanel,
   onCompactContext,
   isCompactingContext,
@@ -731,6 +733,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
           onAddAttachment={onAddAttachment}
           onOpenResourceLibrary={onOpenResourceLibrary}
           onOpenCamera={onOpenCamera}
+          onDraftAnswerFirstQuiz={onDraftAnswerFirstQuiz}
           onOpenSkillPanel={onOpenSkillPanel}
           onCompactContext={onCompactContext}
           isCompactingContext={isCompactingContext}

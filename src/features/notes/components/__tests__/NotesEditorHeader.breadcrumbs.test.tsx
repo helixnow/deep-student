@@ -2,7 +2,7 @@ import React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BACK_PRIORITY, handleAndroidBack, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
-import { NotesEditorHeader, type NoteBreadcrumbItem } from '../NotesEditorHeader';
+import { NotesEditorHeader, type NoteBreadcrumbItem, type NoteTitleSaveHandle } from '../NotesEditorHeader';
 import { NOTE_TAG_MAX_CHARS, NOTE_TAGS_MAX_COUNT } from '../../noteInputLimits';
 
 const mockAppearance = vi.hoisted(() => ({
@@ -96,6 +96,43 @@ describe('NotesEditorHeader — DSTU breadcrumbs, Smiley affordance, title & tag
     mockTagSuggestions.suggestions = [];
   });
 
+  it('keeps newer text and focus while keyboard save waits for the original rename', async () => {
+    const handle = React.createRef<NoteTitleSaveHandle>();
+    let finish!: () => void;
+    const slow = new Promise<void>(resolve => { finish = resolve; });
+    const rename = vi.fn(async (_value: string) => slow);
+    render(<NotesEditorHeader noteId="title-save-race" titleSaveRef={handle} initialTitle="A" lastSaved={null} onTitleChange={rename} />);
+    const title = screen.getByRole('textbox');
+    act(() => title.focus());
+    fireEvent.change(title, { target: { value: 'B' } });
+    expect(handle.current!.pending()).toBe(true);
+    const saving = handle.current!.flush();
+    await waitFor(() => expect(rename).toHaveBeenCalledWith('B'));
+    fireEvent.change(title, { target: { value: 'C' } });
+    await act(async () => { finish(); await saving; });
+    expect(title).toHaveValue('C');
+    expect(title).toHaveFocus();
+    expect(handle.current!.pending()).toBe(true);
+    await act(async () => { await handle.current!.flush(); });
+    expect(rename.mock.calls).toEqual([['B'], ['C']]);
+    expect(handle.current!.pending()).toBe(false);
+  });
+
+  it('propagates rename failure to keyboard save and keeps the title available for retry', async () => {
+    const handle = React.createRef<NoteTitleSaveHandle>();
+    const rename = vi.fn(async () => {}).mockRejectedValueOnce(new Error('offline'));
+    render(<NotesEditorHeader noteId="title-retry" titleSaveRef={handle} initialTitle="A" lastSaved={null} onTitleChange={rename} />);
+    const title = screen.getByRole('textbox');
+    act(() => title.focus());
+    fireEvent.change(title, { target: { value: 'B' } });
+    await expect(handle.current!.flush()).rejects.toThrow('offline');
+    expect(title).toHaveValue('B');
+    expect(handle.current!.pending()).toBe(true);
+    await act(async () => { await handle.current!.flush(); });
+    expect(handle.current!.pending()).toBe(false);
+    expect(rename).toHaveBeenCalledTimes(2);
+  });
+
   it('leaves an existing title caret alone on the first editor-ready frame', async () => {
     render(<NotesEditorHeader noteId="fresh" autoFocusTitle initialTitle="Untitled" lastSaved={null} />);
     const input = screen.getByRole('textbox', { name: 'notes:header.documentTitle' }) as HTMLTextAreaElement;
@@ -111,6 +148,86 @@ describe('NotesEditorHeader — DSTU breadcrumbs, Smiley affordance, title & tag
     const input = screen.getByRole('textbox', { name: 'notes:header.documentTitle' }) as HTMLTextAreaElement;
     await waitFor(() => expect(input).toHaveFocus());
     expect([input.selectionStart, input.selectionEnd]).toEqual([0, input.value.length]);
+  });
+
+  it('does not suppress a later external rename after a title was only focused and blurred', () => {
+    const onTitleChange = vi.fn();
+    const header = (title: string) => (
+      <NotesEditorHeader noteId="same" initialTitle={title} lastSaved={null} onTitleChange={onTitleChange} />
+    );
+    const { rerender } = render(header('基础'));
+    const title = screen.getByRole('textbox');
+    fireEvent.focus(title);
+    fireEvent.blur(title);
+    rerender(header('外部更新'));
+    expect(title).toHaveValue('外部更新');
+    expect(onTitleChange).not.toHaveBeenCalled();
+  });
+
+  it('keeps long tag lists accessible and resets their disclosure between documents', () => {
+    const header = (noteId: string) => (
+      <NotesEditorHeader noteId={noteId} initialTitle="Notes" lastSaved={null} readOnly
+        tags={['春季', '物理', '高数', '假期']} />
+    );
+    const { rerender } = render(header('one'));
+    const toggle = screen.getByRole('button', { name: 'notes:header.tags (4)' });
+    const tags = screen.getByTestId('notes-editor-tags');
+    expect(toggle).toHaveAttribute('aria-controls', tags.id);
+    expect(tags).not.toBeVisible();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(tags).toBeVisible();
+    expect(within(tags).queryByRole('button')).toBeNull();
+    rerender(header('two'));
+    expect(tags).not.toBeVisible();
+  });
+
+  it('keeps the first added tag in view and restores focus on Escape in a narrow editor', async () => {
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(350);
+    try {
+      const save = vi.fn(async () => {});
+      const header = (tags: string[]) => (
+        <NotesEditorHeader noteId="one" initialTitle="Notes" lastSaved={null}
+          tags={tags} onTagsChange={save} />
+      );
+      const { rerender } = render(header([]));
+      const add = () => screen.getByRole('button', { name: 'notes:header.add_tags' });
+      fireEvent.click(add());
+      const input = screen.getByRole('combobox');
+      fireEvent.change(input, { target: { value: '线性代数' } });
+      await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+      expect(save).toHaveBeenCalledWith(['线性代数']);
+      rerender(header(['线性代数']));
+      fireEvent.keyDown(input, { key: 'Escape' });
+      expect(screen.getByTestId('notes-editor-tags')).toBeVisible();
+      expect(add()).toHaveFocus();
+      fireEvent.click(screen.getByRole('button', { name: 'notes:header.manage_tags (1)' }));
+      expect(screen.getByTestId('notes-editor-tags')).not.toBeVisible();
+    } finally {
+      width.mockRestore();
+    }
+  });
+
+  it('preserves access to all ancestors and tags in a narrow split editor', () => {
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(350);
+    try {
+      const navigate = vi.fn();
+      render(<NotesEditorHeader noteId="n" initialTitle="Notes" lastSaved={null}
+        onTagsChange={vi.fn()} tags={['高数']}
+        breadcrumbs={[
+          { id: 'top', type: 'folder', title: 'College' },
+          { id: 'parent', type: 'folder', title: 'Math' },
+          { id: 'n', type: 'note', title: 'Notes' },
+        ]} onBreadcrumbClick={navigate} />);
+      expect(screen.getByRole('button', { name: 'Math' })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '展开中间路径' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'College' }));
+      expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ id: 'top' }));
+      fireEvent.click(screen.getByRole('button', { name: 'notes:header.manage_tags (1)' }));
+      expect(screen.getByRole('button', { name: 'notes:header.remove_tag' })).toBeVisible();
+    } finally {
+      width.mockRestore();
+    }
   });
 
   describe('DSTU breadcrumbs', () => {

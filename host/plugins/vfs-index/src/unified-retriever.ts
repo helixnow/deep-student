@@ -5,6 +5,7 @@
  * the pure capability/planning helpers plus the SQLite text-ledger route and
  * Lance-row post-processing; native Lance/LLM transports stay behind services.
  */
+import { comparesPeriods, declaresReference, documentReference, normalizeCalendarDates, referencesNotice } from './temporal-ranking.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { containedBlobPathAsync, type BlobConfine } from './blob-path.ts';
@@ -23,7 +24,7 @@ import {
   modelFingerprintWithTransport, type VfsIndexProfile,
 } from '../repository/embedding-dim.ts';
 import {
-  activeSegmentRowIds, blobRelativePath, getResource, isSourceSoftDeleted, lexicalCandidateRows,
+  activeSegmentBindings, blobRelativePath, getResource, isSourceSoftDeleted, lexicalCandidateRows,
   pageTextForUnit, resolveRetrievalMountScope, resourceFolderId, sourceDisplayTitle,
   type RetrievalMountScope,
 } from '../repository/retrieval.ts';
@@ -453,10 +454,10 @@ function splitCjkSegments(candidate: string): string[] {
   for (const stop of CJK_STOP_WORDS) {
     parts = parts.flatMap((part) => part.split(stop));
   }
-  return parts
-    .map(rustTrim)
-    .filter((part) => [...part].length >= 2)
-    .filter((part) => part !== candidate);
+  // A whole uninterrupted CJK phrase still needs bigrams. The full term
+  // is deduplicated by pushLexicalTerm, but the ledger may contain spaces
+  // or intervening words where the query has none.
+  return parts.map(rustTrim).filter((part) => [...part].length >= 2);
 }
 
 /** `extract_lexical_terms`: keyword lines first, then prose, segments, bigrams. */
@@ -477,7 +478,10 @@ export function extractLexicalTerms(query: string): string[] {
     }
   }
 
-  const candidates = remainingLines.flatMap((line) => line.split(/[^\p{L}\p{N}]+/u));
+  // Keep the original text for exact matches, but do not spend the bounded
+  // CJK bigram window on fragments of a calendar year ('20', '02', ...).
+  const candidates = remainingLines.flatMap((line) =>
+    normalizeCalendarDates(line).replace(/(?<!\d)((?:19|20)\d{2})(?!\d)/gu, ' $1 ').split(/[^\p{L}\p{N}]+/u));
   for (const candidate of candidates) {
     pushLexicalTerm(candidate, terms, seen);
     if (terms.length === MAX_FTS_TERMS) return terms;
@@ -492,7 +496,7 @@ export function extractLexicalTerms(query: string): string[] {
   }
   for (const segment of segments) {
     const chars = [...segment];
-    if (chars.length < 3) continue;
+    if (chars.length < 3 || !chars.some(isCjk)) continue;
     for (let index = 0; index + 2 <= chars.length; index += 1) {
       pushLexicalTerm(chars.slice(index, index + 2).join(''), terms, seen);
       if (terms.length === MAX_FTS_TERMS) return terms;
@@ -608,18 +612,31 @@ export async function executeFtsRoute(
     ? mountScope
     : resolveRetrievalMountScope(db, request.folderIds);
   const patterns = terms.map(escapedLikePattern);
-  const rows = lexicalCandidateRows(db, {
-    query,
-    patterns,
+  const scope = {
     resourceIds: request.resourceIds,
     resourceTypes: request.resourceTypes,
     folderIds: resolvedScope !== null ? resolvedScope.effectiveFolderIds : request.folderIds,
     mountedResourceIds: resolvedScope !== null ? resolvedScope.mountedResourceIds : null,
     fetchLimit,
-  });
+  };
+  const candidatesInScope = lexicalCandidateRows(db, { ...scope, query, patterns });
+  // For a single uninterrupted term use overlapping bigrams as a fallback.
+  // A match on just "散度" should not dilute exact hits for "高斯散度".
+  // Do not let a trashed source suppress the remaining visible results.
+  const phrase = rustTrim(query);
+  const exact = terms.length > 1 && [...phrase].every(isCjk) && !CJK_STOP_WORDS.some(stop => phrase.includes(stop))
+    ? candidatesInScope.filter(row => row.contentText.includes(phrase)
+      && (row.sourceId === null || !isSourceSoftDeleted(db, row.sourceId)))
+    : [];
+  const rows = exact.length ? exact : candidatesInScope;
 
-  const bm25Terms = bm25QueryTerms(query);
-  const scores = bm25Scores(bm25Terms, rows.map((row) => row.contentText), defaultBm25Options());
+  // Score both spellings of a date alike without changing citations, the
+  // vector query, or the text stored in the ledger.
+  const normalized = normalizeCalendarDates(query);
+  const dateQuery = normalized !== query || /(?:19|20)\d{2}(?:\s*年|[-/.]\d)/u.test(query);
+  const bm25Terms = bm25QueryTerms(normalized);
+  const scores = bm25Scores(bm25Terms, rows.map(row => dateQuery
+    ? normalizeCalendarDates(row.contentText) : row.contentText), defaultBm25Options());
   const ranked = scores.map((score, index) => ({ index, score }));
   ranked.sort((left, right) => rows[left.index]!.exactRank - rows[right.index]!.exactRank
     || totalCompare(right.score, left.score)
@@ -627,8 +644,9 @@ export async function executeFtsRoute(
 
   const hits: RetrievalHit[] = [];
   const seen = new Set<string>();
-  for (const { index, score } of ranked) {
-    const row = rows[index]!;
+  const candidates = ranked.map(({ index, score }) => ({ row: rows[index]!, score }));
+  for (let i = 0; i < candidates.length; i++) {
+    const { row, score } = candidates[i]!;
     if (row.sourceId !== null && isSourceSoftDeleted(db, row.sourceId)) continue;
     const resourceMetadata = parseResourceMetadata(row.resourceMetadataJson);
     const title = displayTitle(resourceMetadata)
@@ -676,6 +694,23 @@ export async function executeFtsRoute(
       metadata,
     });
     if (hits.length >= fetchLimit) break;
+    // Follow one unambiguous reference from the first visible source. Reuse
+    // the same SQL scope, lifecycle checks and identity deduplication. Never
+    // recursively expand a reference from a linked document.
+    if (hits.length === 1 && !request.skipEditionRanking && request.queryModality === 'text') {
+      const ref = documentReference(row.contentText);
+      if (ref && !comparesPeriods(query)) {
+        const declared = declaresReference(row.contentText, ref);
+        const linked = lexicalCandidateRows(db, { ...scope, query: ref, patterns: [escapedLikePattern(ref)],
+          resourceIds: declared ? scope.resourceIds : [row.resourceId] })
+          .filter(other => documentReference(other.contentText) === ref && (other.resourceId === row.resourceId
+            || (declared && referencesNotice(other.contentText, ref, query))));
+        const scoresById = new Map(candidates.map(c => [c.row.embeddingId, c.score]));
+        candidates.splice(i + 1, 0, ...linked.map(other => ({
+          row: other, score: scoresById.get(other.embeddingId) ?? 0,
+        })));
+      }
+    }
   }
   return hits;
 }
@@ -704,15 +739,27 @@ export async function lanceRowsToHits(
   if (rows.length === 0) return [];
   if (route.profileId === null) throw other(`route ${route.routeId} has no profile`);
   if (route.dimension === null) throw other(`route ${route.routeId} has no embedding dimension`);
-  const activeIds = activeSegmentRowIds(
-    db,
-    rows.map((row) => row.embedding_id),
-    route.profileId,
-    route.dimension,
-  );
-  const resolvedScope = mountScope !== undefined
-    ? mountScope
-    : resolveRetrievalMountScope(db, request.folderIds);
+  const ids = rows.map(row => row.embedding_id);
+  const profileId = route.profileId;
+  const dimension = route.dimension;
+  let bindings = activeSegmentBindings(db, ids, profileId, dimension);
+  const resourceFilter = request.resourceIds === null ? null : new Set(request.resourceIds);
+  // Resolve images first. An async filesystem check may overlap a deletion,
+  // profile change or revocation, so nothing below the final re-read awaits.
+  const images = new Map<string, string | null>();
+  for (const binding of bindings.values()) {
+    if (!binding || (resourceFilter && !resourceFilter.has(binding.resourceId))) continue;
+    const blob = asRecord(parseJsonValue(binding.metadataJson))?.['blob_hash'] ?? binding.imageBlobHash;
+    if (typeof blob !== 'string') continue;
+    const relativePath = blobPathOrNull(db, blob);
+    if (relativePath !== null && !images.has(relativePath)) {
+      images.set(relativePath, await containedBlobPathAsync(blobsDir, relativePath, confine));
+    }
+  }
+  if (images.size > 0) bindings = activeSegmentBindings(db, ids, profileId, dimension);
+  const resolvedScope = request.folderIds !== null
+    ? resolveRetrievalMountScope(db, request.folderIds)
+    : mountScope ?? null;
   const folderFilter = resolvedScope?.effectiveFolderIds ?? request.folderIds;
   const mountedResourceSet =
     resolvedScope !== null && resolvedScope.mountedResourceIds.length > 0
@@ -721,7 +768,11 @@ export async function lanceRowsToHits(
   const typeFilter = request.resourceTypes === null ? null : new Set(request.resourceTypes);
   const hits: RetrievalHit[] = [];
   for (const row of rows) {
-    if (!activeIds.has(row.embedding_id)) continue;
+    const binding = bindings.get(row.embedding_id);
+    if (!binding || binding.resourceId !== row.resource_id || binding.unitId !== row.unit_id
+      || row.index_profile_id !== profileId || binding.generation !== String(row.generation)
+      || binding.chunkIndex !== row.chunk_index || !Number.isFinite(row.score)
+      || (resourceFilter && !resourceFilter.has(row.resource_id))) continue;
     const resource = getResource(db, row.resource_id);
     if (resource === undefined) continue;
     const resourceType = canonicalResourceType(resource.resourceType);
@@ -730,38 +781,25 @@ export async function lanceRowsToHits(
     if (folderFilter !== null && matchingFolder === null && !mountedResourceSet?.has(row.resource_id)) continue;
     const canonicalFolder = matchingFolder ?? (folderFilter !== null
       ? resourceFolderId(db, row.resource_id, resource.sourceId) : null);
-    const metadata = parseJsonValue(row.metadata_json);
+    const metadata = parseJsonValue(binding.metadataJson);
     const metadataRecord = asRecord(metadata);
     const pageValue = metadataRecord?.['page_index'];
-    const rowPageIndex = typeof row.page_index === 'number'
-      && Number.isInteger(row.page_index)
-      && row.page_index >= -2147483648
-      && row.page_index <= 2147483647
-      ? row.page_index
-      : null;
-    const pageIndex = rowPageIndex ?? (
-      typeof pageValue === 'number' && Number.isInteger(pageValue)
-        && pageValue >= -2147483648 && pageValue <= 2147483647
-        ? pageValue
-        : null
-    );
+    const pageIndex = typeof pageValue === 'number' && Number.isInteger(pageValue)
+      && pageValue >= 0 && pageValue <= 2147483647 ? pageValue
+      : (binding.unitIndex > 0 || binding.imageBlobHash !== null || row.page_index === binding.unitIndex
+        ? binding.unitIndex : null);
     const blobValue = metadataRecord?.['blob_hash'];
-    const blobHash = typeof blobValue === 'string' ? blobValue : null;
+    const blobHash = typeof blobValue === 'string' ? blobValue : binding.imageBlobHash;
     const relativePath = blobHash === null ? null : blobPathOrNull(db, blobHash);
-    // RUST-FIX(RF-W04-blob-relative-path-escape): Rust `get_blob_path` joins the synced relative_path unchecked.
-    const imageUrl = relativePath === null ? null : await containedBlobPathAsync(blobsDir, relativePath, confine);
-    const sourceId = row.source_id !== null
-      && row.source_id !== row.resource_id
-      && !row.source_id.startsWith('res_')
-      ? row.source_id
-      : resource.sourceId ?? row.source_id;
+    const imageUrl = relativePath === null ? null : images.get(relativePath) ?? null;
+    const sourceId = resource.sourceId;
     if (sourceId !== null && isSourceSoftDeleted(db, sourceId)) continue;
     const resourceMetadata = parseResourceMetadata(resource.metadataJson);
     const title = displayTitle(resourceMetadata)
       ?? (sourceId === null ? null : sourceDisplayTitle(db, sourceId));
-    const text = rustTrim(row.text) === ''
-      ? (pageIndex === null ? row.text : pageTextForUnit(db, row.resource_id, pageIndex) ?? row.text)
-      : row.text;
+    const text = rustTrim(binding.contentText) === '' && pageIndex !== null
+      ? pageTextForUnit(db, row.resource_id, pageIndex) ?? binding.contentText
+      : binding.contentText;
     hits.push({
       identity: {
         resourceId: row.resource_id,

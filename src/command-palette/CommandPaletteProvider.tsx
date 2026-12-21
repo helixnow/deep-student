@@ -15,11 +15,12 @@ import React, {
   useCallback,
   useMemo,
   useEffect,
+  useLayoutEffect,
   useRef,
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry';
 import { emit } from '@tauri-apps/api/event';
 import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
 import { MENU_COMMAND_PALETTE_EVENT, menuAccelerator } from '@/menu';
@@ -35,7 +36,7 @@ import {
 import type { CommandView, DependencyResolver, Command } from './registry/types';
 import { commandRegistry } from './registry/commandRegistry';
 import { shortcutManager } from './registry/shortcutManager';
-import { normalizeShortcut, buildShortcutString, isPaletteShortcutBlocked } from './registry/shortcutUtils';
+import { normalizeShortcut, buildShortcutString, isPaletteShortcutBlocked, isTextEditingShortcut } from './registry/shortcutUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 
@@ -58,7 +59,9 @@ interface CommandPaletteContextValue {
   /** 切换命令面板 */
   toggle: () => void;
   /** 执行命令 */
-  executeCommand: (id: string) => Promise<void>;
+  executeCommand: (id: string) => Promise<boolean>;
+  /** 注册、卸载和改绑均需刷新已打开的搜索、收藏和历史。 */
+  indexVersion: number;
   /** 搜索命令 */
   searchCommands: (query: string) => Command[];
   /** 依赖解析器 */
@@ -143,6 +146,11 @@ export function CommandPaletteProvider({
     setIsOpen(true);
   }, [workbenchActive]);
   const close = useCallback(() => setIsOpen(false), []);
+  // 两套壳共享同一个 Provider，切到工作台时让出焦点，返回时不复活旧搜索。
+  useLayoutEffect(() => {
+    if (workbenchActive) close();
+  }, [workbenchActive, close]);
+
   const toggle = useCallback(() => {
     if (workbenchActive) {
       if (getWorkbenchHostBridge()) {
@@ -152,12 +160,19 @@ export function CommandPaletteProvider({
       }
       return;
     }
+    // A global shortcut after closing the sidebar's search opens all scopes.
+    setSessionSearchOnly(false);
     setIsOpen((prev) => !prev);
   }, [workbenchActive]);
 
+  // 注册会触发索引刷新。只在实际译文变化时重建命令，避免 t 的引用变化引起重复注册。
+  const isEn = i18n.language.toLowerCase().startsWith('en');
+  const tileLeft = workbenchActive ? t('workbench:shortcuts.tileLeft', isEn ? 'Tile to left half' : '平铺到左半屏') : '';
+  const tileRight = workbenchActive ? t('workbench:shortcuts.tileRight', isEn ? 'Tile to right half' : '平铺到右半屏') : '';
+  const restoreFloating = workbenchActive ? t('workbench:shortcuts.restoreFloating', isEn ? 'Restore floating window layout' : '恢复浮动窗口排布') : '';
+  const expose = workbenchActive ? t('workbench:shortcuts.exposeOverview', isEn ? 'Multi-window overview' : '多窗俯瞰') : '';
   useEffect(() => {
     if (!workbenchActive) return undefined;
-    const isEn = i18n.language.toLowerCase().startsWith('en');
     const dispatchWindowCmd = (action: 'tileLeft' | 'tileRight' | 'restoreFloating' | 'expose') => {
       window.dispatchEvent(
         new CustomEvent('workbench:window-command', { detail: { action } }),
@@ -166,7 +181,7 @@ export function CommandPaletteProvider({
     const unregister = commandRegistry.registerAll([
       {
         id: 'workbench.tile-left',
-        name: t('workbench:shortcuts.tileLeft', isEn ? 'Tile to left half' : '平铺到左半屏'),
+        name: tileLeft,
         description: isEn ? 'Tile focused window to left half of desktop' : '将当前焦点窗口平铺到左半屏',
         category: 'global',
         keywords: ['平铺', '左半屏', '分屏', 'split', 'tile', 'left', 'tileLeft'],
@@ -176,7 +191,7 @@ export function CommandPaletteProvider({
       },
       {
         id: 'workbench.tile-right',
-        name: t('workbench:shortcuts.tileRight', isEn ? 'Tile to right half' : '平铺到右半屏'),
+        name: tileRight,
         description: isEn ? 'Tile focused window to right half of desktop' : '将当前焦点窗口平铺到右半屏',
         category: 'global',
         keywords: ['平铺', '右半屏', '分屏', 'split', 'tile', 'right', 'tileRight'],
@@ -186,7 +201,7 @@ export function CommandPaletteProvider({
       },
       {
         id: 'workbench.restore-floating',
-        name: t('workbench:shortcuts.restoreFloating', isEn ? 'Restore floating window layout' : '恢复浮动窗口排布'),
+        name: restoreFloating,
         description: isEn ? 'Restore tiled or maximized windows to floating mode' : '将平铺或最大化窗口恢复为浮动窗口排布',
         category: 'global',
         keywords: ['恢复', '浮动', '取消平铺', '平铺', '取消分屏', 'restore', 'floating', 'split', 'tile', 'unsplit', 'restoreFloating'],
@@ -196,7 +211,7 @@ export function CommandPaletteProvider({
       },
       {
         id: 'workbench.expose',
-        name: t('workbench:shortcuts.exposeOverview', isEn ? 'Multi-window overview' : '多窗俯瞰'),
+        name: expose,
         description: isEn ? 'Show all open windows in overview' : '在多窗俯瞰视图中概览全部打开的窗口',
         category: 'global',
         keywords: ['多窗俯瞰', '窗口俯瞰', '俯瞰', '平铺', 'expose', 'overview', 'windows', 'split'],
@@ -206,7 +221,7 @@ export function CommandPaletteProvider({
       },
     ]);
     return unregister;
-  }, [workbenchActive, t, i18n.language]);
+  }, [workbenchActive, isEn, tileLeft, tileRight, restoreFloating, expose]);
 
   const commandPaletteNavigate = useCallback((view: CurrentView, params?: Record<string, unknown>) => {
     if (workbenchActive && isWorkbenchHostEnabled()) {
@@ -239,7 +254,10 @@ export function CommandPaletteProvider({
   const deps = useMemo<DependencyResolver>(() => ({
     navigate: commandPaletteNavigate,
     getCurrentView: () => currentViewRef.current,
-    getFocusedWorkbenchAppTypeId: () => focusedWorkbenchAppTypeId,
+    // 同一事件中切窗后，React 可能还没提交下一帧。执行和快捷键解析都读实时焦点。
+    getFocusedWorkbenchAppTypeId: () => currentViewRef.current === 'workbench'
+      ? getWorkbenchHostBridge()?.focusedAppTypeId() ?? null
+      : null,
     t,
     showNotification: showGlobalNotification,
     toggleTheme,
@@ -255,37 +273,33 @@ export function CommandPaletteProvider({
     isDarkMode,
     switchLanguage,
     i18n.language,
-    focusedWorkbenchAppTypeId,
     open,
     close,
   ]);
   
-  // 执行命令（commandRegistry.execute 已统一弹出错误通知，此处仅记录日志避免双 toast）
+  // 面板自己决定是否仍需关闭，旧操作的异步回调不能关掉下一次搜索。
   const executeCommand = useCallback(async (id: string) => {
     try {
-      await commandRegistry.execute(id, deps);
-      close(); // 执行后关闭面板
+      return await commandRegistry.tryExecute(id, deps);
     } catch (error: unknown) {
       console.error('[CommandPalette] 命令执行失败:', error);
+      return false;
     }
-  }, [deps, close]);
-  
-  // 搜索命令（使用 ref 读取 currentView，避免每次视图切换重建）
-  const searchCommands = useCallback((query: string) => {
-    return commandRegistry.search(query, currentViewRef.current, deps);
   }, [deps]);
+  
+  // 聚焦应用改变时刷新工作台缓存的搜索结果。实际执行仍查询实时焦点。
+  const searchCommands = useCallback((query: string) => {
+    void focusedWorkbenchAppTypeId;
+    return commandRegistry.search(query, currentViewRef.current, deps);
+  }, [deps, focusedWorkbenchAppTypeId]);
   
   // ==================== 快捷键缓存索引 ====================
 
   // 版本号：shortcutManager 或 commandRegistry 变更时递增，触发索引重建
-  const indexVersionRef = useRef(0);
   const [indexVersion, setIndexVersion] = useState(0);
 
-  useEffect(() => {
-    const bump = () => {
-      indexVersionRef.current += 1;
-      setIndexVersion(indexVersionRef.current);
-    };
+  useLayoutEffect(() => {
+    const bump = () => setIndexVersion((version) => version + 1);
     const unsub1 = shortcutManager.subscribe(bump);
     const unsub2 = commandRegistry.subscribe(bump);
     return () => { unsub1(); unsub2(); };
@@ -343,6 +357,9 @@ export function CommandPaletteProvider({
       let bestPriority = -Infinity;
 
       for (const cmd of candidates) {
+        // 索引重建前，旧快捷键不能命中刚刚替换、卸载或改绑的命令。
+        if (commandRegistry.getById(cmd.id) !== cmd
+          || normalizeShortcut(shortcutManager.getShortcut(cmd.id) ?? '') !== normalized) continue;
         // 视图检查
         if (cmd.visibleInViews && cmd.visibleInViews.length > 0) {
           if (!cmd.visibleInViews.includes(view)) continue;
@@ -362,7 +379,7 @@ export function CommandPaletteProvider({
     [effectiveShortcutIndex],
   );
 
-  // ==================== 全局快捷键监听（window capture 层，稳定注册一次）====================
+  // ==================== 全局快捷键监听 ====================
 
   const keydownStateRef = useRef({
     isOpen,
@@ -380,82 +397,45 @@ export function CommandPaletteProvider({
   };
 
   useEffect(() => {
-    const handleKeyDown = (rawEvent: KeyboardEvent) => {
-      const e = rawEvent as GlobalPaletteHandledKeyboardEvent;
-      if (e.__dsCommandPaletteHandled || shortcutManager.isRecording()) return;
-
-      const {
-        isOpen: currentOpen,
-        toggle: currentToggle,
-        commandView: activeCommandView,
-        deps: activeDeps,
-        resolveEffectiveShortcut: resolveShortcut,
-      } = keydownStateRef.current;
-
-      const target = e.target;
-      const isInput =
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        (target instanceof HTMLElement && target.isContentEditable);
-
-      // 检查是否在富文本编辑器内部
-      const isInRichEditor = target instanceof Element && !!target.closest(
-        '.milkdown, .ProseMirror, .crepe-editor-wrapper, [data-rich-editor]',
-      );
-
-      // ── Cmd/Ctrl+K：打开命令面板（富文本编辑器内让编辑器自行处理）──
-      // 仅当用户未自定义/禁用 global.command-palette 绑定时走硬编码快捷路径；
-      // 有自定义时交给下方注册表统一解析，避免改绑/禁用后旧键仍生效。
-      if (
-        (e.metaKey || e.ctrlKey) &&
-        (e.key.toLowerCase() === 'k' || e.code === 'KeyK') &&
-        !e.shiftKey &&
-        !e.altKey &&
-        !shortcutManager.hasCustomShortcut('global.command-palette')
-      ) {
-        if (isInRichEditor || isPaletteShortcutBlocked(e)) return;
-        e.__dsCommandPaletteHandled = true;
-        e.preventDefault();
-        e.stopPropagation();
-        currentToggle();
+    // 只在捕获阶段保留命令面板入口（设置窗可能会停止所有键盘事件的冒泡）。
+    const handleToggle = (e: GlobalPaletteHandledKeyboardEvent) => {
+      if (e.__dsCommandPaletteHandled || e.defaultPrevented || shortcutManager.isRecording()) return;
+      const { toggle: currentToggle, commandView: view, deps: activeDeps, resolveEffectiveShortcut: resolve } = keydownStateRef.current;
+      if (shortcutManager.hasCustomShortcut('global.command-palette')) {
+        const shortcut = buildShortcutString(e);
+        if (!shortcut || resolve(normalizeShortcut(shortcut), view, activeDeps)?.id !== 'global.command-palette') return;
+      } else if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey
+        || (e.key.toLowerCase() !== 'k' && e.code !== 'KeyK')) {
         return;
       }
-
-      // 命令面板打开时由 CommandPalette 组件自行处理
-      if (currentOpen) return;
-
-      // ── 输入框中：仅放行带 Cmd/Ctrl 修饰键的快捷键或功能键 ──
-      // 纯字符在输入框中不应触发命令
-      // Cmd+S / Cmd+N 等带修饰键的应正常解析（标准文本编辑快捷键
-      // Cmd+A/C/V/X/Z 不在命令系统中注册，会 fall-through 为浏览器默认行为）
-      // F1-F12 功能键始终放行（如 F12 打开 DevTools）
-      if (isInput) {
-        const isFunctionKey = e.key.match(/^F\d{1,2}$/);
-        if (!(e.metaKey || e.ctrlKey) && !isFunctionKey) return;
-      }
-
-      // ── 解析快捷键并执行 ──
-      const shortcut = buildShortcutString(e);
-      if (shortcut) {
-        const normalized = normalizeShortcut(shortcut);
-        const matchedCommand = resolveShortcut(normalized, activeCommandView, activeDeps);
-
-        if (matchedCommand) {
-          if (matchedCommand.id === 'global.command-palette' && isPaletteShortcutBlocked(e)) return;
-          e.preventDefault();
-          if (matchedCommand.id === 'global.command-palette') {
-            e.__dsCommandPaletteHandled = true;
-            e.stopPropagation();
-            currentToggle();
-            return;
-          }
-          commandRegistry.execute(matchedCommand.id, activeDeps).catch(console.error);
-        }
-      }
+      if (isPaletteShortcutBlocked(e)) return;
+      e.__dsCommandPaletteHandled = true;
+      e.preventDefault();
+      e.stopPropagation();
+      currentToggle();
     };
 
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
+    // 其余命令最后处理。编辑器和局部控件可以 preventDefault 或 stopPropagation。
+    const handleShortcut = (e: GlobalPaletteHandledKeyboardEvent) => {
+      const { isOpen: currentOpen, commandView: view, deps: activeDeps, resolveEffectiveShortcut: resolve } = keydownStateRef.current;
+      if (currentOpen || e.defaultPrevented || e.__dsCommandPaletteHandled || shortcutManager.isRecording()) return;
+      const shortcut = buildShortcutString(e);
+      if (!shortcut || e.isComposing || e.keyCode === 229) return;
+      const target = e.composedPath?.()[0] ?? e.target;
+      const element = target instanceof Element ? target : document.activeElement;
+      if (element?.closest('[aria-modal="true"], dialog[open], [inert]')) return;
+      if (isTextEditingShortcut(e, element)) return;
+
+      const command = resolve(normalizeShortcut(shortcut), view, activeDeps);
+      if (!command || command.id === 'global.command-palette') return;
+      e.preventDefault();
+      if (!e.repeat) void commandRegistry.execute(command.id, activeDeps).catch(console.error);
+    };
+
+    return registerEventEntries([
+      { target: 'window', type: 'keydown', listener: handleToggle as EventListener, options: true },
+      { target: 'window', type: 'keydown', listener: handleShortcut as EventListener },
+    ]);
   }, []);
   
   // 🚀 getCurrentView getter 替代直接暴露 currentView，使 contextValue 不随视图切换重建
@@ -468,12 +448,13 @@ export function CommandPaletteProvider({
     close,
     toggle,
     executeCommand,
+    indexVersion,
     searchCommands,
     deps,
     currentView: commandView,
     sessionSearchOnly,
     getCurrentView,
-  }), [isOpen, open, openSessionSearch, close, toggle, executeCommand, searchCommands, deps, commandView, sessionSearchOnly, getCurrentView]);
+  }), [isOpen, open, openSessionSearch, close, toggle, executeCommand, indexVersion, searchCommands, deps, commandView, sessionSearchOnly, getCurrentView]);
   
   return (
     <CommandPaletteContext.Provider value={contextValue}>

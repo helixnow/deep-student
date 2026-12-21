@@ -117,8 +117,12 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  width: 272px;
+  width: min(320px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  max-height: calc(100dvh - 16px);
   padding: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .epub-preview-settings .epub-preview-settings-theme-row {
@@ -127,6 +131,8 @@
 
 .epub-preview-settings-row {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-height: 30px;
@@ -134,7 +140,7 @@
 }
 
 .epub-preview-settings-label {
-  flex: 0 0 56px;
+  flex: 0 0 68px;
   color: hsl(var(--muted-foreground));
 }
 
@@ -156,9 +162,20 @@
 
 .epub-preview-settings-seg {
   display: flex;
-  flex: 1;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 4px;
+  gap: 3px;
+}
+
+.epub-preview-settings-seg .epub-preview-font-option {
+  padding-inline: 6px;
+}
+
+.epub-preview-settings-seg .epub-preview-font-option[aria-checked='true'],
+.epub-preview-sidebar-tabs button[aria-pressed='true'] {
+  background: hsl(var(--accent));
+  color: hsl(var(--accent-foreground));
 }
 
 .epub-preview-font-option-serif {
@@ -196,11 +213,14 @@
   overflow: hidden;
 }
 
-.epub-preview-sidebar-scrim {
+.epub-preview-body > .epub-preview-sidebar-scrim {
   position: absolute;
   z-index: 4;
   inset: 0;
+  height: 100%;
+  width: 100%;
   border: 0;
+  border-radius: 0;
   background: var(--overlay);
   appearance: none;
 }
@@ -212,7 +232,7 @@
   z-index: 5;
   inset: 0 auto 0 0;
   width: var(--epub-sidebar-width);
-  max-width: min(82vw, 300px);
+  max-width: min(88%, 300px);
   min-width: 0;
   overflow: hidden;
   border-inline-end: 1px solid hsl(var(--border));
@@ -245,16 +265,22 @@
 .epub-preview-sidebar-inner {
   display: flex;
   flex-direction: column;
-  width: var(--epub-sidebar-width);
+  width: 100%;
   height: 100%;
   min-height: 0;
 }
 
 .epub-preview-sidebar-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 7px;
   border-bottom: 1px solid hsl(var(--border));
+}
+
+.epub-preview-sidebar-tabs button {
+  flex: 1 1 auto;
+  padding-inline: 6px;
 }
 
 .epub-preview-toc,
@@ -271,7 +297,11 @@
 .epub-preview-search-results button {
   display: block;
   width: 100%;
+  height: auto;
+  min-width: 0;
   border: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
   color: hsl(var(--foreground));
   background: transparent;
   text-align: start;
@@ -283,19 +313,22 @@
   min-height: 34px;
   padding-block: 7px;
   padding-inline-end: 10px;
-  overflow: hidden;
   border-radius: 6px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-normal);
   transition:
     background-color var(--dropdown-close-dur, 150ms) var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1)),
     color var(--dropdown-close-dur, 150ms) var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
-.epub-preview-toc button:hover,
+@media (hover: hover) {
+  .epub-preview-toc button:hover,
+  .epub-preview-search-results button:hover {
+    background: hsl(var(--accent));
+  }
+}
+
 .epub-preview-toc button.is-active,
-.epub-preview-search-results button:hover,
 .epub-preview-search-results button.is-active {
   background: hsl(var(--accent));
 }
@@ -353,6 +386,10 @@
 }
 
 .epub-preview-search-summary {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
   min-height: 24px;
   padding: 0 10px 6px;
   color: hsl(var(--muted-foreground));
@@ -386,15 +423,13 @@
 
 .epub-preview-search-results strong {
   margin-bottom: 3px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-snug);
 }
 
 .epub-preview-search-results span {
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--font-size-xs);
   line-height: 1.45;
 }
 
@@ -433,7 +468,7 @@
 .epub-preview-loading {
   position: absolute;
   z-index: 2;
-  inset: 0 0 38px;
+  inset: 0 0 var(--ds-pdf-toolbar-h);
   display: grid;
   place-items: center;
   color: hsl(var(--muted-foreground));
@@ -442,6 +477,7 @@
 
 .epub-preview-footer {
   display: flex;
+  margin-top: auto;
   align-items: center;
   gap: 10px;
   min-height: 38px;
@@ -454,6 +490,7 @@
 .epub-preview-progress {
   display: flex;
   flex: 1;
+  min-width: 0;
   align-items: center;
   gap: 10px;
   color: hsl(var(--muted-foreground));
@@ -480,41 +517,36 @@
 .epub-preview-state {
   display: flex;
   align-items: center;
-  justify-content: center;
   flex-direction: column;
   gap: 10px;
   width: 100%;
   height: 100%;
   padding: 24px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  justify-content: safe center;
   color: hsl(var(--muted-foreground));
   text-align: center;
 }
 
-/* 断点对齐 App shell 的移动端界线（BREAKPOINTS.md=768，与 useIsMobile 同源） */
+/* A narrow workbench column needs the same layout as a narrow viewport.
+   Settings live in a portal, so both receive the reader's compact state. */
+.epub-preview[data-compact='true'] .epub-preview-book-title,
+.epub-preview[data-compact='true'] .epub-preview-toolbar > .epub-preview-theme-seg {
+  display: none;
+}
+
+.epub-preview-settings[data-compact='true'] .epub-preview-settings-theme-row {
+  display: flex;
+}
+
+.epub-preview[data-compact='true'] .epub-preview-sidebar {
+  --epub-sidebar-width: min(82%, 300px);
+}
+
 @media (width < 768px) {
   .epub-preview-toolbar {
     min-height: 52px;
-  }
-
-  .epub-preview-book-title,
-  .epub-preview-toolbar > .epub-preview-theme-seg {
-    display: none;
-  }
-
-  .epub-preview-settings {
-    width: min(272px, calc(100vw - 16px));
-  }
-
-  .epub-preview-settings .epub-preview-settings-theme-row {
-    display: flex;
-  }
-
-  .epub-preview-sidebar {
-    --epub-sidebar-width: min(82vw, 300px);
-
-    position: absolute;
-    z-index: 5;
-    inset: 0 auto 0 0;
   }
 
   .epub-preview-sidebar-inner {
@@ -523,6 +555,10 @@
 }
 
 @media (pointer: coarse) {
+  .epub-preview {
+    --ds-pdf-toolbar-h: 51px;
+  }
+
   .epub-preview button,
   .epub-preview-settings button {
     min-width: 44px;

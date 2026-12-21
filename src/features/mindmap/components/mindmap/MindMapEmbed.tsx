@@ -31,8 +31,12 @@ import {
   MagnifyingGlassMinus,
   Crosshair,
   GitFork,
+  PencilSimple,
+  ListBullets,
 } from '@phosphor-icons/react';
 import { dstu } from '@/dstu';
+import { normalizeResourceInstanceKey } from '@/shared/content/resourceIdentity';
+import { MindmapEmbedHostContext } from '@/shared/mindmap/embedHost';
 
 import {
   getMindMap,
@@ -62,7 +66,7 @@ import { buildCanvasThemeVars } from './CanvasBottomControls';
 import { computeStaticNodeHandles } from './hooks/useCanvasNodeDrag';
 import { nodeTypes } from './nodes';
 import { edgeTypes } from './edges';
-import type { MindMapDocument, MindMapNode, VfsMindMap } from '../../types';
+import type { MindMapDocument, MindMapNode, MindMapViewType, VfsMindMap } from '../../types';
 import { expandAncestorsInTree, resolveMindmapNodeTarget } from '../../utils/nodeTarget';
 
 // ============================================================================
@@ -79,7 +83,9 @@ export interface MindMapEmbedProps {
   /** 自定义类名 */
   className?: string;
   /** 点击打开回调 */
-  onOpen?: (mindmapId: string) => void;
+  onOpen?: (mindmapId: string, view?: MindMapViewType) => void;
+  /** 宿主支持直接打开指定视图时，用画布下方的操作替代角落按钮。 */
+  showViewActions?: boolean;
   openLabel?: string;
   /** 是否显示打开按钮 */
   showOpenButton?: boolean;
@@ -106,7 +112,12 @@ export const EMBED_AUTO_COLLAPSE_NODE_THRESHOLD = 400;
 const EMBED_AUTO_COLLAPSE_MAX_DEPTH = 2;
 const EMBED_TARGET_MIN_ZOOM = 0.75;
 
-const EMBED_FIT_VIEW_OPTIONS = Object.freeze({ padding: REACTFLOW_CONFIG.fitViewPadding });
+// 预览的首帧、回中、容器变宽与切换结构都应容纳全图。定向引用另行放大到目标节点。
+const EMBED_FIT_VIEW_OPTIONS = Object.freeze({
+  padding: '6.52%',
+  minZoom: REACTFLOW_CONFIG.minZoom,
+  maxZoom: 1,
+} as const);
 const EMBED_PRO_OPTIONS = Object.freeze({ hideAttribution: true });
 const EMBED_MEASURED_NODE_HEIGHTS: Record<string, number> = Object.freeze({});
 const NOOP_NODE_HANDLER = () => {};
@@ -211,6 +222,8 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
   const { fitView, zoomIn, zoomOut, setCenter, getZoom } = useReactFlow();
   const hasFitView = useRef(false);
   const isCoarsePointer = useCoarsePointer();
+  // 粗指针也可能是遥控器等非触摸设备，这时需要保留缩放按钮。
+  const touchZoom = isCoarsePointer && typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0;
 
   const measuredNodeHeights = EMBED_MEASURED_NODE_HEIGHTS;
   const [isBothLayout, setIsBothLayout] = useState(true);
@@ -236,7 +249,7 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
   const handleZoomIn = useCallback(() => zoomIn({ duration: 200 }), [zoomIn]);
   const handleZoomOut = useCallback(() => zoomOut({ duration: 200 }), [zoomOut]);
   const handleFitView = useCallback(
-    () => fitView({ padding: 0.15, duration: 200, minZoom: 0.55, maxZoom: 1 }),
+    () => fitView({ ...EMBED_FIT_VIEW_OPTIONS, duration: 200 }),
     [fitView],
   );
 
@@ -324,7 +337,7 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
     if (!hasFitView.current) {
       hasFitView.current = true;
       const timer = setTimeout(() => {
-        fitView({ padding: 0.15, duration: 0, minZoom: 0.55, maxZoom: 1 });
+        fitView({ ...EMBED_FIT_VIEW_OPTIONS, duration: 0 });
         const target = targetNodeId ? nodes.find((n) => n.id === targetNodeId) : undefined;
         if (target) {
           const width = target.measured?.width || target.width || 100;
@@ -353,7 +366,7 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
   const fitRef = useRef<() => void>(() => {});
   fitRef.current = () => {
     const target = targetNodeId ? nodes.find((n) => n.id === targetNodeId) : undefined;
-    if (!target) fitView({ padding: 0.15, duration: 150, minZoom: 0.55, maxZoom: 1 });
+    if (!target) fitView({ ...EMBED_FIT_VIEW_OPTIONS, duration: 150 });
     if (target) {
       const width = target.measured?.width || target.width || 100;
       const height = target.measured?.height || target.height || 36;
@@ -385,7 +398,14 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
   const layoutTooltipText = isBothLayout ? t('embed.layoutSingle') : t('embed.layoutBoth');
 
   return (
-    <div ref={wrapperRef} className="w-full h-full relative">
+    <div
+      ref={wrapperRef}
+      className={cn('w-full h-full relative', isCoarsePointer && 'mm-touch-embed')}
+      // 单指仍可纵向滚动笔记。仅双指 move 交给 RF，保留完整的 start/end 以跟踪两指。
+      onTouchMoveCapture={isCoarsePointer ? event => {
+        if (event.touches.length === 1) event.stopPropagation();
+      } : undefined}
+    >
       <ReactFlow
         nodes={nodes}
         edges={edges}
@@ -394,7 +414,7 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
         defaultEdgeOptions={defaultEdgeOptions}
         fitView={!targetNodeId}
         fitViewOptions={EMBED_FIT_VIEW_OPTIONS}
-        minZoom={0.1}
+        minZoom={EMBED_FIT_VIEW_OPTIONS.minZoom}
         maxZoom={1.5}
         onlyRenderVisibleElements
         nodesDraggable={false}
@@ -404,7 +424,9 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
         zoomOnScroll={false}
         preventScrolling={false}
         zoomOnDoubleClick={false}
-        panOnDrag={!isCoarsePointer}
+        // RF 13 需要 panOnDrag 才会接收双指 touchstart。单指滚动由外层放行。
+        panOnDrag={!isCoarsePointer || touchZoom}
+        zoomOnPinch
         proOptions={EMBED_PRO_OPTIONS}
         ariaLabelConfig={ariaLabelConfig}
         onNodeClick={NOOP_NODE_HANDLER}
@@ -424,32 +446,36 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
           </TooltipTrigger>
           <TooltipContent side="top">{layoutTooltipText}</TooltipContent>
         </Tooltip>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <DsButton
-              variant="ghost"
-              onClick={handleZoomIn}
-              className={EMBED_CONTROL_BUTTON_CLASS}
-              aria-label={t('embed.zoomIn')}
-            >
-              <MagnifyingGlassPlus size={14} />
-            </DsButton>
-          </TooltipTrigger>
-          <TooltipContent side="top">{t('embed.zoomIn')}</TooltipContent>
-        </Tooltip>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <DsButton
-              variant="ghost"
-              onClick={handleZoomOut}
-              className={EMBED_CONTROL_BUTTON_CLASS}
-              aria-label={t('embed.zoomOut')}
-            >
-              <MagnifyingGlassMinus size={14} />
-            </DsButton>
-          </TooltipTrigger>
-          <TooltipContent side="top">{t('embed.zoomOut')}</TooltipContent>
-        </Tooltip>
+        {!touchZoom && (
+          <>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DsButton
+                  variant="ghost"
+                  onClick={handleZoomIn}
+                  className={EMBED_CONTROL_BUTTON_CLASS}
+                  aria-label={t('embed.zoomIn')}
+                >
+                  <MagnifyingGlassPlus size={14} />
+                </DsButton>
+              </TooltipTrigger>
+              <TooltipContent side="top">{t('embed.zoomIn')}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DsButton
+                  variant="ghost"
+                  onClick={handleZoomOut}
+                  className={EMBED_CONTROL_BUTTON_CLASS}
+                  aria-label={t('embed.zoomOut')}
+                >
+                  <MagnifyingGlassMinus size={14} />
+                </DsButton>
+              </TooltipTrigger>
+              <TooltipContent side="top">{t('embed.zoomOut')}</TooltipContent>
+            </Tooltip>
+          </>
+        )}
         <Tooltip>
           <TooltipTrigger asChild>
             <DsButton
@@ -468,16 +494,86 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
   );
 };
 
+// 删除和恢复事件可能只有路径。快照正文不可变，仅编辑入口需要跟随父导图的存活状态。
+function useEmbedSource(id: string | undefined, watchContent: boolean) {
+  const [removed, setRemoved] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const reload = useCallback(() => {
+    setRemoved(false);
+    setRevision(value => value + 1);
+  }, []);
+  useEffect(() => {
+    if (!id) return;
+    return dstu.watch('*', event => {
+      if ((event.node?.id || normalizeResourceInstanceKey(event.path)) !== id) return;
+      if (event.type === 'deleted' || event.type === 'purged') setRemoved(true);
+      else if (event.type === 'restored' || (watchContent && event.type === 'updated')) reload();
+    });
+  }, [id, watchContent, reload]);
+  return { removed, revision, reload };
+}
+
+function EmbedViewActions({ id, snapshot, onOpen }: {
+  id: string;
+  snapshot: boolean;
+  onOpen: NonNullable<MindMapEmbedProps['onOpen']>;
+}) {
+  const { t } = useTranslation('mindmap');
+  const [parentAvailable, setParentAvailable] = useState(false);
+  const { removed, revision } = useEmbedSource(snapshot ? id : undefined, false);
+  useEffect(() => {
+    if (!snapshot) return;
+    setParentAvailable(false);
+    if (removed) return;
+    // 聊天产物通常引用 mv_ 快照。只核对父导图是否仍存在，不替换预览内容。
+    let cancelled = false;
+    void getMindMap(id).then((parent) => {
+      if (!cancelled) setParentAvailable(parent?.id === id && !parent.deletedAt);
+    }).catch(() => {
+      // 无法确认父导图可用时，仍可阅读快照。
+    });
+    return () => { cancelled = true; };
+  }, [id, snapshot, removed, revision]);
+
+  if (snapshot && (removed || !parentAvailable)) return null;
+  return (
+    <div className="mt-2 flex flex-wrap gap-2">
+      <DsButton
+        className="min-h-[var(--touch-target-size)] min-w-[var(--touch-target-size)] grow bg-primary/10 text-primary"
+        onClick={() => onOpen(id, 'mindmap')}
+      >
+        <PencilSimple size={18} aria-hidden />
+        {t('embed.openMap')}
+      </DsButton>
+      <DsButton
+        className="min-h-[var(--touch-target-size)] min-w-[var(--touch-target-size)] grow border-border text-foreground"
+        onClick={() => onOpen(id, 'outline')}
+      >
+        <ListBullets size={18} aria-hidden />
+        {t('toolbar.outline')}
+      </DsButton>
+    </div>
+  );
+}
+
 // ============================================================================
 // 主组件
 // ============================================================================
 
-export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
+// 流式产物可在同一位置换成另一份引用，切换时同步丢弃旧预览及其打开目标。
+export const MindMapEmbed: React.FC<MindMapEmbedProps> = (props) => (
+  <ReactFlowProvider key={props.mindmapId || props.versionId}>
+    <MindMapEmbedResource {...props} />
+  </ReactFlowProvider>
+);
+
+const MindMapEmbedResource: React.FC<MindMapEmbedProps> = ({
   mindmapId,
   versionId,
   height = 280,
   className,
   onOpen,
+  showViewActions,
   openLabel,
   showOpenButton = true,
   displayTitle,
@@ -485,6 +581,10 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
 }) => {
   ensureInitialized();
   const { t } = useTranslation('mindmap');
+  const host = React.useContext(MindmapEmbedHostContext);
+  const openInHost = useCallback((id: string, view?: MindMapViewType) => {
+    host?.open({ id, title: displayTitle, nodeHint: focusNodeHint, view });
+  }, [displayTitle, focusNodeHint, host]);
   const [state, setState] = useState<LoadState>({
     loading: true,
     error: null,
@@ -512,16 +612,7 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
 
   const targetId = mindmapId || versionId;
 
-  const [reloadNonce, setReloadNonce] = useState(0);
-  useEffect(() => {
-    if (!targetId || targetId.startsWith('mv_')) return;
-    const unwatch = dstu.watch('*', (event) => {
-      if (event.type !== 'updated' || !event.node) return;
-      if (event.node.id !== targetId) return;
-      setReloadNonce((nonce) => nonce + 1);
-    });
-    return unwatch;
-  }, [targetId]);
+  const { removed, revision, reload } = useEmbedSource(targetId?.startsWith('mv_') ? undefined : targetId, true);
 
   // 单次 O(1) 缓存统计导图节点总数，供标题计数、容器高度与大图保护共同复用
   const nodeCount = useMemo(() => {
@@ -532,6 +623,12 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
   const actualHeight = nodeCount > LARGE_MAP_NODE_THRESHOLD ? height * 2 : height;
 
   useEffect(() => {
+    if (removed) {
+      setState({
+        loading: false, error: t('embed.notFound'), metadata: null, document: null, parentMindmapId: null,
+      });
+      return;
+    }
     let cancelled = false;
 
     const loadMindMap = async () => {
@@ -623,7 +720,7 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [displayTitle, t, targetId, reloadNonce]);
+  }, [displayTitle, t, targetId, removed, revision]);
 
   // 大图自动折叠深层分支 + 引用目标祖先展开（均在只读预览副本上完成）
   const { targetNodeId, previewDocument } = useMemo(() => {
@@ -753,7 +850,7 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
         <DsButton
           variant="ghost"
           className="ds-btn text-xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:!min-h-11"
-          onClick={() => setReloadNonce((nonce) => nonce + 1)}
+          onClick={reload}
         >
           <ArrowClockwise size={13} />
           {t('shellV2.embed.retry')}
@@ -763,8 +860,11 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
   }
 
   const resolvedOpenLabel = openLabel ?? t('embed.openInNewWindow');
+  const actionOpen = onOpen ?? (host ? openInHost : undefined);
+  const showActionRow = showOpenButton && (showViewActions ?? !onOpen) && !!actionOpen;
+  const editableId = state.metadata && !state.metadata.deletedAt ? state.metadata.id : null;
 
-  return (
+  const preview = (
     <div
       className={cn(
         'mindmap-container relative rounded-lg overflow-hidden',
@@ -776,15 +876,13 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
     >
       <MindMapStoreContext.Provider value={embedStore}>
         <MindMapThemeContext.Provider value={embedThemeContextValue}>
-          <ReactFlowProvider>
-            <MindMapEmbedInner
-              document={previewDocument!}
-              metadata={state.metadata}
-              targetNodeId={targetNodeId}
-              embedStyleId={embedStyleId}
-              theme={activeTheme}
-            />
-          </ReactFlowProvider>
+          <MindMapEmbedInner
+            document={previewDocument!}
+            metadata={state.metadata}
+            targetNodeId={targetNodeId}
+            embedStyleId={embedStyleId}
+            theme={activeTheme}
+          />
         </MindMapThemeContext.Provider>
       </MindMapStoreContext.Provider>
 
@@ -801,7 +899,7 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
         </div>
       )}
 
-      {showOpenButton && (
+      {showOpenButton && !showActionRow && (
         <div className="absolute top-2 right-2">
           <Tooltip>
             <TooltipTrigger asChild>
@@ -821,6 +919,20 @@ export const MindMapEmbed: React.FC<MindMapEmbedProps> = ({
 
       <div className="absolute bottom-0 left-0 right-0 h-8 bg-gradient-to-t from-[var(--mm-bg)] to-transparent pointer-events-none" />
     </div>
+  );
+
+  return (
+    <>
+      {preview}
+      {showActionRow && editableId?.startsWith('mm_') && (
+        <EmbedViewActions
+          key={editableId}
+          id={editableId}
+          snapshot={!!state.parentMindmapId}
+          onOpen={actionOpen}
+        />
+      )}
+    </>
   );
 };
 

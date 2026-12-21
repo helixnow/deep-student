@@ -10,6 +10,9 @@
 
 export * from './init';
 
+import { getAdapterErrorFlag } from './adapters/errors/adapterErrorChannel';
+import { sessionManager, type ChatStoreApi } from './core/session';
+
 // ============================================================================
 // 核心类型
 // ============================================================================
@@ -156,7 +159,7 @@ export type {
 // Session 管理
 // ============================================================================
 
-export { sessionManager } from './core/session';
+export { sessionManager };
 export {
   activatePdfPageRefSession,
   getPdfPageRefTargetSession,
@@ -169,6 +172,17 @@ export {
 
 // 「引用到对话」无活动会话时的闭环入口（learning-hub / notes / workbench 调用）
 export { ensureActiveChatSession } from './pages/ensureActiveChatSession';
+export { restoreDraftSession } from './adapters/restoreDraftSession';
+export { appendToChatDraft } from './utils/appendToChatDraft';
+export { createSelectionRef } from './context/selectionRef';
+
+/** 校验之前确认过的草稿，不能把同 ID 重建的会话当作原来的接收方。 */
+export function isChatDraftReady(store: ChatStoreApi): boolean {
+  const { sessionId, isDataLoaded } = store.getState();
+  return isDataLoaded && sessionManager.peek(sessionId) === store
+    && getAdapterErrorFlag(sessionId)?.code !== 'session_load_failed';
+}
+
 export { KbScopePickerHost } from './kbScope/KbScopePickerHost';
 export {
   requestChatSessionNavigation,
@@ -215,6 +229,7 @@ export type {
 // Skills - 技能系统
 // ============================================================================
 
+export { COURSE_STUDY_SKILL_ID } from './skills/builtin/course-study';
 export {
   // 注册表
   skillRegistry,

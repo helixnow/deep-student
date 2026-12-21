@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { motion } from 'framer-motion';
 import { Play, Pause, Square, X, Coffee, Brain, SpeakerHigh, SpeakerSlash, SkipForward, CheckCircle, Flame, LockSimple } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
+import { DsButton } from '@/components/ui/DsButton';
 import { isAndroidMobileShell } from '@/utils/platform';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
@@ -248,8 +249,7 @@ export const ImmersiveFocusMode: React.FC<{
   }, [containerRef]);
 
   // ESC 退出 / Space 暂停恢复（严格模式专注中 no-op + shake 反馈）
-  // Space 在沉浸态一律由本层处理（capture），不要求 target === body：
-  // 否则焦点落在层内按钮或底层未失焦控件时，Space 会激活该控件而非暂停。
+  // 保留层内按钮和滑杆的原生键盘操作，避免聚焦环境音时按空格误恢复计时。
   useEffect(() => {
     const isEditableTarget = (target: EventTarget | null): boolean => {
       if (!(target instanceof HTMLElement)) return false;
@@ -258,19 +258,24 @@ export const ImmersiveFocusMode: React.FC<{
       return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
     };
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
-        if (e.defaultPrevented || e.isComposing) return;
+        if (e.repeat) return;
         if (isEditableTarget(e.target)) return;
         e.preventDefault();
         e.stopPropagation();
         onClose();
         return;
       }
-      if (e.key !== ' ') return;
-      if (e.defaultPrevented || e.isComposing || e.repeat) return;
+      const button = e.target instanceof Element ? e.target.closest('button') : null;
+      if (button && containerRef.current?.contains(button)) {
+        if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault();
+        return;
+      }
+      if (e.key !== ' ' || e.repeat) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isEditableTarget(e.target)) return;
-      // 拦截 Space，避免激活层内关闭钮或底层统计入口
+      // 背景快捷键由沉浸层消费，避免激活底层入口。
       e.preventDefault();
       e.stopPropagation();
       if (mode === 'idle') return;
@@ -286,7 +291,7 @@ export const ImmersiveFocusMode: React.FC<{
     };
     document.addEventListener('keydown', handleKeyDown, true);
     return () => document.removeEventListener('keydown', handleKeyDown, true);
-  }, [onClose, mode, status, pause, resume, pauseLocked, triggerStrictNudge]);
+  }, [containerRef, onClose, mode, status, pause, resume, pauseLocked, triggerStrictNudge]);
 
   // 影院模式：运行中鼠标静止 3s 后控制栏淡出，任何指针/按键活动唤醒
   // （触屏无 hover 语义，不自动隐藏）
@@ -403,7 +408,9 @@ export const ImmersiveFocusMode: React.FC<{
     (e: React.MouseEvent) => {
       if (!isTouchPrimary || mode === 'idle') return;
       const target = e.target as Element | null;
-      if (target?.closest('button, input, a, [role="slider"], [role="progressbar"], .pomodoro-focus-header')) return;
+      if (e.defaultPrevented || target?.closest(
+        'button, input, a, [role="slider"], [role="progressbar"], .pomodoro-focus-header, .pomodoro-focus-task, .pomodoro-focus-controls',
+      )) return;
       if (pauseLocked) {
         triggerStrictNudge();
         return;
@@ -554,22 +561,6 @@ export const ImmersiveFocusMode: React.FC<{
               {t(`pomodoro.noise.${settings.noiseType}`)}
             </button>
           )}
-          {/* 环境音切换 */}
-          <button
-            onClick={toggleNoise}
-            className={cn(
-              // 触屏放大到 ≥44px 触控目标（16px 图标 + 14px×2 内边距）
-              'p-2 [@media(pointer:coarse)]:p-3.5 rounded-lg transition-colors duration-150 motion-reduce:transition-none',
-              noiseEnabled
-                ? 'bg-muted text-foreground hover:bg-[var(--interactive-hover)]'
-                : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]'
-            )}
-            title={noiseEnabled ? t('pomodoro.controls.noiseOff') : t('pomodoro.controls.noiseOn')}
-            aria-label={noiseEnabled ? t('pomodoro.controls.noiseOff') : t('pomodoro.controls.noiseOn')}
-            aria-pressed={noiseEnabled}
-          >
-            {noiseEnabled ? <SpeakerHigh size={16} /> : <SpeakerSlash size={16} />}
-          </button>
           {/* 音量滑杆（开启时显示） */}
           {noiseEnabled && (
             <input
@@ -587,15 +578,34 @@ export const ImmersiveFocusMode: React.FC<{
               aria-label={t('pomodoro.settings.noiseVolume')}
             />
           )}
+          {/* 音量条在开关左侧展开，开关与退出按钮不随开关状态移位。 */}
+          <DsButton
+            variant="ghost"
+            size="icon"
+            onClick={toggleNoise}
+            className={cn(
+              'rounded-lg transition-colors duration-150 motion-reduce:transition-none',
+              noiseEnabled
+                ? 'bg-muted text-foreground hover:bg-[var(--interactive-hover)]'
+                : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]'
+            )}
+            title={noiseEnabled ? t('pomodoro.controls.noiseOff') : t('pomodoro.controls.noiseOn')}
+            aria-label={noiseEnabled ? t('pomodoro.controls.noiseOff') : t('pomodoro.controls.noiseOn')}
+            aria-pressed={noiseEnabled}
+          >
+            {noiseEnabled ? <SpeakerHigh size={16} /> : <SpeakerSlash size={16} />}
+          </DsButton>
           {/* 关闭按钮（触屏放大到 44px 触控目标） */}
-          <button
+          <DsButton
+            variant="ghost"
+            size="icon"
             onClick={onClose}
-            className="p-2 [@media(pointer:coarse)]:p-3 rounded-lg text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] transition-colors duration-150 motion-reduce:transition-none"
+            className="rounded-lg text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] transition-colors duration-150 motion-reduce:transition-none"
             title={t('pomodoro.controls.exitImmersive')}
             aria-label={t('pomodoro.controls.exitImmersive')}
           >
             <X size={20} />
-          </button>
+          </DsButton>
         </div>
       </div>
 
@@ -638,7 +648,7 @@ export const ImmersiveFocusMode: React.FC<{
         )}
 
         {/* 控制按钮 */}
-        <div className={cn('flex min-w-0 max-w-full flex-col items-center px-3', chromeClass)}>
+        <div className={cn('pomodoro-focus-controls flex min-w-0 max-w-full flex-col items-center px-3', chromeClass)}>
           <div className="pomodoro-focus-actions mt-4 flex min-w-0 max-w-full flex-wrap items-center justify-center gap-3 sm:gap-5">
             {/* 停止 */}
             {mode !== 'idle' && (
@@ -667,8 +677,9 @@ export const ImmersiveFocusMode: React.FC<{
             {/* 正计时专注中：完成按钮 */}
             {isCountUpWork && status === 'running' && (
               <button
+                disabled={isPreview && confirmingStop}
                 onClick={() => isPreview ? handleStop() : completeCurrentSession()}
-                className="flex items-center justify-center w-16 h-16 rounded-full bg-success text-success-foreground shadow-lg hover:bg-success/90 transition-[transform,background-color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100"
+                className="flex items-center justify-center w-16 h-16 rounded-full bg-success text-success-foreground shadow-lg hover:bg-success/90 transition-[transform,background-color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100 disabled:opacity-50"
                 title={isPreview ? t('pomodoro.controls.finishEarlyShortHint') : t('pomodoro.controls.finish')}
                 aria-label={isPreview ? t('pomodoro.controls.finishEarlyShort') : t('pomodoro.controls.finish')}
               >
@@ -687,7 +698,7 @@ export const ImmersiveFocusMode: React.FC<{
                     : 'bg-primary text-primary-foreground shadow-lg hover:bg-primary/90'
                 )}
                 title={status === 'running' ? t('pomodoro.controls.pauseSpace') : t('pomodoro.controls.startSpace')}
-                aria-label={status === 'running' ? t('pomodoro.controls.pause') : t('pomodoro.controls.resume')}
+                aria-label={mode === 'idle' ? t('pomodoro.controls.startFocus') : status === 'running' ? t('pomodoro.controls.pause') : t('pomodoro.controls.resume')}
               >
                 {status === 'running' ? (
                   <Pause size={24} />

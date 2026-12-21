@@ -76,13 +76,13 @@ export const SourceList: React.FC<SourceListProps> = ({
   }
 
   return (
-    <div className={cn('space-y-2', className)}>
+    <div className={cn('space-y-2', title && 'min-w-0 max-w-full', className)}>
       {/* 标题栏 */}
       {title && (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
-          <Stack size={16} />
-          <span className="font-medium">{title}</span>
-          <span className="text-xs">
+          <Stack size={16} aria-hidden className="shrink-0" />
+          <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{title}</span>
+          <span className="shrink-0 text-xs">
             ({sources.length} {t('blocks.retrieval.sourcesCount')})
           </span>
         </div>
@@ -141,7 +141,7 @@ export const SourceList: React.FC<SourceListProps> = ({
           onClick={toggleExpanded}
           aria-expanded={isExpanded}
           aria-controls={collapsibleId}
-          className="w-full !justify-center [@media(pointer:coarse)]:!min-h-11 text-muted-foreground hover:text-foreground"
+          className="w-full !justify-center text-muted-foreground hover:text-foreground"
         >
           <CaretDown
             size={16}

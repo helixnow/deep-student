@@ -247,6 +247,19 @@ describe('DataGovernanceDashboard backup settings panel rendering', () => {
     expect(mockDataGovernanceApi.getBackupList).toHaveBeenCalledTimes(before + 1);
   });
 
+  it('shows the scheduled retry after a cancelled attempt, without treating it as a new success', async () => {
+    mockGetBackupConfig.mockResolvedValue(enabledAutoBackupConfig);
+    mockDataGovernanceApi.getAutoBackupStatus.mockResolvedValueOnce({
+      lastAttemptAt: '2026-12-21T01:00:00Z', lastSuccessAt: null, lastError: null,
+      nextDueAt: '2026-12-21T02:00:00Z',
+    });
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToBackupTab();
+    expect(await screen.findByText('data:governance.auto_status_attempt')).toBeVisible();
+    expect(screen.getByText('data:governance.auto_status_next')).toBeVisible();
+    expect(screen.queryByText('data:governance.auto_status_success')).not.toBeInTheDocument();
+  });
+
   it('does not claim a new backup succeeded when the last attempt is unresolved or status is unavailable', async () => {
     mockGetBackupConfig.mockResolvedValue(enabledAutoBackupConfig);
     mockDataGovernanceApi.getAutoBackupStatus

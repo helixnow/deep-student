@@ -19,6 +19,8 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import { ensureActiveChatSession } from '@/features/chat/pages/ensureActiveChatSession';
 import { resourceStoreApi } from '@/features/chat/resources';
+import { requestChatSessionNavigation } from '../navigation/pendingChatNavigation';
+import type { SelectionRefData } from '@/shared/selection/selectionRefData';
 import type { ContextRef } from '@/features/chat/resources/types';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { useViewStore } from '@/stores/viewStore';
@@ -31,34 +33,14 @@ import { SELECTION_TYPE_ID } from './definitions/selection';
 // 类型
 // ============================================================================
 
-/** 选区来源种类 */
-export type SelectionSourceKind = 'pdf' | 'epub' | 'document' | 'translation' | 'message' | 'mindmap' | 'note';
-
-/**
- * 选区快照数据（存进 Resource.data 的 JSON）。
- */
-export interface SelectionRefData {
-  /** 选区文本（导图面为节点 + 子树大纲文本） */
-  text: string;
-  source: {
-    kind: SelectionSourceKind;
-    /** A page bundle includes headings and citation hints and must not be saved as a verbatim quote. */
-    pagesContext?: boolean;
-    /** 源资源 id（pdf/note/mindmap），用于回链跳转与 agent 工具回读 */
-    sourceId?: string;
-    /** 定位符：'page:N' / 导图节点 id / 笔记 section 等 */
-    locator?: string;
-    /** 来源显示名（文档名 / 导图标题 / 会话标题） */
-    title?: string;
-    /** kind=message 时的消息 id */
-    messageId?: string;
-  };
-}
+export type { SelectionRefData, SelectionSourceKind } from '@/shared/selection/selectionRefData';
 
 export interface SelectionToChatParams {
   /** 选区文本 */
   text: string;
   source: SelectionRefData['source'];
+  /** A selection inside a chat window belongs to that window's session. */
+  targetSessionId?: string;
   /** 静默挂载（如发送消息时将「选择此页」自动注入上下文，不额外弹通知） */
   silent?: boolean;
 }
@@ -127,18 +109,14 @@ function isChatWindowFocused(): boolean {
   return typeId === 'chat' || typeId === 'chat-session';
 }
 
-/** 切到聊天页并打开指定会话（聊天页可能尚未挂载：延迟重发，setCurrentSessionId 幂等） */
+/** 通过就绪握手打开指定会话，避免延迟重发覆盖用户后续选择。 */
 function openChatSession(sessionId: string): void {
   if (workbenchBus.isEnabled()) {
     workbenchBus.launch({ typeId: 'chat', placement: { mode: 'beside' }, reason: 'command' });
   } else {
     dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'chat-v2' });
   }
-  const fire = () =>
-    window.dispatchEvent(new CustomEvent('navigate-to-session', { detail: { sessionId } }));
-  fire();
-  window.setTimeout(fire, 400);
-  window.setTimeout(fire, 1200);
+  requestChatSessionNavigation(sessionId);
 }
 
 /**
@@ -208,7 +186,7 @@ export async function selectionToChat(
     return { success: false, error: 'empty selection' };
   }
 
-  const activeSessionId = await ensureActiveChatSession(
+  const activeSessionId = params.targetSessionId ?? await ensureActiveChatSession(
     source.kind === 'message' ? { preferFreshDraft: false } : undefined,
   );
   if (!activeSessionId || !sessionManager.has(activeSessionId)) {
@@ -226,6 +204,11 @@ export async function selectionToChat(
 
   try {
     const contextRef = await createSelectionRef({ text, source });
+    if (!sessionManager.has(activeSessionId) || sessionManager.get(activeSessionId) !== store) {
+      const errorMsg = t('selectionRef.noSession', { defaultValue: '没有可用的会话' }, 'chatV2');
+      showGlobalNotification('warning', errorMsg);
+      return { success: false, error: errorMsg };
+    }
     const displayName = contextRef.displayName;
     store.getState().addContextRef(contextRef);
     if (!params.silent) {

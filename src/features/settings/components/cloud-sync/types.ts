@@ -79,7 +79,8 @@ export async function runCloudRepoCheck(config: cloudApi.CloudStorageConfig): Pr
 
 /** 云端同步操作的细粒度进度状态 */
 export interface SyncOpProgress {
-  operation: 'upload' | 'download';
+  operation: 'upload' | 'download' | 'delete';
+  versionId?: string;
   stageIndex: number; // 1-based
   stageTotal: number;
   stageLabel: string; // 当前阶段描述

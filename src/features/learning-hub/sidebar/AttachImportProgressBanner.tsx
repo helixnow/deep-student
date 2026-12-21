@@ -12,21 +12,24 @@ export function AttachImportProgressBanner({
   return (
     <div
       data-wb-blur-surface
-      className="absolute left-1/2 z-50 flex max-w-[calc(100%_-_1rem)] -translate-x-1/2 items-center gap-2.5 rounded-lg border bg-background/95 px-3.5 py-2 shadow-card-lg backdrop-blur-lg"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      className="pointer-events-none absolute left-1/2 z-50 flex w-max max-w-[calc(100%_-_1rem)] -translate-x-1/2 items-center gap-2.5 rounded-lg border bg-background/95 px-3.5 py-2 shadow-card-lg backdrop-blur-lg"
       style={{
         bottom: 'calc(3rem + var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)))',
       }}
     >
-      <CircleNotch className="w-3.5 h-3.5 animate-spin text-primary shrink-0" />
-      <span className="max-w-[60vw] truncate text-xs">
+      <CircleNotch aria-hidden="true" className="w-3.5 h-3.5 motion-safe:animate-spin text-primary shrink-0" />
+      <span className="min-w-0 text-xs tabular-nums [overflow-wrap:anywhere]">
         {t('finder.dragDrop.importing', {
           done: attachImportProgress.done,
           total: attachImportProgress.total,
         })}
       </span>
-      <div className="w-24 h-1 rounded-full bg-muted overflow-hidden shrink-0">
+      <div aria-hidden="true" className="w-24 min-w-6 h-1 rounded-full bg-muted overflow-hidden">
         <div
-          className="h-full bg-primary transition-[width] duration-200"
+          className="h-full bg-primary motion-safe:transition-[width] duration-200"
           style={{ width: `${Math.round((attachImportProgress.done / Math.max(1, attachImportProgress.total)) * 100)}%` }}
         />
       </div>

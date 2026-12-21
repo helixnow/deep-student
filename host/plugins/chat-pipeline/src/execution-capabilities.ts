@@ -334,7 +334,9 @@ export function loadLearnerProfileBlock(memory: LearnerProfileMemoryPort,
 
 export type AutoExtractMemoryPort = Pick<MemoryService, 'getAutoExtractFrequency' | 'isPrivacyMode'
   | 'extractAndStoreMemory' | 'spawnPostWriteMaintenance' | 'recordUsed'>;
-export interface AutoExtractToolResult { toolName: string; input: unknown; success?: boolean; output?: unknown }
+export interface AutoExtractToolResult {
+  toolName: string; input: unknown; success?: boolean; output?: unknown; error?: string | null;
+}
 
 /** memory/config.rs:100 content_min_chars. */
 function contentMinChars(frequency: AutoExtractFrequency): number {
@@ -348,6 +350,14 @@ const stringOr = (value: unknown, fallback: string) => typeof value === 'string'
 /** persistence.rs:1664 race guard: the model already wrote fact memories this turn. */
 export function llmWroteFactMemory(results: readonly AutoExtractToolResult[]): boolean {
   return results.some(result => {
+    if (result.success === false) {
+      // An unsuccessful tool may reflect a user veto. Only retry recognized transport/storage faults.
+      const error = result.error ?? stringOr(field(result.output, 'error'), '');
+      if (!/cancel|refus|denied|reject|permission|拒绝|取消|权限/i.test(error)
+        && /SQLITE_BUSY|database is locked|ETIMEDOUT|ECONNRESET|temporary storage outage/i.test(error)) {
+        return false;
+      }
+    }
     const name = result.toolName.startsWith('builtin-') ? result.toolName.slice('builtin-'.length) : result.toolName;
     if (name === 'memory_write' || name === 'memory_write_smart' || name === 'memory_update_by_id') {
       return stringOr(field(result.input, 'memory_type'), 'fact') === 'fact';

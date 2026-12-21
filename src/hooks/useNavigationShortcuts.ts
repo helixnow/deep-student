@@ -1,4 +1,6 @@
 import { useEffect } from 'react';
+import { handleBackWithinView } from '@/platform/navigation/backHandlers';
+import { isMouseBack } from '@/platform/navigation/backTarget';
 
 interface UseNavigationShortcutsOptions {
   /** 后退回调 */
@@ -28,6 +30,15 @@ export function useNavigationShortcuts(options: UseNavigationShortcutsOptions) {
   useEffect(() => {
     if (!enabled) return;
 
+    const handleBack = (event: Event) => {
+      if (handleBackWithinView()) {
+        event.preventDefault();
+      } else if (canGoBack) {
+        event.preventDefault();
+        onBack();
+      }
+    };
+
     /**
      * 键盘事件处理
      * 注：Cmd+[ / Cmd+] 已迁移到命令系统 (nav.back / nav.forward)，
@@ -47,9 +58,8 @@ export function useNavigationShortcuts(options: UseNavigationShortcutsOptions) {
 
       // 通用: Alt+Left / Alt+Right
       if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
-        if (e.key === 'ArrowLeft' && canGoBack) {
-          e.preventDefault();
-          onBack();
+        if (e.key === 'ArrowLeft') {
+          handleBack(e);
         } else if (e.key === 'ArrowRight' && canGoForward) {
           e.preventDefault();
           onForward();
@@ -63,9 +73,8 @@ export function useNavigationShortcuts(options: UseNavigationShortcutsOptions) {
     const handleMouseDown = (e: MouseEvent) => {
       if (e.defaultPrevented) return;
       // 鼠标侧键：button 3 = 后退，button 4 = 前进
-      if (e.button === 3 && canGoBack) {
-        e.preventDefault();
-        onBack();
+      if (isMouseBack(e)) {
+        handleBack(e);
       } else if (e.button === 4 && canGoForward) {
         e.preventDefault();
         onForward();

@@ -8,14 +8,14 @@
 import { isAbsolute } from '../../../platform/util/path.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import type { CreateGroupRequest, SessionGroup, UpdateGroupRequest } from '../api.ts';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type { ChatV2State } from './state.ts';
 import { ChatV2Error } from './error.ts';
 import { utcNow } from './types.ts';
 import type { ChatLogger } from './logger.ts';
 import { StudySpaceRepo, type FolderRepository } from '../../vfs-repos/api.ts';
 import {
-  archiveGroup, createGroup, getGroup, listGroups, permanentlyDeleteGroup, restoreGroup,
+  archiveGroup, createGroup, getGroup, listGroups, permanentlyDeleteGroup, restoreGroup, softDeleteGroup,
   listSessionIdsOwnedByGroup, updateGroup,
 } from '../repository/groups.ts';
 import { sessionHasLiveAnkiBlocks, type StaleAnkiBlockReaperSlot } from './stale-anki-reaper.ts';
@@ -35,18 +35,6 @@ export interface VfsFolderServiceLike {
 export type VfsFolderLookup = () => VfsFolderServiceLike | undefined;
 
 const studySpaces = new StudySpaceRepo();
-
-function syncStudySpace(vfs: VfsFolderServiceLike | undefined, group: SessionGroup): void {
-  if (!vfs || !group.rootFolderId) return;
-  const conn = vfsHandle(vfs);
-  if (group.persistStatus !== 'active') {
-    studySpaces.archiveProfile(conn, group.id);
-    return;
-  }
-  const previous = studySpaces.getProfile(conn, group.id, true);
-  if (previous?.rootFolderId === group.rootFolderId && studySpaces.getProfile(conn, group.id)) return;
-  studySpaces.upsertProfile(conn, { ...previous, spaceId: group.id, rootFolderId: group.rootFolderId });
-}
 
 /** L05 `runtime_root_by_id(app, db, "session-preview", None, Some(id), false)` subset. */
 export interface RuntimeRootLookup {
@@ -92,16 +80,13 @@ export function createGroupAction(
   const nextSort = existing.reduce((max, group) => Math.max(max, group.sortOrder), 0) + 1;
   const [defaultRuntimeRootId, preferredProjectRootPath] =
     resolveGroupPreferredRuntimeRoot(request.defaultRuntimeRootId, runtimeRoots);
-  const { rootFolderId, pinned: pinnedResourceIds } = ensureGroupFolder(
-    vfs, request.name, request.pinnedResourceIds ?? [], request.rootFolderId,
-  );
   const now = utcNow();
   const group: SessionGroup = {
     id: `group_${globalThis.crypto.randomUUID()}`,
     name: request.name,
     defaultSkillIds: request.defaultSkillIds ?? [],
-    pinnedResourceIds,
-    rootFolderId,
+    pinnedResourceIds: request.pinnedResourceIds ?? [],
+    rootFolderId: request.rootFolderId,
     sortOrder: nextSort,
     persistStatus: 'active',
     createdAt: now,
@@ -114,16 +99,7 @@ export function createGroupAction(
   if (request.workspaceId !== null && request.workspaceId !== undefined) group.workspaceId = request.workspaceId;
   if (defaultRuntimeRootId !== null) group.defaultRuntimeRootId = defaultRuntimeRootId;
   if (preferredProjectRootPath !== null) group.preferredProjectRootPath = preferredProjectRootPath;
-  createGroup(db, group);
-  try {
-    syncStudySpace(vfs, group);
-  } catch (error) {
-    if (error instanceof Error) {
-      (error as Error & { partialGroup?: SessionGroup }).partialGroup = group;
-    }
-    throw error;
-  }
-  return group;
+  return saveGroupWithFolder(db, vfs, group, 'create');
 }
 
 /** None keeps the old value; an empty/whitespace string clears it (group_handlers.rs:214-222). */
@@ -152,7 +128,6 @@ export function updateGroupAction(
   const existing = getGroup(db, groupId);
   if (existing === null) throw new ChatV2Error('GroupNotFound', groupId);
   const name = request.name ?? existing.name;
-  const requestedRoot = request.rootFolderId !== undefined ? request.rootFolderId : existing.rootFolderId;
   let defaultRuntimeRootId: string | null;
   let preferredProjectRootPath: string | null;
   if (request.defaultRuntimeRootId === null || request.defaultRuntimeRootId === undefined) {
@@ -164,15 +139,20 @@ export function updateGroupAction(
       resolveGroupPreferredRuntimeRoot(request.defaultRuntimeRootId, runtimeRoots);
   }
   const requestedStatus = persistStatusValue(request.persistStatus);
-  const { rootFolderId, pinned: pinnedResourceIds } = ensureGroupFolder(
-    vfs, name, request.pinnedResourceIds ?? existing.pinnedResourceIds, requestedRoot,
-  );
+  if (existing.persistStatus === 'deleted') throw new ChatV2Error('Validation', '学习空间已删除，无法修改');
+  if (existing.persistStatus === 'archived' && requestedStatus !== 'active') {
+    if (requestedStatus === 'archived') {
+      archiveGroupAction(db, groupId, vfs);
+      return existing;
+    }
+    throw new ChatV2Error('Validation', '学习空间已归档或删除，请刷新列表并恢复空间后再试');
+  }
   const updated: SessionGroup = {
     ...existing,
     name,
     defaultSkillIds: request.defaultSkillIds ?? existing.defaultSkillIds,
-    pinnedResourceIds,
-    rootFolderId,
+    pinnedResourceIds: request.pinnedResourceIds ?? existing.pinnedResourceIds,
+    rootFolderId: request.rootFolderId?.trim() || existing.rootFolderId,
     sortOrder: request.sortOrder ?? existing.sortOrder,
     persistStatus: requestedStatus ?? existing.persistStatus,
     updatedAt: utcNow(),
@@ -191,18 +171,7 @@ export function updateGroupAction(
   else updated.defaultRuntimeRootId = defaultRuntimeRootId;
   if (preferredProjectRootPath === null) delete updated.preferredProjectRootPath;
   else updated.preferredProjectRootPath = preferredProjectRootPath;
-  updateGroup(db, updated);
-  if (requestedStatus === 'archived') archiveGroup(db, groupId);
-  else if (requestedStatus === 'active') restoreGroup(db, groupId);
-  try {
-    syncStudySpace(vfs, updated);
-  } catch (error) {
-    if (error instanceof Error) {
-      (error as Error & { partialGroup?: SessionGroup }).partialGroup = updated;
-    }
-    throw error;
-  }
-  return updated;
+  return saveGroupWithFolder(db, vfs, updated, 'update', existing);
 }
 
 function vfsHandle(vfs: VfsFolderServiceLike | undefined): DatabaseHandle {
@@ -225,15 +194,6 @@ export function topicFolderTitle(name: string): string {
   return title === '' ? '未命名课题' : title;
 }
 
-/** `first_pinned_folder_id` (group_handlers.rs:43-50). */
-function firstPinnedFolderId(pinnedResourceIds: string[]): string | null {
-  for (const id of pinnedResourceIds) {
-    const trimmed = rustTrim(id);
-    if (trimmed.startsWith('fld_')) return trimmed;
-  }
-  return null;
-}
-
 /** `prepend_unique_pinned_folder` (group_handlers.rs:52-59). */
 function prependUniquePinnedFolder(pinnedResourceIds: string[], folderId: string): string[] {
   const next = pinnedResourceIds.filter(id => rustTrim(id) !== folderId);
@@ -251,29 +211,41 @@ export function ensureGroupFolder(
   groupName: string,
   pinnedResourceIds: string[],
   explicitRootFolderId?: string | null,
+  context?: { conn: SqlExecutor; previous?: SessionGroup },
 ): { rootFolderId: string; pinned: string[] } {
-  const conn = vfsHandle(vfs);
+  const conn = context?.conn ?? vfsHandle(vfs);
   const folderTitle = topicFolderTitle(groupName);
   try {
     const folders = vfs?.folders;
     if (folders === undefined) throw new Error('VfsFolderRepo is not available');
     const explicitTrimmed = typeof explicitRootFolderId === 'string' ? rustTrim(explicitRootFolderId) : '';
-    const candidateId = explicitTrimmed.startsWith('fld_')
-      ? explicitTrimmed
-      : firstPinnedFolderId(pinnedResourceIds);
+    // rowToGroup already resolves the first pinned folder for pre-root-column
+    // groups. Fresh picker selections are references, never proof of ownership.
+    const candidateId = explicitTrimmed.startsWith('fld_') ? explicitTrimmed : null;
     if (candidateId !== null && candidateId !== 'fld_inbox') {
       const folder = getVfsFolder(conn, candidateId, folders);
       if (folder !== null && vfsFolderExists(conn, candidateId, folders)) {
-        const uniqueTitle = generateUniqueFolderTitle(conn, folderTitle, folder.parentId, candidateId, folders);
-        if (folder.title !== uniqueTitle) {
-          folder.title = uniqueTitle;
-          renameVfsFolder(conn, folder, folders);
+        const previous = context?.previous;
+        if (previous?.rootFolderId === candidateId && folder.title !== folderTitle) {
+          // Keep the legacy first-open rename. Once bound, reads and unrelated
+          // edits must not undo a user's independent folder rename.
+          const legacy = !studySpaces.getProfile(conn, previous.id, true);
+          const followsName = previous.name !== groupName && folder.title === generateUniqueFolderTitle(
+            conn, topicFolderTitle(previous.name), folder.parentId, candidateId, folders,
+          );
+          if ((legacy || followsName) && !studySpaces.isFolderBoundElsewhere(conn, previous.id, candidateId)) {
+            const uniqueTitle = generateUniqueFolderTitle(conn, folderTitle, folder.parentId, candidateId, folders);
+            if (folder.title !== uniqueTitle) renameVfsFolder(conn, { ...folder, title: uniqueTitle }, folders);
+          }
         }
         return {
           rootFolderId: candidateId,
           pinned: prependUniquePinnedFolder(pinnedResourceIds, candidateId),
         };
       }
+    }
+    if (explicitTrimmed && explicitTrimmed !== context?.previous?.rootFolderId) {
+      throw new ChatV2Error('Validation', '所选根目录不可用，请刷新后重新选择文件夹');
     }
     const uniqueTitle = generateUniqueFolderTitle(conn, folderTitle, null, null, folders);
     const folder = newVfsFolder(uniqueTitle, null, 'folder');
@@ -283,7 +255,60 @@ export function ensureGroupFolder(
       pinned: prependUniquePinnedFolder(pinnedResourceIds.filter(id => rustTrim(id) !== candidateId), folder.id),
     };
   } catch (error) {
+    if (error instanceof ChatV2Error) throw error;
     throw vfsDatabaseError(error);
+  }
+}
+
+// Stage folder and profile changes in one VFS transaction before writing the
+// chat row. A failed validation, profile sync or chat write rolls the VFS back.
+// The two databases still commit separately, so keep partialGroup for a late
+// VFS commit failure after the chat write has succeeded.
+function saveGroupWithFolder(
+  db: DatabaseHandle, vfs: VfsFolderServiceLike | undefined, group: SessionGroup,
+  action: 'create' | 'update' | 'read' | 'restore', previous?: SessionGroup,
+): SessionGroup {
+  let persisted: SessionGroup | undefined;
+  try {
+    return vfsHandle(vfs).transaction(conn => {
+      const { rootFolderId, pinned } = ensureGroupFolder(
+        vfs, group.name, group.pinnedResourceIds, group.rootFolderId, { conn, previous },
+      );
+      if (group.persistStatus === 'active') studySpaces.syncActiveGroup(conn, group.id, rootFolderId);
+      else studySpaces.archiveProfile(conn, group.id, rootFolderId);
+
+      const repaired = group.rootFolderId !== rootFolderId
+        || JSON.stringify(group.pinnedResourceIds) !== JSON.stringify(pinned);
+      const next = repaired
+        ? { ...group, rootFolderId, pinnedResourceIds: pinned, updatedAt: utcNow() }
+        : group;
+      if (action === 'create') {
+        createGroup(db, next);
+      } else {
+        // archiveGroup / restoreGroup change the status and the sessions in
+        // one chat transaction. Do not publish a new status before that succeeds.
+        const archiving = next.persistStatus === 'archived';
+        const restoring = previous?.persistStatus === 'archived' && next.persistStatus === 'active';
+        if (action === 'update' || repaired) {
+          updateGroup(db, previous && (archiving || restoring)
+            ? { ...next, persistStatus: previous.persistStatus } : next);
+        }
+        if (archiving || restoring) {
+          if (archiving) archiveGroup(db, next.id);
+          else restoreGroup(db, next.id);
+          persisted = getGroup(db, next.id) ?? next;
+          return persisted;
+        }
+        if (action === 'read' && !repaired) return next;
+      }
+      persisted = next;
+      return next;
+    }, { behavior: action === 'read' ? 'deferred' : 'immediate' });
+  } catch (error) {
+    if (persisted && error instanceof Error) {
+      (error as Error & { partialGroup?: SessionGroup }).partialGroup = persisted;
+    }
+    throw error;
   }
 }
 
@@ -292,23 +317,8 @@ export function getGroupAction(
   db: DatabaseHandle, vfs: VfsFolderServiceLike | undefined, groupId: string,
 ): SessionGroup | null {
   const group = getGroup(db, groupId);
-  if (group === null) return null;
-  if (group.persistStatus !== 'active') return group;
-  const { rootFolderId, pinned } = ensureGroupFolder(
-    vfs, group.name, group.pinnedResourceIds, group.rootFolderId,
-  );
-  syncStudySpace(vfs, { ...group, rootFolderId });
-  if (
-    JSON.stringify(pinned) === JSON.stringify(group.pinnedResourceIds)
-    && (group.rootFolderId ?? null) === rootFolderId
-  ) {
-    return group;
-  }
-  const updated: SessionGroup = {
-    ...group, pinnedResourceIds: pinned, rootFolderId, updatedAt: utcNow(),
-  };
-  updateGroup(db, updated);
-  return updated;
+  if (!group || group.persistStatus !== 'active') return group;
+  return saveGroupWithFolder(db, vfs, group, 'read', group);
 }
 
 /** `chat_v2_list_groups` (group_handlers.rs:377-405). */
@@ -317,52 +327,42 @@ export function listGroupsAction(
   status: string | null | undefined, workspaceId: string | null | undefined,
   log?: ChatLogger,
 ): SessionGroup[] {
-  const groups = listGroups(db, status ?? null, workspaceId ?? null, log);
-  for (const group of groups) {
-    if (group.persistStatus !== 'active') continue;
-    const { rootFolderId, pinned } = ensureGroupFolder(
-      vfs, group.name, group.pinnedResourceIds, group.rootFolderId,
-    );
-    syncStudySpace(vfs, { ...group, rootFolderId });
-    if (
-      JSON.stringify(pinned) === JSON.stringify(group.pinnedResourceIds)
-      && (group.rootFolderId ?? null) === rootFolderId
-    ) {
-      continue;
-    }
-    group.pinnedResourceIds = pinned;
-    group.rootFolderId = rootFolderId;
-    updateGroup(db, group);
-  }
-  return groups;
+  return listGroups(db, status ?? null, workspaceId ?? null, log).map(group =>
+    group.persistStatus === 'active' ? saveGroupWithFolder(db, vfs, group, 'read', group) : group,
+  );
 }
 
 /** `chat_v2_archive_group` (group_handlers.rs:311-320). */
 export function archiveGroupAction(db: DatabaseHandle, groupId: string, vfs?: VfsFolderServiceLike): void {
-  archiveGroup(db, groupId);
-  if (vfs) studySpaces.archiveProfile(vfsHandle(vfs), groupId);
+  if (!vfs) return archiveGroup(db, groupId);
+  const group = getGroup(db, groupId);
+  if (!group) throw new ChatV2Error('GroupNotFound', groupId);
+  vfsHandle(vfs).transaction(conn => {
+    studySpaces.archiveProfile(conn, groupId, group.rootFolderId);
+    if (group.persistStatus !== 'archived') archiveGroup(db, groupId);
+  }, { behavior: 'immediate' });
 }
 
 /** `chat_v2_restore_group` (group_handlers.rs:323-345). */
 export function restoreGroupAction(
   db: DatabaseHandle, vfs: VfsFolderServiceLike | undefined, groupId: string,
 ): SessionGroup {
-  restoreGroup(db, groupId);
   const group = getGroup(db, groupId);
   if (group === null) throw new ChatV2Error('GroupNotFound', groupId);
-  const { rootFolderId, pinned } = ensureGroupFolder(
-    vfs, group.name, group.pinnedResourceIds, group.rootFolderId,
-  );
-  syncStudySpace(vfs, { ...group, rootFolderId });
-  if (
-    JSON.stringify(pinned) !== JSON.stringify(group.pinnedResourceIds)
-    || (group.rootFolderId ?? null) !== rootFolderId
-  ) {
-    group.pinnedResourceIds = pinned;
-    group.rootFolderId = rootFolderId;
-    updateGroup(db, group);
-  }
-  return group;
+  if (group.persistStatus === 'deleted') throw new ChatV2Error('Validation', '学习空间已删除，无法恢复');
+  return saveGroupWithFolder(db, vfs, { ...group, persistStatus: 'active' }, 'restore', group);
+}
+
+/** The group tool detaches sessions instead of permanently deleting them. */
+export function softDeleteGroupAction(db: DatabaseHandle, groupId: string, vfs?: VfsFolderServiceLike): void {
+  const group = getGroup(db, groupId);
+  if (!group) throw new ChatV2Error('GroupNotFound', groupId);
+  if (group.persistStatus === 'active') throw new ChatV2Error('Validation', '请先归档课题再删除。');
+  if (!vfs) return softDeleteGroup(db, groupId);
+  vfsHandle(vfs).transaction(conn => {
+    studySpaces.deleteProfile(conn, groupId, true);
+    if (group.persistStatus !== 'deleted') softDeleteGroup(db, groupId);
+  }, { behavior: 'immediate' });
 }
 
 /** `chat_v2_delete_group` (group_handlers.rs:271-308), minus the VFS ref decrement. */
@@ -388,6 +388,12 @@ export function deleteGroupAction(
   }
   // Rust decrements each session's VFS resource refs here; that counter belongs
   // to the VFS lane, whose failures only abort the delete when its DB is down.
-  permanentlyDeleteGroup(db, groupId);
-  if (vfs && group.rootFolderId) studySpaces.deleteProfile(vfsHandle(vfs), groupId);
+  if (!vfs) {
+    permanentlyDeleteGroup(db, groupId);
+    return;
+  }
+  vfsHandle(vfs).transaction(conn => {
+    studySpaces.deleteProfile(conn, groupId, true);
+    permanentlyDeleteGroup(db, groupId);
+  }, { behavior: 'immediate' });
 }

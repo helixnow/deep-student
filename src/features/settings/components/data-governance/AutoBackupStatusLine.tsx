@@ -43,9 +43,11 @@ export function AutoBackupStatusLine({ intervalHours, onSnapshot }: {
     };
   }, [onSnapshot]);
 
-  if (status === undefined) return null;
+  if (status === undefined) return (
+    <p role="status" aria-busy="true" className="text-xs text-muted-foreground">{t('common:status.loading')}</p>
+  );
   if (status === null) return (
-    <div className="flex flex-wrap items-center gap-2 text-xs text-warning" role="alert">
+    <div className="flex flex-wrap items-center gap-2 text-xs text-foreground" role="alert">
       {t('data:governance.auto_status_unavailable')}
       <DsButton variant="ghost" size="sm" onClick={refresh}>{t('common:actions.retry')}</DsButton>
     </div>
@@ -53,15 +55,18 @@ export function AutoBackupStatusLine({ intervalHours, onSnapshot }: {
   const { lastError, lastAttemptAt, lastSuccessAt, nextDueAt } = status;
   const unconfirmed = lastAttemptAt && (!lastSuccessAt || Date.parse(lastAttemptAt) > Date.parse(lastSuccessAt));
   // A saved due date can still refer to the previous interval until the scheduler checks again.
-  const due = nextDueAt && (lastError || (lastSuccessAt &&
+  // A cancelled attempt can schedule an hourly retry without lastError,
+  // even when no backup has succeeded yet.
+  const retryDue = unconfirmed && nextDueAt && Date.parse(nextDueAt) > Date.parse(lastAttemptAt);
+  const due = nextDueAt && (lastError || retryDue || (lastSuccessAt &&
     Date.parse(nextDueAt) - Date.parse(lastSuccessAt) === intervalHours * 3_600_000));
   return (
     <div className="space-y-1 break-words text-xs text-muted-foreground" aria-live="polite">
       {lastError ? (
-        <div className="space-y-1 text-warning" role="alert">
+        <div className="space-y-1 text-foreground" role="alert">
           <p>{t('data:governance.auto_status_failed')}</p>
           <details>
-            <summary className="cursor-pointer">{t('data:governance.auto_status_details')}</summary>
+            <summary className="cursor-pointer content-center [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">{t('data:governance.auto_status_details')}</summary>
             <p className="break-all">{lastAttemptAt && formatTimestamp(lastAttemptAt)} {lastError}</p>
           </details>
         </div>

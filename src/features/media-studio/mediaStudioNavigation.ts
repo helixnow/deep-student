@@ -9,7 +9,9 @@
  * 本模块保持轻量（不拖入播放器 / 页面 chunk），学习资源视图与聊天可静态 import。
  */
 import { create } from 'zustand';
+import { checkPreviewSource } from '@/dstu/previewFile';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
+import { normalizeResourceInstanceKey } from '@/shared/content/resourceIdentity';
 
 /** 经典壳视图 id 与学习桌面应用 typeId */
 export const MEDIA_STUDIO_VIEW = 'media' as const;
@@ -34,9 +36,14 @@ export const useMediaStudioNavStore = create<MediaStudioNavState>((set) => ({
   closeStudy: () => set({ activeResourceId: null }),
 }));
 
-/** 去掉 DSTU 路径前缀（`/file_x` → `file_x`） */
+/** 和文件预览窗使用相同的 DSTU 资源标识（`/folder/file_x` → `file_x`）。 */
 export function normalizeMediaResourceId(resourceId: string): string {
-  return resourceId.trim().replace(/^\/+/, '');
+  return normalizeResourceInstanceKey(resourceId) ?? '';
+}
+
+// 音视频入口也接收完整 DSTU 路径。先取与学习页相同的实例 ID，再查文件记录。
+export function checkPreviewFile(resourceId: string) {
+  return checkPreviewSource(normalizeMediaResourceId(resourceId));
 }
 
 /**
@@ -60,5 +67,5 @@ export function openMediaStudio(resourceId?: string | null): void {
 export function mediaStudioPayloadResourceId(payload: unknown): string | null {
   if (!payload || typeof payload !== 'object') return null;
   const id = (payload as { resourceId?: unknown }).resourceId;
-  return typeof id === 'string' && id.trim() ? normalizeMediaResourceId(id) : null;
+  return typeof id === 'string' ? normalizeResourceInstanceKey(id) : null;
 }

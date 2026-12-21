@@ -22,7 +22,6 @@ import { Textarea } from '@/components/ui/shad/Textarea';
 import { TECHNICAL_INPUT_PROPS } from '@/components/ui/shad/technicalInputProps';
 import { readTextFromClipboard } from '@/utils/clipboardUtils';
 import { cn } from '@/utils/cn';
-import { getErrorMessage } from '@/utils/errorUtils';
 import {
   importExternalLlmConfigs,
   looksLikeStructuredExternalConfig,
@@ -44,6 +43,7 @@ export interface ExternalToolImportPanelProps {
   onCancel?: () => void;
   /** 导入成功回调 */
   onImported?: (result: ExternalLlmImportResult) => void;
+  onImportingChange?: (importing: boolean) => void;
   className?: string;
 }
 
@@ -155,23 +155,25 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
   triggerSeq = 0,
   onCancel,
   onImported,
+  onImportingChange,
   className,
 }) => {
-  const { t } = useTranslation(['settings', 'common']);
+  const { t, i18n } = useTranslation(['settings', 'common']);
+  const isZh = (i18n.language || i18n.resolvedLanguage || 'zh-CN').toLowerCase().startsWith('zh');
 
   const [activeTab, setActiveTab] = useState<ImportModeTab>(() =>
     initialTextInput.trim() ? 'paste' : 'scan',
   );
   const [pasteText, setPasteText] = useState(initialTextInput);
-  const [lastParsedPasteText, setLastParsedPasteText] = useState('');
+  const [autoScanSupported, setAutoScanSupported] = useState(true);
   const [pickedFilePathLabel, setPickedFilePathLabel] = useState<string | null>(null);
   const [report, setReport] = useState<ExternalLlmScanReport | null>(null);
   const [scanning, setScanning] = useState(false);
   const [importing, setImporting] = useState(false);
   const [probingByCandidate, setProbingByCandidate] = useState<Record<string, boolean>>({});
-  const [probeErrorByCandidate, setProbeErrorByCandidate] = useState<Record<string, string>>({});
+  const [probeErrorByCandidate, setProbeErrorByCandidate] = useState<Record<string, boolean>>({});
   const [modelSearchByVendor, setModelSearchByVendor] = useState<Record<string, string>>({});
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<'scan' | 'source' | 'import' | null>(null);
 
   const [selectedVendors, setSelectedVendors] = useState<Record<string, boolean>>({});
   const [selectedModelsByVendor, setSelectedModelsByVendor] = useState<
@@ -181,6 +183,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
   const [autoAssignEmptySlots, setAutoAssignEmptySlots] = useState(true);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scanSeqRef = useRef(0);
+  const sourceSeqRef = useRef(0);
 
   const clearDebounceTimer = useCallback(() => {
     if (debounceTimerRef.current) {
@@ -192,6 +195,19 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
   useEffect(() => () => {
     clearDebounceTimer();
     scanSeqRef.current += 1;
+    sourceSeqRef.current += 1;
+  }, [clearDebounceTimer]);
+
+  // 编辑和换来源时立即撤下旧预览。不能等到防抖后的下一次扫描才失效。
+  const invalidatePreview = useCallback(() => {
+    clearDebounceTimer();
+    scanSeqRef.current += 1;
+    sourceSeqRef.current += 1;
+    setReport(null);
+    setScanning(false);
+    setScanError(null);
+    setProbingByCandidate({});
+    setPickedFilePathLabel(null);
   }, [clearDebounceTimer]);
 
   const hydrateSelectionsFromReport = useCallback((nextReport: ExternalLlmScanReport) => {
@@ -227,30 +243,25 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
 
   const runScan = useCallback(
     async (params?: { textInput?: string | null; filePath?: string | null }) => {
-      clearDebounceTimer();
-      const seq = ++scanSeqRef.current;
+      invalidatePreview();
+      const seq = scanSeqRef.current;
       setScanning(true);
-      setScanError(null);
       try {
         const result = await scanExternalLlmConfigs(params);
         if (seq !== scanSeqRef.current) return null;
         setReport(result);
         hydrateSelectionsFromReport(result);
-        if (params?.textInput !== undefined && params.textInput !== null) {
-          setLastParsedPasteText(params.textInput.trim());
-        }
+        setAutoScanSupported(result.autoScanSupported);
         if (params?.filePath) {
           setPickedFilePathLabel(result.sources[0]?.pathLabel ?? params.filePath);
-        } else {
-          setPickedFilePathLabel(null);
         }
         if (!params?.textInput && !params?.filePath && !result.autoScanSupported) {
           setActiveTab('paste');
         }
         return result;
-      } catch (err) {
+      } catch {
         if (seq !== scanSeqRef.current) return null;
-        setScanError(getErrorMessage(err));
+        setScanError('scan');
         return null;
       } finally {
         if (seq === scanSeqRef.current) {
@@ -258,7 +269,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
         }
       }
     },
-    [clearDebounceTimer, hydrateSelectionsFromReport],
+    [invalidatePreview, hydrateSelectionsFromReport],
   );
 
   useEffect(() => {
@@ -270,7 +281,6 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
     } else {
       setActiveTab('scan');
       setPasteText('');
-      setLastParsedPasteText('');
       void runScan();
     }
   }, [initialTextInput, runScan, triggerSeq]);
@@ -278,15 +288,8 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
   const handlePasteTextChange = useCallback(
     (nextVal: string) => {
       setPasteText(nextVal);
-      clearDebounceTimer();
+      invalidatePreview();
       const trimmed = nextVal.trim();
-      if (!trimmed) {
-        scanSeqRef.current += 1;
-        setScanning(false);
-        setLastParsedPasteText('');
-        setReport(null);
-        return;
-      }
       if (looksLikeStructuredExternalConfig(trimmed)) {
         debounceTimerRef.current = setTimeout(() => {
           debounceTimerRef.current = null;
@@ -294,12 +297,14 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
         }, 350);
       }
     },
-    [clearDebounceTimer, runScan],
+    [invalidatePreview, runScan],
   );
 
   const handleReadClipboard = useCallback(async () => {
+    const seq = ++sourceSeqRef.current;
     try {
       const clip = (await readTextFromClipboard())?.trim() ?? '';
+      if (seq !== sourceSeqRef.current) return;
       if (!clip) {
         showGlobalNotification('info', t('settings:external_import.paste_empty_title'));
         return;
@@ -307,15 +312,16 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
       setActiveTab('paste');
       setPasteText(clip);
       await runScan({ textInput: clip });
-    } catch (err) {
-      setScanError(getErrorMessage(err));
+    } catch {
+      if (seq === sourceSeqRef.current) setScanError('source');
     }
   }, [runScan, t]);
 
   const handlePickFile = useCallback(async () => {
+    const seq = ++sourceSeqRef.current;
     try {
       const picked = await pickExternalConfigSource(t('settings:external_import.pick_file_title'));
-      if (!picked) return;
+      if (!picked || seq !== sourceSeqRef.current) return;
       if (picked.kind === 'path') {
         setActiveTab('scan');
         await runScan({ filePath: picked.filePath });
@@ -324,14 +330,15 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
         setPasteText(picked.text);
         await runScan({ textInput: picked.text });
       }
-    } catch (err) {
-      setScanError(getErrorMessage(err));
+    } catch {
+      if (seq === sourceSeqRef.current) setScanError('source');
     }
   }, [runScan, t]);
 
   const handleProbeModels = useCallback(
     async (candidate: ExternalVendorCandidateDto) => {
       if (!report) return;
+      const seq = scanSeqRef.current;
       const cid = candidate.candidateId;
       setProbingByCandidate((prev) => ({ ...prev, [cid]: true }));
       setProbeErrorByCandidate((prev) => {
@@ -341,6 +348,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
       });
       try {
         const models = await probeExternalCandidateModels(report.sessionId, cid);
+        if (seq !== scanSeqRef.current) return;
         setReport((prev) => {
           if (!prev) return prev;
           return {
@@ -358,12 +366,15 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
           }
           return { ...prev, [cid]: nextMap };
         });
-        setSelectedVendors((prev) => ({ ...prev, [cid]: true }));
         setExpandedVendors((prev) => ({ ...prev, [cid]: true }));
-      } catch (err) {
-        setProbeErrorByCandidate((prev) => ({ ...prev, [cid]: getErrorMessage(err) }));
+      } catch {
+        if (seq === scanSeqRef.current) {
+          setProbeErrorByCandidate((prev) => ({ ...prev, [cid]: true }));
+        }
       } finally {
-        setProbingByCandidate((prev) => ({ ...prev, [cid]: false }));
+        if (seq === scanSeqRef.current) {
+          setProbingByCandidate((prev) => ({ ...prev, [cid]: false }));
+        }
       }
     },
     [report],
@@ -419,10 +430,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
     return report.candidates.every((c) => c.syncStatus === 'synced');
   }, [report]);
 
-  const isPasteUnparsed =
-    activeTab === 'paste' &&
-    pasteText.trim() !== '' &&
-    pasteText.trim() !== lastParsedPasteText;
+  const probing = Object.values(probingByCandidate).some(Boolean);
 
   const sourceSummaryText = useMemo(() => {
     if (!report || report.sources.length === 0) return null;
@@ -461,7 +469,10 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
   }, [pickedFilePathLabel, report, t]);
 
   const handleConfirmImport = useCallback(async () => {
-    if (!report || selectedCandidateCount === 0) return;
+    if (!report || importing || probing || selectedCandidateCount === 0) return;
+    const seq = scanSeqRef.current;
+    sourceSeqRef.current += 1;
+    onImportingChange?.(true);
     setImporting(true);
     setScanError(null);
     try {
@@ -483,6 +494,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
         autoAssignEmptySlots,
       });
 
+      if (seq !== scanSeqRef.current) return;
       const totalVendors = result.importedVendorCount + result.updatedVendorCount;
       showGlobalNotification(
         'success',
@@ -501,13 +513,19 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
         );
       }
       onImported?.(result);
-    } catch (err) {
-      setScanError(getErrorMessage(err));
+    } catch {
+      if (seq === scanSeqRef.current) setScanError('import');
     } finally {
-      setImporting(false);
+      if (seq === scanSeqRef.current) {
+        onImportingChange?.(false);
+        setImporting(false);
+      }
     }
   }, [
     autoAssignEmptySlots,
+    importing,
+    probing,
+    onImportingChange,
     onImported,
     report,
     selectedCandidateCount,
@@ -522,14 +540,14 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
     return (
       <label
         key={model.id}
-        className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-muted/60 transition-colors"
+        className="flex min-w-0 flex-wrap cursor-pointer items-center justify-between gap-2 rounded-lg [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] px-2 py-1.5 text-xs hover:bg-muted/60 transition-colors"
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <Checkbox
             checked={checked}
             onCheckedChange={(val) => toggleModelChecked(candidateId, model.id, Boolean(val))}
           />
-          <code className="truncate font-mono text-xs text-foreground">{model.id}</code>
+          <code className="min-w-0 flex-auto basis-24 font-mono text-xs text-foreground">{model.id}</code>
           {model.recommended && (
             <span className="shrink-0 text-2xs text-primary">
               {t('settings:external_import.model_recommended')}
@@ -553,20 +571,28 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
       {
         value: 'scan' as const,
         label: t('settings:external_import.tabs.scan'),
-        disabled: report !== null && !report.autoScanSupported && !pickedFilePathLabel,
+        disabled: !autoScanSupported && !pickedFilePathLabel,
       },
       {
         value: 'paste' as const,
         label: t('settings:external_import.tabs.paste'),
       },
     ],
-    [pickedFilePathLabel, report, t],
+    [autoScanSupported, pickedFilePathLabel, t],
   );
 
   return (
-    <div
+    <fieldset
+      disabled={importing}
+      aria-busy={scanning || importing}
+      aria-label={t('settings:external_import.title')}
       data-testid="external-tool-import-panel"
-      className={cn('space-y-3', className)}
+      className={cn(
+        'min-w-0 space-y-3 [overflow-wrap:anywhere]',
+        '[&_button]:max-w-full [&_button]:whitespace-normal [&_button]:leading-snug',
+        '[&_.study-shell-segmented-label]:whitespace-normal',
+        className,
+      )}
     >
       {/* 紧凑工具栏：模式切换 + 静默操作 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -582,15 +608,13 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
             } else if (pasteText.trim()) {
               void runScan({ textInput: pasteText });
             } else {
-              scanSeqRef.current += 1;
-              setScanning(false);
-              setReport(null);
+              invalidatePreview();
             }
           }}
           options={tabOptions}
         />
 
-        <div className="flex items-center gap-1">
+        <div className="flex max-w-full flex-wrap items-center gap-1">
           {activeTab === 'scan' && (
             <DsButton
               variant="ghost"
@@ -634,14 +658,14 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
             }}
             placeholder={t('settings:external_import.paste_placeholder')}
             aria-label={t('settings:external_import.paste_aria_label')}
-            className="font-mono text-xs resize-y bg-transparent"
+            className="font-mono text-xs [@media(pointer:coarse)]:text-lg resize-y bg-transparent"
             data-testid="external-import-paste-textarea"
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">
               {t('settings:external_import.paste_hint')}
             </span>
-            <div className="flex items-center gap-1">
+            <div className="flex max-w-full flex-wrap items-center gap-1">
               <DsButton
                 variant="ghost"
                 size="sm"
@@ -682,7 +706,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
             )}
           </div>
           {report && report.candidates.length > 1 && (
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="flex max-w-full flex-wrap items-center gap-1">
               <DsButton variant="ghost" size="sm" onClick={() => toggleAllVendors(true)}>
                 {t('settings:external_import.actions.select_all')}
               </DsButton>
@@ -708,7 +732,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                 })}
           </span>
           {report.candidates.length > 1 && (
-            <div className="flex items-center gap-1">
+            <div className="flex max-w-full flex-wrap items-center gap-1">
               <DsButton variant="ghost" size="sm" onClick={() => toggleAllVendors(true)}>
                 {t('settings:external_import.actions.select_all')}
               </DsButton>
@@ -740,17 +764,23 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
       {/* 错误提示 */}
       {scanError && (
         <Alert variant="destructive" className="px-3 py-2">
-          <AlertDescription className="text-xs">{scanError}</AlertDescription>
+          <AlertDescription className="text-xs">
+            {scanError === 'import'
+              ? (isZh ? '未能完成导入。请检查已选配置后重试。' : 'Import did not finish. Check your selection and try again.')
+              : scanError === 'source'
+                ? (isZh ? '读取失败。请重新选择文件或手动粘贴。' : 'Could not read the source. Select a file again or paste the configuration.')
+                : (isZh ? '未能读取配置。请重试或换一种导入方式。' : 'Could not load the configuration. Retry or choose another import method.')}
+          </AlertDescription>
         </Alert>
       )}
 
       {/* 扫描中 / 空状态 / 统一细线分隔的供应商列表 */}
-      {scanning && (!report || report.candidates.length === 0) ? (
-        <div className="flex items-center justify-center gap-2 py-6 text-xs text-muted-foreground">
+      {scanning ? (
+        <div role="status" className="flex items-center justify-center gap-2 py-6 text-xs text-muted-foreground">
           <CircleNotch size={15} className="animate-spin" />
           <span>{t('settings:external_import.scanning')}</span>
         </div>
-      ) : !report || report.candidates.length === 0 ? (
+      ) : !report && (scanError || pasteText.trim()) ? null : !report || report.candidates.length === 0 ? (
         <div
           data-testid="external-import-empty-state"
           className="rounded-xl border border-dashed border-border/50 bg-background/40 px-4 py-6 text-center space-y-2.5"
@@ -770,7 +800,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                 size="sm"
                 onClick={() => {
                   setActiveTab('paste');
-                  setReport(null);
+                  invalidatePreview();
                 }}
               >
                 <ClipboardText size={13} />
@@ -812,8 +842,8 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                 )}
               >
                 <div className="px-3 py-2.5 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2.5">
                       <Checkbox
                         checked={isChecked}
                         onCheckedChange={(val) => toggleVendorChecked(cand.candidateId, Boolean(val))}
@@ -825,7 +855,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                         showTooltip={false}
                         variant="color"
                       />
-                      <span className="text-sm font-medium text-foreground truncate">
+                      <span className="min-w-0 flex-auto basis-24 text-sm font-medium text-foreground">
                         {cand.name}
                       </span>
                       <span
@@ -841,11 +871,13 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                       </span>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-0.5">
+                    <div className="flex max-w-full flex-wrap items-center gap-0.5">
                       <DsButton
                         variant="ghost"
                         size="sm"
                         disabled={isProbing || importing}
+                        aria-busy={isProbing}
+                        aria-label={`${t('settings:external_import.actions.probe_models')} · ${cand.name}`}
                         onClick={() => void handleProbeModels(cand)}
                         data-testid={`external-probe-${cand.candidateId}`}
                       >
@@ -866,7 +898,8 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                               [cand.candidateId]: !prev[cand.candidateId],
                             }))
                           }
-                          aria-label={t('settings:external_import.actions.toggle_models')}
+                          aria-expanded={isExpanded}
+                          aria-label={`${t('settings:external_import.actions.toggle_models')} · ${cand.name}`}
                         >
                           {isExpanded ? <CaretDown size={13} /> : <CaretRight size={13} />}
                           <span className="tabular-nums">
@@ -881,7 +914,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                   </div>
 
                   <div className="pl-6 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground">
-                    <code className="font-mono truncate max-w-[280px] sm:max-w-[360px]">
+                    <code className="min-w-0 max-w-full font-mono">
                       {cand.baseUrl}
                     </code>
                     {cand.maskedApiKey && (
@@ -910,7 +943,9 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                   )}
 
                   {probeErr && (
-                    <p className="pl-6 text-xs text-destructive">{probeErr}</p>
+                    <p role="alert" className="pl-6 text-xs text-destructive">
+                      {isZh ? '读取模型失败，请重试。' : 'Could not load the models. Try again.'}
+                    </p>
                   )}
                 </div>
 
@@ -931,12 +966,12 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                             }
                             placeholder={t('settings:external_import.search_models_placeholder')}
                             aria-label={t('settings:external_import.search_models_placeholder')}
-                            className="h-7 max-w-[220px] font-mono text-xs"
+                            className="min-w-0 h-7 max-w-[220px] font-mono text-xs [@media(pointer:coarse)]:text-lg"
                           />
                         ) : (
                           <span />
                         )}
-                        <div className="flex items-center gap-0.5">
+                        <div className="flex max-w-full flex-wrap items-center gap-0.5">
                           <DsButton
                             variant="ghost"
                             size="sm"
@@ -961,7 +996,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
                         </div>
                       </div>
                     )}
-                    <div className="max-h-44 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-0.5 pr-1">
+                    <div className="max-h-44 overflow-y-auto grid grid-cols-[repeat(auto-fit,minmax(min(100%,17rem),1fr))] gap-0.5 pr-1">
                       {visibleModels.length > 0 ? (
                         visibleModels.map((m) => renderModelRow(cand.candidateId, m))
                       ) : (
@@ -993,7 +1028,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
             <span>{t('settings:external_import.auto_assign_slots_title')}</span>
           </label>
 
-          <div className="flex items-center gap-2">
+          <div className="flex max-w-full flex-wrap items-center gap-2">
             {onCancel && (
               <DsButton variant="ghost" size="sm" onClick={onCancel} disabled={importing}>
                 {t('common:actions.cancel')}
@@ -1002,7 +1037,7 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
             <DsButton
               variant="ghost"
               size="sm"
-              disabled={importing || scanning || isPasteUnparsed || selectedCandidateCount === 0}
+              disabled={importing || scanning || probing || selectedCandidateCount === 0}
               onClick={() => void handleConfirmImport()}
               data-testid="external-import-confirm-btn"
               className="lg:h-9 rounded-control !border-transparent !bg-foreground px-4 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background active:!bg-foreground/85"
@@ -1023,7 +1058,12 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
           </div>
         </div>
       )}
-    </div>
+      {onCancel && !report?.candidates.length && (
+        <DsButton variant="ghost" size="sm" onClick={onCancel}>
+          {t('common:actions.cancel')}
+        </DsButton>
+      )}
+    </fieldset>
   );
 };
 

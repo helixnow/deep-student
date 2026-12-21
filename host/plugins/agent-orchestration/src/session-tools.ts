@@ -184,6 +184,7 @@ export interface SessionMessage {
   activeVariantId?: string | null;
   variants?: SessionMessageVariant[] | null;
   attachments?: SessionAttachment[] | null;
+  userReferenceNames?: string[];
 }
 
 export interface SessionBlock {
@@ -354,10 +355,13 @@ export function parseExportRange(args: unknown): SessionExportRange | null {
   if (raw === undefined || raw === null) return null;
   const object = objectOf(raw);
   if (object === null) throw new Error('SESSION_INVALID_EXPORT_RANGE: range must be an object');
-  const startMessageId = objectStringAlias(object,
-    ['start_message_id', 'from_message_id', 'startMessageId', 'fromMessageId']);
-  const endMessageId = objectStringAlias(object,
-    ['end_message_id', 'to_message_id', 'endMessageId', 'toMessageId']);
+  const startKeys = ['start_message_id', 'from_message_id', 'startMessageId', 'fromMessageId'];
+  const endKeys = ['end_message_id', 'to_message_id', 'endMessageId', 'toMessageId'];
+  if (Object.keys(object).some(key => !startKeys.includes(key) && !endKeys.includes(key))) {
+    throw new Error('SESSION_INVALID_EXPORT_RANGE: unknown message boundary');
+  }
+  const startMessageId = objectStringAlias(object, startKeys);
+  const endMessageId = objectStringAlias(object, endKeys);
   if (startMessageId === null && endMessageId === null) return null;
   return { startMessageId, endMessageId };
 }
@@ -402,17 +406,18 @@ export function renderSessionMarkdown(
   title: string, sessionId: string, messages: readonly SessionMessage[],
   blocks: readonly SessionBlock[],
 ): string {
-  const grouped = new Map<string, SessionBlock[]>();
-  for (const block of blocks) {
-    const list = grouped.get(block.messageId) ?? [];
-    list.push(block);
-    grouped.set(block.messageId, list);
-  }
-  for (const list of grouped.values()) list.sort((a, b) => a.blockIndex - b.blockIndex);
+  const byId = new Map(blocks.map(block => [block.id, block]));
 
   let markdown = `# ${title}\n\n> Session: \`${sessionId}\`\n`;
   for (const message of messages) {
-    const visible = visibleBlocks(message, grouped.get(message.id) ?? []);
+    // An empty selected variant is intentionally empty. A fallback to every
+    // stored block would include inactive answers in the exported note.
+    const ids = message.variants?.find(variant => variant.id === message.activeVariantId)?.blockIds ?? message.blockIds;
+    const visible = ids.map(id => {
+      const block = byId.get(id);
+      if (block?.messageId !== message.id) throw new Error('SESSION_EXPORT_INCOMPLETE: missing or mismatched message block');
+      return block;
+    });
     const role = message.role === 'user' ? 'User' : 'Assistant';
     markdown += `\n## ${role}`;
     const timestamp = timestampIso(message.timestamp);
@@ -420,21 +425,25 @@ export function renderSessionMarkdown(
     markdown += '\n\n';
     const content = messageContent(visible);
     if (content.trim() !== '') {
-      markdown += `${content.trim()}\n`;
+      markdown += `${content}\n`;
     } else {
-      for (const block of visible.filter((entry) => entry.toolName !== undefined
-        && entry.toolName !== null || entry.toolOutput !== undefined || entry.blockType === 'mcp_tool')) {
-        const [summaryRaw] = toolOutputSummary(block.toolOutput);
-        const [summary] = truncateField(summaryRaw, MAX_TOOL_FIELD_CHARS);
-        markdown += `- Tool \`${block.toolName ?? 'unknown'}\`: ${summary}\n`;
+      for (const block of visible.filter(entry => entry.toolName != null || entry.blockType === 'mcp_tool')) {
+        markdown += `- Tool ${markdownLabel(block.toolName ?? 'unknown')}: ${block.status}\n`;
       }
     }
     for (const attachment of message.attachments ?? []) {
       const [name] = truncateField(attachment.name, MAX_TOOL_FIELD_CHARS);
-      markdown += `- Attachment: ${name} (\`${attachment.mimeType}\`)\n`;
+      markdown += `- Attachment: ${markdownLabel(name)} (${markdownLabel(attachment.mimeType)})\n`;
     }
+    for (const name of message.userReferenceNames ?? []) markdown += `- Attachment: ${markdownLabel(name)}\n`;
   }
   return markdown;
+}
+
+function markdownLabel(name: string): string {
+  const text = name.replace(/[\r\n]+/g, ' ').trim();
+  const fence = '`'.repeat((text.match(/`+/g) ?? []).reduce((n, run) => Math.max(n, run.length + 1), 1));
+  return `${fence} ${text} ${fence}`;
 }
 
 export function resolveExportTitle(
@@ -685,14 +694,25 @@ export function prepareSessionExportWithDb(
   const session = getSessionById(db, sessionId);
   if (session === null) throw new Error(`SESSION_NOT_FOUND: ${sessionId}`);
 
-  const messages = getMessages(db, sessionId).map(toSessionMessage);
-  const blocks = getBlocks(db, sessionId).map(toSessionBlock);
   const range = parseExportRange(args);
+  const messages = getMessages(db, sessionId).map(record => {
+    const message = toSessionMessage(record);
+    const refs = objectOf(objectOf(record.meta)?.contextSnapshot)?.userRefs;
+    if (Array.isArray(refs)) {
+      message.userReferenceNames = refs.flatMap(ref => {
+        const value = objectOf(ref);
+        const name = value?.displayName || value?.resourceId;
+        return typeof name === 'string' && name.trim() ? [name] : [];
+      });
+    }
+    return message;
+  });
   const selected = selectExportMessages(messages, range);
   if (selected.length === 0) {
     throw new Error('SESSION_EXPORT_EMPTY_RANGE: no messages to export');
   }
 
+  const blocks = getBlocks(db, sessionId).map(toSessionBlock);
   const title = resolveExportTitle(args, session.title, sessionId);
   const markdown = renderSessionMarkdown(title, sessionId, selected, blocks);
   return {

@@ -265,7 +265,7 @@ export async function sendCodexStreamRequestWithSingleRefresh(
   if (request.codex === null) {
     throw AppError.configuration('OpenAI Codex 请求缺少 OAuth 上下文');
   }
-  const fetchImpl = options.fetch ?? fetch;
+  const fetchImpl = options.fetch ?? manager._fetch;
   let refreshed = false;
   for (;;) {
     const signal = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);

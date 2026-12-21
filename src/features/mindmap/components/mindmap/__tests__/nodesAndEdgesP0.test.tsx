@@ -378,6 +378,74 @@ describe('Nodes & Edges P0 fixes', () => {
     expect(sourceHandle.style.transform).toBe('translateX(-50%)');
   });
 
+  it('inserts the next sibling after a single selected branch and opens the new title editor', () => {
+    const store = createMindMapStore();
+    const rootId = store.getState().document.root.id;
+    const first = store.getState().addNode(rootId);
+    const last = store.getState().addNode(rootId);
+    store.setState({ focusedNodeId: first, selection: [first] });
+    const branch = (selected: boolean, embed = false) => (
+      <MindMapStoreContext.Provider value={store}>
+        <BranchNode {...makeBranchProps({ nodeId: first, isEmbed: embed })} selected={selected} />
+      </MindMapStoreContext.Provider>
+    );
+    const { container, rerender } = render(branch(false));
+    const siblingButton = () => container.querySelector<HTMLButtonElement>('.mm-action-btn--sibling');
+    expect(siblingButton()).toBeNull();
+    rerender(branch(true, true));
+    expect(siblingButton()).toBeNull();
+    rerender(branch(true));
+    act(() => store.setState({ selection: [first, last] }));
+    expect(siblingButton()).toBeNull();
+    act(() => store.setState({ selection: [first], viewRootId: first }));
+    expect(siblingButton()).toBeNull();
+    act(() => store.setState({ viewRootId: null, reciteMode: true }));
+    expect(siblingButton()).toBeNull();
+    act(() => store.setState({ reciteMode: false, editingNoteNodeId: first }));
+    expect(siblingButton()).toBeNull();
+    act(() => store.setState({ editingNoteNodeId: null }));
+    expect(container.querySelector('.mm-action-btn--add')).not.toBeNull();
+    expect(siblingButton()).toHaveAccessibleName('contextMenu.addSibling');
+    fireEvent.click(siblingButton()!);
+    const next = store.getState();
+    expect(next.document.root.children.map((node) => node.id)).toEqual([first, next.editingNodeId, last]);
+    expect(next.selection).toEqual([next.editingNodeId]);
+    expect(next.focusedNodeId).toBe(next.editingNodeId);
+  });
+
+  it('distinguishes a touch adjusted onto the collapse button from a direct button tap', () => {
+    const store = createMindMapStore();
+    const nodeId = store.getState().addNode(store.getState().document.root.id)!;
+    const toggleCollapse = vi.fn();
+    store.setState({ toggleCollapse });
+    const onNodeClick = vi.fn();
+    const { container } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <div onClick={onNodeClick}>
+          <BranchNode {...makeBranchProps({ nodeId, hasChildren: true, childCount: 1 })} />
+        </div>
+      </MindMapStoreContext.Provider>,
+    );
+    const button = container.querySelector('.mm-collapse-btn')!;
+    const body = container.querySelector('.mm-branch-node')!;
+    const original = document.elementFromPoint;
+    const tap = (actualHit: Element) => {
+      document.elementFromPoint = () => actualHit;
+      fireEvent(button, Object.assign(new Event('pointerdown', { bubbles: true }), { pointerType: 'touch' }));
+      fireEvent.click(button, { detail: 1 });
+    };
+    try {
+      tap(body);
+      expect(toggleCollapse).not.toHaveBeenCalled();
+      expect(onNodeClick).toHaveBeenCalledOnce();
+      tap(button);
+      expect(toggleCollapse).toHaveBeenCalledWith(nodeId);
+      expect(onNodeClick).toHaveBeenCalledOnce();
+    } finally {
+      document.elementFromPoint = original;
+    }
+  });
+
   it('anchors BranchNode + button on outer growth offset (never occluding vertical siblings), keeps RootNode both-mode add button clear of children, and renders >=100 capsule pill', () => {
     const store = createMindMapStore();
 

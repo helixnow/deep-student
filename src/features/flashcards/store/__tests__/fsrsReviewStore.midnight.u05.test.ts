@@ -30,6 +30,7 @@ function resetFsrsStore() {
     dayRolloverHour: 4,
     dueDateKey: null,
     dueLogicalDayKey: null,
+    dueTimezoneOffset: null,
     learnAheadMinutes: 15,
     maxAnswerMs: 60_000,
     dueCards: [],
@@ -220,6 +221,67 @@ describe('U05 fsrsReviewStore midnight crossover & cross-timezone date boundarie
     expect(useFsrsReviewStore.getState().screen).toBe('session');
     expect(useFsrsReviewStore.getState().queue).toHaveLength(1);
     expect(useFsrsReviewStore.getState().loading).toBe(false);
+  });
+
+  it.each([
+    { tz: 'America/New_York', start: '2026-11-26T04:59:59Z', rollover: 0 },
+    { tz: 'Asia/Tokyo', start: '2026-11-25T18:59:59Z', rollover: 4 },
+  ])('keeps Continue usable when its due request crosses the boundary in $tz', async ({ tz, start, rollover }) => {
+    vi.stubEnv('TZ', tz);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(start));
+    const get = useFsrsReviewStore.getState;
+    const old = { id: 'yesterday', front: 'old', back: 'old' };
+    const fresh = { id: 'today', front: 'new', back: 'new' };
+    let finish!: (cards: unknown[]) => void;
+    const delayed = new Promise<unknown[]>(resolve => { finish = resolve; });
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'fsrs_get_scheduler_config') return { dayRolloverHour: rollover };
+      if (cmd === 'fsrs_get_due') {
+        reads += 1;
+        return reads === 1 ? [old] : reads === 2 ? delayed : [fresh];
+      }
+      if (cmd === 'fsrs_get_stats') return { due: 1 };
+      return null;
+    });
+    await get().loadDue();
+    get().startDueSession();
+    useFsrsReviewStore.setState({ queueIndex: 1, remainingDueAfterSession: 1 });
+    const continuing = get().loadDue();
+    await vi.advanceTimersByTimeAsync(2000);
+    finish([old]);
+    const loaded = await continuing;
+    expect(get().loading).toBe(false);
+    expect(loaded).toBe(true);
+    get().startDueSession();
+    expect(get().queue[0].id).toBe('today');
+    expect(get().dueLogicalDayKey).toBe('2026-11-26');
+  });
+
+  it('refreshes when the time zone changes but both day keys stay the same', async () => {
+    vi.stubEnv('TZ', 'America/New_York');
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-25T12:00:00Z'));
+    const get = useFsrsReviewStore.getState;
+    let due = 1;
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'fsrs_get_scheduler_config') return { dayRolloverHour: 4 };
+      if (cmd === 'fsrs_get_stats') return { due };
+      if (cmd === 'fsrs_get_due') return [{ id: 'q', front: 'Q', back: 'A' }];
+      return null;
+    });
+    await get().loadDue();
+    get().startDueSession();
+    const initial = get();
+    due = 2;
+    vi.stubEnv('TZ', 'Asia/Tokyo');
+    expect(await get().refreshIfDayRolledOver()).toBe(true);
+    expect(get().dueDateKey).toBe(initial.dueDateKey);
+    expect(get().dueLogicalDayKey).toBe(initial.dueLogicalDayKey);
+    expect(get().dueTotal).toBe(2);
+    expect(get().queue).toBe(initial.queue);
+    expect(await get().refreshIfDayRolledOver()).toBe(false);
   });
 
   it('does not carry yesterday previousDueTotal across midnight when stats call fails on a capped batch', async () => {

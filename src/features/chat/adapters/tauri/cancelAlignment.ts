@@ -7,6 +7,8 @@
  * 补上界面缺失的块、补全被截断的块内容。只增不删：存档没有而界面有的内容保持原样。
  */
 import { invoke } from '@tauri-apps/api/core';
+import { restoreArchivedReply } from '../../core/store/restoreActions';
+import { reportAdapterError } from '../errors/adapterErrorChannel';
 import type { BlockStatus, BlockType, LoadSessionResponseType } from '../../core/types';
 import type { LoadMessagesPageResponseType, TauriAdapterHost } from './adapterHost';
 
@@ -37,16 +39,93 @@ async function loadArchivedMessage(host: CancelAlignmentHost, messageId: string)
   return message ? { message, blocks: full?.blocks ?? [] } : null;
 }
 
+/** The listener was absent for part or all of this turn. Re-read just that
+ * reply and settle it before the idle subscription can dequeue another turn. */
+export async function recoverDetachedStream(
+  host: TauriAdapterHost,
+  messageId: string,
+  outcome?: 'success' | 'cancelled' | 'error',
+): Promise<void> {
+  const { setupGeneration, streamTerminalRevision, streamExpectation, storeApi } = host;
+  const before = host.getCurrentState();
+  const settled = before.sessionStatus === 'idle';
+  const original = before.messageMap.get(messageId);
+  const targetId = before.continuation?.variantId
+    ?? (typeof host.awaitingDetachedTerminal === 'object' ? host.awaitingDetachedTerminal.variantId : undefined);
+  const ownsTurn = () => {
+    const current = host.getCurrentState();
+    return setupGeneration === host.setupGeneration && host.isSessionRuntimeOwner()
+      && streamTerminalRevision === host.streamTerminalRevision
+      && streamExpectation === host.streamExpectation
+      && current.currentStreamingMessageId === before.currentStreamingMessageId
+      && current.continuation?.original === before.continuation?.original
+      && (current.sessionStatus === 'idle') === settled;
+  };
+  try {
+    const archived = await loadArchivedMessage(host, messageId);
+    if (!ownsTurn()) return;
+    const state = host.getCurrentState();
+    if (!archived || archived.message.role !== 'assistant' || archived.message.sessionId !== host.sessionId
+      || state.messageMap.get(messageId) !== original || !storeApi) return;
+    const { message, blocks: saved } = restoreArchivedReply(archived.message, archived.blocks);
+    const target = message.variants?.find(v => v.id === (targetId ?? message.activeVariantId));
+    if (targetId && !target) return;
+    if (!outcome) {
+      if (target) outcome = target.status === 'cancelled' ? 'cancelled' : target.status === 'success' ? 'success' : 'error';
+      else if (message._meta?.stoppedByUser) outcome = 'cancelled';
+      else if (message._meta?.terminalError || saved.get(message.blockIds.at(-1) ?? '')?.status === 'error') outcome = 'error';
+      else outcome = 'success';
+    }
+    const blocks = new Map(state.blocks);
+    for (const [id, block] of saved) {
+      const live = blocks.get(id);
+      if (live && (live.messageId !== messageId || live !== before.blocks.get(id))) return;
+      if (live?.content && live.content.length > (block.content?.length ?? 0)) continue;
+      blocks.set(id, block);
+    }
+    if (original?.activeVariantId && message.variants?.some(v => v.id === original.activeVariantId)) {
+      message.activeVariantId = original.activeVariantId;
+    }
+    if (original?._meta) {
+      const { stoppedByUser, terminalError, streamReconnect, preparingToolCall, ...rest } = original._meta;
+      message._meta = { ...rest, ...message._meta };
+    }
+    storeApi.setState({
+      blocks,
+      messageMap: new Map(state.messageMap).set(messageId, message),
+      // The saved reply is authoritative. A missed stream_start must not
+      // cause completeStream to roll back an admitted error as a rejection.
+      ...(state.continuation?.phase === 'sent' && state.continuation.acknowledged
+        ? { continuation: { ...state.continuation, phase: 'started' as const } } : {}),
+      ...(!original ? { messageOrder: [...state.messageOrder, messageId] } : {}),
+    });
+  } catch (error) {
+    reportAdapterError({
+      code: 'stream_cleanup_failed', level: 'dev', sessionId: host.sessionId,
+      message: 'Failed to read a missed stream result', cause: error,
+    });
+  } finally {
+    if (!settled && ownsTurn()) {
+      host.awaitingDetachedTerminal = false;
+      host.clearStreamExpectation(messageId);
+      host.store.completeStream(outcome ?? 'error');
+    }
+  }
+}
+
 /** @returns 新增或补全的块数 */
 export async function alignCancelledMessageWithArchive(host: CancelAlignmentHost, messageId: string): Promise<number> {
   const generation = host.setupGeneration;
+  const original = host.getCurrentState().messageMap?.get(messageId);
+  if (!original) return 0;
   const archived = await loadArchivedMessage(host, messageId);
   if (!archived || generation !== host.setupGeneration || !host.isSessionRuntimeOwner()) return 0;
   // 多变体消息的块挂在变体上，按消息追加会放错位置；交给下次加载会话恢复。
   if ((archived.message.variants?.length ?? 0) > 1) return 0;
 
   const state = host.getCurrentState();
-  if (state.currentStreamingMessageId === messageId) return 0;
+  // A later continuation may already have finished by the time the page arrives.
+  if (state.currentStreamingMessageId === messageId || state.messageMap?.get(messageId) !== original) return 0;
 
   const order = new Map(archived.message.blockIds.map((id, i) => [id, i]));
   const blocks = archived.blocks
@@ -72,6 +151,7 @@ export async function alignCancelledMessageWithArchive(host: CancelAlignmentHost
         || (blk.type === 'thinking' && (!hasSubsequentContent || !blk.endedAt || blk.status !== 'success'))
       );
     const live = state.blocks.get(blk.id);
+    if (live && live.messageId !== messageId) continue;
     if (!live) {
       host.store.createBlockWithId(messageId, blk.type as BlockType, blk.id);
       host.store.updateBlock(blk.id, {

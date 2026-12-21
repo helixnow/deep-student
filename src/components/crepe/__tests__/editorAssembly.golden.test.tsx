@@ -244,7 +244,9 @@ function buildSlashMenu(config: Record<string, any>) {
 }
 
 function builtinGroupConfig(config: Record<string, any>) {
-  const { buildMenu: _buildMenu, blockHandle, ...groups } = config;
+  const { buildMenu: _buildMenu, blockHandle, renderMenu, ...groups } = config;
+  // Renderer is a 7.26 capability, independent of the historical catalog.
+  expect(renderMenu).toBeTypeOf('function');
   return { blockHandle: describeValue(blockHandle), groups: describeValue(groups) };
 }
 

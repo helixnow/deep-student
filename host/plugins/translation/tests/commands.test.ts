@@ -173,6 +173,25 @@ describe('translation commands', () => {
     expect(await host.invoke('translate_text_stream', { request })).toMatchObject({ translated_text: 'partial' });
   });
 
+  it.each([
+    ['length', 'max_output_tokens'],
+    ['content_filter', 'content_filtered'],
+  ])('stops a multipart document when the second part ends with %s before [DONE]', async (reason, code) => {
+    const host = await replayHost(fakeLlm(), {
+      description: 'interrupted second document part',
+      responses: ['stop', reason, 'stop'].map((finish, index) => ({
+        status: 200, headers: { 'content-type': 'text/event-stream' },
+        chunks: [openaiChunk(['甲', '残句', '丙'][index]!, finish), 'data: [DONE]\n\n'],
+      })),
+    });
+    const text = ['A', 'B', 'C'].map(c => c.repeat(2100)).join('\n\n');
+    await expect(host.invoke('translate_text_stream', { request: { ...request, text } })).rejects.toMatchObject({ error_type: 'LLM' });
+    const events = host.eventsNamed('translation_stream_s1') as Record<string, unknown>[];
+    expect(events.at(-1)).toMatchObject({ type: 'error', code, retriable: false });
+    expect(events.some(event => event.type === 'complete')).toBe(false);
+    expect(host.ctx.llmReplay.requests).toHaveLength(2);
+  });
+
   it('R1-TR-01: Gemini thought parts never become translated text', async () => {
     vi.stubGlobal('fetch', async () => streamResponse([
       `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'private reasoning', thought: true }, { text: '译文' }] }, finishReason: 'STOP' }] })}\n\n`,
@@ -199,6 +218,21 @@ describe('translation commands', () => {
     expect(attempts).toBe(1);
     expect(events.filter(event => event.type === 'data').map(event => event.chunk)).toEqual(['prefix']);
     expect(events.some(event => event.type === 'complete')).toBe(false);
+  });
+
+  it('does not restart the entire request retry budget after repeated HTTP failures', async () => {
+    const host = await replayHost(fakeLlm(), httpError(503, 'busy'));
+    vi.useFakeTimers();
+    try {
+      const pending = host.startInvoke('translate_text_stream', { request });
+      const failed = expect(pending.result).rejects.toMatchObject({ error_type: 'LLM' });
+      await vi.advanceTimersByTimeAsync(5000);
+      await failed;
+      expect(host.ctx.llmReplay.requests).toHaveLength(3);
+      expect(host.eventsNamed('translation_stream_s1')).toEqual([
+        expect.objectContaining({ type: 'error', code: 'http_5xx', retriable: true }),
+      ]);
+    } finally { vi.useRealTimers(); }
   });
 
   it('R1-TR-02: cancellation during establishment backoff settles without advancing the retry timer', async () => {

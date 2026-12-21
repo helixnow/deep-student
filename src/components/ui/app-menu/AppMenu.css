@@ -36,8 +36,8 @@
 
 .app-menu-content {
   z-index: 110;
-  min-width: 180px;
-  max-width: 280px;
+  min-width: min(180px, var(--app-menu-available-width, 100vw));
+  max-width: min(280px, var(--app-menu-available-width, 100vw));
   overflow: visible;
   padding: var(--menu-shell-padding);
 
@@ -70,6 +70,8 @@
   .app-menu-content,
   .app-menu-sub-content {
     transition: none !important;
+
+    --dropdown-close-dur: 0s;
   }
 }
 
@@ -131,6 +133,7 @@
 
 .app-menu-search-input {
   flex: 1;
+  min-width: 0;
   appearance: none;
   -webkit-appearance: none;
   border: none;
@@ -161,6 +164,12 @@
   border-top: 1px solid var(--menu-shell-border);
   margin-top: 4px;
   padding-top: 4px;
+}
+
+.app-menu-group-label,
+.app-menu-label,
+.app-menu-footer {
+  overflow-wrap: anywhere;
 }
 
 .app-menu-group-label {
@@ -201,6 +210,12 @@
   outline: none;
   background-color: var(--app-menu-row-hover);
   color: var(--app-menu-row-foreground);
+}
+
+.app-menu-item:focus-visible,
+.app-menu-option-item:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
 }
 
 .app-menu-item:active {
@@ -256,9 +271,15 @@
 }
 
 /* Item 快捷键 */
+.app-menu-item-content:has(~ .app-menu-item-shortcut) {
+  min-width: min(3em, 30%);
+}
+
 .app-menu-item-shortcut {
-  flex-shrink: 0;
-  margin-left: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 1px 5px;
   font-size: var(--font-size-xs);
   font-family: system-ui, -apple-system, sans-serif;
@@ -315,8 +336,8 @@
 
 .app-menu-sub-content {
   z-index: 110;
-  min-width: 140px;
-  max-width: calc(100vw - 16px);
+  min-width: min(140px, var(--app-menu-available-width, 100vw));
+  max-width: var(--app-menu-available-width, calc(100vw - 16px));
   max-height: var(--app-menu-available-height, calc(100dvh - 16px));
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -334,6 +355,7 @@
 .app-menu-sub-back {
   position: sticky;
   top: 0;
+  z-index: 1;
   background-color: var(--menu-shell-surface);
 }
 
@@ -561,11 +583,8 @@
     max-height: var(--app-menu-available-height, calc(100dvh - 16px));
     overflow-y: auto;
     overscroll-behavior: contain;
-  }
-
-  .app-menu-content {
-    min-width: 160px;
-    max-width: calc(100vw - 24px);
+    min-width: min(160px, var(--app-menu-available-width, 100vw));
+    max-width: min(calc(100vw - 24px), var(--app-menu-available-width, 100vw));
   }
 
   .app-menu-item {
@@ -599,6 +618,23 @@
     min-height: var(--touch-target-size);
   }
 
+  /* 横屏触摸同样没有悬停提示，允许纯文字换行，保留自定义内容的布局。 */
+  .app-menu-item-content:not(:has(*)) {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 4;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .app-menu-item-shortcut {
+    display: none;
+  }
+
+  .app-menu-search {
+    min-height: var(--touch-target-size);
+  }
+
   /* 选项组按钮不复用 .app-menu-item（16px 标签 + 10px 描述 ≈ 34px），单独补 44 */
   .app-menu-option-item {
     min-height: var(--touch-target-size);
@@ -607,6 +643,27 @@
   /* iOS 对 <16px 输入聚焦时会强制放大页面（token 基线 13px） */
   .app-menu-search-input {
     font-size: max(16px, var(--font-size-lg));
+  }
+}
+
+@media (forced-colors: active) {
+  .app-menu-item:focus-visible,
+  .app-menu-option-item:focus-visible,
+  .app-menu-search:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .app-menu-switch {
+    outline: 1px solid ButtonText;
+  }
+
+  .app-menu-switch-thumb {
+    border: 2px solid ButtonText;
+  }
+
+  .app-menu-option-item-selected {
+    text-decoration: underline;
   }
 }
 

@@ -208,10 +208,13 @@ export function calculateBaseNodeHeight(
 }
 
 /** ReactFlow 配置 */
+export const LARGE_GRAPH_PROGRESSIVE_THRESHOLD = 120;
+
 export const REACTFLOW_CONFIG = {
   minZoom: 0.1,
   maxZoom: 2,
-  fitViewPadding: 0.2,
+  // v13 按每侧百分比留白，原先整体宽高放大到 1.2 倍等效于每侧 1/12。
+  fitViewPadding: '8.334%' as const,
   snapToGrid: false,
   // 滚轮直接缩放画布（默认且不可切换），平移使用拖空白 / Space / 中键
   panOnScroll: false,

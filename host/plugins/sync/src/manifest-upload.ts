@@ -95,7 +95,7 @@ export async function ensureRemoteInstanceId(
   await validateRemoteFormat(storage, expected === undefined, options);
   let instanceId = await readRemoteInstanceId(storage);
   if (expected !== undefined && instanceId !== expected) {
-    throw new SyncError('Network error: 下载期间云端实例已更换或丢失，未提交下载进度。请重新同步。');
+    throw new SyncError('Network error: 下载期间云端实例已更换或丢失，已停止同步。请核对云端目录后重新同步。');
   }
   if (instanceId === null) {
     instanceId = globalThis.crypto.randomUUID();
@@ -161,33 +161,29 @@ async function markSuperseded(storage: CloudStorage, oldId: string, options: Val
 /** mod.rs:1944: exactly two outer attempts; rate limits return immediately. */
 export async function uploadManifest(
   storage: CloudStorage, input: SyncManifest, options: ValidateRemoteFormatOptions, openState: () => SyncStateStore,
+  expectedInstance?: string,
 ): Promise<void> {
   options.assertLeaseHealthy?.();
   const manifest = { ...input, cursors: { ...input.cursors } };
   await validateUploadSchemaCompatibility(storage, manifest, options);
-  const instanceId = await ensureRemoteInstanceId(storage, options, openState);
+  const instanceId = await ensureRemoteInstanceId(storage, options, openState, expectedInstance);
   manifest.format_version = 4;
   manifest.device_id = options.deviceId;
-  let state: SyncStateStore | null = null;
-  try { state = openState(); }
-  catch { // boundary-allow empty-catch: mod.rs:1957 optional state enrichment uses if let Ok(store).
+  // A read failure cannot justify advertising an empty history or zero
+  // cursors. Leave the last verified manifest intact until a retry succeeds.
+  const state = openState();
+  manifest.published_max_seq = state.publishedMaxSeq(instanceId, options.deviceId);
+  manifest.cursors = Object.fromEntries(state.cursors(instanceId));
+  let rotations: [string, string][] = [];
+  try { rotations = state.deviceRotationsForNew(options.deviceId); }
+  catch { // boundary-allow empty-catch: mod.rs:1958 uses if let Ok(rotations) without warning.
   }
-  if (state !== null) {
-    let rotations: [string, string][] = [];
-    try { rotations = state.deviceRotationsForNew(options.deviceId); }
-    catch { // boundary-allow empty-catch: mod.rs:1958 uses if let Ok(rotations) without warning.
+  for (const [oldId, reason] of rotations) {
+    options.assertLeaseHealthy?.();
+    try { await markSuperseded(storage, oldId, options); }
+    catch (error) {
+      options.logger?.warn(`[sync] 写入旧设备 superseded_by 失败: old=${oldId}, new=${options.deviceId}, reason=${reason}, err=${message(error)}`);
     }
-    for (const [oldId, reason] of rotations) {
-      options.assertLeaseHealthy?.();
-      try { await markSuperseded(storage, oldId, options); }
-      catch (error) {
-        options.logger?.warn(`[sync] 写入旧设备 superseded_by 失败: old=${oldId}, new=${options.deviceId}, reason=${reason}, err=${message(error)}`);
-      }
-    }
-    try { manifest.published_max_seq = state.publishedMaxSeq(instanceId, options.deviceId); }
-    catch { manifest.published_max_seq = 0; }
-    try { manifest.cursors = Object.fromEntries(state.cursors(instanceId)); }
-    catch { manifest.cursors = {}; }
   }
   const payload = await options.codec.encode(encodeManifest(manifest, '序列化清单失败'));
   const key = deviceManifestKey(options.deviceId);

@@ -2,7 +2,8 @@ import React from 'react';
 import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu';
-import { VfsError, VfsErrorCode } from '@/shared/result';
+import { addTypedEventListener } from '@/events';
+import { toVfsError, VfsError, VfsErrorCode } from '@/shared/result';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), getContent: vi.fn(), setMetadata: vi.fn(), update: vi.fn(),
@@ -95,6 +96,56 @@ async function bodySaveInFlight(props: any) {
 }
 
 describe('NoteContentView metadata writes racing the body autosave', () => {
+  it('leaves the draft intact while a coordinated write holds the note and allows saving after release', async () => {
+    const props = await openNote();
+    occBodyUpdates();
+    const lease = toVfsError('CONFLICT(notes.lease_conflict): Stored revision changed; reload before retrying');
+    mocks.update.mockResolvedValueOnce({ ok: false, error: lease });
+    const onRefresh = vi.fn();
+    const dispose = addTypedEventListener('notes:external-updated', onRefresh);
+    try {
+      await expect(props.onSave('edited while busy')).rejects.toThrow(lease.toUserMessage());
+      expect(mocks.update).toHaveBeenCalledTimes(1);
+      expect(onRefresh).not.toHaveBeenCalled();
+      expect(diskBody).toBe('body\n');
+      await act(async () => { await props.onSave('edited while busy'); });
+      expect(diskBody).toBe('edited while busy');
+    } finally {
+      dispose();
+    }
+  });
+
+  it.each(['title', 'tags'])('keeps a body written by another window between a successful %s change and its readback', async (field) => {
+    const props = await openNote();
+    mocks.get.mockImplementationOnce(async () => {
+      bump();
+      diskBody = 'their later edit\n';
+      return ok(disk);
+    });
+    await act(async () => {
+      if (field === 'title') await props.onTitleChange('新标题');
+      else await props.onTagsChange(['new']);
+    });
+    expect(mocks.setMetadata).toHaveBeenCalledTimes(1);
+    expect(diskBody).toBe('their later edit\n');
+    occBodyUpdates();
+    await act(async () => {
+      await expect(props.onSave('my draft\n')).rejects.toMatchObject({ isNoteConflict: true });
+    });
+    expect(diskBody).toBe('their later edit\n');
+  });
+
+  it('does not adopt a different title written during a tags readback', async () => {
+    const props = await openNote();
+    mocks.get.mockImplementationOnce(async () => {
+      bump({ name: '外部新标题' });
+      return ok(disk);
+    });
+    await act(async () => { await props.onTagsChange(['new']); });
+    await expect(props.onTitleChange('我的标题')).rejects.toThrow(conflictMessage);
+    expect(disk.name).toBe('外部新标题');
+  });
+
   it('RF-W09-note-metadata-conflict-retry: a title saved while the body autosave is in flight is kept', async () => {
     const props = await openNote();
     const finishBody = await bodySaveInFlight(props);

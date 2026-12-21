@@ -61,7 +61,9 @@ import {
 import { mapCard, validateAndEstimateCard } from './apkg-import-mapping.ts';
 import { dedupeSorted, parseDeckMap, parseDeckNames, parseModels } from './apkg-import-metadata.ts';
 import { parseNotetypeKind } from './apkg-import-zstd.ts';
-import { collectCardMediaPaths } from './apkg-import-media.ts';
+import { sanitizeMediaFilename } from './apkg-import-media.ts';
+import { defaultOcclusionConfig, parseOcclusionField, validateSpec } from './image-occlusion.ts';
+import { ankiMediaMime } from './files.ts';
 
 // ============================================================================
 // 集合库 schema 校验
@@ -189,7 +191,7 @@ function loadModernDecksForDisplay(db: DatabaseHandle): {
   const names: string[] = [];
   const deckNameById = new Map<number, string>();
   for (const row of listModernDecks(db)) {
-    const display = trimWhitespace(row.name.replace(/\u001f/g, '::'));
+    const display = trimWhitespace(row.name.replaceAll('\u001f', '::'));
     if (display !== '') {
       names.push(display);
       deckNameById.set(row.id, display);
@@ -218,6 +220,7 @@ interface PendingNoteGroup {
   rawTags: string;
   rawFields: string;
   collapseClozeOrds: boolean;
+  mask?: ImportedMask;
   rows: PendingCardRow[];
 }
 
@@ -431,7 +434,7 @@ export function parseCollectionDatabase(
             const rawTags = readRowText(row, 'tags');
             const rawFields = readRowText(row, 'flds');
             const noteData = readRowText(row, 'note_data');
-            const scope = parseNoteCardScope(noteData);
+            const { scope, mask } = parseNoteData(noteData, mediaPaths);
             const collapseClozeOrds = model.modelType === 1
               && (scope === 'card' ? false : scope === 'note' ? true : model.collapseClozeOrds);
             const guid = readRowText(row, 'note_guid');
@@ -443,6 +446,7 @@ export function parseCollectionDatabase(
               rawTags,
               rawFields,
               collapseClozeOrds,
+              ...(mask ? { mask } : {}),
               rows: [],
             };
           }
@@ -481,7 +485,7 @@ export function parseCollectionDatabase(
           const group = currentGroup!;
           // 预算估算逐行进行（与旧行为一致，保守计费；去重跳过的行也已计入）。
           materializedBytes += validateAndEstimateCard(model, group.rawTags, group.rawFields)
-            + byteLen(group.fieldNames) + byteLen(group.guid);
+            + byteLen(group.fieldNames) + byteLen(group.guid) + (group.mask?.bytes ?? 0);
           if (materializedBytes > maxMaterializedCardBytes) {
             throw limitError(
               `APKG materialized card data exceeds the ${maxMaterializedCardBytes} byte limit`,
@@ -562,16 +566,39 @@ function attachCollectionRevlogs(db: DatabaseHandle, cards: readonly ParsedCard[
   }
 }
 
-function parseNoteCardScope(noteData: string): string | undefined {
+interface ImportedMask {
+  imagePath: string;
+  fields: Record<string, string>;
+  bytes: number;
+}
+
+/** Only reconstitute a mask for an actual image extracted from this package.
+ * Never trust an embedded absolute path or an external image URL. */
+function parseNoteData(
+  noteData: string, mediaPaths: ReadonlyMap<string, string>,
+): { scope?: string; mask?: ImportedMask } {
   let value: unknown;
-  try {
-    value = JSON.parse(noteData) as unknown;
-  } catch {
-    return undefined;
+  try { value = JSON.parse(noteData) as unknown; }
+  catch { return {}; }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const { deepStudentCardScope, deepStudentOcclusion: mask } = value as Record<string, unknown>;
+  const result = typeof deepStudentCardScope === 'string' ? { scope: deepStudentCardScope } : {};
+  if (!mask || typeof mask !== 'object' || noteData.length > 16_384) return result;
+  const spec = parseOcclusionField({ _occlusion: JSON.stringify(mask) });
+  if (!spec || sanitizeMediaFilename(spec.imageRef) !== spec.imageRef || spec.boxes.length > defaultOcclusionConfig().maxBoxes) return result;
+  const imagePath = mediaPaths.get(spec.imageRef);
+  if (!imagePath || !ankiMediaMime(imagePath)?.startsWith('image/')) return result;
+  const validated = validateSpec({ ...spec, imageRef: imagePath });
+  if (!validated.ok) return result;
+  const { mode, target } = mask as Record<string, unknown>;
+  const fields: Record<string, string> = {
+    _occlusion: JSON.stringify(validated.value),
+    _occlusion_mode: mode === 'hide-all' ? 'hide-all' : 'hide-one',
+  };
+  if (typeof target === 'number' && validated.value.boxes.some(box => box.clozeIndex === target)) {
+    fields._occlusion_target = String(target);
   }
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
-  const scope = (value as Record<string, unknown>).deepStudentCardScope;
-  return typeof scope === 'string' ? scope : undefined;
+  return { ...result, mask: { imagePath, fields, bytes: byteLen(fields._occlusion!) } };
 }
 
 /**
@@ -614,6 +641,9 @@ function flushNoteGroup(
       logger,
     );
     card.extraFields.AnkiCardScope = group.collapseClozeOrds ? 'note' : 'card';
+    if (group.mask && card.images.includes(group.mask.imagePath)) {
+      Object.assign(card.extraFields, group.mask.fields);
+    }
     // Anki 可在导入时分配新数据库行号。保留原始笔记 GUID、字段顺序以及反向卡身份。
     if (group.guid) {
       card.extraFields._anki_guid = group.guid;

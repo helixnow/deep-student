@@ -228,10 +228,29 @@ export async function finalizeRestoreActivation(ctx: Context, activeDir: string)
     throw new Error('恢复激活标记缺少 backup_id 或 snapshot_epoch');
   }
 
+  // The marker is written before cutover. It alone cannot authorize a device rotation.
+  if (dataSpace === null) throw new Error('恢复槽激活后 DataSpaceManager 不可用');
+  const lease = dataSpace.restoreCutoverPending();
+  if (!lease || lease.backup_id !== marker.backup_id
+    || (lease.target_slot !== 'slotA' && lease.target_slot !== 'slotB')
+    || dataSpace.slotDir(lease.target_slot) !== activeDir || dataSpace.activeDir() !== activeDir) {
+    throw new Error('恢复激活标记与维护租约或活动槽不匹配，已保留当前设备身份');
+  }
+  const finishActivation = () => {
+    try { unlinkSync(markerPath); }
+    catch (error) { throw new Error(`清理恢复激活标记失败: ${ioMessage(error)}`); }
+    return dataSpace.completeRestoreCutover(activeDir);
+  };
+  // A restart between the durable commit and marker removal only needs cleanup.
+  if (lease.activation_committed) return finishActivation();
+
   const paths = pathsOf(ctx);
   if (paths === null) throw new Error('应用路径服务尚未初始化，无法提交恢复激活');
   const oldDeviceId = marker.old_device_id ?? await paths.deviceId();
   const newDeviceId = marker.new_device_id ?? paths.generateDeviceIdAfterRestore();
+  if (!rustTrim(oldDeviceId) || !rustTrim(newDeviceId) || oldDeviceId === newDeviceId) {
+    throw new Error('恢复激活标记中的设备 ID 无效');
+  }
   if (marker.old_device_id === undefined || marker.new_device_id === undefined) {
     marker.old_device_id = oldDeviceId;
     marker.new_device_id = newDeviceId;
@@ -255,11 +274,8 @@ export async function finalizeRestoreActivation(ctx: Context, activeDir: string)
   try { await paths.persistDeviceIdAfterRestore(newDeviceId); }
   catch (error) { throw new Error(`激活恢复槽后轮换设备 ID 失败: ${ioMessage(error)}`); }
 
-  if (dataSpace === null) throw new Error('恢复槽激活后 DataSpaceManager 不可用');
   dataSpace.markRestoreActivationCommitted(activeDir, marker.backup_id);
-  try { unlinkSync(markerPath); }
-  catch (error) { throw new Error(`清理恢复激活标记失败: ${ioMessage(error)}`); }
-  dataSpace.completeRestoreCutover(activeDir);
+  finishActivation();
   ctx.logger('backup').info(
     `[data_governance] 恢复槽激活提交完成: backup_id=${marker.backup_id}, epoch=${marker.snapshot_epoch}, old_device=${oldDeviceId}, new_device=${newDeviceId}`,
   );

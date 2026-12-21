@@ -26,6 +26,7 @@ import { formatFocusDisplay, formatFocusTooltip } from '../utils/focusDuration';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { usePomodoroStore } from '../stores/usePomodoroStore';
+import { usePomodoroRecordRevision } from './usePomodoroStats';
 import { getPomodoroDailyStats, listPomodorosInRange, type PomodoroDailyStat } from '../api';
 import {
   parseLocalDateNoon,
@@ -53,6 +54,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
   const streakDays = usePomodoroStore((s) => s.streakDays);
   const syncCalendarDay = usePomodoroStore((s) => s.syncCalendarDay);
   const todayKey = useLocalDateKey();
+  const revision = usePomodoroRecordRevision();
   const [mode, setMode] = useState<ViewMode>(7);
   const [statsFailed, setStatsFailed] = useState(false);
   const [weekFailed, setWeekFailed] = useState(false);
@@ -69,10 +71,13 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
   }, [todayKey, syncCalendarDay]);
 
   useEffect(() => {
-    let cancelled = false;
     setStats(null);
-    setStatsFailed(false);
     setSelectedDate(null);
+  }, [days, todayKey]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setStatsFailed(false);
     getPomodoroDailyStats(days)
       .then((data) => {
         if (!cancelled) setStats(data);
@@ -83,7 +88,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
     return () => {
       cancelled = true;
     };
-  }, [days, todayKey, retry.stats]);
+  }, [days, todayKey, retry.stats, revision]);
 
   // ===== 周对比：本周至今 vs 上周同期（固定取近 14 天，与展示模式无关） =====
   const [weekCompare, setWeekCompare] = useState<{
@@ -118,7 +123,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
     return () => {
       cancelled = true;
     };
-  }, [todayKey, retry.week]);
+  }, [todayKey, retry.week, revision]);
 
   // ===== 时段分布：本范围内工作记录按开始小时分桶（秒），手写 SVG 直方图 =====
   const [hourDist, setHourDist] = useState<number[] | null>(null);
@@ -146,7 +151,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
     return () => {
       cancelled = true;
     };
-  }, [days, todayKey, retry.hour]);
+  }, [days, todayKey, retry.hour, revision]);
 
   const failedSections = [
     weekFailed && t('pomodoro.statsPopover.weekCompareTitle'),
@@ -489,6 +494,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
                         setSelectedDate((prev) => (prev === d.date ? null : d.date))
                       }
                       onKeyDown={(e) => {
+                        if (e.defaultPrevented || e.repeat || e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
                           setSelectedDate((prev) => (prev === d.date ? null : d.date));

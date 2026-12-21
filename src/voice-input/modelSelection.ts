@@ -178,16 +178,16 @@ function buildAssignedModel(
 }
 
 export function resolveVoiceInputModelAssignment(
-  assignments: Pick<ModelAssignments, 'voice_input_asr_model_config_id'>,
-  apis: ApiConfig[]
+  assignments: Pick<ModelAssignments, 'voice_input_asr_model_config_id'> | null | undefined,
+  apis: ApiConfig[] | null | undefined
 ): VoiceInputAssignedModel {
-  const assignedId = assignments.voice_input_asr_model_config_id;
-  if (!assignedId) {
+  const assignedId = assignments?.voice_input_asr_model_config_id;
+  if (typeof assignedId !== 'string' || !assignedId.trim()) {
     return { status: 'model-assignment-required' };
   }
 
-  const assignedApi = apis.find((api) => api.id === assignedId);
-  if (!assignedApi) {
+  const assignedApi = Array.isArray(apis) ? apis.find((api) => api?.id === assignedId) : undefined;
+  if (!assignedApi || typeof assignedApi.model !== 'string' || !assignedApi.model.trim()) {
     return { status: 'model-config-missing', configId: assignedId };
   }
 

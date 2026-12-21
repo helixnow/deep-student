@@ -1,6 +1,7 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 
 const mocks = vi.hoisted(() => ({
   listMistakes: vi.fn(),
@@ -159,5 +160,44 @@ describe('MistakeBookView', () => {
     expect(await screen.findByText('还没有错题')).toBeInTheDocument();
     expect(screen.queryByLabelText('按题目集筛选')).toBeNull();
     expect(screen.queryByRole('button', { name: /重做/ })).toBeNull();
+  });
+
+  it('does not redo stale results while a new filter is pending or failed', async () => {
+    let reject!: (error: Error) => void;
+    const pending = new Promise((_, fail) => { reject = fail; });
+    mocks.listMistakes.mockResolvedValueOnce(page([{ id: 'old', examId: 'exam-a', examName: '高数' }]))
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(page([{ id: 'new', examId: 'exam-b', examName: '英语' }]));
+    const view = render(<MistakeBookView search="" />);
+    fireEvent.click(await screen.findByRole('checkbox', { name: '题干 old' }));
+    view.rerender(<MistakeBookView search="new" />);
+    expect(screen.queryByText('题干 old')).toBeNull();
+    expect(screen.queryByRole('button', { name: /重做/ })).toBeNull();
+    await act(async () => reject(new Error('offline')));
+    expect(await screen.findByRole('alert')).toHaveTextContent('offline');
+    expect(screen.queryByRole('button', { name: /重做/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'learningHub:mistakeBook.retry' }));
+    expect(await screen.findByRole('checkbox', { name: '题干 new' })).not.toBeChecked();
+  });
+
+  it('keeps the second page, selection and keyboard focus when a cause is saved', async () => {
+    const user = userEvent.setup();
+    const first = page([{ id: 'first', examId: 'exam-a', examName: '高数' }], { hasMore: true, total: 2 });
+    const second = page([{ id: 'second', examId: 'exam-b', examName: '英语' }], { page: 2, total: 2 });
+    mocks.listMistakes.mockImplementation(async ({ page }) => page === 1 ? first : second);
+    render(<MistakeBookView search="" />);
+    await user.click(await screen.findByRole('button', { name: 'learningHub:mistakeBook.loadMore' }));
+    const selected = await screen.findByRole('checkbox', { name: '题干 second' });
+    selected.focus();
+    await user.keyboard(' ');
+    await user.tab();
+    await user.keyboard('{Enter}');
+    const row = screen.getByRole('button', { name: /题干 second/, expanded: true });
+    expect(row).toHaveFocus();
+    await act(async () => { window.dispatchEvent(new CustomEvent('qbank:refresh')); });
+    expect(selected).toBeInTheDocument();
+    expect(selected).toBeChecked();
+    expect(row).toHaveFocus();
+    expect(screen.getByRole('button', { name: '重做所选 1 题' })).toBeEnabled();
   });
 });

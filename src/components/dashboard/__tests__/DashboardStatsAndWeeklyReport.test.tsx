@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { formatLocalDateYmd, getHeatmapDateRange } from '@/hooks/useLearningHeatmap';
 import {
   buildFallbackStatsFromSources,
@@ -139,6 +139,39 @@ describe('Dashboard stats alignment, heatmap local dates, and WeeklyReportAction
       expect(mocks.createTodoItem).toHaveBeenCalledTimes(5);
     });
     expect(mocks.showGlobalNotification).toHaveBeenCalledWith('success', expect.any(String));
+  });
+
+  it('provides an in-preview retry, traps Tab and restores the report opener on Escape', async () => {
+    mocks.loadWeeklyReportData.mockResolvedValueOnce({ ...sampleReportData, unavailable: ['reviews'] });
+    render(<WeeklyReportActions compact />);
+    const opener = screen.getByRole('button', { name: '本周周报' });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = await screen.findByRole('dialog', { name: /学习周报/ });
+    const close = within(dialog).getByRole('button', { name: '关闭' });
+    expect(close).toHaveFocus();
+    fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
+    expect(within(dialog).getByRole('button', { name: /存为笔记/ })).toHaveFocus();
+    fireEvent.click(within(dialog).getByRole('button', { name: '重试' }));
+    await waitFor(() => expect(within(dialog).queryByRole('button', { name: '重试' })).toBeNull());
+    expect(mocks.loadWeeklyReportData).toHaveBeenCalledTimes(2);
+    expect(within(dialog).getByRole('region')).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(opener).toHaveFocus());
+  });
+
+  it('never reopens a dismissed preview when a retry arrives late', async () => {
+    let finish!: (report: WeeklyReportData) => void;
+    mocks.loadWeeklyReportData.mockResolvedValueOnce({ ...sampleReportData, unavailable: ['notes'] })
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    render(<WeeklyReportActions compact />);
+    fireEvent.click(screen.getByRole('button', { name: '本周周报' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: '重试' }));
+    await waitFor(() => expect(mocks.loadWeeklyReportData).toHaveBeenCalledTimes(2));
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭' }));
+    await act(async () => finish(sampleReportData));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
   it('S4-11: renders non-blank structured TodayCommandCenter skeleton on frame 0 and memoizes normalized stats', () => {

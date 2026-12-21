@@ -47,7 +47,7 @@ vi.mock('i18next', () => {
 });
 
 vi.mock('@/utils/fileManager', () => ({
-  fileManager: { saveTextFile: vi.fn() },
+  fileManager: { saveTextFile: vi.fn(), pickSingleFile: vi.fn(), readTextFile: vi.fn() },
 }));
 
 vi.mock('@/components/UnifiedNotification', () => ({
@@ -56,12 +56,20 @@ vi.mock('@/components/UnifiedNotification', () => ({
 
 vi.mock('@/features/chat/api/sessionBrowserApi', () => ({
   exportChatSession: vi.fn(),
+  exportConversationSnapshotMeta: vi.fn(),
+  exportConversationSnapshotMessages: vi.fn(),
+  importConversationSnapshot: vi.fn(),
 }));
 
 import { fileManager } from '@/utils/fileManager';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { exportChatSession } from '@/features/chat/api/sessionBrowserApi';
-import { exportSessionToFile } from '@/features/chat/components/session-browser/sessionExport';
+import {
+  exportChatSession, exportConversationSnapshotMeta, exportConversationSnapshotMessages,
+  importConversationSnapshot, type ConversationSnapshotMeta, type ConversationSnapshotChunk,
+} from '@/features/chat/api/sessionBrowserApi';
+import {
+  exportSessionToFile, exportConversationSnapshotToFile, importConversationSnapshotFromFile,
+} from '@/features/chat/components/session-browser/sessionExport';
 
 const mockedExport = vi.mocked(exportChatSession);
 const mockedSave = vi.mocked(fileManager.saveTextFile);
@@ -136,6 +144,7 @@ describe('exportSessionToFile', () => {
     );
 
     // 纯空白标题 trim 后为空 → 回退 sessionId
+    mockedExport.mockResolvedValue(exportResponse({ sessionId: 'sess-3' }));
     await exportSessionToFile({ sessionId: 'sess-3', title: '   ' });
     expect(mockedSave).toHaveBeenLastCalledWith(
       expect.objectContaining({ defaultFileName: 'sess-3.md' })
@@ -167,5 +176,169 @@ describe('exportSessionToFile', () => {
     await exportSessionToFile({ sessionId: 'sess-1', title: 'T' });
 
     expect(mockedNotify).toHaveBeenCalledWith('error', expect.stringContaining('disk full'));
+  });
+
+  it.each([{ sessionId: 'other' }, { format: 'json' as const }, { content: '' }, { messageCount: -1 }])(
+    'does not save a mismatched or incomplete reply %j', async (reply) => {
+      mockedExport.mockResolvedValue(exportResponse(reply));
+      mockedSave.mockResolvedValue({ canceled: false, path: '/tmp/out.md' });
+      await exportSessionToFile({ sessionId: 'sess-1' });
+      expect(mockedSave).not.toHaveBeenCalled();
+      expect(mockedNotify).toHaveBeenCalledWith('error', expect.any(String));
+    },
+  );
+
+  it('binds the name and bytes to the request, isolates other sessions, and allows retry after cancellation', async () => {
+    let release!: (value: ReturnType<typeof exportResponse>) => void;
+    mockedExport.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+      .mockImplementation(async ({ sessionId }) => exportResponse({ sessionId, content: sessionId }));
+    mockedSave.mockResolvedValue({ canceled: true });
+    const request = { sessionId: 'sess-1', title: 'First' };
+    const first = exportSessionToFile(request);
+    const duplicate = exportSessionToFile(request);
+    request.sessionId = 'sess-2';
+    request.title = 'Second';
+    await exportSessionToFile(request);
+    release(exportResponse({ content: 'first body' }));
+    await Promise.all([first, duplicate]);
+    expect(mockedSave.mock.calls.map(([file]) => [file.defaultFileName, file.content])).toEqual([
+      ['Second.md', 'sess-2'], ['First.md', 'first body'],
+    ]);
+    expect(mockedNotify).not.toHaveBeenCalled();
+    await exportSessionToFile({ sessionId: 'sess-1' });
+    expect(mockedSave).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps long Unicode filenames valid, protects the extension and sanitizes fallback IDs', async () => {
+    const id = '../unsafe\\id';
+    mockedExport.mockResolvedValue(exportResponse({ sessionId: id }));
+    mockedSave.mockResolvedValue({ canceled: true });
+    for (const title of ['题🙂'.repeat(120), 'CON', '.\n.\u0000danger\u202E', '...']) {
+      await exportSessionToFile({ sessionId: id, title });
+      const name = mockedSave.mock.lastCall![0].defaultFileName!;
+      expect(name).toMatch(/\.md$/);
+      expect(name).not.toMatch(/^\.|^CON\.|[\\/\p{Cc}\u202E\uFFFD]/u);
+      expect(new TextEncoder().encode(name).length).toBeLessThanOrEqual(255);
+      expect(() => encodeURIComponent(name)).not.toThrow();
+    }
+  });
+
+  it('does not report success when the save API returns no path', async () => {
+    mockedExport.mockResolvedValue(exportResponse());
+    mockedSave.mockResolvedValue({ canceled: false });
+    await exportSessionToFile({ sessionId: 'sess-1' });
+    expect(mockedNotify).toHaveBeenCalledWith('error', expect.any(String));
+  });
+});
+
+const meta: ConversationSnapshotMeta = {
+  format: 'deepstudent-conversation-snapshot', version: 1, appVersion: '1', exportedAt: 'now',
+  session: { id: 'sess-1', mode: 'chat', persistStatus: 'active', createdAt: 'then', updatedAt: 'now' },
+  sessionState: null, messageCount: 2, pageSize: 1,
+};
+function page(id: string, nextOffset: number | null) {
+  return {
+    messages: [{ id, sessionId: 'sess-1', role: 'user' as const, blockIds: ['blk-' + id], timestamp: 1 }],
+    blocks: [{ id: 'blk-' + id, messageId: id, type: 'content', status: 'success', content: 'text ' + id }],
+    nextOffset,
+  };
+}
+
+describe('conversation snapshots', () => {
+  const readMeta = vi.mocked(exportConversationSnapshotMeta);
+  const readPage = vi.mocked(exportConversationSnapshotMessages);
+  beforeEach(() => {
+    vi.resetAllMocks();
+    readMeta.mockResolvedValue(meta);
+    mockedSave.mockResolvedValue({ canceled: false, path: '/tmp/out.deepstudent.json' });
+  });
+
+  it('writes a complete migration file in page order and counts even tied timestamps correctly', async () => {
+    readPage.mockResolvedValueOnce(page('one', 1)).mockResolvedValueOnce(page('two', null));
+    await exportConversationSnapshotToFile({ sessionId: 'sess-1', title: '数学' });
+    expect(readPage.mock.calls).toEqual([['sess-1', 0, 1], ['sess-1', 1, 1]]);
+    const saved = mockedSave.mock.calls[0]![0];
+    expect(saved.defaultFileName).toBe('数学.deepstudent.json');
+    expect(JSON.parse(saved.content)).toMatchObject({
+      format: meta.format, version: 1, session: meta.session,
+      messages: [{ id: 'one' }, { id: 'two' }], blocks: [{ messageId: 'one' }, { messageId: 'two' }],
+    });
+    expect(mockedNotify).toHaveBeenCalledWith('success', expect.stringContaining('2'));
+  });
+
+  it('exports an empty conversation with an explicit zero count', async () => {
+    readMeta.mockResolvedValue({ ...meta, messageCount: 0 });
+    readPage.mockResolvedValue({ messages: [], blocks: [], nextOffset: null });
+    await exportConversationSnapshotToFile({ sessionId: 'sess-1' });
+    expect(JSON.parse(mockedSave.mock.calls[0]![0].content)).toMatchObject({ messages: [], blocks: [] });
+    expect(mockedNotify).toHaveBeenCalledWith('success', expect.stringContaining('0'));
+  });
+
+  it.each([
+    ['early end', page('one', null), page('two', null)],
+    ['backwards offset', page('one', 0), page('two', null)],
+    ['skipped offset', page('one', 2), page('two', null)],
+    ['stalled empty page', { messages: [], blocks: [], nextOffset: 0 }, page('two', null)],
+    ['duplicate message', page('one', 1), page('one', null)],
+    ['missing block', page('one', 1), { ...page('two', null), blocks: [] }],
+    ['reused block ID', page('one', 1), { ...page('two', null), blocks: [{ ...page('two', null).blocks[0]!, id: 'blk-one' }] }],
+    ['orphan block', page('one', 1), { ...page('two', null), blocks: page('other', null).blocks }],
+    ['wrong session', page('one', 1), { ...page('two', null), messages: [{ ...page('two', null).messages[0]!, sessionId: 'other' }] }],
+  ] satisfies [string, ConversationSnapshotChunk, ConversationSnapshotChunk][])('does not save a partial or mixed conversation on %s', async (_, first, second) => {
+    readPage.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    await exportConversationSnapshotToFile({ sessionId: 'sess-1' });
+    expect(mockedSave).not.toHaveBeenCalled();
+    expect(mockedNotify).toHaveBeenCalledWith('error', expect.any(String));
+    if (first.nextOffset !== 1) expect(readPage).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a conversation changed during pagination, even when the row count stays the same', async () => {
+    readMeta.mockResolvedValueOnce(meta).mockResolvedValueOnce({ ...meta, session: { ...meta.session, updatedAt: 'later' } });
+    readPage.mockResolvedValueOnce(page('one', 1)).mockResolvedValueOnce(page('two', null));
+    await exportConversationSnapshotToFile({ sessionId: 'sess-1' });
+    expect(mockedSave).not.toHaveBeenCalled();
+    expect(mockedNotify).toHaveBeenCalledWith('error', expect.any(String));
+  });
+
+  it('rejects an oversized snapshot before saving, including UTF-8 exceeding the import limit', async () => {
+    readMeta.mockResolvedValueOnce({ ...meta, messageCount: 100_001 });
+    await exportConversationSnapshotToFile({ sessionId: 'sess-1' });
+    expect(readPage).not.toHaveBeenCalled();
+    const large = page('long', null);
+    large.blocks[0]!.content = '题'.repeat(Math.ceil(50 * 1024 * 1024 / 3));
+    readMeta.mockResolvedValueOnce({ ...meta, messageCount: 1 });
+    readPage.mockResolvedValueOnce(large);
+    await exportConversationSnapshotToFile({ sessionId: 'sess-1' });
+    expect(mockedSave).not.toHaveBeenCalled();
+    expect(mockedNotify.mock.calls.map(([type]) => type)).toEqual(['error', 'error']);
+  });
+
+  it('restarts at page zero after failure and stays silent when the snapshot dialog is canceled', async () => {
+    readPage.mockResolvedValueOnce(page('one', 1)).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(page('one', 1)).mockResolvedValueOnce(page('two', null));
+    mockedSave.mockResolvedValueOnce({ canceled: true });
+    await exportConversationSnapshotToFile({ sessionId: 'sess-1' });
+    expect(mockedSave).not.toHaveBeenCalled();
+    expect(mockedNotify).toHaveBeenCalledWith('error', expect.stringContaining('offline'));
+    await exportConversationSnapshotToFile({ sessionId: 'sess-1' });
+    expect(readPage.mock.calls.map(([, offset]) => offset)).toEqual([0, 1, 0, 1]);
+    expect(mockedSave).toHaveBeenCalledOnce();
+    expect(mockedNotify).toHaveBeenCalledOnce();
+  });
+
+  it('does not discard import warnings or announce unqualified success for a partial import', async () => {
+    vi.mocked(fileManager.pickSingleFile).mockResolvedValue('/tmp/partial.deepstudent.json');
+    vi.mocked(fileManager.readTextFile).mockResolvedValue('{}');
+    vi.mocked(importConversationSnapshot).mockResolvedValue({
+      sessionId: 'imported', messageCount: 1, blockCount: 1, warnings: ['1 skipped block'],
+    });
+    const dispatch = vi.spyOn(window, 'dispatchEvent');
+    try {
+      await importConversationSnapshotFromFile();
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: 'chat-v2:sessions-updated' }));
+      expect(mockedNotify).toHaveBeenCalledWith('warning', expect.stringContaining('1 skipped block'));
+    } finally {
+      dispatch.mockRestore();
+    }
   });
 });

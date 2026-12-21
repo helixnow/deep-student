@@ -7,6 +7,58 @@ import type { ApiConfig__De, LLMManager } from '../api.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 
 describe('OCR model service (mod.rs:7006–7709)', () => {
+  const system = { configId: '__system_ocr__', model: 'system', engineType: 'system_ocr', name: 'System' };
+  const remote = { configId: 'vision', model: 'vision', engineType: 'generic_vlm', name: 'Vision' };
+  function freeTextService(raw: string | null, options: {
+    legacy?: string; supported?: boolean; offline?: boolean; enabled?: boolean;
+  } = {}) {
+    const values = new Map<string, string>();
+    if (raw !== null) values.set('ocr.available_models', raw);
+    if (options.legacy) values.set('ocr.engine_type', options.legacy);
+    const config = makeConfig({ id: 'vision', model: 'vision', isMultimodal: true, enabled: options.enabled ?? true });
+    const llm = {
+      getApiConfigs: async () => {
+        if (options.offline) throw new Error('catalog unavailable');
+        return [config];
+      },
+      getModelAssignments: async () => ({ exam_sheet_ocr_model_config_id: 'vision' }),
+    };
+    return createOcrModelsService({ get: (key: string) => values.get(key) ?? null } as SettingsStore,
+      llm as unknown as LLMManager, () => options.supported ?? true);
+  }
+
+  it.each([
+    { raw: null }, { raw: '{' }, { raw: null, legacy: 'system_ocr' },
+    { raw: JSON.stringify([system]), offline: true },
+    { raw: JSON.stringify([remote, system]), offline: true },
+  ])('uses available system OCR for free text even without a readable API catalog (%#)', async options => {
+    const service = freeTextService(options.raw, options);
+    expect(await service.inspectFreeTextOcrAvailable()).toBe(true);
+    expect(await service.getFreeTextOcrCandidatesByPriority()).toEqual([{ kind: 'systemOcr' }]);
+  });
+
+  it.each([
+    { raw: '[]' },
+    { raw: JSON.stringify([{ ...system, enabled: false }]) },
+    { raw: JSON.stringify([system]), supported: false },
+    { raw: JSON.stringify([{ ...remote, enabled: false }]) },
+    { raw: JSON.stringify([remote]), enabled: false },
+    { raw: null, enabled: false, legacy: 'generic_vlm' },
+  ])('does not bypass disabled free-text OCR through the legacy single-model selector (%#)', async options => {
+    const service = freeTextService(options.raw, options);
+    expect(await service.inspectFreeTextOcrAvailable()).toBe(false);
+    await expect(service.getFreeTextOcrCandidatesByPriority()).rejects.toMatchObject({ error_type: 'Configuration' });
+  });
+
+  it('retains an enabled legacy remote assignment and a configured mixed chain', async () => {
+    const legacy = freeTextService(null, { legacy: 'generic_vlm' });
+    expect(await legacy.getFreeTextOcrCandidatesByPriority()).toMatchObject([{ kind: 'remote', config: { id: 'vision' } }]);
+    const mixed = freeTextService(JSON.stringify([system, remote]));
+    expect(await mixed.getFreeTextOcrCandidatesByPriority()).toEqual(expect.arrayContaining([
+      { kind: 'systemOcr' }, expect.objectContaining({ kind: 'remote' }),
+    ]));
+  });
+
   it('publishes the live settings candidate resolver and preserves disabled fallback semantics', async () => {
     const values = new Map<string, string>();
     values.set('ocr.available_models', JSON.stringify([{ configId: 'vision', model: 'vision', engineType: 'generic_vlm', name: 'Vision' }]));

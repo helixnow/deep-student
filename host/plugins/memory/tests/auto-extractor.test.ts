@@ -3,6 +3,7 @@ import {
   buildExtractionPrompt, parseExtractionResponseFull, shouldSkipExtraction, truncateExtractionInput,
   valuesToActivities, valuesToCandidates,
 } from '../src/auto-extractor.ts';
+import { groundedResponse } from '../src/extraction-evidence.ts';
 import { parseFlushResponse } from '../src/compaction-flush.ts';
 import { containsSensitivePattern } from '../src/json.ts';
 
@@ -10,7 +11,10 @@ describe('auto_extractor', () => {
   it('drops file inventory while retaining an independent study preference on both extraction paths', () => {
     const facts = [{ title: '待导入文件清单', content: '讲义 A、练习 B' },
       { title: '未入库文件列表', content: '课堂录音' }, { title: '学习偏好', content: '喜欢先复习错题' }];
-    const raw = JSON.stringify({ facts });
+    const user = '我喜欢先复习错题。未入库文件列表见下。';
+    const response = JSON.stringify({facts: facts.map((f,i) => i < 2 ? {...f,decision:'skip'}
+      : {...f,decision:'retain',evidence:['喜欢先复习错题']}),activities:[]});
+    const raw = groundedResponse(response, [user], user, 'extraction');
     expect(parseExtractionResponseFull(raw).candidates.map(f => f.title)).toEqual(['学习偏好']);
     expect(parseFlushResponse(raw).facts.map(f => f.title)).toEqual(['学习偏好']);
   });

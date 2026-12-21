@@ -32,6 +32,7 @@ export interface EpubTocEntry {
 export interface EpubBookModel {
   title: string;
   author?: string;
+  language?: string;
   chapters: EpubChapter[];
   toc: EpubTocEntry[];
   zip: JSZip;
@@ -59,6 +60,8 @@ export interface EpubSearchResult {
   chapterIndex: number;
   title: string;
   excerpt: string;
+  matchStart: number;
+  matchLength: number;
   /** Ordinal of this match inside its chapter (0-based), used to focus the hit. */
   matchIndex: number;
 }
@@ -97,8 +100,15 @@ function decodeUriPath(path: string): string {
   }
 }
 
+function fragmentOf(href: string): string | undefined {
+  const hash = href.indexOf('#');
+  return hash < 0 ? undefined : decodeUriPath(href.slice(hash + 1));
+}
+
 function resolveArchivePath(basePath: string, href: string): string {
-  const path = href.split('#')[0]?.split('?')[0] ?? '';
+  const path = href.trim().split('#')[0]?.split('?')[0] ?? '';
+  if (!path) return basePath;
+  if (path.startsWith('/')) return normalizePath(decodeUriPath(path));
   return normalizePath(`${directoryOf(basePath)}${decodeUriPath(path)}`);
 }
 
@@ -163,12 +173,74 @@ function chapterTitle(html: string, fallback: string): string {
   return textContent(document.body.querySelector('h1, h2')) || textContent(document.querySelector('title')) || fallback;
 }
 
-function chapterText(html: string): string {
-  const document = new DOMParser().parseFromString(html, 'text/html');
-  // Keep <svg> subtrees: publishers put real text inside SVG (cover titles,
-  // decorated headings) and it must stay searchable.
-  document.querySelectorAll('script, style').forEach((node) => node.remove());
-  return textContent(document.body);
+interface SearchSpan {
+  node: Text;
+  start: number;
+}
+
+// Index and highlight the same text, including phrases split by emphasis or a
+// link. Keep raw offsets so DOM ranges remain valid after whitespace folding.
+function chapterText(document: Document, spans?: SearchSpan[]): string {
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const chunks: string[] = [];
+  let lastBlock: Element | null = null;
+  let length = 0;
+  for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    const parent = node.parentElement;
+    if (!parent || parent.closest('script,style,title,iframe,object,form,template,[hidden]')) continue;
+    const block = parent.closest('p,div,li,td,th,h1,h2,h3,h4,h5,h6,pre,blockquote,section,body');
+    if (length && block !== lastBlock) {
+      chunks.push(' ');
+      length += 1;
+    }
+    lastBlock = block;
+    spans?.push({ node, start: length });
+    chunks.push(node.data);
+    length += node.length;
+  }
+  return chunks.join('');
+}
+
+function searchPattern(query: string): RegExp {
+  const words = query.trim().split(/\s+/).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return new RegExp(words.join('\\s+'), 'giu');
+}
+
+/** Each logical hit may cover several inline nodes. Keep SVG text in its own namespace. */
+export function markEpubSearchHits(document: Document, query: string, limit: number): Element[][] {
+  if (!query.trim() || !document.body) return [];
+  const spans: SearchSpan[] = [];
+  const text = chapterText(document, spans);
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (const match of text.matchAll(searchPattern(query))) {
+    ranges.push({ start: match.index, end: match.index + match[0].length });
+    if (ranges.length >= limit) break;
+  }
+  const hits: Element[][] = ranges.map(() => []);
+  // Split from the end so all remaining offsets still refer to the original node.
+  let last = ranges.length - 1;
+  for (let i = spans.length - 1; i >= 0 && last >= 0; i--) {
+    const { node, start } = spans[i];
+    const end = start + node.length;
+    while (last >= 0 && ranges[last].start >= end) last--;
+    for (let j = last; j >= 0 && ranges[j].end > start; j--) {
+      if (node.parentElement?.closest('svg')) {
+        hits[j].push(node.parentElement);
+        continue;
+      }
+      const from = Math.max(start, ranges[j].start);
+      const to = Math.min(end, ranges[j].end);
+      if (from >= to) continue;
+      const target = node.splitText(from - start);
+      target.splitText(to - from);
+      const mark = document.createElement('mark');
+      mark.setAttribute('data-epub-search', '');
+      target.replaceWith(mark);
+      mark.append(target);
+      hits[j].push(mark);
+    }
+  }
+  return hits.map(parts => parts.reverse());
 }
 
 function tocFromNav(
@@ -198,7 +270,7 @@ function tocFromNav(
     entries.push({
       title: textContent(anchor) || `Chapter ${chapterIndex + 1}`,
       chapterIndex,
-      fragment: href.includes('#') ? href.slice(href.indexOf('#') + 1) : undefined,
+      fragment: fragmentOf(href),
       depth: Math.max(0, depth - 1),
     });
   }
@@ -226,7 +298,7 @@ function tocFromNcx(
     entries.push({
       title: textContent(point.getElementsByTagNameNS('*', 'navLabel')[0]) || `Chapter ${chapterIndex + 1}`,
       chapterIndex,
-      fragment: src.includes('#') ? src.slice(src.indexOf('#') + 1) : undefined,
+      fragment: fragmentOf(src),
       depth,
     });
   }
@@ -268,18 +340,32 @@ export async function loadEpubBook(base64Content: string): Promise<EpubBookModel
   const navItem = Array.from(manifest.values()).find((item) => item.properties.split(/\s+/).includes('nav'));
   const ncxItem = Array.from(manifest.values()).find((item) => item.mediaType === 'application/x-dtbncx+xml');
   let toc: EpubTocEntry[] = [];
-  if (navItem) toc = tocFromNav(await readZipText(zip, navItem.href), navItem.href, chapterIndexByPath);
-  if (!toc.length && ncxItem) toc = tocFromNcx(await readZipText(zip, ncxItem.href), ncxItem.href, chapterIndexByPath);
+  // Optional navigation can be missing or malformed in otherwise readable books.
+  for (const item of [navItem, ncxItem]) {
+    if (!item) continue;
+    try {
+      const parse = item === navItem ? tocFromNav : tocFromNcx;
+      toc = parse(await readZipText(zip, item.href), item.href, chapterIndexByPath);
+      if (toc.length) break;
+    } catch {
+      // Try the next index, then fall back to the spine in reading order.
+    }
+  }
   if (!toc.length) {
     for (const [chapterIndex, chapter] of chapters.entries()) {
-      const html = await readZipText(zip, chapter.path);
-      chapter.title = chapterTitle(html, chapter.title);
+      try {
+        chapter.title = chapterTitle(await readZipText(zip, chapter.path), chapter.title);
+      } catch {
+        // Keep the chapter number stable. Opening this entry offers retry/skip.
+      }
       toc.push({ title: chapter.title, chapterIndex, depth: 0 });
     }
   } else {
+    const namedChapters = new Set<number>();
     for (const entry of toc) {
-      if (entry.depth === 0 && chapters[entry.chapterIndex]?.title.startsWith('Chapter ')) {
+      if (entry.depth === 0 && !namedChapters.has(entry.chapterIndex)) {
         chapters[entry.chapterIndex].title = entry.title;
+        namedChapters.add(entry.chapterIndex);
       }
     }
   }
@@ -287,6 +373,7 @@ export async function loadEpubBook(base64Content: string): Promise<EpubBookModel
   return {
     title: textContent(opf.getElementsByTagNameNS('*', 'title')[0]) || 'EPUB',
     author: textContent(opf.getElementsByTagNameNS('*', 'creator')[0]) || undefined,
+    language: textContent(opf.getElementsByTagNameNS('*', 'language')[0]) || undefined,
     chapters,
     toc,
     zip,
@@ -304,28 +391,36 @@ function mimeTypeForPath(path: string): string {
   return types[extension ?? ''] ?? 'application/octet-stream';
 }
 
-async function resourceUrl(zip: JSZip, chapterPath: string, href: string, urls: string[]): Promise<string | null> {
+async function resourceUrl(zip: JSZip, chapterPath: string, href: string, urls: Map<string, string>): Promise<string | null> {
+  href = href.trim();
+  if (!href) return null;
   if (/^(?:data:|blob:|#)/i.test(href)) return href;
   if (/^[a-z][a-z\d+.-]*:/i.test(href) || href.startsWith('//')) return null;
   const path = resolveArchivePath(chapterPath, href);
   const file = findZipFile(zip, path);
   if (!file) return null;
+  const fragment = href.includes('#') ? href.slice(href.indexOf('#')) : '';
+  const existing = urls.get(file.name);
+  if (existing) return existing + fragment;
   // JSZip 类型返回裸 Uint8Array；TS 5.7+ 的 BlobPart 要求 ArrayBuffer 背书的
   // 视图（排除 SharedArrayBuffer），运行时值满足该约束，收窄为 BlobPart。
   const blob = new Blob([(await file.async('uint8array')) as BlobPart], { type: mimeTypeForPath(path) });
   const url = URL.createObjectURL(blob);
-  urls.push(url);
-  return url;
+  urls.set(file.name, url);
+  return url + fragment;
 }
 
-async function rewriteCssUrls(css: string, zip: JSZip, cssPath: string, urls: string[]): Promise<string> {
-  const matches = Array.from(css.matchAll(/url\(\s*(['"]?)([^)'"\s]+)\1\s*\)/gi));
-  let rewritten = css.replace(/@import[^;]+;?/gi, '');
-  for (const match of matches) {
-    const replacement = await resourceUrl(zip, cssPath, match[2], urls);
-    rewritten = rewritten.replace(match[0], replacement ? `url("${replacement}")` : 'none');
+async function rewriteCssUrls(css: string, zip: JSZip, cssPath: string, urls: Map<string, string>): Promise<string> {
+  const source = css.replace(/@import[^;]+;?/gi, '');
+  const pattern = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s)'"]+))\s*\)/gi;
+  let rewritten = '';
+  let offset = 0;
+  for (const match of source.matchAll(pattern)) {
+    const replacement = await resourceUrl(zip, cssPath, match[1] ?? match[2] ?? match[3], urls);
+    rewritten += source.slice(offset, match.index) + (replacement ? `url("${replacement}")` : 'none');
+    offset = match.index + match[0].length;
   }
-  return rewritten.replace(/expression\s*\(|behavior\s*:|-moz-binding\s*:/gi, 'blocked(');
+  return (rewritten + source.slice(offset)).replace(/expression\s*\(|behavior\s*:|-moz-binding\s*:/gi, 'blocked(');
 }
 
 /**
@@ -373,6 +468,23 @@ export async function renderEpubChapter(
   chapterIndex: number,
   options: EpubRenderOptions
 ): Promise<RenderedEpubChapter> {
+  const urls = new Map<string, string>();
+  try {
+    const srcDoc = await renderChapterDocument(book, chapterIndex, options, urls);
+    return { srcDoc, objectUrls: Array.from(urls.values()) };
+  } catch (error) {
+    // No prepared frame will take ownership if a later ZIP entry fails.
+    for (const url of urls.values()) URL.revokeObjectURL(url);
+    throw error;
+  }
+}
+
+async function renderChapterDocument(
+  book: EpubBookModel,
+  chapterIndex: number,
+  options: EpubRenderOptions,
+  objectUrls: Map<string, string>
+): Promise<string> {
   const { theme, fontScale } = options;
   const fontFamily = options.fontFamily ?? 'book';
   const lineHeight = options.lineHeight ?? 1.75;
@@ -381,7 +493,9 @@ export async function renderEpubChapter(
   if (!chapter) throw new Error('EPUB chapter is unavailable');
   const chapterHtml = await readZipText(book.zip, chapter.path);
   const document = new DOMParser().parseFromString(chapterHtml, 'text/html');
-  const objectUrls: string[] = [];
+  const html = document.documentElement;
+  const language = html.getAttribute('xml:lang') || book.language;
+  if (!html.lang && language) html.lang = language;
 
   document.querySelectorAll('script, iframe, frame, object, embed, form, base, meta[http-equiv]').forEach((node) => node.remove());
   for (const element of Array.from(document.querySelectorAll('*'))) {
@@ -392,12 +506,41 @@ export async function renderEpubChapter(
     }
   }
 
+  // Embedded CSS is relative to the chapter; linked CSS is relative to its own file.
+  for (const style of Array.from(document.querySelectorAll('style'))) {
+    style.textContent = await rewriteCssUrls(style.textContent ?? '', book.zip, chapter.path, objectUrls);
+  }
+  for (const element of Array.from(document.querySelectorAll('[style]'))) {
+    const css = element.getAttribute('style') ?? '';
+    if (/url\(/i.test(css)) element.setAttribute('style', await rewriteCssUrls(css, book.zip, chapter.path, objectUrls));
+  }
   for (const link of Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"][href]'))) {
     const cssPath = resolveArchivePath(chapter.path, link.getAttribute('href') ?? '');
     const css = await readZipText(book.zip, cssPath, false);
     const style = document.createElement('style');
     style.textContent = css ? await rewriteCssUrls(css, book.zip, cssPath, objectUrls) : '';
     link.replaceWith(style);
+  }
+
+  // A native picture/srcset candidate takes precedence over img.src. Resolve
+  // the candidates too, retaining density/width descriptors and data URL commas.
+  for (const element of Array.from(document.querySelectorAll('img[srcset], source[srcset]'))) {
+    const candidates: string[] = [];
+    let rest = element.getAttribute('srcset')?.trim() ?? '';
+    while (rest) {
+      const token = /^\S+/.exec(rest)![0];
+      rest = rest.slice(token.length).trimStart();
+      let descriptor = '';
+      if (!token.endsWith(',')) {
+        const comma = rest.indexOf(',');
+        descriptor = (comma < 0 ? rest : rest.slice(0, comma)).trim();
+        rest = comma < 0 ? '' : rest.slice(comma + 1).trimStart();
+      }
+      const url = await resourceUrl(book.zip, chapter.path, token.replace(/,+$/, ''), objectUrls);
+      if (url) candidates.push(descriptor ? `${url} ${descriptor}` : url);
+    }
+    if (candidates.length) element.setAttribute('srcset', candidates.join(', '));
+    else element.removeAttribute('srcset');
   }
 
   const resourceAttributes: Array<[string, string]> = [
@@ -450,6 +593,7 @@ export async function renderEpubChapter(
     body { max-width: 48rem; margin: 0 auto; padding: 2.75rem ${paddingInline}rem 5.5rem; overflow-wrap: anywhere; text-rendering: optimizeLegibility; -webkit-hyphens: auto; hyphens: auto; }
     body, body :where(p, li, blockquote, dd) { line-height: ${lineHeight} !important; }${fontFamilyCss}
     img, svg, video { max-width: 100%; height: auto; }
+    audio { max-width: 100%; }
     /* 宽表格/代码块在窄 iframe 内自身横向滚动，避免撑破正文横向溢出 */
     table { max-width: 100%; border-collapse: collapse; display: block; overflow-x: auto; }
     pre { overflow-x: auto; max-width: 100%; }
@@ -457,7 +601,7 @@ export async function renderEpubChapter(
     ::selection { background: ${palette.highlight}; }
     mark[data-epub-search] { padding: 0 1px; border-radius: 2px; color: inherit; background: ${palette.highlight}; }
     mark[data-epub-search][data-current] { background: ${palette.activeHighlight}; }
-    @media (max-width: 640px) { body { padding: 1.5rem 1.25rem 4rem; } }
+    @media (max-width: 640px) { body { padding: 1.5rem min(${(0.5 + pageMargin * 1.875).toFixed(2)}rem, 15vw) 4rem; } }
     /* 书本常自带 text-align:justify；窄栏里一行只放几个词，两端对齐会把词间距拉成大空洞 */
     @media (max-width: 480px) { body :where(p, li, blockquote, dd, div) { text-align: start !important; } }
   `;
@@ -467,7 +611,7 @@ export async function renderEpubChapter(
   csp.content = "default-src 'none'; img-src blob: data:; media-src blob: data:; font-src blob: data:; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'";
   document.head.prepend(csp);
 
-  return { srcDoc: `<!doctype html>${document.documentElement.outerHTML}`, objectUrls };
+  return `<!doctype html>${document.documentElement.outerHTML}`;
 }
 
 const chapterTextCache = new WeakMap<JSZip, Map<string, string>>();
@@ -480,35 +624,39 @@ async function cachedChapterText(zip: JSZip, path: string): Promise<string> {
   }
   const hit = cache.get(path);
   if (hit !== undefined) return hit;
-  const text = chapterText(await readZipText(zip, path));
+  const html = await readZipText(zip, path);
+  const text = chapterText(new DOMParser().parseFromString(html, 'text/html'));
   cache.set(path, text);
   return text;
 }
 
-export async function searchEpubBook(book: EpubBookModel, query: string): Promise<EpubSearchResult[]> {
-  const normalized = query.trim().toLocaleLowerCase();
-  if (!normalized) return [];
+export async function searchEpubBook(
+  book: EpubBookModel,
+  query: string,
+  signal?: AbortSignal,
+): Promise<EpubSearchResult[]> {
+  if (!query.trim()) return [];
+  const pattern = searchPattern(query);
   const results: EpubSearchResult[] = [];
   for (const [chapterIndex, chapter] of book.chapters.entries()) {
-    if (results.length >= EPUB_SEARCH_RESULT_LIMIT) break;
+    if (signal?.aborted || results.length >= EPUB_SEARCH_RESULT_LIMIT) break;
     const text = await cachedChapterText(book.zip, chapter.path);
-    const lower = text.toLocaleLowerCase();
-    // Locale lowercasing can change string length; when it does, slice excerpts
-    // from the lowercased text so offsets always stay valid.
-    const source = lower.length === text.length ? text : lower;
+    if (signal?.aborted) break;
     let matchIndex = 0;
-    let offset = lower.indexOf(normalized);
-    while (offset >= 0 && results.length < EPUB_SEARCH_RESULT_LIMIT) {
+    for (const match of text.matchAll(pattern)) {
+      const offset = match.index;
       const start = Math.max(0, offset - 50);
-      const end = Math.min(source.length, offset + normalized.length + 90);
+      const end = Math.min(text.length, offset + match[0].length + 90);
+      const prefix = start > 0 ? '...' : '';
       results.push({
         chapterIndex,
         title: chapter.title,
-        excerpt: `${start > 0 ? '...' : ''}${source.slice(start, end)}${end < source.length ? '...' : ''}`,
-        matchIndex,
+        excerpt: prefix + text.slice(start, end) + (end < text.length ? '...' : ''),
+        matchStart: prefix.length + offset - start,
+        matchLength: match[0].length,
+        matchIndex: matchIndex++,
       });
-      matchIndex += 1;
-      offset = lower.indexOf(normalized, offset + Math.max(1, normalized.length));
+      if (results.length >= EPUB_SEARCH_RESULT_LIMIT) break;
     }
   }
   return results;
@@ -521,7 +669,7 @@ export function resolveEpubNavigation(
 ): { chapterIndex: number; fragment?: string } | null {
   const currentChapter = book.chapters[currentChapterIndex];
   if (!currentChapter || /^(?:https?:|mailto:|tel:|data:|blob:)/i.test(href) || href.startsWith('//')) return null;
-  const fragment = href.includes('#') ? href.slice(href.indexOf('#') + 1) : undefined;
+  const fragment = fragmentOf(href);
   if (href.startsWith('#')) return { chapterIndex: currentChapterIndex, fragment };
   const path = resolveArchivePath(currentChapter.path, href);
   const chapterIndex = book.chapters.findIndex((chapter) => chapter.path === path);

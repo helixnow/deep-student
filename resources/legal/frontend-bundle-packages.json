@@ -1,6 +1,6 @@
 {
   "generatedBy": "scripts/licenses/collect-frontend-bundle-packages.mjs",
-  "packageLockSha256": "16d841119f58c722a28cc1f029be295b28b39bc0b40bc78402ee2dca438ad388",
+  "packageLockSha256": "b3b89514bb392cbf0bbe381358895a34c99bd04435f7c8ee0515714a51fbf227",
   "packages": [
     {
       "path": "node_modules/@babel/runtime",
@@ -284,7 +284,7 @@
     },
     {
       "path": "node_modules/@milkdown/components",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
@@ -298,14 +298,14 @@
     },
     {
       "path": "node_modules/@milkdown/core",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/crepe",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "asset",
         "bundle"
@@ -313,147 +313,161 @@
     },
     {
       "path": "node_modules/@milkdown/crepe/node_modules/katex",
-      "version": "0.18.7",
+      "version": "0.19.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/ctx",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/exception",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-automd",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-block",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-clipboard",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-cursor",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-diff",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-history",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-indent",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-listener",
-      "version": "7.22.1",
+      "version": "7.26.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/@milkdown/plugin-mdx",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-slash",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-streaming",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-tooltip",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-trailing",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/plugin-upload",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/preset-commonmark",
-      "version": "7.22.1",
+      "version": "7.26.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/@milkdown/preset-commonmark/node_modules/mdast-util-to-markdown",
+      "version": "2.2.6",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/preset-gfm",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/prose",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/transformer",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@milkdown/utils",
-      "version": "7.22.1",
+      "version": "7.26.1",
       "via": [
         "bundle"
       ]
@@ -488,7 +502,7 @@
     },
     {
       "path": "node_modules/@ocavue/utils",
-      "version": "1.7.0",
+      "version": "1.14.0",
       "via": [
         "bundle"
       ]
@@ -1015,35 +1029,35 @@
     },
     {
       "path": "node_modules/@vue/reactivity",
-      "version": "3.5.46",
+      "version": "3.5.48",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@vue/runtime-core",
-      "version": "3.5.46",
+      "version": "3.5.48",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@vue/runtime-dom",
-      "version": "3.5.46",
+      "version": "3.5.48",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@vue/shared",
-      "version": "3.5.46",
+      "version": "3.5.48",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@xyflow/react",
-      "version": "12.11.2",
+      "version": "13.1.0",
       "via": [
         "asset",
         "bundle"
@@ -1051,14 +1065,14 @@
     },
     {
       "path": "node_modules/@xyflow/react/node_modules/zustand",
-      "version": "4.5.7",
+      "version": "5.1.0",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@xyflow/system",
-      "version": "0.0.79",
+      "version": "1.0.2",
       "via": [
         "bundle"
       ]
@@ -1080,6 +1094,20 @@
     {
       "path": "node_modules/abcjs",
       "version": "6.7.0",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/acorn",
+      "version": "8.16.0",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/acorn-jsx",
+      "version": "5.3.2",
       "via": [
         "bundle"
       ]
@@ -1107,6 +1135,20 @@
     },
     {
       "path": "node_modules/ccount",
+      "version": "2.0.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/character-entities-legacy",
+      "version": "3.0.0",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/character-reference-invalid",
       "version": "2.0.1",
       "via": [
         "bundle"
@@ -1519,6 +1561,13 @@
       ]
     },
     {
+      "path": "node_modules/estree-util-visit",
+      "version": "2.0.0",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
       "path": "node_modules/eventemitter3",
       "version": "5.0.4",
       "via": [
@@ -1556,6 +1605,13 @@
     {
       "path": "node_modules/fastdom",
       "version": "1.0.12",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/fflate",
+      "version": "0.8.3",
       "via": [
         "bundle"
       ]
@@ -1682,6 +1738,34 @@
     {
       "path": "node_modules/internmap",
       "version": "2.0.3",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/is-alphabetical",
+      "version": "2.0.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/is-alphanumerical",
+      "version": "2.0.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/is-decimal",
+      "version": "2.0.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/is-hexadecimal",
+      "version": "2.0.1",
       "via": [
         "bundle"
       ]
@@ -1870,6 +1954,34 @@
       ]
     },
     {
+      "path": "node_modules/mdast-util-mdx",
+      "version": "3.0.0",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/mdast-util-mdx-expression",
+      "version": "2.0.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/mdast-util-mdx-jsx",
+      "version": "3.2.0",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/mdast-util-mdxjs-esm",
+      "version": "2.0.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
       "path": "node_modules/mdast-util-phrasing",
       "version": "4.1.0",
       "via": [
@@ -1975,6 +2087,41 @@
       ]
     },
     {
+      "path": "node_modules/micromark-extension-mdx-expression",
+      "version": "3.0.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/micromark-extension-mdx-jsx",
+      "version": "3.0.2",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/micromark-extension-mdx-md",
+      "version": "2.0.0",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/micromark-extension-mdxjs",
+      "version": "3.0.0",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/micromark-extension-mdxjs-esm",
+      "version": "3.0.0",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
       "path": "node_modules/micromark-factory-destination",
       "version": "2.0.1",
       "via": [
@@ -1984,6 +2131,13 @@
     {
       "path": "node_modules/micromark-factory-label",
       "version": "2.0.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/micromark-factory-mdx-expression",
+      "version": "2.0.3",
       "via": [
         "bundle"
       ]
@@ -2047,6 +2201,13 @@
     {
       "path": "node_modules/micromark-util-decode-string",
       "version": "2.0.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/micromark-util-events-to-acorn",
+      "version": "2.0.3",
       "via": [
         "bundle"
       ]
@@ -2154,6 +2315,14 @@
       "path": "node_modules/pako",
       "version": "1.0.11",
       "via": [
+        "bundle",
+        "worker"
+      ]
+    },
+    {
+      "path": "node_modules/parse-entities",
+      "version": "4.0.2",
+      "via": [
         "bundle"
       ]
     },
@@ -2223,14 +2392,14 @@
     },
     {
       "path": "node_modules/prosemirror-changeset",
-      "version": "2.4.1",
+      "version": "2.4.7",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/prosemirror-commands",
-      "version": "1.7.1",
+      "version": "1.7.2",
       "via": [
         "bundle"
       ]
@@ -2251,14 +2420,14 @@
     },
     {
       "path": "node_modules/prosemirror-history",
-      "version": "1.5.0",
+      "version": "1.5.3",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/prosemirror-inputrules",
-      "version": "1.5.1",
+      "version": "1.7.0",
       "via": [
         "bundle"
       ]
@@ -2272,21 +2441,21 @@
     },
     {
       "path": "node_modules/prosemirror-model",
-      "version": "1.25.7",
+      "version": "1.25.13",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/prosemirror-safari-ime-span",
-      "version": "1.0.2",
+      "version": "1.0.4",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/prosemirror-schema-list",
-      "version": "1.5.1",
+      "version": "1.6.1",
       "via": [
         "bundle"
       ]
@@ -2307,14 +2476,14 @@
     },
     {
       "path": "node_modules/prosemirror-transform",
-      "version": "1.12.0",
+      "version": "1.13.0",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/prosemirror-view",
-      "version": "1.41.8",
+      "version": "1.44.4",
       "via": [
         "bundle"
       ]
@@ -2329,6 +2498,13 @@
     {
       "path": "node_modules/react",
       "version": "18.3.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/react-compiler-runtime",
+      "version": "1.0.0",
       "via": [
         "bundle"
       ]
@@ -2468,6 +2644,13 @@
       ]
     },
     {
+      "path": "node_modules/remark-mdx",
+      "version": "3.1.1",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
       "path": "node_modules/remark-parse",
       "version": "11.0.0",
       "via": [
@@ -2526,6 +2709,13 @@
     {
       "path": "node_modules/space-separated-tokens",
       "version": "2.0.2",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/stringify-entities",
+      "version": "4.0.4",
       "via": [
         "bundle"
       ]
@@ -2638,6 +2828,13 @@
     {
       "path": "node_modules/unist-util-position",
       "version": "5.0.0",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/unist-util-position-from-estree",
+      "version": "2.0.0",
       "via": [
         "bundle"
       ]

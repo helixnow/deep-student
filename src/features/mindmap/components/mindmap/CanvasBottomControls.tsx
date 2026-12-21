@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Controls,
+  getNodesBounds,
   useReactFlow,
+  useViewportStore,
   ViewportPortal,
   type Node,
   type OnSelectionChangeParams,
@@ -32,9 +33,11 @@ import type { IStyleTheme } from '../../registry/types';
 import type { LayoutDirection, MindMapNode, MindMapSummaryBrace } from '../../types';
 import type { MindMapStoreApi } from '../../store';
 import type { DropPreviewRect } from '../../utils/dragLayoutPreview';
-import type { ExcerptCanvasDropTarget } from './hooks/useCanvasExcerptDrop';
+import { getNodeScreenBounds, isNodeIntersectingViewport, type ExcerptCanvasDropTarget } from './hooks/useCanvasExcerptDrop';
+import { TOUCH_READING_MIN_ZOOM } from './hooks/touchReadingViewport';
 import { CanvasZoomIndicator } from './CanvasZoomIndicator';
 import { MobileNodeToolbar, type MobileToolbarPanel } from './MobileNodeToolbar';
+import { MobileSelectionToolbar } from './MobileSelectionToolbar';
 import { SummaryBraceOverlay } from './SummaryBraceOverlay';
 
 export interface UseCanvasTouchToolbarOptions {
@@ -43,12 +46,20 @@ export interface UseCanvasTouchToolbarOptions {
   storeApi: MindMapStoreApi;
   isCanvasActive: boolean;
   isCoarsePointer: boolean;
+  touchMultiSelectMode?: boolean;
+  touchMoveTargetPending?: boolean;
   reciteMode: boolean;
   presentationMode?: boolean;
   associatingFromId: string | null;
+  selectedAssociationId?: string | null;
   isDragging: boolean;
+  onCancelDrag?: () => void;
   focusedNodeId: string | null;
+  focusedLayoutNode?: Node;
+  restoreViewport?: boolean;
+  layoutNodeById?: ReadonlyMap<string, Node>;
   selectionLength: number;
+  summaries?: readonly MindMapSummaryBrace[];
   editingNodeId: string | null;
   editingNoteNodeId: string | null;
   prevFocusedNodeIdRef: React.MutableRefObject<string | null>;
@@ -66,12 +77,20 @@ export function useCanvasTouchToolbar({
   storeApi,
   isCanvasActive,
   isCoarsePointer,
+  touchMultiSelectMode = false,
+  touchMoveTargetPending = false,
   reciteMode,
   presentationMode = false,
   associatingFromId,
+  selectedAssociationId,
   isDragging,
+  onCancelDrag,
   focusedNodeId,
+  focusedLayoutNode,
+  restoreViewport,
+  layoutNodeById,
   selectionLength,
+  summaries,
   editingNodeId,
   editingNoteNodeId,
   prevFocusedNodeIdRef,
@@ -79,6 +98,7 @@ export function useCanvasTouchToolbar({
   const [mobileToolbarPanel, setMobileToolbarPanel] = useState<MobileToolbarPanel>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const openedDuringTouchRef = useRef(false);
   const suppressNodeClickRef = useRef(false);
   const lastMobileToolbarNodeIdRef = useRef<string | null>(null);
 
@@ -103,8 +123,10 @@ export function useCanvasTouchToolbar({
 
   const openMobileNodeActions = useCallback(
     (nodeId: string) => {
-      prevFocusedNodeIdRef.current = nodeId;
       const state = storeApi.getState();
+      if (state.touchMultiSelectMode) return;
+      openedDuringTouchRef.current = true;
+      prevFocusedNodeIdRef.current = nodeId;
       state.setSelection([nodeId]);
       state.setFocusedNodeId(nodeId);
       setMobileToolbarPanel('more');
@@ -114,13 +136,33 @@ export function useCanvasTouchToolbar({
 
   const handleContainerTouchStart = useCallback(
     (e: React.TouchEvent) => {
-      if (!isCoarsePointer || reciteMode || presentationMode || associatingFromId) return;
+      openedDuringTouchRef.current = false;
+      suppressNodeClickRef.current = false;
       if (e.touches.length !== 1) {
         cancelLongPress();
+        // 先撤销应用内的拖放意图，防止底层的 dragstop 改树。RF 的多指 touchmove
+        // 会直接中断拖动，跳过 dragstop、自动平移清理，导致下一次拖同一节点失效。
+        onCancelDrag?.();
+        if (isDragging) {
+          // 只结束节点上的 d3-drag，不冒泡到负责双指缩放的画布。d3 通过
+          // changedTouches 的 identifier 匹配手势，部分 WebView 无 TouchEvent 构造器。
+          for (const touch of Array.from(e.touches)) {
+            const node = (touch.target as Element).closest?.('.react-flow__node');
+            node?.dispatchEvent(Object.assign(new Event('touchcancel'), {
+              changedTouches: [touch], touches: [], targetTouches: [],
+            }));
+          }
+        }
         return;
       }
       const target = e.target as HTMLElement;
-      if (target.closest?.('textarea, input, [contenteditable="true"]')) return;
+      // 首指已在空白处时，让新触点直接命中画布。等到第二指 touchstart
+      // 再处理时，浏览器已将它分派给选中节点上的 d3-drag。
+      if (isCoarsePointer && selectionLength > 0 && target.classList?.contains('react-flow__pane')) {
+        canvasContainerRef.current?.setAttribute('data-mm-pane-touch', '');
+      }
+      if (!isCoarsePointer || touchMultiSelectMode || reciteMode || presentationMode || associatingFromId) return;
+      if (target.closest?.('textarea, input, [contenteditable="true"], .mm-collapse-btn')) return;
       const nodeEl = target.closest?.('.react-flow__node');
       const nodeId = nodeEl?.getAttribute('data-id');
       if (!nodeId) return;
@@ -134,11 +176,16 @@ export function useCanvasTouchToolbar({
       }, 450);
     },
     [
+      canvasContainerRef,
+      selectionLength,
       isCoarsePointer,
+      touchMultiSelectMode,
       reciteMode,
       presentationMode,
       associatingFromId,
       cancelLongPress,
+      isDragging,
+      onCancelDrag,
       suppressNextNodeClick,
       openMobileNodeActions,
     ],
@@ -156,75 +203,205 @@ export function useCanvasTouchToolbar({
     [cancelLongPress],
   );
 
-  const handleContainerTouchEnd = useCallback(() => {
-    cancelLongPress();
-  }, [cancelLongPress]);
+  const handleContainerTouchEnd = useCallback(
+    (event: React.TouchEvent) => {
+      if (event.type === 'touchcancel' || event.touches.length === 0) {
+        canvasContainerRef.current?.removeAttribute('data-mm-pane-touch');
+      }
+      if (event.type === 'touchcancel') onCancelDrag?.();
+      // 长按可能把菜单移到手指下方。松手合成的 click 会直接命中菜单或空白处，
+      // 无法只靠节点的 onClick 识别。只消费已打开菜单的本次触摸。
+      if (openedDuringTouchRef.current && event.cancelable) event.preventDefault();
+      openedDuringTouchRef.current = false;
+      cancelLongPress();
+    },
+    [canvasContainerRef, cancelLongPress, onCancelDrag],
+  );
 
-  const showMobileToolbar =
+  const canShowToolbar =
     isCanvasActive &&
     isCoarsePointer &&
-    !!focusedNodeId &&
-    selectionLength <= 1 &&
     !editingNodeId &&
     !editingNoteNodeId &&
     !reciteMode &&
     !presentationMode &&
     !associatingFromId &&
-    !isDragging;
+    !selectedAssociationId;
+  const showMobileToolbar = canShowToolbar && !isDragging && !touchMultiSelectMode && !!focusedNodeId && selectionLength === 1;
+  const showSelectionToolbar = canShowToolbar && touchMultiSelectMode;
+  const revealRestoredGroup = useRef(false);
+
+  useEffect(() => {
+    const state = storeApi.getState();
+    if (!canShowToolbar && state.touchMultiSelectMode) {
+      revealRestoredGroup.current = false;
+      storeApi.setState({ touchMultiSelectMode: false, touchMoveTargetPending: false, touchMoveTargetInvalid: false });
+    } else if (canShowToolbar && state.currentView === 'mindmap' && selectionLength > 1 && !state.touchMultiSelectMode) {
+      // 从大纲切入或撤销移动后，沿用多选，不让下一次轻点重置整组。
+      revealRestoredGroup.current = true;
+      state.setTouchMultiSelectMode(true);
+    }
+  }, [canShowToolbar, selectionLength, storeApi, touchMultiSelectMode]);
 
   useEffect(() => {
     if (!showMobileToolbar) setMobileToolbarPanel(null);
   }, [showMobileToolbar]);
 
-  // 底部工具条出现后若遮挡当前节点则仅上移必要距离
+  // 归纳在分支外侧。只在多选后新增、或点开变宽的输入框时避让，阅读时不跟随平移。
+  const summaryCount = summaries?.length ?? 0;
+  const previousSummaryCount = useRef(summaryCount);
+  const addedSummary = summaryCount === previousSummaryCount.current + 1;
   useEffect(() => {
-    if (!showMobileToolbar || !focusedNodeId) return;
+    previousSummaryCount.current = summaryCount;
+    const canvas = canvasContainerRef.current;
+    if (!canvas || !summaryCount || !isCoarsePointer || !isCanvasActive || reciteMode || presentationMode) return;
+    const reveal = (pill: Element) => {
+      const bounds = canvas.getBoundingClientRect();
+      const rect = pill.getBoundingClientRect();
+      if (!bounds.width || !bounds.height || !rect.width) return;
+      const actions = canvas.querySelector<HTMLElement>('.mm-mobile-selection-toolbar, .mm-canvas-touch-actions');
+      const bottom = (actions?.getBoundingClientRect().top ?? bounds.bottom) - 12;
+      const dx = rect.left < bounds.left + 12
+        ? bounds.left + 12 - rect.left : Math.min(0, bounds.right - 12 - rect.right);
+      const dy = rect.top < bounds.top + 12
+        ? bounds.top + 12 - rect.top : Math.min(0, bottom - rect.bottom);
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+      const viewport = reactFlowInstance.getViewport();
+      void reactFlowInstance.setViewport({ ...viewport, x: viewport.x + dx, y: viewport.y + dy });
+    };
+    if (addedSummary && selectionLength >= 2) {
+      const last = canvas.querySelector<HTMLElement>('.mm-mn5-summary-pill:last-child');
+      if (last && last.dataset.summaryId === summaries?.[summaryCount - 1]?.id) reveal(last);
+    }
+    const onFocus = (event: FocusEvent) => {
+      if (!(event.target instanceof HTMLInputElement)) return;
+      const pill = event.target.closest('.mm-mn5-summary-pill');
+      if (pill) reveal(pill);
+    };
+    canvas.addEventListener('focusin', onFocus);
+    return () => canvas.removeEventListener('focusin', onFocus);
+  }, [addedSummary, canvasContainerRef, isCanvasActive, isCoarsePointer, presentationMode, reactFlowInstance, reciteMode, selectionLength, summaries, summaryCount]);
+
+  // 拖放后分支可能已被裁剪或还在做位移动画。用最终布局定位，只平移越界的距离。
+  const previousBranch = useRef<Node | undefined>(undefined);
+  // 切回导图时保留手势落点。只有新选中、拖放或节点位置改变才需要再次避让。
+  const restoredFocus = useRef(restoreViewport ? focusedNodeId : null);
+  const avoidToolbar = showMobileToolbar || (showSelectionToolbar && !isDragging && !touchMoveTargetPending);
+  useEffect(() => {
+    if (!showMobileToolbar || mobileToolbarPanel || restoredFocus.current !== focusedNodeId) {
+      restoredFocus.current = null;
+    }
+    if (isDragging && touchMultiSelectMode) revealRestoredGroup.current = true;
+    if (addedSummary && touchMultiSelectMode) return;
+    if (!avoidToolbar || (!focusedLayoutNode && !revealRestoredGroup.current)) {
+      previousBranch.current = undefined;
+      return;
+    }
     const frame = requestAnimationFrame(() => {
       const container = canvasContainerRef.current;
-      const toolbar = container?.querySelector<HTMLElement>('.mm-mobile-node-toolbar');
+      const toolbar = container?.querySelector<HTMLElement>(
+        touchMultiSelectMode ? '.mm-mobile-selection-toolbar' : '.mm-mobile-node-toolbar',
+      );
       if (!container || !toolbar) return;
-      const escaped =
-        typeof CSS !== 'undefined' && CSS.escape
-          ? CSS.escape(focusedNodeId)
-          : focusedNodeId.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-      const node = container.querySelector<HTMLElement>(`.react-flow__node[data-id="${escaped}"]`);
-      if (!node) return;
-      const nodeRect = node.getBoundingClientRect();
-      const toolbarRect = toolbar.getBoundingClientRect();
-      const overlap = nodeRect.bottom - (toolbarRect.top - 12);
-      if (overlap <= 0) return;
       const viewport = reactFlowInstance.getViewport();
+      const prev = previousBranch.current;
+      previousBranch.current = focusedLayoutNode;
+      // 大纲切入、拖放结束或撤销改变同一分支位置时找回整组，手动平移时不跟随。
+      const moved = prev && focusedLayoutNode && prev.id === focusedLayoutNode.id &&
+        (prev.position.x !== focusedLayoutNode.position.x || prev.position.y !== focusedLayoutNode.position.y);
+      if (restoredFocus.current && (!prev || (!moved && prev.data.collapsed === focusedLayoutNode?.data.collapsed))) return;
+      restoredFocus.current = null;
+      const restored = (revealRestoredGroup.current || moved) && touchMultiSelectMode && layoutNodeById
+        ? storeApi.getState().selection.flatMap(id => layoutNodeById.get(id) ?? [])
+        : [];
+      revealRestoredGroup.current = false;
+      const bounds = container.getBoundingClientRect();
+      const bottom = bounds.bottom - toolbar.offsetHeight - 12;
+      const top = bounds.top + 12;
+      if (bottom <= top || viewport.zoom < TOUCH_READING_MIN_ZOOM) return;
+      const groupBounds = restored.length ? getNodesBounds(restored) : null;
+      // 整组超出可用空间时优先露出手指抓住的分支。
+      const group = groupBounds && focusedLayoutNode &&
+        (groupBounds.width * viewport.zoom > bounds.width - 24 || groupBounds.height * viewport.zoom > bottom - top)
+        ? null : groupBounds;
+      const origin = group ?? focusedLayoutNode?.position;
+      if (!origin) return;
+      // 折叠和撤销会重排整棵树。让同一分支留在手指下，再避让工具条。
+      const anchor = !group && focusedLayoutNode && prev?.id === focusedLayoutNode.id && prev.data.collapsed !== focusedLayoutNode.data.collapsed
+        ? prev.position : origin;
+      const measured = group ?? (focusedLayoutNode && reactFlowInstance.getNode(focusedLayoutNode.id)?.measured);
+      const rect = getNodeScreenBounds(
+        reactFlowInstance.flowToScreenPosition, anchor,
+        measured?.width ?? focusedLayoutNode?.width ?? 140,
+        measured?.height ?? focusedLayoutNode?.height ?? 36,
+      );
+      // 分支的折叠按钮位于卡片外侧，给它留出 4px 间隙和至少 20px 的图标宽度。
+      if (!group && focusedLayoutNode?.type === 'branchNode' && focusedLayoutNode.data.hasChildren) {
+        const side = focusedLayoutNode.data.sourcePosition ?? 'right';
+        const offset = (focusedLayoutNode.data.collapsed ? 36 : 24) * viewport.zoom;
+        if (side === 'left') rect.left -= offset;
+        if (side === 'right') rect.right += offset;
+        if (side === 'top') rect.top -= offset;
+        if (side === 'bottom') rect.bottom += offset;
+      }
+      const insetX = rect.left < bounds.left + 12
+        ? bounds.left + 12 - rect.left
+        : Math.min(0, bounds.right - 12 - rect.right);
+      const insetY = rect.top < top ? top - rect.top : Math.min(0, bottom - rect.bottom);
+      const dx = insetX + (anchor.x - origin.x) * viewport.zoom;
+      const dy = insetY + (anchor.y - origin.y) * viewport.zoom;
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+      // 平移时保持当前比例，避免默认插值短暂跌入鸟瞰模式、隐藏折叠按钮。
       void reactFlowInstance.setViewport(
-        { ...viewport, y: viewport.y - overlap },
-        { duration: prefersReducedMotion() ? 0 : 160 },
+        { ...viewport, x: viewport.x + dx, y: viewport.y + dy },
+        { duration: prefersReducedMotion() ? 0 : 160, interpolate: 'linear' },
       );
     });
     return () => cancelAnimationFrame(frame);
-  }, [canvasContainerRef, focusedNodeId, mobileToolbarPanel, reactFlowInstance, showMobileToolbar]);
+  }, [addedSummary, canvasContainerRef, focusedLayoutNode, focusedNodeId, showMobileToolbar, isDragging, layoutNodeById, mobileToolbarPanel, reactFlowInstance, avoidToolbar, touchMultiSelectMode, storeApi]);
 
-  // Android adjustResize 会缩短容器，iOS 则可能仅缩短视觉视口。只补偿实际被遮住的部分。
+  // 长标题和备注在编辑框内滚动。Android adjustResize 会缩短容器，iOS 可能仅缩短视觉视口。
   useEffect(() => {
     const canvas = canvasContainerRef.current;
-    if (!canvas || !isCanvasActive || !isCoarsePointer || !(editingNodeId || editingNoteNodeId)) return;
+    const editingId = editingNodeId ?? editingNoteNodeId;
+    if (!canvas || !isCanvasActive || !editingId) return;
     const vv = window.visualViewport;
     let frame: number | undefined;
+    let constrained: HTMLElement | null = null;
+    let previousHeight = 0;
     const adjust = () => {
       frame = undefined;
       const bounds = canvas.getBoundingClientRect();
+      const shrank = bounds.height < previousHeight;
+      previousHeight = bounds.height;
       const visibleTop = Math.max(bounds.top, vv?.offsetTop ?? 0);
       const visibleBottom = Math.min(bounds.bottom, vv ? vv.offsetTop + vv.height : window.innerHeight);
       const bar = canvas.querySelector<HTMLElement>('.mm-title-toolbar');
       if (bar) bar.style.bottom = `${Math.max(0, bounds.bottom - visibleBottom)}px`;
 
       const input = canvas.querySelector<HTMLTextAreaElement>('.react-flow__node textarea:focus');
-      if (!input) return;
+      if (!input) {
+        // 键盘缩屏可能先触发 RF 裁剪，已无法读取输入框。只在画布刚缩短且
+        // 编辑节点完全离屏时找回它，避免干预手动平移或缩放。
+        if (!shrank || bounds.height <= 1) return;
+        const node = reactFlowInstance.getNode(editingId);
+        if (!node) return;
+        const width = node.measured?.width || node.width || 100;
+        const height = node.measured?.height || node.height || 36;
+        if (!isNodeIntersectingViewport(reactFlowInstance.flowToScreenPosition, node.position, width, height, bounds)) {
+          void reactFlowInstance.setCenter(node.position.x + width / 2, node.position.y + height / 2, {
+            zoom: reactFlowInstance.getZoom(), duration: 0,
+          });
+        }
+        return;
+      }
       observer?.observe(input);
       const viewport = reactFlowInstance.getViewport();
       const top = visibleTop + 12;
       const bottom = visibleBottom - (bar?.offsetHeight ?? 0) - 12;
       if (bottom <= top) return;
-      const wrap = input.closest<HTMLElement>('.mm-title-editor-wrap');
-      if (wrap) wrap.style.maxHeight = `${(bottom - top) / viewport.zoom}px`;
+      constrained = input.closest<HTMLElement>('.mm-title-editor-wrap') ?? input;
+      constrained.style.maxHeight = `${(bottom - top) / viewport.zoom}px`;
       const rect = input.getBoundingClientRect();
       const dy = rect.top < top ? top - rect.top : Math.min(0, bottom - rect.bottom);
       const dx = rect.left < bounds.left + 12
@@ -249,9 +426,9 @@ export function useCanvasTouchToolbar({
       vv?.removeEventListener('resize', schedule);
       vv?.removeEventListener('scroll', schedule);
       if (frame !== undefined) cancelAnimationFrame(frame);
-      canvas.querySelector<HTMLElement>('.mm-title-editor-wrap')?.style.removeProperty('max-height');
+      constrained?.style.removeProperty('max-height');
     };
-  }, [canvasContainerRef, isCanvasActive, isCoarsePointer, editingNodeId, editingNoteNodeId, reactFlowInstance]);
+  }, [canvasContainerRef, isCanvasActive, editingNodeId, editingNoteNodeId, reactFlowInstance]);
 
   const closeMobileToolbar = useCallback(() => {
     setMobileToolbarPanel(null);
@@ -264,6 +441,7 @@ export function useCanvasTouchToolbar({
     mobileToolbarPanel,
     setMobileToolbarPanel,
     showMobileToolbar,
+    showSelectionToolbar,
     lastMobileToolbarNodeIdRef,
     suppressNodeClickRef,
     cancelLongPress,
@@ -286,7 +464,7 @@ export function useCanvasTouchToolbar({
  */
 export function useCanvasZoomShortcuts(params: {
   isCanvasActive: boolean;
-  fitVisibleNodes: (duration: number, padding?: number) => boolean;
+  fitVisibleNodes: (duration: number) => boolean;
   reactFlowInstance: ReactFlowInstance;
   lastCompositionEndAtRef: React.MutableRefObject<number>;
 }) {
@@ -329,9 +507,10 @@ export function useCanvasZoomShortcuts(params: {
 const EDIT_AUTO_ZOOM_THRESHOLD = 0.55;
 const EDIT_AUTO_ZOOM_TARGET = 0.85;
 
-/** 低缩放进入编辑自动拉近（< 0.55 时平滑拉近至 0.85 并居中，否则仅确保完全可见） */
+/** 触屏上更早拉近到原始字号，赶在键盘调整视口前完成。退出编辑时保留用户当前视口。 */
 export function useCanvasEditAutoZoom(params: {
   editingNodeId: string | null;
+  isCoarsePointer?: boolean;
   isCanvasReady?: boolean;
   layoutNodeById?: ReadonlyMap<string, Node>;
   reactFlowInstance: ReactFlowInstance;
@@ -339,14 +518,18 @@ export function useCanvasEditAutoZoom(params: {
 }) {
   const {
     editingNodeId,
+    isCoarsePointer = false,
     isCanvasReady = true,
     layoutNodeById,
     reactFlowInstance,
     ensureNodeVisible,
   } = params;
-  const { getNodes, getZoom, setCenter } = reactFlowInstance;
+  const { getNode, getZoom, setCenter } = reactFlowInstance;
   const layoutNodeByIdRef = useRef(layoutNodeById);
   layoutNodeByIdRef.current = layoutNodeById;
+  // 输入换行会更新布局和可见性回调，不应重新执行入场缩放、覆盖用户刚调整的视口。
+  const ensureNodeVisibleRef = useRef(ensureNodeVisible);
+  ensureNodeVisibleRef.current = ensureNodeVisible;
 
   useEffect(() => {
     if (!editingNodeId || !isCanvasReady) return;
@@ -355,7 +538,7 @@ export function useCanvasEditAutoZoom(params: {
     const run = (attempt: number) => {
       if (cancelled) return;
       const layoutNode = layoutNodeByIdRef.current?.get(editingNodeId);
-      const rfNode = getNodes().find((n) => n.id === editingNodeId);
+      const rfNode = getNode(editingNodeId);
       const targetNode = layoutNode ?? rfNode;
       if (!targetNode && attempt < 1) {
         retryTimer = window.setTimeout(() => run(attempt + 1), 60);
@@ -363,7 +546,7 @@ export function useCanvasEditAutoZoom(params: {
       }
       if (!targetNode) return;
       const currentZoom = normalizeMindMapViewport({ x: 0, y: 0, zoom: getZoom() })?.zoom ?? 1;
-      if (currentZoom < EDIT_AUTO_ZOOM_THRESHOLD) {
+      if (currentZoom < (isCoarsePointer ? EDIT_AUTO_ZOOM_TARGET : EDIT_AUTO_ZOOM_THRESHOLD)) {
         const position = layoutNode?.position ?? targetNode.position;
         const nodeWidth =
           rfNode?.measured?.width ||
@@ -378,20 +561,20 @@ export function useCanvasEditAutoZoom(params: {
           targetNode.height ||
           36;
         setCenter(position.x + nodeWidth / 2, position.y + nodeHeight / 2, {
-          zoom: EDIT_AUTO_ZOOM_TARGET,
-          duration: prefersReducedMotion() ? 0 : 240,
+          zoom: isCoarsePointer ? 1 : EDIT_AUTO_ZOOM_TARGET,
+          duration: isCoarsePointer || prefersReducedMotion() ? 0 : 240,
         });
         return;
       }
-      ensureNodeVisible(editingNodeId, 'fully');
+      ensureNodeVisibleRef.current(editingNodeId, 'fully');
     };
-    const timer = window.setTimeout(() => run(0), 80);
+    const timer = window.setTimeout(() => run(0), isCoarsePointer ? 0 : 80);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
       if (retryTimer != null) window.clearTimeout(retryTimer);
     };
-  }, [editingNodeId, isCanvasReady, ensureNodeVisible, getNodes, getZoom, setCenter]);
+  }, [editingNodeId, isCanvasReady, isCoarsePointer, getNode, getZoom, setCenter]);
 }
 
 /**
@@ -462,7 +645,7 @@ export function useCanvasSpotlightCamera(params: {
   nodesRef: React.MutableRefObject<Node[]>;
   hasFitViewRef: React.MutableRefObject<boolean>;
   fitView: ReactFlowInstance['fitView'];
-  fitVisibleNodes: (duration: number, padding?: number) => boolean;
+  fitVisibleNodes: (duration: number) => boolean;
 }) {
   const {
     presentationMode,
@@ -506,7 +689,7 @@ export function useCanvasSpotlightCamera(params: {
     const timer = window.setTimeout(() => {
       void fitView({
         nodes: activeBranchFlowNodes,
-        padding: 0.28,
+        padding: '10.94%',
         duration: prefersReducedMotion() ? 0 : 320,
         maxZoom: 1.25,
       });
@@ -938,6 +1121,8 @@ export const CanvasViewportPortals: React.FC<CanvasViewportPortalsProps> = ({
 
 export interface CanvasBottomControlsProps {
   isCoarsePointer: boolean;
+  rootNode?: Node;
+  isBranchFocused?: boolean;
   reciteMode: boolean;
   presentationMode?: boolean;
   showMobileToolbar: boolean;
@@ -947,13 +1132,73 @@ export interface CanvasBottomControlsProps {
   onAddTopic: () => void;
 }
 
+/** 根节点离屏时可能已被虚拟化。直接使用当前分支的布局坐标，平移时只订阅显隐变化。 */
+const TouchReturnToRoot: React.FC<{ root: Node; isBranchFocused: boolean }> = ({ root, isBranchFocused }) => {
+  const { t } = useTranslation('mindmap');
+  const { setCenter } = useReactFlow();
+  const [pressing, setPressing] = useState(false);
+  const releaseFrame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(releaseFrame.current), []);
+  const rootWidth = root.measured?.width ?? root.width ?? 140;
+  const rootHeight = root.measured?.height ?? root.height ?? 36;
+  const x = root.position.x + rootWidth / 2;
+  const y = root.position.y + rootHeight / 2;
+  const show = useViewportStore(({ width, height, transform: [tx, ty, zoom] }) => {
+    if (!width || !height) return false;
+    const cx = x * zoom + tx;
+    const cy = y * zoom + ty;
+    // 主题边缘被裁切时也提供入口。超宽标题在居中后不再提示重复回根。
+    const marginX = Math.min(width, rootWidth * zoom) / 2;
+    const marginY = Math.min(height, rootHeight * zoom) / 2;
+    return zoom < TOUCH_READING_MIN_ZOOM || cx < marginX || cy < marginY ||
+      cx > width - marginX || cy > height - marginY;
+  });
+  // 缩放动画可能在按下和松开之间越过阅读阈值。保留按钮到原生 click，
+  // 让浏览器识别滑出、取消和多指手势，未产生 click 时下一帧解除保留。
+  if (!show && !pressing) return null;
+  const startPress = () => {
+    cancelAnimationFrame(releaseFrame.current);
+    setPressing(true);
+  };
+  const endPress = () => {
+    releaseFrame.current = requestAnimationFrame(() => setPressing(false));
+  };
+  return (
+    <DsButton
+      variant="ghost"
+      size="sm"
+      iconOnly
+      className="mm-canvas-touch-button mm-canvas-return-root nopan"
+      aria-label={isBranchFocused
+        ? t('canvas.returnToBranch', { defaultValue: '定位当前分支' })
+        : t('canvas.returnToRoot', { defaultValue: '回到中心主题' })}
+      onPointerDown={(e) => { if (e.isPrimary && e.button === 0) startPress(); }}
+      onPointerUp={(e) => { if (e.isPrimary) endPress(); }}
+      onPointerCancel={() => setPressing(false)}
+      onPointerLeave={(e) => { if (e.pointerType === 'mouse' && e.buttons) setPressing(false); }}
+      onKeyDown={(e) => { if (e.key === ' ') startPress(); }}
+      onKeyUp={(e) => { if (e.key === ' ') endPress(); }}
+      onBlur={() => setPressing(false)}
+      onClick={() => {
+        setPressing(false);
+        void setCenter(x, y, {
+          zoom: 1, duration: prefersReducedMotion() ? 0 : 200, interpolate: 'linear',
+        });
+      }}
+    >
+      <House size={18} aria-hidden />
+    </DsButton>
+  );
+};
+
 /**
  * 画布内底部控制区（须渲染在 `<ReactFlow>` 子树内）：
- * - `<Controls>`（触屏端保留，桌面端缩放已收敛到右下控制胶囊）
- * - 触屏快捷栏 / 桌面端右下角模式切换 + 缩放控制 + 适应视图
+ * 触屏用双指缩放，比例按钮恢复 100%；桌面保留完整的模式、缩放和适应视图控件。
  */
 export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
   isCoarsePointer,
+  rootNode,
+  isBranchFocused = false,
   reciteMode,
   presentationMode = false,
   showMobileToolbar,
@@ -969,40 +1214,28 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
 
   return (
     <>
-      {isCoarsePointer && (
-        <Controls
-          showInteractive={false}
-          showFitView={false}
-          aria-label={t('canvas.controlsAriaLabel', { defaultValue: '画布控制' })}
-          className="mm-canvas-controls"
-        />
-      )}
-      {!presentationMode && isCoarsePointer && !reciteMode && !showMobileToolbar && (
+      {!presentationMode && isCoarsePointer && (
         <div
           className="mm-canvas-touch-actions"
           role="group"
           aria-label={t('canvas.touchActions', { defaultValue: '画布快捷操作' })}
         >
-          <DsButton
-            variant="ghost"
-            size="sm"
-            className="mm-canvas-touch-button"
-            onClick={onFitView}
-          >
-            <CornersOut size={15} />
-            <span>{t('contextMenu.fitView', { defaultValue: '适应视图' })}</span>
-          </DsButton>
-          <DsButton
-            variant="ghost"
-            size="sm"
-            className="mm-canvas-touch-button"
-            onClick={onAddTopic}
-          >
-            <Plus size={15} />
-            <span>{t('contextMenu.addTopic', { defaultValue: '新建主题' })}</span>
-          </DsButton>
-          <span className="mm-canvas-mode-divider" aria-hidden="true" />
-          <CanvasZoomIndicator />
+          <CanvasZoomIndicator touch />
+          {!reciteMode && !showMobileToolbar && (
+            <>
+              <span className="mm-canvas-mode-divider" aria-hidden="true" />
+              <DsButton
+                variant="ghost"
+                size="sm"
+                className="mm-canvas-touch-button"
+                onClick={onAddTopic}
+              >
+                <Plus size={15} />
+                <span>{t('contextMenu.addTopic', { defaultValue: '新建主题' })}</span>
+              </DsButton>
+            </>
+          )}
+          {rootNode && <TouchReturnToRoot key={rootNode.id} root={rootNode} isBranchFocused={isBranchFocused} />}
         </div>
       )}
       {!presentationMode && !isCoarsePointer && (
@@ -1106,6 +1339,7 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
 };
 
 export interface CanvasMobileToolbarsProps {
+  showSelectionToolbar?: boolean;
   isCoarsePointer: boolean;
   reciteMode: boolean;
   selectedAssociationId: string | null;
@@ -1128,6 +1362,7 @@ export interface CanvasMobileToolbarsProps {
 
 /** 触屏底部内联工具条组合 + 摘录投放提示条，渲染在 `<ReactFlow>` 外部 */
 export const CanvasMobileToolbars: React.FC<CanvasMobileToolbarsProps> = ({
+  showSelectionToolbar,
   isCoarsePointer,
   reciteMode,
   selectedAssociationId,
@@ -1149,6 +1384,8 @@ export const CanvasMobileToolbars: React.FC<CanvasMobileToolbarsProps> = ({
 }) => {
   const { t } = useTranslation('mindmap');
   const activeMobileNodeId = focusedNodeId ?? lastMobileToolbarNodeIdRef.current;
+
+  if (showSelectionToolbar) return <MobileSelectionToolbar />;
 
   return (
     <>

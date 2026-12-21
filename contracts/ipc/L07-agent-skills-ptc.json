@@ -1126,6 +1126,14 @@
             "type": "string"
           },
           "optional": false
+        },
+        {
+          "key": "expectedContent",
+          "rustName": "expected_content",
+          "schema": {
+            "type": "string"
+          },
+          "optional": true
         }
       ],
       "injected": [],

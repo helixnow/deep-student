@@ -1,6 +1,6 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -8,16 +8,14 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-vi.mock('../InputPanel', () => ({
-  InputPanel: React.forwardRef<HTMLTextAreaElement, { onCollapse?: () => void }>(({ onCollapse }, _ref) => (
-    <div data-testid="input-panel">
-      {onCollapse && (
-        <button type="button" onClick={onCollapse}>
-          collapse essay
-        </button>
-      )}
-    </div>
-  )),
+vi.mock('@/components/shared/UnifiedDragDropZone', () => ({
+  default: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  FILE_TYPES: { IMAGE: 'image' },
+}));
+
+vi.mock('@/components/shared/UnifiedModelSelector', () => ({ UnifiedModelSelector: () => null }));
+vi.mock('@/components/shared/CommonTooltip', () => ({
+  CommonTooltip: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
 vi.mock('../ResultPanel', () => ({
@@ -39,23 +37,18 @@ vi.mock('../../shared/Resizable', () => ({
   ),
 }));
 
-vi.mock('@/features/workbench/apps/system/useWbSysSize', () => ({
-  useWbSysSize: () => ({ ref: { current: null }, sizeClass: 'compact', heightClass: 'tall' }),
-}));
-
-vi.mock('@/hooks/useBreakpoint', () => ({
-  useBreakpoint: () => ({ isSmallScreen: true }),
-}));
-
 vi.mock('@/app/navigation/androidBackCoordinator', () => ({
   registerBackHandler: () => () => {},
   BACK_PRIORITY: { overlay: 100 },
 }));
 
+import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
 import { GradingMain } from '../GradingMain';
 
-describe('GradingMain compact 360px edit toggle (S3-17)', () => {
+describe.each([[360, 780], [430, 932], [740, 360]])('GradingMain compact %dx%d edit toggle (S3-17)', (width, height) => {
+  afterEach(() => { vi.restoreAllMocks(); });
   it('switches mutually exclusively between result report and essay editor without stacking', () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, width, height));
     render(
       <GradingMain
         inputText="My sample essay"
@@ -107,22 +100,24 @@ describe('GradingMain compact 360px edit toggle (S3-17)', () => {
         onExportResult={vi.fn()}
         currentRound={1}
       />,
+      { wrapper: ({ children }) => <ContainerSizeProvider width={width} height={height}>{children}</ContainerSizeProvider> },
     );
 
     // Initially result is shown with summary bar, editor hidden
     expect(screen.getByTestId('result-panel')).toBeInTheDocument();
-    expect(screen.queryByTestId('input-panel')).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: 'essay_grading:input_section.title' })).not.toBeInTheDocument();
 
     // Clicking "编辑原文" shows ONLY editor view (no stacked VerticalResizable + result-panel)
     fireEvent.click(screen.getByRole('button', { name: 'essay_grading:input_summary.edit' }));
     expect(screen.getByTestId('essay-mobile-edit-view')).toBeInTheDocument();
-    expect(screen.getByTestId('input-panel')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'essay_grading:input_section.title' })).toHaveFocus();
     expect(screen.queryByTestId('result-panel')).not.toBeInTheDocument();
     expect(screen.queryByTestId('stack')).not.toBeInTheDocument();
 
     // Collapsing returns cleanly to the score report
-    fireEvent.click(screen.getByRole('button', { name: 'collapse essay' }));
+    fireEvent.click(screen.getByRole('button', { name: 'essay_grading:input_summary.collapse' }));
     expect(screen.getByTestId('result-panel')).toBeInTheDocument();
-    expect(screen.queryByTestId('input-panel')).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: 'essay_grading:input_section.title' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'essay_grading:input_summary.edit' })).toHaveFocus();
   });
 });

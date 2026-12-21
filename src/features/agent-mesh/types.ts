@@ -332,6 +332,17 @@ export interface SteerExternalTurnRequest {
 export interface InterruptExternalTurnRequest {
   threadId: string;
   chatSessionId?: string;
+  reason?: string;
+}
+
+export type InterruptReceipt = { interruptedThreadIds: string[] } | { ok?: boolean } | void;
+
+export function interruptDelivered(receipt: unknown, threadId: string): boolean {
+  if (!receipt || typeof receipt !== 'object') return false;
+  if ('interruptedThreadIds' in receipt) {
+    return Array.isArray(receipt.interruptedThreadIds) && receipt.interruptedThreadIds.includes(threadId);
+  }
+  return 'ok' in receipt && receipt.ok === true;
 }
 
 export type ApprovalReceipt = { delivered: boolean; threadId?: string | null } | { ok?: boolean } | void;
@@ -354,6 +365,21 @@ export interface SetHumanControlledRequest {
   threadId: string;
   chatSessionId?: string;
   humanControlled: boolean;
+}
+
+export function takeoverDelivered(
+  receipt: unknown,
+  input: { chatSessionId?: string; threadId?: string; rosterName?: string; humanControlled: boolean },
+): boolean {
+  if (!receipt || typeof receipt !== 'object') return false;
+  if ('chatSessionId' in receipt && receipt.chatSessionId !== input.chatSessionId) return false;
+  if ('threadId' in receipt && input.threadId && receipt.threadId !== input.threadId) return false;
+  if ('humanControlled' in receipt && receipt.humanControlled !== input.humanControlled) return false;
+  if ('ok' in receipt) return receipt.ok === true;
+  return 'chatSessionId' in receipt && 'humanControlled' in receipt && (
+    ('threadId' in receipt && !!input.threadId && receipt.threadId === input.threadId) ||
+    ('target' in receipt && !!input.rosterName && receipt.target === input.rosterName)
+  );
 }
 
 export interface SetWorkspaceBindingRequest {
@@ -433,7 +459,7 @@ export interface AgentMeshHostBridge {
   setWorkspaceBinding?: (input: SetWorkspaceBindingRequest) => Promise<WorkspaceBinding | null>;
   startTurn?: (input: StartExternalTurnRequest) => Promise<MeshThreadState | { threadId: string; thread?: Partial<MeshThreadState> } | null>;
   steerTurn?: (input: SteerExternalTurnRequest) => Promise<{ ok?: boolean } | void>;
-  interruptTurn?: (input: InterruptExternalTurnRequest) => Promise<{ ok?: boolean } | void>;
+  interruptTurn?: (input: InterruptExternalTurnRequest) => Promise<InterruptReceipt>;
   respondApproval?: (input: RespondApprovalRequest) => Promise<ApprovalReceipt>;
   setHumanControlled?: (input: SetHumanControlledRequest) => Promise<{ ok?: boolean } | void>;
   getSessionSnapshot?: (chatSessionId: string) => Promise<AgentMeshSessionSnapshot | null>;

@@ -44,10 +44,11 @@ export function VoiceInputControl({
   const { t } = useTranslation('chatV2');
   const finishPressRef = useRef<((cancel: boolean) => void) | null>(null);
   const suppressNextClickRef = useRef(false);
+  const recordButtonRef = useRef<HTMLButtonElement>(null);
 
   const isRecording = state.phase === 'recording';
   const isTranscribing = state.phase === 'transcribing';
-  const canCancel = isRecording || !!state.awaitingMicrophone;
+  const canCancel = isRecording || !!state.awaitingMicrophone || isTranscribing;
   const isDisabled = isTranscribing || (disabled && !canCancel);
   const hotkeyLabel = useMemo(() => formatShortcut(state.hotkey), [state.hotkey]);
   // P2-3: 触屏设备没有物理键盘，title 里不再拼桌面热键文案
@@ -122,6 +123,7 @@ export function VoiceInputControl({
       { target: 'window', type: 'pointercancel', listener: handleEnd, options: true },
       { target: currentTarget, type: 'lostpointercapture', listener: handleEnd },
       { target: 'window', type: 'blur', listener: () => finish(true) },
+      { target: 'window', type: 'pagehide', listener: () => finish(true) },
       { target: 'document', type: 'visibilitychange', listener: () => {
         if (document.hidden) finish(true);
       } },
@@ -135,6 +137,7 @@ export function VoiceInputControl({
       suppressNextClickRef.current = false;
       return;
     }
+    if (isDisabled) return;
     if (state.awaitingMicrophone) {
       onCancelRecording();
     } else {
@@ -153,7 +156,9 @@ export function VoiceInputControl({
       aria-busy={!!state.awaitingMicrophone || isTranscribing}
       aria-pressed={isRecording}
       title={titleLabel}
-      disabled={isDisabled}
+      ref={recordButtonRef}
+      disabled={disabled && !canCancel}
+      aria-disabled={isDisabled}
       onClick={handleClick}
       onPointerDown={handlePointerDown}
       onTouchEnd={(event) => {
@@ -202,11 +207,16 @@ export function VoiceInputControl({
     </DsButton>
   );
 
-  const cancelLabel = t('inputBar.voiceInput.cancel', { defaultValue: '取消录音' });
+  const cancelLabel = isTranscribing
+    ? t('common:actions.cancel', { defaultValue: '取消' })
+    : t('inputBar.voiceInput.cancel', { defaultValue: '取消录音' });
 
   // 录音前后保留同一按钮节点和右侧锚点，避免捕获丢失或松手误触取消。
   return (
     <span data-gesture-ignore className="inline-flex shrink-0 items-center gap-[4px]">
+      <span className="sr-only" role="status" aria-atomic="true">
+        {canCancel ? tooltipLabel : ''}
+      </span>
       {canCancel && (
         <DsButton
           type="button"
@@ -218,6 +228,9 @@ export function VoiceInputControl({
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
+            if (event.currentTarget === document.activeElement) {
+              recordButtonRef.current?.focus({ preventScroll: true });
+            }
             handleCancel();
           }}
           className={cn(

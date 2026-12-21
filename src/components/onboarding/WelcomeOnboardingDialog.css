@@ -22,3 +22,18 @@
     display: none;
   }
 }
+
+/* 可用高度计算包含安全区和键盘。矮屏让三部分一起滚动，避免页尾操作被正文挤掉。 */
+.onboarding-legal-layer {
+  container: onboarding-legal / size;
+}
+
+@container onboarding-legal (max-height: 34rem) {
+  .onboarding-legal-layer .onboarding-legal-sheet {
+    display: block;
+  }
+
+  .onboarding-legal-sheet [role='tabpanel'] {
+    overflow: visible;
+  }
+}

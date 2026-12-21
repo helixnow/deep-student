@@ -1,5 +1,5 @@
 The production review adapter uses @milkdown/plugin-diff and @milkdown/components
-7.22.1 without modifying their installed source. Upstream license retained below.
+7.26.1 using the shipped diff renderer. Image view changes are documented in resources/patches.
 Source: https://github.com/Milkdown/milkdown
 
 The MIT License (MIT)

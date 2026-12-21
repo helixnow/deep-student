@@ -1,6 +1,8 @@
 # 06 · Backups, Cloud Sync, Mobile & WebUI / PWA
 
 > Keep an independent backup before migrating or upgrading. Sync propagates edits and deletions. A backup preserves the data available at a particular time.
+>
+> This chapter covers v0.20.26 and the v0.20.27 development preview. Check your version before relying on scheduled recovery points or using preview-only sync and mobile controls.
 
 ![Local backups and data governance overview](../images/en/data-sync-desktop-light.webp)
 
@@ -8,27 +10,28 @@
 
 ## 1. Local Backups & Automatic `pre_restore` Safety Snapshots
 
-Before replacing a device, include every data tier and all attachments, enter a backup password, and check that the result supports a full restore.
+**Before changing devices**, make a separate password-protected export, verify that it supports a full restore and store it off the device. Keep the password separately.
 
-1. **Choose a backup tier & backup password**: Open **Settings → Data & Sync** and pick how much to include when running a backup or clicking **Export Backup** (ZIP):
-   - **Core Data (Essential)** — chat history, study file catalog, flashcards, mistakes, and settings.
-   - **Important Data (Recommended)** — Core Data plus AI usage statistics and note attachments.
-   - **Rebuildable Data (Optional)** — adds local knowledge-search indexes (these can always be regenerated).
-   - **Large Assets (Media Files)** — full archive including PDFs, images, audio, and video files.
+1. **Export a backup for another device.** Open **Settings → Data & Sync → Backup → Export Backup**.
+   - Leave **Use tiered backup** off. Include all data and attachments. If shown, enable **Include Assets** without limiting asset types. Set a **Backup password**.
+   - Select **Also add to backup list** if you want to keep a copy in the app as well. Check the backup result for full restore support before retiring your old device.
+   - Use a tiered export only when you need selected material. A partial archive cannot restore a device.
+   - A local restore point stays in app storage. Export a separate file to take it to another device.
    - **Password-protected exports** encrypt the databases, notes, files and credentials inside the ZIP. The outer manifest and checksums are readable. Keep the password separately. Some older exports protected only credentials.
    - **Password-free exports** omit local secrets. Notes, chats and attachments remain readable, and the portable archive cannot restore a device.
-   - **Scheduled backups** on desktop and WebUI retain recoverable snapshots in app storage and separate unencrypted portable ZIPs in the configured folder. Retention applies separately to these two groups. Keep a password-protected backup off the device as well. Native mobile supports manual exports.
-2. **Restore a backup** by checking its source device, date, scope and validation result. Save unsynced work, pause automatic sync and confirm the restore. Restart to activate the restored data. If the automatic restart fails, close and reopen the app.
-3. **Undo a restore** by selecting the pre-restore safety snapshot from the correct time. Missing attachments can leave a partial copy that cannot restore the full device. Native mobile requires a safety copy before replacing the current data. Automatic sync pauses after restore. The recovery process preserves the destination device’s cloud account when available. Reconnect it if prompted. Check the cloud server and folder before enabling it again. The next sync can reapply remote changes and deletions. On desktop, check the scheduled backup folder and switch as well.
-4. **Export a redacted diagnostic bundle for troubleshooting**: Under **Settings → General → Diagnostics and feedback** (or press `⌘/Ctrl+K` and run **Export diagnostic bundle**), DeepStudent collects current and legacy logs plus a frontend diagnostics snapshot into a redacted ZIP — automatically stripping credentials and local paths and never including databases or user documents. *(Desktop saves the ZIP locally; self-hosted WebUI triggers a direct browser ZIP download; the **Android native app** supports exporting and invoking the system share sheet (**Share ZIP**); only **iOS** does not yet support share export.)*
+   - **Scheduled backups in v0.20.26** create an unencrypted portable ZIP in the backup folder. Choose a trusted directory. That ZIP cannot restore a device. On native mobile, use manual exports.
+   - **v0.20.27 development preview.** Desktop and self-hosted WebUI also keep a verified recovery point in private app storage. The retention limit applies separately to these recovery points and the portable ZIPs. Changing the backup folder changes where the ZIPs go.
+2. **Restore a backup.** Check the source device, date, scope and validation result. Save unsynced work, pause automatic sync, then confirm. Restart or reload when prompted. If an automatic restart fails, close and reopen the app. Verify recent notes, attachments and review progress.
+3. **If you restored the wrong version**, inspect the safety copy made before the restore. It can be incomplete if databases or attachments were missing. If it cannot restore the device, choose a verified full backup. Native mobile has no manual data slot switch. Check the cloud account, server, folder and scheduled backups before turning sync back on. Sync can reapply remote edits and deletions.
+4. **Export diagnostics for troubleshooting.** Open **Settings → General → Diagnostics and feedback → Export diagnostic bundle**. The ZIP contains redacted logs and a frontend snapshot. **Include detailed AI request logs** is off by default. If you turn it on, logs can contain study material. Inspect the ZIP before sharing it. Desktop saves the file locally, WebUI downloads it in the browser and Android offers **Share ZIP**.
 
-A browser connected to a self-hosted WebUI operates on server data. Backups created there belong to the server.
+A browser connected to self-hosted WebUI operates on the server’s library. Local recovery points created there stay on the server. Keep an exported backup somewhere independent of that server.
 
 ---
 
 **Check the archive before sharing.** Excluding trash from a portable ZIP skips identifiable deleted chats, notes, files and their exclusive attachments. Shared images, separately saved copies and older data without migration links can remain. A full encrypted backup retains trash. Keep damaged backups, correct storage issues, and verify again or choose another verified full copy.
 
-After a restore, open **Sync → Record snapshots and restore history → View records** to read or copy the original device’s conflicts, quarantined changes, and prior actions. These records are read-only. Compare any restored local edits with the current cloud version before resolving a conflict.
+**v0.20.27 development preview.** After restoring, open **Sync → Record snapshots and restore history → View records** to inspect the original device’s conflicts, quarantined changes and prior actions. These records are read-only. Compare restored local edits with the current cloud version before resolving a conflict.
 
 If a backup is missing card media, create a new backup on a device where the images and audio still work. If two devices use the same filename for different files and ownership is unclear, sync pauses. Back up both devices before correcting the references.
 
@@ -36,7 +39,9 @@ If a question or schedule changes while you review, the old rating is not saved.
 
 ## 2. Cloud Sync: WebDAV, S3, End-to-End Encryption & Weak-Network Recovery
 
-Notes, cards, FSRS7 review state, exercises, answers, chats, tasks and focus sessions sync as records. Attachments and Anki media transfer separately. Agent workspace databases sync between desktop and self-hosted WebUI installations. The native mobile app can receive the workspace index without its database. Make the full encrypted backup on the computer that has the original. A phone that restored a complete workspace can carry the database into another full backup. Restore that backup on a computer to continue editing. Check pending files before retiring a device. Daily study-time totals, media positions and subtitles, mind-map history and custom card templates travel with backups. Adding per-device daily totals could double-count shared history.
+**Sync scope in the v0.20.27 development preview.** Notes, cards, review state, exercises, answers, chats, tasks and focus sessions sync as records. Attachments and Anki media transfer separately. Agent workspace databases sync between desktop and self-hosted WebUI installations. The native mobile app can receive the workspace index without its database. Make the full encrypted backup on the computer holding the original. A phone that restored a complete workspace can carry that database into another full backup. Restore it on a computer to continue editing. Verify pending files before retiring a device.
+
+Daily study-time totals, media positions and subtitles, mind map history and custom card templates travel with backups. Adding per-device totals could double-count shared history. On v0.20.26, verify the actual files, backup scope and recovery status shown on each device.
 
 **Question review schedules and totals sync across devices.** The question review calendar and streak use this device’s individual review entries. For example, two reviews on a laptop and one on a phone may appear as three in the plan, while each calendar still shows the reviews done on that device. Flashcard rating logs sync separately. Use a full encrypted backup to transfer a question review calendar. Restoring replaces the destination data, so save any existing work first.
 
@@ -48,10 +53,10 @@ If a database shows **Unknown**, refresh the status before retiring a device. Ev
 |---|---|---|---|
 | **Desktop App** (Windows / macOS / Linux) | Supported | Supported | Supported |
 | **Desktop WebUI / PWA** | Supported | Supported | Supported |
-| **Mobile WebUI / PWA** | Supported | Supported | Hidden |
+| **Mobile WebUI / PWA** | Supported | Supported | Unavailable |
 | **Android Native App** | Supported | Not supported | Not supported |
 
-*(Tip: If you sync between Desktop and the Android native app, pick **WebDAV** so every device shares the same folder. If you use Desktop + Mobile WebUI in your phone browser, both WebDAV and S3 work seamlessly.)*
+For desktop and native Android, choose WebDAV. When a phone browser opens an existing WebUI server, it sees that server’s library directly. FTP can appear disabled on phones.
 
 ### Configure Cloud Storage Safely (Credential Masking, Plaintext Guard & E2EE)
 
@@ -66,12 +71,14 @@ If a database shows **Unknown**, refresh the status before retiring a device. Ev
    - **No silent downgrade to plaintext**: If cloud E2EE is enabled on your device but the local encryption password cannot be read, export is **refused** rather than silently downgrading to an unencrypted or portable archive.
 3. **Turn on Auto Sync & resolve conflicts safely**:
    - Under Sync settings, enable **Auto Sync** (**Every 15 minutes**, **Every hour**, or **Every 6 hours**).
-   - If two offline devices edit the same item, resolve each item in **Record Conflicts** using **Keep Local**, **Use Cloud**, **Keep Both** (applies the cloud version to the original item and saves your local edits as a localized dated conflict copy so nothing is lost), or **Manual Merge**. **Whole-database overwrite has been retired** to prevent accidental data loss.
+   - **Keep Latest** is a sync strategy. To handle one record, open **Record Conflicts** and compare both versions. Choose **Keep Local**, **Use Cloud**, **Keep Both** or **Manual Merge** where available. Some records have different actions depending on related data and deletions.
    - **Persistent global conflict badge**: Unresolved sync conflicts surface a persistent global conflict badge in the Desktop top status bar (**Conflicts N**) and Mobile top header (**N conflict(s)**) that stays visible until every conflict is resolved.
 
 Opening Settings and refreshing history only read the cloud folder. A dash in the version count means history is unavailable. Check the account, path, network and permissions before choosing **Test connection**. WebDAV and FTP may create a missing folder during this test. If another window changes the account or folder, reopen sync settings and verify the destination.
 
 ### First sync and missing records
+
+**v0.20.27 development preview.** The actions for initializing a folder, checking for missing records and recovering unlisted files below may be unavailable on v0.20.26. If another device deletes a record after you check for missing records, the earlier confirmation expires. Check again and review the new list, local copy and any conflicts before continuing.
 
 - **Joining an existing folder**. Back up any work unique to this device, check the server and path, then sync. Open a recent note and an attachment. Daily study totals, playback positions and previous mind map versions travel in backups. They do not automatically add up across devices.
 - **Starting a new folder**. On the device with the complete collection, check the destination and choose **Initialize from this device**. This publishes eligible active records. Keep an independent full backup for data outside the sync scope.
@@ -112,9 +119,9 @@ When E2EE is enabled, DeepStudent derives encryption keys locally on your device
 
 ---
 
-## 3. One-Tap QR Device Pairing & 3-Way Fallback
+## 3. Pair a device with a QR code or text code
 
-**What you want to do**: Connect a second laptop, phone, or browser to your cloud sync and AI providers in 20 seconds — without retyping long S3 keys, E2EE passphrases, or API keys.
+Pairing transfers the settings you select. Move study materials separately with sync or a verified backup. Keep the QR code, screenshots and text code private. They can contain cloud credentials and API keys. Send the PIN separately.
 
 ### On Your Existing Device
 
@@ -124,44 +131,43 @@ When E2EE is enabled, DeepStudent derives encryption keys locally on your device
    - **15-minute pairing TTL**: Every pairing code is valid for **15 minutes** (the exact expiration time is shown beside the code). Once expired, the new device rejects it and you simply generate a fresh code on the source device.
    - **Non-blocking endpoint notices**: If your saved cloud endpoint points to a **loopback** address (`localhost` / `127.0.0.1`), a **private LAN** IP (requiring both devices on the same Wi-Fi/LAN), or **plaintext HTTP under an HTTPS WebUI** (where browsers may block mixed content), DeepStudent displays a non-blocking warning so you can spot reachability issues before scanning.
 
-### On Your New Device (Camera, Full Screenshot, or 3-Way Fallback)
+### On your new device
 
-1. Open **Scan / Join on new device** and choose one of three ways to import:
-   - Click **Scan with camera** to scan directly off your other screen.
-   - Click **Import from QR image** — DeepStudent can decode the pairing QR code straight from a **full uncropped screenshot** as well as a downloaded QR image.
-   - **3-Way Fallback if an image cannot be decoded**: DeepStudent presents clear one-click recovery options right in place:
-     1. Click **Paste pairing code instead** to paste the encrypted pairing text code directly.
-     2. Crop tightly around the QR code (keeping its white border) and click **Choose another image**.
-     3. Enter the **6-digit PIN** shown on the source device to decrypt and apply.
-2. Click **Apply Configuration** (or **Apply & Pull Cloud Data** to sync your study library down immediately, followed by **Run Bidirectional Sync Now** whenever you like).
+1. Open **Scan / Join on new device**. Bring in the pairing code in one of three ways.
+   - Choose **Scan with camera** and scan the code on the other screen.
+   - Choose **Import from QR image** and select a screenshot or saved QR image.
+   - Paste the pairing text copied from your existing device.
+2. If the image cannot be read, crop around the QR code while keeping its white border and select **Choose another image**. Alternatively, choose **Paste pairing code instead**.
+3. After the pairing code appears, enter the **six-digit PIN** from the original device. The PIN alone cannot connect a device.
+4. Choose **Apply Configuration** to save the selected settings. To receive study records immediately, check the destination folder and choose **Apply & Pull Cloud Data**.
+5. Before choosing **Run Bidirectional Sync Now**, check both copies and back up unsynced work. Two-way sync can apply deletions.
 
-**What you get**: A newly paired phone or laptop configured with your cloud sync, E2EE password, and AI providers in seconds.
+On the second device, check the configured account and open a recent note and attachment before retiring your old device.
 
 ---
 
-## 4. Mobile & Compact Screens (360px Phone Ergonomics)
+## 4. Android and phone browsers
 
-Whether you use the **Android native app** or open **Mobile WebUI** in your phone browser, DeepStudent is tuned for comfortable one-handed study down to **360px** screen width:
+![Mobile conversation drawer and app shortcuts](../images/en/mobile-mobile-light.webp)
 
-![Mobile one-handed chat and study layout](../images/en/mobile-mobile-light.webp)
-
-- **Smart Dock Reveal Handle & Typing Clearance**: Whenever you tap into the chat composer to type, the bottom **Dock** automatically tucks out of the way so it never covers the Send button or overlaps your phone keyboard. Whenever you want to switch apps, tap or swipe up the compact bottom **`Dock`** handle pill — and tap **Collapse Dock** to tuck it back away.
-- **In-Flow Sidebar Bar, 360px Zoom Polish & Stability**: Inside narrow windows, the sidebar bar sits cleanly in-flow rather than floating on top of page titles or action buttons; at 360px width and 130% zoom, composer pills, Files grid titles, batch toolbars, and drawer labels stay unclipped, and mobile state-loop hangs are eliminated.
-- **On-the-go workflows**: Review daily FSRS flashcards, read notes with math formulas, ask Companion Q&A during lectures, and share links or files directly into DeepStudent from Android's system share sheet.
+- **Switch apps.** Open the drawer using the menu button or swipe from the left edge. Choose a conversation at the top or use the app shortcuts below. On Android, use the system share sheet to send a file or link to DeepStudent.
+- **Update Android.** Open the download link in the update prompt or get the APK from [GitHub Releases](https://github.com/helixnow/deep-student/releases/latest). Follow Android’s installation prompts. Keep a verified backup before upgrading.
+- **v0.20.27 development preview.** On Android, choose a language and select a study task before configuring a model. Conversation search stays available with a short history. Choose **Content** to jump to a matching message. In the full-screen Library, Back exits multi-select or clears the selection before leaving the current folder.
 
 ---
 
 ## 5. Self-Hosted WebUI & PWA
 
-**What you want to do**: Host DeepStudent on a home server, NAS, or VPS and open your study workspace from any computer or phone browser — or install it like a native app on your home screen.
+![Self-hosted WebUI running Study Desktop in a desktop browser](../images/en/webui-pwa-desktop-light.webp)
 
-![Self-hosted WebUI running full Study Desktop in a desktop browser](../images/en/webui-pwa-desktop-light.webp)
+A self-hosted server stores the library and runs the application. A browser on your phone or laptop connects to that library. Avoid running the desktop app and server against the same data directory at the same time.
 
-1. **Adaptive interface by screen size**:
-   - **Desktop-width browser**: Runs the **full windowed Study Desktop** by default — the same Dock, multi-window tiling, and 4 stage presets as the Desktop app (you can still switch to classic single-pane layout in Settings if you prefer).
-   - **Phone / narrow browser**: Automatically switches to the touch-friendly mobile shell with the compact **Dock** handle and in-flow sidebar.
-2. **Sign in & install as a PWA**: Sign in with your server token (persisted via a 30-day session cookie), then use your browser's **Install App** / **Add to Home Screen** option for a clean, distraction-free full-screen study window.
-3. **Full study loop, fast-fail startup checks & browser diagnostics download**: Self-hosted WebUI runs the full DeepStudent study backend with fast-fail startup checks, so Chat with Long-Term Memory, PDF reading and highlights, Markdown notes, Mind Maps, Flashcards with **full `.apkg` embedded media parity**, Question Sets, **WebDAV + S3** cloud sync, **Export diagnostic bundle** (direct browser ZIP download), **Plugin Manager**, **AI Plugin Workshop**, `.dspack` / `.dstuplugin` packages, **Safe Mode**, and **WeChat iLink** all work right in WebUI. Connecting a configured remote browser session also unlocks the interactive **Built-in Study Browser** right inside WebUI. *(Only local OS integrations — such as the local embedded desktop browser, local **AnkiConnect**, global OS hotkeys, and the desktop auto-updater — remain Desktop-only.)*
+1. **Start from source.** On the computer hosting WebUI, install Node.js 24 or later. From the project root, run `npm ci --legacy-peer-deps`, then `npm run build:web` and `npm run web:prod` in order. For development, use `npm run web` after installing dependencies.
+2. **Sign in.** Use the URL printed at startup. The access token in that link can be used again while valid, even after the browser removes it from the address bar. Keep the full link, terminal screenshots and logs containing the token private. Browser sessions last up to 30 days. Sign in again after a server restart.
+3. **Connect another device.** By default the server listens on `127.0.0.1`, which is reachable only from the host computer. For a phone or another computer, configure a reachable address and restrict access to the intended users. See the [deployment guide](https://github.com/helixnow/deep-student/blob/main/docs/WEBUI-AND-PWA.md). Model credentials and study data are kept on the server.
+4. **Install a shortcut.** In a compatible browser, use **Install App** or **Add to Home Screen**. PWA installation requires HTTPS or localhost on the same computer. Plain HTTP on a LAN address can open the site but cannot install the PWA. A shortcut still needs a connection to the server.
+5. **Check desktop-only features.** WebUI needs a managed remote browser for the built-in browser. Native window sharing, system-wide hotkeys and the desktop updater require the desktop app.
+6. **Update a self-hosted installation.** Back up the server data first. After updating the source, install the matching dependencies, rebuild the web app and restart the service using the commands in step 1.
 
 ---
 
@@ -170,5 +176,3 @@ Whether you use the **Android native app** or open **Mobile WebUI** in your phon
 - Back to the English User Guide index → [DeepStudent User Guide (English)](./README.md)
 - Revisit the 3-Minute Quickstarts → [01 · Quickstart & Three-Minute Workflows](./01-quickstart.md)
 - Need the full 21-chapter Chinese documentation? → [Chinese User Guide](../README.md)
-
-<!-- Baseline: DeepStudent v0.20.23 (2026-12-07) -->

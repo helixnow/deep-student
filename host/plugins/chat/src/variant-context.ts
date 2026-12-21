@@ -14,6 +14,7 @@ export class VariantExecutionContext {
   private readonly message: string;
   private readonly shared: SharedContext;
   private readonly events: ChatV2EventEmitter;
+  private readonly recordEnd?: ChatV2EventEmitter['emitVariantEnd'];
   private readonly log: ChatLogger;
   /** Rust `cancel_token: parent.child_token()`: own controller, aborted by the parent or by `cancel()`. */
   private readonly controller = new AbortController();
@@ -39,9 +40,13 @@ export class VariantExecutionContext {
   private meta: VariantMeta | null = null;
 
   constructor(variantId: string, modelId: string, messageId: string, sharedContext: SharedContext,
-    emitter: ChatV2EventEmitter, parent: AbortSignal, log: ChatLogger) {
+    emitter: ChatV2EventEmitter, parent: AbortSignal, log: ChatLogger,
+    recordEnd?: ChatV2EventEmitter['emitVariantEnd']) {
     this.id = variantId; this.model = modelId; this.message = messageId;
     this.shared = sharedContext; this.events = emitter; this.log = log;
+    // A pipeline with a database reservation publishes after commit. Standalone
+    // contexts keep their synchronous terminal notification.
+    this.recordEnd = recordEnd;
     log.info(`[ChatV2::VariantContext] Created variant ${variantId} for model ${modelId} in message ${messageId}`);
     this.signal = this.controller.signal; this.created = now().millis;
     if (parent.aborted) this.controller.abort();
@@ -138,6 +143,11 @@ export class VariantExecutionContext {
   }
   emitToolCallPreparingChunk(blockId: string, chunk: string): void { this.emitChunk('tool_call_preparing', blockId, chunk); }
   private terminal(): boolean { return ['success', 'error', 'cancelled'].includes(this.currentStatus); }
+  private notifyEnd(): void {
+    const usage = this.hasUsage() ? this.getUsage() : null;
+    if (this.recordEnd) this.recordEnd(this.id, this.currentStatus, this.currentError, usage);
+    else this.events.emitVariantEnd(this.id, this.currentStatus, this.currentError, usage);
+  }
   startStreaming(): void {
     if (this.currentStatus !== 'pending') {
       this.log.warn(`[ChatV2::VariantContext] Variant ${this.id} cannot start streaming: already in ${this.currentStatus} state`); return;
@@ -149,19 +159,24 @@ export class VariantExecutionContext {
   complete(): void {
     if (this.terminal()) { this.log.warn(`[ChatV2::VariantContext] Variant ${this.id} already in terminal state, skipping complete`); return; }
     this.currentStatus = 'success'; this.log.info(`[ChatV2::VariantContext] Variant ${this.id} completed successfully`);
-    this.events.emitVariantEnd(this.id, 'success', null, this.hasUsage() ? this.getUsage() : null);
+    this.notifyEnd();
   }
   fail(error: string): void {
     if (this.terminal()) { this.log.warn(`[ChatV2::VariantContext] Variant ${this.id} already in terminal state, skipping fail`); return; }
     this.currentStatus = 'error'; this.currentError = error;
     this.log.error(`[ChatV2::VariantContext] Variant ${this.id} failed: ${error}`);
-    this.events.emitVariantEnd(this.id, 'error', error, this.hasUsage() ? this.getUsage() : null);
+    this.notifyEnd();
   }
   cancel(): void {
     this.controller.abort();
-    if (this.terminal()) { this.log.debug(`[ChatV2::VariantContext] Variant ${this.id} already in terminal state, skipping cancel event`); return; }
-    this.currentStatus = 'cancelled'; this.log.info(`[ChatV2::VariantContext] Variant ${this.id} cancelled`);
-    this.events.emitVariantEnd(this.id, 'cancelled', null, this.hasUsage() ? this.getUsage() : null);
+    // The user can still stop a queued result while another model is running.
+    // Replace that unpublished result in place. Standalone ends are final.
+    if (this.terminal() && (!this.recordEnd || this.currentStatus === 'cancelled')) {
+      this.log.debug(`[ChatV2::VariantContext] Variant ${this.id} already in terminal state, skipping cancel event`); return;
+    }
+    this.currentStatus = 'cancelled'; this.currentError = null;
+    this.log.info(`[ChatV2::VariantContext] Variant ${this.id} cancelled`);
+    this.notifyEnd();
   }
   toVariant(): Variant {
     return { id: this.id, modelId: this.model, blockIds: this.blockIds(), status: this.currentStatus, createdAt: this.created,
@@ -177,8 +192,9 @@ export class ParallelExecutionManager {
   constructor(log: ChatLogger, controller = new AbortController()) { this.log = log; this.global = controller; }
   globalCancelToken(): AbortSignal { return this.global.signal; }
   addVariant(context: VariantExecutionContext): void { this.contexts.set(context.variantId(), context); }
-  createVariant(id: string, model: string, message: string, shared: SharedContext, emitter: ChatV2EventEmitter): VariantExecutionContext {
-    const context = new VariantExecutionContext(id, model, message, shared, emitter, this.global.signal, this.log);
+  createVariant(id: string, model: string, message: string, shared: SharedContext, emitter: ChatV2EventEmitter,
+    recordEnd?: ChatV2EventEmitter['emitVariantEnd']): VariantExecutionContext {
+    const context = new VariantExecutionContext(id, model, message, shared, emitter, this.global.signal, this.log, recordEnd);
     this.addVariant(context); return context;
   }
   getVariant(id: string): VariantExecutionContext | null { return this.contexts.get(id) ?? null; }

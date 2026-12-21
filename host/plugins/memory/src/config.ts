@@ -1,3 +1,4 @@
+import { readGuard } from '../repository/write-guards.ts';
 import type { AutoExtractFrequency, EvolutionTuning } from '../api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { getConfigValue, readConfigValue, setConfigValue } from '../repository/config.ts';
@@ -53,6 +54,7 @@ export class MemoryConfig {
   }
   get(key: string): string | null { return getConfigValue(this._database(), key); }
   set(key: string, value: string): void { setConfigValue(this._database(), key, value); }
+  getWriteEpoch(): string { return readGuard(this._database(), 'authority'); }
   getAutoExtractFrequency(): AutoExtractFrequency {
     return frequencyFromStrLossy(this.get(CONFIG_KEYS.autoExtractFrequency) ?? 'balanced',
       this._warn);

@@ -3,7 +3,9 @@ import { act, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { TFunction } from 'i18next';
 import {
+  invalidatePendingChatNavigation,
   requestChatNewSession,
+  requestChatPrefill,
   requestChatSessionNavigation,
   resetChatNavigationHandshakeForTest,
 } from '../../navigation/pendingChatNavigation';
@@ -18,6 +20,14 @@ import { registerChatMessageListScrollHandle } from '../../components/messageLis
 import { sessionManager } from '../../core/session/sessionManager';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import { INBOX_SPACE_ID } from '@/shared/study-space/types';
+import { clearPendingMediaFocus, dispatchOpenMediaRef, takePendingMediaFocus } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
+import { clearAdapterErrorFlag, reportAdapterError } from '../../adapters/errors/adapterErrorChannel';
+import {
+  buildHiddenDraftSessionMetadata,
+  clearHiddenDraftSessionId,
+  getDraftSessionScope,
+  persistHiddenDraftSessionId,
+} from '../draftSession';
 
 const { invokeMock, notifyMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -185,6 +195,144 @@ describe('useChatPageEvents navigation handshake', () => {
     expect(setSessions).not.toHaveBeenCalled();
   });
 
+  it.each(['deleted', 'archived', 'mismatch', 'offline'])('does not open a cached %s target or leak its material to the previous conversation', async (status) => {
+    const id = 'sess_cached';
+    const previous = sessionManager.getOrCreate('sess_origin');
+    previous.setState({ isDataLoaded: true, inputValue: '先保留这份草稿' });
+    const cached = sessionManager.getOrCreate(id);
+    cached.setState({ isDataLoaded: true, inputValue: '旧正文' });
+    sessionManager.setCurrentSessionId('sess_origin');
+    const deps = makeDeps({ isInitialLoading: false, currentSessionId: 'sess_origin' });
+    const view = render(<Harness deps={deps} />);
+    try {
+      invokeMock.mockImplementationOnce(async () => {
+        if (status === 'offline') throw new Error('database unavailable');
+        if (status === 'deleted') return null;
+        if (status === 'mismatch') return { id: 'sess_other' };
+        return { id, persistStatus: status };
+      });
+      await act(async () => {
+        requestChatSessionNavigation(id);
+        requestChatPrefill('引用的私密资料', false, { appendToDraft: true });
+      });
+      expect(deps.setCurrentSessionId).not.toHaveBeenCalled();
+      expect(deps.setSessions).not.toHaveBeenCalled();
+      expect(notifyMock).toHaveBeenCalledOnce();
+      expect(previous.getState().inputValue).toBe('先保留这份草稿');
+      expect(cached.getState().inputValue).toBe('旧正文');
+      if (status === 'archived') {
+        expect(notifyMock).toHaveBeenCalledWith('info', 'page.sessionAlreadyArchived', undefined,
+          expect.objectContaining({ action: expect.objectContaining({ onClick: expect.any(Function) }) }));
+      }
+    } finally {
+      view.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      await sessionManager.destroy('sess_origin');
+    }
+  });
+
+  it('waits for both destination validation and restored text before delivering ordered excerpts', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const id = 'sess_pending';
+    const origin = sessionManager.getOrCreate('sess_a');
+    origin.setState({ inputValue: '文科草稿', isDataLoaded: true });
+    sessionManager.setCurrentSessionId('sess_a');
+    let finish!: (session: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const deps = makeDeps({
+      currentSessionId: 'sess_a',
+      isInitialLoading: false,
+      setCurrentSessionId: (next) => {
+        if (typeof next === 'string') sessionManager.setCurrentSessionId(next);
+      },
+    });
+    const view = render(<Harness deps={deps} />);
+    try {
+      act(() => {
+        requestChatSessionNavigation(id);
+        requestChatPrefill('求导', false, { appendToDraft: true });
+        requestChatPrefill('代入 x = 3', false, { appendToDraft: true });
+      });
+      expect(origin.getState().inputValue).toBe('文科草稿');
+      expect(sessionManager.has(id)).toBe(false);
+      await act(async () => { finish({ id, mode: 'chat' }); });
+      view.rerender(<Harness deps={{ ...deps, currentSessionId: id }} />);
+      const target = sessionManager.peek(id)!;
+      expect(target.getState().inputValue).toBe('');
+      act(() => target.setState({ inputValue: '微积分', isDataLoaded: true }));
+      expect(target.getState().inputValue).toBe('微积分\n\n求导\n\n代入 x = 3');
+      expect(origin.getState().inputValue).toBe('文科草稿');
+    } finally {
+      view.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      await sessionManager.destroy('sess_a');
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(['manual selection', 'unmount'])('discards a late navigation reply after %s', async (action) => {
+    let finish!: (value: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const selectionEpochRef = { current: 0 };
+    const deps = makeDeps({ isInitialLoading: false, selectionEpochRef });
+    const page = render(<Harness deps={deps} />);
+    act(() => requestChatSessionNavigation('sess_busy'));
+    if (action === 'unmount') {
+      page.unmount();
+    } else {
+      // ChatV2Page increments the selection epoch even if the user reselects the same row.
+      selectionEpochRef.current++;
+    }
+    await act(async () => { finish({ id: 'sess_busy', title: 'Delayed' }); });
+    expect(deps.setCurrentSessionId).not.toHaveBeenCalled();
+    expect(deps.setSessions).not.toHaveBeenCalled();
+  });
+
+  it.each(['session-deleted', 'session-archived'])('closes the old editor on %s while checking the next session', async action => {
+    let finish!: (value: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const selectionEpochRef = { current: 0 };
+    const setCurrentSessionId = vi.fn((id: Parameters<UseChatPageEventsDeps['setCurrentSessionId']>[0]) => {
+      selectionEpochRef.current++;
+      if (typeof id !== 'function') sessionManager.setCurrentSessionId(id);
+    });
+    sessionManager.setCurrentSessionId('sess_current');
+    const deps = makeDeps({ isInitialLoading: false, setCurrentSessionId, selectionEpochRef });
+    const page = render(<Harness deps={deps} />);
+    try {
+      act(() => {
+        requestChatSessionNavigation('sess_next');
+        window.dispatchEvent(new CustomEvent('modern-sidebar:session-action', {
+          detail: { action, sessionId: 'sess_current' },
+        }));
+      });
+      expect(sessionManager.getCurrentSessionId()).toBeNull();
+      await act(async () => { finish({ id: 'sess_next', persistStatus: 'active' }); });
+      expect(sessionManager.getCurrentSessionId()).toBe('sess_next');
+    } finally {
+      page.unmount();
+      sessionManager.setCurrentSessionId(null);
+    }
+  });
+
+  it('ignores a read that predates the deletion of its destination', async () => {
+    let finish!: (value: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const deps = makeDeps({ isInitialLoading: false });
+    render(<Harness deps={deps} />);
+    act(() => {
+      requestChatSessionNavigation('sess_gone');
+      window.dispatchEvent(new CustomEvent('modern-sidebar:session-action', {
+        detail: { action: 'session-deleted', sessionId: 'sess_gone' },
+      }));
+    });
+    await act(async () => { finish({ id: 'sess_gone', persistStatus: 'active' }); });
+    expect(deps.setCurrentSessionId).not.toHaveBeenCalled();
+    expect(deps.setSessions).not.toHaveBeenCalled();
+  });
+
   it('lets only the latest of overlapping navigations win', async () => {
     let resolveFirst: (value: unknown) => void = () => {};
     invokeMock
@@ -246,6 +394,7 @@ describe('useChatPageEvents navigation handshake', () => {
   });
 
   it('still opens file preview on pdf-ref:open in classic shell mode', async () => {
+    invokeMock.mockResolvedValueOnce({ status: 'active' });
     const isEnabledSpy = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(false);
     const previewDetails: Array<{ id?: string; type?: string }> = [];
     const offPreview = addTypedEventListener<{ id?: string; type?: string }>(
@@ -280,6 +429,423 @@ describe('useChatPageEvents navigation handshake', () => {
       offPreview();
       isEnabledSpy.mockRestore();
     }
+  });
+
+  it('transfers pending material only to the same space after draft creation recovers', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const id = 'draft_local_wait';
+    const scope = getDraftSessionScope('chat', 'space_physics');
+    const placeholder = sessionManager.getOrCreate(id);
+    placeholder.setState({ sessionMetadata: buildHiddenDraftSessionMetadata(null, scope) });
+    const target = sessionManager.getOrCreate('sess_physics_retry');
+    sessionManager.setCurrentSessionId(id);
+    const deps = makeDeps({ currentSessionId: id, isInitialLoading: false });
+    const page = render(<Harness deps={deps} />);
+    try {
+      act(() => requestChatPrefill('动量', false, { appendToDraft: true }));
+      act(() => requestChatPrefill('冲量', false, { appendToDraft: true }));
+      expect(placeholder.getState().inputValue).toBe('');
+      persistHiddenDraftSessionId(scope, 'sess_physics_retry');
+      sessionManager.setCurrentSessionId('sess_physics_retry');
+      page.rerender(<Harness deps={{ ...deps, currentSessionId: 'sess_physics_retry' }} />);
+      act(() => target.setState({ isDataLoaded: true, inputValue: '原稿' }));
+      expect(target.getState().inputValue).toBe('原稿\n\n动量\n\n冲量');
+    } finally {
+      page.unmount();
+      clearHiddenDraftSessionId(scope);
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      await sessionManager.destroy('sess_physics_retry');
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps requested material until a failed history read actually recovers', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const id = 'sess_append_retry';
+    const store = sessionManager.getOrCreate(id);
+    sessionManager.setCurrentSessionId(id);
+    const page = render(<Harness deps={makeDeps({ currentSessionId: id, isInitialLoading: false })} />);
+    try {
+      reportAdapterError({
+        code: 'session_load_failed', level: 'user', sessionId: id, message: 'unavailable', notify: false,
+      });
+      act(() => requestChatPrefill('热力学', false, { appendToDraft: true }));
+      act(() => store.setState({ isDataLoaded: true, inputValue: '原稿' }));
+      expect(store.getState().inputValue).toBe('原稿');
+      act(() => clearAdapterErrorFlag(id, store, ['session_load_failed']));
+      expect(store.getState().inputValue).toBe('原稿\n\n热力学');
+    } finally {
+      page.unmount();
+      clearAdapterErrorFlag(id);
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('resolves a PDF resource without substituting an unrelated earlier attachment', async () => {
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(false);
+    const id = 'sess_indexed_pdf';
+    const store = sessionManager.getOrCreate(id);
+    const preview = vi.fn();
+    const off = addTypedEventListener('CHAT_OPEN_ATTACHMENT_PREVIEW', preview);
+    sessionManager.setCurrentSessionId(id);
+    const deps = makeDeps({ currentSessionId: id, isInitialLoading: false });
+    const page = render(<Harness deps={deps} />);
+    try {
+      store.setState({
+        messageOrder: ['m'],
+        messageMap: new Map([['m', {
+          id: 'm', role: 'user', blockIds: [], timestamp: 0,
+          attachments: ['first', 'second'].map((key) => ({
+            id: key, sourceId: `file_${key}`, resourceId: `res_${key}`, name: `${key}.pdf`,
+            type: 'document' as const, mimeType: 'application/pdf', size: 200, status: 'ready' as const,
+          })),
+        }]]),
+      });
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === 'vfs_get_file') return { status: 'active' };
+        return args.resourceId === 'res_search'
+          ? { type: 'file', sourceId: 'file_search', metadata: { name: 'search.pdf' } }
+          : null;
+      });
+      const click = (sourceId?: string) => document.dispatchEvent(new CustomEvent('pdf-ref:open', {
+        detail: { sourceId, pageNumber: 7 },
+      }));
+      act(() => { click('res_search'); });
+      await waitFor(() => expect(preview.mock.calls[0]?.[0]).toMatchObject({ id: 'file_search' }));
+      act(() => { click('res_second'); });
+      await waitFor(() => expect(preview.mock.calls[1]?.[0]).toMatchObject({ id: 'file_second' }));
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'vfs_get_resource')).toHaveLength(1);
+      act(() => { click('res_missing'); });
+      await waitFor(() => expect(notifyMock).toHaveBeenCalledOnce());
+      act(() => { click(); });
+      await waitFor(() => expect(notifyMock).toHaveBeenCalledTimes(2));
+      expect(preview).toHaveBeenCalledTimes(2);
+    } finally {
+      page.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      off();
+      enabled.mockRestore();
+    }
+  });
+
+  it('hands the resolved PDF and original window to the workbench without a hidden chat preview', async () => {
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(true);
+    const deps = makeDeps({ isInitialLoading: false });
+    const page = render(<Harness deps={deps} />);
+    const opened = vi.fn();
+    const off = addTypedEventListener('pdf-ref:open', opened, undefined, 'document');
+    try {
+      invokeMock.mockResolvedValueOnce({ type: 'textbook', sourceId: 'tb_book' });
+      act(() => {
+        document.dispatchEvent(new CustomEvent('pdf-ref:open', {
+          detail: { sourceId: 'res_book', pageNumber: 31, quote: 'vector', sourceWindowId: 'win_notes' },
+        }));
+      });
+      await waitFor(() => expect(opened.mock.calls[1]?.[0]).toMatchObject({
+        sourceId: 'tb_book', pageNumber: 31, quote: 'vector', sourceWindowId: 'win_notes',
+      }));
+      expect(deps.showAttachment).not.toHaveBeenCalled();
+    } finally {
+      page.unmount();
+      off();
+      enabled.mockRestore();
+    }
+  });
+
+  it('keeps the last media citation when two title lookups finish out of order', async () => {
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(false);
+    const opened: string[] = [];
+    const off = addTypedEventListener<{ id: string }>('CHAT_OPEN_ATTACHMENT_PREVIEW', d => { opened.push(d.id); });
+    let finish!: (value: { name: string }) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ name: 'B' })
+      .mockResolvedValueOnce({ status: 'active' });
+    const page = render(<Harness deps={makeDeps({ isInitialLoading: false })} />);
+    try {
+      await act(async () => {
+        dispatchOpenMediaRef('file_media_first', 12);
+        dispatchOpenMediaRef('file_media_last', 89);
+      });
+      await act(async () => { finish({ name: 'A' }); });
+      expect(opened).toEqual(['file_media_last']);
+      page.unmount();
+      expect(takePendingMediaFocus(id => id === 'file_media_last')).toBeNull();
+    } finally {
+      page.unmount();
+      clearPendingMediaFocus('file_media_last');
+      off();
+      enabled.mockRestore();
+    }
+  });
+
+  it.each(['media', 'pdf'])('discards a direct %s citation after a space round trip and allow retry', async kind => {
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(false);
+    const sourceId = 'file_delayed';
+    const deps = makeDeps({ isInitialLoading: false, isSmallScreen: true });
+    const page = render(<Harness deps={deps} />);
+    const click = () => {
+      if (kind === 'media') dispatchOpenMediaRef('/course/' + sourceId, 14);
+      else document.dispatchEvent(new CustomEvent('pdf-ref:open', { detail: { sourceId, pageNumber: 4 } }));
+    };
+    let finish!: (file: unknown) => void;
+    const delayed = new Promise(resolve => { finish = resolve; });
+    let first = true;
+    invokeMock.mockImplementation(async command => {
+      if (command === 'dstu_get') return { name: 'Physics' };
+      if (first) {
+        first = false;
+        return delayed;
+      }
+      return { status: 'active' };
+    });
+    try {
+      act(click);
+      await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('vfs_get_file', { fileId: sourceId }));
+      const { activeSpaceId, setActiveSpace } = useStudySpaceStore.getState();
+      setActiveSpace('space_other');
+      setActiveSpace(activeSpaceId);
+      await act(async () => { finish(kind === 'media' ? { status: 'active' } : null); });
+      expect(deps.setOpenApp).not.toHaveBeenCalled();
+      expect(notifyMock).not.toHaveBeenCalled();
+      expect(takePendingMediaFocus(() => true)).toBeNull();
+      act(click);
+      await waitFor(() => expect(deps.setMobileResourcePanelOpen).toHaveBeenCalledExactlyOnceWith(true));
+      if (kind === 'media') {
+        expect(takePendingMediaFocus(() => true, 'background')).toBeNull();
+        expect(takePendingMediaFocus(id => id === sourceId, 'chat-attachment-panel')).toBe(14);
+      }
+    } finally {
+      page.unmount();
+      clearPendingMediaFocus(sourceId);
+      enabled.mockRestore();
+    }
+  });
+
+  it('keeps a trashed recording and a failed PDF read out of the classic preview', async () => {
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(false);
+    const deps = makeDeps({ isInitialLoading: false });
+    const page = render(<Harness deps={deps} />);
+    invokeMock.mockResolvedValueOnce({ name: 'Physics' })
+      .mockResolvedValueOnce({ deletedAt: '2026-12-20' })
+      .mockRejectedValueOnce(new Error('offline /private/physics.pdf'));
+    try {
+      await act(async () => { dispatchOpenMediaRef('file_old_audio', 12); });
+      expect(notifyMock).toHaveBeenCalledExactlyOnceWith('warning', 'pdfRef.fileDeletedOrMissing');
+      expect(takePendingMediaFocus(() => true)).toBeNull();
+      document.dispatchEvent(new CustomEvent('pdf-ref:open', {
+        detail: { sourceId: 'file_unavailable', pageNumber: 2 },
+      }));
+      await waitFor(() => expect(notifyMock).toHaveBeenLastCalledWith('error', 'filePreview.loadFailed'));
+      expect(deps.setOpenApp).not.toHaveBeenCalled();
+    } finally {
+      page.unmount();
+      enabled.mockRestore();
+    }
+  });
+
+  it('ignores a media lookup that finishes in a different chat', async () => {
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(false);
+    let finish!: (value: { name: string }) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const deps = makeDeps({ isInitialLoading: false });
+    const page = render(<Harness deps={deps} />);
+    try {
+      act(() => dispatchOpenMediaRef('file_late_media', 40));
+      page.rerender(<Harness deps={{ ...deps, currentSessionId: 'sess_next' }} />);
+      await act(async () => { finish({ name: 'old lecture' }); });
+      expect(deps.showAttachment).not.toHaveBeenCalled();
+      expect(takePendingMediaFocus(id => id === 'file_late_media')).toBeNull();
+    } finally {
+      clearPendingMediaFocus('file_late_media');
+      enabled.mockRestore();
+      page.unmount();
+    }
+  });
+
+  it('keeps a direct preview when an older context lookup resolves', async () => {
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(false);
+    let finish!: (value: { sourceId: string }) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const deps = makeDeps({ isInitialLoading: false });
+    const page = render(<Harness deps={deps} />);
+    try {
+      act(() => {
+        document.dispatchEvent(new CustomEvent('context-ref:preview', { detail: { resourceId: 'res_slow', typeId: 'note' } }));
+        window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', { detail: { id: 'note_fast', type: 'note' } }));
+      });
+      await act(async () => { finish({ sourceId: 'note_slow' }); });
+      expect(deps.showAttachment).toHaveBeenCalledOnce();
+    } finally {
+      enabled.mockRestore();
+      page.unmount();
+    }
+  });
+
+  it('opens an ordinary PDF selection as a file and cancels the stale page when another panel opens', async () => {
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(false);
+    const preview = vi.fn();
+    const focus = vi.fn();
+    const off = addTypedEventListener('CHAT_OPEN_ATTACHMENT_PREVIEW', preview);
+    const offFocus = addTypedEventListener('pdf-ref:focus', focus, undefined, 'document');
+    invokeMock.mockResolvedValueOnce({ data: { text: 'x', source: { kind: 'pdf', sourceId: 'file_paper', locator: 'page:8' } } })
+      .mockResolvedValueOnce({ status: 'active' });
+    const page = render(<Harness deps={makeDeps({ isInitialLoading: false })} />);
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        document.dispatchEvent(new CustomEvent('context-ref:preview', { detail: { resourceId: 'res_file', typeId: 'selection' } }));
+      });
+      expect(preview.mock.calls[0]?.[0]).toMatchObject({ id: 'file_paper', type: 'file' });
+      act(() => window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', { detail: { id: 'note_fast', type: 'note' } })));
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(focus).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      page.unmount();
+      offFocus();
+      off();
+      enabled.mockRestore();
+    }
+  });
+
+  it('adds study material after restoring a cold draft and preserves later edits', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const id = 'sess_study_material';
+    const store = sessionManager.getOrCreate(id);
+    sessionManager.setCurrentSessionId(id);
+    const deps = makeDeps({ currentSessionId: id });
+    const page = render(<Harness deps={deps} />);
+    try {
+      act(() => requestChatPrefill('教材原文', false, { appendToDraft: true }));
+      page.rerender(<Harness deps={{ ...deps, isInitialLoading: false }} />);
+      expect(store.getState().inputValue).toBe('');
+      act(() => store.setState({ inputValue: '之前的草稿', isDataLoaded: true }));
+      expect(store.getState().inputValue).toBe('之前的草稿\n\n教材原文');
+      act(() => store.getState().setInputValue('我的解题思路'));
+      act(() => requestChatPrefill('第二段', false, { appendToDraft: true }));
+      expect(store.getState().inputValue).toBe('我的解题思路\n\n第二段');
+      // An explicit set-input command still replaces the field.
+      act(() => requestChatPrefill('/quiz'));
+      expect(store.getState().inputValue).toBe('/quiz');
+      expect(store.getState().messageOrder).toHaveLength(0);
+    } finally {
+      page.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('appends multiple passages in order across cold startup and draft hydration', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const id = 'sess_passages';
+    const store = sessionManager.getOrCreate(id);
+    sessionManager.setCurrentSessionId(id);
+    const deps = makeDeps({ currentSessionId: id });
+    const page = render(<Harness deps={deps} />);
+    try {
+      const add = (text: string) => act(() => requestChatPrefill(text, false, { appendToDraft: true }));
+      add('第一段');
+      add('第二段');
+      page.rerender(<Harness deps={{ ...deps, isInitialLoading: false }} />);
+      add('第三段');
+      expect(store.getState().inputValue).toBe('');
+      act(() => store.setState({ inputValue: '我的草稿', isDataLoaded: true }));
+      expect(store.getState().inputValue).toBe('我的草稿\n\n第一段\n\n第二段\n\n第三段');
+    } finally {
+      page.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('discards an unclaimed cold prefill on an explicit manual switch', async () => {
+    const id = 'sess_handpicked';
+    const store = sessionManager.getOrCreate(id);
+    store.setState({ inputValue: '原来的内容', isDataLoaded: true });
+    sessionManager.setCurrentSessionId(id);
+    const deps = makeDeps({ currentSessionId: id });
+    const page = render(<Harness deps={deps} />);
+    try {
+      act(() => requestChatPrefill('上一会话的材料', false, { appendToDraft: true }));
+      invalidatePendingChatNavigation();
+      page.rerender(<Harness deps={{ ...deps, isInitialLoading: false }} />);
+      expect(store.getState().inputValue).toBe('原来的内容');
+    } finally {
+      page.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+    }
+  });
+
+  it('abandons study material when the user switches away during restore', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const id = 'sess_abandoned';
+    const store = sessionManager.getOrCreate(id);
+    sessionManager.setCurrentSessionId(id);
+    const deps = makeDeps({ currentSessionId: id, isInitialLoading: false });
+    const page = render(<Harness deps={deps} />);
+    try {
+      act(() => requestChatPrefill('第二段', false, { appendToDraft: true }));
+      page.rerender(<Harness deps={{ ...deps, currentSessionId: 'sess_other' }} />);
+      act(() => store.setState({ inputValue: '原有内容', isDataLoaded: true }));
+      expect(store.getState().inputValue).toBe('原有内容');
+    } finally {
+      page.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy(id);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('puts card instructions in the session selected for the reference before React commits the switch', async () => {
+    const origin = sessionManager.getOrCreate('sess_origin');
+    const target = sessionManager.getOrCreate('sess_physics');
+    origin.setState({ inputValue: '我的化学笔记', isDataLoaded: true });
+    target.setState({ inputValue: '力学', isDataLoaded: true });
+    sessionManager.setCurrentSessionId('sess_origin');
+    const deps = makeDeps({
+      currentSessionId: 'sess_origin', isInitialLoading: false,
+      setCurrentSessionId: (id) => {
+        if (typeof id === 'string') sessionManager.setCurrentSessionId(id);
+      },
+    });
+    invokeMock.mockResolvedValueOnce({ id: 'sess_physics' });
+    const page = render(<Harness deps={deps} />);
+    try {
+      await act(async () => {
+        requestChatSessionNavigation('sess_physics');
+        requestChatPrefill('用这份资料生成闪卡', false, { appendToDraft: true });
+      });
+      page.rerender(<Harness deps={{ ...deps, currentSessionId: 'sess_physics' }} />);
+      expect(origin.getState().inputValue).toBe('我的化学笔记');
+      expect(target.getState().inputValue).toBe('力学\n\n用这份资料生成闪卡');
+    } finally {
+      page.unmount();
+      sessionManager.setCurrentSessionId(null);
+      await sessionManager.destroy('sess_origin');
+      await sessionManager.destroy('sess_physics');
+    }
+  });
+
+  it('claims a cold prefill before fallback creation and cancels it on page exit', () => {
+    const result = vi.fn();
+    const createSession = vi.fn().mockResolvedValue(undefined);
+    requestChatNewSession({ content: 'A', onPrefillResult: result });
+    const view = render(<Harness deps={makeDeps({ isInitialLoading: false, currentSessionId: null, createSession })} />);
+    expect(createSession).toHaveBeenCalledOnce();
+    const request = createSession.mock.calls[0][1];
+    expect(request.content).toBe('A');
+    expect(request.signal.aborted).toBe(false);
+    expect(result).not.toHaveBeenCalled();
+    view.unmount();
+    expect(request.signal.aborted).toBe(true);
+    expect(result.mock.calls).toEqual([[false]]);
   });
 
   it('uses the active space when a different group is cached in the current session', async () => {

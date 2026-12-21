@@ -159,3 +159,26 @@ describe('createMarkdownBlockSplitter (incremental)', () => {
     expect(again).toEqual(splitMarkdownBlocks(content, false));
   });
 });
+
+describe('GFM table block boundaries', () => {
+  it('keeps mixed outer pipes in one block across individual characters and a following code fence', () => {
+    const header = '概念 | 定义 | 例子\n| :- | -: | :-: |';
+    const rows = ['| 第一行 | $|x|$ | last', 'second | 2 | end |', '| third | 3 | 完整 |'];
+    const table = [header, ...rows].join('\n');
+    const doc = '# 标题\n\n第一段\n\n表格如下\n' + table + '\n```sh\necho "a|b"\n```';
+    const split = createMarkdownBlockSplitter();
+    let content = '';
+    for (const char of doc) {
+      content += char;
+      expect(split(content, true)).toEqual(splitMarkdownBlocks(content, true));
+    }
+    const blocks = split(content, false);
+    expect(blocks.map(({ type }) => type)).toEqual(['heading', 'paragraph', 'paragraph', 'table', 'code']);
+    expect(blocks[3].raw).toBe(table);
+  });
+
+  it('distinguishes short delimiter rows from lists', () => {
+    expect(splitMarkdownBlocks('A | B\n- | -\n1 | 2', false)).toHaveLength(1);
+    expect(splitMarkdownBlocks('- a | b\n- c | d', false)[0].type).toBe('list');
+  });
+});

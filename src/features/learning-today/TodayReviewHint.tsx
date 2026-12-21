@@ -179,27 +179,30 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
     }
   };
 
-  const metricsGridClassName =
-    items.length === 1
+  // The card may live in a narrow desktop pane. Give long counters their
+  // own room instead of truncating digits or shrinking the touch targets.
+  const metricsGridClassName = items.some(item => item.count >= 100_000_000)
+    ? 'grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))]'
+    : items.length === 1
       ? 'grid-cols-1'
       : items.length === 2
         ? 'grid-cols-2'
         : items.length === 3
           ? 'grid-cols-3'
-          : 'grid-cols-2 sm:grid-cols-4';
+          : 'grid-cols-2 @lg:grid-cols-4';
 
   return (
     <div
       className={cn(
         !embedded && 'mt-3',
-        'w-full max-w-[680px] mx-auto overflow-hidden rounded-2xl border border-border/55 bg-[color:var(--surface-elevated)]/85'
+        '@container w-full max-w-[680px] mx-auto overflow-hidden rounded-2xl border border-border/55 bg-[color:var(--surface-elevated)]/85'
       )}
       data-testid="today-review-hint"
     >
       <TodayLoadFailure failed={failed} retry={retry} />
       {/* 顶行：主冲刺行动按钮（仅剩待复习笔记时直达笔记列表，不诱发空冲刺） + 右侧本周周报 */}
-      <div className="flex items-center justify-between gap-2 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+        <div className="flex min-w-0 max-w-full items-center gap-2">
           {hasSprintTargets ? (
             <DsButton
               type="button"
@@ -207,7 +210,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
               size="sm"
               data-testid="today-sprint-cta"
               onClick={handleStartSprint}
-              className="lg:min-h-9 gap-1.5 rounded-pill border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/[0.18] hover:text-primary active:opacity-80"
+              className="max-w-full lg:min-h-9 gap-1.5 rounded-pill border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/[0.18] hover:text-primary active:opacity-80"
             >
               <Play size={12} weight="fill" aria-hidden="true" />
               <span className="truncate">{t('review:examSprint.hud.startCta', { minutes: estimatedSprintMinutes })}</span>
@@ -219,10 +222,10 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
               size="sm"
               data-testid="today-review-notes-cta"
               onClick={() => openTodayReviewTarget('notes')}
-              className="lg:min-h-9 gap-1.5 rounded-pill border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/[0.18] hover:text-primary active:opacity-80"
+              className="max-w-full lg:min-h-9 gap-1.5 rounded-pill border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/[0.18] hover:text-primary active:opacity-80"
             >
               <Notebook size={13} aria-hidden="true" />
-              <span className="truncate">
+              <span className="min-w-0 whitespace-normal">
                 {t('today_center.review_notes_cta', {
                   count: today.notes,
                   defaultValue: '复习待看笔记 ({{count}})',
@@ -239,12 +242,12 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
             </span>
           )}
         </div>
-        <div className="shrink-0 lg:[&_button]:min-h-9">
+        <div className="ml-auto shrink-0 lg:[&_button]:min-h-9">
           <WeeklyReportActions compact />
         </div>
       </div>
 
-      {/* 中段：等宽 KPI 宫格（按实际项数自动 1/2/3/4 列，杜绝折行孤立项） */}
+      {/* 中段：等宽 KPI 宫格 */}
       {items.length > 0 && (
         <div className={cn('grid divide-x divide-border/40 border-t border-border/40', metricsGridClassName)}>
           {items.map((item) => (
@@ -258,9 +261,9 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
               <span className="font-mono text-lg font-semibold leading-tight tabular-nums text-foreground">
                 {item.count}
               </span>
-              <span className="inline-flex max-w-full items-center gap-1 text-xs leading-none text-muted-foreground transition-colors group-hover/metric:text-foreground">
+              <span className="inline-flex max-w-full items-center gap-1 text-xs leading-tight text-muted-foreground transition-colors group-hover/metric:text-foreground">
                 <span className="shrink-0 opacity-80">{item.icon}</span>
-                <span className="truncate">{item.label}</span>
+                <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{item.label}</span>
               </span>
             </DsButton>
           ))}

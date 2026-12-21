@@ -1,5 +1,21 @@
 # IPC 变更
 
+## 2026-12-21
+
+`update_ocr_engine_priority` 和 `remove_ocr_engine` 新增可选参数 `base`，分别接收编辑前的 OCR 引擎列表和打开确认框时的引擎条目。宿主保留其他窗口独立修改的开关和顺序，遇到排序冲突、目标已删除或被替换时返回 `Conflict`。省略该参数时保留原调用方式。
+
+`test_ocr_engine` 的 `request.expected` 可传入测试时所见的模型名和可选服务商 ID。传入时宿主只向仍启用且匹配的 OCR 引擎发送图片，避免旧窗口误测已删除、停用或改绑的模型。
+
+`get_available_ocr_models` 可在引擎条目上返回 `unavailable: true`，表示当前模型档案已停用或不再支持该用途。保留 OCR 开关原值，便于用户查看或关闭。
+
+`save_vendor_configs`、`save_model_profiles` 和 `save_model_assignments` 新增可选参数 `base`，分别传入编辑前的服务商列表、模型档案列表或模型分配对象。宿主按条目 ID 和字段合并本次改动，保留其他窗口的无冲突修改。同一字段被改为不同值或待删除条目已被修改时返回 `Conflict`。省略 `base` 时沿用整表或整对象替换行为。快捷配置在首次保存模型档案和分配或重试时均可传入 `resumeVendor` 核对账号。此时若配置发生并发冲突，`details.code` 为 `byok_catalog_changed`，账号变更仍返回原有的 `Conflict`。`get_api_configurations` 对已配置的密钥和敏感请求头返回 `***`，原地址回存占位符时保留已有凭据。
+
+`data_governance_list_quarantine` 返回的记录 ID 在 JavaScript 安全整数范围内仍为数字，超出范围时为十进制字符串。`data_governance_retry_quarantine` 和 `data_governance_discard_quarantine` 接受这两种表示。调用方应原样传回 ID，已舍入的数字会被拒绝。
+
+`chat_v2_continue_message` 支持可选的 `streamRequestId`，会话和内容块事件回传该值。块事件也携带所属的 `streamGeneration`，会话终态事件通过 `lastBlockSequenceId` 标识最后一个块事件的序号。`chat_v2_cancel_stream` 可传入请求 ID 和代次限定要停止的流，省略时保留按会话停止的行为。
+
+`chat_v2_has_active_stream` 默认仍返回布尔值。重挂监听时传入 `includeDetails: true`，有活动流则返回 `streamGeneration`，继续请求还会返回目标 `messageId` 和已选的 `variantId`。没有活动流时仍返回 `false`。
+
 ## 2026-12-20
 
 安卓通知接口补齐 `plugin:notification|open_settings` 和 `plugin:notification|dismiss_todo` 的声明。前者打开系统通知设置，后者要求传入以 `todo:` 开头的 `target`。

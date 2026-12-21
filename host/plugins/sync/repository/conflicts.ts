@@ -1,12 +1,13 @@
 import { forgetRestoredKey, RESTORED_PENDING } from './restored-source.ts';
-import { defineQuery, StorageError, type SqlExecutor } from '../../../platform/storage/api.ts';
+import { defineQuery, StorageError, type CoordinatedDatabaseName, type SqlExecutor } from '../../../platform/storage/api.ts';
 import type { RecordConflictCountEntry } from '../api.ts';
 import { PENDING_CARD_REVIEW, PENDING_CASCADE, pendingOwnerDecisions } from './apply-quarantine.ts';
+import { hasSyncTable } from './query-databases.ts';
 import { answerDecisions } from './answer-decisions.ts';
 import { reviewOwner, type EngineChange } from '../src/change-payload.ts';
 import { cascadeDatabase, cascadeMarker, cascadeMembers, cascadeParent, heldCascadeIds } from './cascade-members.ts';
 import { isJsonObject, parseJsonLossless } from '../../../platform/util/lossless-json.ts';
-import { ambiguousLegacyEditId, logicalSyncRecordKey, tableExists, tableHasColumn } from './sqlite-values.ts';
+import { ambiguousLegacyEditId, logicalSyncRecordKey, tableExists, tableHasColumn, tableInfo } from './sqlite-values.ts';
 
 /** An exact key is also held by a conflict that only recorded its legacy projection. */
 export function unresolvedUploadKeyMatches(keys: ReadonlySet<string>, table: string, id: string): boolean {
@@ -245,16 +246,19 @@ export function checkPendingRecordDecisions(db: SqlExecutor, changes: readonly E
   }
 }
 
-/** commands_sync.rs:4530-4546. Keep the original separator-based grouping. */
-export function countUnresolvedConflicts(db: SqlExecutor): RecordConflictCountEntry {
-  const exists = db.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='__sync_conflicts')");
-  if (!exists) return { groups: 0, rows: 0 };
+/** Count tuples, including keys containing separators, before the VFS answer projection. */
+export function countUnresolvedConflicts(db: SqlExecutor, name: CoordinatedDatabaseName = 'vfs'): RecordConflictCountEntry {
+  // Empty pre-side tables are safe to count without upgrading their schema.
+  if (!hasSyncTable(db, '__sync_conflicts') || !db.get('SELECT 1 FROM __sync_conflicts LIMIT 1')) {
+    return { groups: 0, rows: 0 };
+  }
   const row = db.one<{ groups: number; rows: number }>(
-    `SELECT COUNT(DISTINCT table_name || '\u001f' || record_id) AS groups, COUNT(*) AS rows
-     FROM __sync_conflicts WHERE resolved_at IS NULL`,
+    `SELECT COUNT(*) AS groups, COALESCE(SUM(n), 0) AS rows FROM (
+       SELECT COUNT(*) AS n FROM __sync_conflicts WHERE resolved_at IS NULL GROUP BY table_name, record_id
+     )`,
   );
-  const combined = row.groups >= 3 ? pendingAnswerDecisions(db).length : 0;
-  return { groups: Math.max(0, row.groups - combined * 2), rows: Math.max(0, row.rows) };
+  const combined = name === 'vfs' && row.groups >= 3 ? pendingAnswerDecisions(db, true).length : 0;
+  return { groups: row.groups - combined * 2, rows: row.rows };
 }
 
 export function sqliteTableExists(db: SqlExecutor, table: string): boolean {
@@ -265,7 +269,18 @@ export function sqliteTableExists(db: SqlExecutor, table: string): boolean {
   }
 }
 
-export function discardQuarantine(db: SqlExecutor, id: number): boolean {
+/** Older callers sent rounded JSON numbers for IDs outside the safe range.
+ * Such a number can point to the adjacent row. Only accept the exact decimal. */
+export function quarantineRowId(value: number | string): bigint {
+  if (!Number.isSafeInteger(value) && !(typeof value === 'string' && /^-?(0|[1-9][0-9]{0,18})$/.test(value))) {
+    throw new Error('隔离记录 ID 无效，请刷新列表后重试');
+  }
+  const id = BigInt(value);
+  if (id !== BigInt.asIntN(64, id)) throw new Error('隔离记录 ID 超出范围');
+  return id;
+}
+
+export function discardQuarantine(db: SqlExecutor, id: number | bigint): boolean {
   const { sql, params } = pendingOwnerDecisions(db);
   return db.run(`DELETE FROM __sync_quarantine WHERE id NOT IN (${sql}) AND id=?${params.length + 1}`, [...params, id]).changes > 0;
 }
@@ -329,10 +344,17 @@ export interface RecordConflictRow {
 }
 
 /** commands_sync.rs:4439-4445. */
-export function listUnresolvedConflictRows(db: SqlExecutor, gradesOnly = false): RecordConflictRow[] {
+export function listUnresolvedConflictRows(
+  db: SqlExecutor, { gradesOnly = false, verify = false }: { gradesOnly?: boolean; verify?: boolean } = {},
+): RecordConflictRow[] {
+  // Older side-based tables can be displayed before the next write adds metadata.
+  const columns = new Set(tableInfo(db, '__sync_conflicts').map(column => column.name));
+  // A populated pre-side table needs its normal migration before it can be resolved.
+  if (verify && !columns.has('side') && columns.has('id') && !db.get('SELECT 1 FROM __sync_conflicts LIMIT 1')) return [];
+  const optional = (name: string, fallback = 'NULL') => columns.has(name) ? name : `${fallback} AS ${name}`;
   return readList(db,
-    `SELECT id, table_name, record_id, side, data_json, winning_device_id,
-            losing_device_id, detected_at, resolved_at, resolution
+    `SELECT id, table_name, record_id, side, data_json, ${optional('winning_device_id')},
+            ${optional('losing_device_id')}, ${optional('detected_at', "''")}, resolved_at, ${optional('resolution')}
      FROM __sync_conflicts
      WHERE resolved_at IS NULL
      ${gradesOnly ? "AND table_name IN ('questions','answer_submissions','mastery_events')" : ''}
@@ -342,12 +364,12 @@ export function listUnresolvedConflictRows(db: SqlExecutor, gradesOnly = false):
     data_json: text(row, 'data_json', 4), winning_device_id: nullableText(row, 'winning_device_id', 5),
     losing_device_id: nullableText(row, 'losing_device_id', 6), detected_at: text(row, 'detected_at', 7),
     resolved_at: nullableText(row, 'resolved_at', 8), resolution: nullableText(row, 'resolution', 9),
-  }));
+  }), [], verify ? { allowMalformedLegacyRows: !columns.has('data_hash') } : undefined);
 }
 
-export function pendingAnswerDecisions(db: SqlExecutor) {
+export function pendingAnswerDecisions(db: SqlExecutor, verify = false) {
   if (!db.pluck("SELECT 1 FROM __sync_conflicts WHERE table_name='answer_submissions' AND resolved_at IS NULL LIMIT 1")) return [];
-  return answerDecisions(listUnresolvedConflictRows(db, true));
+  return answerDecisions(listUnresolvedConflictRows(db, { gradesOnly: true, verify }));
 }
 
 /** commands_sync.rs:4635：读取未解决冲突行的 generation。 */
@@ -416,15 +438,25 @@ export function listQuarantineIds(db: SqlExecutor): bigint[] {
 type RawRow = Record<string, unknown>;
 const detail = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
-/** query_map binds first; SQLite stepping and row.get decoding occur during iteration.
- * Quarantine propagates row errors; conflict/retry-all flatten them (including step errors).
+/** Queue verification must not turn a failed SQLite step into a successful partial result.
+ * Keep individually readable rows in mixed legacy tables and the retry-all decoding contract.
  */
-function readList<T>(db: SqlExecutor, sql: string, kind: '隔离区' | '冲突' | '批量', decode: (row: RawRow) => T, params: string[] = []): T[] {
+function readList<T>(
+  db: SqlExecutor, sql: string, kind: '隔离区' | '冲突' | '批量', decode: (row: RawRow) => T,
+  params: string[] = [], verify?: { allowMalformedLegacyRows: boolean },
+): T[] {
   const result: T[] = [];
+  let decodeError: string | undefined;
   try {
     for (const row of db.iterate(defineQuery<string[], RawRow>(sql, { options: { safeIntegers: true } }), params)) {
       try { result.push(decode(row)); }
-      catch (error) { if (kind === '隔离区') throw new Error(`读取隔离记录失败: ${detail(error)}`); }
+      catch (error) {
+        if (kind === '隔离区') throw new Error(`读取隔离记录失败: ${detail(error)}`);
+        if (verify) {
+          if (!verify.allowMalformedLegacyRows) throw new Error(`读取冲突记录失败: ${detail(error)}`);
+          decodeError ??= detail(error);
+        }
+      }
     }
   } catch (error) {
     if (error instanceof StorageError) {
@@ -432,11 +464,13 @@ function readList<T>(db: SqlExecutor, sql: string, kind: '隔离区' | '冲突' 
       if (error.phase === 'bind') throw new Error(`执行${kind}查询失败: ${error.message}`);
       if (error.phase === 'execute') {
         if (kind === '隔离区') throw new Error(`读取隔离记录失败: ${error.message}`);
+        if (verify) throw new Error(`读取冲突记录失败: ${error.message}`);
         return result;
       }
     }
     throw error;
   }
+  if (decodeError && !result.length) throw new Error(`读取冲突记录失败: ${decodeError}`);
   return result;
 }
 

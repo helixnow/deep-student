@@ -45,7 +45,7 @@ export interface VendorSettingsContextValue {
   handleStartEditVendor: (vendor: VendorConfig) => void;
   handleCancelEditVendor: () => void;
   handleSaveEditVendor: () => void;
-  handleDeleteVendor: (vendor: VendorConfig, options?: { skipConfirm?: boolean }) => void;
+  handleDeleteVendor: (vendor: VendorConfig, options?: { skipConfirm?: boolean }) => void | Promise<boolean>;
   handleSaveVendorBaseUrl: (vendorId: string, baseUrl: string) => boolean | void | Promise<boolean | void>;
   handleSaveVendorApiKey: (vendorId: string, apiKey: string) => void;
   handleClearVendorApiKey: (vendorId: string) => void;

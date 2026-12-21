@@ -10,6 +10,7 @@
  * - resolve 侧兜底：缓存超过 TTL 时后台节流刷新一次，覆盖 watch 不可用的环境。
  */
 
+import { watchNoteFolderChanges } from '@/dstu/watchNoteFolderChanges';
 import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import type { DstuNode, DstuWatchEvent } from '@/dstu/types';
 import {
@@ -44,6 +45,10 @@ let excludedSliceMemo: {
   excludeNoteId: string;
   slice: readonly WikilinkCachedNote[];
 } | null = null;
+// A save carries the latest metadata, but only a location change can override
+// the folder in the listing. A null entry means the note was removed.
+type RefreshChange = { entry: WikilinkCachedNote; pathChanged: boolean } | null;
+let changesDuringRefresh: Map<string, RefreshChange> | null = null;
 let refreshPromise: Promise<void> | null = null;
 let truncated = false;
 let lastRefreshAt = 0;
@@ -59,6 +64,12 @@ setPrecomputedTitleCounts(cache, cachedTitleCounts);
  * 惰性缓存索引避免每次都重建整表。
  */
 let index: WikiLinkIndex | null = null;
+
+function notifyIndexUpdated(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('notes:wikilink-index-updated', { detail: {} }));
+  }
+}
 
 function invalidateIndex(): void {
   index = null;
@@ -137,15 +148,20 @@ export function upsertWikilinkNoteCache(note: WikilinkCachedNote): void {
         : {}),
     ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
   };
+  if (changesDuringRefresh) {
+    const pathChanged = note.path !== undefined || !!changesDuringRefresh.get(id)?.pathChanged;
+    changesDuringRefresh.set(id, { entry, pathChanged });
+  }
   const newLower = primeNoteSearchMeta(entry).lowerTitle;
+  let resolutionChanged = true;
   if (existingIdx !== undefined && previous) {
     const oldLower = getNoteLowerTitle(previous);
-    const unchanged =
+    const sameTarget =
       previous.title === entry.title &&
       previous.path === entry.path &&
-      previous.updatedAt === entry.updatedAt &&
       JSON.stringify(previous.aliases ?? null) === JSON.stringify(entry.aliases ?? null);
-    if (unchanged) return;
+    if (sameTarget && previous.updatedAt === entry.updatedAt) return;
+    resolutionChanged = !sameTarget;
     if (oldLower !== newLower) {
       adjustTitleCount(oldLower, -1);
       adjustTitleCount(newLower, 1);
@@ -162,14 +178,17 @@ export function upsertWikilinkNoteCache(note: WikilinkCachedNote): void {
     setPrecomputedTitleCounts(cache, cachedTitleCounts);
   }
   invalidateIndex();
+  if (resolutionChanged) notifyIndexUpdated();
 }
 
 export function removeWikilinkNoteFromCache(noteId: string): void {
   if (!noteId) return;
+  changesDuringRefresh?.set(noteId, null);
   const existingIdx = cacheById.get(noteId);
   if (existingIdx === undefined) return;
   const next = cache.filter((n) => n.id !== noteId);
   rebuildCacheMetadata(next);
+  notifyIndexUpdated();
 }
 
 function cachedNoteFromDstuNode(node: DstuNode): WikilinkCachedNote {
@@ -179,7 +198,10 @@ function cachedNoteFromDstuNode(node: DstuNode): WikilinkCachedNote {
     title: node.name || node.id,
     ...(node.path ? { path: node.path } : {}),
     ...(typeof node.updatedAt === 'number' ? { updatedAt: node.updatedAt } : {}),
-    ...(aliases.length > 0 ? { aliases } : {}),
+    // The host sends props: {} when the last alias is removed. Sparse events
+    // without properties should leave the last known aliases intact.
+    ...(aliases.length || node.metadata?.props !== undefined || node.metadata?.aliases !== undefined
+      ? { aliases } : {}),
   };
   primeNoteSearchMeta(entry);
   return entry;
@@ -199,15 +221,22 @@ function scheduleStaleRefresh(): void {
   const wait = Math.max(0, STALE_REFRESH_THROTTLE_MS - elapsed);
   staleRefreshTimer = setTimeout(() => {
     staleRefreshTimer = null;
-    void refreshWikilinkNotesCache({ force: true });
+    // A listing started before a folder change cannot describe its descendants.
+    if (refreshPromise) void refreshPromise.then(() => refreshWikilinkNotesCache({ force: true }));
+    else void refreshWikilinkNotesCache({ force: true });
   }, wait);
 }
 
 function handleDstuWatchEvent(event: DstuWatchEvent): void {
   const node = event.node;
+  if (node?.type === 'folder') {
+    scheduleStaleRefresh();
+    return;
+  }
+  if (node?.type && node.type !== 'note') return;
 
   if (event.type === 'deleted' || event.type === 'purged') {
-    const noteId = noteIdFromEventPath(event.path || event.oldPath);
+    const noteId = node?.id || noteIdFromEventPath(event.path || event.oldPath);
     if (noteId && noteId !== '_trash') {
       removeWikilinkNoteFromCache(noteId);
     }
@@ -217,9 +246,27 @@ function handleDstuWatchEvent(event: DstuWatchEvent): void {
   }
 
   if (event.type === 'created' || event.type === 'updated' || event.type === 'moved' || event.type === 'restored') {
-    if (node && node.type && node.type !== 'note') return;
     if (node?.id) {
-      upsertWikilinkNoteCache(cachedNoteFromDstuNode(node));
+      const entry = cachedNoteFromDstuNode(node);
+      const previous = cache[cacheById.get(node.id) ?? -1];
+      // dstu_update and dstu_set_metadata send the resource address, not
+      // its folder path. A move, including a move to root, is authoritative.
+      if (node.path === '/' + node.id || node.path === node.id) {
+        if (event.type === 'updated') {
+          entry.path = undefined;
+          if (!previous?.path) scheduleStaleRefresh();
+        } else if (event.type !== 'moved') scheduleStaleRefresh();
+      }
+      if (event.type === 'moved' && node.name === node.id && !node.metadata) {
+        // Location-only notifications carry an ID placeholder for the name.
+        if (!previous) {
+          scheduleStaleRefresh();
+          return;
+        }
+        upsertWikilinkNoteCache({ ...previous, path: node.path });
+        return;
+      }
+      upsertWikilinkNoteCache(entry);
     } else {
       scheduleStaleRefresh();
     }
@@ -233,6 +280,7 @@ function handleDstuWatchEvent(event: DstuWatchEvent): void {
 function ensureDstuWatcher(): void {
   if (watcherStarted || typeof window === 'undefined') return;
   watcherStarted = true;
+  watchNoteFolderChanges(scheduleStaleRefresh);
   void (async () => {
     try {
       const { dstu } = await import('@/dstu');
@@ -284,29 +332,31 @@ export async function refreshWikilinkNotesCache(options?: { force?: boolean }): 
   if (!force && lastRefreshAt > 0 && Date.now() - lastRefreshAt < WIKILINK_CACHE_TTL_MS) {
     return;
   }
+  if (staleRefreshTimer !== null) {
+    clearTimeout(staleRefreshTimer);
+    staleRefreshTimer = null;
+  }
+  const changes = new Map<string, RefreshChange>();
+  changesDuringRefresh = changes;
   refreshPromise = (async () => {
     try {
       const fn = notesDstuAdapter.listNotes as unknown as { getMockImplementation?: () => unknown };
       const implSnapshot = fn?.getMockImplementation?.();
-      const collected: WikilinkCachedNote[] = [];
-      const seen = new Set<string>();
+      const collected = new Map<string, WikilinkCachedNote>();
       let offset = 0;
       let didTruncate = false;
 
       for (;;) {
         const result = await notesDstuAdapter.listNotes({ limit: PAGE_SIZE, offset });
-        if (!result || !result.ok) {
-          // 首页即失败：保留旧缓存；后续页失败：使用已取到的部分
-          if (offset === 0) return;
-          break;
-        }
+        if (!result?.ok) return; // Do not replace a complete index with a partial one.
+        const sizeBefore = collected.size;
         for (const node of result.value) {
-          if (!node?.id || seen.has(node.id)) continue;
-          seen.add(node.id);
-          collected.push(cachedNoteFromDstuNode(node));
+          if (!node?.id || collected.has(node.id)) continue;
+          collected.set(node.id, cachedNoteFromDstuNode(node));
         }
         if (result.value.length < PAGE_SIZE) break;
-        if (collected.length >= MAX_CACHED_NOTES) {
+        if (sizeBefore === collected.size) return;
+        if (collected.size >= MAX_CACHED_NOTES) {
           didTruncate = true;
           console.warn(
             `[wikilinkNotesCache] note index truncated at ${MAX_CACHED_NOTES}; titles beyond the cap stay unresolved`,
@@ -323,17 +373,21 @@ export async function refreshWikilinkNotesCache(options?: { force?: boolean }): 
       truncated = didTruncate;
       lastRefreshAt = Date.now();
       lastListNotesImpl = implSnapshot;
-      rebuildCacheMetadata(collected);
-      // Notify live NodeViews so links that rendered before the cache filled
-      // re-resolve (otherwise existing notes stay dashed / create-path forever).
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('notes:wikilink-index-updated', {
-          detail: {},
-        }));
+      for (const [id, change] of changes) {
+        if (!change) {
+          collected.delete(id);
+          continue;
+        }
+        const listedPath = collected.get(id)?.path;
+        const { entry, pathChanged } = change;
+        collected.set(id, !pathChanged && listedPath ? { ...entry, path: listedPath } : entry);
       }
+      rebuildCacheMetadata([...collected.values()]);
+      notifyIndexUpdated();
     } catch (error: unknown) {
       console.warn('[wikilinkNotesCache] refresh failed:', error);
     } finally {
+      changesDuringRefresh = null;
       refreshPromise = null;
     }
   })();
@@ -356,81 +410,6 @@ export interface WikilinkHostResolveResult {
   candidateIds?: readonly string[];
 }
 
-function stripMarkdownExtension(value: string): string {
-  return value.replace(/\.(?:md|markdown)$/i, '').trim();
-}
-
-function normalizePathSlashes(value: string): string {
-  return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
-}
-
-function folderPathOf(path: string | undefined): string {
-  if (!path) return '';
-  const normalized = normalizePathSlashes(path);
-  const slashIdx = normalized.lastIndexOf('/');
-  return slashIdx > 0 ? normalized.slice(0, slashIdx) : '';
-}
-
-function resolveFallbackFromCache(rawTarget: string): WikilinkHostResolveResult | null {
-  const trimmed = rawTarget.trim();
-  if (!trimmed || cache.length === 0) return null;
-
-  // 1. 剥离 `.md` / `.markdown` 后再查一次标准索引（支持 `[[Target Note.md]]`）
-  const withoutExt = stripMarkdownExtension(trimmed);
-  if (withoutExt && withoutExt !== trimmed && !withoutExt.includes('/')) {
-    const direct = getIndex().resolve(withoutExt);
-    if (direct.noteId) {
-      return {
-        resolved: true,
-        noteId: direct.noteId,
-        ...(direct.ambiguous ? { ambiguous: true, candidateIds: direct.candidateIds } : {}),
-      };
-    }
-  }
-
-  // 2. 路径型目标（如 `[[folder/Target Note]]`、`[[/folder/note_1]]`）
-  if (!trimmed.includes('/') && !trimmed.includes('\\')) return null;
-  const normalizedTarget = normalizePathSlashes(withoutExt || trimmed);
-  if (!normalizedTarget) return null;
-
-  const exactPathMatches = cache.filter(
-    (entry) => entry.path && normalizePathSlashes(entry.path) === normalizedTarget,
-  );
-  if (exactPathMatches.length === 1) {
-    return { resolved: true, noteId: exactPathMatches[0].id };
-  }
-
-  const slashIdx = normalizedTarget.lastIndexOf('/');
-  const targetFolder = slashIdx > 0 ? normalizedTarget.slice(0, slashIdx).toLocaleLowerCase() : '';
-  const leaf = (slashIdx >= 0 ? normalizedTarget.slice(slashIdx + 1) : normalizedTarget).trim();
-  if (!leaf) return null;
-  const leafLower = leaf.toLocaleLowerCase();
-
-  const scopedMatches = cache.filter((entry) => {
-    const entryFolder = folderPathOf(entry.path).toLocaleLowerCase();
-    const folderOk = !targetFolder || entryFolder === targetFolder || entryFolder.endsWith(`/${targetFolder}`);
-    if (!folderOk) return false;
-    return (
-      entry.id === leaf ||
-      stripMarkdownExtension(entry.title).toLocaleLowerCase() === leafLower
-    );
-  });
-
-  if (scopedMatches.length === 1) {
-    return { resolved: true, noteId: scopedMatches[0].id };
-  }
-  if (scopedMatches.length > 1) {
-    const sortedIds = scopedMatches.map((entry) => entry.id).sort();
-    return {
-      resolved: true,
-      noteId: sortedIds[0],
-      ambiguous: true,
-      candidateIds: sortedIds,
-    };
-  }
-  return null;
-}
-
 export function resolveWikilinkTarget(target: string): WikilinkHostResolveResult {
   maybeRefreshInBackground();
   const r = getIndex().resolve(target);
@@ -442,8 +421,6 @@ export function resolveWikilinkTarget(target: string): WikilinkHostResolveResult
       ...(r.ambiguous ? { ambiguous: true, candidateIds: r.candidateIds } : {}),
     };
   }
-  const fallback = resolveFallbackFromCache(target);
-  if (fallback) return fallback;
   return {
     resolved: false,
     noteId: null,

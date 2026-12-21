@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
 import {
@@ -193,5 +193,74 @@ describe('NoteInlineCopilotBar', () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  it('allows cancelling a pending action even when the outer menu owns close, then retries exactly once', async () => {
+    let finish!: (ok: boolean) => void;
+    const onSubmitIntent = vi.fn()
+      .mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(true);
+    const onClose = vi.fn();
+    render(<NoteInlineCopilotBar open hideCloseButton onClose={onClose} onSubmitIntent={onSubmitIntent} />);
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '这里怎么推导？' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.keyDown(input, { key: 'Enter', repeat: true });
+    expect(onSubmitIntent).toHaveBeenCalledOnce();
+    expect(screen.getByRole('region')).toHaveAttribute('aria-busy', 'true');
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(onSubmitIntent.mock.calls[0][0].signal.aborted).toBe(true);
+    expect(input).toHaveValue('这里怎么推导？');
+    expect(input).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(input).toHaveValue(''));
+    expect(onSubmitIntent).toHaveBeenCalledTimes(2);
+    await act(async () => finish(false));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('ignores a late acknowledgement after a note switch or replacement selection', async () => {
+    let finish!: (ok: boolean) => void;
+    const onSubmitIntent = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    const props = { open: true, onSubmitIntent, onClose: vi.fn(), noteTitle: '同名笔记' };
+    const { rerender } = render(<NoteInlineCopilotBar {...props} noteId="first" />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '上一次指令' } });
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+    rerender(<NoteInlineCopilotBar {...props} noteId="second" />);
+    const next = screen.getByRole('textbox');
+    expect(next).toHaveValue('');
+    expect(next).toBeEnabled();
+    fireEvent.change(next, { target: { value: '新指令' } });
+    await act(async () => finish(true));
+    expect(next).toHaveValue('新指令');
+    fireEvent.keyDown(next, { key: 'Enter' });
+    rerender(<NoteInlineCopilotBar {...props} noteId="second" selectedText="换选区" focusSignal={2} />);
+    await act(async () => finish(false));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(next).toHaveValue('新指令');
+  });
+
+  it('keeps newer typing and cancels in place on Escape or Android Back', async () => {
+    let finish!: (ok: boolean) => void;
+    const onSubmitIntent = vi.fn((_payload: NoteInlineCopilotIntentPayload) =>
+      new Promise<boolean>(resolve => { finish = resolve; }));
+    const onClose = vi.fn();
+    render(<NoteInlineCopilotBar open onSubmitIntent={onSubmitIntent} onClose={onClose} />);
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '初稿' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(input).toBeEnabled();
+    fireEvent.change(input, { target: { value: '等待时的补充' } });
+    await act(async () => finish(true));
+    expect(input).toHaveValue('等待时的补充');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onSubmitIntent.mock.calls[1][0].signal?.aborted).toBe(true);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(onSubmitIntent.mock.calls[2][0].signal?.aborted).toBe(true);
+    expect(input).toHaveValue('等待时的补充');
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

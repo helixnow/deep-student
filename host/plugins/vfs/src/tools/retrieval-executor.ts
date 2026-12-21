@@ -9,7 +9,8 @@ import type {
   ToolResultInfo,
   TurnStudyContext,
 } from '../../../chat/api.ts';
-import type { MemoryOperationScope, MemorySearchResult } from '../../../memory/api.ts';
+import { MEMORY_SCHEDULE_GUIDE, type MemoryOperationScope, type MemorySearchResult } from '../../../memory/api.ts';
+import { rankScoredEditions } from '../../../vfs-index/api.ts';
 import type { QueryModality, RetrievalRouteFailure, UnifiedRetrievalRequest, UnifiedRetrievalResponse } from '../../../vfs-index/api.ts';
 import type { SearchInput, SearchResult, ToolConfig } from '../../../mcp/api.ts';
 import type { SettingsStore } from '../../../../platform/settings/api.ts';
@@ -28,10 +29,13 @@ import {
   sharedCrossFolderNoteResourceIdsWithConn,
   type NoteEntityPlacement,
 } from '../../repository/retrieval-tools.ts';
-import { applyScoreThresholds, buildNumberedSources, dedupKbAgainstMemory, objectOf, plannedSearchScope,
+import { applyScoreThresholds, buildNumberedSources, completeMemorySources, dedupKbAgainstMemory, objectOf, plannedSearchScope,
   scopeFolderIds, selectRerankerKind, shouldRouteToUnifiedSearch, stringOf } from './retrieval-sources.ts';
 import { skippedRerank, textRerankSources, vlRerankSources, type RetrievalRerankerPort } from './retrieval-rerank.ts';
-import { toolVfsRepos } from './tool-services.ts';
+import { attachRetrievalEvidence } from './resource-payload.ts';
+import { toolVfsDatabase, toolVfsRepos } from './tool-services.ts';
+import { canCompressMemory, currentScopedSources } from './retrieval-delivery.ts';
+import { readSmallFolder, routeTitleLink } from './retrieval-title-route.ts';
 
 /** Retained request type; runtime now imports the published F4 functions directly. */
 export interface RetrievalToolArgsPort {
@@ -47,10 +51,13 @@ export interface MemoryRetrievalPort {
     signal: AbortSignal | null,
     scope?: MemoryOperationScope | null,
   ): Promise<MemorySearchResult[]>;
+  isCurrent?(rows: readonly MemorySearchResult[]): boolean;
   compress(query: string, results: MemorySearchResult[]): Promise<CompressedRetrievalMemory[]>;
 }
 /** Owner must cancel in-flight work on signal, matching tokio::select dropping the search future. */
 export interface CancellableRetrievalPort {
+  /** Fresh cancellation scope for the searches inside one tool call. */
+  createQuerySignal?(parent: AbortSignal | null): AbortSignal;
   search(request: UnifiedRetrievalRequest, signal: AbortSignal | null): Promise<UnifiedRetrievalResponse>;
   searchMultimodal(request: UnifiedRetrievalRequest, signal: AbortSignal | null): Promise<UnifiedRetrievalResponse>;
 }
@@ -68,7 +75,7 @@ export interface ChatRetrievalScopePort {
 export interface RetrievalToolDeps { reranker: RetrievalRerankerPort; memory: MemoryRetrievalPort; scope: ChatRetrievalScopePort }
 export type RetrievalToolContext = Pick<ExecutionContext, 'session_id' | 'message_id' | 'block_id' | 'variant_id' |
   'chat_v2_db' | 'services' | 'emitter' | 'isCancelled' | 'cancellation_token' | 'rag_top_k' | 'rag_enable_reranking' |
-  'memory_enabled' | 'study_context' | 'study_context_resolution'>;
+  'memory_enabled' | 'study_context' | 'study_context_resolution'> & Partial<Pick<ExecutionContext, 'question_authoring_config'>>;
 const detail = (error: unknown) => error instanceof Error ? error.message : String(error);
 const fail = (message: string): never => { throw new Error(message); };
 const elapsed = (start: number) => Math.floor(performance.now() - start);
@@ -341,7 +348,8 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
     topK: number,
     ctx: RetrievalToolContext,
     memoryScope?: MemoryOperationScope,
-  ): Promise<[SourceInfo[], RetrievalRouteFailure | null]> {
+    signal = ctx.cancellation_token,
+  ): Promise<[SourceInfo[], RetrievalRouteFailure | null, (() => boolean)?]> {
     if (memoryScope?.unavailable) return [[], null];
     const count = Math.min(10, Math.max(3, Math.floor(topK / 2)));
     let results: MemorySearchResult[];
@@ -349,8 +357,8 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
     try {
       results = await cancellable(
         () => memoryScope === undefined
-          ? this.planned().memory.search(query, count, ctx.cancellation_token)
-          : this.planned().memory.search(query, count, ctx.cancellation_token, memoryScope),
+          ? this.planned().memory.search(query, count, signal)
+          : this.planned().memory.search(query, count, signal, memoryScope),
         ctx.cancellation_token,
         cancelled,
         () => ctx.services.logger.info('[BuiltinRetrievalExecutor] memory route cancelled during unified search'),
@@ -360,12 +368,26 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
       ctx.services.logger.warn('[BuiltinRetrievalExecutor] Unified memory route failed: %s', detail(error));
       return [[], { routeId: 'memory:unified', profileId: null, dimension: null, error: detail(error), timedOut: false, queryDerivation: null }];
     }
-    const compressed = await this.planned().memory.compress(query, results);
-    const sources: SourceInfo[] = compressed.map(row => ({ title: row.noteTitle, url: null, snippet: row.chunkText, score: Math.fround(row.score),
-      metadata: { sourceType: 'memory', noteId: row.noteId, folderPath: row.folderPath,
-        ...(row.sourceNoteIds.length === 0 ? {} : { sourceNoteIds: row.sourceNoteIds }) } }));
+    const memory = this.planned().memory;
+    const current = () => !ctx.isCancelled() && (memory.isCurrent?.(results) ?? true)
+      && canCompressMemory(ctx, this.planned().scope, memoryScope);
+    if (!current()) return [[], null];
+    const compressed = await memory.compress(query, results);
+    if (!current()) return [[], null];
+    const revisions = new Map(results.map(row => [row.noteId, row.updatedAt]));
+    const sources: SourceInfo[] = compressed.map(row => {
+      const ids = row.noteId === null ? row.sourceNoteIds : [row.noteId];
+      const updates = ids.flatMap(noteId => {
+        const updatedAt = revisions.get(noteId);
+        return updatedAt ? [{ noteId, updatedAt }] : [];
+      });
+      return { title: row.noteTitle, url: null, snippet: row.chunkText, score: Math.fround(row.score),
+        metadata: { sourceType: 'memory', noteId: row.noteId, folderPath: row.folderPath,
+          ...(updates.length ? { sourceUpdates: updates } : {}),
+          ...(row.sourceNoteIds.length === 0 ? {} : { sourceNoteIds: row.sourceNoteIds }) } };
+    });
     ctx.services.logger.debug('[BuiltinRetrievalExecutor] Memory route in unified search: %d results (compressed)', results.length);
-    return [sources, null];
+    return [completeMemorySources(sources), null, current];
   }
   async executePlanned(
     call: ToolCall, ctx: RetrievalToolContext, toolName: string, onStarted?: (kind: 'rag' | 'web_search' | null) => void,
@@ -402,6 +424,7 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
 
     const multimodal = plannedSearchScope(toolName) === 'multimodal_only';
     const retrieval = ctx.services.get('retrievalCancellable') as CancellableRetrievalPort;
+    const querySignal = retrieval.createQuerySignal?.(ctx.cancellation_token) ?? ctx.cancellation_token;
     const emptyAuthorizedKb = turnState.unavailable || (folderIds !== null && folderIds.length === 0)
       || (resourceIds !== null && resourceIds.length === 0);
 
@@ -412,7 +435,7 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
 
     if (!emptyAuthorizedKb) {
       const request = { queryText: query, queryImageBase64: image, queryImageMediaType: mime, queryModality: mode, topK, folderIds, resourceIds, resourceTypes };
-      const response = await cancellable(() => multimodal ? retrieval.searchMultimodal(request, ctx.cancellation_token) : retrieval.search(request, ctx.cancellation_token),
+      const response = await cancellable(() => multimodal ? retrieval.searchMultimodal(request, ctx.cancellation_token) : retrieval.search(request, querySignal),
         ctx.cancellation_token, multimodal ? 'Multimodal retrieval cancelled during execution' : 'Unified retrieval cancelled during execution');
       rawHits = [...response.result.hits];
       failures.push(...response.result.failures);
@@ -428,7 +451,7 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
         if (sharedResourceIds.length > 0) {
           const sharedReq = { ...request, folderIds: null, resourceIds: sharedResourceIds };
           const sharedResp = await cancellable(
-            () => retrieval.search(sharedReq, ctx.cancellation_token),
+            () => retrieval.search(sharedReq, querySignal),
             ctx.cancellation_token,
             'Unified retrieval cancelled during execution',
           );
@@ -460,10 +483,14 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
         imageCitation: hit.imageUrl === null ? null : `![Page ${(hit.identity.pageIndex ?? 0) + 1}](${hit.imageUrl})`,
         rrfScore: fused.rrfScore, normalizedScore: normalized, retrievalProvenance: fused.provenance };
       if (hit.identity.timeRange != null) { meta.timeRange = hit.identity.timeRange; meta.mediaCitation = mediaCitation(hit.sourceId ?? hit.identity.resourceId, hit.identity.timeRange.startMs); }
-      return { title: hit.title, url: hit.imageUrl, snippet: hit.text, score: Math.fround(normalized ?? fused.rrfScore), metadata: meta };
+      // Keep raw RRF evidence in metadata. Apply the same edition position
+      // score as desktop search until a configured provider replaces it.
+      return { title: hit.title, url: hit.imageUrl, snippet: hit.text,
+        score: Math.fround(fused.rerankScore ?? normalized ?? fused.rrfScore), metadata: meta };
     });
     const normalized = rawHits.length > 0 && normalizedCount === rawHits.length;
-    const includeMemory = !turnState.unavailable && toolName === 'unified_search' && ctx.memory_enabled && query !== null;
+    let includeMemory = !turnState.unavailable && toolName === 'unified_search' && ctx.memory_enabled
+      && args.include_memory !== false && query !== null;
     if (sources.length > 0) {
       const memoryFolders = this.allMemoryFolderIds(ctx.services);
       const hitResourceIds = sources.flatMap(source => {
@@ -500,6 +527,7 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
                 resourceType: 'note',
                 sourceId: entity.noteId,
                 folderId: entity.folderId,
+                boundNoteHash: entity.resourceHash,
               },
             });
           }
@@ -511,17 +539,31 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
       }
       sources = expandedSources;
     }
+    const validate = (rows: SourceInfo[]) =>
+      currentScopedSources(ctx, this.planned().scope, turnState.memoryScope, folderIds, resourceIds, rows, turnState.mountedResourceIds);
+    if (turnState.memoryScope && sources.some(row => objectOf(row.metadata).resourceType !== 'note')) {
+      sources = validate(sources); // pin live file/exam revisions before any asynchronous work
+    }
     const requested = enableRerank && sources.length > 0;
     let applied = false;
+    let textReranked = false;
     if (requested) {
       const kind = selectRerankerKind(mode, sources);
       const outcome = kind === 'text'
-        ? query === null ? skippedRerank(sources, topK) : await textRerankSources(query, sources, topK, this.planned().reranker, ctx.services.logger)
-        : await vlRerankSources(query, image, mime, sources, topK, this.planned().reranker, ctx.services);
+        ? query === null ? skippedRerank(sources, topK) : await textRerankSources(query, sources, topK, this.planned().reranker, ctx.services.logger, validate)
+        : await vlRerankSources(query, image, mime, sources, topK, this.planned().reranker, ctx.services, ctx.cancellation_token, validate);
       sources = outcome.sources; applied = outcome.applied;
+      textReranked = applied && kind === 'text';
       if (outcome.failure !== null) failures.push({ routeId: `rerank:${kind}`, profileId: null, dimension: null, error: outcome.failure, timedOut: false, queryDerivation: null });
     } else sources = sources.slice(0, topK);
     sources = applyScoreThresholds(sources, applied || normalized ? .3 : null, .5);
+    // Only reorder accepted results. A matching edition must not bypass the
+    // external provider's score cut or the existing top-K index validation.
+    if (query && textReranked) {
+      sources = rankScoredEditions(query, sources, row => ({
+        title: row.title ?? null, text: row.snippet ?? '', resourceId: stringOf(objectOf(row.metadata).resourceId) ?? undefined,
+      }));
+    }
     if (maxPerResource > 0) {
       const counts = new Map<string, number>();
       sources = sources.filter(source => {
@@ -532,20 +574,45 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
         counts.set(id, count + 1); return true;
       });
     }
+    const readAll = args.read_all_notes === true;
+    if (readAll && !multimodal && mode === 'text' && image === null && query && uint(args.top_k) === topK
+        && Array.isArray(args.folder_ids) && args.folder_ids.length === 1 && folderIds?.length === 1
+        && args.folder_ids[0] === folderIds[0] && !Object.hasOwn(args, 'folderIds')
+        && !Object.hasOwn(args, 'resource_ids') && !Object.hasOwn(args, 'resourceIds')
+        && Array.isArray(args.resource_types) && args.resource_types.length === 1 && args.resource_types[0] === 'note'
+        && resourceIds === null && turnState.folderScope && turnState.memoryScope) {
+      const full = readSmallFolder(ctx, { query, toolName, folderIds, resourceIds,
+        authority: turnState.memoryScope, scope: this.planned().scope }, sources, topK);
+      if (full) { sources = full; includeMemory = false; }
+    }
+    if (!readAll && !includeMemory && !multimodal && mode === 'text' && topK === 3 && sources.length === 3
+        && query && folderIds?.length && turnState.folderScope && turnState.memoryScope
+        && (resourceTypes === null || resourceTypes.includes('note'))) {
+      sources = routeTitleLink(ctx, { query, toolName, folderIds, resourceIds,
+        authority: turnState.memoryScope, scope: this.planned().scope }, sources);
+    }
     if (includeMemory) {
-      const [memory, failure] = await this.memorySources(query!, topK, ctx, turnState.memoryScope);
+      const [memory, failure, current] = await this.memorySources(query!, topK, ctx, turnState.memoryScope, querySignal);
       if (failure !== null) failures.push(failure);
-      if (memory.length > 0) {
+      if (memory.length > 0 && current?.()) {
         sources = dedupKbAgainstMemory(sources, memory, ctx.services.logger);
-        const reserved = Math.min(memory.length, 3, topK), kbSlots = Math.max(0, topK - reserved), kbActual = Math.min(sources.length, kbSlots);
+        const reserved = Math.min(memory.length, 3, sources.length ? topK - 1 : topK), kbSlots = Math.max(0, topK - reserved), kbActual = Math.min(sources.length, kbSlots);
         sources = [...sources.slice(0, kbActual), ...memory.slice(0, Math.min(reserved + Math.max(0, kbSlots - kbActual), memory.length, topK))];
       }
     }
+    sources = validate(sources);
     sources = this.spotlightUntrustedWebSources(ctx.services, sources);
-    const numbered = buildNumberedSources(sources, ctx.services.chatPipeline.citationLedgerForReply(ctx.session_id, ctx.message_id, ctx.variant_id));
+    const numbered = buildNumberedSources(sources, ctx.services.chatPipeline.citationLedgerForReply(ctx.session_id, ctx.message_id, ctx.variant_id), includeMemory);
+    if (numbered.some(row => typeof row.resourceId === 'string')) {
+      attachRetrievalEvidence(toolVfsDatabase(ctx.services).getConnSafe(), numbered);
+    }
     const durationMs = elapsed(start), rerank = { requested, applied };
     const shared = { sources: numbered, count: sources.length, durationMs, source: toolName, routeFailures: failures, rerank,
-      retrievalPlan, capabilitySnapshot };
+      retrievalPlan, capabilitySnapshot,
+      coverageHint: (includeMemory ? MEMORY_SCHEDULE_GUIDE : '本次结果不含个人记忆。若还需核对本人的日常安排且允许查记忆，请用 memory_search。resource_list 和 resource_search 不含个人记忆。') +
+        '先选同一期、同一组的原始要求，再按对应编号应用更正。“不变”只沿用该期该组的字段。其他年份或组别的规定（含份数）不补入当前答案。证据完整就直接引用。只找到首版或另指更正时，用编号、调整文件名或更名后的标题补查缺项，文档检索传 include_memory=false。' +
+        (includeMemory ? '记忆只能用 builtin-memory_read({"note_id":"该条 note_id 的值"}) 读取，禁止把记忆 ID 交给 resource_read。' : '') +
+        '普通文档需要全文时用 readResourceId 调 resource_read，版本仍不明时用 resource_list 核对目录。仅使用本轮同一来源的 citationTag。直读的新资料没有对应编号时用《标题》注明出处，禁止自编编号。' };
     ctx.emitter.emitEnd('rag', ctx.block_id, { ...shared, queryMode: mode }, null);
     onStarted?.(null);
     ctx.services.logger.debug("[BuiltinRetrievalExecutor] Planned search '%s' completed: %d sources in %dms (rerank_applied=%s)", toolName, sources.length, durationMs, applied);
@@ -557,7 +624,7 @@ export class BuiltinRetrievalExecutor implements ToolExecutor {
       : 'Append [知识库-N] or [图片-N] right after each supported claim; N is stable across searches within this reply. Use [知识库-N:图片]/[图片-N:图片] to render page images. For PDF page citations [PDF@sourceId:pageNumber], always use the 1-based pageNumber field (never the 0-based pageIndex). Read full docs via readResourceId with builtin-resource_read. Never output URLs, file paths, or Markdown images.';
     const mediaGuide = sources.some(source => Object.hasOwn(objectOf(source.metadata), 'mediaCitation'))
       ? ' 音视频命中用其 mediaCitation（[媒体@id:mm:ss]）标注时间点 / Cite media hits with their mediaCitation.' : '';
-    return with_localized_message({ success: true, ...shared, citationGuide: `${zh} / ${en}${mediaGuide}` } as unknown as JsonValue,
+    return with_localized_message({ success: true, ...shared, citationGuide: `${zh} / ${en}${mediaGuide} ${shared.coverageHint}` } as unknown as JsonValue,
       'chat.tools.retrieval.unified_citation_guide', { sourceTypes: includeMemory ? ['knowledge', 'image', 'memory'] : ['knowledge', 'image'] }, zh, en);
   }
   async executeWeb(

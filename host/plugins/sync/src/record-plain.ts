@@ -4,7 +4,7 @@ import type { WorkspaceCoordinator } from '../../agent-workspace/api.ts';
 import type { EngineChange } from './change-payload.ts';
 import type { SyncManifest, MergeStrategy } from './merge.ts';
 import { executeDownload, executeBidirectional, type SyncExecutionResult } from './execute-download.ts';
-import { captureDownloadPendingWatermarks, enforcePruneGapCheck, partitionUploadCandidatesAfterDownload, markDownloadSupersededKeys, markApplyFailuresVisible, ensureDownloadApplyIsDurable, commitDownloadProgressIfNeeded, type SyncPassOptions } from './record-progress.ts';
+import { captureDownloadPendingWatermarks, enforcePruneGapCheck, commitBidirectionalDownload, markDownloadSupersededKeys, markApplyFailuresVisible, ensureDownloadApplyIsDurable, commitDownloadProgressIfNeeded, type SyncPassOptions } from './record-progress.ts';
 import { publishFileDeletions, runFileLevelSync } from './file-level-sync.ts';
 import type { FileSyncDirection } from './workspace-sync.ts';
 import { uploadEnrichedChanges } from './upload-changes.ts';
@@ -61,14 +61,11 @@ export async function executePlainSync(
     if (watermarks !== null) {
       const deferredConflictKeys = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
       const markedSuperseded = markDownloadSupersededKeys(options.localStorage, watermarks, appliedKeys, deferredConflictKeys, downloaded.changes, options.logger);
-      try { await commitDownloadProgressIfNeeded(storage, downloaded, options); }
-      catch (error) { rollbackMarkedChanges(options.localStorage, markedSuperseded, options.logger); throw error; }
+      await commitDownloadProgressIfNeeded(storage, downloaded, options, markedSuperseded);
     } else {
-      await commitDownloadProgressIfNeeded(storage, downloaded, options);
-    }
-    if (direction === 'Bidirectional' && result.success) {
-      const deferredConflictKeys = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
-      const { toUpload: filtered, supersededByDownload, toMark } = partitionUploadCandidatesAfterDownload(enriched, appliedKeys, deferredConflictKeys, downloaded.changes, options.localStorage);
+      const { toUpload: filtered, supersededByDownload, toMark, markedSuperseded } =
+        await commitBidirectionalDownload(storage, downloaded, options, enriched, appliedKeys);
+      if (!result.success) return [result, skipped];
       if (filtered.length < enriched.length) options.logger.info(`[data_governance] 双向同步: 已从上传列表中剔除 ${enriched.length - filtered.length} 条被下载覆盖或存在未决冲突的记录`);
       result.changes_uploaded = 0;
       const files = await runFileLevelSync(storage, active, 'Upload',
@@ -89,7 +86,11 @@ export async function executePlainSync(
           const refreshed = collectLocalManifest(options.localStorage, options.deviceId, false).manifest;
           await uploadManifest(storage, refreshed, options, options.openState);
         }
-        catch (error) { rollbackMarkedChanges(options.localStorage, marked, options.logger); throw new Error(`上传刷新清单失败: ${message(error)}`); }
+        catch (error) {
+          rollbackMarkedChanges(options.localStorage, marked, options.logger);
+          rollbackMarkedChanges(options.localStorage, markedSuperseded, options.logger);
+          throw new Error(`上传刷新清单失败: ${message(error)}`);
+        }
         options.logger.info('[sync] 跳过 v1 UPSERT-only 快照发布：权威 replace/delete-set 协议尚未启用');
       }
     }

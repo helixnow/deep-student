@@ -24,7 +24,7 @@ vi.mock('../EnhancedPdfViewer', () => ({
   },
 }));
 
-function Preview({ id, active = true }: { id: string; active?: boolean }) {
+function Preview({ id, active = true, source = id }: { id: string; active?: boolean; source?: string }) {
   const name = 'Workshop.pdf';
   const [request, handled] = usePdfFocusListener({
     enabled: true, nodeId: id, nodePath: '/' + id, nodeName: name,
@@ -32,7 +32,7 @@ function Preview({ id, active = true }: { id: string; active?: boolean }) {
   return (
     <TextbookPdfViewer
       file={null}
-      filePath={'/courses/' + id + '/' + name}
+      filePath={'/courses/' + source + '/' + name}
       fileName={name}
       resourcePath={'/' + id}
       selectedPages={new Set()}
@@ -44,11 +44,11 @@ function Preview({ id, active = true }: { id: string; active?: boolean }) {
   );
 }
 
-function requestPage(sourceId: string, pageNumber: number) {
+function requestPage(sourceId: string, pageNumber: number, quote?: string) {
   const acknowledge = vi.fn();
   act(() => {
     document.dispatchEvent(new CustomEvent('pdf-ref:focus', {
-      detail: { sourceId, pageNumber, acknowledge },
+      detail: { sourceId, pageNumber, quote, acknowledge },
     }));
   });
   return acknowledge;
@@ -72,6 +72,39 @@ describe('PDF citation focus when the same preview changes documents', () => {
     act(() => reader.loaded!(48));
     expect(reader.jumpToPage).toHaveBeenCalledExactlyOnceWith(42);
     expect(ack).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it('waits for a fresh load even when two resources share the same stream URL', () => {
+    const { rerender } = render(<Preview id="a" source="shared" />);
+    act(() => reader.loaded!(5));
+    rerender(<Preview id="b" source="shared" />);
+    const ack = requestPage('b', 42);
+    expect(ack).not.toHaveBeenCalled();
+    act(() => reader.loaded!(100));
+    expect(reader.jumpToPage).toHaveBeenCalledExactlyOnceWith(41);
+    expect(ack).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it('cancels a delayed quote flash before the next book can display the same passage', async () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender, container } = render(<Preview id="a" />);
+      act(() => reader.loaded!(35));
+      requestPage('a', 3, 'Shared words');
+      await vi.dynamicImportSettled();
+      rerender(<Preview id="b" />);
+      const page = document.createElement('div');
+      page.dataset.pageNumber = '3';
+      page.innerHTML = '<div class="textLayer"><span>Shared words</span></div>';
+      const hit = page.querySelector('span')!;
+      hit.scrollIntoView = vi.fn();
+      container.querySelector('.textbook-pdf-viewer')!.appendChild(page);
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      expect(hit.scrollIntoView).not.toHaveBeenCalled();
+      expect(hit).not.toHaveClass('ds-pdf-quote-flash');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('never delivers a delayed citation to a different course with the same filename', () => {

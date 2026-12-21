@@ -128,6 +128,9 @@ export function createChatStore(
     (state) => state.sessionStatus,
     (status, prevStatus) => {
       if (prevStatus !== 'idle' && status === 'idle') {
+        // A full reload can replace the stream without a terminal event.
+        // Drop its routing state before the queue starts another message.
+        if (store.getState().continuation) store.setState({ continuation: undefined });
         void store.getState().maybeDequeue();
       }
     },

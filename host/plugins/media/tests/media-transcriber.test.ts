@@ -17,6 +17,7 @@ import { AsrEndpoint } from '../src/asr.ts';
 import { HttpAsrBackend } from '../src/asr-backend.ts';
 import type { AsrBackendLike } from '../src/asr-runner.ts';
 import { mediaTranscriptionLock, transcribeResource } from '../src/pipeline.ts';
+import { transcribeResource as transcribeCore } from '../src/pipeline-core.ts';
 import { startServer } from './helpers/http-fixture.ts';
 import { lectureWav } from './helpers/wav-fixture.ts';
 
@@ -190,6 +191,60 @@ it('transcription_is_single_flight_and_cancellable_while_queued', async () => {
   } finally {
     release();
   }
+});
+
+it('does not replace a partial plan when a cancelled decode returns late', async () => {
+  const fileId = 'file_late_decode';
+  insertMediaFile(fileId, path.join(root, 'long.wav'));
+  const { planVersion } = transcripts.applyPlan(conn, fileId, [
+    { startMs: 0, endMs: 9000 }, { startMs: 9000, endMs: 18000 },
+  ]);
+  transcripts.markDone(conn, fileId, 0, planVersion, 'saved');
+  transcripts.markFailed(conn, fileId, 1, planVersion);
+  const before = transcripts.listSegments(conn, fileId);
+  const progress = transcripts.setProgress(conn, fileId, { durationMs: 7200000, positionMs: 5000000 });
+  const controller = new AbortController();
+  let closed = 0;
+  await expect(transcribeCore({
+    database, repos, fileId, signal: controller.signal, onProgress: () => undefined,
+    backend: { async transcribe(): Promise<never> { throw new Error('unexpected ASR'); }, modelLabel: () => '' },
+    async decode() {
+      controller.abort();
+      return {
+        durationMs: 18000, corruptPackets: 0,
+        spans: [{ startMs: 0, endMs: 18000 }],
+        spool: { durationMs: () => 18000, readMs: () => new Int16Array(), close() { closed++; } },
+      };
+    },
+  })).rejects.toMatchObject({ code: 'cancelled' });
+  expect(closed).toBe(1);
+  expect(transcripts.listSegments(conn, fileId)).toEqual(before);
+  expect(transcripts.getProgress(conn, fileId)).toEqual(progress);
+});
+
+it('does not count a late ASR result after the plan has been replaced by subtitles', async () => {
+  const fileId = 'file_late_asr';
+  insertMediaFile(fileId, path.join(root, 'long.wav'));
+  const completed: number[] = [];
+  await expect(transcribeCore({
+    database, repos, fileId, signal: undefined,
+    onProgress: update => { if (update.completedSegments) completed.push(update.completedSegments); },
+    backend: {
+      async transcribe() {
+        transcripts.setImportedSegments(conn, fileId, [[{ startMs: 200, endMs: 900 }, 'manual']]);
+        return { text: 'stale ASR', speechBoundsMs: null };
+      },
+      modelLabel: () => '',
+    },
+    async decode() {
+      return {
+        durationMs: 1000, corruptPackets: 0, spans: [{ startMs: 0, endMs: 1000 }],
+        spool: { durationMs: () => 1000, readMs: () => new Int16Array(16000), close() {} },
+      };
+    },
+  })).rejects.toMatchObject({ code: 'cancelled' });
+  expect(completed).toEqual([]);
+  expect(transcripts.listSegments(conn, fileId)).toMatchObject([{ text: 'manual', source: 'import' }]);
 });
 
 it('imported_subtitle_plan_skips_asr_and_writes_transcript_text', async () => {

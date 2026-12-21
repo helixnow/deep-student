@@ -27,6 +27,7 @@ import {
   clampTilingRatioForPair,
   computeTiledFrame,
   DEFAULT_TILE_MARGIN,
+  getActiveTilingPair,
   softClampTilingRatio,
   tilingPairKey,
 } from '../../core/tiling';
@@ -43,7 +44,7 @@ export interface UseTilingDividerOptions {
 export interface UseTilingDividerResult {
   /** 绑定到中缝元素 */
   onPointerDown: (e: React.PointerEvent) => void;
-  /** 键盘微调：ArrowLeft/Right 步进约 2%（硬约束 clamp） */
+  /** 键盘微调：ArrowLeft/Right 步进约 2%，Shift 加速至 8% */
   onKeyDown: (e: React.KeyboardEvent) => void;
   /** 当前分割比（响应式；拖动期间保持松手前值，松手后更新） */
   ratio: number;
@@ -238,8 +239,8 @@ function restoreDomPointerEvents(
   rightEl: HTMLElement | null,
   lock: DomPointerLock,
 ): void {
-  if (leftEl && lock.left !== null) leftEl.style.pointerEvents = lock.left;
-  if (rightEl && lock.right !== null) rightEl.style.pointerEvents = lock.right;
+  if (leftEl && lock.left !== null && !leftEl.hasAttribute('data-minimized')) leftEl.style.pointerEvents = lock.left;
+  if (rightEl && lock.right !== null && !rightEl.hasAttribute('data-minimized')) rightEl.style.pointerEvents = lock.right;
 }
 
 export function useTilingDivider(
@@ -249,6 +250,7 @@ export function useTilingDivider(
 ): UseTilingDividerResult {
   const key = tilingPairKey(leftId, rightId);
   const ratio = useWindowStore((s) => clampTilingRatio(s.tilingRatios[key] ?? 0.5));
+  const desktop = useWindowStore((s) => s.desktopSize);
 
   const keyRef = useRef(key);
   keyRef.current = key;
@@ -285,6 +287,21 @@ export function useTilingDivider(
       );
     };
 
+    // Cleanup may run after React has committed a different layout. A former
+    // singleton goes back to 50%, while the new pair owns its own geometry.
+    const restoreGeometry = (pair: DividerPairSnapshot) => {
+      const { windows } = useWindowStore.getState();
+      const { leftId, rightId, leftEl, rightEl, dividerEl, margin } = pair;
+      const active = getActiveTilingPair(windows);
+      if (active?.key !== pair.key && (windows[leftId] || windows[rightId])) {
+        const restoreLeft = windows[leftId]?.displayMode === 'tiled-left' && active?.left.id !== leftId;
+        const restoreRight = windows[rightId]?.displayMode === 'tiled-right' && active?.right.id !== rightId;
+        applyRatioToDom(restoreLeft ? leftEl : null, restoreRight ? rightEl : null, 0.5, margin);
+        return;
+      }
+      applyRatioToDom(leftEl, rightEl, readRatio(pair.key), margin, dividerEl, leftId, rightId);
+    };
+
     const stopSettle = (restorePersisted = false) => {
       const settle = settleRef.current;
       if (!settle) return;
@@ -295,17 +312,7 @@ export function useTilingDivider(
         settle.rightEl,
         settle.pointerLock,
       );
-      if (restorePersisted) {
-        applyRatioToDom(
-          settle.leftEl,
-          settle.rightEl,
-          readRatio(settle.key),
-          settle.margin,
-          settle.dividerEl,
-          settle.leftId,
-          settle.rightId,
-        );
-      }
+      if (restorePersisted) restoreGeometry(settle);
     };
 
     const writeRatio = (targetKey: string, next: number) => {
@@ -398,6 +405,7 @@ export function useTilingDivider(
       if (Math.abs(clientX - drag.startClientX) > CLICK_MOVE_TOLERANCE_PX) {
         drag.moved = true;
       }
+      if (!drag.moved) return;
       const next = softClampTilingRatio(raw);
       drag.lastSoftRatio = next;
       // 过程帧：直写左右窗与中缝 DOM，不进 store（避免两侧窗口整树重渲染）
@@ -448,10 +456,8 @@ export function useTilingDivider(
     const abortDragToPersisted = () => {
       const drag = dragRef.current;
       if (!drag) return;
-      const persisted = readRatio(drag.key);
-      const { leftEl, rightEl, dividerEl, margin, leftId: dragLeftId, rightId: dragRightId } = drag;
       teardown();
-      applyRatioToDom(leftEl, rightEl, persisted, margin, dividerEl, dragLeftId, dragRightId);
+      restoreGeometry(drag);
     };
 
     const cancelDrag = () => {
@@ -492,17 +498,8 @@ export function useTilingDivider(
         cancelAnimationFrame(drag.rafId);
         drag.rafId = 0;
       }
-      if (drag.pendingClientX !== null) {
-        const x = drag.pendingClientX;
-        drag.pendingClientX = null;
-        applyPoint(x);
-      } else {
-        const raw = rawRatioFromClientX(e.clientX);
-        if (raw !== null) {
-          drag.lastRawRatio = raw;
-          drag.lastClientX = e.clientX;
-        }
-      }
+      // pointerup is newer than a coalesced move, even if no frame has run.
+      applyPoint(e.clientX);
 
       const wasClick = !drag.moved;
       const clientX = drag.lastClientX;
@@ -609,14 +606,15 @@ export function useTilingDivider(
     };
 
     const onDividerKeyDown = (e: React.KeyboardEvent) => {
-      if (dragRef.current) return;
+      if (dragRef.current || e.target !== e.currentTarget) return;
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
       e.preventDefault();
       e.stopPropagation();
       stopSettle(true);
       const pair = currentPair();
       const cur = clampForPair(readRatio(pair.key), pair);
-      const delta = e.key === 'ArrowLeft' ? -KEYBOARD_RATIO_STEP : KEYBOARD_RATIO_STEP;
+      const step = e.shiftKey ? 4 * KEYBOARD_RATIO_STEP : KEYBOARD_RATIO_STEP;
+      const delta = e.key === 'ArrowLeft' ? -step : step;
       writeRatio(pair.key, clampForPair(cur + delta, pair));
     };
 
@@ -656,7 +654,7 @@ export function useTilingDivider(
 
   useLayoutEffect(() => {
     handlers.rebindPair();
-  }, [handlers, key, leftId, rightId]);
+  }, [handlers, key, leftId, rightId, desktop.w, desktop.h, options?.margin]);
 
   useEffect(() => {
     return () => {

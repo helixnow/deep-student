@@ -40,7 +40,10 @@ import {
   type MediaPlaybackProgress,
   type TranscriptSegment,
 } from '@/features/learning-hub/apps/views/media/mediaTranscriptApi';
-import { buildMediaRefMarker, formatMediaRefTimestamp } from '@/features/learning-hub/apps/views/media/mediaRefTime';
+import {
+  buildMediaRefMarker, findFirstMediaRef, formatMediaRefTimestamp,
+  MEDIA_REF_PATTERN_SOURCE, parseMediaRefTimestamp,
+} from '@/features/learning-hub/apps/views/media/mediaRefTime';
 import { makeMediaCards } from '@/features/learning-hub/apps/views/media/mediaCards';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
@@ -148,18 +151,15 @@ const CHAPTER_SEEK_FEEDBACK_MS = 1200;
 // 讲义
 // ============================================================================
 
-function parseClockSeconds(clock: string): number {
-  const parts = clock.split(':').map((n) => Number(n));
-  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
-  if (parts.length === 2) return parts[0] * 60 + parts[1];
-  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-  return 0;
+function handoutTableCells(line: string): string[] {
+  return line.slice(1, -1).split(' | ').map(cell => cell.trim().replace(/\\\|/g, '|'));
 }
 
 /** 将 AI 讲义生成的 Markdown 笔记还原为结构化 HandoutDocument（保留多章节、时间锚点与正文块） */
 export function parseHandoutMarkdownToDocument(
   markdown: string,
   courseName: string,
+  resourceIds?: readonly string[],
 ): HandoutDocument | null {
   const trimmed = markdown.trim();
   if (!trimmed) return null;
@@ -169,6 +169,14 @@ export function parseHandoutMarkdownToDocument(
   const sections: HandoutSection[] = [];
   let current: HandoutSection | null = null;
   let pendingList: { ordered: boolean; items: string[] } | null = null;
+  const marker = new RegExp(MEDIA_REF_PATTERN_SOURCE, 'g');
+  const readAnchor = (line: string, section: HandoutSection) =>
+    line.replace(marker, (raw: string, id: string, clock: string) => {
+      const seconds = parseMediaRefTimestamp(clock);
+      if (seconds === null || (resourceIds && !resourceIds.includes(id))) return raw;
+      section.anchorSeconds ??= seconds;
+      return '';
+    }).trim();
 
   const flushList = () => {
     if (pendingList && current && pendingList.items.length > 0) {
@@ -177,8 +185,8 @@ export function parseHandoutMarkdownToDocument(
     pendingList = null;
   };
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
     if (!line) {
       flushList();
       continue;
@@ -190,27 +198,20 @@ export function parseHandoutMarkdownToDocument(
     if (line.startsWith('## ')) {
       flushList();
       if (current) sections.push(current);
-      const rawHeading = line.slice(3).trim();
+      current = { heading: '', blocks: [] };
+      const rawHeading = readAnchor(line.slice(3), current);
       const dedupedHeading = rawHeading.replace(/^(?:[一二三四五六七八九十百]+[、.．:：]\s*)+/, '').trim();
-      current = {
-        heading: dedupedHeading || rawHeading || courseName,
-        blocks: [],
-      };
+      current.heading = dedupedHeading || rawHeading || courseName;
       continue;
     }
     if (!current) {
       summaryLines.push(line);
       continue;
     }
-    const anchorMatch = /^\[媒体\s*@\s*[^:\]]+:(\d{1,3}:\d{2}(?::\d{2})?)\]\s*(.*)$/.exec(line);
-    if (anchorMatch) {
+    if (line.startsWith('[媒体')) {
       flushList();
-      if (current.anchorSeconds == null) {
-        current.anchorSeconds = parseClockSeconds(anchorMatch[1]);
-      }
-      if (anchorMatch[2]?.trim()) {
-        current.blocks.push({ type: 'para', text: anchorMatch[2].trim() });
-      }
+      const text = readAnchor(line, current);
+      if (text) current.blocks.push({ type: 'para', text });
       continue;
     }
     if (line.startsWith('### ')) {
@@ -243,7 +244,16 @@ export function parseHandoutMarkdownToDocument(
     }
     flushList();
     if (/^!\[[^\]]*\]\([^)]+\)$/.test(line)) continue;
-    if (line.startsWith('|')) continue;
+    if (line.startsWith('|') && line.endsWith('|') && /^\|(?:\s*:?-{3,}:?\s*\|)+$/.test(lines[i + 1]?.trim() ?? '')) {
+      const header = handoutTableCells(line);
+      const rows: string[][] = [];
+      i++;
+      while (i + 1 < lines.length && /^\|.*\|$/.test(lines[i + 1].trim())) {
+        rows.push(handoutTableCells(lines[++i].trim()));
+      }
+      current.blocks.push({ type: 'table', header, rows });
+      continue;
+    }
     current.blocks.push({ type: 'para', text: line });
   }
   flushList();
@@ -468,8 +478,12 @@ export function buildMediaHandoutDocument(
   };
 }
 
-export const MediaHandoutTab: React.FC<{ ctx: MediaStudyCompanionRenderContext; visible: boolean }> = ({ ctx, visible }) => {
-  const { t, i18n } = useTranslation(['mediaStudio', 'learningHub']);
+export const MediaHandoutTab: React.FC<{
+  ctx: MediaStudyCompanionRenderContext;
+  visible: boolean;
+  aliasId?: string;
+}> = ({ ctx, visible, aliasId }) => {
+  const { t, i18n } = useTranslation(['mediaStudio', 'learningHub', 'common']);
   const { running, progress, result, error: handoutError, start: generate, cancel } = useGenerateHandout({
     resourceId: ctx.resourceId,
     kind: ctx.kind,
@@ -477,6 +491,8 @@ export const MediaHandoutTab: React.FC<{ ctx: MediaStudyCompanionRenderContext; 
     fileName: ctx.fileName,
   });
   const [notes, setNotes] = useState<MediaRelatedNote[] | null>(null);
+  const [listFailed, setListFailed] = useState(false);
+  const [listRetry, setListRetry] = useState(0);
   const [noteHandoutDoc, setNoteHandoutDoc] = useState<HandoutDocument | null>(null);
   const [showInlineReader, setShowInlineReader] = useState(false);
   const [justSeekedIndex, setJustSeekedIndex] = useState<number | null>(null);
@@ -487,21 +503,18 @@ export const MediaHandoutTab: React.FC<{ ctx: MediaStudyCompanionRenderContext; 
     if (seekTimerRef.current !== null) window.clearTimeout(seekTimerRef.current);
   }, []);
 
-  const load = useCallback(async () => {
-    try {
-      setNotes(await mediaStudioApi.relatedNotes(ctx.resourceId));
-    } catch {
-      setNotes((prev) => prev ?? []);
-    }
-  }, [ctx.resourceId]);
-
   // 分区可见时 / 新讲义生成后刷新
   useEffect(() => {
-    if (visible) void load();
-  }, [visible, load, result]);
+    if (!visible) return;
+    let stale = false;
+    setListFailed(false);
+    void mediaStudioApi.relatedNotes(ctx.resourceId).then(
+      items => { if (!stale) setNotes(items); },
+      () => { if (!stale) setListFailed(true); },
+    );
+    return () => { stale = true; };
+  }, [visible, ctx.resourceId, result?.noteId, listRetry]);
 
-  const justSeekedTimerRef = seekTimerRef;
-  void justSeekedTimerRef;
   const wasGeneratingHandoutRef = useRef(running);
 
   // 仅在主动生成讲义结束并产出新笔记时自动展开内联讲义阅读器
@@ -524,17 +537,17 @@ export const MediaHandoutTab: React.FC<{ ctx: MediaStudyCompanionRenderContext; 
   const cleanCourseTitle = fileName.replace(/\.[^.]+$/, '') || fileName;
 
   useEffect(() => {
-    if (!visible || !activeHandoutNoteId) {
-      setNoteHandoutDoc(null);
-      return;
-    }
+    setNoteHandoutDoc(null);
+    if (!visible || !activeHandoutNoteId) return;
     let cancelled = false;
     void notesDstuAdapter
       .getNoteContent(activeHandoutNoteId)
       .then((res) => {
         if (cancelled) return;
         if (res?.ok && res.value) {
-          setNoteHandoutDoc(parseHandoutMarkdownToDocument(res.value, cleanCourseTitle));
+          setNoteHandoutDoc(parseHandoutMarkdownToDocument(
+            res.value, cleanCourseTitle, aliasId ? [ctx.resourceId, aliasId] : [ctx.resourceId],
+          ));
         } else {
           setNoteHandoutDoc(null);
         }
@@ -545,7 +558,7 @@ export const MediaHandoutTab: React.FC<{ ctx: MediaStudyCompanionRenderContext; 
     return () => {
       cancelled = true;
     };
-  }, [visible, activeHandoutNoteId, cleanCourseTitle]);
+  }, [visible, activeHandoutNoteId, cleanCourseTitle, ctx.resourceId, aliasId]);
 
   const canShowInlineReader =
     ctx.chapters.length > 0 || Boolean(result) || Boolean(notes && notes.length > 0);
@@ -613,6 +626,7 @@ export const MediaHandoutTab: React.FC<{ ctx: MediaStudyCompanionRenderContext; 
                 size="sm"
                 iconOnly
                 onClick={cancel}
+                disabled={progress?.phase === 'saving' || progress?.phase === 'done'}
                 aria-label={t('learningHub:mediaHandout.cancel')}
                 title={t('learningHub:mediaHandout.cancel')}
                 className="!h-7 !w-7 shrink-0"
@@ -748,7 +762,15 @@ export const MediaHandoutTab: React.FC<{ ctx: MediaStudyCompanionRenderContext; 
 
       <div className={sectionClass}>
         <h4 className={sectionTitleClass}>{t('mediaStudio:handout.listTitle')}</h4>
-        {notes === null ? (
+        {listFailed && (
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive">
+            <span className="min-w-0 flex-1">{t('mediaStudio:handout.listFailed')}</span>
+            <DsButton variant="ghost" size="sm" onClick={() => setListRetry(value => value + 1)}>
+              {t('common:retry')}
+            </DsButton>
+          </div>
+        )}
+        {listFailed && !notes?.length ? null : notes === null ? (
           <CircleNotch size={16} className="mx-auto my-4 animate-spin text-muted-foreground motion-reduce:animate-none" aria-label={t('common:loading')} />
         ) : notes.length === 0 ? (
           <p className="py-2 text-xs text-muted-foreground">{t('mediaStudio:handout.empty')}</p>
@@ -807,19 +829,15 @@ export const MediaAskTab: React.FC<{
   const { t } = useTranslation(['mediaStudio']);
   const companion = useMediaStudyCompanion();
   const isVisible = visible ?? (companion ? companion.activeTab === 'ask' : true);
-  const { start } = useStartChat(meta, ctx.resourceId);
+  const { starting, start } = useStartChat(meta, ctx.resourceId);
   const name = meta.name.replace(/\.[^.]+$/, '') || meta.name;
   const [playheadSeconds, setPlayheadSeconds] = useState<number>(() =>
     Math.max(0, Math.floor(ctx.getCurrentTime())),
   );
-  const askScrollViewportRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setPlayheadSeconds(Math.max(0, Math.floor(ctx.getCurrentTime())));
     if (!isVisible) return;
-    if (askScrollViewportRef.current) {
-      askScrollViewportRef.current.scrollTop = 0;
-    }
     const timer = window.setInterval(() => {
       const nextSeconds = Math.max(0, Math.floor(ctx.getCurrentTime()));
       setPlayheadSeconds((prev) => (prev === nextSeconds ? prev : nextSeconds));
@@ -829,23 +847,21 @@ export const MediaAskTab: React.FC<{
 
   const [anchorDismissed, setAnchorDismissed] = useState(false);
 
-  const activeChapterIdx = useMemo(
-    () => chapterIndexAt(ctx.chapters, playheadSeconds),
-    [ctx.chapters, playheadSeconds],
-  );
-  const activeChapterTitle =
-    activeChapterIdx >= 0 ? ctx.chapters[activeChapterIdx]?.title ?? null : null;
-
-  const miniChatAnchor = useMemo<MiniChatContextAnchor>(
-    () => ({
+  const anchorAt = useCallback((seconds: number): MiniChatContextAnchor => {
+    const chapter = ctx.chapters[chapterIndexAt(ctx.chapters, seconds)];
+    return {
       kind: 'video_timestamp',
-      label: activeChapterTitle
-        ? `${formatMediaRefTimestamp(playheadSeconds)} · ${name} · ${activeChapterTitle}`
-        : `${formatMediaRefTimestamp(playheadSeconds)} · ${name}`,
-      referenceId: buildMediaRefMarker(ctx.resourceId, playheadSeconds),
-    }),
-    [activeChapterTitle, ctx.resourceId, name, playheadSeconds],
-  );
+      label: [formatMediaRefTimestamp(seconds), name, chapter?.title].filter(Boolean).join(' · '),
+      referenceId: buildMediaRefMarker(ctx.resourceId, seconds),
+    };
+  }, [ctx.chapters, ctx.resourceId, name]);
+  const miniChatAnchor = useMemo(() => anchorAt(playheadSeconds), [anchorAt, playheadSeconds]);
+  const readCurrentAnchor = useCallback(() => {
+    const rawTime = ctx.getCurrentTime();
+    const seconds = Number.isFinite(rawTime) ? Math.max(0, Math.floor(rawTime)) : 0;
+    setPlayheadSeconds(seconds);
+    return anchorAt(seconds);
+  }, [anchorAt, ctx]);
 
   const handleClearAnchor = useCallback(() => {
     setAnchorDismissed(true);
@@ -859,9 +875,7 @@ export const MediaAskTab: React.FC<{
       history: CompanionQaTurn[];
       requestId: string;
     }) => {
-      const rawTime = ctx.getCurrentTime();
-      const latestSeconds = Number.isFinite(rawTime) ? Math.max(0, Math.floor(rawTime)) : 0;
-      setPlayheadSeconds((prev) => (prev === latestSeconds ? prev : latestSeconds));
+      const target = findFirstMediaRef([payload.anchor?.referenceId]);
       return askMediaCompanionQa({
         ctx: {
           resourceId: ctx.resourceId,
@@ -869,7 +883,7 @@ export const MediaAskTab: React.FC<{
           hasTranscript: ctx.hasTranscript,
           segments: ctx.segments,
           chapters: ctx.chapters,
-          currentTimeSeconds: payload.anchor ? latestSeconds : undefined,
+          currentTimeSeconds: target?.resourceId === ctx.resourceId ? target.seconds : undefined,
         },
         question: payload.text,
         history: payload.history,
@@ -890,12 +904,12 @@ export const MediaAskTab: React.FC<{
 
   return (
     <div
-      ref={askScrollViewportRef}
       data-media-ask-composer-host=""
-      className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden px-3 py-2 sm:py-3 pb-[calc(0.75rem+var(--mobile-safe-area-bottom,env(safe-area-inset-bottom,0px))+var(--wb-mobile-dock-clearance,var(--mobile-dock-height,var(--wb-dock-clearance,0px))))]"
+      className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 pt-2 sm:pt-3 pb-[calc(0.75rem+var(--mobile-safe-area-bottom,env(safe-area-inset-bottom,0px))+var(--wb-mobile-dock-clearance,var(--mobile-dock-height,var(--wb-dock-clearance,0px))))]"
     >
       <MediaCompanionQaCard
         anchor={anchorDismissed ? null : miniChatAnchor}
+        getCurrentAnchor={readCurrentAnchor}
         onClearAnchor={handleClearAnchor}
         defaultMinimized={false}
         expandSignal={isVisible}
@@ -904,19 +918,17 @@ export const MediaAskTab: React.FC<{
         onCancelRequest={handleCancelCompanionAsk}
         onSeekTimestamp={ctx.seekTo}
         onOpenSettings={handleOpenSettings}
+        promoting={starting !== null}
         onPromoteToMainChat={({ messages, anchor }) => {
           const firstAnchoredMsg = messages.find((m) => m.anchor?.referenceId);
-          const effectiveRef =
-            firstAnchoredMsg?.anchor?.referenceId ??
-            anchor?.referenceId ??
-            miniChatAnchor.referenceId;
+          const effectiveRef = firstAnchoredMsg?.anchor?.referenceId ?? anchor?.referenceId;
           const conversationLines = messages
             .filter((m) => m.content.trim().length > 0)
             .map((m) => `${m.role === 'user' ? 'Q' : 'A'}: ${m.content.trim()}`);
           const promptOrConversation =
             conversationLines.length > 0
-              ? `${effectiveRef}\n${conversationLines.join('\n\n')}`
-              : buildRecentMomentPrompt(ctx, name, t);
+              ? (effectiveRef ? `${effectiveRef}\n` : '') + conversationLines.join('\n\n')
+              : anchor ? buildRecentMomentPrompt(ctx, name, t) : undefined;
           void start('mini-chat-promote', promptOrConversation);
         }}
       />
@@ -933,9 +945,15 @@ export const MediaAskTab: React.FC<{
 
 /** 整节课直接制卡的张数：约每 10 分钟 6 张，6–40 张 */
 export function lectureCardBudget(segments: readonly TranscriptSegment[]): number {
-  const done = segments.filter((seg) => seg.status === 'done' && seg.text.trim());
-  if (done.length === 0) return 0;
-  const spanMs = Math.max(...done.map((seg) => seg.endMs)) - Math.min(...done.map((seg) => seg.startMs));
+  let first = Infinity;
+  let last = 0;
+  for (const seg of segments) {
+    if (seg.status !== 'done' || !seg.text.trim()) continue;
+    first = Math.min(first, seg.startMs);
+    last = Math.max(last, seg.endMs);
+  }
+  if (first === Infinity) return 0;
+  const spanMs = last - first;
   return Math.min(40, Math.max(6, Math.round((spanMs / 600_000) * 6)));
 }
 
@@ -1074,6 +1092,7 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
             variant="ghost"
             size="sm"
             onClick={() => void startPracticeChat('questions', t('mediaStudio:practice.prompt.questions', { name }))}
+            aria-busy={starting === 'questions'}
             disabled={busy || !ctx.hasTranscript}
             data-media-practice="questions"
             className={cn(actionButtonClass, '!h-auto !rounded-none !border-0 !px-3 !py-2.5 text-left hover:bg-foreground/[0.04]')}
@@ -1090,6 +1109,7 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
             variant="ghost"
             size="sm"
             onClick={() => void startPracticeChat('checkpoints', t('mediaStudio:practice.prompt.checkpoints', { name, id: ctx.resourceId }))}
+            aria-busy={starting === 'checkpoints'}
             disabled={busy || !ctx.hasTranscript}
             data-media-practice="checkpoints"
             className={cn(actionButtonClass, '!h-auto !rounded-none !border-0 !px-3 !py-2.5 text-left hover:bg-foreground/[0.04]')}
@@ -1107,6 +1127,7 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
           variant="ghost"
           size="sm"
           onClick={() => void startPracticeChat('cardsChat', t('mediaStudio:practice.prompt.cards', { name }))}
+          aria-busy={starting === 'cardsChat'}
           disabled={busy || !ctx.hasTranscript}
           data-media-practice="cards-chat"
           className="self-start gap-1.5 text-xs text-muted-foreground"

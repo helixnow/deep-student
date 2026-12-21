@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, renderHook } from '@testing-library/react';
+import { addTypedEventListener } from '@/events';
 import {
   MEDIA_FOCUS_ACK_TIMEOUT_MS,
   MEDIA_REF_FOCUS_EVENT,
@@ -42,6 +43,29 @@ describe('requestMediaFocusUntilHandled', () => {
     vi.advanceTimersByTime(10_000);
     document.removeEventListener(MEDIA_REF_FOCUS_EVENT, listener);
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('retires both delivered and queued seeks when the matching cold player claims them', async () => {
+    const { rememberPendingMediaFocus, takePendingMediaFocus } = await import('../mediaRefEvents');
+    const target = { resourceId: 'file_lecture', seconds: 11, targetScopeId: 'chat' };
+    const seen: MediaFocusEventDetail[] = [];
+    const off = addTypedEventListener<MediaFocusEventDetail>(MEDIA_REF_FOCUS_EVENT,
+      (detail) => { seen.push(detail); }, undefined, 'document');
+    try {
+      rememberPendingMediaFocus(target.resourceId, target.seconds, { targetScopeId: 'chat' });
+      const cancel = requestMediaFocusUntilHandled(target);
+      vi.advanceTimersByTime(100);
+      expect(seen[0].isStale?.()).toBe(false);
+      expect(takePendingMediaFocus(() => true, 'chat')).toBe(11);
+      expect(seen[0].isStale?.()).toBe(true);
+      rememberPendingMediaFocus(target.resourceId, target.seconds, { targetScopeId: 'chat' });
+      cancel();
+      vi.advanceTimersByTime(10_000);
+      expect(seen).toHaveLength(1);
+      expect(takePendingMediaFocus(() => true, 'chat')).toBe(11);
+    } finally {
+      off();
+    }
   });
 });
 
@@ -147,6 +171,18 @@ describe('pending media focus handshake', () => {
     expect(takePendingMediaFocus((id) => id === 'file_b')).toBeNull();
     expect(takePendingMediaFocus((id) => id === 'file_a')).toBe(42);
     expect(takePendingMediaFocus((id) => id === 'file_a')).toBeNull();
+  });
+
+  it('keeps a pending chat seek scoped to its player and drops it on navigation', async () => {
+    const { rememberPendingMediaFocus, takePendingMediaFocus } = await import('../mediaRefEvents');
+    let stale = false;
+    const scope = { targetScopeId: 'chat', isStale: () => stale };
+    rememberPendingMediaFocus('file_a', 42, scope);
+    expect(takePendingMediaFocus(() => true, 'library')).toBeNull();
+    expect(takePendingMediaFocus(() => true, 'chat')).toBe(42);
+    rememberPendingMediaFocus('file_a', 51, scope);
+    stale = true;
+    expect(takePendingMediaFocus(() => true, 'chat')).toBeNull();
   });
 
   it('drops intents older than the TTL', async () => {

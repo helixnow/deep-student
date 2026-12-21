@@ -94,4 +94,55 @@ describe('todoAgendaSource', () => {
     expect(mocks.updateTodoItem).toHaveBeenCalledWith({ id: 'ti_123', status: 'completed' });
     expect(getTodoAgendaSnapshot().items).toHaveLength(0);
   });
+
+  it('同日两项同时完成，迟到的失败不撤销已成功的另一项或刷新中的新增项', async () => {
+    const a = { id: 'a', status: 'pending', dueDate: '2026-12-31', dueTime: '08:00' };
+    const b = { ...a, id: 'b', dueTime: '20:00' };
+    const next = { ...b, id: 'next', dueDate: '2027-01-01' };
+    let rejectA!: (error: Error) => void;
+    mocks.listTodoLists.mockResolvedValue([{ id: 'course', title: '旧课程' }]);
+    mocks.listAllPendingItems.mockResolvedValueOnce([a, b]).mockResolvedValue([a, next]);
+    mocks.updateTodoItem
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectA = reject; }))
+      .mockResolvedValueOnce({ ...b, status: 'completed' });
+    await refreshTodoAgenda();
+    const savingA = completeTodoAgendaItem('a');
+    await completeTodoAgendaItem('todo:a');
+    mocks.listTodoLists.mockResolvedValue([{ id: 'course', title: '新课程' }]);
+    await completeTodoAgendaItem('b');
+    expect(getTodoAgendaSnapshot().items).toEqual([next]);
+    mocks.listAllPendingItems.mockRejectedValue(new Error('offline'));
+    rejectA(new Error('write failed'));
+    await expect(savingA).rejects.toThrow('write failed');
+    expect(mocks.updateTodoItem).toHaveBeenCalledTimes(2);
+    expect(getTodoAgendaSnapshot().items).toEqual([a, next]);
+    expect(getTodoAgendaSnapshot().lists[0].title).toBe('新课程');
+  });
+
+  it('完成基于所看到的版本，另一窗口已经改期时冲突后重读再试', async () => {
+    const first = { id: 'a', status: 'pending', dueDate: '2026-12-31', updatedAt: 'rev-1' };
+    const moved = { ...first, dueDate: '2027-01-01', updatedAt: 'rev-2' };
+    mocks.listTodoLists.mockResolvedValue([]);
+    mocks.listAllPendingItems.mockResolvedValueOnce([first]).mockResolvedValueOnce([moved]).mockResolvedValue([]);
+    mocks.updateTodoItem.mockRejectedValueOnce(new Error('conflict')).mockResolvedValueOnce({ status: 'completed' });
+    await refreshTodoAgenda();
+    await expect(completeTodoAgendaItem('a')).rejects.toThrow('conflict');
+    expect(mocks.updateTodoItem).toHaveBeenCalledWith({ id: 'a', status: 'completed', expectedUpdatedAt: 'rev-1' });
+    expect(getTodoAgendaSnapshot().items).toEqual([moved]);
+    await completeTodoAgendaItem('a');
+    expect(mocks.updateTodoItem).toHaveBeenLastCalledWith({ id: 'a', status: 'completed', expectedUpdatedAt: 'rev-2' });
+    expect(getTodoAgendaSnapshot().items).toEqual([]);
+  });
+
+  it('失败时保留已读日程，重试前不把异常回包当成空清单', async () => {
+    const a = { id: 'a', status: 'pending', dueDate: '2026-12-31' };
+    mocks.listTodoLists.mockResolvedValue([]);
+    mocks.listAllPendingItems.mockResolvedValueOnce([a]).mockResolvedValueOnce(null).mockResolvedValue([]);
+    await refreshTodoAgenda();
+    await refreshTodoAgenda();
+    expect(getTodoAgendaSnapshot().error).toBeTruthy();
+    expect(getTodoAgendaSnapshot().items).toEqual([a]);
+    await refreshTodoAgenda();
+    expect(getTodoAgendaSnapshot()).toMatchObject({ items: [], error: null });
+  });
 });

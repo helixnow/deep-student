@@ -719,3 +719,114 @@ describe('useSettingsVendorState model validation and deduplication (G22)', () =
     expect(upsertModelProfile).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('model edits across refreshes and partial writes', () => {
+  const vendor: VendorConfig = {
+    id: 'one', name: 'First', providerType: 'custom', baseUrl: 'https://example.invalid', apiKey: '',
+  };
+  const profile = {
+    id: 'source', vendorId: vendor.id, label: 'Source', model: 'example-chat', modelAdapter: 'general',
+    enabled: true, isMultimodal: false, isEmbedding: false, isReranker: false, isReasoning: false,
+  };
+  const duplicate = { ...profile, id: 'target', label: 'Target' };
+  const existing = { ...defaultAssignments, model2_config_id: profile.id, translation_model_config_id: profile.id };
+
+  it.each(['disabled', 'Disabled'])('shows the effective switch for a profile with a legacy %s status', async status => {
+    const legacy = { ...profile, status };
+    const deps = createDeps({ vendors: [vendor], modelProfiles: [legacy] });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    render(
+      <VendorSettingsProvider value={{
+        ...result.current, vendors: deps.vendors, vendorSaving: false, isSmallScreen: false,
+        onReorderVendors: result.current.handleReorderVendors, handleCancelAddModel: vi.fn(),
+      }}>
+        <VendorDetailPanel />
+      </VendorSettingsProvider>,
+    );
+    expect(screen.getByRole('switch', { name: profile.label })).not.toBeChecked();
+    act(() => result.current.handleOpenModelEditor(vendor, legacy));
+    await act(async () => result.current.handleSaveModelProfile({ ...result.current.modelEditor!.api, name: 'Renamed' }));
+    expect(deps.upsertModelProfile).toHaveBeenCalledWith(expect.objectContaining({
+      label: 'Renamed', enabled: false, status: 'disabled',
+    }));
+  });
+
+  it('keeps a new inline draft open when a previous vendor save completes', async () => {
+    const other = { ...vendor, id: 'two', name: 'Second' };
+    let finish!: () => void;
+    const deps = createDeps({
+      vendors: [vendor, other],
+      upsertModelProfile: vi.fn(() => new Promise<typeof profile>(resolve => { finish = () => resolve(profile); })),
+    });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    act(() => result.current.handleAddModelInline(vendor));
+    const old = { ...result.current.inlineEditState!.api, model: 'first-chat', enabled: false };
+    let saving!: Promise<void>;
+    act(() => { saving = result.current.handleSaveInlineEdit(old); });
+    act(() => result.current.setSelectedVendorId(other.id));
+    act(() => result.current.handleAddModelInline(other));
+    const nextDraft = result.current.inlineEditState;
+    await act(async () => { finish(); await saving; });
+    expect(result.current.inlineEditState).toBe(nextDraft);
+    expect(result.current.isAddingNewModel).toBe(true);
+  });
+
+  it('does not delete the original profile if remapping assignments on duplicate rename fails', async () => {
+    const deps = createDeps({
+      vendors: [vendor], modelProfiles: [profile, duplicate], modelAssignments: existing,
+      persistAssignments: vi.fn().mockRejectedValueOnce(new Error('assignment rejected')),
+    });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    act(() => result.current.handleOpenModelEditor(vendor, profile));
+    const edit = { ...result.current.modelEditor!.api, name: duplicate.label };
+    await act(async () => result.current.handleSaveModelProfile(edit));
+    expect(deps.persistModelProfiles).not.toHaveBeenCalled();
+    expect(result.current.modelEditor).not.toBeNull();
+    await act(async () => result.current.handleSaveModelProfile(edit));
+    expect(deps.persistAssignments).toHaveBeenLastCalledWith(expect.objectContaining({ model2_config_id: duplicate.id }));
+    expect(deps.persistModelProfiles).toHaveBeenCalledWith([expect.objectContaining({ id: duplicate.id })]);
+    expect(result.current.modelEditor).toBeNull();
+  });
+
+  it('keeps the assigned target enabled when a disabled alias is renamed to match it', async () => {
+    const source = { ...profile, enabled: false, status: 'disabled' };
+    const deps = createDeps({
+      vendors: [vendor], modelProfiles: [source, duplicate],
+      modelAssignments: { ...defaultAssignments, translation_model_config_id: duplicate.id },
+    });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+    act(() => result.current.handleOpenModelEditor(vendor, source));
+    await act(async () => result.current.handleSaveModelProfile({ ...result.current.modelEditor!.api, name: duplicate.label }));
+    expect(deps.persistModelProfiles).toHaveBeenCalledWith([
+      expect.objectContaining({ id: duplicate.id, enabled: true, status: 'enabled' }),
+    ]);
+    expect(deps.persistAssignments).not.toHaveBeenCalled();
+  });
+
+  it('restores references when profile removal fails and rechecks references at confirmation', async () => {
+    const fail = vi.fn().mockRejectedValue(new Error('profile write rejected'));
+    const deps = createDeps({
+      vendors: [vendor], modelProfiles: [profile, duplicate], modelAssignments: existing,
+      persistModelProfiles: fail, deleteModelProfile: fail,
+    });
+    const { result, rerender } = renderHook(props => useSettingsVendorState(props), { initialProps: deps });
+    act(() => result.current.handleDeleteModelProfile(profile));
+    const changed = { ...existing, translation_model_config_id: duplicate.id };
+    rerender({ ...deps, modelAssignments: changed });
+    await act(async () => result.current.confirmDeleteModelProfile());
+    expect(deps.persistAssignments).toHaveBeenNthCalledWith(1, { ...changed, model2_config_id: null });
+    expect(deps.persistAssignments).toHaveBeenNthCalledWith(2, changed);
+  });
+
+  it('does not re-enable or unfavorite a model when saving an older label draft', async () => {
+    const deps = createDeps({ vendors: [vendor], modelProfiles: [profile] });
+    const { result, rerender } = renderHook(props => useSettingsVendorState(props), { initialProps: deps });
+    act(() => result.current.handleOpenModelEditor(vendor, profile));
+    const edit = { ...result.current.modelEditor!.api, name: 'Renamed' };
+    rerender({ ...deps, modelProfiles: [{ ...profile, enabled: false, isFavorite: true, status: 'disabled' }] });
+    await act(async () => result.current.handleSaveModelProfile(edit));
+    expect(deps.upsertModelProfile).toHaveBeenCalledWith(expect.objectContaining({
+      label: 'Renamed', enabled: false, status: 'disabled', isFavorite: true,
+    }));
+  });
+});

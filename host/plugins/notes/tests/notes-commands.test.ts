@@ -19,6 +19,12 @@ beforeAll(async () => {
   storage = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
   await storage.migrations.runAll();
   host.ctx.provide('storage', storage);
+  host.ctx.provide('governance', {
+    tryAcquireOperationGuard(kind: string) {
+      expect(kind).toBe('delete_propagation');
+      return { release() {} };
+    },
+  } as never);
   host.ctx.provide('settings', createSettingsStore({
     db: () => storage.database('mistakes'), secureStore: () => null, isSensitiveKey: () => false,
   }));
@@ -302,6 +308,72 @@ describe('cmd/notes.rs command layer', () => {
     expect(byTag.map((hit) => hit.id)).toEqual([target.id]);
     expect(await host.invoke('notes_search', { keyword: '   ', limit: 10 })).toEqual([]);
     expect(await host.invoke('notes_search', { keyword: 'derivative', limit: 0 })).toHaveLength(1);
+  });
+
+  it('keeps autocomplete ID wikilinks bound through trash, restore, purge and index rebuild', async () => {
+    const target = await create('章节');
+    const markdown = `参考 [[${target.id}#^abc|章节]] 与 [指定](note://${target.id})`;
+    const source = await create('索引', markdown);
+    const links = () => host.invoke('notes_get_outgoing_links', { noteId: source.id });
+    const live = [
+      { linkType: 'wikilink', targetId: target.id, resolved: true, heading: '^abc' },
+      { linkType: 'noteref', targetId: target.id, resolved: true },
+    ];
+    await expect(links()).resolves.toMatchObject(live);
+    await host.invoke('notes_delete', { id: target.id });
+    const replacement = await create('章节');
+    await expect(links()).resolves.toMatchObject([{ resolved: false }, { resolved: false }]);
+    await host.invoke('notes_restore', { id: target.id });
+    await expect(links()).resolves.toMatchObject(live);
+    await host.invoke('notes_delete', { id: target.id });
+    await host.invoke('notes_hard_delete', { id: target.id });
+    const literal = await create(target.id);
+    for (const rebuild of [false, true]) {
+      if (rebuild) await host.invoke('notes_rebuild_links', { batchSize: 1 });
+      await expect(links()).resolves.toMatchObject([
+        { targetId: null, targetTitle: target.id, resolved: false },
+        { targetId: null, targetTitle: target.id, resolved: false },
+      ]);
+      for (const other of [replacement, literal]) {
+        await expect(host.invoke('notes_get_backlinks', { noteId: other.id })).resolves.toEqual([]);
+      }
+    }
+    await expect(host.invoke('notes_get', { id: source.id })).resolves.toMatchObject({ content_md: markdown });
+  });
+
+  it('hides outgoing links of trashed sources, then returns the same rows on restore', async () => {
+    const target = await create('课程');
+    const source = await create('学习单', `[[课程]] 和 [[${target.id}|已绑定]]`);
+    const args = { noteId: source.id };
+    const initial = await host.invoke('notes_get_outgoing_links', args);
+    await host.invoke('notes_delete', { id: source.id });
+    await expect(host.invoke('notes_get_outgoing_links', args)).resolves.toEqual([]);
+    await expect(host.invoke('notes_get_backlinks', { noteId: target.id })).resolves.toEqual([]);
+    await host.invoke('notes_restore', { id: source.id });
+    await expect(host.invoke('notes_get_outgoing_links', args)).resolves.toEqual(initial);
+  });
+
+  it('indexes encoded Markdown anchor and label at the actual URI byte offset without absorbing the next reference', async () => {
+    const target = await create('目标');
+    const prefix = '中文 🧭 [单独显示](';
+    const content = `${prefix}note://${target.id}#%E6%AE%B5%E8%90%BD) 再看 [[目标]]`;
+    const source = await create('标注', content);
+    const reference = { heading: '段落', alias: '单独显示', position: Buffer.byteLength(prefix) };
+    await expect(host.invoke('notes_get_outgoing_links', { noteId: source.id })).resolves.toMatchObject([
+      { ...reference, targetId: target.id }, { heading: null, alias: null },
+    ]);
+    await expect(host.invoke('notes_get_backlinks', { noteId: target.id })).resolves.toMatchObject([
+      { ...reference, sourceId: source.id }, { heading: null, alias: null },
+    ]);
+  });
+
+  it('keeps a malformed fragment literal without dropping the other indexed links', async () => {
+    const target = await create('进度');
+    const source = await create('引用', `[进度](note://${target.id}#30%) [下一节](note://${target.id}#A%20B)`);
+    await expect(host.invoke('notes_get_outgoing_links', { noteId: source.id })).resolves.toMatchObject([
+      { targetId: target.id, heading: '30%', alias: '进度' },
+      { targetId: target.id, heading: 'A B', alias: '下一节' },
+    ]);
   });
 
   it('notes_get_backlinks/get_outgoing_links/rebuild_links/unlinked_mentions share the link graph', async () => {

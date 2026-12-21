@@ -1,15 +1,13 @@
-import { fs } from '../src/local-runtime.ts';
-import { dirname } from '../../../platform/util/path.ts';
-import type { CoordinatedDatabaseName, DatabaseHandle, SqlExecutor, StorageService } from '../../../platform/storage/api.ts';
+import type { CoordinatedDatabaseName, SqlExecutor, StorageService } from '../../../platform/storage/api.ts';
 import type { PathsService } from '../../../platform/paths/api.ts';
 import type { DatabaseSyncStatusResponse, SyncStatusResponse } from '../api.ts';
-import { changeLogTableExists, getChangeLogStats, getLastSyncedChangeAt } from '../repository/change-log.ts';
+import { getChangeLogStats, getLastSyncedChangeAt } from '../repository/change-log.ts';
+import { forEachSyncDatabase, hasSyncTable, queryDatabases, readSyncDatabase } from '../repository/query-databases.ts';
 import { rowSyncTables } from './classification.ts';
 import { hasActiveSnapshotData, localOnlyPendingRows, snapshotInsightSources } from '../repository/snapshot-scope.ts';
 import type { SyncLogger } from './log.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 
-const databases: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 function rowSyncTableNamesForDatabase(database: CoordinatedDatabaseName): string[] {
@@ -28,12 +26,6 @@ function rowSyncStats(db: SqlExecutor, name: CoordinatedDatabaseName) {
  * a missing or unreadable log is not proof that it is safe to publish deletes. */
 export function pendingRowCount(db: SqlExecutor, name: CoordinatedDatabaseName): number {
   return rowSyncStats(db, name).pending_count;
-}
-
-function open(storage: StorageService, name: CoordinatedDatabaseName): DatabaseHandle {
-  const path = storage.pathOf(name);
-  if (!fs.existsSync(dirname(path))) throw new Error(`unable to open database file: ${path}`);
-  return storage.openFile(path, { profile: 'plain' });
 }
 
 function parseTimestampMs(value: string): number | null {
@@ -81,39 +73,28 @@ export interface PendingBreakdownResponse {
 export function getPendingBreakdown(storage: StorageService): PendingBreakdownResponse {
   const resultDatabases: PendingDatabaseBreakdown[] = [];
   let totalPending = 0;
-  for (const name of databases) {
-    if (!fs.existsSync(storage.pathOf(name))) continue;
-    let db: DatabaseHandle;
-    try {
-      db = open(storage, name);
-    } catch {
-      continue;
-    }
-    try {
-      if (!changeLogTableExists(db)) continue;
-      const allowedTables = rowSyncTableNamesForDatabase(name);
-      const rows = allowedTables.length === 0
-        ? []
-        : db.all<{ table_name: string; count: number | bigint }>(
-            `SELECT table_name, COUNT(*) AS count FROM __change_log WHERE sync_version = 0 AND table_name IN (${allowedTables.map((_, i) => `?${i + 1}`).join(', ')}) GROUP BY table_name ORDER BY count DESC, table_name ASC`,
-            allowedTables,
-          );
-      const localOnly = rows.length ? localOnlyPendingRows(db, name) : null;
-      const tables = rows.map(row => ({
-        table_name: row.table_name,
-        count: Number(row.count) - (row.table_name === localOnly?.table ? localOnly.ids.size : 0),
-      })).filter(row => row.count > 0);
-      const pending = tables.reduce((sum, item) => sum + item.count, 0);
-      totalPending += pending;
-      resultDatabases.push({
-        id: name,
-        pending_changes: pending,
-        tables,
-      });
-    } finally {
-      storage.close(db);
-    }
-  }
+  forEachSyncDatabase(storage, (db, name) => {
+    if (!hasSyncTable(db, '__change_log')) return;
+    const allowedTables = rowSyncTableNamesForDatabase(name);
+    const rows = allowedTables.length === 0
+      ? []
+      : db.all<{ table_name: string; count: number | bigint }>(
+          `SELECT table_name, COUNT(*) AS count FROM __change_log WHERE sync_version = 0 AND table_name IN (${allowedTables.map((_, i) => `?${i + 1}`).join(', ')}) GROUP BY table_name ORDER BY count DESC, table_name ASC`,
+          allowedTables,
+        );
+    const localOnly = rows.length ? localOnlyPendingRows(db, name) : null;
+    const tables = rows.map(row => ({
+      table_name: row.table_name,
+      count: Number(row.count) - (row.table_name === localOnly?.table ? localOnly.ids.size : 0),
+    })).filter(row => row.count > 0);
+    const pending = tables.reduce((sum, item) => sum + item.count, 0);
+    totalPending += pending;
+    resultDatabases.push({
+      id: name,
+      pending_changes: pending,
+      tables,
+    });
+  });
   return {
     total_pending_changes: totalPending,
     databases: resultDatabases,
@@ -134,106 +115,47 @@ export async function getSyncStatus(
   let hasLocalData = false;
   let insightSources: string | null = null;
 
-  for (const name of databases) {
-    if (!fs.existsSync(storage.pathOf(name))) continue;
-    let db: DatabaseHandle;
+  for (const name of queryDatabases) {
+    const entry: DatabaseSyncStatusResponse = {
+      id: name, knowledge: 'known', error: null, has_change_log: false,
+      pending_changes: 0, synced_changes: 0, last_sync_at: null,
+    };
+    const report = (action: string, error: unknown) => {
+      const detail = `${action}失败: ${message(error)}`;
+      statusErrors.push(`${name}: ${detail}`);
+      entry.knowledge = 'unknown';
+      entry.error = detail;
+    };
+    let action = '打开数据库';
     try {
-      db = open(storage, name);
-    } catch (error) {
-      statusErrors.push(`${name}: 打开数据库失败: ${message(error)}`);
-      entries.push({
-        id: name,
-        knowledge: 'unknown',
-        error: message(error),
-        has_change_log: false,
-        pending_changes: 0,
-        synced_changes: 0,
-        last_sync_at: null,
-      });
-      continue;
-    }
-    try {
-      if (!hasLocalData) {
-        try {
-          hasLocalData = hasActiveSnapshotData(db, name, name === 'mistakes' ? insightSources : null);
-          if (name === 'vfs' && !hasLocalData) insightSources = snapshotInsightSources(db);
+      const result = readSyncDatabase(storage, name, db => {
+        if (!hasLocalData) {
+          try {
+            hasLocalData = hasActiveSnapshotData(db, name, name === 'mistakes' ? insightSources : null);
+            if (name === 'vfs' && !hasLocalData) insightSources = snapshotInsightSources(db);
+          } catch (error) {
+            report('检查本机学习数据', error);
+          }
         }
-        catch (error) { statusErrors.push(`${name}: 检查本机学习数据失败: ${message(error)}`); }
-      }
-      let hasChangeLog: boolean;
-      try {
-        hasChangeLog = changeLogTableExists(db);
-      } catch (error) {
-        const detail = `检查变更日志表失败: ${message(error)}`;
-        statusErrors.push(`${name}: ${detail}`);
-        entries.push({
-          id: name,
-          knowledge: 'unknown',
-          error: detail,
-          has_change_log: false,
-          pending_changes: 0,
-          synced_changes: 0,
-          last_sync_at: null,
-        });
-        continue;
-      }
-
-      if (!hasChangeLog) {
-        entries.push({
-          id: name,
-          knowledge: 'known',
-          error: null,
-          has_change_log: false,
-          pending_changes: 0,
-          synced_changes: 0,
-          last_sync_at: null,
-        });
-        continue;
-      }
-
-      let stats;
-      try {
-        stats = rowSyncStats(db, name);
-      } catch (error) {
-        const detail = message(error);
-        statusErrors.push(`${name}: 读取变更日志统计失败: ${detail}`);
-        entries.push({
-          id: name,
-          knowledge: 'unknown',
-          error: detail,
-          has_change_log: true,
-          pending_changes: 0,
-          synced_changes: 0,
-          last_sync_at: null,
-        });
-        continue;
-      }
-      totalPending += stats.pending_count;
-      totalSynced += stats.synced_count;
-
-      let lastSyncAt: string | null = null;
-      let knowledge: DatabaseSyncStatusResponse['knowledge'] = 'known';
-      let statusError: string | null = null;
-      try {
-        lastSyncAt = getLastSyncedChangeAt(db);
-      } catch (error) {
-        const detail = `读取最后同步时间失败: ${message(error)}`;
-        statusErrors.push(`${name}: ${detail}`);
-        knowledge = 'unknown';
-        statusError = detail;
-      }
-      entries.push({
-        id: name,
-        knowledge,
-        error: statusError,
-        has_change_log: true,
-        pending_changes: stats.pending_count,
-        synced_changes: stats.synced_count,
-        last_sync_at: lastSyncAt,
+        action = '检查变更日志表';
+        entry.has_change_log = hasSyncTable(db, '__change_log');
+        if (entry.has_change_log) {
+          action = '读取变更日志统计';
+          const stats = rowSyncStats(db, name);
+          entry.pending_changes = stats.pending_count;
+          entry.synced_changes = stats.synced_count;
+          action = '读取最后同步时间';
+          entry.last_sync_at = getLastSyncedChangeAt(db);
+        }
+        return entry;
       });
-    } finally {
-      storage.close(db);
+      if (!result) continue;
+    } catch (error) {
+      report(action, error);
     }
+    entries.push(entry);
+    totalPending += entry.pending_changes;
+    totalSynced += entry.synced_changes;
   }
 
   logger?.info(`[data_governance] 同步状态: pending=${totalPending}, synced=${totalSynced}, databases=${entries.length}`);

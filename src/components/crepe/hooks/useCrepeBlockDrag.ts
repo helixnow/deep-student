@@ -1,3 +1,4 @@
+import { extendToBlock } from '../plugins/blockSelection/gutter';
 /**
  * Crepe 编辑器块拖拽 Hook
  * 使用 Pointer Events 替代原生 HTML5 Drag & Drop API
@@ -11,11 +12,14 @@
  */
 
 import { useCallback, useRef, useEffect, useState } from 'react';
-import { NodeSelection } from '@milkdown/kit/prose/state';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { setDragSource } from '../plugins/blockSelection/dragSource';
+import { CREPE_OPEN_BLOCK_MENU_EVENT } from '../plugins/blockSelection/events';
 import type { Crepe } from '@milkdown/crepe';
-import { isBlockTargetCurrent, resolveBlockHandleTarget, type BlockTarget } from '../blockTarget';
+import { hoveredBlockTargets, isBlockTargetCurrent, resolveBlockHandleTarget, type BlockTarget } from '../blockTarget';
+import { resolveCrepeEditorView } from '../crepeViewAccess';
 import { moveCrepeBlocks } from '../blockMenuCommands';
-import { resolveCrepeBlockDrop } from '../blockDrop';
+import { resolveCrepeBlockDrop, type CrepeBlockDrop } from '../blockDrop';
 import { canEditCrepeView } from '../commandRegistry';
 import i18next from 'i18next';
 
@@ -53,11 +57,9 @@ export interface UseCrepeBlockDragReturn {
 }
 
 const DRAG_THRESHOLD = 8; // 最小拖拽距离阈值
-const SOURCE_DIM_OPACITY = '0.32';
 const GHOST_MIN_WIDTH = 180;
-const GHOST_MAX_WIDTH = 480;
+const GHOST_MAX_WIDTH = 332;
 const GHOST_MAX_CONTENT_HEIGHT = 120;
-const GHOST_GRAB_INSET = 10; // 抓取点相对幽灵卡边缘的最小内缩
 const AUTOSCROLL_EDGE = 56; // 距滚动容器上下边缘触发自动滚动的区域高度
 const AUTOSCROLL_MAX_SPEED = 22; // px / frame
 
@@ -76,45 +78,20 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const isDraggingRef = useRef(false);
   const blockHandleRef = useRef<Element | null>(null);
+  const pressedTarget = useRef<BlockTarget | null>(null);
+  const previousDrop = useRef<CrepeBlockDrop | null>(null);
+  const previousCursor = useRef<{ value: string; priority: string } | null>(null);
   const pointerIdRef = useRef<number | null>(null);
   const ghostElementRef = useRef<HTMLElement | null>(null);
-  const ghostGrabOffsetRef = useRef({ x: GHOST_GRAB_INSET, y: GHOST_GRAB_INSET });
+  const ghostSize = useRef({ width: 0, height: 0 });
   const scrollContainerRef = useRef<HTMLElement | null>(null);
   const autoScrollFrameRef = useRef<number | null>(null);
 
-  /**
-   * 获取 ProseMirror view
-   */
-  const getView = useCallback(() => {
-    const crepe = crepeRef.current;
-    if (!crepe) return null;
-
-    try {
-      let view: any = null;
-      crepe.editor.action((ctx) => {
-        try {
-          view = ctx.get('editorView' as any);
-        } catch {
-          // 忽略
-        }
-      });
-      return view;
-    } catch {
-      return null;
-    }
-  }, [crepeRef]);
+  const getView = useCallback(() => resolveCrepeEditorView(crepeRef.current), [crepeRef]);
 
   const getProseMirrorElement = useCallback((): HTMLElement | null => {
     return wrapperRef.current?.querySelector('.ProseMirror') as HTMLElement | null;
   }, [wrapperRef]);
-
-  /**
-   * 与菜单共享嵌套内容单元解析；句柄纵向命中实际内容 DOM。
-   */
-  const findNodePosFromBlockHandle = useCallback((blockHandle: Element): BlockTarget | null => {
-    const view = getView();
-    return view ? resolveBlockHandleTarget(view, blockHandle) : null;
-  }, [getView]);
 
   /**
    * 隐藏 drop indicator
@@ -123,28 +100,25 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
     const indicator = dropIndicatorRef.current;
     if (indicator) {
       delete indicator.dataset.visible;
+      delete indicator.dataset.dropValid;
+      delete indicator.dataset.dropKind;
     }
   }, [dropIndicatorRef]);
 
-  /**
-   * 单次扫描同时更新目标插入位置与 drop indicator。
-   * indicator 垂直位移走 transform（配合样式表的 transform 过渡平滑跟随），
-   * 目标位置用 posAtDOM 求得，避免 DOM 子元素与 doc 子节点索引错位。
-   */
+  /** 命中和落点线使用同一帧坐标；释放时同步刷新最后一个尚未渲染的事件。 */
   const applyDropTarget = useCallback((clientY: number) => {
     const view = getView();
     const wrapper = wrapperRef.current;
-    const proseMirror = getProseMirrorElement();
-    if (!view || !wrapper || !proseMirror) return;
     const source = dragStateRef.current?.sourceTarget;
     if (dragStateRef.current) dragStateRef.current.targetInsertPos = -1;
-    if (!source || !isBlockTargetCurrent(view, source)) {
+    if (!view || !wrapper || !source || !isBlockTargetCurrent(view, source)) {
       hideDropIndicator();
       return;
     }
 
-    const drop = resolveCrepeBlockDrop(view, source, { x: lastPointerRef.current?.x ?? 0, y: clientY });
-    if (!drop || !canEditCrepeView(view)) {
+    const drop = resolveCrepeBlockDrop(view, source, { x: lastPointerRef.current?.x ?? 0, y: clientY }, previousDrop.current);
+    previousDrop.current = drop;
+    if (!drop || !drop.valid || !canEditCrepeView(view)) {
       hideDropIndicator();
       return;
     }
@@ -160,28 +134,16 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
       const y = (drop.kind === 'before' ? blockRect.top : blockRect.bottom) - wrapperRect.top;
       indicator.dataset.dropKind = drop.kind;
       indicator.dataset.dropValid = String(drop.valid);
-      indicator.title = !drop.valid ? i18next.t('notes:blockDrop.invalid', { defaultValue: '无法放入此位置（自身后代或不兼容的容器）' })
-        : drop.kind === 'inside' ? i18next.t('notes:blockDrop.inside', { defaultValue: '移入容器；持久链接仅适用于顶层块' })
-          : i18next.t('notes:blockDrop.move', { defaultValue: '移动到此处' });
-      indicator.style.backgroundColor = drop.valid ? '' : 'hsl(var(--destructive))';
-      indicator.style.outline = drop.kind === 'inside' ? `2px solid ${drop.valid ? 'hsl(var(--primary))' : 'hsl(var(--destructive))'}` : '';
-      const wasVisible = indicator.dataset.visible === 'true';
+      indicator.title = drop.kind === 'inside' ? i18next.t('notes:blockDrop.inside', { defaultValue: '移入容器；持久链接仅适用于顶层块' })
+        : i18next.t('notes:blockDrop.move', { defaultValue: '移动到此处' });
+      const inset = drop.kind === 'inside' ? Math.min(20, blockRect.width / 4) : 0;
       indicator.style.top = '0px';
-      indicator.style.left = `${blockRect.left - wrapperRect.left}px`;
-      indicator.style.width = `${blockRect.width}px`;
-      if (!wasVisible) {
-        // 首次出现直接落位，之后的移动才走样式表的 transform 过渡（避免从原点扫过）
-        indicator.style.transition = 'none';
-      }
-      // -1px 让 2px 高度的插入条在块边界上下居中
+      indicator.style.left = `${blockRect.left - wrapperRect.left + inset}px`;
+      indicator.style.width = `${blockRect.width - inset}px`;
       indicator.style.transform = `translate3d(0, ${y - 1}px, 0)`;
-      if (!wasVisible) {
-        void indicator.offsetHeight;
-        indicator.style.transition = '';
-      }
       indicator.dataset.visible = 'true';
     }
-  }, [getView, wrapperRef, getProseMirrorElement, hideDropIndicator, dropIndicatorRef]);
+  }, [getView, wrapperRef, hideDropIndicator, dropIndicatorRef]);
 
   /**
    * 执行块移动操作
@@ -205,18 +167,23 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
   const settleDragGhost = useCallback(() => {
     const ghost = ghostElementRef.current;
     if (!ghost) return;
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+      removeDragGhost();
+      return;
+    }
     const currentTransform = ghost.style.transform;
     try {
       const animation = ghost.animate(
         [
           { transform: currentTransform, opacity: 0.85 },
-          { transform: `${currentTransform} scale(0.97)`, opacity: 0 },
+          { transform: `${currentTransform} scale(0.985)`, opacity: 0 },
         ],
-        { duration: 120, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' },
+        { duration: 95, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' },
       );
-      animation.finished.finally(() => {
+      const onFinish = () => {
         if (ghostElementRef.current === ghost) removeDragGhost();
-      });
+      };
+      animation.finished.then(onFinish, onFinish);
     } catch {
       removeDragGhost();
     }
@@ -227,23 +194,23 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
    * 底部渐隐裁剪。克隆容器借用 milkdown / ProseMirror 类名以复用既有
    * 排版样式，纯 cloneNode 成本低（不做逐属性 computed style 拷贝）。
    */
-  const createDragGhost = useCallback((element: HTMLElement, clientX: number, clientY: number) => {
-    settleDragGhost();
+  const createDragGhost = useCallback((elements: HTMLElement[], count: number, clientX: number, clientY: number) => {
+    removeDragGhost();
 
     const wrapper = wrapperRef.current;
     if (!wrapper) return;
 
-    const rect = element.getBoundingClientRect();
-    const width = Math.max(GHOST_MIN_WIDTH, Math.min(rect.width + 24, GHOST_MAX_WIDTH));
-    ghostGrabOffsetRef.current = {
-      x: Math.min(Math.max(clientX - rect.left, GHOST_GRAB_INSET), width - GHOST_GRAB_INSET),
-      y: Math.min(Math.max(clientY - rect.top, GHOST_GRAB_INSET), GHOST_MAX_CONTENT_HEIGHT - GHOST_GRAB_INSET),
-    };
+    const rect = elements[0].getBoundingClientRect();
+    const width = Math.min(window.innerWidth - 28, Math.max(GHOST_MIN_WIDTH, Math.min(rect.width + 24, GHOST_MAX_WIDTH)));
+    // Offset the preview from the pointer so it never covers the drop line.
+
 
     const ghost = document.createElement('div');
     // 根节点带上 crepe-editor-wrapper 类：幽灵挂到 body 后仍能命中
     // `.crepe-editor-wrapper .milkdown` 等作用域选择器与 --crepe-* 变量
     ghost.className = 'crepe-editor-wrapper crepe-drag-ghost';
+    ghost.inert = true;
+    ghost.setAttribute('aria-hidden', 'true');
     // 定位属性用 important 防御样式表覆盖；视觉属性走设计 token
     ghost.style.setProperty('position', 'fixed', 'important');
     ghost.style.setProperty('left', '0', 'important');
@@ -255,14 +222,15 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
     ghost.style.setProperty('z-index', '9999', 'important');
     ghost.style.width = `${width}px`;
     ghost.style.boxSizing = 'border-box';
-    ghost.style.padding = '8px 12px';
-    ghost.style.borderRadius = 'var(--notes-radius-popup, 12px)';
-    ghost.style.background = 'hsl(var(--background) / 0.92)';
-    ghost.style.border = '1px solid hsl(var(--border))';
-    ghost.style.boxShadow = 'var(--notes-popup-shadow, 0 8px 24px hsl(var(--foreground) / 0.14))';
-    ghost.style.opacity = '0.85';
+    ghost.dataset.count = String(count);
+    if (count > 1) {
+      const badge = document.createElement('span');
+      badge.className = 'crepe-drag-count';
+      badge.textContent = String(count);
+      ghost.appendChild(badge);
+    }
     ghost.style.willChange = 'transform';
-    ghost.style.transform = `translate3d(${clientX - ghostGrabOffsetRef.current.x}px, ${clientY - ghostGrabOffsetRef.current.y}px, 0)`;
+    ghost.style.transform = `translate3d(${clientX + 14}px, ${clientY + 16}px, 0)`;
 
     // 借用编辑器类名让克隆内容套用既有排版；布局相关属性内联复位
     const scope = document.createElement('div');
@@ -279,26 +247,42 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
     content.style.setProperty('margin', '0', 'important');
     content.style.maxHeight = `${GHOST_MAX_CONTENT_HEIGHT}px`;
     content.style.overflow = 'hidden';
-    const fadeMask = 'linear-gradient(to bottom, black 72%, transparent 100%)';
-    content.style.setProperty('-webkit-mask-image', fadeMask);
-    content.style.setProperty('mask-image', fadeMask);
-
-    const clone = element.cloneNode(true) as HTMLElement;
-    clone.classList.remove('ProseMirror-selectednode');
-    clone.removeAttribute('contenteditable');
-    clone.removeAttribute('id');
-    clone.querySelectorAll('[id]').forEach((node) => node.removeAttribute('id'));
-    clone.querySelectorAll('[contenteditable]').forEach((node) => node.removeAttribute('contenteditable'));
-    clone.style.setProperty('margin', '0', 'important');
-    clone.style.setProperty('opacity', '1', 'important');
-
-    content.appendChild(clone);
+    // Bound the preview work, even for a whole-document selection. The
+    // count and dimmed originals always describe the complete action.
+    let height = 0;
+    for (const element of elements) {
+      const bounds = element.getBoundingClientRect();
+      height += bounds.height;
+      let clone: HTMLElement;
+      if (bounds.height > 480 && element.textContent?.trim()) {
+        clone = document.createElement('p');
+        clone.textContent = element.textContent.trim().slice(0, 150) + '…';
+      } else {
+        clone = element.cloneNode(true) as HTMLElement;
+        clone.querySelectorAll('script,iframe,video,audio,object,embed,.cm-tooltip,.milkdown-toolbar,button').forEach(n => n.remove());
+        clone.querySelectorAll('[id], [contenteditable], [autofocus]').forEach(n => {
+          n.removeAttribute('id');
+          n.removeAttribute('contenteditable');
+          n.removeAttribute('autofocus');
+        });
+        clone.classList.remove('ProseMirror-selectednode', 'ds-block-selected', 'selected');
+        clone.removeAttribute('contenteditable');
+        clone.removeAttribute('id');
+        clone.style.setProperty('margin', '0', 'important');
+        clone.style.setProperty('opacity', '1', 'important');
+      }
+      content.appendChild(clone);
+    }
+    if (height > GHOST_MAX_CONTENT_HEIGHT || elements.length < count) {
+      content.style.maskImage = 'linear-gradient(to bottom, black 73%, transparent)';
+    }
     scope.appendChild(content);
     ghost.appendChild(scope);
     // 挂到 body 而非 wrapper：wrapper 可能位于带 transform 的移动端滑动轨道内，
     // position:fixed 会相对轨道定位导致幽灵跟手错位；样式作用域由根节点类名保留
     document.body.appendChild(ghost);
     ghostElementRef.current = ghost;
+    ghostSize.current = { width, height: ghost.offsetHeight };
   }, [wrapperRef, removeDragGhost]);
 
   /**
@@ -307,16 +291,27 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
   const updateDragGhost = useCallback((clientX: number, clientY: number) => {
     const ghost = ghostElementRef.current;
     if (!ghost) return;
-    const offset = ghostGrabOffsetRef.current;
-    ghost.style.transform = `translate3d(${clientX - offset.x}px, ${clientY - offset.y}px, 0)`;
+    const { width, height } = ghostSize.current;
+    const x = Math.max(8, Math.min(clientX + 14, window.innerWidth - width - 8));
+    // Clamp continuously at the bottom edge. Flipping the preview above the
+    // pointer caused a whole-card jump on every one-pixel reversal.
+    const y = Math.max(8, Math.min(clientY + 16, window.innerHeight - height - 8));
+    ghost.style.transform = `translate3d(${x}px, ${y}px, 0)`;
   }, []);
 
   const applyBodyCursor = useCallback(() => {
+    previousCursor.current = {
+      value: document.body.style.getPropertyValue('cursor'),
+      priority: document.body.style.getPropertyPriority('cursor'),
+    };
     document.body.style.setProperty('cursor', 'grabbing', 'important');
   }, []);
 
   const restoreBodyCursor = useCallback(() => {
-    document.body.style.removeProperty('cursor');
+    const cursor = previousCursor.current;
+    if (!cursor) return;
+    document.body.style.setProperty('cursor', cursor.value, cursor.priority);
+    previousCursor.current = null;
   }, []);
 
   /** 找到编辑器所在的第一个可滚动祖先，用于边缘自动滚动 */
@@ -374,17 +369,16 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
         delta = Math.ceil(AUTOSCROLL_MAX_SPEED * t * t);
       }
 
-      if (delta !== 0) {
-        const previous = container.scrollTop;
-        container.scrollTop = previous + delta;
-        if (container.scrollTop !== previous) {
-          applyDropTarget(pointer.y);
-        }
+      const previous = container.scrollTop;
+      if (delta !== 0) container.scrollTop = previous + delta;
+      applyDropTarget(pointer.y);
+      updateDragGhost(pointer.x, pointer.y);
+      // Only keep ticking while the edge is actually scrolling.
+      if (container.scrollTop !== previous) {
+        autoScrollFrameRef.current = requestAnimationFrame(autoScrollTick);
       }
     }
-
-    autoScrollFrameRef.current = requestAnimationFrame(() => autoScrollTick());
-  }, [applyDropTarget]);
+  }, [applyDropTarget, updateDragGhost]);
 
   const startAutoScroll = useCallback(() => {
     if (autoScrollFrameRef.current === null) {
@@ -409,37 +403,26 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
   /**
    * 开始拖拽
    */
-  const startDrag = useCallback((blockHandle: Element, clientX: number, clientY: number) => {
+  const startDrag = useCallback((nodeInfo: BlockTarget, clientX: number, clientY: number) => {
     if (!enabled) return;
 
-    const nodeInfo = findNodePosFromBlockHandle(blockHandle);
-    if (!nodeInfo) {
-      console.warn('[useCrepeBlockDrag] Cannot find node from block handle');
-      return;
-    }
-
     const view = getView();
-    if (!view || !canEditCrepeView(view)) return;
-    if (view && nodeInfo.nodes.length === 1 && NodeSelection.isSelectable(nodeInfo.nodes[0])) {
-      const nodeSelection = NodeSelection.create(view.state.doc, nodeInfo.pos);
-      view.dispatch(view.state.tr.setSelection(nodeSelection));
-    }
+    if (!view || !canEditCrepeView(view) || !isBlockTargetCurrent(view, nodeInfo)) return;
 
     // nodeDOM 同步可得，无需等待选中态渲染帧
-    let draggedElement: HTMLElement | null = null;
-    if (view) {
-      try {
-        const dom = view.nodeDOM(nodeInfo.pos);
-        if (dom instanceof HTMLElement) draggedElement = dom;
-      } catch {
-        draggedElement = null;
-      }
+    const elements: HTMLElement[] = [];
+    let at = nodeInfo.pos;
+    for (const node of nodeInfo.nodes.slice(0, 3)) {
+      const element = view.nodeDOM(at);
+      if (!(element instanceof HTMLElement)) return;
+      elements.push(element);
+      at += node.nodeSize;
     }
-    if (draggedElement) {
-      // 先按原始状态创建预览，再淡化留在文档中的源块
-      createDragGhost(draggedElement, clientX, clientY);
-      draggedElement.style.opacity = SOURCE_DIM_OPACITY;
-    }
+    if (!elements.length) return;
+    const draggedElement = elements[0];
+    createDragGhost(elements, nodeInfo.nodes.length, clientX, clientY);
+    updateDragGhost(clientX, clientY);
+    setDragSource(view, nodeInfo);
 
     const state: BlockDragState = {
       isDragging: true,
@@ -465,17 +448,15 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
     }
     applyBodyCursor();
 
-    applyDropTarget(clientY);
     startAutoScroll();
   }, [
     enabled,
-    findNodePosFromBlockHandle,
     getView,
     createDragGhost,
+    updateDragGhost,
     findScrollContainer,
     wrapperRef,
     applyBodyCursor,
-    applyDropTarget,
     startAutoScroll,
   ]);
 
@@ -486,6 +467,8 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
     pointerStartPos.current = null;
     lastPointerRef.current = null;
     blockHandleRef.current = null;
+    pressedTarget.current = null;
+    previousDrop.current = null;
     pointerIdRef.current = null;
     scrollContainerRef.current = null;
   }, []);
@@ -493,173 +476,153 @@ export function useCrepeBlockDrag(options: UseCrepeBlockDragOptions): UseCrepeBl
   /**
    * 清理函数（含取消拖拽路径：Escape / pointercancel / 窗口失焦 / 卸载）
    */
-  const cleanup = useCallback(() => {
+  const finish = useCallback((moved: boolean) => {
     stopAutoScroll();
     releasePointerCaptureIfAny();
     restoreBodyCursor();
-
-    if (dragStateRef.current?.draggedElement) {
-      dragStateRef.current.draggedElement.style.opacity = '';
-    }
+    const source = dragStateRef.current?.sourceTarget;
+    if (source) setDragSource(source.view, null);
     hideDropIndicator();
-    settleDragGhost();
-
+    if (moved) settleDragGhost();
+    else removeDragGhost();
     const wrapper = wrapperRef.current;
-    if (wrapper) {
-      delete wrapper.dataset.dragging;
-    }
-
+    if (wrapper) delete wrapper.dataset.dragging;
     resetInteractionRefs();
-  }, [
-    stopAutoScroll,
-    releasePointerCaptureIfAny,
-    restoreBodyCursor,
-    hideDropIndicator,
-    settleDragGhost,
-    wrapperRef,
-    resetInteractionRefs,
-  ]);
+  }, [stopAutoScroll, releasePointerCaptureIfAny, restoreBodyCursor, hideDropIndicator,
+    settleDragGhost, removeDragGhost, wrapperRef, resetInteractionRefs]);
 
-  /**
-   * Pointer Down 处理器
-   */
+  const cleanup = useCallback(() => finish(false), [finish]);
+
+  // The wrapper owns the entire press, including the click path. A captured
+  // pointerup is re-targeted to the wrapper, never to its child container.
   const onPointerDown = useCallback((e: React.PointerEvent) => {
-    if (!enabled) return;
-    if (e.button !== 0) return;
+    if (!enabled || e.button !== 0 || pointerStartPos.current || !(e.target instanceof Element)) return;
+    const handle = e.target.closest('.milkdown-block-handle');
+    if (!handle) return;
+    const operation = e.target.closest('.operation-item');
+    if (operation && operation !== handle.querySelectorAll('.operation-item')[1]) return;
 
-    const target = e.target as Element;
-    const blockHandle = target.closest('.milkdown-block-handle');
-    if (!blockHandle) return;
-
-    // 检查是否在加号按钮上（第一个 operation-item）- 如果是则跳过
-    const operationItem = target.closest('.operation-item');
-    if (operationItem) {
-      const allItems = blockHandle.querySelectorAll('.operation-item');
-      const itemIndex = Array.from(allItems).indexOf(operationItem);
-      if (itemIndex === 0) return;
-    }
-
-    // 阻止默认行为和冒泡，避免触发编辑器其他行为
+    const view = getView();
+    const target = view && resolveBlockHandleTarget(view, handle);
+    if (!target) return;
     e.preventDefault();
     e.stopPropagation();
-
-    pointerStartPos.current = { x: e.clientX, y: e.clientY };
-    blockHandleRef.current = blockHandle;
-    pointerIdRef.current = e.pointerId;
-
-    // 在 wrapper 上捕获 pointer（而不是在 block handle 上）
-    const wrapper = wrapperRef.current;
-    if (wrapper) {
-      wrapper.setPointerCapture(e.pointerId);
-    }
-  }, [enabled, wrapperRef]);
-
-  /**
-   * Pointer Move 处理器
-   */
-  const onPointerMove = useCallback((e: React.PointerEvent) => {
-    if (!enabled || !pointerStartPos.current || !blockHandleRef.current) return;
-
-    const dx = e.clientX - pointerStartPos.current.x;
-    const dy = e.clientY - pointerStartPos.current.y;
-    const distance = Math.sqrt(dx * dx + dy * dy);
-
-    // 超过阈值才开始拖拽
-    if (!isDraggingRef.current && distance >= DRAG_THRESHOLD) {
-      startDrag(blockHandleRef.current, e.clientX, e.clientY);
-    }
-
-    if (isDraggingRef.current && dragStateRef.current) {
-      lastPointerRef.current = { x: e.clientX, y: e.clientY };
-      applyDropTarget(e.clientY);
-      updateDragGhost(e.clientX, e.clientY);
-      dragStateRef.current.previewPosition = { x: e.clientX, y: e.clientY };
-    }
-  }, [enabled, startDrag, applyDropTarget, updateDragGhost]);
-
-  /**
-   * Pointer Up 处理器
-   */
-  const onPointerUp = useCallback((_e: React.PointerEvent) => {
-    releasePointerCaptureIfAny();
-
-    // 如果没有开始拖拽，清理并返回
-    if (!isDraggingRef.current || !dragStateRef.current) {
-      pointerStartPos.current = null;
-      blockHandleRef.current = null;
-      pointerIdRef.current = null;
+    if (e.shiftKey && view) {
+      const head = hoveredBlockTargets.get(handle) ?? target;
+      if (extendToBlock(view, head)) view.focus();
       return;
     }
-
-    const { sourcePos, sourceTarget, targetInsertPos, draggedElement } = dragStateRef.current;
-
-    stopAutoScroll();
-    restoreBodyCursor();
-
-    // 恢复被拖拽元素的样式
-    if (draggedElement) {
-      draggedElement.style.opacity = '';
+    pointerStartPos.current = { x: e.clientX, y: e.clientY };
+    blockHandleRef.current = handle;
+    pressedTarget.current = target;
+    pointerIdRef.current = e.pointerId;
+    try {
+      wrapperRef.current?.setPointerCapture?.(e.pointerId);
+    } catch {
+      // A WebView may already have cancelled this pointer.
+      cleanup();
     }
+  }, [enabled, wrapperRef, getView, cleanup]);
 
-    hideDropIndicator();
-
-    // 执行块移动
-    if (targetInsertPos >= 0 && sourcePos !== targetInsertPos) {
-      executeBlockMove(sourceTarget, targetInsertPos);
+  const onPointerMove = useCallback((e: React.PointerEvent) => {
+    const start = pointerStartPos.current;
+    if (!enabled || !start || !pressedTarget.current || e.pointerId !== pointerIdRef.current) return;
+    if (!isDraggingRef.current) {
+      if (Math.hypot(e.clientX - start.x, e.clientY - start.y) < DRAG_THRESHOLD) return;
+      startDrag(pressedTarget.current, e.clientX, e.clientY);
+      if (!isDraggingRef.current) cleanup();
+      return;
     }
-
-    removeDragGhost();
-
-    const wrapper = wrapperRef.current;
-    if (wrapper) {
-      delete wrapper.dataset.dragging;
+    const drag = dragStateRef.current;
+    if (!drag) return;
+    if (!isBlockTargetCurrent(drag.sourceTarget.view, drag.sourceTarget)) {
+      cleanup();
+      return;
     }
+    lastPointerRef.current = drag.previewPosition = { x: e.clientX, y: e.clientY };
+    startAutoScroll();
+  }, [enabled, startDrag, startAutoScroll, cleanup]);
 
-    resetInteractionRefs();
-  }, [
-    releasePointerCaptureIfAny,
-    stopAutoScroll,
-    restoreBodyCursor,
-    hideDropIndicator,
-    executeBlockMove,
-    settleDragGhost,
-    wrapperRef,
-    resetInteractionRefs,
-  ]);
+  const onPointerUp = useCallback((e: React.PointerEvent) => {
+    const start = pointerStartPos.current;
+    if (!start || e.pointerId !== pointerIdRef.current) return;
+    const drag = dragStateRef.current;
+    if (!drag) {
+      const handle = blockHandleRef.current;
+      const target = pressedTarget.current;
+      cleanup();
+      if (enabled && target && handle && Math.hypot(e.clientX - start.x, e.clientY - start.y) < DRAG_THRESHOLD
+        && isBlockTargetCurrent(target.view, target)) {
+        handle.dispatchEvent(new CustomEvent(CREPE_OPEN_BLOCK_MENU_EVENT,
+          { bubbles: true, cancelable: true, detail: target }));
+      }
+      return;
+    }
+    let moved = false;
+    try {
+      lastPointerRef.current = { x: e.clientX, y: e.clientY };
+      applyDropTarget(e.clientY);
+      if (enabled && drag.targetInsertPos >= 0) {
+        moved = executeBlockMove(drag.sourceTarget, drag.targetInsertPos);
+      }
+    } finally {
+      finish(moved);
+    }
+  }, [enabled, applyDropTarget, executeBlockMove, cleanup, finish]);
 
-  // 取消路径：Escape 取消拖拽（不落块）、pointercancel、窗口失焦
   useEffect(() => {
     if (!enabled) return;
-
+    const wrapper = wrapperRef.current;
     const cancelActiveDrag = () => {
-      if (isDraggingRef.current || pointerStartPos.current) {
-        cleanup();
-      }
+      if (pointerStartPos.current) cleanup();
+    };
+    const onPointerCancel = (event: PointerEvent) => {
+      if (event.type === 'lostpointercapture' && event.target !== wrapper) return;
+      if (event.pointerId === pointerIdRef.current) cancelActiveDrag();
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isDraggingRef.current) {
+      if (!pointerStartPos.current || ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(event.key)) return;
+      // Never delete the source, undo an earlier edit, or insert text under
+      // a live preview. The first edit key cancels only this gesture. Let
+      // IME and unrelated platform shortcuts continue after cancellation.
+      const command = event.ctrlKey || event.metaKey;
+      const edit = ['Delete', 'Backspace', 'Enter', 'Tab'].includes(event.key) ||
+        (event.key.length === 1 && (!command || ['z', 'y', 'd', 'x', 'b', 'v', 'i', 'u', 'a'].includes(event.key.toLowerCase())));
+      if (!event.isComposing && event.keyCode !== 229 &&
+        (event.key === 'Escape' || (isDraggingRef.current && edit))) {
         event.preventDefault();
-        event.stopPropagation();
-        cleanup();
+        event.stopImmediatePropagation();
       }
-    };
-
-    window.addEventListener('pointercancel', cancelActiveDrag);
-    window.addEventListener('blur', cancelActiveDrag);
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      window.removeEventListener('pointercancel', cancelActiveDrag);
-      window.removeEventListener('blur', cancelActiveDrag);
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [enabled, cleanup]);
-
-  // 组件卸载时清理
-  useEffect(() => {
-    return () => {
       cleanup();
     };
-  }, [cleanup]);
+    const onBeforeInput = (event: InputEvent) => {
+      if (!isDraggingRef.current) return;
+      if (!event.isComposing && event.cancelable) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      cleanup();
+    };
+    const onScroll = () => {
+      if (isDraggingRef.current) startAutoScroll();
+    };
+    wrapper?.addEventListener('lostpointercapture', onPointerCancel);
+    const unsubscribe = registerEventEntries([
+      { target: 'window', type: 'pointercancel', listener: onPointerCancel },
+      { target: 'window', type: 'blur', listener: cancelActiveDrag },
+      { target: 'window', type: 'keydown', options: true, listener: onKeyDown },
+      ...(wrapper ? [
+        { target: wrapper, type: 'compositionstart', options: true, listener: cancelActiveDrag },
+        { target: wrapper, type: 'beforeinput', options: true, listener: onBeforeInput as EventListener },
+      ] : []),
+      { target: 'window', type: 'scroll', options: true, listener: onScroll },
+    ]);
+    return () => {
+      wrapper?.removeEventListener('lostpointercapture', onPointerCancel);
+      unsubscribe();
+      cleanup();
+    };
+  }, [enabled, cleanup, wrapperRef, startAutoScroll]);
 
   return {
     dragState,

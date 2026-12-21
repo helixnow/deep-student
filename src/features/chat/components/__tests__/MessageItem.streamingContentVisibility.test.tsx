@@ -1,6 +1,6 @@
 import React from 'react';
 import { createStore, type StoreApi } from 'zustand';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useStore } from 'zustand';
 import { MessageItem } from '../MessageItem';
@@ -132,11 +132,13 @@ vi.mock('@/features/chat/hooks/useTextSelection', () => ({
 }));
 
 vi.mock('../SelectionToolbar', () => ({
-  SelectionToolbar: () => null,
+  SelectionToolbar: ({ onTranslate }: { onTranslate: (text: string) => void }) =>
+    <button onClick={() => onTranslate('原文')}>打开译文</button>,
 }));
 
 vi.mock('../TranslationPopover', () => ({
-  TranslationPopover: () => null,
+  TranslationPopover: ({ isVisible, onAddToInput }: { isVisible: boolean; onAddToInput?: (text: string) => void }) =>
+    isVisible && onAddToInput ? <button onClick={() => onAddToInput('译文')}>添加译文</button> : null,
 }));
 
 vi.mock('../ExplainPopover', () => ({
@@ -256,6 +258,17 @@ function createMessageItemStore() {
 describe('MessageItem streaming content visibility', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('adds a translation to the latest draft of the window that opened the popover', () => {
+    const store = createMessageItemStore();
+    const setInputValue = vi.fn();
+    store.setState((state) => ({ ...state, sessionId: 'second', inputValue: '初稿', setInputValue }));
+    render(<MessageItem messageId="msg_test" store={store as unknown as StoreApi<any>} />);
+    fireEvent.click(screen.getByText('打开译文'));
+    act(() => store.setState((state) => ({ ...state, inputValue: '还在写的草稿' })));
+    fireEvent.click(screen.getByText('添加译文'));
+    expect(setInputValue).toHaveBeenCalledWith('还在写的草稿\n\n译文');
   });
 
   it('renders late-arriving content when only the block content changes', async () => {

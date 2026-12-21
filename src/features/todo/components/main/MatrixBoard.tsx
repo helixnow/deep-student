@@ -3,7 +3,7 @@
  *
  * 支持把任务拖到其他象限：
  * - 重要轴 → 调整优先级（提为 high / 降为 medium）
- * - 紧急轴 → 调整到期日（设为今天 / 移除已到期日期）
+ * - 紧急轴 → 调整到期日（设为今天 / 移除已到期日期，重复任务顺延至明天）
  * 拖放释放时通过 updateItem 落库，象限归类随 store 刷新自动更新。
  *
  * 拖拽手感：DragOverlay 拖影（轻微倾斜 + 浮起阴影 + 弹性落点归位），
@@ -30,8 +30,9 @@ import {
   SHELL_SAFE_AUTO_SCROLL,
 } from '@/hooks/useTouchFriendlyDndSensors';
 import { useTodoStore } from '../../stores/useTodoStore';
+import { shiftLocalDateKey } from '@/shared/utils/localDate';
 import type { EisenhowerQuadrant, TodoItem, UpdateTodoItemInput } from '../../types';
-import { EISENHOWER_QUADRANTS, localToday } from '../../types';
+import { EISENHOWER_QUADRANTS, localToday, parseRepeatRule } from '../../types';
 import { TodoItemRow } from './TodoItemRow';
 import '../../styles/todo-motion.css';
 
@@ -62,7 +63,8 @@ export function quadrantDropChanges(
     changed = true;
   }
   if (!wantUrgent && isUrgent) {
-    changes.dueDate = '';
+    // A recurring task needs a date. Keep its time, reminder and repeat rule.
+    changes.dueDate = parseRepeatRule(item.repeatJson) ? shiftLocalDateKey(today, 1) : '';
     changed = true;
   }
   return changed ? changes : null;

@@ -100,9 +100,10 @@ import { ComposerResourcePicker } from './ComposerResourcePicker';
 import {
   clearComposerDraft,
   composerDraftStorageKey,
-  restoreComposerDraftIfSafe,
+  readComposerDraft,
   writeComposerDraft,
-} from './composerDraftStorage';
+} from '@/shared/chat/composerDraftStorage';
+import { restoreComposerDraftIfSafe } from './composerDraftStorage';
 import { useDialogControl } from '@/contexts/DialogControlContext';
 import { isBuiltinServer } from '@/mcp/builtinMcpServer';
 import type { ModelInfo } from '../../utils/parseModelMentions';
@@ -325,10 +326,12 @@ function getManualPinnedSkillIds(
   return [];
 }
 
-function getLatestPersistedUserMessageText(state: {
+function getSentTextToSuppress(state: {
   messageOrder?: readonly string[];
-  messageMap?: ReadonlyMap<string, { role?: string; blockIds?: readonly string[] }>;
+  messageMap?: ReadonlyMap<string, { role?: string; blockIds?: readonly string[]; timestamp?: number }>;
   blocks?: ReadonlyMap<string, { type?: string; content?: string }>;
+  queuedMessages?: readonly { createdAt: number }[];
+  unsentDrafts?: readonly { createdAt: number }[];
 }): string | null {
   const messageOrder = Array.isArray(state.messageOrder) ? state.messageOrder : [];
   if (messageOrder.length === 0 || !(state.messageMap instanceof Map) || !(state.blocks instanceof Map)) {
@@ -338,6 +341,10 @@ function getLatestPersistedUserMessageText(state: {
   for (let i = messageOrder.length - 1; i >= scanFloor; i -= 1) {
     const message = state.messageMap.get(messageOrder[i]);
     if (message?.role !== 'user') continue;
+    // 后续入队时已同步清过输入草稿。此后重新输入相同正文也属于新的草稿。
+    const sentAt = message.timestamp;
+    if (sentAt && (state.queuedMessages?.some(item => item.createdAt > sentAt) ||
+        state.unsentDrafts?.some(item => item.createdAt > sentAt))) return null;
     const text = (message.blockIds ?? [])
       .map((blockId) => state.blocks?.get(blockId))
       .filter((block) => block?.type === 'content' && typeof block.content === 'string')
@@ -401,7 +408,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
           sessionId: s.sessionId,
           isDataLoaded: s.isDataLoaded,
           latestPersistedUserText:
-            s.isDataLoaded === false ? null : getLatestPersistedUserMessageText(s),
+            s.isDataLoaded === false ? null : getSentTextToSuppress(s),
           mode: s.mode,
           inputValue: s.inputValue,
           enableThinking: s.chatParams.enableThinking,
@@ -601,45 +608,52 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     // 切换会话/视图后回到本会话时恢复未发送草稿；发送后 inputValue 置空 → 自动清除。
     // 只存文本，不存附件二进制（附件由 Store/VFS 管理）。
     //
-    // 注意：首条消息发送后 empty→docked 会 remount 本组件。发送路径会同步
-    // clearComposerDraft；此处恢复也必须避开 streaming/sending，否则会把已发送
-    // 正文写回输入框。
+    // 首次发送后 empty→docked 会重新挂载。提交会同步清掉本轮缓存，
+    // 流式期间新写入的 LRU 属于下一条，不能随上一轮的状态一起丢弃。
     const draftStorageKey = composerDraftStorageKey(sessionId);
-    const draftRestoredKeyRef = useRef<string | null>(null);
+    const restoredDraftRef = useRef<{ key: string; store: typeof store } | null>(null);
+
+    // An explicit clear wins before the child restores paste chips and cached text.
+    React.useLayoutEffect(() => {
+      if (!sessionId || isDataLoaded === false) return;
+      const state = store.getState();
+      if (!state.inputValueDirty || state.inputValue) return;
+      const lru = getGlobalSessionDraftLru();
+      const draft = lru?.getDraft(sessionId);
+      writeComposerDraft(sessionId, '');
+      if (draft?.pastedPills.length) lru?.saveDraft(sessionId, { ...draft, text: '' });
+      else lru?.deleteDraft(sessionId);
+    }, [sessionId, store, isDataLoaded]);
 
     useEffect(() => {
       if (!draftStorageKey) return;
       // 刷新/首次加载期间等待后端会话历史落位再恢复本地草稿，
       // 防止抢跑写入 inputValueDirty 并把已发送的 RAG 提问复活到输入框
       if (isDataLoaded === false) return;
-      if (draftRestoredKeyRef.current === draftStorageKey) return;
-      draftRestoredKeyRef.current = draftStorageKey;
+      if (restoredDraftRef.current?.key === draftStorageKey && restoredDraftRef.current.store === store) return;
+      restoredDraftRef.current = { key: draftStorageKey, store };
       const state = store.getState();
       const sessionDraftLru = getGlobalSessionDraftLru();
-      if (state.sessionStatus !== 'idle') {
-        clearComposerDraft(sessionId);
-        if (sessionId) sessionDraftLru?.deleteDraft(sessionId);
-        return;
-      }
       const lruDraft = sessionId ? sessionDraftLru?.getDraft(sessionId) ?? null : null;
-      const storageDraft = restoreComposerDraftIfSafe(
-        sessionId,
-        state.inputValue,
-        state.sessionStatus,
-      );
-      const restoredText = lruDraft?.text || storageDraft;
-      const latestSentUserText = getLatestPersistedUserMessageText(state);
+      const latestSentUserText = getSentTextToSuppress(state);
+      // 重连已有回复时，宿主上次保存可能失败。用已加载的历史排除已发正文，
+      // 同标签页的新稿优先于宿主快照，但不覆盖当前编辑器的实时输入。
+      if (state.inputValueDirty) return;
+      const preferLocalDraft = (state.sessionStatus === 'streaming' || state.sessionStatus === 'idle') && !!state.messageOrder?.length;
+      const restoredText = preferLocalDraft
+        ? readComposerDraft(sessionId) || lruDraft?.text
+        : lruDraft?.text ?? restoreComposerDraftIfSafe(sessionId, state.inputValue, state.sessionStatus);
       if (!lruDraft?.pastedPills.length && restoredText && latestSentUserText && restoredText.trim() === latestSentUserText) {
         clearComposerDraft(sessionId);
         if (sessionId) sessionDraftLru?.deleteDraft(sessionId);
         return;
       }
-      if (restoredText && state.inputValue === '' && state.sessionStatus === 'idle') {
+      if (restoredText && restoredText !== state.inputValue && (!state.inputValue || preferLocalDraft)) {
         state.setInputValue(restoredText);
       }
-      if (storageDraft && sessionId && !lruDraft) {
+      if (restoredText && sessionId && !lruDraft) {
         sessionDraftLru?.saveDraft(sessionId, {
-          text: storageDraft,
+          text: restoredText,
           attachments: [],
           pastedPills: [],
         });
@@ -649,7 +663,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
     useEffect(() => {
       if (!draftStorageKey) return;
       // 恢复动作尚未执行前不要用空值覆盖已存草稿
-      if (draftRestoredKeyRef.current !== draftStorageKey) return;
+      if (restoredDraftRef.current?.key !== draftStorageKey || restoredDraftRef.current.store !== store) return;
       const liveInput = store.getState().inputValue;
       const effectiveInput = inputValue || liveInput;
       // 清空必须同步：empty→docked remount 发生在同一轮 commit，等 300ms 会丢竞态
@@ -662,16 +676,18 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         }
         return;
       }
-      const timer = window.setTimeout(() => {
+      const save = () => {
         const latest = store.getState();
-        if (latest.sessionId !== sessionId) return;
-        if (!latest.inputValue || latest.sessionStatus !== 'idle') {
-          clearComposerDraft(sessionId);
-          return;
+        if (latest.sessionId === sessionId && latest.inputValue === effectiveInput) {
+          writeComposerDraft(sessionId, effectiveInput);
         }
-        writeComposerDraft(sessionId, latest.inputValue);
-      }, 300);
-      return () => window.clearTimeout(timer);
+      };
+      const timer = window.setTimeout(save, 300);
+      return () => {
+        window.clearTimeout(timer);
+        // 切屏或卸载时补齐最后一次输入。继续打字或已移交的旧值不会写回。
+        save();
+      };
     }, [draftStorageKey, inputValue, sessionId, store]);
 
     const handleContextRefCreated = useCallback((payload: { contextRef: { resourceId: string; hash: string; typeId: string }; attachmentId: string }) => {
@@ -2147,9 +2163,29 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       displayActiveSkillIds.length,
     ]);
 
-    // ★ 斜杠命令与技能前缀联合路由：
-    // 1. 先检查是否命中 33 个内置斜杠命令（/goal, /compact, /plan, /btw, /remember, /feynman, /anki 等）
-    // 2. 未命中时回退到 /skill-id 前缀激活解析（最多叠加 5 个）
+    // 普通提交和打断共用同一份发送前快照。技能激活期间仍允许编辑、清空和切换会话。
+    const submitWithSkillPrefix = useCallback(async (submit: () => Promise<void>) => {
+      const draft = store.getState();
+      const parsed = parseLeadingSkillCommands(draft.inputValue);
+      if (parsed.skillIds.length > 0) {
+        const signal = draft.getSendSignal?.();
+        for (const skillId of parsed.skillIds) {
+          if (activeSkillIds.includes(skillId)) continue;
+          const activated = await activateSkill(skillId);
+          const current = store.getState();
+          if (
+            !activated || signal?.aborted || prevSessionIdRef.current !== draft.sessionId ||
+            current.sessionId !== draft.sessionId || current.inputValue !== draft.inputValue ||
+            current.attachments !== draft.attachments || current.pendingContextRefs !== draft.pendingContextRefs
+          ) return;
+        }
+        // 纯激活命令只清除已处理的前缀。
+        draft.setInputValue(parsed.rest);
+        if (!parsed.rest.trim()) return;
+      }
+      await submit();
+    }, [store, activeSkillIds, activateSkill]);
+
     const sendMessageWithSkillCommands = useCallback(async () => {
       const currentState = store.getState();
       const rawInput = currentState.inputValue;
@@ -2174,23 +2210,8 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         return;
       }
       if (isCurrentSessionCompacting || currentState.compactionInProgress) return;
-      const parsed = parseLeadingSkillCommands(rawInput);
-      if (parsed.skillIds.length > 0) {
-        for (const skillId of parsed.skillIds) {
-          if (!activeSkillIds.includes(skillId)) {
-            await activateSkill(skillId);
-          }
-        }
-        // 纯激活命令（无剩余正文）：只激活不发送，输入框清空
-        if (parsed.rest.trim() === '') {
-          store.getState().setInputValue('');
-          return;
-        }
-        // zustand setState 同步生效，sendMessage 内部读到的是剥离命令后的正文
-        store.getState().setInputValue(parsed.rest);
-      }
-      await sendMessage();
-    }, [store, activeSkillIds, activateSkill, sendMessage, isStreaming, t]);
+      await submitWithSkillPrefix(sendMessage);
+    }, [store, submitWithSkillPrefix, sendMessage, isStreaming, t]);
 
     const steerMessageWithSkillCommands = useCallback(async () => {
       const currentState = store.getState();
@@ -2208,26 +2229,11 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         });
         return;
       }
-      const parsed = parseLeadingSkillCommands(rawInput);
-      if (parsed.skillIds.length > 0) {
-        for (const skillId of parsed.skillIds) {
-          if (!activeSkillIds.includes(skillId)) {
-            await activateSkill(skillId);
-          }
-        }
-        if (parsed.rest.trim() === '') {
-          store.getState().setInputValue('');
-          return;
-        }
-        store.getState().setInputValue(parsed.rest);
-      }
-      if (typeof steerMessage === 'function') {
-        await steerMessage();
-      } else {
+      await submitWithSkillPrefix(steerMessage ?? (async () => {
         await abortStream();
         await sendMessage();
-      }
-    }, [store, activeSkillIds, activateSkill, steerMessage, abortStream, sendMessage]);
+      }));
+    }, [store, submitWithSkillPrefix, steerMessage, abortStream, sendMessage]);
 
     const hasBoundWorkspace = useAgentMeshStore((s) =>
       Boolean(sessionId && s.workspaceBindings[sessionId]),

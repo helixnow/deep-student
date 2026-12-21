@@ -3,6 +3,7 @@ import { EditorState, TextSelection } from '@milkdown/prose/state';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createLinkKeymapBindings, createModKLinkCommand } from '../index';
+import { setEditingProfile } from '../../../editingProfile';
 import { resolveLinkKeymapAction } from '../resolveLinkAction';
 
 const schema = new Schema({
@@ -39,6 +40,16 @@ function stateWithSelection(text: string, from: number, to: number, linked = fal
 }
 
 describe('resolveLinkKeymapAction', () => {
+  it('reserves an empty Chinese selection for search in Notion mode', () => {
+    setEditingProfile('notion');
+    try {
+      expect(resolveLinkKeymapAction(stateWithSelection('明天复习高等数学', 6, 6))).toBeNull();
+      expect(resolveLinkKeymapAction(stateWithSelection('明天复习高等数学', 5, 9))).toEqual({
+        type: 'add', from: 5, to: 9,
+      });
+    } finally { setEditingProfile('markdown'); }
+  });
+
   it('expands caret to the current word (add)', () => {
     const state = stateWithSelection('hello world', 3, 3);
     expect(resolveLinkKeymapAction(state)).toEqual({ type: 'add', from: 1, to: 6 });

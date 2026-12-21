@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowCounterClockwise,
   CaretDown,
@@ -18,6 +18,7 @@ import { Badge } from '@/components/ui/shad/Badge';
 import { Input } from '@/components/ui/shad/Input';
 import { TECHNICAL_INPUT_PROPS } from '@/components/ui/shad/technicalInputProps';
 import { cn } from '@/utils/cn';
+import { readWelcomeModelStatus } from '../welcomeModelStatus';
 import { ExternalToolImportPanel } from './ExternalToolImportPanel';
 import {
   looksLikeStructuredExternalConfig,
@@ -97,26 +98,19 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
     mode === 'settings' ? defaultCollapsed : false,
   );
   const [userToggledCollapse, setUserToggledCollapse] = useState(false);
+  const addressId = React.useId();
+  const errorId = React.useId();
+  const keyRef = useRef<HTMLInputElement>(null);
+  const collapseToggleRef = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const [revealed, setRevealed] = useState(false);
   const [showCustomUrl, setShowCustomUrl] = useState(false);
   const [entryTab, setEntryTab] = useState<'key' | 'import'>('key');
   const [externalInitialText, setExternalInitialText] = useState('');
   const [panelTriggerSeq, setPanelTriggerSeq] = useState(0);
+  const [importing, setImporting] = useState(false);
+  const [importedChatReady, setImportedChatReady] = useState<boolean | null>(null);
   const [externalImportDone, setExternalImportDone] = useState<ExternalLlmImportResult | null>(null);
-
-  const openExternalImport = (snippet = '') => {
-    setUserToggledCollapse(true);
-    setIsCollapsed(false);
-    setExternalInitialText(snippet);
-    setEntryTab('import');
-    setPanelTriggerSeq((prev) => prev + 1);
-  };
-
-  useEffect(() => {
-    if (externalImportTriggerSeq && externalImportTriggerSeq > 0) {
-      openExternalImport('');
-    }
-  }, [externalImportTriggerSeq]);
 
   const handleExternalImported = (result: ExternalLlmImportResult) => {
     onExternalImported?.(result);
@@ -124,6 +118,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
       setExternalImportDone(result);
     } else {
       setEntryTab('key');
+      setExternalInitialText('');
       setUserToggledCollapse(true);
       setIsCollapsed(true);
     }
@@ -149,8 +144,50 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
     setCustomBaseUrl,
     setSelectedPresetId,
     submitProvision,
+    cancelProbe,
     reset,
   } = provisioner;
+
+  const openExternalImport = useCallback((snippet = '') => {
+    if (importing || state === 'provisioning') return;
+    if (state === 'completed' || state === 'partial_chat_only') reset();
+    else cancelProbe();
+    setRevealed(false);
+    setUserToggledCollapse(true);
+    setIsCollapsed(false);
+    setExternalInitialText(snippet);
+    setEntryTab('import');
+    setPanelTriggerSeq((prev) => prev + 1);
+  }, [cancelProbe, importing, reset, state]);
+
+  const previousTrigger = useRef(0);
+  useEffect(() => {
+    if (!externalImportTriggerSeq || externalImportTriggerSeq === previousTrigger.current) return;
+    previousTrigger.current = externalImportTriggerSeq;
+    openExternalImport();
+  }, [externalImportTriggerSeq, openExternalImport]);
+
+  const returnToKey = (clear = false) => {
+    restoreFocus.current = true;
+    setRevealed(false);
+    setEntryTab('key');
+    setExternalInitialText('');
+    if (clear) {
+      setShowCustomUrl(false);
+      setExternalImportDone(null);
+      setImportedChatReady(null);
+      reset();
+    } else {
+      cancelProbe();
+    }
+  };
+
+  useEffect(() => {
+    if (restoreFocus.current && !isBusy) {
+      restoreFocus.current = false;
+      (keyRef.current ?? collapseToggleRef.current)?.focus();
+    }
+  }, [entryTab, isBusy, state, isCollapsed]);
 
   useEffect(() => {
     if (mode === 'settings' && !userToggledCollapse && state === 'idle' && !rawApiKey) {
@@ -166,12 +203,21 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
     }
   }, [detection.isAmbiguous, error]);
 
-  const isProvisionFinished =
-    state === 'completed' || state === 'partial_chat_only' || externalImportDone !== null;
-
+  // 导入可以只保存服务商，也可以复用已有模型，数量本身无法说明对话是否可用。
   useEffect(() => {
-    onReadyStateChange?.(isProvisionFinished);
-  }, [isProvisionFinished, onReadyStateChange]);
+    if (!externalImportDone) return;
+    let cancelled = false;
+    void readWelcomeModelStatus().then(
+      ({ chatLabel }) => { if (!cancelled) setImportedChatReady(Boolean(chatLabel)); },
+      () => { if (!cancelled) setImportedChatReady(false); },
+    );
+    return () => { cancelled = true; };
+  }, [externalImportDone]);
+
+  const isProvisionFinished = state === 'completed' || state === 'partial_chat_only';
+  useEffect(() => {
+    onReadyStateChange?.(isProvisionFinished || importedChatReady === true);
+  }, [importedChatReady, isProvisionFinished, onReadyStateChange]);
 
   const getLocalizedPresetName = (preset: ByokProviderPreset): string => {
     if (preset.i18nProviderKey) {
@@ -185,18 +231,16 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
       <div
         data-testid="byok-provisioner-collapsed"
         className={cn(
-          'flex items-center justify-between gap-3 rounded-[var(--radius-card)] border border-border/35 bg-[var(--surface-elevated)] px-3.5 py-2.5',
+          'flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-card)] border border-border/35 bg-[var(--surface-elevated)] px-3.5 py-2.5',
           className,
         )}
       >
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="truncate text-xs text-muted-foreground">
-            {isZh
-              ? '粘贴一个 API 密钥，几秒内自动配置对话、文档阅读与搜索所需的 AI 模型'
-              : 'Paste one API key to automatically set up AI models for chat, reading, and search'}
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <p className="min-w-0 flex-1 basis-64 text-xs text-muted-foreground">
+          {isZh
+            ? '粘贴一个 API 密钥，几秒内自动配置对话、文档阅读与搜索所需的 AI 模型'
+            : 'Paste one API key to automatically set up AI models for chat, reading, and search'}
+        </p>
+        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
           <DsButton
             variant="ghost"
             size="sm"
@@ -210,8 +254,10 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
             variant="ghost"
             size="sm"
             data-testid="byok-expand-button"
+            ref={collapseToggleRef}
             className="shrink-0 rounded-control border-primary/35 bg-primary/12 px-3 font-medium text-primary hover:bg-primary/20"
             onClick={() => {
+              restoreFocus.current = true;
               setUserToggledCollapse(true);
               setIsCollapsed(false);
             }}
@@ -242,7 +288,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
     },
   ];
 
-  const isFinished = isProvisionFinished;
+  const isFinished = isProvisionFinished || externalImportDone !== null;
   const showDisambiguationPills =
     !isFinished &&
     detection.sanitizedApiKey.length > 0 &&
@@ -262,43 +308,53 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
       <div className="flex flex-col items-start gap-2 @[410px]/byok:flex-row @[410px]/byok:justify-between @[410px]/byok:gap-3">
         <div className="min-w-0">
           <h2 className="text-sm font-medium text-foreground leading-snug">
-            {isZh ? '连接 AI 模型服务' : 'Connect an AI Service'}
+            {isFinished
+              ? (isZh ? '模型配置结果' : 'Model setup results')
+              : mode === 'onboarding'
+                ? (isZh ? '连接 AI 模型服务（可选）' : 'Connect an AI service (optional)')
+                : (isZh ? '连接 AI 模型服务' : 'Connect an AI Service')}
           </h2>
-          <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-            {entryTab === 'import' && !isFinished
-              ? t('settings:external_import.description')
-              : isZh
-                ? '粘贴一个服务商 API 密钥，自动识别服务商并配置日常对话、文档阅读与资料搜索。'
-                : 'Paste a single provider API key to identify your provider and set up chat, reading, and material search.'}
-          </p>
+          {!isFinished && (
+            <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
+              {entryTab === 'import'
+                ? t('settings:external_import.description')
+                : isZh
+                  ? '粘贴一个服务商 API 密钥，自动识别服务商并配置日常对话、文档阅读与资料搜索。'
+                  : 'Paste a single provider API key to identify your provider and set up chat, reading, and material search.'}
+            </p>
+          )}
         </div>
 
         <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
           {!isFinished && (
             <SegmentedControl<'key' | 'import'>
-              ariaLabel={t('settings:external_import.mode_switch_aria')}
+              ariaLabel={isZh ? 'AI 服务连接方式' : 'AI connection method'}
               size="compact"
               value={entryTab}
               onValueChange={(next) => {
-                setEntryTab(next);
-                if (next === 'import') {
+                if (next === 'import') openExternalImport();
+                else {
+                  setEntryTab('key');
                   setExternalInitialText('');
-                  setPanelTriggerSeq((prev) => prev + 1);
                 }
               }}
               options={[
-                { value: 'key', label: isZh ? '粘贴密钥' : 'Paste Key' },
-                { value: 'import', label: t('settings:external_import.entry_short') },
+                { value: 'key', label: isZh ? '粘贴密钥' : 'Paste Key', disabled: importing },
+                { value: 'import', label: t('settings:external_import.entry_short'), disabled: state === 'provisioning' },
               ]}
             />
           )}
-          {mode === 'settings' && !isBusy && (
+          {mode === 'settings' && !isBusy && !importing && (
             <DsButton
               variant="ghost"
               size="sm"
               data-testid="byok-collapse-button"
+              ref={collapseToggleRef}
               onClick={() => {
+                restoreFocus.current = true;
                 setEntryTab('key');
+                setRevealed(false);
+                setExternalInitialText('');
                 setUserToggledCollapse(true);
                 setIsCollapsed(true);
               }}
@@ -314,8 +370,9 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
         <ExternalToolImportPanel
           initialTextInput={externalInitialText}
           triggerSeq={panelTriggerSeq}
-          onCancel={() => setEntryTab('key')}
+          onCancel={() => returnToKey()}
           onImported={handleExternalImported}
+          onImportingChange={setImporting}
         />
       )}
 
@@ -323,8 +380,10 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
       {!isFinished && entryTab === 'key' && (
         <form
           className="space-y-2.5"
+          aria-busy={isBusy}
           onSubmit={(event) => {
             event.preventDefault();
+            if (isBusy) return;
             if (looksLikeStructuredExternalConfig(rawApiKey)) {
               const snippet = rawApiKey;
               setRawApiKey('');
@@ -338,10 +397,14 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
             <div className="relative flex-1 min-w-0">
               <Input
                 {...TECHNICAL_INPUT_PROPS}
+                ref={keyRef}
                 data-testid="byok-key-input"
                 type={revealed ? 'text' : 'password'}
                 value={rawApiKey}
                 disabled={isBusy}
+                required
+                aria-invalid={error?.code === 'auth_failed' || undefined}
+                aria-describedby={error ? errorId : undefined}
                 aria-label={isZh ? 'API 密钥' : 'API Key'}
                 placeholder={t('settings:external_import.quick_input_placeholder')}
                 onChange={(event) => setRawApiKey(event.target.value)}
@@ -381,7 +444,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
               size="sm"
               data-testid="byok-submit-button"
               disabled={isBusy || !detection.sanitizedApiKey}
-              className="lg:h-9 shrink-0 gap-1.5 rounded-control !border-transparent !bg-foreground px-3.5 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background"
+              className="lg:h-9 shrink-0 max-w-full !whitespace-normal gap-1.5 rounded-control !border-transparent !bg-foreground px-3.5 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background"
             >
               {isBusy ? (
                 <CircleNotch size={14} className="animate-spin" />
@@ -395,6 +458,12 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
               </span>
             </DsButton>
           </div>
+
+          {state === 'probing' && (
+            <DsButton type="button" variant="ghost" size="sm" onClick={() => returnToKey()}>
+              {t('common:actions.cancel')}
+            </DsButton>
+          )}
 
           {/* Detected Provider Chip + Custom URL Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -460,6 +529,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 type="button"
                 variant="ghost"
                 size="sm"
+                aria-pressed={selectedPresetId === null}
                 onClick={() => setSelectedPresetId(null)}
                 disabled={isBusy}
                 className={cn(
@@ -481,6 +551,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                     variant="ghost"
                     size="sm"
                     data-testid={`byok-pill-${candidate.id}`}
+                    aria-pressed={isSelected}
                     onClick={() => setSelectedPresetId(candidate.id)}
                     disabled={isBusy}
                     className={cn(
@@ -507,14 +578,14 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
           {showCustomUrl && (
             <div className="space-y-1.5 pt-2 border-t border-border/35">
               <label
-                htmlFor="byok-custom-base-url"
+                htmlFor={addressId}
                 className="block text-xs text-muted-foreground"
               >
                 {isZh ? '自定义服务地址（可选）' : 'Custom server address (optional)'}
               </label>
               <Input
                 {...TECHNICAL_INPUT_PROPS}
-                id="byok-custom-base-url"
+                id={addressId}
                 data-testid="byok-custom-base-url"
                 value={customBaseUrl}
                 disabled={isBusy}
@@ -528,8 +599,9 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
       )}
 
       {/* Live 3-Step Progress Stepper */}
-      {state !== 'idle' && (
+      {entryTab === 'key' && state !== 'idle' && state !== 'detecting' && (
         <div
+          role="status"
           data-testid="byok-progress-stepper"
           className="grid grid-cols-1 divide-y divide-border/35 rounded-md border border-border/35 bg-background/60 @[410px]/byok:grid-cols-3 @[410px]/byok:divide-x @[410px]/byok:divide-y-0"
         >
@@ -561,9 +633,10 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
       )}
 
       {/* Error State */}
-      {state === 'error' && error && (
+      {entryTab === 'key' && state === 'error' && error && (
         <Alert
           variant="destructive"
+          id={errorId}
           data-testid="byok-error-alert"
           className="border border-destructive/30 px-3 py-2.5"
         >
@@ -575,7 +648,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
 
       {/* Completed Full Study Features Summary */}
       {state === 'completed' && summary && (
-        <div data-testid="byok-completed-summary" className="space-y-3 pt-1">
+        <div role="status" data-testid="byok-completed-summary" className="space-y-3 pt-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <ProviderIcon
@@ -675,7 +748,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
             variant="ghost"
             size="sm"
             data-testid="byok-reset-button"
-            onClick={reset}
+            onClick={() => returnToKey(true)}
           >
             <ArrowCounterClockwise size={14} />
             <span>
@@ -708,7 +781,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
       )}
       {/* Onboarding External Import Completed State */}
       {externalImportDone !== null && !summary && (
-        <div data-testid="byok-external-import-summary" className="space-y-3 pt-1">
+        <div aria-live="polite" data-testid="byok-external-import-summary" className="space-y-3 pt-1">
           <div className="flex items-center gap-2">
             <Check size={14} weight="bold" className="shrink-0 text-success" />
             <span className="text-xs font-medium text-foreground">
@@ -723,14 +796,20 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
               slotCount: externalImportDone.assignedSlotCount,
             })}
           </p>
+          {importedChatReady !== true && (
+            <p role="status" className="text-xs leading-relaxed text-muted-foreground">
+              {importedChatReady === null
+                ? (isZh ? '正在检查对话模型…' : 'Checking chat models…')
+                : (isZh
+                  ? '暂未确认有可用的对话模型。可以先在本地学习，稍后在模型设置中检查。'
+                  : 'No chat model confirmed yet. Start studying locally and check AI Settings later.')}
+            </p>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border/35">
             <DsButton
               variant="ghost"
               size="sm"
-              onClick={() => {
-                setExternalImportDone(null);
-                reset();
-              }}
+              onClick={() => returnToKey(true)}
             >
               <ArrowCounterClockwise size={14} />
               <span>{t('settings:external_import.actions.import_more_or_reset')}</span>

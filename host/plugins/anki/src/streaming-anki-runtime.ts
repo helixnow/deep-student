@@ -531,6 +531,7 @@ export class StreamingAnkiService {
     options: AnkiGenerationOptions,
     qaPassEnabled: boolean,
     occlusionFields: OcclusionCardFields | null,
+    signal?: AbortSignal,
   ): Promise<AnkiCard | null> {
     const stripped = stripModelSpecialTokens(cardJson);
     if (rustTrim(stripped) === '') {
@@ -656,6 +657,7 @@ export class StreamingAnkiService {
     }
 
     const extracted = await this.extractFieldsWithRules(jsonValue, resolvedRules, resolvedTemplateFields);
+    if (signal?.aborted) return null;
     const cleanedFront = this.cleanTemplatePlaceholders(extracted.front);
     const cleanedBack = this.cleanTemplatePlaceholders(extracted.back);
     const cleanedTags = extracted.tags
@@ -765,8 +767,8 @@ export class StreamingAnkiService {
     await cancelStreaming(taskId);
   }
 
-  async clearCancelSender(taskId: string): Promise<void> {
-    await clearCancelSender(taskId);
+  async clearCancelSender(taskId: string, owner?: AbortSignal): Promise<void> {
+    await clearCancelSender(taskId, owner);
   }
 
   async isStreaming(taskId: string): Promise<boolean> {

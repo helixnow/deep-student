@@ -9,6 +9,7 @@
 
 import { create } from 'zustand';
 import i18n from '@/i18n';
+import { pdfProcessingIssueHint } from '@/utils/pdfProcessingIssue';
 
 /** 媒体类型 */
 export type MediaType = 'pdf' | 'image';
@@ -24,6 +25,7 @@ export type ProcessingStage =
   | 'vector_indexing'     // 共享
   | 'completed'
   | 'completed_with_issues'
+  | 'cancelled'
   | 'error';
 
 /**
@@ -40,7 +42,7 @@ export interface PdfProcessingStatus {
   percent: number;
   /** 已就绪的注入模式 */
   readyModes: Array<'text' | 'ocr' | 'image'>;
-  /** 错误信息（error 状态时填充） */
+  /** 处理失败或部分完成时的详情 */
   error?: string;
   /** 媒体类型（v2.0 新增） */
   mediaType?: MediaType;
@@ -101,10 +103,10 @@ type PdfProcessingStore = PdfProcessingStoreState & PdfProcessingStoreActions;
 /** Maximum number of entries allowed in the statusMap before eviction kicks in */
 const MAX_ENTRIES = 100;
 
-/** Delay (ms) before auto-removing completed/error entries */
+/** Successful results expire. Keep unresolved issues available for retry, subject to MAX_ENTRIES. */
 const AUTO_CLEANUP_DELAY = 60_000;
 
-export const TERMINAL_STAGES: ReadonlySet<ProcessingStage> = new Set(['completed', 'completed_with_issues', 'error']);
+export const TERMINAL_STAGES: ReadonlySet<ProcessingStage> = new Set(['completed', 'completed_with_issues', 'cancelled', 'error']);
 
 const STAGE_ORDER: Record<ProcessingStage, number> = {
   pending: 0,
@@ -116,26 +118,14 @@ const STAGE_ORDER: Record<ProcessingStage, number> = {
   vector_indexing: 5,
   completed: 6,
   completed_with_issues: 6,
+  cancelled: 6,
   error: 7,
 };
 
-function shouldAcceptUpdate(existing: PdfProcessingStatus | undefined, next: PdfProcessingStatus): boolean {
-  if (!existing) return true;
-
-  const existingOrder = STAGE_ORDER[existing.stage] ?? 0;
-  const nextOrder = STAGE_ORDER[next.stage] ?? 0;
-
-  if (next.stage === existing.stage) {
-    return next.percent >= existing.percent
-      || (next.readyModes?.length ?? 0) >= (existing.readyModes?.length ?? 0)
-      || !!next.error;
-  }
-
-  if (next.stage === 'pending' && TERMINAL_STAGES.has(existing.stage)) {
-    return true;
-  }
-
-  return nextOrder >= existingOrder;
+function sameStatus(a: PdfProcessingStatus, b: PdfProcessingStatus): boolean {
+  return a.stage === b.stage && a.percent === b.percent && a.currentPage === b.currentPage
+    && a.totalPages === b.totalPages && a.mediaType === b.mediaType && a.error === b.error
+    && a.readyModes.length === b.readyModes.length && a.readyModes.every(mode => b.readyModes.includes(mode));
 }
 
 /**
@@ -165,86 +155,38 @@ export const usePdfProcessingStore = create<PdfProcessingStore>((set, get) => ({
   statusMap: new Map(),
   
   update: (fileId, status) => {
-    set(state => {
-      const newMap = new Map(state.statusMap);
-      const existing = newMap.get(fileId);
-      // readyModes 只增不减：显式空数组不能抹掉已就绪模式（轮询/竞态曾导致
-      // leaf.png 进度 100% 却仍「附件未就绪」）
-      const mergedReadyModes = (() => {
-        const next = status.readyModes;
-        const prev = existing?.readyModes ?? [];
-        if (next == null) return prev;
-        if (next.length === 0) return prev;
-        if (prev.length === 0) return next;
-        return Array.from(new Set([...prev, ...next])) as PdfProcessingStatus['readyModes'];
-      })();
-      const updated: PdfProcessingStatus = {
-        stage: status.stage ?? existing?.stage ?? 'pending',
-        percent: Math.max(status.percent ?? 0, existing?.percent ?? 0),
-        readyModes: mergedReadyModes,
-        currentPage: status.currentPage ?? existing?.currentPage,
-        totalPages: status.totalPages ?? existing?.totalPages,
-        error: status.error ?? existing?.error,
-        mediaType: status.mediaType ?? existing?.mediaType,
-      };
-      if (!shouldAcceptUpdate(existing, updated)) {
-        return { statusMap: newMap };
-      }
-      newMap.set(fileId, updated);
-      enforceMaxEntries(newMap);
-      return { statusMap: newMap };
-    });
+    const existing = get().get(fileId);
+    const stage = status.stage ?? existing?.stage ?? 'pending';
+    // Both media-* and pdf-* carry the same events. Only an explicit restart
+    // or a fresh host snapshot may replace a terminal result.
+    if (existing && stage !== existing.stage
+      && (TERMINAL_STAGES.has(existing.stage) || STAGE_ORDER[stage] < STAGE_ORDER[existing.stage])) return;
+
+    const sameStage = existing?.stage === stage;
+    const currentPage = sameStage && existing.currentPage !== undefined
+      ? Math.max(existing.currentPage, status.currentPage ?? 0)
+      : status.currentPage ?? (stage === 'cancelled' ? existing?.currentPage : undefined);
+    const completed = stage === 'completed' || stage === 'completed_with_issues';
+    const updated: PdfProcessingStatus = {
+      stage,
+      percent: completed ? 100 : Math.max(status.percent ?? 0, existing?.percent ?? 0),
+      // Progress can omit modes that were already available, notably during a retry.
+      readyModes: Array.from(new Set([...(existing?.readyModes ?? []), ...(status.readyModes ?? [])])),
+      currentPage,
+      totalPages: status.totalPages ?? existing?.totalPages,
+      error: stage === 'error' || stage === 'completed_with_issues' ? status.error ?? existing?.error : undefined,
+      mediaType: status.mediaType ?? existing?.mediaType,
+    };
+    if (existing && sameStatus(existing, updated)) return;
+    get().setFullStatus(fileId, updated);
   },
-  
+
   setCompleted: (fileId, readyModes, stage = 'completed') => {
-    set(state => {
-      const newMap = new Map(state.statusMap);
-      const existing = newMap.get(fileId);
-      newMap.set(fileId, {
-        stage,
-        percent: 100,
-        readyModes,
-        // 保留现有状态
-        currentPage: existing?.currentPage,
-        totalPages: existing?.totalPages,
-        error: undefined, // 清除错误
-        mediaType: existing?.mediaType,
-      });
-      enforceMaxEntries(newMap);
-      return { statusMap: newMap };
-    });
-    // Auto-cleanup completed entries after 60 seconds
-    setTimeout(() => {
-      const { statusMap } = get();
-      const entry = statusMap.get(fileId);
-      if (entry && TERMINAL_STAGES.has(entry.stage)) {
-        get().remove(fileId);
-      }
-    }, AUTO_CLEANUP_DELAY);
+    get().update(fileId, { stage, readyModes });
   },
-  
-  setError: (fileId, error, stage) => {
-    set(state => {
-      const newMap = new Map(state.statusMap);
-      const existing = newMap.get(fileId);
-      newMap.set(fileId, {
-        stage: 'error',
-        percent: existing?.percent ?? 0,
-        readyModes: existing?.readyModes ?? [],
-        error,
-        mediaType: existing?.mediaType,
-      });
-      enforceMaxEntries(newMap);
-      return { statusMap: newMap };
-    });
-    // Auto-cleanup error entries after 60 seconds
-    setTimeout(() => {
-      const { statusMap } = get();
-      const entry = statusMap.get(fileId);
-      if (entry?.stage === 'error') {
-        get().remove(fileId);
-      }
-    }, AUTO_CLEANUP_DELAY);
+
+  setError: (fileId, error) => {
+    get().update(fileId, { stage: 'error', error });
   },
 
   setFullStatus: (fileId, status) => {
@@ -254,6 +196,11 @@ export const usePdfProcessingStore = create<PdfProcessingStore>((set, get) => ({
       enforceMaxEntries(statusMap);
       return { statusMap };
     });
+    if (status.stage === 'completed') {
+      setTimeout(() => {
+        if (get().get(fileId) === status) get().remove(fileId);
+      }, AUTO_CLEANUP_DELAY);
+    }
   },
   
   remove: (fileId) => {
@@ -306,8 +253,11 @@ export function getProcessingHint(status: PdfProcessingStatus | undefined): stri
       return t('learningHub:processing.buildingIndex');
     case 'completed':
       return t('learningHub:processing.completed');
+    case 'cancelled':
+      return t('pdf:toolbar.processing_cancelled');
+    case 'completed_with_issues':
     case 'error':
-      return status.error || t('learningHub:processing.failed');
+      return (isImage ? status.error : pdfProcessingIssueHint(t, status)) || t('learningHub:processing.failed');
     default:
       return isImage ? t('learningHub:processing.imageProcessing') : t('learningHub:processing.pdfProcessing');
   }

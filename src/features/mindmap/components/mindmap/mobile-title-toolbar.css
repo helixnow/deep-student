@@ -10,6 +10,9 @@
 .mm-mobile-node-toolbar.mm-title-toolbar {
   bottom: var(--keyboard-inset, 0);
   animation: none;
+
+  /* 键盘弹出时 WebView 可能沿用画布的旧图块。编辑栏从挂载起单独合成。 */
+  transform: translateZ(0);
 }
 
 .mm-mobile-node-toolbar .mm-mobile-toolbar-row {
@@ -46,13 +49,19 @@
 .mm-touch-editing .mm-title-editor-wrap {
   /* Match the touch textarea minimum in ios-safe-area.css before measuring line wraps. */
   font-size: max(16px, 1em);
+}
+
+.mm-canvas-edit-host .mm-title-editor-wrap {
   overflow: hidden;
 }
 
-.mm-touch-editing .mm-title-editor-input {
+.mm-canvas-edit-host .mm-title-editor-input {
   overflow-y: auto;
-  scrollbar-width: none;
   overscroll-behavior: contain;
+}
+
+.mm-touch-editing .mm-title-editor-input {
+  scrollbar-width: none;
 }
 
 @media (orientation: landscape) {

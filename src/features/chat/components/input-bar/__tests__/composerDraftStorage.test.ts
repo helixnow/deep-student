@@ -2,11 +2,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   clearComposerDraft,
   composerDraftStorageKey,
-  restoreComposerDraftIfSafe,
   writeComposerDraft,
   readPastedContents,
   writePastedContents,
-} from '../composerDraftStorage';
+} from '@/shared/chat/composerDraftStorage';
+import { restoreComposerDraftIfSafe } from '../composerDraftStorage';
 
 const SESSION_ID = 'sess_draft_test';
 

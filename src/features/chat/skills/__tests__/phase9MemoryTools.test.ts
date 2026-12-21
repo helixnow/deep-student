@@ -15,7 +15,7 @@ describe("phase 9 memory tool contracts", () => {
     expect(vfsMemorySkill.allowedTools).toEqual(
       vfsMemorySkill.embeddedTools?.map((entry) => entry.name),
     );
-    expect(new Set(vfsMemorySkill.allowedTools).size).toBe(19);
+    expect(new Set(vfsMemorySkill.allowedTools).size).toBe(21);
     for (const name of [
       "builtin-memory_search",
       "builtin-memory_batch_move",

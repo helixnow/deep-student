@@ -32,9 +32,11 @@ import { useTranslation } from 'react-i18next';
 import { NotePencil } from '@phosphor-icons/react';
 import { MobileSubviewChromeProvider } from '@/components/layout';
 import { DsButton } from '@/components/ui/DsButton';
+import { Input } from '@/components/ui/shad/Input';
 import { FolderPickerDialog } from '@/features/learning-hub/components/finder/FolderPickerDialog';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
-import { saveTextAsNoteAndNotify, type SaveTextAsNoteResult } from './saveTextAsNote';
+import { useImeCompositionGuard } from './imeGuard';
+import { saveTextAsNoteAndNotify, stripLeadingDuplicateTitle, type SaveTextAsNoteResult } from './saveTextAsNote';
 import { appendTextToNoteAndNotify, type AppendTextToNoteResult } from './appendTextToNote';
 import { AppendToNotePicker, type AppendTargetNote } from './AppendToNotePicker';
 import type { NoteOrigin } from '@/features/notes/noteOrigin';
@@ -44,6 +46,8 @@ export interface SaveAsNoteRequest {
   content: string;
   /** 标题；缺省时从正文首行推导 */
   title?: string;
+  /** 传入时允许编辑新笔记标题。追加仍使用原始段标题 title。 */
+  suggestedTitle?: string;
   /** 标签 */
   tags?: string[];
   /** 来源（见 saveTextAsNote） */
@@ -53,7 +57,8 @@ export interface SaveAsNoteRequest {
 export interface SaveAsNoteFolderPickerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onConfirm: (folderId: string | null) => void;
+  onConfirm: (folderId: string | null, editedTitle?: string) => void;
+  suggestedTitle?: string;
   title: string;
   /** 窄屏用全屏子屏而非桌面 Dialog */
   inline: boolean;
@@ -95,8 +100,9 @@ export function useSaveAsNoteFlow(options?: UseSaveAsNoteFlowOptions): SaveAsNot
   const onAppended = options?.onAppended;
 
   const start = useCallback((request: SaveAsNoteRequest) => {
-    if (!request.content?.trim()) return;
-    setPending(request);
+    if (!request.content?.trim() || isSavingRef.current) return;
+    // 异步准备完成的另一条消息不能替换已打开的正文、标题或目录。
+    setPending((current) => current ?? request);
   }, []);
 
   const handleOpenChange = useCallback((open: boolean) => {
@@ -105,15 +111,16 @@ export function useSaveAsNoteFlow(options?: UseSaveAsNoteFlowOptions): SaveAsNot
     }
   }, []);
 
-  const handleConfirm = useCallback(async (folderId: string | null) => {
+  const handleConfirm = useCallback(async (folderId: string | null, editedTitle?: string) => {
     if (isSavingRef.current) return;
     const request = pending;
     if (!request) return;
     isSavingRef.current = true;
     setIsSaving(true);
     try {
+      const title = editedTitle?.trim() || request.suggestedTitle?.trim() || request.title;
       const result = await saveTextAsNoteAndNotify(
-        { content: request.content, title: request.title, tags: request.tags, folderId, origin: request.origin },
+        { content: request.content, title, tags: request.tags, folderId, origin: request.origin },
         { openSource },
       );
       if (result.ok) {
@@ -134,8 +141,12 @@ export function useSaveAsNoteFlow(options?: UseSaveAsNoteFlowOptions): SaveAsNot
     isSavingRef.current = true;
     setIsSaving(true);
     try {
+      // 聊天整条消息沿用原段标题去重。新建路径由 saveTextAsNote 按最终标题去重。
+      const content = request.origin?.kind === 'chat' && request.title
+        ? stripLeadingDuplicateTitle(request.content, request.title)
+        : request.content;
       const result = await appendTextToNoteAndNotify(
-        { noteId: note.id, content: request.content, origin: request.origin, title: request.title },
+        { noteId: note.id, content, origin: request.origin, title: request.title },
         { openSource },
       );
       if (result.ok) {
@@ -152,7 +163,8 @@ export function useSaveAsNoteFlow(options?: UseSaveAsNoteFlowOptions): SaveAsNot
   const pickerProps = useMemo<SaveAsNoteFolderPickerProps>(() => ({
     open: pending !== null,
     onOpenChange: handleOpenChange,
-    onConfirm: (folderId) => { void handleConfirm(folderId); },
+    onConfirm: handleConfirm,
+    suggestedTitle: pending?.suggestedTitle,
     onConfirmAppend: handleConfirmAppend,
     title: t('chatV2:selectionToolbar.saveAsNotePickFolder', '选择保存目录'),
     appendTitle: t('chatV2:selectionToolbar.appendToNote', '追加到已有笔记'),
@@ -161,6 +173,41 @@ export function useSaveAsNoteFlow(options?: UseSaveAsNoteFlowOptions): SaveAsNot
   }), [pending, handleOpenChange, handleConfirm, handleConfirmAppend, t, isSmallScreen, isSaving]);
 
   return { start, isSaving, pickerProps };
+}
+
+function NoteTitleField({ value, suggestion, onChange, inline, disabled }: {
+  value: string;
+  suggestion: string;
+  onChange: (title: string) => void;
+  inline: boolean;
+  disabled: boolean;
+}) {
+  const { t } = useTranslation('chatV2');
+  const ime = useImeCompositionGuard();
+  return (
+    <label className={inline ? 'shrink-0 px-3 py-2' : 'shrink-0 px-5 py-3'}>
+      <span className="mb-1 block text-sm font-medium">{t('selectionToolbar.saveAsNoteTitle', '笔记标题')}</span>
+      <Input
+        value={value}
+        placeholder={suggestion}
+        disabled={disabled}
+        enterKeyHint="done"
+        onChange={(event) => onChange(event.target.value)}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
+        onBlur={() => {
+          if (ime.isComposingRef.current) ime.onCompositionEnd();
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== 'Enter') return;
+          event.stopPropagation();
+          if (ime.shouldIgnoreKeyEvent(event)) return;
+          event.preventDefault();
+          event.currentTarget.blur();
+        }}
+      />
+    </label>
+  );
 }
 
 /**
@@ -177,6 +224,7 @@ export const SaveAsNoteFolderPicker: React.FC<SaveAsNoteFolderPickerProps> = ({
   open,
   onOpenChange,
   onConfirm,
+  suggestedTitle,
   title,
   inline,
   onConfirmAppend,
@@ -186,13 +234,29 @@ export const SaveAsNoteFolderPicker: React.FC<SaveAsNoteFolderPickerProps> = ({
   const { t } = useTranslation('chatV2');
   // 每次打开都从「新建笔记」开始：默认行为不变，追加是显式选择
   const [mode, setMode] = useState<'create' | 'append'>('create');
+  const [editedTitle, setEditedTitle] = useState<string>();
   useEffect(() => {
-    if (!open) setMode('create');
+    if (!open) {
+      setMode('create');
+      setEditedTitle(undefined);
+    }
   }, [open]);
-  const backToCreate = useCallback(() => setMode('create'), []);
+  const backToCreate = useCallback(() => {
+    if (!isSaving) setMode('create');
+  }, [isSaving]);
   const cancelAll = useCallback(() => onOpenChange(false), [onOpenChange]);
 
   if (!open) return null;
+
+  const titleField = suggestedTitle !== undefined && (
+    <NoteTitleField
+      value={editedTitle ?? suggestedTitle}
+      suggestion={suggestedTitle}
+      onChange={setEditedTitle}
+      inline={inline}
+      disabled={isSaving}
+    />
+  );
 
   const appendEntry = onConfirmAppend ? (
     <DsButton
@@ -207,7 +271,7 @@ export const SaveAsNoteFolderPicker: React.FC<SaveAsNoteFolderPickerProps> = ({
     </DsButton>
   ) : undefined;
 
-  const body = mode === 'append' && onConfirmAppend ? (
+  const appendPicker = mode === 'append' && onConfirmAppend ? (
     <AppendToNotePicker
       open={open}
       inline={inline}
@@ -217,13 +281,15 @@ export const SaveAsNoteFolderPicker: React.FC<SaveAsNoteFolderPickerProps> = ({
       onConfirm={onConfirmAppend}
       isSaving={isSaving}
     />
-  ) : (
+  ) : null;
+  const folderPicker = (
     <FolderPickerDialog
       open={open}
       onOpenChange={onOpenChange}
-      onConfirm={onConfirm}
+      onConfirm={titleField ? (folderId) => onConfirm(folderId, editedTitle) : onConfirm}
       title={title}
       inline={inline || undefined}
+      beforeTree={appendPicker ? null : titleField}
       footerStart={appendEntry}
       confirmLabel={t('chatV2:selectionToolbar.saveAsNoteConfirm', '保存到此处')}
     />
@@ -235,15 +301,23 @@ export const SaveAsNoteFolderPicker: React.FC<SaveAsNoteFolderPickerProps> = ({
         <div
           className="fixed inset-0 z-[var(--z-modal,1200)] bg-background"
           style={{
+            bottom: titleField && mode === 'create' ? 'var(--keyboard-inset, 0px)' : undefined,
             paddingTop: 'var(--mobile-safe-area-top, var(--android-safe-area-top, env(safe-area-inset-top, 0px)))',
           }}
         >
-          {body}
+          {/* 保留移动端目录树的选中项和展开状态，追加子屏返回时继续使用。 */}
+          <div
+            hidden={Boolean(appendPicker)}
+            ref={(element) => { if (element) element.inert = isSaving; }}
+          >
+            {folderPicker}
+          </div>
+          {appendPicker}
         </div>
       </MobileSubviewChromeProvider>
     );
     return typeof document !== 'undefined' ? createPortal(overlay, document.body) : overlay;
   }
 
-  return body;
+  return appendPicker ?? folderPicker;
 };

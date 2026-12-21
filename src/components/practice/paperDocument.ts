@@ -19,7 +19,7 @@ export type PaperSection =
   | { kind: 'image'; image: QuestionImage }
   | { kind: 'space'; lines: number };
 
-export function paperAnswer(question: Question): string {
+export function paperAnswer(question: Pick<Question, 'question_type' | 'answer' | 'structured_data'>): string {
   if (question.question_type === 'true_false') {
     const norm = (question.answer ?? '').trim().toLowerCase();
     if (norm === 'true' || norm === 't' || norm === '1' || norm === '对' || norm === '正确') {

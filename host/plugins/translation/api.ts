@@ -16,9 +16,15 @@ export type { OcrExtractRuntime } from './src/ocr_extract.ts';
 export type { TranslationToolContext, TranslationPersistenceOwner, TranslationMetadataOwner } from './src/tool_executor.ts';
 
 /** dstu-translation-core::TranslationHost effect boundary. */
-export interface StreamFailure { message: string; code: string; retriable: boolean }
+export interface StreamFailure {
+  message: string;
+  code: string;
+  retriable: boolean;
+  /** Establishment retries are exhausted. The user may still retry manually. */
+  attemptsExhausted?: boolean;
+}
 export type StreamStatus = 'completed' | 'cancelled' | 'incomplete';
-export interface SegmentRequest { system_prompt: string; user_prompt: string; timeout_ms: number }
+export interface SegmentRequest { system_prompt: string; user_prompt: string; timeout_ms: number; segmented?: boolean }
 export interface TranslationHost {
   open(): Promise<void>;
   stream(request: SegmentRequest, onChunk: (chunk: string) => void): Promise<StreamStatus>;

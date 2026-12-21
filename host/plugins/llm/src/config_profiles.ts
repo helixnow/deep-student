@@ -127,10 +127,13 @@ export function sanitizeAndDedupeModelProfiles(
 
 export class ModelProfileStore {
   private readonly settings: SettingsStore;
-  private readonly readVendors: () => Promise<VendorConfig[]>;
-  constructor(settings: SettingsStore, readVendors: () => Promise<VendorConfig[]>) {
+  private readonly readVendors: () => VendorConfig[];
+  private readonly saveTogether?: (rows: readonly [string, string][]) => void;
+
+  constructor(settings: SettingsStore, readVendors: () => VendorConfig[], saveTogether?: (rows: readonly [string, string][]) => void) {
     this.settings = settings;
     this.readVendors = readVendors;
+    this.saveTogether = saveTogether;
   }
 
   private save(key: string, value: unknown, serializeFailure: string, saveFailure: string): void {
@@ -244,22 +247,37 @@ export class ModelProfileStore {
     return profiles;
   }
 
-  async write(profiles: readonly ModelProfile[]): Promise<void> {
+  async write(profiles: readonly ModelProfile[], assignments?: [string, string]): Promise<void> {
     const builtin = loadAllBuiltins([], []);
     const ids = new Set(builtin.profiles.map(profile => profile.id));
     const models = new Map(builtin.profiles.map(profile => [profile.id, profile.model]));
     const sanitized = sanitizeAndDedupeModelProfiles(profiles, ids);
     const incoming = new Set(sanitized.map(profile => profile.id).filter(id => ids.has(id)));
-    const existing = await this.read().catch((): ModelProfile[] => []);
+    const existing = await this.read();
     const snapshot = this.snapshot();
     const known = new Set([...ids].filter(id => {
       const model = models.get(id);
       return model !== undefined && (snapshot.get(id)?.model === model || existing.some(profile => profile.id === id && profile.model === model));
     }));
-    if (known.size > 0 || incoming.size > 0) this.saveHidden(new Set([...known].filter(id => !incoming.has(id))));
-    const vendors = new Map((await this.readVendors().catch((): VendorConfig[] => [])).map(vendor => [vendor.id, vendor]));
+    const hidden = known.size > 0 || incoming.size > 0 ? new Set([...known].filter(id => !incoming.has(id))) : null;
+    const vendors = new Map(this.readVendors().map(vendor => [vendor.id, vendor]));
     for (const vendor of builtin.vendors) if (!vendors.has(vendor.id)) vendors.set(vendor.id, vendor);
     for (const profile of sanitized) normalizeModelProfileProtocolConfig(profile, vendors.get(profile.vendorId));
-    this.saveProfiles(PROFILES, sanitized, '序列化模型条目失败', '保存模型条目失败');
+    if ((hidden || assignments) && this.saveTogether) {
+      // A failed profile update must not make the companion hide list visible.
+      try {
+        const rows: [string, string][] = [];
+        if (hidden) rows.push([HIDDEN, JSON.stringify([...hidden].sort())]);
+        rows.push([PROFILES, stringifyProfileArray(sanitized)]);
+        if (assignments) rows.push(assignments);
+        this.saveTogether(rows);
+      } catch (error) {
+        throw databaseError(`保存模型条目失败: ${messageOf(error)}`);
+      }
+    } else {
+      this.saveProfiles(PROFILES, sanitized, '序列化模型条目失败', '保存模型条目失败');
+      if (hidden) this.saveHidden(hidden);
+      if (assignments) this.settings.save(...assignments);
+    }
   }
 }

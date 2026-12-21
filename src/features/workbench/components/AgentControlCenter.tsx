@@ -391,14 +391,18 @@ export function AgentControlDockEntry({
     setKillSwitchBusy(true);
     setKillSwitchError(null);
     try {
-      const [raw] = await Promise.all([
+      const [local, external] = await Promise.allSettled([
         tauriInvoke('chat_v2_emergency_stop', {
           reason: 'user_emergency_stop',
         }),
         emergencyStopAllExternal('user_emergency_stop'),
       ]);
-      setKillSwitch(parseKillSwitchStatus(raw));
+      if (local.status === 'rejected') throw local.reason;
+      setKillSwitch(parseKillSwitchStatus(local.value));
       setConfirmStop(false);
+      if (external.status === 'rejected') {
+        setKillSwitchError(t('agentControlCenter.killSwitch.externalStopFailed'));
+      }
     } catch {
       setKillSwitchError(t('agentControlCenter.killSwitch.stopFailed'));
     } finally {

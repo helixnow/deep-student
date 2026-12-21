@@ -125,6 +125,7 @@ export async function settleSprintSession(
       totalElapsedSeconds: request.totalElapsedSeconds,
       ...(tracked ? { studyTimeSource: 'presence' } : {}),
       completedItems: request.completedItems,
+      ...(request.aiHelpItemIds ? { aiHelpItemIds: request.aiHelpItemIds } : {}),
       clientMindmapSignalsAfter: request.clientMindmapSignalsAfter ?? null,
     },
   ]);

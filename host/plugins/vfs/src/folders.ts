@@ -43,7 +43,7 @@ export interface FolderCommandDeps {
 
 const VALID_ITEM_TYPES = new Set(['note', 'textbook', 'exam', 'translation', 'essay', 'image', 'file', 'mindmap']);
 const RESERVED_COLOR_NAMES = new Set(['red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'gray', 'cyan']);
-const UNICODE_BYPASS = /[\uFF0F\uFF3C\u2044\u2215\u29F8\u200B\u200C\u200D\uFEFF]/u;
+const UNICODE_BYPASS = /[\uFF0F\uFF3C\u2044\u2215\u29F8\u200B-\u200D\uFEFF]/u;
 
 function fail(message: string): never {
   throw new CommandError(message);
@@ -88,7 +88,7 @@ function isValidColor(value: string): boolean {
   return RESERVED_COLOR_NAMES.has(value);
 }
 
-function validateTitle(title: string, log: FolderLog): void {
+export function validateFolderTitle(title: string, log: FolderLog): void {
   if (rustTrim(title).length === 0) fail('文件夹标题不能为空');
   validateStringInput(title, '文件夹标题', MAX_FOLDER_TITLE_LENGTH, log);
 }
@@ -101,7 +101,7 @@ export function createFolderCommand(
   color?: string | null,
 ): VfsFolder {
   return command(() => {
-    validateTitle(title, deps.log);
+    validateFolderTitle(title, deps.log);
     if (icon !== undefined && icon !== null) validateStringInput(icon, '图标', 50, deps.log);
     if (color !== undefined && color !== null && !isValidColor(color)) {
       deps.log.warn('[DSTU::folder_handlers] dstu_folder_create: invalid color format: %s', color);
@@ -120,12 +120,13 @@ export function getFolderCommand(deps: FolderCommandDeps, folderId: string): Vfs
 
 export function renameFolderCommand(deps: FolderCommandDeps, folderId: string, title: string, expectedName?: string | null): null {
   return command(() => {
-    validateTitle(title, deps.log);
-    const conn = deps.database.getConnSafe();
-    const folder = getFolderWithConn(conn, folderId);
-    if (folder === undefined) fail('资源不存在');
-    if (expectedName != null && folder.title !== expectedName) fail('folders.conflict');
-    renameFolderIfVersionWithConn(conn, folderId, title, folder.updatedAt, deps.log);
+    validateFolderTitle(title, deps.log);
+    deps.database.getConnSafe().transaction(tx => {
+      const folder = getFolderWithConn(tx, folderId);
+      if (folder === undefined) fail('资源不存在');
+      if (expectedName != null && folder.title !== expectedName) fail('folders.conflict');
+      renameFolderIfVersionWithConn(tx, folderId, title, folder.updatedAt, deps.log);
+    }, { behavior: 'immediate' });
     return null;
   });
 }
@@ -145,16 +146,13 @@ export function moveFolderCommand(deps: FolderCommandDeps, folderId: string, new
     if (newParentId !== undefined && newParentId !== null && newParentId === folderId) {
       fail(folderErrors.INVALID_PARENT);
     }
-    const db = deps.database.getConnSafe();
-    if (expectedFolderId === undefined) {
-      moveFolderWithConn(db, folderId, newParentId ?? undefined, deps.log);
-    } else {
-      db.transaction(tx => {
+    deps.database.getConnSafe().transaction(tx => {
+      if (expectedFolderId !== undefined) {
         const current = getFolderWithConn(tx, folderId);
         if (!current || (current.parentId ?? null) !== expectedFolderId || !folderExistsWithConn(tx, folderId)) fail('folders.conflict');
-        moveFolderWithConn(tx, folderId, newParentId ?? undefined, deps.log);
-      }, { behavior: 'immediate' });
-    }
+      }
+      moveFolderWithConn(tx, folderId, newParentId ?? undefined, deps.log);
+    }, { behavior: 'immediate' });
     return null;
   });
 }
@@ -199,15 +197,13 @@ export function moveFolderItemCommand(
   expectedFolderId?: string | null,
 ): null {
   return command(() => {
-    const db = deps.database.getConnSafe();
-    if (expectedFolderId === undefined) {
-      moveItemToFolderWithConn(db, itemType, itemId, newFolderId ?? undefined);
-    } else {
-      db.transaction(tx => {
-        if (!isItemInFolderWithConn(tx, itemType, itemId, expectedFolderId)) fail('folders.conflict');
-        moveItemToFolderWithConn(tx, itemType, itemId, newFolderId ?? undefined);
-      }, { behavior: 'immediate' });
-    }
+    if (itemType === 'folder') return moveFolderCommand(deps, itemId, newFolderId, expectedFolderId);
+    deps.database.getConnSafe().transaction(tx => {
+      if (expectedFolderId !== undefined && !isItemInFolderWithConn(tx, itemType, itemId, expectedFolderId)) {
+        fail('folders.conflict');
+      }
+      moveItemToFolderWithConn(tx, itemType, itemId, newFolderId ?? undefined);
+    }, { behavior: 'immediate' });
     return null;
   });
 }

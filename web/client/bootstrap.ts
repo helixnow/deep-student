@@ -7,13 +7,19 @@
  * to staged server paths, and registers the PWA Service Worker.
  */
 import { installTauriBridge, type BridgeTransport } from '../../electron/preload/bridge.ts';
+import { readBrowserClipboardText, writeBrowserClipboardText } from '../../src/platform/browser-clipboard.ts';
 import type { BridgeInit, InvokeMessage, MainToRenderer, RendererToMain, ResponseBody } from '../../electron/shell/bridge-messages.ts';
 import { decodeMainMessage, encodeRendererMessage } from '../shared/wire.ts';
 import { captureBrowserDrop } from '../shared/browserFileDrop.ts';
 import {
-  showFileTransfer,
+  installBrowserFileDrop,
+  stageBrowserFile,
+  transferFiles,
+  type FileReceiver,
+  type LaunchQueueFileHandle,
+} from './fileDrop.ts';
+import {
   showLibraryChanged,
-  type TransferState,
   hideOfflineBootOverlay,
   hidePwaInstallOption,
   showOfflineBootOverlay,
@@ -790,24 +796,6 @@ export function stripUrlAuthToken(): void {
   }
 }
 
-async function stageBrowserFile(file: File): Promise<string> {
-  const response = await fetch(`/api/files/stage?name=${encodeURIComponent(file.name)}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': file.type || 'application/octet-stream',
-      'X-File-Name': encodeURIComponent(file.name),
-    },
-    body: file,
-    credentials: 'same-origin',
-  });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Failed to stage file "${file.name}" (${response.status}): ${text}`);
-  }
-  const data = (await response.json()) as { path: string };
-  return data.path;
-}
-
 const STANDARD_IOS_SAFE_EXTENSIONS = new Set<string>([
   '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.heic', '.heif',
   '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac',
@@ -824,32 +812,6 @@ function shouldSetInputAccept(exts: string[]): boolean {
   // iOS / iPadOS 文件选择器遇到未知扩展名（如 .apkg / .dstu）会把整个目录置灰，
   // 含非标准扩展名时放开 accept 由业务层校验文件名。
   return exts.every((ext) => STANDARD_IOS_SAFE_EXTENSIONS.has(ext.toLowerCase()));
-}
-
-function copyTextViaExecCommand(text: string): boolean {
-  if (typeof document === 'undefined' || !document.body || typeof document.execCommand !== 'function') {
-    return false;
-  }
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', '');
-  textarea.style.position = 'fixed';
-  textarea.style.top = '0';
-  textarea.style.left = '-9999px';
-  textarea.style.opacity = '0';
-  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  document.body.appendChild(textarea);
-  try {
-    textarea.focus();
-    textarea.select();
-    textarea.setSelectionRange(0, text.length);
-    return document.execCommand('copy');
-  } catch {
-    return false;
-  } finally {
-    textarea.remove();
-    previousFocus?.focus?.();
-  }
 }
 
 async function pickBrowserFiles(options: {
@@ -911,7 +873,7 @@ async function pickBrowserFiles(options: {
         finish(null);
         return;
       }
-      void Promise.all(selected.map(stageBrowserFile)).then(
+      void Promise.all(selected.map(file => stageBrowserFile(file))).then(
         (paths) => finish(options.multiple ? paths : (paths[0] ?? null)),
         (error: unknown) => {
           if (settled) return;
@@ -942,45 +904,6 @@ function triggerExportDownload(exportId: string, fileName: string): void {
 
 /** PWA「暂不」后不再打扰（永久记住）；`?pwaPrompt=1` 可强制重新显示。 */
 const PWA_PROMPT_DISMISSED_KEY = 'ds_pwa_prompt_dismissed';
-
-interface LaunchQueueFileHandle {
-  getFile: () => Promise<File>;
-  name?: string;
-}
-
-type FileReceiver = (paths: string[]) => boolean | void;
-
-function transferFiles(sources: (File | LaunchQueueFileHandle)[], receive: FileReceiver): void {
-  const states: TransferState[] = sources.map(() => 'pending');
-  const { updateRow, updateBatch } = showFileTransfer(sources.map((source) => source.name ?? ''), () => void run());
-
-  async function run() {
-    const queue = sources.flatMap((source, i) =>
-      states[i] === 'pending' || states[i] === 'failed' ? [{ source, i }] : []);
-    for (const { i } of queue) states[i] = 'pending';
-    updateBatch(states);
-    // Preserve input order and issue a single drop per attempt, even on partial failure.
-    const paths = await Promise.all(queue.map(async ({ source, i }) => {
-      try {
-        const path = await stageBrowserFile('getFile' in source ? await source.getFile() : source);
-        states[i] = 'ready';
-        return path;
-      } catch {
-        states[i] = 'failed';
-        return null;
-      } finally {
-        updateRow(i, states[i]!);
-      }
-    }));
-    const delivered = receive(paths.filter((path): path is string => path !== null)) !== false;
-    for (const { i } of queue) {
-      if (!delivered) states[i] = 'expired';
-      else if (states[i] === 'ready') states[i] = 'sent';
-    }
-    updateBatch(states);
-  }
-  void run();
-}
 
 interface LaunchQueueWindow {
   launchQueue?: {
@@ -1984,39 +1907,23 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
     if (cmd.startsWith('plugin:clipboard-manager|')) {
       const sub = cmd.slice('plugin:clipboard-manager|'.length);
       const args = parseJsonArgs(msg);
-      const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
       if (sub === 'write_text') {
         const text = typeof args.text === 'string' ? args.text : '';
-        if (clipboard && typeof clipboard.writeText === 'function') {
-          void clipboard.writeText(text).then(
-            () => replyLocal(msg, true, null),
-            (err: unknown) => {
-              if (copyTextViaExecCommand(text)) {
-                replyLocal(msg, true, null);
-              } else {
-                replyLocal(msg, false, err instanceof Error ? err.message : String(err));
-              }
-            },
-          );
-        } else if (copyTextViaExecCommand(text)) {
-          replyLocal(msg, true, null);
-        } else {
-          replyLocal(msg, false, '当前浏览器环境不支持剪贴板写入');
-        }
+        void writeBrowserClipboardText(text).then(
+          (ok) => replyLocal(msg, ok, ok ? null : '当前浏览器环境不支持剪贴板写入'),
+          (err: unknown) => replyLocal(msg, false, err instanceof Error ? err.message : String(err)),
+        );
         return true;
       }
       if (sub === 'read_text') {
-        if (!clipboard || typeof clipboard.readText !== 'function') {
-          replyLocal(msg, true, '');
-          return true;
-        }
-        void clipboard.readText().then(
-          (text) => replyLocal(msg, true, text),
+        void readBrowserClipboardText().then(
+          (text) => replyLocal(msg, true, text ?? ''),
           (err: unknown) => replyLocal(msg, false, err instanceof Error ? err.message : String(err)),
         );
         return true;
       }
       if (sub === 'clear') {
+        const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
         if (clipboard && typeof clipboard.writeText === 'function') {
           void clipboard.writeText('').then(
             () => replyLocal(msg, true, null),
@@ -2393,56 +2300,8 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
     .filter(([, rec]) => rec.event === 'tauri://drag-drop')
     .map(([id]) => id);
 
-  const hasDraggedFiles = (e: DragEvent): boolean =>
-    Boolean(e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files'));
-
-  window.addEventListener(
-    'dragenter',
-    (e) => {
-      if (!hasDraggedFiles(e)) return;
-      const dpr = window.devicePixelRatio || 1;
-      emitLocalTauriDragEvent('tauri://drag-enter', {
-        paths: [],
-        position: { x: e.clientX * dpr, y: e.clientY * dpr },
-      });
-    },
-    true,
-  );
-
-  window.addEventListener(
-    'dragover',
-    (e) => {
-      if (!hasDraggedFiles(e)) return;
-      const dpr = window.devicePixelRatio || 1;
-      emitLocalTauriDragEvent('tauri://drag-over', {
-        position: { x: e.clientX * dpr, y: e.clientY * dpr },
-      });
-    },
-    true,
-  );
-
-  window.addEventListener(
-    'drop',
-    (e) => {
-      const files = Array.from(e.dataTransfer?.files ?? []);
-      if (files.length === 0) return;
-      // Only intercept for `tauri://drag-drop` when a native drag listener is active on the page
-      const dropListenerIds = dropTargets();
-      if (dropListenerIds.length === 0) return;
-      const deliver = captureBrowserDrop();
-      e.preventDefault();
-      e.stopPropagation();
-      const dpr = window.devicePixelRatio || 1;
-      const position = { x: e.clientX * dpr, y: e.clientY * dpr };
-      transferFiles(files, (paths) => {
-        // Retrying a failed file must never send it into another view.
-        if (paths.length) return deliver(() => emitLocalTauriDragEvent('tauri://drag-drop', { paths, position }, dropListenerIds));
-        emitLocalTauriDragEvent('tauri://drag-leave', null);
-        return dropTargets().some((id) => dropListenerIds.includes(id));
-      });
-    },
-    true,
-  );
+  installBrowserFileDrop(emitLocalTauriDragEvent, () =>
+    libraryChanged || webuiReloadTriggered ? [] : dropTargets());
 
   const teardownStaleSocket = (stale: WebSocket, reason: string): void => {
     if (ws === stale) {

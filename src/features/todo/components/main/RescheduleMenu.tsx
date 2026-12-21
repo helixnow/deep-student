@@ -24,7 +24,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Po
 import { useRowActionMenu } from './useRowActionMenu';
 import { useTodoStore } from '../../stores/useTodoStore';
 import type { TodoItem } from '../../types';
-import { addDays, formatLocalDate, mondayWeekStart } from '../../types';
+import { addDays, formatLocalDate, localToday, mondayWeekStart, parseRepeatRule } from '../../types';
 import { formatDueDateLabel } from './dueDateLabel';
 import { MiniCalendar } from './detail/MiniCalendar';
 
@@ -35,16 +35,15 @@ interface RescheduleOption {
   icon: React.ReactNode;
 }
 
-export const RescheduleMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
+export const RescheduleMenu: React.FC<{ item: TodoItem; today?: string }> = ({ item, today = localToday() }) => {
   const { t, i18n } = useTranslation(['todo']);
   const updateItem = useTodoStore((s) => s.updateItem);
   const { open, setOpen, triggerRef, setMenu, close, onKeyDown, onBlur } = useRowActionMenu();
 
-  // 打开时刻计算「今天/明天/周末」，避免组件常驻跨午夜后日期过期
+  // 菜单打开后可能锁屏跨日。保留焦点，只随面板的本地日期重算选项。
   const options = useMemo<RescheduleOption[]>(() => {
     if (!open) return [];
-    const now = new Date();
-    const today = formatLocalDate(now);
+    const now = new Date(`${today}T12:00:00`);
     const tomorrow = formatLocalDate(addDays(now, 1));
     // 即将到来的周六；今天已是周六/周日则不再提供「周末」
     const daysToSaturday = (6 - now.getDay() + 7) % 7;
@@ -85,9 +84,10 @@ export const RescheduleMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
       },
     ];
     return candidates.filter(
-      (opt): opt is RescheduleOption => opt !== null && opt.date !== item.dueDate,
+      (opt, index): opt is RescheduleOption => opt !== null && opt.date !== item.dueDate &&
+        candidates.findIndex(other => other?.date === opt.date) === index,
     );
-  }, [open, item.dueDate, t]);
+  }, [open, item.dueDate, today, t]);
 
   const handlePick = useCallback(
     (date: string) => {
@@ -142,7 +142,8 @@ export const RescheduleMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
                 <span className="text-muted-foreground">{opt.icon}</span>
                 <span className="flex-1">{opt.label}</span>
                 <span className="text-2xs tabular-nums text-muted-foreground">
-                  {formatDueDateLabel(opt.date, t, i18n.language)}
+                  {opt.key === 'today' || opt.key === 'tomorrow'
+                    ? opt.date.slice(5) : formatDueDateLabel(opt.date, t, i18n.language)}
                 </span>
               </button>
             ))}
@@ -154,7 +155,7 @@ export const RescheduleMenu: React.FC<{ item: TodoItem }> = ({ item }) => {
               MiniCalendar 自带 role="grid" 与月份 aria-label */}
           <MiniCalendar value={item.dueDate || ''} onSelect={handlePick} className="px-1.5 py-1" />
 
-          {item.dueDate && (
+          {item.dueDate && !parseRepeatRule(item.repeatJson) && (
             <button
               type="button"
               onClick={() => handlePick('')}

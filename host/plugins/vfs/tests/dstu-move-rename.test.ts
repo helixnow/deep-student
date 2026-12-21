@@ -73,6 +73,95 @@ describe('dstu_move and dstu_rename', { timeout: 30_000 }, () => {
     );
   }
 
+  it('moves actual folder subtrees in both path commands without creating file memberships', async () => {
+    const root = await createFolder('备考');
+    const child = await createFolder('章节', root.id);
+    const target = await createFolder('目标');
+    await expect(move(root.id, child.id)).rejects.toContain('INVALID_PARENT');
+    expect(await move(root.id, target.id)).toMatchObject({ type: 'folder', id: root.id, path: `/${root.id}` });
+    expect(conn.pluck('SELECT parent_id FROM folders WHERE id=?1', [root.id])).toBe(target.id);
+    await expect(invoke('dstu_move_many', {
+      paths: [root.id, 'file_missing', 'broken'], destFolder: '/',
+    })).resolves.toBe(1);
+    expect(conn.pluck('SELECT parent_id FROM folders WHERE id=?1', [root.id])).toBeNull();
+    expect(conn.pluck('SELECT parent_id FROM folders WHERE id=?1', [child.id])).toBe(root.id);
+    expect(conn.pluck('SELECT count(*) FROM folder_items WHERE item_id=?1', [root.id])).toBe(0);
+  });
+
+  it('leaves no ghost membership on rejected moves and cannot move a trashed source', async () => {
+    const dest = await createFolder('目标');
+    await expect(move('file_missing', dest.id)).rejects.toContain('not found');
+    expect(conn.pluck("SELECT count(*) FROM folder_items WHERE item_id='file_missing'")).toBe(0);
+    const file = await create({ type: 'file', name: '资料.txt', fileBase64: 'eA==' });
+    await invoke('dstu_delete', { path: file.id });
+    await expect(move(file.id, dest.id)).rejects.toContain('not found');
+    await expect(invoke('dstu_folder_move_item', {
+      itemId: file.id, itemType: 'file', newFolderId: dest.id,
+    })).rejects.toBeDefined();
+    expect(conn.pluck('SELECT count(*) FROM folder_items WHERE item_id=?1 AND deleted_at IS NULL', [file.id])).toBe(0);
+    expect(host.eventsNamed('dstu:change')).not.toContainEqual(expect.objectContaining({ type: 'moved' }));
+  });
+
+  it('protects trashed folders and validates path renames like the folder API', async () => {
+    const source = await createFolder('课程');
+    const target = await createFolder('目标');
+    await expect(rename(source.id, ' ')).rejects.toContain('不能为空');
+    await expect(rename(source.id, 'a/b')).rejects.toContain('路径分隔符');
+    const renamed = await rename(source.id, '课程二');
+    expect(renamed.updatedAt).toBeGreaterThan(source.updatedAt);
+    expect(renamed.updatedAt).toBe(conn.pluck('SELECT updated_at FROM folders WHERE id=?1', [source.id]));
+    await invoke('dstu_folder_delete', { folderId: source.id });
+    await expect(rename(source.id, '被覆盖')).rejects.toBeDefined();
+    await expect(invoke('dstu_folder_move', { folderId: source.id, newParentId: target.id })).rejects.toBeDefined();
+    expect(conn.get('SELECT title,parent_id FROM folders WHERE id=?1', [source.id])).toEqual({
+      title: '课程二', parent_id: null,
+    });
+  });
+
+  it('rolls back the folder change if a descendant cache cannot be cleared', async () => {
+    const source = await createFolder('旧');
+    const target = await createFolder('新');
+    const child = await createFolder('嵌套', source.id);
+    const note = await create({ type: 'note', name: '嵌套笔记', metadata: { folderId: child.id } });
+    await invoke('dstu_refresh_path_cache', { resourceId: note.id });
+    conn.exec(`CREATE TEMP TRIGGER fail_cache BEFORE UPDATE OF cached_path ON folder_items
+      WHEN NEW.cached_path IS NULL BEGIN SELECT RAISE(ABORT, 'blocked cache'); END`);
+    await expect(invoke('dstu_folder_move', { folderId: source.id, newParentId: target.id }))
+      .rejects.toContain('blocked cache');
+    await expect(invoke('dstu_folder_rename', { folderId: source.id, title: '改名' }))
+      .rejects.toContain('blocked cache');
+    expect(conn.get('SELECT title,parent_id FROM folders WHERE id=?1', [source.id])).toEqual({
+      title: '旧', parent_id: null,
+    });
+  });
+
+  it('keeps a zero-copy mount independent and invalidates the old cached reference on move', async () => {
+    const source = await createFolder('数学');
+    const dest = await createFolder('习题');
+    const view = await createFolder('物理');
+    const note = await create({ type: 'note', name: '向量', metadata: { folderId: source.id } });
+    const mount = await invoke<{ id: string }>('vfs_space_mount_add', {
+      input: { spaceId: 'grp_physics', targetFolderId: view.id, itemType: 'note', itemId: note.id },
+    });
+    conn.run("INSERT INTO path_cache (item_type,item_id,full_path,folder_path,updated_at) VALUES ('note',?1,?2,'/数学','old')",
+      [note.id, `/数学/${note.id}`]);
+    await invoke('dstu_folder_move_item', {
+      itemType: 'note', itemId: note.id, newFolderId: dest.id, expectedLocation: { folderId: source.id },
+    });
+    expect(conn.pluck('SELECT count(*) FROM path_cache WHERE item_id=?1', [note.id])).toBe(0);
+    expect(await invoke('dstu_get_path_by_id', { resourceId: note.id })).toBe(`习题/${note.id}`);
+    expect(await invoke('dstu_get_resource_by_path', { path: `/数学/${note.id}` }))
+      .toMatchObject({ id: note.id, name: '向量', path: `/${note.id}` });
+    const listMount = () => invoke<DstuNode[]>('dstu_list', { path: '/物理', options: { folderId: view.id } });
+    expect(await listMount()).toMatchObject([{ id: note.id, metadata: { mountId: mount.id } }]);
+    await invoke('dstu_folder_delete', { folderId: dest.id });
+    expect(await listMount()).toEqual([]);
+    await invoke('dstu_trash_restore', { id: dest.id, itemType: 'folder' });
+    expect(await listMount()).toMatchObject([{ id: note.id, metadata: { mountId: mount.id } }]);
+    expect(conn.all('SELECT folder_id FROM folder_items WHERE item_id=?1 AND deleted_at IS NULL', [note.id]))
+      .toEqual([{ folder_id: dest.id }]);
+  });
+
   it('moves notes between folders, to the root and reports the moved event', async () => {
     const source = await createFolder('源');
     const target = await createFolder('目标');

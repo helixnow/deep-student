@@ -7,8 +7,11 @@
 
 import React from 'react';
 import { useTranslation } from 'react-i18next';
+import { DsButton } from '@/components/ui/DsButton';
 import { SettingSection } from './SettingsCommon';
 import { VendorSettingsProvider, type VendorSettingsContextValue } from './VendorSettingsContext';
+import { useModelSettingsSession } from './modelSettingsSession';
+import { ModelSettingsLoadState, type ModelLoadState } from './ModelSettingsLoadState';
 import { VendorSidebar } from './VendorSidebar';
 import { VendorDetailPanel } from './VendorDetailPanel';
 import type { DeepSeekCapabilitySettings } from './DeepSeekCapabilities';
@@ -34,6 +37,8 @@ interface ApisTabProps {
   openAICodexAuthenticated?: boolean;
   profileCountByVendor: Map<string, number>;
   vendorBusy: boolean;
+  vendorLoadState?: ModelLoadState;
+  retryLoadVendors?: () => void;
   vendorSaving: boolean;
   isEditingVendor: boolean;
   vendorFormData: Partial<VendorConfig>;
@@ -43,7 +48,7 @@ interface ApisTabProps {
   handleStartEditVendor: (vendor: VendorConfig) => void;
   handleCancelEditVendor: () => void;
   handleSaveEditVendor: () => void;
-  handleDeleteVendor: (vendor: VendorConfig, options?: { skipConfirm?: boolean }) => void;
+  handleDeleteVendor: (vendor: VendorConfig, options?: { skipConfirm?: boolean }) => void | Promise<boolean>;
   handleSaveVendorBaseUrl: (vendorId: string, baseUrl: string) => boolean | void | Promise<boolean | void>;
   handleSaveVendorApiKey: (vendorId: string, apiKey: string) => void;
   handleClearVendorApiKey: (vendorId: string) => void;
@@ -84,6 +89,12 @@ export const ApisTab: React.FC<ApisTabProps> = (props) => {
   );
 
   const [externalImportTriggerSeq, setExternalImportTriggerSeq] = React.useState(0);
+
+  const session = useModelSettingsSession();
+  const state = props.vendorLoadState ?? session?.vendorLoadState ?? 'ready';
+  if (state !== 'ready') {
+    return <ModelSettingsLoadState state={state} retry={props.retryLoadVendors ?? session?.retryLoadVendors} />;
+  }
 
   // 将 props 映射为 Context value
   const contextValue: VendorSettingsContextValue = {
@@ -135,6 +146,14 @@ export const ApisTab: React.FC<ApisTabProps> = (props) => {
 
   return (
     <div className="@container/apis space-y-4">
+      {session?.vendorRefreshAvailable && (
+        <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          {t('settings:vendor_panel.list_title')}
+          <DsButton size="sm" variant="outline" onClick={session.retryLoadVendors}>
+            {t('common:refresh')}
+          </DsButton>
+        </div>
+      )}
       <SettingSection
         dataTourId="settings-api"
         title={t('settings:sections.api_config_title')}
@@ -168,7 +187,7 @@ export const ApisTab: React.FC<ApisTabProps> = (props) => {
             <ShellViewSwitch viewKey={mobileVendorDetailOpen ? 'vendor-detail' : 'vendor-list'} direction={mobileVendorDetailOpen ? 1 : -1}>
               {mobileVendorDetailOpen ? (
                 <div className="w-full min-w-0 space-y-6">
-                  <VendorDetailPanel scrollElement={props.scrollElement ?? null} deepseekCapabilities={props.deepseekCapabilities} />
+                  <VendorDetailPanel key={props.selectedVendor?.id} scrollElement={props.scrollElement ?? null} deepseekCapabilities={props.deepseekCapabilities} />
                 </div>
               ) : (
                 <div className="w-full min-w-0">
@@ -180,7 +199,7 @@ export const ApisTab: React.FC<ApisTabProps> = (props) => {
             <div className="flex flex-col gap-6 @[520px]/apis:grid @[520px]/apis:grid-cols-[minmax(204px,228px)_1fr]">
               <VendorSidebar />
               <div className="space-y-6 w-full min-w-0">
-                <VendorDetailPanel scrollElement={props.scrollElement ?? null} deepseekCapabilities={props.deepseekCapabilities} />
+                <VendorDetailPanel key={props.selectedVendor?.id} scrollElement={props.scrollElement ?? null} deepseekCapabilities={props.deepseekCapabilities} />
               </div>
             </div>
           )}

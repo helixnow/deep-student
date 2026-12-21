@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { Textarea } from '../ui/shad/Textarea';
@@ -65,7 +65,6 @@ const PRESET_TEMPLATES = [
 ];
 
 const CUSTOM_TEMPLATES_STORAGE_KEY = 'translation.promptTemplates.v1';
-const EXIT_ANIMATION_MS = 150; // 与 --dropdown-close-dur 对齐
 
 interface CustomTemplate {
   id: string;
@@ -169,7 +168,7 @@ function buildGlossaryKeys(glossary: Array<[string, string]>): string[] {
   });
 }
 
-/** 术语表编辑器：去重添加、行内编辑、增删动画 */
+/** 术语表编辑器：去重添加、行内编辑、即时删除 */
 const GlossaryEditor: React.FC<{
   glossary: Array<[string, string]>;
   setGlossary: (glossary: Array<[string, string]>) => void;
@@ -179,22 +178,7 @@ const GlossaryEditor: React.FC<{
   const [newTgt, setNewTgt] = useState('');
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<[string, string]>(['', '']);
-  const [removingKeys, setRemovingKeys] = useState<Set<string>>(new Set());
-  const removalTimersRef = useRef<number[]>([]);
-
-  // 延迟删除期间 props 可能滞后，用 ref + 已删除 key 累积集保证最终一致
-  const glossaryRef = useRef(glossary);
-  glossaryRef.current = glossary;
-  const firedRemovalsRef = useRef<Set<string>>(new Set());
-  const pendingRemovalCountRef = useRef(0);
-
   const entryKeys = useMemo(() => buildGlossaryKeys(glossary), [glossary]);
-
-  useEffect(() => {
-    return () => {
-      removalTimersRef.current.forEach((timer) => window.clearTimeout(timer));
-    };
-  }, []);
 
   const handleAdd = () => {
     const src = newSrc.trim();
@@ -215,28 +199,9 @@ const GlossaryEditor: React.FC<{
     setNewTgt('');
   };
 
-  const handleRemove = (key: string) => {
-    // 先播放退出动画，再真正从列表移除
-    setRemovingKeys((prev) => new Set(prev).add(key));
-    pendingRemovalCountRef.current += 1;
-    const timer = window.setTimeout(() => {
-      firedRemovalsRef.current.add(key);
-      const latest = glossaryRef.current;
-      const latestKeys = buildGlossaryKeys(latest);
-      setGlossary(latest.filter((_, i) => !firedRemovalsRef.current.has(latestKeys[i])));
-      pendingRemovalCountRef.current -= 1;
-      if (pendingRemovalCountRef.current <= 0) {
-        // 全部删除已落地后清空累积集，避免未来重新添加的同名同译术语被误过滤
-        firedRemovalsRef.current.clear();
-        pendingRemovalCountRef.current = 0;
-      }
-      setRemovingKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
-    }, EXIT_ANIMATION_MS);
-    removalTimersRef.current.push(timer);
+  const handleRemove = (index: number) => {
+    // 与新增、修改一样立即提交。切换记录或关闭设置不能取消刚刚确认的删除。
+    setGlossary(glossary.filter((_, i) => i !== index));
   };
 
   const startEdit = (key: string, src: string, tgt: string) => {
@@ -290,6 +255,7 @@ const GlossaryEditor: React.FC<{
           value={newSrc}
           onChange={(e) => setNewSrc(e.target.value)}
           onKeyDown={handleAddKeyDown}
+          aria-label={t('translation:prompt_editor.glossary_source')}
           placeholder={t('translation:prompt_editor.glossary_source')}
           className={cn('flex-1 min-w-0', compactInputClass)}
         />
@@ -298,6 +264,7 @@ const GlossaryEditor: React.FC<{
           value={newTgt}
           onChange={(e) => setNewTgt(e.target.value)}
           onKeyDown={handleAddKeyDown}
+          aria-label={t('translation:prompt_editor.glossary_target')}
           placeholder={t('translation:prompt_editor.glossary_target')}
           className={cn('flex-1 min-w-0', compactInputClass)}
         />
@@ -323,19 +290,18 @@ const GlossaryEditor: React.FC<{
           {glossary.map(([src, tgt], index) => {
             const entryKey = entryKeys[index];
             const isEditing = editingKey === entryKey;
-            const isRemoving = removingKeys.has(entryKey);
             return (
               <div
                 key={entryKey}
                 className={cn(
                   'flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-muted/20 hover:bg-[var(--interactive-hover)] group',
                   'ui-rise-in transition-[opacity,transform] ease-[var(--dropdown-ease,cubic-bezier(0.22,1,0.36,1))] duration-[var(--dropdown-close-dur,150ms)]',
-                  isRemoving && 'opacity-0 scale-[0.98] pointer-events-none',
                 )}
               >
                 {isEditing ? (
                   <>
                     <Input
+                      aria-label={t('translation:prompt_editor.glossary_source')}
                       value={editDraft[0]}
                       onChange={(e) => setEditDraft([e.target.value, editDraft[1]])}
                       onKeyDown={handleEditKeyDown}
@@ -344,6 +310,7 @@ const GlossaryEditor: React.FC<{
                     />
                     <span className="text-muted-foreground/40 text-xs shrink-0">→</span>
                     <Input
+                      aria-label={t('translation:prompt_editor.glossary_target')}
                       value={editDraft[1]}
                       onChange={(e) => setEditDraft([editDraft[0], e.target.value])}
                       onKeyDown={handleEditKeyDown}
@@ -386,7 +353,7 @@ const GlossaryEditor: React.FC<{
                     <DsButton
                       variant="ghost"
                       size="icon"
-                      onClick={() => handleRemove(entryKey)}
+                      onClick={() => handleRemove(index)}
                       aria-label={t('translation:prompt_panel.glossary.remove')}
                       className="w-6 h-6 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-70 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 p-0.5 shrink-0 hover:bg-destructive/10 hover:text-destructive"
                     >

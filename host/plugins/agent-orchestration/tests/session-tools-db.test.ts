@@ -247,6 +247,60 @@ afterEach(() => {
 });
 
 describe('session_executor.rs real chat_v2 repository', () => {
+  it('exports only the requested turn, preserving indented Markdown and user-selected resource labels', () => {
+    fixture = chatDatabaseFixture();
+    const db = fixture.db;
+    seedPersistedSession(db);
+    const body = '    const value = 1;\n\n$$x^2$$\n\n' + '题'.repeat(6000) + '  ';
+    db.run("UPDATE chat_v2_blocks SET content = ?1 WHERE id = 'blk_executor_user'", [body]);
+    db.run('UPDATE chat_v2_messages SET meta_json = ?1 WHERE id = ?2', [JSON.stringify({
+      contextSnapshot: { userRefs: [{ displayName: '习题.pdf' }], retrievalRefs: [{ displayName: 'private note' }] },
+    }), SEED_USER_MESSAGE_ID]);
+    const exported = prepareSessionExportWithDb(db, {
+      session_id: SEED_SESSION_ID, format: 'note', range: { end_message_id: SEED_USER_MESSAGE_ID },
+    });
+    expect(exported.messageCount).toBe(1);
+    expect(exported.markdown.includes(body)).toBe(true);
+    expect(exported.markdown).toContain('习题.pdf');
+    expect(exported.markdown).not.toContain('private note');
+    expect(exported.markdown).not.toContain('Persisted assistant answer');
+  });
+
+  it('does not use a different variant or tool debugging output when the selected answer has no text', () => {
+    fixture = chatDatabaseFixture();
+    const db = fixture.db;
+    seedPersistedSession(db);
+    db.run('UPDATE chat_v2_messages SET active_variant_id = ?1, variants_json = ?2 WHERE id = ?3',
+      ['empty', JSON.stringify([{ id: 'empty', blockIds: [] }, { id: 'old', blockIds: ['blk_executor_answer'] }]), SEED_ASSISTANT_MESSAGE_ID]);
+    insertMessageRow(db, {
+      id: 'tools', role: 'assistant', timestamp: 1_700_000_002_000, sessionId: SEED_SESSION_ID, blockIds: ['tool'],
+    });
+    insertBlockRows(db, [{
+      id: 'tool', messageId: 'tools', type: 'mcp_tool', status: 'error', toolName: 'lookup',
+      toolOutput: { error: 'private debug error' },
+    }]);
+    const exported = prepareSessionExportWithDb(db, {
+      session_id: SEED_SESSION_ID, format: 'markdown', range: { start_message_id: SEED_ASSISTANT_MESSAGE_ID },
+    });
+    expect(exported.messageCount).toBe(2);
+    expect(exported.markdown).not.toContain('Persisted assistant answer');
+    expect(exported.markdown).not.toContain('private debug error');
+    expect(exported.markdown).toContain('lookup');
+  });
+
+  it('never broadens an unrecognized range or a missing block into a successful export', () => {
+    fixture = chatDatabaseFixture();
+    const db = fixture.db;
+    seedPersistedSession(db);
+    const args = { session_id: SEED_SESSION_ID, format: 'note' };
+    expect(() => prepareSessionExportWithDb(db, { ...args, range: { start_id: SEED_ASSISTANT_MESSAGE_ID } }))
+      .toThrow(/SESSION_INVALID_EXPORT_RANGE/);
+    expect(() => prepareSessionExportWithDb(db, { ...args, range: { start_message_id: 'other-session' } }))
+      .toThrow(/SESSION_EXPORT_RANGE_START_NOT_FOUND/);
+    db.run("UPDATE chat_v2_messages SET block_ids_json = '[\"missing\"]' WHERE id = ?1", [SEED_ASSISTANT_MESSAGE_ID]);
+    expect(() => prepareSessionExportWithDb(db, args)).toThrow(/SESSION_EXPORT_INCOMPLETE/);
+  });
+
   it('get_messages_and_markdown_export_read_real_migrated_chat_repository', () => {
     fixture = chatDatabaseFixture();
     const db = fixture.db;

@@ -27,6 +27,8 @@ import { compareUtf8 } from '../../../platform/util/portable.ts';
 export interface DownloadChangesResult {
   /** The remote namespace from which the candidate cursors were read. */
   instance_id?: string;
+  /** The last successful local acknowledgement may have lost its manifest PUT. */
+  needs_manifest_refresh?: boolean;
   changes: EngineChange[];
   decode_failures: string[];
   cursor_advancements: Map<string, bigint>;
@@ -42,6 +44,10 @@ export async function commitDownloadProgress(
   const instance = await ensureRemoteInstanceId(storage, options, openState, downloaded.instance_id);
   options.assertLeaseHealthy?.();
   const state = openState();
+  if (state.commitDownloadBatch) {
+    state.commitDownloadBatch(instance, downloaded.cursor_advancements, downloaded.legacy_processed_keys);
+    return;
+  }
   for (const [device, seq] of downloaded.cursor_advancements) state.setCursor(instance, device, seq);
   for (const key of downloaded.legacy_processed_keys) state.markLegacyProcessed(instance, key);
 }
@@ -190,8 +196,18 @@ async function readUnappliedChanges(
     }
   }
   legacy.sort((a, b) => strCmp(a.device, b.device) || intCmp(a.version, b.version) || strCmp(a.key, b.key));
+  const published = manifests.get(options.deviceId)?.cursors;
+  let needsRefresh = [...cursors].some(([device, seq]) =>
+    seq > BigInt(published && Object.hasOwn(published, device) ? published[device]! : 0));
   for (const { device, version, key } of legacy) {
-    if (version < normalizeVersionToSeconds(sinceVersion) || (instanceId && store.isLegacyProcessed(instanceId, key))) continue;
+    const stale = version < normalizeVersionToSeconds(sinceVersion);
+    if (stale && (published || needsRefresh)) continue;
+    if (instanceId && store.isLegacyProcessed(instanceId, key)) {
+      // Legacy objects have receipts but no cursor to compare with the manifest.
+      if (!published) needsRefresh = true;
+      continue;
+    }
+    if (stale) continue;
     let data;
     try { data = await storage.get(key); }
     catch (error) { throw new SyncError(`Network error: 下载 legacy 变更文件失败: ${message(error)}`); }
@@ -226,5 +242,6 @@ async function readUnappliedChanges(
   all.sort(compareChanges);
   const changes = dedupeDownloadedChanges(all.map(item => item.change));
   options.logger?.info(`[sync] 从云端下载变更: since=${sinceVersion}, total=${changes.length}, deduped=${all.length - changes.length}, v3_devices=${advancements.size}, legacy=${processed.length}`);
-  return { instance_id: instanceId, changes, decode_failures: [], cursor_advancements: advancements, legacy_processed_keys: processed };
+  return { instance_id: instanceId, changes, decode_failures: [], cursor_advancements: advancements, legacy_processed_keys: processed,
+    ...(needsRefresh && { needs_manifest_refresh: true }) };
 }

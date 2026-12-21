@@ -12,24 +12,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
+import { invoke } from '@tauri-apps/api/core';
+import { matchesPracticeSource } from '@/services/practice/practiceSource';
+import type { Question as StoredQuestion } from '@/stores/questionBankStore';
 import { QuestionSourceImages } from '@/components/question-bank/QuestionImages';
 import { LatexText } from '@/components/LatexText';
 import { DsButton } from '@/components/ui/DsButton';
 import { Textarea } from '@/components/ui/shad/Textarea';
 import {
+  ArrowClockwise,
   BookOpen,
   CaretDown,
   CaretRight,
-  Check,
   CircleNotch,
   FloppyDisk,
   Image as ImageIcon,
   PencilSimple,
   WarningCircle,
-  X,
 } from '@phosphor-icons/react';
 import {
   normalizeQuestionImageRole,
+  reloadQuestionMaterial,
   updateQuestionMaterial,
   type Question,
   type QuestionMaterial,
@@ -56,6 +59,10 @@ export interface QuestionMaterialViewProps {
   materials: QuestionMaterial[];
   /** edit：显示材料编辑入口（题目集可写时） */
   mode?: 'view' | 'edit';
+  question?: Question;
+  disabled?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
+  onReloaded?: (material: QuestionMaterial) => void;
   /** 是否允许展示共享材料中的 answer 配图（浏览模式或交卷/揭示答案后开启） */
   canRevealAnswer?: boolean;
   /** 材料更新成功（version 已递增）；宿主据此刷新受影响题目 */
@@ -188,65 +195,130 @@ const MaterialImageGrid: React.FC<MaterialImageGridProps> = ({ images, urls }) =
   );
 };
 
-interface MaterialEditorProps {
-  material: QuestionMaterial;
-  onCancel: () => void;
-  onSaved: (material: QuestionMaterial) => Promise<void> | void;
+// Old snapshots have no row revision. Verify all editable fields before
+// using a live timestamp, then let the transaction check that timestamp.
+export async function readLegacyMaterialQuestion(question: Question, examId?: string | null) {
+  const live = await invoke<StoredQuestion | null>('qbank_get_question', { questionId: question.id });
+  if (!live?.updated_at || !matchesPracticeSource(question, examId ?? live.exam_id, live)
+      || (live.explanation ?? '') !== (question.explanation ?? '')
+      || (live.user_note ?? '') !== (question.userNote ?? '')
+      || (live.difficulty ?? '') !== (question.difficulty ?? '')
+      || JSON.stringify(live.tags ?? []) !== JSON.stringify(question.tags ?? [])) {
+    throw new Error('QBANK_CONFLICT');
+  }
+  return live;
 }
 
-const MaterialEditor: React.FC<MaterialEditorProps> = ({ material, onCancel, onSaved }) => {
+interface MaterialEditorProps {
+  material: QuestionMaterial;
+  question?: Question;
+  disabled?: boolean;
+  onDraftChange: (id: string, dirty: boolean) => void;
+  onCancel: () => void;
+  onSaved: (material: QuestionMaterial) => void;
+  onReloaded: (material: QuestionMaterial) => void;
+}
+
+const MaterialEditor: React.FC<MaterialEditorProps> = ({
+  material, question, disabled, onDraftChange, onCancel, onSaved, onReloaded,
+}) => {
   const { t } = useTranslation('exam_sheet');
+  const [base, setBase] = useState({ material, question });
   const [draft, setDraft] = useState(material.content);
-  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState<'save' | 'reload' | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const syncedContentRef = useRef(material.content);
-  const materialIdRef = useRef(material.id);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const errorId = React.useId();
+  const versionId = React.useId();
+  const busy = disabled || !!pending;
+  const dirty = draft !== base.material.content;
+  const conflict = t('materials.versionConflict', {
+    defaultValue: '材料已被其他修改更新，请重新载入后再保存（你的草稿仍在）。',
+  });
 
+  useEffect(() => { input.current?.focus(); }, []);
   useEffect(() => {
-    // 切换材料：重置草稿
-    if (materialIdRef.current !== material.id) {
-      materialIdRef.current = material.id;
-      syncedContentRef.current = material.content;
-      setDraft(material.content);
-      setError(null);
-      return;
-    }
-    // 同材料更高版本：仅当草稿仍是上次同步内容（用户未编辑）时跟随更新；
-    // 有未保存修改时绝不静默丢弃草稿。
-    const previouslySynced = syncedContentRef.current;
-    syncedContentRef.current = material.content;
-    setDraft((current) => (current === previouslySynced ? material.content : current));
-  }, [material.id, material.content, material.version]);
+    onDraftChange(material.id, dirty || !!pending);
+  }, [dirty, pending, material.id, onDraftChange]);
+  useEffect(() => () => onDraftChange(material.id, false), [material.id, onDraftChange]);
 
-  const handleSave = useCallback(async () => {
-    if (saving) return;
+  // A draft belongs to both revisions it started from. A props refresh may
+  // advance a pristine editor, but must never rebase an unconfirmed edit.
+  useEffect(() => {
+    if (dirty || pending) return;
+    setBase({ material, question });
+    setDraft(material.content);
+  }, [dirty, pending, material, question]);
+
+  const handleReload = async () => {
+    if (busy) return;
+    setPending('reload');
+    try {
+      if (!question && error === conflict && material.version === base.material.version) {
+        window.dispatchEvent(new CustomEvent('qbank:refresh'));
+        return;
+      }
+      const latest = question ? await reloadQuestionMaterial(question, material.id) : material;
+      if (!input.current) return;
+      setBase({ material: latest, question });
+      setDraft(latest.content);
+      setError(null);
+      onReloaded(latest);
+      if (input.current.parentElement?.contains(document.activeElement)) input.current.focus();
+    } catch (err) {
+      setError(getErrorMessage(err).includes('CONFLICT') ? conflict : t('learningHub:error.loadFailedRetry'));
+    } finally {
+      setPending(null);
+    }
+  };
+
+  const handleSave = async () => {
+    if (busy) return;
     const content = draft.trim();
     if (!content) {
       setError(t('materials.emptyContent', { defaultValue: '材料内容不能为空' }));
+      input.current?.focus();
       return;
     }
-    setSaving(true);
+    setPending('save');
     setError(null);
     try {
-      const updated = await updateQuestionMaterial(material.id, content, material.version);
-      await onSaved(updated);
+      let original = base.material;
+      let source = base.question;
+      if (source && !source.updatedAt) {
+        const row = await readLegacyMaterialQuestion(source);
+        source = { ...source, updatedAt: row.updated_at };
+      }
+      if (!Number.isSafeInteger(original.version) && source) {
+        // Historical snapshots can lack a revision. Never borrow a version
+        // from a different passage just to make an old edit go through.
+        const live = await reloadQuestionMaterial(source, original.id);
+        if (live.content !== original.content || JSON.stringify(live.images) !== JSON.stringify(original.images)) {
+          throw new Error('QBANK_CONFLICT');
+        }
+        original = live;
+      }
+      if (!input.current) return;
+      const updated = await updateQuestionMaterial(original.id, content, original.version, source);
+      if (input.current) onSaved(updated);
     } catch (err: unknown) {
-      // RUST-FIX(RF-W09-material-conflict-apperror-message): String(err) turned the AppError object into "[object Object]", hiding the conflict hint
       const message = getErrorMessage(err);
-      const conflict = /version|conflict|stale|concurrent/i.test(message);
-      setError(conflict
-        ? t('materials.versionConflict', {
-            defaultValue: '材料已被其他修改更新，请重新载入后再保存（你的草稿仍在）。',
-          })
-        : message);
+      const changed = /version|conflict|stale|concurrent/i.test(message);
+      if (changed && !question) window.dispatchEvent(new CustomEvent('qbank:refresh'));
+      setError(changed ? conflict : message);
     } finally {
-      setSaving(false);
+      setPending(null);
     }
-  }, [draft, material.id, material.version, onSaved, saving, t]);
+  };
 
   return (
     <div className="mt-2 space-y-2">
       <Textarea
+        ref={input}
+        readOnly={busy}
+        aria-busy={!!pending}
+        aria-invalid={!!error}
+        aria-describedby={error ? `${versionId} ${errorId}` : versionId}
         value={draft}
         onChange={(event) => setDraft(event.target.value)}
         rows={Math.min(12, Math.max(3, draft.split('\n').length + 1))}
@@ -254,7 +326,7 @@ const MaterialEditor: React.FC<MaterialEditorProps> = ({ material, onCancel, onS
         aria-label={t('materials.editLabel', { defaultValue: '编辑共享材料' })}
       />
       {error && (
-        <div role="alert" className="flex items-start gap-1.5 text-xs text-destructive">
+        <div role="alert" id={errorId} className="flex items-start gap-1.5 text-xs text-destructive [overflow-wrap:anywhere]">
           <WarningCircle size={14} className="mt-0.5 flex-shrink-0" />
           <span>{error}</span>
         </div>
@@ -263,55 +335,64 @@ const MaterialEditor: React.FC<MaterialEditorProps> = ({ material, onCancel, onS
         <DsButton
           size="sm"
           onClick={() => void handleSave()}
-          disabled={saving}
-          className="[@media(pointer:coarse)]:!min-h-11"
+          aria-disabled={busy}
+          aria-busy={pending === 'save'}
+          className="aria-disabled:opacity-50"
         >
-          {saving ? <CircleNotch size={14} className="mr-1.5 animate-spin" /> : <FloppyDisk size={14} className="mr-1.5" />}
+          {pending === 'save' ? <CircleNotch size={14} className="mr-1.5 animate-spin" /> : <FloppyDisk size={14} className="mr-1.5" />}
           {t('common:save', { defaultValue: '保存' })}
         </DsButton>
         <DsButton
           variant="ghost"
           size="sm"
-          onClick={() => {
-            setDraft(material.content);
-            syncedContentRef.current = material.content;
-            setError(null);
-          }}
-          disabled={saving}
-          className="[@media(pointer:coarse)]:!min-h-11"
+          onClick={() => void handleReload()}
+          aria-disabled={busy}
+          aria-busy={pending === 'reload'}
         >
-          <X size={14} className="mr-1.5" />
+          {pending === 'reload' ? <CircleNotch size={14} className="mr-1.5 animate-spin" /> : <ArrowClockwise size={14} className="mr-1.5" aria-hidden="true" />}
           {t('materials.reload', { defaultValue: '重新载入' })}
         </DsButton>
         <DsButton
           variant="ghost"
           size="sm"
           onClick={onCancel}
-          disabled={saving}
-          className="[@media(pointer:coarse)]:!min-h-11"
+          disabled={busy}
         >
           {t('common:cancel', { defaultValue: '取消' })}
         </DsButton>
-        <span className="ml-auto text-xs font-mono tabular-nums text-muted-foreground">
-          {t('materials.version', { defaultValue: '版本 {{version}}', version: material.version })}
+        <span id={versionId} className="ml-auto text-xs font-mono tabular-nums text-muted-foreground">
+          {Number.isSafeInteger(base.material.version) && t('materials.version', {
+            defaultValue: '版本 {{version}}', version: base.material.version,
+          })}
         </span>
       </div>
     </div>
   );
 };
 
-const MaterialBlock: React.FC<{
+function newerMaterial(previous: QuestionMaterial, incoming: QuestionMaterial) {
+  return Number.isSafeInteger(previous.version)
+    && (!Number.isSafeInteger(incoming.version) || previous.version > incoming.version)
+    ? previous : incoming;
+}
+
+const MaterialBlock: React.FC<Omit<QuestionMaterialViewProps, 'materials'> & {
   material: QuestionMaterial;
-  mode: 'view' | 'edit';
-  canRevealAnswer?: boolean;
-  compact?: boolean;
-  onUpdated?: (material: QuestionMaterial) => void | Promise<void>;
-}> = ({ material, mode, canRevealAnswer = false, compact, onUpdated }) => {
+  onDraftChange: MaterialEditorProps['onDraftChange'];
+}> = ({ material, question, mode, disabled, onDraftChange, canRevealAnswer = false, compact, onUpdated, onReloaded }) => {
   const { t } = useTranslation('exam_sheet');
   const [expanded, setExpanded] = useState(true);
   const [editing, setEditing] = useState(false);
   const [faithfulHtmlOpen, setFaithfulHtmlOpen] = useState(false);
-  const [localMaterial, setLocalMaterial] = useState(material);
+  const [editedMaterial, setLocalMaterial] = useState(material);
+  // History and saved practice papers own their exact snapshots.
+  const localMaterial = mode === 'view' ? material : editedMaterial;
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const editButton = useRef<HTMLButtonElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const bodyId = React.useId();
+  const returnFocus = useRef(false);
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
   const loadTokenRef = useRef(0);
 
@@ -330,13 +411,13 @@ const MaterialBlock: React.FC<{
   }, [hasStructuredHtml, localMaterial.content]);
 
   useEffect(() => {
-    setLocalMaterial(material);
+    setLocalMaterial(previous => newerMaterial(previous, material));
     setFaithfulHtmlOpen(false);
   }, [material]);
 
   const visibleMaterialImages = useMemo(
     () =>
-      localMaterial.images.filter((image) => {
+      (localMaterial.images ?? []).filter((image) => {
         const role = normalizeQuestionImageRole((image as { role?: string | null }).role);
         if (role === 'source') return false;
         if (role === 'answer') return Boolean(canRevealAnswer);
@@ -353,32 +434,52 @@ const MaterialBlock: React.FC<{
     });
   }, [expanded, visibleMaterialImages]);
 
-  const handleSaved = useCallback(async (updated: QuestionMaterial) => {
-    setLocalMaterial(updated);
+  const closeEditor = () => {
+    returnFocus.current = !!body.current?.contains(document.activeElement);
     setEditing(false);
-    await onUpdated?.(updated);
-  }, [onUpdated]);
+  };
+  useEffect(() => {
+    if (!editing && returnFocus.current) {
+      returnFocus.current = false;
+      editButton.current?.focus({ preventScroll: true });
+    }
+  }, [editing]);
+
+  const refresh = async (updated: QuestionMaterial) => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await onUpdated?.(updated);
+      setRefreshFailed(false);
+    } catch {
+      setRefreshFailed(true);
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   return (
     <section
       className={cn(
-        'rounded-r-xl border-l-2 border-primary/35 bg-foreground/[0.025] pl-3.5 pr-3 text-sm',
+        'min-w-0 [overflow-wrap:anywhere] rounded-r-xl border-l-2 border-primary/35 bg-foreground/[0.025] pl-3.5 pr-3 text-sm',
         compact ? 'py-2' : 'py-2.5',
       )}
       aria-label={t('materials.sectionLabel', { defaultValue: '共享材料' })}
       data-question-material-id={localMaterial.id}
     >
-      <div className="flex items-center gap-1.5">
-        <button
-          type="button"
+      <div className="flex flex-wrap items-center gap-1.5">
+        <DsButton
+          size="sm"
+          variant="ghost"
           onClick={() => setExpanded((value) => !value)}
-          className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground/80 hover:text-foreground ui-state-colors"
+          className="min-w-0 max-w-full gap-1.5 !px-0 text-foreground/80 hover:text-foreground"
           aria-expanded={expanded}
+          aria-controls={expanded || editing ? bodyId : undefined}
         >
           {expanded ? <CaretDown size={12} className="text-muted-foreground" /> : <CaretRight size={12} className="text-muted-foreground" />}
           <BookOpen size={13} className="text-primary/80" aria-hidden="true" />
           <span className="truncate">{t('materials.title', { defaultValue: '共享材料' })}</span>
-        </button>
+        </DsButton>
         {preparedFaithfulHtml && !editing && (
           <DsButton
             variant="ghost"
@@ -387,6 +488,7 @@ const MaterialBlock: React.FC<{
             data-testid="toggle-faithful-html-material"
             onClick={() => {
               const next = !faithfulHtmlOpen;
+              setExpanded(true);
               setFaithfulHtmlOpen(next);
               materialProgressCoalescer.enqueue({
                 scopeId: 'qbank-materials',
@@ -395,7 +497,7 @@ const MaterialBlock: React.FC<{
                 value: preparedFaithfulHtml.materialBlocks.length,
               });
             }}
-            className="ml-auto !h-auto !px-1.5 !py-0.5 text-2xs text-muted-foreground hover:text-foreground"
+            className="ml-auto !px-1.5 text-caption text-muted-foreground hover:text-foreground"
           >
             {faithfulHtmlOpen
               ? t('materials.plainView', { defaultValue: '标准视图' })
@@ -406,9 +508,14 @@ const MaterialBlock: React.FC<{
           <DsButton
             variant="ghost"
             size="sm"
-            onClick={() => setEditing(true)}
+            ref={editButton}
+            disabled={disabled}
+            onClick={() => {
+              setExpanded(true);
+              setEditing(true);
+            }}
             className={cn(
-              '!h-auto !px-1.5 !py-0.5 [@media(pointer:coarse)]:!min-h-11 text-xs text-muted-foreground hover:text-foreground',
+              '!px-1.5 text-caption text-muted-foreground hover:text-foreground',
               !preparedFaithfulHtml && 'ml-auto',
             )}
           >
@@ -418,13 +525,32 @@ const MaterialBlock: React.FC<{
         )}
       </div>
 
-      {expanded && (
-        <div className={cn('mt-1.5', compact && 'text-[13px]')}>
+      {refreshFailed && (
+        <div role="alert" className="flex flex-wrap items-center gap-1.5 text-xs text-destructive">
+          <span>{t('common:messages.success.saved')} · {t('learningHub:error.refreshFailedRetry')}</span>
+          <DsButton size="sm" variant="ghost" disabled={refreshing} onClick={() => void refresh(localMaterial)}>
+            {t('common:retry')}
+          </DsButton>
+        </div>
+      )}
+      {(expanded || editing) && (
+        <div ref={body} id={bodyId} hidden={!expanded} className={cn('mt-1.5', compact && 'text-ui')}>
           {editing ? (
             <MaterialEditor
               material={localMaterial}
-              onCancel={() => setEditing(false)}
-              onSaved={handleSaved}
+              question={question}
+              disabled={disabled || refreshing}
+              onDraftChange={onDraftChange}
+              onCancel={closeEditor}
+              onReloaded={(updated) => {
+                setLocalMaterial(previous => newerMaterial(previous, updated));
+                onReloaded?.(updated);
+              }}
+              onSaved={(updated) => {
+                setLocalMaterial(previous => newerMaterial(previous, updated));
+                closeEditor();
+                void refresh(updated);
+              }}
             />
           ) : (
             <>
@@ -446,7 +572,7 @@ const MaterialBlock: React.FC<{
               <MaterialImageGrid images={visibleMaterialImages} urls={imageUrls} />
               <QuestionSourceImages key={localMaterial.id} images={localMaterial.images} />
               {localMaterial.source_refs && localMaterial.source_refs.length > 0 && (
-                <div className="mt-1 text-xs text-muted-foreground">
+                <div className="mt-1 text-caption text-muted-foreground">
                   {t('materials.source', { defaultValue: '来源：' })}
                   {localMaterial.source_refs.map((ref, index) => (
                     <span key={`${ref.source_id}-${ref.page ?? 'x'}-${index}`} className="mr-1.5 font-mono tabular-nums">
@@ -468,11 +594,22 @@ const MaterialBlock: React.FC<{
 export const QuestionMaterialView: React.FC<QuestionMaterialViewProps> = ({
   materials,
   mode = 'view',
+  question,
+  disabled,
+  onDirtyChange,
+  onReloaded,
   canRevealAnswer = false,
   onUpdated,
   compact = false,
   className,
 }) => {
+  const dirtyIds = useRef(new Set<string>());
+  const onDraftChange = useCallback((id: string, dirty: boolean) => {
+    if (dirty) dirtyIds.current.add(id);
+    else dirtyIds.current.delete(id);
+    onDirtyChange?.(dirtyIds.current.size > 0);
+  }, [onDirtyChange]);
+
   const visible = useMemo(
     () => materials.filter((material) => material && material.id),
     [materials],
@@ -482,8 +619,12 @@ export const QuestionMaterialView: React.FC<QuestionMaterialViewProps> = ({
     <div className={cn('space-y-1.5', className)} data-question-materials="true">
       {visible.map((material) => (
         <MaterialBlock
-          key={material.id}
+          key={JSON.stringify([question?.id, material.id, mode])}
           material={material}
+          question={question}
+          disabled={disabled}
+          onDraftChange={onDraftChange}
+          onReloaded={onReloaded}
           mode={mode}
           canRevealAnswer={canRevealAnswer}
           compact={compact}

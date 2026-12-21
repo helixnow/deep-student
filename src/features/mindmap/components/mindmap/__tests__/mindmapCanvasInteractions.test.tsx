@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import React, { useRef } from 'react';
-import { act, fireEvent, render, renderHook } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ReactFlowProvider, type Edge, type Node } from '@xyflow/react';
 
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { createMindMapStore } from '../../../store/mindmapStore';
 import { ensureInitialized } from '../../../init';
 import { LayoutRegistry } from '../../../registry';
@@ -454,6 +455,33 @@ describe('MindMap Canvas Interactions & MiniMap Suite', () => {
   });
 
   describe('4. O(log N + K) subtree BVH spatial marquee selection', () => {
+    it('prevents compatibility mousedown from panning only on a Shift marquee', () => {
+      const store = createMindMapStore();
+      const { root, layoutNodes } = buildLargeClusteredTree(1, 2);
+      const containerRef = React.createRef<HTMLDivElement>();
+      const { result } = renderHook(() => useMarqueeSelection(store, {
+        variant: 'conservative', layoutRoot: root, layoutNodes, containerRef,
+        getViewport: () => ({ x: 0, y: 0, zoom: 1 }),
+      }));
+      const { getByTestId } = render(
+        <div
+          ref={containerRef}
+          className="mindmap-container"
+          tabIndex={-1}
+          onPointerDownCapture={result.current.onPanePointerDownCapture}
+        >
+          <div className="react-flow__pane" data-testid="pan-pane" />
+        </div>,
+      );
+      const pane = getByTestId('pan-pane');
+      for (const shiftKey of [false, true]) {
+        const event = new MouseEvent('pointerdown', { bubbles: true, cancelable: true, shiftKey });
+        fireEvent(pane, event);
+        expect(event.defaultPrevented).toBe(shiftKey);
+      }
+      expect(document.activeElement).toBe(pane.parentElement);
+    });
+
     it('prunes disjoint subtrees in O(1) on 2,500+ node graphs and handles live pointer marquee without post-drag pane click clearing', () => {
       const store = createMindMapStore();
       const { root, layoutNodes } = buildLargeClusteredTree(25, 100); // 2,526 nodes
@@ -566,10 +594,144 @@ describe('MindMap Canvas Interactions & MiniMap Suite', () => {
       fireEvent.click(pane);
       expect(paneClickSpy).not.toHaveBeenCalled();
       expect(store.getState().selection).toEqual(['leaf_0_0', 'leaf_0_1']);
+      expect(store.getState().focusedNodeId).toBe('leaf_0_0');
+      dispatchPointer(pane, 'pointerdown', { clientX: 700, clientY: 90 });
+      dispatchPointer(pane, 'pointerup', { clientX: 700, clientY: 90 });
+      fireEvent.click(pane);
+      expect(paneClickSpy).toHaveBeenCalledTimes(1);
     });
   });
 
   describe('5. Balanced layout left/right sticky preferredSide drag anchoring', () => {
+    it('moves four selected siblings in document order from any grabbed branch, including descendants once', async () => {
+      const nodes: Node[] = ['a', 'b', 'nested', 'c', 'd', 'target'].map((id, i) => ({
+        id, position: { x: 200, y: 60 * i }, width: 100, height: 36, data: {},
+      }));
+      const leaf = (id: string) => ({ id, text: id, children: [] });
+      const root = { id: 'root', text: 'Root', children: [
+        leaf('a'), { ...leaf('b'), children: [leaf('nested')] }, leaf('c'), leaf('d'), leaf('target'),
+      ] };
+      const selection = ['d', 'b', 'c', 'nested', 'a'];
+      const setSelection = vi.fn();
+      const moveNodes = vi.fn(() => true);
+      const { result } = renderHook(() => useCanvasNodeDrag({
+        root, selection, effectiveLayoutDirection: 'right', getNodes: () => nodes,
+        setSelection, setFocusedNodeId: vi.fn(), moveNodes, prevFocusedNodeIdRef: { current: null },
+      }));
+      const start = nodes[3]!;
+      const end = { ...start, position: nodes[5]!.position };
+      act(() => result.current.onNodeDragStart(new MouseEvent('mousedown'), start, nodes));
+      expect(result.current.dragCount).toBe(4);
+      expect(result.current.dragSubtreeOffsetsRef.current.nested).toEqual({ dx: 0, dy: -60 });
+      const nearby = { ...start, position: { x: 200, y: 260 } };
+      act(() => result.current.onNodeDrag(new MouseEvent('mousemove'), nearby, nodes));
+      await waitFor(() => expect(result.current.dragPositionOverride.c).toEqual(nearby.position));
+      expect(result.current.dropTargetId).toBe('target');
+      expect(result.current.isOverDropTarget).toBe(false);
+      act(() => result.current.onNodeDrag(new MouseEvent('mousemove'), end, nodes));
+      await waitFor(() => expect(result.current.isOverDropTarget).toBe(true));
+      act(() => result.current.onNodeDragStop(new MouseEvent('mouseup'), end, nodes));
+      expect(result.current.isOverDropTarget).toBe(false);
+      expect(setSelection).not.toHaveBeenCalled();
+      expect(moveNodes).toHaveBeenCalledExactlyOnceWith(['a', 'b', 'c', 'd'], 'target', 0);
+    });
+
+    it('keeps a leaf under the original grab point across the drag threshold and cancels pending drops', () => {
+      const root = buildTestTree();
+      const leaf: Node = { id: 'b2_1', position: { x: 200, y: 250 }, width: 100, height: 36, data: {} };
+      const target: Node = { ...leaf, id: 'b1', position: { x: 200, y: 50 } };
+      const moveNodes = vi.fn(() => true);
+      const { result } = renderHook(() => useCanvasNodeDrag({
+        root,
+        selection: [leaf.id],
+        effectiveLayoutDirection: 'right',
+        getNodes: () => [leaf, target],
+        setSelection: vi.fn(),
+        setFocusedNodeId: vi.fn(),
+        moveNodes,
+        prevFocusedNodeIdRef: { current: null },
+        screenToFlowPosition: ({ x, y }) => ({ x: x * 2, y: y * 2 }),
+      }));
+      const { getByTestId } = render(
+        <div onPointerDownCapture={result.current.onNodePointerDownCapture}>
+          <div data-testid="drag-leaf" className="react-flow__node" data-id={leaf.id} />
+        </div>,
+      );
+      const raw = { ...leaf, position: { x: 200, y: 110 } };
+      const startDrag = () => {
+        // At 50% zoom, grab 4 px from the left edge. RF starts tracking 30 px later.
+        fireEvent(getByTestId('drag-leaf'), new MouseEvent('pointerdown', {
+          bubbles: true, button: 0, clientX: 104, clientY: 131,
+        }));
+        act(() => result.current.onNodeDragStart(
+          new MouseEvent('mousemove', { clientX: 104, clientY: 101 }), leaf, [leaf],
+        ));
+        expect(result.current.dragPositionOverride[leaf.id]).toEqual({ x: 200, y: 190 });
+        act(() => result.current.onNodeDrag(new MouseEvent('mousemove'), raw, [raw]));
+        expect(result.current.dropTargetId).toBe('b1');
+        expect(result.current.dropMode).toBe('child');
+      };
+      startDrag();
+      act(() => result.current.cancelDrag());
+      expect(result.current.isDragging).toBe(false);
+      expect(result.current.dragPositionOverride).toEqual({});
+      act(() => result.current.onNodeDragStop(new MouseEvent('mouseup'), raw, [raw]));
+      expect(moveNodes).not.toHaveBeenCalled();
+      startDrag();
+      const mouseup = vi.fn((event: Event) => {
+        const { view } = event as MouseEvent;
+        expect(view).toBe(event.currentTarget);
+        expect(view?.document).toBe(document);
+      });
+      const unregister = registerEventEntries([{ target: 'window', type: 'mouseup', listener: mouseup }]);
+      fireEvent.keyDown(window, { key: 'Escape' });
+      unregister();
+      expect(mouseup).toHaveBeenCalledOnce();
+      expect(result.current.isDragging).toBe(false);
+      startDrag();
+      act(() => result.current.onNodeDragStop(new MouseEvent('mouseup'), raw, [raw]));
+      expect(moveNodes).toHaveBeenCalledWith(['b2_1'], 'b1', 2);
+    });
+
+    it('uses touchend instead of a stale pending move after auto-pan and ignores touchcancel', () => {
+      const root = buildTestTree();
+      const leaf: Node = { id: 'b2_1', position: { x: 200, y: 250 }, width: 100, height: 36, data: {} };
+      const target = { ...leaf, id: 'b1', position: { x: 200, y: 50 } };
+      const moveNodes = vi.fn(() => true);
+      let panY = 0;
+      const { result } = renderHook(() => useCanvasNodeDrag({
+        root, selection: [leaf.id], effectiveLayoutDirection: 'right',
+        getNodes: () => [leaf, target],
+        setSelection: vi.fn(), setFocusedNodeId: vi.fn(), moveNodes,
+        prevFocusedNodeIdRef: { current: null },
+        screenToFlowPosition: ({ x, y }) => ({ x: x * 2, y: (y - panY) * 2 }),
+      }));
+      const { getByTestId } = render(
+        <div onPointerDownCapture={result.current.onNodePointerDownCapture}>
+          <div data-testid="touch-leaf" className="react-flow__node" data-id={leaf.id} />
+        </div>,
+      );
+      const stale = { ...leaf, position: { x: 200, y: 130 } };
+      for (const type of ['touchcancel', 'touchend']) {
+        panY = 0;
+        // At 50% zoom, grab 1px below the top of the node. RF starts tracking 25px later.
+        fireEvent(getByTestId('touch-leaf'), new MouseEvent('pointerdown', {
+          bubbles: true, button: 0, clientX: 125, clientY: 126,
+        }));
+        const first = { touches: [{ clientX: 125, clientY: 101 }] } as unknown as TouchEvent;
+        act(() => result.current.onNodeDragStart(first, leaf, [leaf]));
+        panY = 20;
+        act(() => result.current.onNodeDrag(first, stale, [stale]));
+        expect(result.current.dropMode).toBe('sibling-after');
+        // The finger travels 15px beyond the final touchmove, directly onto the target.
+        const end = { type, changedTouches: [{ clientX: 125, clientY: 46 }] } as unknown as TouchEvent;
+        act(() => result.current.onNodeDragStop(end, stale, [stale]));
+        expect(result.current.isDragging).toBe(false);
+        if (type === 'touchcancel') expect(moveNodes).not.toHaveBeenCalled();
+      }
+      expect(moveNodes).toHaveBeenCalledExactlyOnceWith(['b2_1'], 'b1', 2);
+    });
+
     it('sets preferredSide left/right when dropping onto root or flipping a level-1 branch across rootCenterX, and clears preferredSide=null when reparenting under a non-root node', () => {
       expect(isBalancedSideAnchorLayout('balanced')).toBe(true);
       expect(isBalancedSideAnchorLayout('logic-balanced')).toBe(true);

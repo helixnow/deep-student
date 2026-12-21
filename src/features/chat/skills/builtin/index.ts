@@ -1557,6 +1557,8 @@ export const literatureReviewSkill: SkillDefinition = {
     'builtin-resource_search',
     'builtin-folder_list',
     // vfs-memory
+    'builtin-study_evidence',
+    'builtin-study_publish',
     'builtin-memory_read',
     'builtin-memory_write',
     'builtin-memory_update_by_id',
@@ -1815,6 +1817,8 @@ export const researchModeSkill: SkillDefinition = {
     // ask-user
     'builtin-ask_user',
     // vfs-memory (optional)
+    'builtin-study_evidence',
+    'builtin-study_publish',
     'builtin-memory_read',
     'builtin-memory_write',
     'builtin-memory_update_by_id',

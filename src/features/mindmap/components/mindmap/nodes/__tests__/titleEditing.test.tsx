@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMindMapStore, MindMapStoreContext, useMindMapStore } from '../../../../store';
 import { findNodeById } from '../../../../utils/node/find';
@@ -49,6 +49,61 @@ const softReturn = () => fireEvent(input(), new InputEvent('beforeinput', {
 afterEach(cleanup);
 
 describe('canvas topic editing', () => {
+  function virtualEditor(field: 'text' | 'note') {
+    const store = createMindMapStore();
+    const root = store.getState().document.root;
+    store.setState(field === 'text' ? { editingNodeId: root.id } : { editingNoteNodeId: root.id });
+    const editor = (
+      <MindMapStoreContext.Provider value={store}>
+        <NodeContent nodeId={root.id} text={root.text} isRoot isEditing={field === 'text'} isEditingNote={field === 'note'} />
+      </MindMapStoreContext.Provider>
+    );
+    const { rerender } = render(editor);
+    return { get: store.getState, root, hide: () => rerender(<></>), show: () => rerender(editor) };
+  }
+
+  it.each(['text', 'note'] as const)('retains %s and its selection across viewport culling without committing', field => {
+    const { get, root, hide, show } = virtualEditor(field);
+    type('标题\n第二行');
+    input().setSelectionRange(3, 5);
+    hide();
+    expect(get().document.root).toBe(root);
+    show();
+    expect(input()).toHaveFocus();
+    expect(input()).toHaveValue('标题\n第二行');
+    expect([input().selectionStart, input().selectionEnd]).toEqual([3, 5]);
+    fireEvent.keyDown(input(), { key: 'Escape' });
+    expect(get().document.root).toBe(root);
+    expect(get().history.past).toHaveLength(0);
+  });
+
+  it('keeps word selection in a note and commits once on a switch while offscreen', () => {
+    const { get, root, hide } = virtualEditor('note');
+    type('复习\n要点');
+    fireEvent.doubleClick(input());
+    expect(get().editingNoteNodeId).toBe(root.id);
+    expect(get().editingNodeId).toBeNull();
+    hide();
+    act(() => get().setCurrentView('outline'));
+    expect(get().document.root.note).toBe('复习\n要点');
+    expect(get()._documentVersion).toBe(1);
+  });
+
+  it('saves a detached title when the user finishes editing, but never revives discarded edits', () => {
+    const { get, root, hide, show } = virtualEditor('text');
+    type('暂存');
+    hide();
+    act(() => get().setEditingNodeId(null));
+    expect(get().document.root.text).toBe('暂存');
+    act(() => get().setEditingNodeId(root.id));
+    show();
+    type('丢弃');
+    hide();
+    act(() => get().destroy());
+    act(() => get().setEditingNodeId(null));
+    expect(get().document.root.text).toBe('暂存');
+  });
+
   it('keeps the draft focused while adding siblings and children and inserting a line at the selection', () => {
     const { get } = setup();
     expect(button('同级')).toBeDisabled();
@@ -91,6 +146,53 @@ describe('canvas topic editing', () => {
     expect(button('子级')).toBeEnabled();
     fireEvent.keyDown(input(), { key: 'Enter' });
     expect(get().document.root.children[1].id).toBe(get().editingNodeId);
+  });
+
+  it.each(['Escape', 'blur', 'draft'])('cancels an uncommitted topic on %s without an undo step', exit => {
+    const { get, id } = setup(true);
+    const before = get();
+    fireEvent.keyDown(input(), { key: 'Enter' });
+    expect(get().document.root.children).toHaveLength(2);
+    if (exit === 'draft') type('尚未确认');
+    if (exit === 'blur') fireEvent.blur(input());
+    else fireEvent.keyDown(input(), { key: 'Escape' });
+    expect(get().history).toEqual(before.history);
+    expect(get().document.root).toBe(before.document.root);
+    expect(get().focusedNodeId).toBe(id);
+    expect(get().selection).toEqual([id]);
+    act(() => get().undo());
+    expect(get().document.root.children).toHaveLength(1);
+    expect(get().document.root.children[0].text).toBe('');
+  });
+
+  it('preserves a pending redo when a new topic is canceled', () => {
+    const { get, id } = setup(true);
+    act(() => {
+      get().undo();
+      get().setEditingNodeId(id);
+    });
+    fireEvent.keyDown(input(), { key: 'Tab' });
+    fireEvent.keyDown(input(), { key: 'Escape' });
+    act(() => get().redo());
+    expect(get().document.root.children.map(node => node.text)).toEqual(['光反应']);
+  });
+
+  it('undoes and redoes a new topic together with its first title', () => {
+    const { get } = setup(true);
+    fireEvent.keyDown(input(), { key: 'Enter' });
+    type('光合作用');
+    fireEvent.blur(input());
+    act(() => get().undo());
+    expect(get().document.root.children.map(node => node.text)).toEqual(['光反应']);
+    act(() => get().redo());
+    expect(get().document.root.children.map(node => node.text)).toEqual(['光反应', '光合作用']);
+  });
+
+  it('does not roll back intervening changes when canceling an empty title', () => {
+    const { get, id } = setup();
+    act(() => get().updateNode(id, { note: '保留这条备注' }, { skipHistory: true }));
+    fireEvent.keyDown(input(), { key: 'Escape' });
+    expect(findNodeById(get().document.root, id)?.note).toBe('保留这条备注');
   });
 
   it('maps keyCode 229 and a native insertLineBreak to one new sibling while preserving pasted lines', () => {

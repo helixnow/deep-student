@@ -21,6 +21,9 @@ export interface PersistedSprintCheckpoint {
   queue: PersistedSprintQueueEntry[];
   cursor: number;
   completedRecords: SprintCompletedItemRecord[];
+  aiHelpItemIds?: string[];
+  /** An early exit may already have settled these ratings on the host. */
+  settlementPending?: boolean;
   elapsedSeconds: number;
 }
 
@@ -56,7 +59,10 @@ export function loadSprintCheckpoint(
     if (typeof parsed.dateKey !== 'string' || !parsed.dateKey.trim()) return null;
     if (!isRecord(parsed.plan) || !Array.isArray(parsed.plan.items)) return null;
     if (!Array.isArray(parsed.queue) || !Array.isArray(parsed.completedRecords)) return null;
-    if (parsed.completedRecords.length === 0) return null;
+    const aiHelpItemIds = Array.isArray(parsed.aiHelpItemIds)
+      ? parsed.aiHelpItemIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : undefined;
+    if (parsed.completedRecords.length === 0 && (!aiHelpItemIds?.length || !parsed.queue.length)) return null;
     const cursor = typeof parsed.cursor === 'number' && Number.isFinite(parsed.cursor)
       ? Math.max(0, Math.trunc(parsed.cursor))
       : 0;
@@ -75,6 +81,8 @@ export function loadSprintCheckpoint(
       queue: parsed.queue as PersistedSprintQueueEntry[],
       cursor,
       completedRecords: parsed.completedRecords as SprintCompletedItemRecord[],
+      aiHelpItemIds,
+      settlementPending: parsed.settlementPending === true,
       elapsedSeconds,
     };
   } catch {
@@ -91,7 +99,7 @@ export function saveSprintCheckpoint(
 ): void {
   if (typeof globalThis.localStorage === 'undefined') return;
   const key = getSprintCheckpointStorageKey(scopeId);
-  if (checkpoint.completedRecords.length === 0) {
+  if (checkpoint.completedRecords.length === 0 && !checkpoint.aiHelpItemIds?.length) {
     try {
       globalThis.localStorage.removeItem(key);
     } catch {
@@ -108,6 +116,8 @@ export function saveSprintCheckpoint(
     queue: checkpoint.queue,
     cursor: Math.max(0, Math.trunc(checkpoint.cursor)),
     completedRecords: checkpoint.completedRecords,
+    aiHelpItemIds: checkpoint.aiHelpItemIds,
+    settlementPending: checkpoint.settlementPending,
     elapsedSeconds: Math.max(0, Math.trunc(checkpoint.elapsedSeconds)),
   };
   try {

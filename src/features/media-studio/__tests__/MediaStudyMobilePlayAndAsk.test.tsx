@@ -39,10 +39,11 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 vi.mock('react-i18next', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react-i18next')>();
+  const englishT = stableT.bind(null);
   return {
     ...actual,
     useTranslation: () => ({
-      t: stableT,
+      t: stableI18n.language === 'en-US' ? englishT : stableT,
       i18n: stableI18n,
     }),
   };
@@ -213,6 +214,7 @@ describe('MediaStudyPage 360px mobile play fallback & Ask tab visible input (S3-
   });
 
   afterEach(() => {
+    stableI18n.language = 'zh-CN';
     cleanup();
   });
 
@@ -247,6 +249,79 @@ describe('MediaStudyPage 360px mobile play fallback & Ask tab visible input (S3-
     expect(await screen.findByTestId('mobile-study-video')).toBeInTheDocument();
     expect(dstuGetMock).toHaveBeenCalledTimes(2);
     expect(onBack).not.toHaveBeenCalled();
+  });
+
+  it('keeps the playhead, active tab and question draft when translations change', async () => {
+    const props = { resourceId: SAMPLE_VIDEO_NODE.id, isActive: true, isSmallScreen: true, titlebarTarget: null, onBack: vi.fn() };
+    const view = render(<MediaStudyPage {...props} />);
+    const player = await screen.findByTestId('mobile-study-video') as HTMLVideoElement;
+    player.currentTime = 5400.75;
+    fireEvent.click(screen.getByTestId('switch-to-ask-tab'));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '未发送的提问' } });
+    stableI18n.language = 'en-US';
+    view.rerender(<MediaStudyPage {...props} />);
+    expect(await screen.findByTestId('mobile-study-video')).toBe(player);
+    expect(player.currentTime).toBe(5400.75);
+    expect(screen.getByRole('textbox')).toHaveValue('未发送的提问');
+    expect(dstuGetMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a late playback rejection after a second play on the same element', async () => {
+    let rejectFirst!: (reason: Error) => void;
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectFirst = reject; }));
+    try {
+      render(<MediaStudyPage resourceId={SAMPLE_VIDEO_NODE.id} isActive isSmallScreen titlebarTarget={null} onBack={vi.fn()} />);
+      const button = await screen.findByTestId('central-play-btn');
+      fireEvent.click(button);
+      await act(async () => { fireEvent.click(button); });
+      await act(async () => rejectFirst(new DOMException('Late rejection', 'NotAllowedError')));
+      expect(play).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('mobile-study-video')).toHaveProperty('muted', false);
+      expect(screen.queryByTestId('media-muted-autoplay-banner')).toBeNull();
+    } finally {
+      play.mockRestore();
+    }
+  });
+
+  it('ignores preview video failures and readiness while retaining a real playback error', async () => {
+    render(<MediaStudyPage resourceId={SAMPLE_VIDEO_NODE.id} isActive isSmallScreen titlebarTarget={null} onBack={vi.fn()} />);
+    const main = await screen.findByTestId('mobile-study-video');
+    const preview = document.createElement('video');
+    preview.dataset.mediaPreview = 'true';
+    preview.src = 'blob:preview';
+    main.parentElement!.appendChild(preview);
+    Object.defineProperty(preview, 'error', { configurable: true, value: { code: 3, message: '' } });
+    await act(async () => { fireEvent.error(preview); });
+    expect.soft(screen.queryByTestId('media-playback-error-banner')).toBeNull();
+    expect.soft(showGlobalNotificationMock).not.toHaveBeenCalled();
+    Object.defineProperty(main, 'error', { configurable: true, value: { code: 3, message: '' } });
+    fireEvent.error(main);
+    const banner = screen.getByTestId('media-playback-error-banner');
+    Object.defineProperty(preview, 'error', { configurable: true, value: null });
+    fireEvent.loadedMetadata(preview);
+    expect(banner).toBeInTheDocument();
+    Object.defineProperty(main, 'error', { configurable: true, value: null });
+    fireEvent.canPlay(main);
+    expect(screen.queryByTestId('media-playback-error-banner')).toBeNull();
+  });
+
+  it('does not launch a delayed muted retry after leaving a mounted study page', async () => {
+    let rejectPlay!: (error: Error) => void;
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectPlay = reject; }));
+    try {
+      const pageProps = { resourceId: SAMPLE_VIDEO_NODE.id, isSmallScreen: true, titlebarTarget: null, onBack: vi.fn() };
+      const view = render(<MediaStudyPage {...pageProps} isActive />);
+      fireEvent.click(await screen.findByTestId('central-play-btn'));
+      view.rerender(<MediaStudyPage {...pageProps} isActive={false} />);
+      await act(async () => rejectPlay(new DOMException('No gesture', 'NotAllowedError')));
+      expect(play).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('mobile-study-video')).toHaveProperty('muted', false);
+      expect(screen.queryByTestId('media-muted-autoplay-banner')).toBeNull();
+    } finally {
+      play.mockRestore();
+    }
   });
 
   it('does not retry muted playback when the original player was closed while play was pending', async () => {

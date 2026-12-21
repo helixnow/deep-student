@@ -50,6 +50,7 @@ import {
   buildSnapshotAriaLabelMap,
   isPreRestoreSafetySnapshot,
   isRestorableBackup,
+  sameBackup,
   type BackupVerificationStatus,
   type BackupImportOutcome,
 } from './BackupImportDialog';
@@ -71,6 +72,9 @@ import { getBackupConfig, setBackupConfig } from '@/api/dataGovernance';
 import { AutoBackupStatusLine } from './AutoBackupStatusLine';
 import { Input } from '@/components/ui/shad/Input';
 
+// Both host catalogs also include the media referenced by Anki cards.
+type BackupAssetType = AssetType | 'anki_media';
+
 export type BackupJobOperation = 'backup' | 'tiered_backup' | 'zip_export' | 'zip_import' | 'restore';
 
 export type { BackupVerificationStatus } from './BackupImportDialog';
@@ -80,6 +84,7 @@ export type { BackupImportOutcome };
 export interface BackupTabProps {
   backups: BackupInfoResponse[];
   loading: boolean;
+  listError?: React.ReactNode;
   onCreateLocalBackup?: () => void;
   onAutomaticSnapshot?: () => void;
   onCreateBackup?: () => void;
@@ -89,7 +94,7 @@ export interface BackupTabProps {
     useTiered: boolean;
     tiers?: BackupTier[];
     includeAssets?: boolean;
-    assetTypes?: AssetType[];
+    assetTypes?: BackupAssetType[];
     /** 可选 E2EE 备份密码：提供后导出加密全保真换机包 */
     encryptionPassword?: string;
     /** 未加密便携 ZIP 导出时排除回收站已软删除内容（默认 true） */
@@ -109,6 +114,8 @@ export interface BackupTabProps {
   backupProgress?: BackupJobEvent | null;
   isBackupRunning?: boolean;
   onCancelBackup?: () => void;
+  onCancelRestorePreflight?: () => void;
+  cancelState?: 'requesting' | 'requested' | 'failed' | null;
   /** 当前后台任务的操作类型（用于正确展示文案） */
   currentJobOperation?: BackupJobOperation | null;
   // 可恢复任务相关
@@ -122,7 +129,7 @@ export interface BackupTabProps {
   onRestoreNow?: () => void;
   onRestoreLater?: () => void;
   // 备份验证详细结果
-  verifyResult?: BackupVerifyResponse | null;
+  verifyResult?: (BackupVerifyResponse & { snapshotId?: string }) | null;
   showVerifyDialog?: boolean;
   onCloseVerifyDialog?: () => void;
   // 备份验证状态映射（backup_id -> status）
@@ -405,9 +412,85 @@ const RestorePhaseIndicator: React.FC<RestorePhaseIndicatorProps> = ({ phase, pr
   );
 };
 
+// Both local entry points wait for import completion inside a modal. Keep
+// progress and cancellation in the same focus scope as the active task.
+export function BackupProgressPanel({
+  backupProgress: progress, currentJobOperation: operation, onCancelBackup, cancelState,
+}: Pick<BackupTabProps, 'backupProgress' | 'currentJobOperation' | 'onCancelBackup' | 'cancelState'>) {
+  const { t, i18n } = useTranslation(['data', 'common']);
+  const title = operation === 'zip_export' ? t('data:governance.export_in_progress')
+    : operation === 'zip_import' ? t('data:governance.import_in_progress')
+    : operation === 'restore' ? t('data:governance.restore_in_progress')
+    : t('data:governance.backup_in_progress');
+  const message = localizeBackupProgressMessage(progress?.message, t, i18n?.language);
+  const phase = progress?.phase ? localizeBackupStage(progress.phase, t) : '';
+  const percent = progress && Number.isFinite(progress.progress)
+    ? Math.min(100, Math.max(0, Math.round(progress.progress))) : undefined;
+  const cancelling = cancelState === 'requesting' || cancelState === 'requested';
+
+  return (
+    <div
+      data-testid="active-backup-progress-panel"
+      className="min-w-0 space-y-3 rounded-lg border border-primary/30 bg-primary/5 p-4 [overflow-wrap:anywhere]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <CircleNotch size={16} className="shrink-0 animate-spin text-primary" />
+          <span className="text-sm font-medium">{title}</span>
+        </div>
+        {progress?.cancellable && onCancelBackup && (
+          <DsButton
+            variant="outline"
+            size="sm"
+            onClick={onCancelBackup}
+            disabled={cancelling}
+            className="!text-destructive"
+          >
+            <XCircle className="mr-1 h-4 w-4" />
+            {t('common:cancel')}
+          </DsButton>
+        )}
+      </div>
+      {message && <p className="text-xs text-muted-foreground">{message}</p>}
+      {cancelState === 'failed' && <p role="alert" className="text-xs text-destructive">{t('data:governance.backup_cancel_failed')}</p>}
+      {operation === 'restore' && progress && (
+        <div className="rounded-md bg-background/50 p-2 text-xs text-muted-foreground">
+          <RestorePhaseIndicator phase={progress.phase} progress={progress.progress} message={progress.message} t={t} />
+        </div>
+      )}
+      <div className="space-y-1 text-xs tabular-nums text-muted-foreground">
+        <div className="flex justify-between gap-2">
+          <span role="status">{cancelState === 'requested' ? t('data:governance.backup_cancel_requested') : phase}</span>
+          {percent !== undefined && <span>{percent}%</span>}
+        </div>
+        <div
+          role="progressbar"
+          aria-label={title}
+          aria-valuenow={percent}
+          className="h-2 overflow-hidden rounded-full bg-secondary"
+        >
+          {percent !== undefined && (
+            <div className="h-full bg-primary transition-[width] duration-300 ease-out motion-reduce:transition-none"
+              style={{ width: `${percent}%` }} />
+          )}
+        </div>
+        <div className="flex flex-wrap justify-between gap-x-2">
+          {progress && progress.total_items > 0 && (
+            <span>{progress.processed_items} / {progress.total_items} {t('data:governance.items')}</span>
+          )}
+          {progress?.eta_seconds != null && progress.eta_seconds > 0 && (
+            <span>{t('data:governance.eta')}: {formatDuration(progress.eta_seconds * 1000)}</span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export const BackupTab: React.FC<BackupTabProps> = ({
   backups,
   loading,
+  listError,
   onCreateLocalBackup,
   onAutomaticSnapshot,
   onCreateBackup,
@@ -420,6 +503,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   backupProgress,
   isBackupRunning,
   onCancelBackup,
+  onCancelRestorePreflight,
+  cancelState,
   currentJobOperation,
   resumableJobs,
   onResumeJob,
@@ -438,7 +523,10 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   const triggerCreateLocalBackup = onCreateLocalBackup ?? onCreateBackup;
   // 后台调度只由桌面主进程提供；手机 WebUI 连接桌面宿主，不应误隐藏自动备份配置。
   const isNativeMobile = !isWebUiShell() && readShellPlatform()?.kind === 'mobile';
-  const [selectedBackup, setSelectedBackup] = useState<string | null>(null);
+  const [selectedSnapshot, setSelectedSnapshot] = useState<BackupInfoResponse | null>(null);
+  const selectedBackup = selectedSnapshot?.path;
+  const currentSnapshot = selectedSnapshot && backups.find(item => sameBackup(selectedSnapshot, item));
+  const listBusy = loading || isBackupRunning || Boolean(listError);
 
   // 备份设置状态
   const [backupConfig, setBackupConfigState] = useState<BackupConfig | null>(null);
@@ -600,6 +688,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
     { value: 'videos' as AssetType, label: t('settings:data_governance.asset_types.videos'), icon: <FileVideo className="h-4 w-4" /> },
     { value: 'textbooks' as AssetType, label: t('settings:data_governance.asset_types.textbooks'), icon: <Folder className="h-4 w-4" /> },
     { value: 'pdf_ocr_sessions' as AssetType, label: t('settings:data_governance.asset_types.pdf_ocr_sessions'), icon: <FileText className="h-4 w-4" /> },
+    { value: 'anki_media' as const, label: t('settings:data_governance.asset_types.anki_media'), icon: <Image className="h-4 w-4" /> },
   ], [t]);
   const [actionType, setActionType] = useState<'delete' | 'restore' | 'export' | null>(null);
   // 分层备份状态
@@ -611,9 +700,10 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   // 使默认分层导出覆盖 vfs_blobs（文件库原始文件）等重要资产目录；用户仍可自由增减。
   const [selectedTiers, setSelectedTiers] = useState<BackupTier[]>(['core', 'important']);
   const [includeAssets, setIncludeAssets] = useState(true);
-  const [selectedAssetTypes, setSelectedAssetTypes] = useState<AssetType[]>(() => ASSET_TYPES.map(a => a.value));
+  const [selectedAssetTypes, setSelectedAssetTypes] = useState<BackupAssetType[]>(() => ASSET_TYPES.map(a => a.value));
   const [compressionLevel, setCompressionLevel] = useState(6);
   const [isActionRunning, setIsActionRunning] = useState(false);
+  const checkingRestore = isActionRunning && actionType === 'restore' && !currentJobOperation;
   // 密码会影响 ZIP 中的敏感项，能否整槽恢复以宿主结果为准。
   const [encryptionPassword, setEncryptionPassword] = useState('');
   const [showImportPasswordDialog, setShowImportPasswordDialog] = useState(false);
@@ -643,7 +733,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   };
 
   const handleAction = async () => {
-    if (!selectedBackup || !actionType || isActionRunning) return;
+    if (!selectedBackup || !actionType || isActionRunning || listBusy || !currentSnapshot) return;
+    if (actionType === 'restore' && !canRestore(currentSnapshot)) return;
     if (actionType === 'export' && !validateOptionalPassword(encryptionPassword)) {
       return;
     }
@@ -668,18 +759,27 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       );
     } finally {
       setIsActionRunning(false);
-      setSelectedBackup(null);
+      setSelectedSnapshot(null);
       setActionType(null);
     }
   };
 
+  const scopeLocked = loading || isBackupRunning;
   const handleTierToggle = (tier: BackupTier) => {
+    if (scopeLocked) return;
     setSelectedTiers((prev) =>
       prev.includes(tier) ? prev.filter((t) => t !== tier) : [...prev, tier]
     );
   };
 
-  const handleAssetTypeToggle = (assetType: AssetType) => {
+  // storage-mobile intersects asset types with the enabled tiers. Never add
+  // Important implicitly to gain file access: it would also select llm_usage.
+  const assetAvailable = (type: BackupAssetType) => !isNativeMobile
+    || selectedTiers.includes(type === 'audio' || type === 'videos' ? 'large_assets' : 'important');
+  const availableAssets = ASSET_TYPES.filter(asset => assetAvailable(asset.value));
+  const effectiveAssets = selectedAssetTypes.filter(assetAvailable);
+  const handleAssetTypeToggle = (assetType: BackupAssetType) => {
+    if (scopeLocked || !assetAvailable(assetType)) return;
     setSelectedAssetTypes((prev) =>
       prev.includes(assetType)
         ? prev.filter((t) => t !== assetType)
@@ -688,8 +788,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   };
 
   // Empty assetTypes means all on the host. Never send that sentinel for a deselected list.
-  const hasSelectedAssets = includeAssets && selectedAssetTypes.length > 0;
-  const tieredSelectionCoversVfsBlobs = hasSelectedAssets && selectedAssetTypes.includes('vfs_blobs');
+  const hasSelectedAssets = includeAssets && effectiveAssets.length > 0;
+  const tieredSelectionCoversVfsBlobs = hasSelectedAssets && effectiveAssets.includes('vfs_blobs');
   const databaseGroups: [BackupTier, string][] = [
     ['core', 'chat_v2, vfs, mistakes'],
     ['important', 'llm_usage'],
@@ -697,7 +797,9 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   const selectedDatabases = databaseGroups.filter(([tier]) => selectedTiers.includes(tier));
   const omittedDatabases = databaseGroups.filter(([tier]) => !selectedTiers.includes(tier));
 
+  const emptyMobileSelection = isNativeMobile && !selectedDatabases.length && !hasSelectedAssets;
   const handleBackupAndExport = () => {
+    if (scopeLocked || (useTieredBackup && emptyMobileSelection)) return;
     if (useTieredBackup && selectedTiers.length === 0) {
       showGlobalNotification(
         'warning',
@@ -715,8 +817,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       useTiered: useTieredBackup,
       tiers: useTieredBackup ? selectedTiers : undefined,
       includeAssets: useTieredBackup ? hasSelectedAssets : true,
-      assetTypes: useTieredBackup && hasSelectedAssets && selectedAssetTypes.length < ASSET_TYPES.length
-        ? selectedAssetTypes : undefined,
+      assetTypes: useTieredBackup && hasSelectedAssets && effectiveAssets.length < ASSET_TYPES.length
+        ? effectiveAssets : undefined,
       encryptionPassword: encryptionPassword || undefined,
       ...(!encryptionPassword && !excludeTrash ? { excludeTrash: false } : {}),
     });
@@ -750,7 +852,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   // 恢复入口的前置校验：桌面表格行与移动卡片共用
   const handleRestoreClick = (backup: BackupInfoResponse) => {
     if (!canRestore(backup)) return;
-    setSelectedBackup(backup.path);
+    setSelectedSnapshot(backup);
     setActionType('restore');
   };
 
@@ -856,12 +958,14 @@ export const BackupTab: React.FC<BackupTabProps> = ({
     [t],
   );
 
-  const localizedProgressMessage = backupProgress?.message
-    ? localizeBackupProgressMessage(backupProgress.message, t, i18n?.language)
-    : '';
-  const localizedProgressStage = backupProgress?.phase
-    ? localizeBackupStage(backupProgress.phase, t)
-    : '';
+  const progressPanel = isBackupRunning && currentJobOperation ? (
+    <BackupProgressPanel
+      backupProgress={backupProgress}
+      currentJobOperation={currentJobOperation}
+      onCancelBackup={onCancelBackup}
+      cancelState={cancelState}
+    />
+  ) : null;
 
   return (
     <div className="space-y-8">
@@ -873,11 +977,11 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             {t('data:governance.resumable_jobs_title')}
           </div>
           {resumableJobs.map(job => (
-            <div key={job.job_id} className="flex items-center justify-between text-sm">
+            <div key={job.job_id} className="flex flex-wrap items-center justify-between gap-2 text-sm [overflow-wrap:anywhere]">
               <span className="text-muted-foreground">
                 {job.kind === 'export' ? t('data:governance.export') : t('data:governance.import')} - {localizeBackupStage(job.phase, t)} ({Math.round(job.progress)}%)
               </span>
-              <DsButton size="sm" variant="outline" className="[@media(pointer:coarse)]:!min-h-11" onClick={() => handleResumeJob(job)}>
+              <DsButton size="sm" variant="outline" disabled={loading} onClick={() => handleResumeJob(job)}>
                 <Play className="h-3 w-3 mr-1" />
                 {t('data:governance.resume')}
               </DsButton>
@@ -886,75 +990,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
         </div>
       )}
 
-      {/* 备份进度显示 */}
-      {isBackupRunning && backupProgress && (
-        <div
-          data-testid="active-backup-progress-panel"
-          className="rounded-lg border border-primary/30 bg-primary/5 p-4 space-y-3"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <CircleNotch size={16} className="animate-spin text-primary" />
-              <span className="font-medium text-sm">
-                {currentJobOperation === 'zip_export'
-                  ? t('data:governance.export_in_progress')
-                  : currentJobOperation === 'zip_import'
-                  ? t('data:governance.import_in_progress')
-                  : currentJobOperation === 'restore'
-                  ? t('data:governance.restore_in_progress')
-                  : t('data:governance.backup_in_progress')}
-              </span>
-              {localizedProgressMessage && (
-                <span className="text-xs text-muted-foreground">- {localizedProgressMessage}</span>
-              )}
-            </div>
-            {backupProgress.cancellable && onCancelBackup && (
-              <DsButton
-                variant="outline"
-                size="sm"
-                onClick={onCancelBackup}
-                className="!text-destructive [@media(pointer:coarse)]:!min-h-11"
-              >
-                <XCircle className="h-4 w-4 mr-1" />
-                {t('common:cancel')}
-              </DsButton>
-            )}
-          </div>
-
-          {/* Task 2: 恢复操作阶段详细信息 */}
-          {currentJobOperation === 'restore' && (
-            <div className="text-xs text-muted-foreground bg-background/50 rounded-md p-2 space-y-1">
-              <RestorePhaseIndicator phase={backupProgress.phase} progress={backupProgress.progress} message={backupProgress.message} t={t} />
-            </div>
-          )}
-
-          {/* 进度条 */}
-          <div className="space-y-1">
-            <div className="flex justify-between text-xs text-muted-foreground">
-              <span>{localizedProgressStage}</span>
-              <span>{Math.round(backupProgress.progress)}%</span>
-            </div>
-            <div className="h-2 bg-secondary rounded-full overflow-hidden">
-              <div
-                className="h-full bg-primary transition-all duration-300 ease-out"
-                style={{ width: `${backupProgress.progress}%` }}
-              />
-            </div>
-            <div className="flex justify-between text-xs text-muted-foreground">
-              {backupProgress.total_items > 0 && (
-                <span>
-                  {backupProgress.processed_items} / {backupProgress.total_items} {t('data:governance.items')}
-                </span>
-              )}
-              {backupProgress.eta_seconds != null && backupProgress.eta_seconds > 0 && (
-                <span>
-                  {t('data:governance.eta')}: {formatDuration(backupProgress.eta_seconds * 1000)}
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      {!showImportPasswordDialog && progressPanel}
 
       {isNativeMobile && <MobileIsolatedFiles disabled={loading || isBackupRunning} />}
 
@@ -986,37 +1022,34 @@ export const BackupTab: React.FC<BackupTabProps> = ({
           )}
 
           <div className="space-y-3">
-          <div className="flex items-center gap-2 [@media(pointer:coarse)]:min-h-11">
+          <div className="flex items-center gap-2 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">
             <Checkbox
               id="add-to-backup-list"
-              className="relative [@media(pointer:coarse)]:before:content-[''] [@media(pointer:coarse)]:before:absolute [@media(pointer:coarse)]:before:-inset-3.5"
               checked={addToBackupList}
               onCheckedChange={(checked) => setAddToBackupList(checked === true)}
               disabled={loading || isBackupRunning}
             />
-            <Label htmlFor="add-to-backup-list" className="flex items-center text-sm cursor-pointer [@media(pointer:coarse)]:min-h-11">
+            <Label htmlFor="add-to-backup-list" className="flex items-center text-sm cursor-pointer [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">
               {t('data:governance.add_to_backup_list')}
             </Label>
           </div>
 
-          <div className="flex items-center gap-2 [@media(pointer:coarse)]:min-h-11">
+          <div className="flex items-center gap-2 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">
             <Checkbox
               id="use-tiered-backup"
-              className="relative [@media(pointer:coarse)]:before:content-[''] [@media(pointer:coarse)]:before:absolute [@media(pointer:coarse)]:before:-inset-3.5"
               checked={useTieredBackup}
               onCheckedChange={(checked) => setUseTieredBackup(checked === true)}
               disabled={loading || isBackupRunning}
             />
-            <Label htmlFor="use-tiered-backup" className="flex items-center text-sm cursor-pointer [@media(pointer:coarse)]:min-h-11">
+            <Label htmlFor="use-tiered-backup" className="flex items-center text-sm cursor-pointer [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">
               {t('data:governance.use_tiered_backup')}
             </Label>
           </div>
 
           <div className="space-y-1">
-            <div className="flex items-center gap-2 [@media(pointer:coarse)]:min-h-11">
+            <div className="flex items-center gap-2 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">
               <Checkbox
                 id="exclude-trash-backup"
-                className="relative [@media(pointer:coarse)]:before:content-[''] [@media(pointer:coarse)]:before:absolute [@media(pointer:coarse)]:before:-inset-3.5"
                 checked={hasPasswordInput ? false : excludeTrash}
                 onCheckedChange={(checked) => setExcludeTrash(checked === true)}
                 disabled={loading || isBackupRunning || hasPasswordInput}
@@ -1024,7 +1057,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               <Label
                 htmlFor="exclude-trash-backup"
                 className={cn(
-                  'flex items-center text-sm [@media(pointer:coarse)]:min-h-11',
+                  'flex items-center text-sm [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
                   hasPasswordInput ? 'cursor-not-allowed text-muted-foreground' : 'cursor-pointer',
                 )}
               >
@@ -1065,9 +1098,15 @@ export const BackupTab: React.FC<BackupTabProps> = ({
         {useTieredBackup && (
           <div className="space-y-4 pl-4 border-l-2 border-border/40">
             <div className="text-sm text-foreground space-y-1" aria-live="polite">
-              <p>{t('data:governance.tiered_backup_honest_note')}</p>
-              <p>{t('data:governance.tiered_backup_fixed_items')}</p>
-              {addToBackupList && !isValidEncryptionPassword && (
+              {isNativeMobile ? (
+                <p>{t('data:governance.mobile_backup_asset_tiers')}</p>
+              ) : (
+                <>
+                  <p>{t('data:governance.tiered_backup_honest_note')}</p>
+                  <p>{t('data:governance.tiered_backup_fixed_items')}</p>
+                </>
+              )}
+              {!isNativeMobile && addToBackupList && !isValidEncryptionPassword && (
                 <p>{t('data:governance.tiered_backup_local_only')}</p>
               )}
               <p>{t('data:governance.backup_databases_selected', {
@@ -1078,6 +1117,9 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   names: omittedDatabases.map(([, names]) => names).join(', '),
                 })}</p>
               )}
+              {emptyMobileSelection && selectedTiers.length > 0 && (
+                <p role="alert">{t('data:governance.mobile_backup_empty')}</p>
+              )}
               {selectedTiers.length === 0 && <p>{t('data:governance.tiered_backup_select_tier_first')}</p>}
             </div>
             {!tieredSelectionCoversVfsBlobs && (
@@ -1085,13 +1127,13 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                 <Warning size={16} className="mt-0.5 shrink-0 text-warning" aria-hidden />
                 <div>
                   <p>{t('data:governance.tiered_backup_vfs_blobs_missing_warning')}</p>
-                  <p>{t(includeAssets
+                  {assetAvailable('vfs_blobs') && <p>{t(includeAssets
                     ? 'data:governance.tiered_backup_select_originals'
-                    : 'data:governance.tiered_backup_assets_disabled_warning')}</p>
+                    : 'data:governance.tiered_backup_assets_disabled_warning')}</p>}
                 </div>
               </div>
             )}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] gap-3">
               {BACKUP_TIERS.map((tier) => (
                 <div
                   key={tier.value}
@@ -1103,6 +1145,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   onClick={() => handleTierToggle(tier.value)}
                 >
                   <Checkbox
+                    disabled={scopeLocked}
                     aria-label={tier.label}
                     checked={selectedTiers.includes(tier.value)}
                     onClick={(e) => e.stopPropagation()}
@@ -1126,6 +1169,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                 </p>
               </div>
               <Switch
+                disabled={scopeLocked}
                 checked={includeAssets}
                 onCheckedChange={setIncludeAssets}
                 aria-label={t('data:governance.include_assets')}
@@ -1135,11 +1179,12 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             {includeAssets && (
               <div className="space-y-3">
                 <Label className="text-sm font-medium text-foreground">
-                  {t('data:governance.select_asset_types')} ({selectedAssetTypes.length}/{ASSET_TYPES.length})
+                  {t('data:governance.select_asset_types')} ({effectiveAssets.length}/{availableAssets.length})
                 </Label>
-                <Label className="flex items-center min-h-11 gap-2 cursor-pointer text-sm">
+                <Label className="flex items-center min-h-[var(--touch-target-size)] gap-2 cursor-pointer text-sm">
                   <Checkbox
-                    checked={selectedAssetTypes.length === ASSET_TYPES.length}
+                    checked={availableAssets.length > 0 && effectiveAssets.length === availableAssets.length}
+                    disabled={scopeLocked || !availableAssets.length}
                     onCheckedChange={(all) => setSelectedAssetTypes(all ? ASSET_TYPES.map(a => a.value) : [])}
                   />
                   {t('data:governance.all_asset_types')}
@@ -1148,8 +1193,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   {ASSET_TYPES.map((asset) => (
                     <div
                       key={asset.value}
-                      className={`flex items-center gap-2 p-2 [@media(pointer:coarse)]:min-h-11 rounded-md border cursor-pointer transition-colors ${
-                        selectedAssetTypes.includes(asset.value)
+                      className={`flex items-center gap-2 p-2 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] rounded-md border cursor-pointer transition-colors ${
+                        effectiveAssets.includes(asset.value)
                           ? 'border-primary/50 bg-primary/5'
                           : 'border-border/60 hover:border-border hover:bg-[color:var(--sidebar-quiet-hover)]'
                       }`}
@@ -1157,12 +1202,13 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                     >
                       <Checkbox
                         aria-label={asset.label}
-                        checked={selectedAssetTypes.includes(asset.value)}
+                        disabled={scopeLocked || !assetAvailable(asset.value)}
+                        checked={effectiveAssets.includes(asset.value)}
                         onClick={(e) => e.stopPropagation()}
                         onCheckedChange={() => handleAssetTypeToggle(asset.value)}
                       />
                       {asset.icon}
-                      <span className="text-sm text-foreground">{asset.label}</span>
+                      <span className="min-w-0 text-sm text-foreground [overflow-wrap:anywhere]">{asset.label}</span>
                     </div>
                   ))}
                 </div>
@@ -1177,6 +1223,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               {t('data:governance.compression_level')}
             </Label>
             <AppSelect
+              ariaLabel={t('data:governance.compression_level')}
               value={String(compressionLevel)}
               onValueChange={(v) => setCompressionLevel(Number(v))}
               options={[
@@ -1199,7 +1246,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               size="sm"
               onClick={triggerCreateLocalBackup}
               disabled={loading || isBackupRunning}
-              className="rounded-xl border-border/70 bg-background/60 px-4 font-medium text-foreground hover:bg-background/90 [@media(pointer:coarse)]:!h-11"
+              className="rounded-xl border-border/70 bg-background/60 px-4 font-medium text-foreground hover:bg-background/90"
             >
               {isBackupRunning && currentJobOperation === 'backup' ? (
                 <CircleNotch size={16} className="mr-2 animate-spin" />
@@ -1213,8 +1260,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             variant="primary"
             size="sm"
             onClick={handleBackupAndExport}
-            disabled={loading || isBackupRunning || (useTieredBackup && !selectedTiers.length)}
-            className="rounded-xl border-primary/40 bg-primary/15 px-4 font-medium text-primary hover:bg-primary/25 [@media(pointer:coarse)]:!h-11"
+            disabled={scopeLocked || (useTieredBackup && (!selectedTiers.length || emptyMobileSelection))}
+            className="rounded-xl border-primary/40 bg-primary/15 px-4 font-medium text-primary hover:bg-primary/25"
           >
             {isBackupRunning && currentJobOperation === 'zip_export' ? (
               <CircleNotch size={16} className="mr-2 animate-spin" />
@@ -1231,7 +1278,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               setShowImportPasswordDialog(true);
             }}
             disabled={loading || isBackupRunning}
-            className="rounded-xl border-border/70 bg-background/60 px-4 text-foreground hover:bg-background/90 [@media(pointer:coarse)]:!h-11"
+            className="rounded-xl border-border/70 bg-background/60 px-4 text-foreground hover:bg-background/90"
           >
             <Upload className="h-4 w-4 mr-1.5" />
             {t('data:governance.import_button')}
@@ -1260,7 +1307,6 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             <DsButton
               variant="outline"
               size="sm"
-              className="[@media(pointer:coarse)]:!min-h-11"
               onClick={() => void loadBackupConfig(true)}
             >
               <ArrowClockwise size={14} className="mr-1.5" />
@@ -1345,7 +1391,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   step={1}
                   aria-describedby={`${retentionId}-hint`}
                   aria-invalid={retentionInvalid && retentionDraft !== null}
-                  className="w-20 h-8 [@media(pointer:coarse)]:h-11 text-sm"
+                  className="w-20 h-8 [@media(pointer:coarse)]:h-[var(--touch-target-size)] text-sm"
                   value={retentionDraft ?? String(backupConfig.maxBackupCount ?? '')}
                   placeholder={t('data:governance.max_backup_count_unlimited')}
                   readOnly={configSaving}
@@ -1413,6 +1459,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
           description={t('data:governance.backup_list_desc')}
         />
 
+        {listError}
         {backups.some(backup => verificationOf(backup) === 'failed' && !backup.anki_media_missing) && (
           <p role="status" className="flex items-start gap-2 rounded-lg bg-destructive/10 p-3 text-xs text-destructive">
             <Warning size={16} className="mt-0.5 shrink-0" />
@@ -1470,9 +1517,10 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                       <DsButton
                         variant="ghost"
                         size="sm"
-                        className="h-7 w-7 p-0 max-md:min-h-11 max-md:min-w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                        iconOnly
+                        className="lg:h-7 lg:w-7"
                         onClick={() => onVerifyBackup(backup.path)}
-                        disabled={isBackupRunning}
+                        disabled={listBusy}
                         title={t('data:governance.verify')}
                         aria-label={resolveSnapshotActionAriaLabel(
                           'data:governance.verify_snapshot_aria',
@@ -1485,12 +1533,13 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                       <DsButton
                         variant="ghost"
                         size="sm"
-                        className="h-7 w-7 p-0 max-md:min-h-11 max-md:min-w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                        iconOnly
+                        className="lg:h-7 lg:w-7"
                         onClick={() => {
-                          setSelectedBackup(backup.path);
+                          setSelectedSnapshot(backup);
                           setActionType('export');
                         }}
-                        disabled={isBackupRunning}
+                        disabled={listBusy}
                         title={t('data:governance.export_zip')}
                         aria-label={resolveSnapshotActionAriaLabel(
                           'data:governance.export_zip_snapshot_aria',
@@ -1503,9 +1552,9 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                       <DsButton
                         variant="ghost"
                         size="sm"
-                        className="h-7 gap-1 px-2 whitespace-nowrap shrink-0 max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
+                        className="lg:h-7 gap-1 px-2 whitespace-nowrap shrink-0"
                         onClick={() => handleRestoreClick(backup)}
-                        disabled={isBackupRunning || !canRestore(backup)}
+                        disabled={listBusy || !canRestore(backup)}
                         title={restoreHint(backup)}
                         aria-label={resolveSnapshotActionAriaLabel(
                           'data:governance.restore_snapshot_aria',
@@ -1519,12 +1568,13 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                       <DsButton
                         variant="ghost"
                         size="sm"
-                        className="h-7 w-7 p-0 max-md:min-h-11 max-md:min-w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11 text-destructive hover:text-destructive hover:bg-destructive/10"
+                        iconOnly
+                        className="lg:h-7 lg:w-7 text-destructive hover:text-destructive hover:bg-destructive/10"
                         onClick={() => {
-                          setSelectedBackup(backup.path);
+                          setSelectedSnapshot(backup);
                           setActionType('delete');
                         }}
-                        disabled={isBackupRunning}
+                        disabled={listBusy}
                         title={t('common:actions.delete')}
                         aria-label={resolveSnapshotActionAriaLabel(
                           'data:governance.delete_snapshot_aria',
@@ -1539,7 +1589,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                 </TableRow>
                 );
               })}
-              {backups.length === 0 && (
+              {!listError && backups.length === 0 && (
                 <TableRow>
                   <TableCell colSpan={6} className="text-center text-muted-foreground py-8">
                     {loading ? (
@@ -1589,7 +1639,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   variant="ghost"
                   size="icon"
                   onClick={() => onVerifyBackup(backup.path)}
-                  disabled={isBackupRunning}
+                  disabled={listBusy}
                   aria-label={resolveSnapshotActionAriaLabel(
                     'data:governance.verify_snapshot_aria',
                     'data:governance.verify',
@@ -1602,10 +1652,10 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   variant="ghost"
                   size="icon"
                   onClick={() => {
-                    setSelectedBackup(backup.path);
+                    setSelectedSnapshot(backup);
                     setActionType('export');
                   }}
-                  disabled={isBackupRunning}
+                  disabled={listBusy}
                   aria-label={resolveSnapshotActionAriaLabel(
                     'data:governance.export_zip_snapshot_aria',
                     'data:governance.export_zip',
@@ -1617,9 +1667,9 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                 <DsButton
                   variant="ghost"
                   size="sm"
-                  className="gap-1 px-2 whitespace-nowrap shrink-0 [@media(pointer:coarse)]:!min-h-11"
+                  className="gap-1 px-2 whitespace-nowrap shrink-0"
                   onClick={() => handleRestoreClick(backup)}
-                  disabled={isBackupRunning || !canRestore(backup)}
+                  disabled={listBusy || !canRestore(backup)}
                   title={restoreHint(backup)}
                   aria-label={resolveSnapshotActionAriaLabel(
                     'data:governance.restore_snapshot_aria',
@@ -1636,10 +1686,10 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   size="icon"
                   className="text-destructive hover:text-destructive hover:bg-destructive/10"
                   onClick={() => {
-                    setSelectedBackup(backup.path);
+                    setSelectedSnapshot(backup);
                     setActionType('delete');
                   }}
-                  disabled={isBackupRunning}
+                  disabled={listBusy}
                   aria-label={resolveSnapshotActionAriaLabel(
                     'data:governance.delete_snapshot_aria',
                     'common:actions.delete',
@@ -1654,7 +1704,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               </div>
             </div>
           ))}
-          {backups.length === 0 && (
+          {!listError && backups.length === 0 && (
             <div className="rounded-md border border-border/40 py-8 text-center text-muted-foreground">
               {loading ? (
                 <div className="flex items-center justify-center gap-2">
@@ -1671,9 +1721,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
 
       {/* 确认对话框 */}
       {(() => {
-        const selectedBackupInfo = selectedBackup
-          ? backups.find((b) => b.path === selectedBackup) ?? null
-          : null;
+        const selectedBackupInfo = selectedSnapshot;
         const snapshotName = selectedBackup
           ? selectedBackup.split(/[/\\]/).filter(Boolean).pop() || selectedBackup
           : '-';
@@ -1686,12 +1734,14 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             ? selectedBackupInfo.databases
                 .map((dbId) => getDatabaseDisplayName(dbId, t))
                 .join(listSep)
-            : t('data:governance.full');
+            : t('data:governance.legacy_unknown');
         return (
           <DsAlertDialog
-            open={selectedBackup !== null && actionType !== null}
+            open={Boolean(selectedBackup && actionType)}
             onOpenChange={() => {
-              setSelectedBackup(null);
+              if (checkingRestore) onCancelRestorePreflight?.();
+              else if (isActionRunning) return;
+              setSelectedSnapshot(null);
               setActionType(null);
             }}
             title={
@@ -1729,8 +1779,9 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                 : 'primary'
             }
             onConfirm={handleAction}
-            loading={isActionRunning}
-            disabled={isActionRunning}
+            loading={isActionRunning && !checkingRestore}
+            disabled={isActionRunning || listBusy || !currentSnapshot
+              || (actionType === 'restore' && !canRestore(currentSnapshot))}
           >
             {selectedBackup && (
               <div
@@ -1743,6 +1794,15 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                     time: snapshotTime,
                   })}
                 </p>
+                {checkingRestore && (
+                  <p role="status" className="flex items-center gap-2">
+                    <CircleNotch size={14} className="animate-spin" />
+                    {t('data:governance.backup_stage_prepare')}
+                  </p>
+                )}
+                {(!currentSnapshot || listError) && (
+                  <p role="alert" className="text-destructive">{t('data:backup_import.error_get_backup_info')}</p>
+                )}
                 {actionType === 'restore' && (
                   <>
                     <p>
@@ -1770,25 +1830,24 @@ export const BackupTab: React.FC<BackupTabProps> = ({
           setShowImportPasswordDialog(open);
           if (!open) setResumeImportJobId(null);
         }}
+        progressPanel={progressPanel}
         resumeImportJobId={resumeImportJobId}
         onImportZip={onImportZip}
         onResumeJob={onResumeJob}
       />
 
       {/* Task 3: 恢复完成后重启提示对话框（强制重启，不展示无效关闭按钮与遮罩点击） */}
-      <DsDialog open={showRestartDialog} onOpenChange={() => undefined} showClose={false} closeOnOverlay={false}>
+      <DsDialog open={showRestartDialog} aria-label={t('data:governance.restore_complete_title')} onOpenChange={() => undefined} showClose={false} closeOnOverlay={false}>
         <DsDialogHeader>
           <DsDialogTitle className="flex items-center gap-2">
             <CheckCircle size={20} className="text-success" />
             {t('data:governance.restore_complete_title')}
           </DsDialogTitle>
-          <DsDialogDescription>
-            <p>{t('data:governance.restore_complete_desc')}</p>
-            <p className="text-warning font-medium mt-1">{t('data:governance.restore_save_work_warning')}</p>
-          </DsDialogDescription>
+          <DsDialogDescription>{t('data:governance.restore_complete_desc')}</DsDialogDescription>
+          <p className="text-sm font-medium text-warning">{t('data:governance.restore_save_work_warning')}</p>
         </DsDialogHeader>
         <DsDialogFooter>
-          <DsButton variant="primary" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={onRestartNow}>
+          <DsButton variant="primary" size="sm" onClick={onRestartNow}>
             <ArrowCounterClockwise size={16} className="mr-2" />
             {t('data:governance.restart_now')}
           </DsButton>
@@ -1796,22 +1855,20 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       </DsDialog>
 
       {/* 导入完成后提示恢复对话框 */}
-      <DsDialog open={showRestorePromptDialog} onOpenChange={(open) => { if (!open) onRestoreLater?.(); }}>
+      <DsDialog open={showRestorePromptDialog} aria-label={t('data:governance.import_complete_title')} onOpenChange={(open) => { if (!open) onRestoreLater?.(); }}>
         <DsDialogHeader>
           <DsDialogTitle className="flex items-center gap-2">
             <Archive className="h-5 w-5 text-primary" />
             {t('data:governance.import_complete_title')}
           </DsDialogTitle>
-          <DsDialogDescription>
-            <p>{t('data:governance.import_complete_desc')}</p>
-            <p className="text-warning font-medium mt-1">{t('data:governance.restore_save_work_warning')}</p>
-          </DsDialogDescription>
+          <DsDialogDescription>{t('data:governance.import_complete_desc')}</DsDialogDescription>
+          <p className="text-sm font-medium text-warning">{t('data:governance.restore_save_work_warning')}</p>
         </DsDialogHeader>
         <DsDialogFooter>
-          <DsButton variant="ghost" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={onRestoreLater}>
+          <DsButton variant="ghost" size="sm" onClick={onRestoreLater}>
             {t('data:governance.restore_later')}
           </DsButton>
-          <DsButton variant="primary" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={onRestoreNow}>
+          <DsButton variant="primary" size="sm" onClick={onRestoreNow}>
             <ArrowCounterClockwise size={16} className="mr-2" />
             {t('data:governance.restore_now')}
           </DsButton>
@@ -1819,7 +1876,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       </DsDialog>
 
       {/* Task 4: 备份验证结果详细对话框 */}
-      <DsDialog open={showVerifyDialog} onOpenChange={(open) => { if (!open) onCloseVerifyDialog?.(); }} maxWidth="max-w-md">
+      <DsDialog open={showVerifyDialog} aria-label={t('data:governance.verify_result_title')} onOpenChange={(open) => { if (!open) onCloseVerifyDialog?.(); }} maxWidth="max-w-md">
         <DsDialogHeader>
           <DsDialogTitle className="flex items-center gap-2">
             <Shield className="h-5 w-5" />
@@ -1831,10 +1888,10 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               : t('data:governance.verify_result_failed')}
           </DsDialogDescription>
         </DsDialogHeader>
-        <DsDialogBody overlayScroll>
-
+        <DsDialogBody>
           {verifyResult && (
-            <div className="space-y-3">
+            <div className="min-w-0 space-y-3 [overflow-wrap:anywhere]">
+              {verifyResult.snapshotId && <p className="text-sm font-medium">{verifyResult.snapshotId}</p>}
               {/* 总体状态 */}
               <div className={`flex items-center gap-2 p-2 rounded-md ${
                 verifyResult.is_valid
@@ -1935,7 +1992,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
 
         </DsDialogBody>
         <DsDialogFooter>
-          <DsButton variant="outline" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={onCloseVerifyDialog}>
+          <DsButton variant="outline" size="sm" onClick={onCloseVerifyDialog}>
             {t('common:actions.close')}
           </DsButton>
         </DsDialogFooter>

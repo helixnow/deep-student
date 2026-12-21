@@ -38,6 +38,8 @@ export type CommandCategory =
  * 采用惰性获取模式，避免集中化 Context 膨胀
  */
 export interface DependencyResolver {
+  /** 直接打开资源时，重新搜索或卸载会撤销尚未交付的导航。 */
+  signal?: AbortSignal;
   /** 获取导航函数 */
   navigate: (view: CurrentView, params?: Record<string, unknown>) => void;
   /** 获取当前视图 */

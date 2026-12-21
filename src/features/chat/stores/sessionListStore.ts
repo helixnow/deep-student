@@ -14,9 +14,15 @@ export interface SessionListStoreState {
   sessions: ChatSession[];
   groups: SessionGroup[];
   hasMoreUngrouped: boolean;
+  /** Contiguous rows read from the host, excluding chats loaded separately by ID. */
+  ungroupedOffset: number;
   isLoadingMore: boolean;
+  loadMoreError: string | null;
   isLoaded: boolean;
   loadError: string | null;
+  /** Only a successful group read (including []) is authoritative for study spaces. */
+  groupsLoaded: boolean;
+  groupLoadError: string | null;
   loadMoreUngrouped: () => Promise<void>;
   refresh: () => Promise<void>;
   /** Share an in-flight request, or reuse a recently loaded list. */
@@ -25,6 +31,11 @@ export interface SessionListStoreState {
   setSnapshot: (sessions: ChatSession[], hasMoreUngrouped?: boolean) => void;
   setSessions: (updater: StateUpdater<ChatSession[]>) => void;
   setGroups: (updater: StateUpdater<SessionGroup[]>) => void;
+}
+
+export function selectSessionListFailure(state: SessionListStoreState): 'sessions' | 'groups' | null {
+  if (state.loadError !== null) return 'sessions';
+  return state.groupLoadError !== null ? 'groups' : null;
 }
 
 const REFRESH_DEBOUNCE_MS = 120;
@@ -119,8 +130,9 @@ async function executeRefresh(): Promise<void> {
   ]);
   const { rows: grouped, error: groupedError } = readList(groupedResult, 'grouped sessions');
   const { rows: ungrouped, error: ungroupedError } = readList(ungroupedResult, 'ungrouped sessions');
-  const { rows: groups } = readList(groupsResult, 'groups');
+  const { rows: groups, error: groupLoadError } = readList(groupsResult, 'groups');
   const partitionError = ungroupedError ?? groupedError;
+  const sessionsFailed = sessionVersion === sessionsRevision && grouped === null && ungrouped === null;
 
   const previousLoadError = useSessionListStore.getState().loadError;
   let publishedLoadError: string | null = previousLoadError;
@@ -138,35 +150,33 @@ async function executeRefresh(): Promise<void> {
       const sessions = shareRows(state.sessions, rows);
       if (sessions !== state.sessions) next.sessions = sessions;
       if (ungrouped !== null) {
+        if (state.loadMoreError !== null) next.loadMoreError = null;
+        if (state.ungroupedOffset !== ungrouped.length) next.ungroupedOffset = ungrouped.length;
         const hasMore = ungrouped.length >= ungroupedLimit;
         if (hasMore !== state.hasMoreUngrouped) next.hasMoreUngrouped = hasMore;
       }
-      const nextLoadError = ungrouped === null && rows.length === 0
-        ? (ungroupedError ?? 'Failed to load the session list')
-        : null;
-      if (nextLoadError !== state.loadError) next.loadError = nextLoadError;
-      publishedLoadError = nextLoadError;
-    } else if (grouped === null && ungrouped === null) {
-      const nextLoadError = partitionError ?? 'Failed to load the session list';
-      if (nextLoadError !== state.loadError) next.loadError = nextLoadError;
-      publishedLoadError = nextLoadError;
+      if (!state.isLoaded) next.isLoaded = true;
     }
-    if (groupVersion === groupsRevision && groups !== null) {
-      const sharedGroups = shareRows(state.groups, groups);
-      if (sharedGroups !== state.groups) next.groups = sharedGroups;
+    if (sessionVersion === sessionsRevision) {
+      if (partitionError !== state.loadError) next.loadError = partitionError;
+      publishedLoadError = partitionError;
     }
-    if (!state.isLoaded && sessionVersion === sessionsRevision
-      && (grouped !== null || ungrouped !== null)) {
-      next.isLoaded = true;
+    if (groupVersion === groupsRevision) {
+      if (groups !== null) {
+        const sharedGroups = shareRows(state.groups, groups);
+        if (sharedGroups !== state.groups) next.groups = sharedGroups;
+        if (!state.groupsLoaded) next.groupsLoaded = true;
+      }
+      if (state.groupLoadError !== groupLoadError) next.groupLoadError = groupLoadError;
     }
     publishedIsLoaded = next.isLoaded ?? state.isLoaded;
     return Object.keys(next).length > 0 ? next : state;
   });
 
-  if (publishedLoadError !== previousLoadError || (grouped === null && ungrouped === null)) {
+  if (publishedLoadError !== previousLoadError || sessionsFailed) {
     emitLoadState(publishedLoadError, publishedIsLoaded);
   }
-  if (grouped === null && ungrouped === null) {
+  if (sessionsFailed) {
     throw new Error('Failed to load the session list');
   }
 }
@@ -218,7 +228,8 @@ function refreshSessionList(): Promise<void> {
 
 function ensureSessionListLoaded(): Promise<void> {
   if (refreshInFlight) return refreshInFlight;
-  if (!useSessionListStore.getState().isLoaded
+  const { isLoaded, loadError, groupLoadError } = useSessionListStore.getState();
+  if (!isLoaded || loadError !== null || groupLoadError !== null
     || Date.now() - lastRefreshStartedAt >= VISIBILITY_REFRESH_MIN_INTERVAL_MS) {
     return refreshSessionList();
   }
@@ -229,6 +240,8 @@ function handleMutation(): void {
   // Do not briefly publish the pre-mutation response before the trailing fetch.
   sessionsRevision += 1;
   groupsRevision += 1;
+  // The last subscriber can unmount before the debounced refresh runs.
+  lastRefreshStartedAt = -Infinity;
   if (refreshInFlight) refreshPending = true;
   else scheduleMutationRefresh();
 }
@@ -260,12 +273,12 @@ function loadMoreUngrouped(): Promise<void> {
   const pendingRefresh = refreshInFlight;
   loadMoreInFlight = (async () => {
     if (pendingRefresh) await pendingRefresh;
-    else if (!useSessionListStore.getState().isLoaded) await refreshSessionList();
+    else if (refreshTimer || !useSessionListStore.getState().isLoaded) await refreshSessionList();
     const state = useSessionListStore.getState();
     if (!state.hasMoreUngrouped) return;
-    useSessionListStore.setState({ isLoadingMore: true });
+    useSessionListStore.setState({ isLoadingMore: true, loadMoreError: null });
     const version = sessionsRevision;
-    const offset = state.sessions.filter((session) => !session.groupId).length;
+    const offset = state.ungroupedOffset;
     try {
       const result = await invoke<ChatSession[]>('chat_v2_list_sessions', {
         status: 'active', groupId: '', limit: SESSION_LIST_PAGE_SIZE, offset,
@@ -277,10 +290,13 @@ function loadMoreUngrouped(): Promise<void> {
         result.forEach((session) => rowsById.set(session.id, session));
         return {
           sessions: shareRows(current.sessions, [...rowsById.values()]),
+          ungroupedOffset: offset + result.length,
           hasMoreUngrouped: result.length >= SESSION_LIST_PAGE_SIZE,
         };
       });
     } catch (error: unknown) {
+      if (version !== sessionsRevision) return;
+      useSessionListStore.setState({ loadMoreError: getErrorMessage(error) });
       console.warn('[sessionListStore] Failed to load more sessions:', getErrorMessage(error));
       throw error;
     }
@@ -295,9 +311,13 @@ export const useSessionListStore = create<SessionListStoreState>()((set) => ({
   sessions: [],
   groups: [],
   hasMoreUngrouped: false,
+  ungroupedOffset: 0,
   isLoadingMore: false,
+  loadMoreError: null,
   isLoaded: false,
   loadError: null,
+  groupsLoaded: false,
+  groupLoadError: null,
   refresh: refreshSessionList,
   ensureLoaded: ensureSessionListLoaded,
   loadMoreUngrouped,
@@ -308,9 +328,11 @@ export const useSessionListStore = create<SessionListStoreState>()((set) => ({
     set((state) => {
       const sessions = shareRows(state.sessions, incoming);
       const hasMore = hasMoreUngrouped ?? state.hasMoreUngrouped;
-      return sessions === state.sessions && hasMore === state.hasMoreUngrouped && state.isLoaded && state.loadError === null
+      const ungroupedOffset = sessions.filter((session) => !session.groupId).length;
+      return sessions === state.sessions && hasMore === state.hasMoreUngrouped && state.isLoaded
+        && state.loadError === null && state.loadMoreError === null && ungroupedOffset === state.ungroupedOffset
         ? state
-        : { sessions, hasMoreUngrouped: hasMore, isLoaded: true, loadError: null };
+        : { sessions, hasMoreUngrouped: hasMore, ungroupedOffset, isLoaded: true, loadError: null, loadMoreError: null };
     });
     if (hadError) emitLoadState(null, true);
   },

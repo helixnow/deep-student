@@ -7,35 +7,40 @@
 import type { WindowRef } from '../../../kernel/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { SendContextRef, SendOptions } from '../../../../contracts/ipc/generated/_shared.ts';
-import type { ChatMessage, ChatV2Database, EditAndResendResult, RetryMessageResult } from '../api.ts';
+import type { ChatMessage, ChatV2Database, ContextSnapshot, EditAndResendResult, RetryMessageResult, Variant } from '../api.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
-import { getMessage, getSessionMessages, deleteMessage, updateMessage } from '../repository/messages.ts';
-import { clearBlockLlmContent, getMessageBlocks, updateBlock } from '../repository/blocks.ts';
-import { invalidateCompactionForMessage } from '../repository/compactions.ts';
+import { deleteMessage } from '../repository/messages.ts';
+import { readMessageEdit, saveMessageEdit, verifiedEditMessages, type MessageEdit } from '../repository/message-edit.ts';
+import { readMessageRetry, reserveMessageVersion, retryFollowingIds, verifiedRetryMessages,
+  type MessageRetry } from '../repository/message-retry.ts';
+import { getActiveCompaction, invalidateCompactionForMessage } from '../repository/compactions.ts';
 import { databaseOperation } from '../repository/errors.ts';
 import { ChatV2Error } from './error.ts';
 import { ensureSessionWritable } from './handlers.ts';
 import { errorText, type ChatLogger } from './logger.ts';
+import { newVariant } from './variant-values.ts';
 import { generateMessageId } from './message-values.ts';
 import { KILL_SWITCH_BLOCKED_MESSAGE, StreamGuard, type ChatV2State, type StreamRegistration } from './state.ts';
 import { isModelMultimodal, type BackendSendRequest, type SendModelLookup, type SendPipelinePort } from './send-message.ts';
 import type { VfsReferenceAccess } from './reference-counts.ts';
-import { contextSnapshotAllResourceIds, newContextSnapshot, sendRefToContextRef } from './context-snapshot.ts';
+import { contextSnapshotAllResourceIds, sendRefToContextRef } from './context-snapshot.ts';
 import { createUserRefsSnapshot } from './user-message-builder.ts';
+import { prepareRetryAttachments, type RetryAttachmentDeps } from './retry-attachments.ts';
 import {
   applyOriginalSkillSnapshotOverrides, applyReplayModeOverrides, filterPathMapForSendRefs,
-  findPrecedingUserMessageWithAttachments, restoreContextRefsFromSnapshot, type ContextRefRestoreDeps,
+  restoreContextRefsFromSnapshot,
 } from './context-restore.ts';
 
 /** L06 `agentSubagent.cancelWorkersDispatchedIn`; absent provider is the Rust no-op path. */
 export interface DispatchedWorkerCanceller { cancelWorkersDispatchedIn(sessionId: string, messageIds: string[]): void }
 
 export interface RetryCommandDeps {
+  deviceId?: string;
   database: ChatV2Database;
   state: ChatV2State;
   pipeline: SendPipelinePort;
   llm: SendModelLookup;
-  contextRefs: ContextRefRestoreDeps;
+  contextRefs: RetryAttachmentDeps;
   vfsRefs: VfsReferenceAccess;
   superSession(): DispatchedWorkerCanceller | undefined;
   log: ChatLogger;
@@ -61,13 +66,15 @@ function admitAndRegister(state: ChatV2State, sessionId: string): StreamRegistra
  * A rejected edit or variant write must also leave the old workers and VFS refs intact.
  */
 function rewindMessages(deps: RetryCommandDeps, sessionId: string, messageId: string,
-  action: 'edit' | 'retry', expectedFollowingIds: string[] | undefined,
+  input: { edit: MessageEdit } | MessageRetry, expectedFollowingIds: string[] | undefined,
   updateRetained?: (tx: SqlExecutor, current: ChatMessage) => void): string[] {
   const { log } = deps;
+  const action = 'edit' in input ? 'edit' : 'retry';
   const conn = databaseOperation(() => deps.database.getConnSafe());
   const { ids, resourceIds } = databaseOperation(() => conn.transaction(tx => {
     ensureSessionWritable(tx, sessionId);
-    const all = getSessionMessages(tx, sessionId);
+    const all = 'edit' in input ? verifiedEditMessages(tx, input.edit)
+      : verifiedRetryMessages(tx, input, !!updateRetained);
     const index = all.findIndex(message => message.id === messageId);
     if (index < 0) throw new ChatV2Error('MessageNotFound', messageId);
     // Legacy callers may omit the scope. An explicit [] protects a previously last reply.
@@ -132,105 +139,143 @@ function spawnPipeline(deps: RetryCommandDeps, window: WindowRef, request: Backe
   })());
 }
 
+/** Promote a legacy single answer before clearing its turn-level stop/error flags. */
+function originalVersion(reply: ChatMessage): Variant {
+  const meta = reply._meta;
+  const params = meta?.chatParams;
+  const configured = params && typeof params === 'object' && 'modelId' in params ? params.modelId : null;
+  return {
+    id: `var_v1_${reply.id}`,
+    modelId: typeof meta?.modelId === 'string' && meta.modelId ? meta.modelId
+      : typeof configured === 'string' ? configured : 'default',
+    blockIds: reply.blockIds,
+    status: meta?.stoppedByUser ? 'cancelled' : meta?.terminalError ? 'error' : 'success',
+    ...(typeof meta?.terminalError === 'string' && meta.terminalError ? { error: meta.terminalError } : {}),
+    ...(meta?.usage ? { usage: meta.usage } : {}),
+    createdAt: reply.timestamp,
+    meta: {
+      ...(meta?.executionSnapshot ? { executionSnapshot: meta.executionSnapshot } : {}),
+      ...(meta?.skillSnapshotBefore ? { skillSnapshotBefore: meta.skillSnapshotBefore } : {}),
+      ...(meta?.skillSnapshotAfter ? { skillSnapshotAfter: meta.skillSnapshotAfter } : {}),
+      ...(meta?.skillRuntimeBefore ? { skillRuntimeBefore: meta.skillRuntimeBefore } : {}),
+      ...(meta?.skillRuntimeAfter ? { skillRuntimeAfter: meta.skillRuntimeAfter } : {}),
+      versioned: true,
+    },
+  };
+}
+
+function retryOptions(options: SendOptions | null, { reply, question }: MessageRetry) {
+  // Stored snapshots predate the current IPC schema. Validate before rewinding,
+  // so a damaged skill list cannot fail later during model/tool setup.
+  try {
+    const merged = applyOriginalSkillSnapshotOverrides(applyReplayModeOverrides({ ...(options ?? {}) }),
+      reply._meta, question.message._meta);
+    const lists = [merged.activeSkillIds, merged.executionAllowedTools, merged.mcpTools];
+    if (lists.every(list => list == null || (Array.isArray(list) && list.every(id => typeof id === 'string')))) {
+      return merged;
+    }
+  } catch (error) {
+    // Sorting a malformed legacy list can fail before the checks above.
+    if (!(error instanceof TypeError)) throw error;
+  }
+  throw new ChatV2Error('Validation', 'The original skill settings are invalid. Retry with the current settings.');
+}
+
+/** Model and attachment providers do not accept a signal. Stop must still
+ * release the command, and a late completion must not rewind a newer turn. */
+async function prepareRetry(deps: RetryCommandDeps, registration: StreamRegistration,
+  original: MessageRetry, options: SendOptions | null): Promise<{ refs: SendContextRef[] | null; pathMap: Record<string, string> | null; verify?(): void }> {
+  const { state, log } = deps;
+  const { sessionId } = original.reply;
+  const { signal } = registration.token;
+  const check = () => {
+    if (signal.aborted || state.registrationGeneration(sessionId) !== registration.generation) {
+      throw new ChatV2Error('Cancelled');
+    }
+  };
+  let stop: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    stop = () => reject(new ChatV2Error('Cancelled'));
+    signal.addEventListener('abort', stop, { once: true });
+  });
+  try {
+    const attachmentOnly = !rustTrim(original.question.content);
+    const modelId = options?.modelId?.trim() || options?.model2OverrideId || null;
+    const parallel = options?.parallelModelIds;
+    const ids = attachmentOnly && parallel && parallel.length > 1 ? parallel : [modelId];
+    const capabilities = await Promise.race([cancelled, Promise.all(ids.map(id => isModelMultimodal(deps.llm, id, log)))]);
+    const multimodal = capabilities.every(Boolean);
+    check();
+    log.info(`[ChatV2::handlers] Retry: model_id=${debugOption(modelId)}, is_multimodal=${multimodal}`);
+    if (attachmentOnly) {
+      return await Promise.race([cancelled, prepareRetryAttachments(deps.contextRefs, original.question.message,
+        multimodal, 'wholeMessage')]);
+    }
+    const snapshot = original.question.message._meta?.contextSnapshot;
+    if (snapshot == null) return { refs: null, pathMap: null };
+    const restored = await Promise.race([cancelled, restoreContextRefsFromSnapshot(deps.contextRefs, snapshot, multimodal, log)]);
+    check();
+    return restored;
+  } catch (error) {
+    check();
+    if (error instanceof ChatV2Error) throw error;
+    log.warn(`[ChatV2::handlers] Retry could not restore the original references: ${errorText(error)}`);
+    throw new ChatV2Error('Validation', 'Could not restore the original attachments. Reopen the conversation and retry.');
+  } finally {
+    signal.removeEventListener('abort', stop!);
+  }
+}
+
 /** `chat_v2_retry_message` (send_message.rs:919-1240). */
 export async function retryMessageAction(deps: RetryCommandDeps, sessionId: string, messageId: string,
   options: (SendOptions & { preserveVariant?: boolean | null }) | null, window: WindowRef, expectedFollowingIds?: string[]): Promise<RetryMessageResult> {
   const { database, state, log } = deps;
   log.info(`[ChatV2::handlers] chat_v2_retry_message: session_id=${sessionId}, message_id=${messageId}`);
-  ensureSessionWritable(databaseOperation(() => database.getConnSafe()), sessionId);
-  const original = getMessage(databaseOperation(() => database.getConnSafe()), messageId);
-  if (original === null) throw new ChatV2Error('MessageNotFound', messageId);
-  if (original.role === 'user') {
-    throw new ChatV2Error('Validation', 'Retry is only for assistant messages. Use edit_and_resend for user messages.');
-  }
+  const { original, followingIds } = databaseOperation(() => database.getConnSafe().transaction(tx => {
+    ensureSessionWritable(tx, sessionId);
+    return {
+      original: readMessageRetry(tx, sessionId, messageId),
+      followingIds: expectedFollowingIds ?? retryFollowingIds(tx, sessionId, messageId),
+    };
+  }));
   const registration = admitAndRegister(state, sessionId);
   const guard = new StreamGuard(state, sessionId, registration);
   let spawned = false;
   try {
-    const user = findPrecedingUserMessageWithAttachments(databaseOperation(() => database.getConnSafe()), sessionId, original);
+    const { reply, question } = original;
     const modelId = options?.modelId ?? null;
-    const multimodal = await isModelMultimodal(deps.llm, modelId, log);
-    if (registration.token.signal.aborted) throw new ChatV2Error('Cancelled');
-    log.info(`[ChatV2::handlers] Retry: model_id=${debugOption(modelId)}, is_multimodal=${multimodal}`);
-    const restoredRefs = user.contextSnapshot === null ? null
-      : await restoreContextRefsFromSnapshot(deps.contextRefs, user.contextSnapshot, multimodal, log);
-    // Stop may release admission to another tab while restoration is awaiting IO.
-    // Never let that cancelled turn rewind the newer turn's persisted messages.
-    if (registration.token.signal.aborted) throw new ChatV2Error('Cancelled');
-    const restoredPathMap = filterPathMapForSendRefs(user.contextSnapshot?.pathMap, restoredRefs);
+    const { refs: restoredRefs, pathMap: restoredPathMap, verify } = await prepareRetry(deps, registration, original, options);
+    if (!state.registrationForToken(sessionId, registration.token)) throw new ChatV2Error('Cancelled');
+    verify?.();
     if (restoredRefs !== null && restoredRefs.length > 0) {
       log.info(`[ChatV2::handlers] Retry with restored context refs: count=${restoredRefs.length}`);
     }
-    const preserveVariant = (options as { preserveVariant?: boolean } | null)?.preserveVariant === true;
-    let newVariantId: string | undefined;
-    const toDelete = rewindMessages(deps, sessionId, messageId, 'retry', expectedFollowingIds,
-      preserveVariant ? (tx, currentOriginal) => {
-        const existingVariants = currentOriginal.variants && currentOriginal.variants.length > 0
-          ? currentOriginal.variants.map(v => ({
-              ...v,
-              meta: { ...(v.meta ?? {}), versioned: true } as NonNullable<ChatMessage['variants']>[number]['meta'],
-            }))
-          : [{
-              id: `var_v1_${messageId}`,
-              modelId: typeof currentOriginal._meta?.modelId === 'string' && currentOriginal._meta.modelId.length > 0
-                ? currentOriginal._meta.modelId
-                : (typeof (currentOriginal._meta?.chatParams as { modelId?: unknown } | undefined)?.modelId === 'string'
-                    ? (currentOriginal._meta?.chatParams as { modelId: string }).modelId
-                    : 'default'),
-              blockIds: [...currentOriginal.blockIds],
-              status: ((currentOriginal._meta as { stoppedByUser?: boolean } | undefined)?.stoppedByUser ? 'cancelled' : 'success') as NonNullable<ChatMessage['variants']>[number]['status'],
-              ...(currentOriginal._meta?.usage ? { usage: structuredClone(currentOriginal._meta.usage) } : {}),
-              createdAt: currentOriginal.timestamp,
-              meta: {
-                ...(currentOriginal._meta?.executionSnapshot ? { executionSnapshot: structuredClone(currentOriginal._meta.executionSnapshot) } : {}),
-                ...(currentOriginal._meta?.skillSnapshotBefore ? { skillSnapshotBefore: structuredClone(currentOriginal._meta.skillSnapshotBefore) } : {}),
-                ...(currentOriginal._meta?.skillSnapshotAfter ? { skillSnapshotAfter: structuredClone(currentOriginal._meta.skillSnapshotAfter) } : {}),
-                ...(currentOriginal._meta?.skillRuntimeBefore ? { skillRuntimeBefore: structuredClone(currentOriginal._meta.skillRuntimeBefore) } : {}),
-                ...(currentOriginal._meta?.skillRuntimeAfter ? { skillRuntimeAfter: structuredClone(currentOriginal._meta.skillRuntimeAfter) } : {}),
-                versioned: true,
-              } as NonNullable<ChatMessage['variants']>[number]['meta'],
-            }];
-        newVariantId = `var_${globalThis.crypto.randomUUID()}`;
-        const nextVariant: NonNullable<ChatMessage['variants']>[number] = {
-          id: newVariantId,
-          modelId: modelId ?? existingVariants[existingVariants.length - 1]?.modelId ?? 'default',
-          blockIds: [],
-          status: 'streaming',
-          createdAt: Date.now(),
-          meta: { versioned: true } as NonNullable<ChatMessage['variants']>[number]['meta'],
-        };
-        const cleanMeta = currentOriginal._meta
-          ? (() => {
-              const copy = { ...currentOriginal._meta } as Record<string, unknown>;
-              delete copy.stoppedByUser;
-              return copy as NonNullable<ChatMessage['_meta']>;
-            })()
-          : undefined;
-        updateMessage(tx, {
-          ...currentOriginal,
-          blockIds: [],
-          ...(cleanMeta ? { _meta: cleanMeta } : {}),
-          activeVariantId: newVariantId,
-          variants: [...existingVariants, nextVariant],
-        }, log);
-      } : undefined);
-    let merged = applyOriginalSkillSnapshotOverrides(applyReplayModeOverrides({ ...(options ?? {}) }),
-      original._meta, user.messageMeta);
-    merged = {
+    const merged = retryOptions(options, original);
+    const first = options?.preserveVariant && !reply.variants?.length ? originalVersion(reply) : undefined;
+    const next = options?.preserveVariant
+      ? { ...newVariant(modelId ?? reply.variants?.at(-1)?.modelId ?? first?.modelId ?? 'default'),
+          status: 'streaming', meta: { versioned: true } }
+      : undefined;
+    const toDelete = rewindMessages(deps, sessionId, messageId, original, followingIds,
+      next ? (tx, current) => reserveMessageVersion(tx, current, first, next, deps.deviceId) : undefined);
+    const send = {
       ...merged,
       skipUserMessageSave: true,
-      ...(preserveVariant && newVariantId ? { skipAssistantMessageSave: true, targetVariantId: newVariantId } : {}),
+      ...(next ? { skipAssistantMessageSave: true, targetVariantId: next.id } : {}),
       streamGeneration: registration.generation,
     };
     const request: BackendSendRequest = {
-      sessionId, content: user.content, options: merged as BackendSendRequest['options'], userMessageId: null,
+      // L03 excludes the current question from history by ID. A generated
+      // placeholder here would submit it twice on versioned retries.
+      sessionId, content: question.content, options: send, userMessageId: next ? question.message.id : null,
+      ...(!next ? { retrySourceUserId: question.message.id } : {}),
       assistantMessageId: messageId, userContextRefs: restoredRefs, pathMap: restoredPathMap, workspaceId: null,
     };
     spawnPipeline(deps, window, request, registration, guard, 'Retry');
     spawned = true;
     return {
       message_id: messageId,
-      ...(newVariantId ? { new_variant_id: newVariantId } : {}),
+      ...(next ? { new_variant_id: next.id } : {}),
       ...(toDelete.length === 0 ? {} : { deleted_message_ids: toDelete }),
     };
   } finally { if (!spawned) guard.dispose(); }
@@ -242,67 +287,109 @@ export async function editAndResendAction(deps: RetryCommandDeps, sessionId: str
   options: SendOptions | null, window: WindowRef, expectedFollowingIds?: string[]): Promise<EditAndResendResult> {
   const { database, state, log } = deps;
   log.info(`[ChatV2::handlers] chat_v2_edit_and_resend: session_id=${sessionId}, message_id=${messageId}, new_content_len=${utf8ByteLength(newContent)}`);
-  ensureSessionWritable(databaseOperation(() => database.getConnSafe()), sessionId);
-  if (rustTrim(newContent) === '') throw new ChatV2Error('Validation', 'New content cannot be empty');
-  const original = getMessage(databaseOperation(() => database.getConnSafe()), messageId);
-  if (original === null) throw new ChatV2Error('MessageNotFound', messageId);
-  if (original.role !== 'user') throw new ChatV2Error('Validation', 'Can only edit user messages');
-  if (original.sessionId !== sessionId) {
-    throw new ChatV2Error('Validation', `Message ${messageId} does not belong to session ${sessionId}`);
-  }
+  const edit = databaseOperation(() => database.getConnSafe().transaction(tx => {
+    ensureSessionWritable(tx, sessionId);
+    if (rustTrim(newContent) === '') throw new ChatV2Error('Validation', 'New content cannot be empty');
+    return readMessageEdit(tx, sessionId, messageId, expectedFollowingIds);
+  }));
+  const original = edit.message;
   const registration = admitAndRegister(state, sessionId);
   const guard = new StreamGuard(state, sessionId, registration);
   let spawned = false;
   try {
     const originalSnapshot = original._meta?.contextSnapshot ?? null;
     let finalRefs: SendContextRef[] | null;
+    let finalPathMap: Record<string, string> | null;
     if (newContextRefs !== null) {
       if (newContextRefs.length === 0) log.info('[ChatV2::handlers] Edit and resend with EXPLICIT empty context refs');
       else log.info(`[ChatV2::handlers] Edit and resend with NEW context refs: count=${newContextRefs.length}`);
       finalRefs = structuredClone(newContextRefs);
+      // A new revision can reuse a resource ID. Its predecessor's staged
+      // paths are not valid for the replacement bytes.
+      const pathRefs = newPathMap !== null ? newContextRefs : newContextRefs.filter(ref =>
+        originalSnapshot?.userRefs?.some(old => old.resourceId === ref.resourceId
+          && old.hash === ref.hash && old.typeId === ref.typeId));
+      finalPathMap = filterPathMapForSendRefs(newPathMap ?? originalSnapshot?.pathMap, pathRefs);
     } else {
       const modelId = options?.modelId ?? null;
-      const multimodal = await isModelMultimodal(deps.llm, modelId, log);
-      if (registration.token.signal.aborted) throw new ChatV2Error('Cancelled');
-      log.info(`[ChatV2::handlers] Edit and resend: model_id=${debugOption(modelId)}, is_multimodal=${multimodal}`);
-      finalRefs = originalSnapshot === null ? null
-        : await restoreContextRefsFromSnapshot(deps.contextRefs, originalSnapshot, multimodal, log);
-      if (registration.token.signal.aborted) throw new ChatV2Error('Cancelled');
+      const { signal } = registration.token;
+      const check = () => {
+        if (signal.aborted || state.registrationGeneration(sessionId) !== registration.generation) {
+          throw new ChatV2Error('Cancelled');
+        }
+      };
+      // Providers cannot abort their reads. Stop must still finish the IPC,
+      // and a late result cannot take over the next stream's registration.
+      let stop!: () => void;
+      const cancelled = new Promise<never>((_, reject) => {
+        stop = () => reject(new ChatV2Error('Cancelled'));
+        signal.addEventListener('abort', stop, { once: true });
+      });
+      try {
+        const multimodal = await Promise.race([cancelled, isModelMultimodal(deps.llm, modelId, log)]);
+        check();
+        log.info(`[ChatV2::handlers] Edit and resend: model_id=${debugOption(modelId)}, is_multimodal=${multimodal}`);
+        // Best-effort replay skips unreadable entries. Edits persist the
+        // result, so distinguish an unavailable database from a removed file.
+        const context = deps.contextRefs;
+        const { resources, attachments } = context;
+        let readFailed = false;
+        const read = <T>(query: () => T) => {
+          try { return query(); }
+          catch (error) { readFailed = true; throw error; }
+        };
+        const restored = originalSnapshot === null ? null
+          : await Promise.race([cancelled, restoreContextRefsFromSnapshot({
+            ...context,
+            getConnection: () => read(() => context.getConnection()),
+            resources: resources.getLiveResource ? { ...resources,
+              getLiveResource: (db, id) => read(() => resources.getLiveResource!(db, id)) } : resources,
+            attachments: attachments && { getById: (...args) => read(() => attachments.getById(...args)) },
+          }, originalSnapshot, multimodal, log)]);
+        check();
+        if (readFailed) throw new ChatV2Error('Validation', 'Could not restore the original attachments. Reopen the conversation and retry.');
+        finalRefs = restored?.refs ?? null;
+        finalPathMap = restored?.pathMap ?? null;
+      } catch (error) {
+        check();
+        if (error instanceof ChatV2Error) throw error;
+        throw new ChatV2Error('Validation', 'Could not restore the original attachments. Reopen the conversation and retry.');
+      } finally {
+        signal.removeEventListener('abort', stop);
+      }
       if (finalRefs !== null && finalRefs.length > 0) {
         log.info(`[ChatV2::handlers] Edit and resend with restored context refs: count=${finalRefs.length}`);
       }
     }
-    const finalPathMap = newContextRefs !== null
-      ? newContextRefs.length === 0 ? null
-        : filterPathMapForSendRefs(newPathMap ?? originalSnapshot?.pathMap, newContextRefs)
-      : filterPathMapForSendRefs(originalSnapshot?.pathMap, finalRefs);
 
-    const toDelete = rewindMessages(deps, sessionId, messageId, 'edit', expectedFollowingIds, (tx, current) => {
-      invalidateCompactionForMessage(tx, sessionId, messageId, log);
-      for (const block of getMessageBlocks(tx, messageId)) {
-        if (block.type !== 'content') continue;
-        updateBlock(tx, { ...block, content: newContent });
-        clearBlockLlmContent(tx, block.id);
-        log.debug(`[ChatV2::handlers] Updated content block (stale llm_content cleared): block_id=${block.id}`);
-        break;
+    // Resolve the original policy and prepare the exact saved snapshot before
+    // committing a destructive rewind. Old snapshots predate IPC validation.
+    let merged;
+    let snapshot: ContextSnapshot | null | undefined;
+    try {
+      merged = applyOriginalSkillSnapshotOverrides(applyReplayModeOverrides({ ...(options ?? {}) }), original._meta, null);
+      const lists = [merged.activeSkillIds, merged.executionAllowedTools, merged.mcpTools];
+      if (lists.some(list => list != null && (!Array.isArray(list) || list.some(id => typeof id !== 'string')))) {
+        throw new ChatV2Error('Validation', 'The original skill settings are invalid. Retry with the current settings.');
       }
       if (finalRefs !== null) {
-        const userRefs = finalRefs.map(sendRefToContextRef);
-        const meta = { ...(current._meta ?? {}) };
-        if (userRefs.length === 0) delete meta.contextSnapshot;
-        else {
-          const snapshot = createUserRefsSnapshot(userRefs) ?? newContextSnapshot();
-          if (finalPathMap !== null) snapshot.pathMap = { ...finalPathMap };
-          meta.contextSnapshot = snapshot;
-        }
-        updateMessage(tx, { ...current, _meta: meta });
-        log.info(`[ChatV2::handlers] Updated context_snapshot for edited user message: user_refs=${userRefs.length}`);
+        snapshot = createUserRefsSnapshot(finalRefs.map(sendRefToContextRef));
+        if (snapshot && finalPathMap !== null) snapshot.pathMap = { ...finalPathMap };
       }
-    });
-
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      throw new ChatV2Error('Validation', 'The original context is incomplete. Reopen the conversation and retry.');
+    }
     const assistantMessageId = generateMessageId();
-    let merged = applyOriginalSkillSnapshotOverrides(applyReplayModeOverrides({ ...(options ?? {}) }), original._meta, null);
     merged = { ...merged, skipUserMessageSave: true, streamGeneration: registration.generation };
+    if (!state.registrationForToken(sessionId, registration.token)) throw new ChatV2Error('Cancelled');
+    const toDelete = rewindMessages(deps, sessionId, messageId, { edit }, edit.following, tx => {
+      if (invalidateCompactionForMessage(tx, sessionId, messageId, log) && getActiveCompaction(tx, sessionId)) {
+        throw new ChatV2Error('Database', 'Could not clear the old conversation summary. Please retry.');
+      }
+      saveMessageEdit(tx, edit, newContent, snapshot, newContextRefs === null
+        && !!deps.contextRefs.attachments && !!deps.contextRefs.resources.getLiveResource);
+    });
     const request: BackendSendRequest = {
       sessionId, content: newContent, options: merged as BackendSendRequest['options'], userMessageId: messageId,
       assistantMessageId, userContextRefs: finalRefs, pathMap: finalPathMap, workspaceId: null,

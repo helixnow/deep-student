@@ -10,6 +10,7 @@ import { findNodeById } from '../utils/node/find';
 import { mergeRanges, validateRanges, remapRangesAfterTextEdit } from '../utils/node/blankRanges';
 import {
   buildNodeIndex,
+  collectTopLevelNodeIds,
   getCachedNodeIndex,
   type NodeIndex,
 } from '../utils/node/traverse';
@@ -18,6 +19,21 @@ import { reconcileSummariesWithTree } from '../utils/summaryBraces';
 import type { MindMapStoreState } from './mindmapStoreTypes';
 
 export { buildNodeIndex, getCachedNodeIndex, type NodeIndex };
+
+/** 按原大纲顺序移动整组分支，不受用户点选顺序影响。 */
+export function collectOrderedBranchIds(root: MindMapNode, ids: readonly string[]): string[] {
+  return collectTopLevelNodeIds(root, ids, { excludeRoot: true, documentOrder: true });
+}
+
+/** 选区是无序 ID 集。同序时无需分配，顺序变化时仍线性比较。 */
+export function selectionIdsEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  if (a.length <= 1) return a[0] === b[0];
+  if (a.every((id, index) => id === b[index])) return true;
+  const selected = new Set(b);
+  return a.every((id) => selected.has(id));
+}
 
 /** 将历史保存的主题 ID 规范化为中性命名。 */
 export function normalizeStyleId(styleId: string): string {

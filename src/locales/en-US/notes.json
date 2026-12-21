@@ -251,6 +251,7 @@
       "missing": "The resource or linked location is no longer available",
       "open": "Open linked resource",
       "edit": "Edit link",
+      "changed": "This link changed or was removed. Check the latest list and select it again.",
       "delete_failed": "The link was not removed. Refresh and try again.",
       "delete": "Remove link",
       "type": "Link type",
@@ -750,6 +751,7 @@
     "searchingFullDraft": "Processing the complete note…",
     "errors": {
       "search_timeout": "The regular expression search timed out and was stopped. Simplify the expression.",
+      "partial_inline_match": "A match covers only part of a link label. Search for the full label or replace other matches one at a time.",
       "search_cancelled": "Search cancelled. Change the query to search again.",
       "search_worker_failed": "Could not start the regular expression search. Please try again.",
       "full_document_unavailable": "The complete note is not ready yet. Please try again."
@@ -816,6 +818,12 @@
     "untitled_card": "Untitled card",
     "irec_prefix": "@Inspiration",
     "no_insight": "No insights yet"
+  },
+  "editingProfile": {
+    "label": "Editing shortcuts",
+    "hint": "Switch typing rules, indentation and shortcuts for rich-text notes. The Markdown file format stays the same.",
+    "noParent": "No parent folder is available for this note.",
+    "commentsUnavailable": "Inline comments are unavailable. Use the page menu to switch to Markdown source."
   },
   "toolbar": {
     "wikilink": "Wiki link",
@@ -1128,6 +1136,7 @@
     },
     "conflict_refreshed": "This note was modified elsewhere and has been refreshed to the latest version",
     "conflict_restore_mine": "Restore my version",
+    "conflict_restore_outdated": "The note has changed. Compare the versions again before restoring.",
     "conflict_keep_remote": "Keep remote version",
     "save_status": {
       "saved": "Saved",
@@ -1920,6 +1929,9 @@
     "titleInput": "Callout title"
   },
   "wikilink": {
+    "createNow": "Create and link “{{title}}” now",
+    "insertPending": "Insert unresolved link to “{{title}}” only",
+    "createdDetached": "Created “{{title}}”. The original position changed, so no link was inserted.",
     "noCandidates": "No candidate notes",
     "create": "Create \"{{title}}\"",
     "empty": "No matching notes",
@@ -1935,6 +1947,7 @@
     "previewClosePinned": "Close pinned card",
     "previewOpenNote": "Open note",
     "previewPinCard": "Pin as reference card",
+    "missingId": "Note unavailable. Check the trash or refresh the note list.",
     "unresolvedTitle": "\"{{target}}\" does not exist yet — click to create note"
   },
   "wikilinkV2": {
@@ -1959,6 +1972,14 @@
     "slashDescription": "Collapsible title and body"
   },
   "mobileToolbar": {
+    "selectBlocks": "Select blocks",
+    "selectPrevious": "Select up",
+    "selectNext": "Select down",
+    "selectedCount": "{{count}} selected",
+    "finishSelection": "Done",
+    "tableActions": "Rows and columns",
+    "tableRowDeleted": "Row deleted",
+    "tableColumnDeleted": "Column deleted",
     "unavailable": "This note is no longer available",
     "resumeNote": "Resume note",
     "quickNote": "New note",
@@ -2134,6 +2155,11 @@
     "session_not_found": "Session not found",
     "node_not_found": "Node not found",
     "to_chat_success": "Added to conversation",
+    "added_to_chat": "Added to “{{title}}”",
+    "updated_in_chat": "Updated the note in “{{title}}”",
+    "new_chat": "New chat",
+    "untitled_chat": "Untitled chat",
+    "go_ask": "Ask in chat",
     "to_chat_created_new": "Created new context reference",
     "to_chat_reused": "Reused existing context reference",
     "to_chat_failed": "Failed to add to conversation",
@@ -2680,10 +2706,28 @@
     "playbackError": "Unable to play this recording. Check that the note attachment is available.",
     "closeAction": "Close lecture recorder",
     "confusedSpotLabel": "Review this spot",
+    "cancelRetryAction": "Cancel retry",
+    "confirmDiscardAction": "Discard permanently",
+    "discardAction": "Discard recording",
+    "discardWarning": "Discarding will permanently remove this unsaved recording.",
+    "discardWhileRecording": "Still recording. Discarding stops the recording and permanently removes it.",
+    "keepAction": "Keep recording",
+    "retryHandoffAction": "Retry chat handoff",
+    "statusStarting": "Waiting for microphone access…",
+    "statusFinishing": "Saving audio and preparing the chat draft…",
+    "statusRetrying": "Audio saved. Retrying chat handoff…",
+    "statusSavedOnly": "Audio saved. We couldn’t confirm that the request reached your chat draft.",
+    "statusDelivered": "Audio saved. The request is in your chat draft.",
     "errors": {
       "archiveFailed": "Could not save lecture audio locally: {{message}}",
+      "emptyAudio": "No audio was captured. Check your microphone and record again.",
+      "exportFailed": "Could not export a backup. The recording is still here. Retry saving it.",
+      "interrupted": "Recording stopped unexpectedly. Save or export the captured audio.",
+      "pause": "Could not pause. Recording continues.",
+      "resume": "Could not resume. Recording is still paused.",
       "finishFailed": "Could not save and synthesize the lecture recording. Please try again.",
       "insecureContext": "Microphone recording requires a secure connection (HTTPS or localhost).",
+      "markers": "Audio saved, but the playback links in this note could not be updated.",
       "micBusy": "Microphone is currently in use by another app. Close it and try again.",
       "missingNoteId": "This note is not saved yet; lecture audio cannot be archived.",
       "noMicrophone": "No microphone device detected.",

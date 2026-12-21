@@ -13,6 +13,7 @@ import { serializeSyncChange } from './change-payload.ts';
 import { advanceMonotonicPhysicalMs, formatMonotonicTimestampLike } from './hlc.ts';
 import { lwwTimestampMillis, timestampValueToLwwString } from './lww.ts';
 import { persistHlcFloorAcrossDatabases, readMaxPersistedHlcFloorMs } from '../repository/apply-record.ts';
+import { mayBeSqliteDeleteCeiling } from '../repository/record-data.ts';
 import { projectFilePlacementsForUpload } from '../repository/apply-id-aliases.ts';
 import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
 import { ensureRemoteInstanceId } from './manifest-upload.ts';
@@ -125,7 +126,7 @@ export function applyMonotonicHlcFloorToChanges(
       lwwEffectiveMs !== null
       && updatedAtMs === null
       && change.operation === 'Delete'
-      && change.changed_at.trim().endsWith('.999Z')
+      && mayBeSqliteDeleteCeiling(change.changed_at)
     )
       ? Math.floor(lwwEffectiveMs / 1000) * 1000
       : lwwEffectiveMs;

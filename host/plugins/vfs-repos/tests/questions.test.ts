@@ -27,9 +27,9 @@ afterEach(async () => {
   if (root) rmSync(root, { recursive: true, force: true });
 }, 120_000);
 const repo = () => host.ctx.vfsRepo.questions;
-function insertExam(id: string, resourceId: string | null = null, name = id, deleted: string | null = null) {
-  db.run(`INSERT INTO exam_sheets(id,resource_id,exam_name,status,temp_id,metadata_json,preview_json,created_at,updated_at,deleted_at)
-    VALUES (?1,?2,?3,'completed',?1,'{}','{}',?4,?4,?5)`, [id, resourceId, name, '2026-10-23T00:00:00Z', deleted]);
+function insertExam(id: string, resourceId: string | null = null, name = id) {
+  db.run(`INSERT INTO exam_sheets(id,resource_id,exam_name,status,temp_id,metadata_json,preview_json,created_at,updated_at)
+    VALUES (?1,?2,?3,'completed',?1,'{}','{}',?4,?4)`, [id, resourceId, name, '2026-10-23T00:00:00Z']);
 }
 function seedGroup(examId: string) {
   const now = '2026-10-23T00:00:00Z';
@@ -66,7 +66,7 @@ describe('question_repo.rs', { timeout: 120_000 }, () => {
     expect([...sanitizeSearchKeyword('字'.repeat(250))!]).toHaveLength(200);
   });
   it('list_mistakes_spans_live_exams_with_names_counts_and_sorting', () => {
-    insertExam('exam-a', null, '高数'); insertExam('exam-b', null, '英语'); insertExam('exam-gone', null, '已删', '2026-10-02T00:00:00Z');
+    insertExam('exam-a', null, '高数'); insertExam('exam-b', null, '英语'); insertExam('exam-gone', null, '已删');
     const make = (examId: string, content: string, status: string, attempts: number, correct: number, last: string) => {
       const q = repo().createQuestion(db, { exam_id: examId, content });
       db.run('UPDATE questions SET status=?1,attempt_count=?2,correct_count=?3,last_attempt_at=?4 WHERE id=?5', [status, attempts, correct, last, q.id]);
@@ -78,6 +78,7 @@ describe('question_repo.rs', { timeout: 120_000 }, () => {
     const deleted = make('exam-a', '删掉的错题', 'review', 1, 0, '2026-10-04T00:00:00Z');
     const qb1 = make('exam-b', '完形填空', 'review', 1, 0, '2026-10-04T00:00:00Z');
     make('exam-gone', '题目集已删', 'review', 1, 0, '2026-10-04T00:00:00Z');
+    db.run("UPDATE exam_sheets SET deleted_at='2026-10-02T00:00:00Z' WHERE id='exam-gone'");
     db.run("UPDATE questions SET deleted_at='2026-10-04T00:00:00Z' WHERE id=?1", [deleted]);
     db.run('UPDATE questions SET tags=?1 WHERE id=?2', ['["链式法则"]', qa2]);
     const recent = repo().listMistakes(db, {}, 1, 50);
@@ -254,5 +255,188 @@ describe('question_repo.rs', { timeout: 120_000 }, () => {
     expect(repo().getQuestionsByIds(db, created.map(q => q.id))).toHaveLength(2);
     expect(repo().batchDeleteQuestions(db, [...created.map(q => q.id), 'unknown'])).toBe(2);
     expect(repo().countQuestions(db, 'exam-batch')).toBe(0);
+  });
+});
+
+describe('live questions under a trashed exam', () => {
+  // Sync can apply the exam deletion while the child edit awaits a decision.
+  // Only the parent changes. The child has no deletion batch to restore.
+  function trashParent() {
+    db.run("UPDATE exam_sheets SET deleted_at='2026-11-01T00:00:00Z' WHERE id='hidden'");
+  }
+
+  it('distinguishes a legacy orphan from an explicitly trashed parent without allowing new orphans', () => {
+    db.exec('PRAGMA foreign_keys=OFF');
+    try {
+      db.run(`INSERT INTO questions(id,exam_id,content,created_at,updated_at)
+        VALUES ('legacy','missing','retained','2026-01-01','2026-01-01')`);
+    } finally { db.exec('PRAGMA foreign_keys=ON'); }
+    expect(repo().getQuestion(db, 'legacy')?.content).toBe('retained');
+    expect(repo().listQuestions(db, 'missing', {}, 1, 10).total).toBe(1);
+    expect(repo().searchQuestions(db, 'retained', null, {}, 1, 10).total).toBe(1);
+    expect(repo().updateQuestion(db, 'legacy', { content: 'revised' }).content).toBe('revised');
+    expect(() => repo().createQuestion(db, { exam_id: 'missing', content: 'new' })).toThrow('FOREIGN KEY');
+  });
+
+  it('reads the count and page from a single snapshot across a concurrent exam deletion', () => {
+    insertExam('hidden');
+    const child = repo().createQuestion(db, { exam_id: 'hidden', content: 'concurrent' });
+    const writer = storage.openFile(db.path, { profile: 'vfs', mustExist: true });
+    try {
+      const reader = new Proxy(db, {
+        get(target, key, receiver) {
+          if (key === 'all') return (...args: Parameters<DatabaseHandle['all']>) => {
+            writer.run("UPDATE exam_sheets SET deleted_at='2026-11-01' WHERE id='hidden'");
+            return target.all(...args);
+          };
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      expect(repo().listQuestions(reader, 'hidden', {}, 1, 1))
+        .toMatchObject({ total: 1, questions: [{ id: child.id }] });
+      expect(db.inTransaction).toBe(false);
+      expect(repo().listQuestions(db, 'hidden', {}, 1, 1)).toMatchObject({ total: 0, questions: [] });
+    } finally { storage.close(writer); }
+  });
+
+  it('keeps WAL reads available during an async write and sees the deletion after commit', async () => {
+    insertExam('hidden');
+    repo().createQuestion(db, { exam_id: 'hidden', content: 'pending' });
+    const writer = await db.begin();
+    try {
+      writer.run("UPDATE exam_sheets SET deleted_at='2026-11-01' WHERE id='hidden'");
+      expect(repo().getStats(writer, 'hidden')).toBeNull();
+      expect(repo().getStats(db, 'hidden')?.total_count).toBe(1);
+    } finally { await writer.commit(); }
+    expect(repo().getStats(db, 'hidden')).toBeNull();
+  });
+
+  it('filters before pagination, counts and sampling, then reveals only surviving questions', () => {
+    insertExam('hidden'); insertExam('visible');
+    const child = repo().createQuestion(db, { exam_id: 'hidden', card_id: 'c', content: 'edited offline' });
+    const removed = repo().createQuestion(db, { exam_id: 'hidden', content: 'removed independently' });
+    const other = repo().createQuestion(db, { exam_id: 'visible', card_id: 'c', content: 'another exam' });
+    repo().deleteQuestion(db, removed.id);
+    repo().refreshStats(db, 'hidden');
+    const rows = () => db.all("SELECT * FROM questions WHERE exam_id='hidden' ORDER BY id");
+    const before = rows();
+    trashParent();
+
+    expect(repo().getQuestion(db, child.id)).toBeNull();
+    expect(repo().getQuestionByCardId(db, 'hidden', 'c')).toBeNull();
+    expect(repo().getQuestionByCardId(db, 'hidden', child.id)).toBeNull();
+    expect(repo().getQuestionByCardId(db, 'visible', 'c')?.id).toBe(other.id);
+    expect(repo().getQuestionsByIds(db, [other.id, child.id, removed.id])).toEqual([other]);
+    expect(repo().listQuestions(db, 'hidden', {}, 1, 1)).toMatchObject({ questions: [], total: 0, has_more: false });
+    expect(repo().canonicalText(db, 'hidden')).toBe('');
+    expect(repo().countQuestions(db, 'hidden')).toBe(0);
+    expect(repo().countByType(db, 'hidden')).toEqual({});
+    expect(repo().getStats(db, 'hidden')).toBeNull();
+    expect(repo().randomQuestions(db, 'hidden', {}, [], 5)).toEqual([]);
+    expect(repo().randomQuestionIds(db, 'hidden', {}, [], null, 5)).toEqual([]);
+
+    db.run("UPDATE exam_sheets SET deleted_at=NULL WHERE id='hidden'");
+    expect(rows()).toEqual(before);
+    expect(repo().canonicalQuestions(db, 'hidden')).toEqual([child]);
+    expect(repo().getStats(db, 'hidden')?.total_count).toBe(1);
+    expect(repo().getQuestion(db, removed.id)).toBeNull();
+  });
+
+  it.each(['FTS', 'LIKE'])('uses the same visibility for %s matches, totals and pages', mode => {
+    insertExam('hidden'); insertExam('visible');
+    const create = (exam_id: string) => repo().createQuestion(db, { exam_id, content: 'needle', tags: ['shared'] });
+    const hidden = create('hidden'), visible = create('visible');
+    trashParent();
+    if (mode === 'LIKE') db.exec('ALTER TABLE questions_fts RENAME TO unavailable_fts');
+    const search = (examId: string | null) => repo().searchQuestions(db, 'needle', examId, { tags: ['shared'] }, 1, 1);
+    expect(search('hidden')).toMatchObject({ results: [], total: 0, has_more: false });
+    expect(search(null)).toMatchObject({ results: [{ question: { id: visible.id } }], total: 1, has_more: false });
+    expect(repo().listQuestions(db, 'hidden', { search: 'needle' }, 1, 1)).toMatchObject({ questions: [], total: 0 });
+    db.run("UPDATE exam_sheets SET deleted_at=NULL WHERE id='hidden'");
+    expect(search('hidden').results[0]?.question.id).toBe(hidden.id);
+    expect(search(null)).toMatchObject({ total: 2, has_more: true });
+  });
+
+  it('rebuilds the external FTS index with individual deletions and a pending child edit', () => {
+    insertExam('hidden');
+    const child = repo().createQuestion(db, { exam_id: 'hidden', content: 'survivor' });
+    const removed = repo().createQuestion(db, { exam_id: 'hidden', content: 'retired' });
+    repo().deleteQuestion(db, removed.id);
+    trashParent();
+    const search = (keyword: string) => repo().searchQuestions(db, keyword, null, {}, 1, 10);
+
+    expect(repo().rebuildFtsIndex(db)).toBe(1);
+    expect(search('survivor').total).toBe(0);
+    db.run("UPDATE exam_sheets SET deleted_at=NULL WHERE id='hidden'");
+    expect(search('survivor').results[0]?.question.id).toBe(child.id);
+    expect(search('retired').total).toBe(0);
+    repo().updateQuestion(db, child.id, { content: 'revised' });
+    expect(search('survivor').total).toBe(0);
+    expect(search('revised').total).toBe(1);
+  });
+
+  it('leaves the connection usable when a missing exam fails the batch at commit', () => {
+    insertExam('visible');
+    const valid = { exam_id: 'visible', content: 'first' };
+    db.exec('PRAGMA defer_foreign_keys=ON');
+    expect(() => repo().batchCreateQuestions(db, [valid, { exam_id: 'missing', content: 'second' }]))
+      .toThrow('FOREIGN KEY');
+    expect(db.inTransaction).toBe(false);
+    expect(db.pluck('SELECT COUNT(*) FROM questions')).toBe(0);
+    expect(repo().batchCreateQuestions(db, [valid])).toHaveLength(1);
+  });
+
+  it('rejects creation, edits and independent deletion without touching the pending row or its index', () => {
+    db.run("INSERT INTO resources(id,hash,type,storage_mode,ref_count,created_at,updated_at,index_state) VALUES ('res','hash','exam','managed',1,0,0,'indexed')");
+    insertExam('hidden', 'res'); insertExam('visible');
+    const q = repo().createQuestion(db, { exam_id: 'hidden', content: 'offline' });
+    db.run("UPDATE resources SET index_state='indexed' WHERE id='res'");
+    trashParent();
+    const read = () => db.all('SELECT * FROM questions');
+    const before = read();
+    const next = { exam_id: 'hidden', content: 'new' };
+    expect(() => repo().createQuestion(db, next)).toThrow('ExamSheet not found');
+    expect(() => repo().batchCreateQuestions(db, [{ ...next, exam_id: 'visible' }, next])).toThrow('ExamSheet not found');
+    expect(() => repo().updateQuestion(db, q.id, { content: 'edit', expected_updated_at: q.updated_at })).toThrow('question not found');
+    expect(() => repo().updateQuestion(db, q.id, { expected_updated_at: 'old' })).toThrow('question not found');
+    expect(() => repo().applyQuestionMetadata(db, q.id, { source_key: 'rebind' })).toThrow('question not found');
+    expect(repo().updateAiAnalysis(db, q.id, 'late answer', q.updated_at)).toBe(0);
+    expect(repo().fillExplanationIfEmpty(db, q.id, 'late explanation')).toBe(0);
+    expect(repo().softDeleteQuestionInGroup(db, q.id, 'hidden', q.updated_at)).toBe(0);
+    expect(() => repo().deleteQuestionIfVersion(db, q.id, q.updated_at)).toThrow('question not found');
+    expect(() => repo().deleteQuestion(db, q.id)).toThrow('question not found');
+    expect(repo().batchDeleteQuestions(db, [q.id])).toBe(0);
+    expect(read()).toEqual(before);
+    expect(db.pluck("SELECT index_state FROM resources WHERE id='res'")).toBe('indexed');
+  });
+
+  it('keeps history, snapshots and attempts intact across a hidden parent and delayed grading', () => {
+    insertExam('hidden');
+    const q = repo().createQuestion(db, { exam_id: 'hidden', content: 'question' });
+    const history = repo().recordHistory(db, q.id, 'content', 'before', q.content, 'user', null);
+    repo().submitAnswer(db, q.id, 'answer', false, false);
+    const attempt = repo().insertSubmission(db, q.id, 'answer', false, 'auto', 'retry');
+    const snapshot = repo().getSubmissionSnapshot(db, attempt);
+    const day = db.pluck<string>("SELECT DATE(submitted_at,'localtime') FROM answer_submissions")!;
+    const before = repo().refreshStats(db, 'hidden');
+    trashParent();
+
+    expect(repo().getHistory(db, q.id)).toEqual([]);
+    expect(repo().getSubmissions(db, q.id, 10)).toEqual([]);
+    expect(repo().getSubmissionsWithSnapshots(db, q.id, 10)).toEqual([]);
+    expect(repo().getSubmissionSnapshot(db, attempt)).toBeNull();
+    expect(repo().dailyProgressRows(db, 'hidden', day)).toEqual({ ids: [], correct: 0 });
+    expect(() => repo().applySubmissionVerdict(db, q.id, attempt, true, 'manual', q.updated_at)).toThrow();
+    expect(() => repo().submitAnswer(db, q.id, 'late', true, false)).toThrow('question not found');
+    expect(() => repo().resetQuestionProgress(db, q.id, q.updated_at)).toThrow('not found');
+    expect(() => repo().resetExamProgress(db, 'hidden', q.updated_at)).toThrow('ExamSheet not found');
+    expect(() => repo().refreshStats(db, 'hidden')).toThrow('ExamSheet not found');
+
+    db.run("UPDATE exam_sheets SET deleted_at=NULL WHERE id='hidden'");
+    expect(repo().getStats(db, 'hidden')).toEqual(before);
+    expect(repo().getHistory(db, q.id)).toEqual([history]);
+    expect(repo().getSubmissionSnapshot(db, attempt)).toEqual(snapshot);
+    expect(repo().getSubmissionByClientRequest(db, q.id, 'retry')).toMatchObject({ id: attempt, is_correct: false });
+    expect(repo().dailyProgressRows(db, 'hidden', day)).toEqual({ ids: [q.id], correct: 0 });
   });
 });
